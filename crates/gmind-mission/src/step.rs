@@ -408,8 +408,13 @@ pub enum Step {
     },
     KiteDrill {
         /// The guns to fire: by name every online module of that name, or the first of them when none is online, which
-        /// the drill switches on; or by `module_id` that one module, of this ship only. They fire together, each with
-        /// the lead of its own moment, and a spar fires one. A Railgun when unset.
+        /// the drill switches on; or by `module_id` that one module, of this ship only. Each fires on its own as soon as
+        /// it can, while the slugs of the others are on their way, and a spar fires one. The game's message of a hit
+        /// names no slug, so the `drill_shot` of a slug that got to its target within 1.5 s of another lists in
+        /// `mixed_with` when that one was fired (its `fired_ms`): the hit, damage and kill of the two may be swapped.
+        /// Slugs on their way that should destroy a target, by what destroyed one of its kind before, leave it to them:
+        /// the next goes to another target, and with none that the drill would still want then, it waits for what they
+        /// do. A Railgun when unset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         weapon: Option<ModuleTarget>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -459,7 +464,7 @@ pub enum Step {
         /// why the turning ended.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         follow_lead: Option<bool>,
-        /// Whether every second volley fires with the other aim than `follow_lead` gives, from the first after it, so
+        /// Whether every second slug leaves with the other aim than `follow_lead` gives, from the first after it, so
         /// that both kinds of shot see the same target, range and speed. Each `drill_shot` says in `follow_lead` which
         /// aim it had. Off unless set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,9 +474,9 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("minimum" = 0))]
         launch_s: Option<f64>,
-        /// Another time to aim by, for the third and fourth of every four volleys, so that one drill tries both, each
-        /// with the ship leaping across the line to either side where it does. A volley fires only where its slug's way
-        /// is clear of player ships by either time. Unset, every volley aims by `launch_s`.
+        /// Another time to aim by, for the third and fourth of every four slugs, so that one drill tries both, each with
+        /// the ship leaping across the line to either side where it does. A slug leaves only where its way is clear of
+        /// player ships by either time. Unset, every slug aims by `launch_s`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("minimum" = 0))]
         alternate_launch_s: Option<f64>,
@@ -485,7 +490,7 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
         max_ship_mps: Option<f64>,
-        /// The speed in m/s to which the drill leaps across the line to its target before each volley, square to that
+        /// The speed in m/s to which the drill leaps across the line to its target before each slug, square to that
         /// line and each time to the other side, so that the ship stays where it is. It fires as soon as it has let go,
         /// and makes each Leap as long as the speed across that the one before had at the look to fire by calls for.
         /// It needs a `max_ship_mps` at least as fast, and a spar flies none. Unset, the drill fires from where it is.

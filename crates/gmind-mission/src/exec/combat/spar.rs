@@ -52,10 +52,10 @@ impl Drill<'_> {
         let mut trusted_until_s = talk.now_s() + self.params.watch.as_secs_f64();
         // What blocks the line to the target at the last look, which holds the next slug.
         let mut blocked_by = None;
-        let mut volley = Vec::new();
+        let mut pending = Vec::new();
         loop {
-            let settled = self.settle(client, &mut volley, ctx).await;
-            self.log_rest(client, &mut volley, settled.is_ok(), ctx).await;
+            let settled = self.settle(client, &mut pending, ctx).await;
+            self.log_rest(client, &mut pending, settled.is_ok(), ctx).await;
             if let Some(why) = settled? {
                 return Ok(format!("the {weapon} stays \"{why}\""));
             }
@@ -158,14 +158,12 @@ impl Drill<'_> {
             if let Some(why) = refuses(given, session, fired + 1, shooter, talk.now_s()) {
                 return Ok(format!("no slug on {why}"));
             }
-            // A spar has one gun.
-            volley = self.fire(client, sight).await;
-            let Some(last) = volley.first_mut() else {
+            let Some(shot) = self.fire(client, sight).await else {
                 wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
                 continue;
             };
             fired += 1;
-            last.slug = Some(fired);
+            pending.push(Shot { slug: Some(fired), ..shot });
             consent = None;
             talk.send(&Message::Shot { session: session.into(), slug: fired }).await?;
         }

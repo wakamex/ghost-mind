@@ -70,16 +70,16 @@ const READY_LOOKS: usize = 80;
 /// Time between looks at the ship and its target.
 const LOOK: Duration = Duration::from_secs(1);
 /// How far round its target the drill moves each time that something blocks the line to every target, and how often it
-/// does so between two volleys.
+/// does so between two slugs.
 const ROUND_DEG: f64 = 20.0;
 const ROUNDS: usize = 3;
 /// A slug that passes this close to where the drill saw its target when it got there should have met it. Two in a row
 /// of which the game tells no hit count as a line that something blocks which no look shows.
 const MET_M: f64 = 10.0;
 const UNMET: usize = 2;
-/// Time between looks at a weapon from the time after a shot at which it could fire again after an earlier one,
-/// since the game tells of no weapon that is ready. With a read taking some 25 ms, these looks and those at the
-/// ship stay within the 20 requests a second that the game takes.
+/// Time between looks at a weapon from a pause before the time after a shot at which it could fire again after an
+/// earlier one, since the game tells of no weapon that is ready. With a read taking some 25 ms, these looks and those
+/// at the ship stay within the 20 requests a second that the game takes.
 const QUICK: Duration = Duration::from_millis(50);
 /// Two looks at a target this far apart tell how it moves.
 const COURSE: Duration = Duration::from_millis(900);
@@ -310,17 +310,17 @@ pub struct KiteDrillParams<'a> {
     pub break_on_lock: bool,
     /// Whether the aim follows the target's lead after each order to fire, until the gun shows its cooldown.
     pub follow_lead: bool,
-    /// Whether every second volley fires with the other aim than `follow_lead` gives.
+    /// Whether every second slug leaves with the other aim than `follow_lead` gives.
     pub alternate_follow_lead: bool,
     /// How long after each order to fire the drill takes it that the slug leaves the gun, which it aims by.
     pub launch_s: f64,
-    /// The other time to aim by, for the third and fourth of every four volleys.
+    /// The other time to aim by, for the third and fourth of every four slugs.
     pub alternate_launch_s: Option<f64>,
     /// Whether the drill fires no slug and leaves the gun as it is.
     pub unarmed: bool,
     /// The fastest that the ship may fly for the drill to fire.
     pub max_ship_mps: f64,
-    /// The speed to which the drill leaps across the line to its target before each volley.
+    /// The speed to which the drill leaps across the line to its target before each slug.
     pub cross_mps: Option<f64>,
     pub offline_after: bool,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
@@ -414,6 +414,9 @@ struct Shot {
     aim: Vec3,
     /// Time until the slug is at the target.
     flight_s: f64,
+    /// Where the target was when the slug got there, from the first looks around then. The drill keeps its looks for a
+    /// short while only, and may leap while the slug flies.
+    seen: Option<Vec3>,
     /// Time of the game's last message before the shot, by its own clock.
     after: Option<f64>,
     /// Charges aboard before the shot.
@@ -434,6 +437,8 @@ struct Shot {
     leaps: usize,
     /// How long after the order the drill took it that the slug would leave, which it aimed by.
     launch_s: f64,
+    /// When the other slugs were fired whose hits the game's messages cannot tell from this one's.
+    mixed_with: Vec<u64>,
 }
 
 /// A gun that the drill fires.
@@ -445,11 +450,16 @@ struct Weapon {
     loading: bool,
     /// Whether it is empty and nothing in the hold fits it.
     spent: bool,
+    /// When it fired the shot whose cycle it is in, and whether a look since has shown it held up. It still reads ready
+    /// just after the order, until the game starts the cycle.
+    cycle: Option<(Instant, bool)>,
+    /// How soon after a shot it could fire again, at the soonest that the drill has seen.
+    ready_after_s: Option<f64>,
 }
 
 impl Weapon {
     fn new(module: ResolvedModule) -> Self {
-        Self { module, slugs: None, loading: false, spent: false }
+        Self { module, slugs: None, loading: false, spent: false, cycle: None, ready_after_s: None }
     }
 }
 
@@ -483,7 +493,7 @@ impl Burst {
 struct Drill<'a> {
     params: &'a KiteDrillParams<'a>,
     allowed_types: &'a [String],
-    /// The guns to fire, which fire together, and the name of the first.
+    /// The guns to fire, each at its own pace, and the name of the first.
     weapons: Vec<Weapon>,
     weapon: String,
     /// The other guns of the name, which join the drill once the game shows them online.
@@ -512,7 +522,7 @@ struct Drill<'a> {
     /// Ball ids of the targets in reach to which something blocks the line from where the ship stands, and what that is,
     /// until the drill moves round.
     blocked: Vec<(Value, String)>,
-    /// How often the drill has moved round a target since its last volley, and which way.
+    /// How often the drill has moved round a target since its last slug, and which way.
     rounds: usize,
     round_way: Option<Vec3>,
     /// The target of the last slugs that should have met it and brought no hit, and how many in a row.
@@ -543,15 +553,19 @@ struct Drill<'a> {
     /// the next one has to be for the speed across that the mission names.
     crossed: Option<(Vec3, Vec3)>,
     cross_gain: f64,
-    /// How many volleys the guns have fired.
-    volleys: usize,
+    /// How many slugs the guns have fired.
+    slugs_fired: usize,
     /// Why the last attempts to fire failed, since a shot.
     misfires: Vec<String>,
-    /// How soon after a shot a gun could fire again, at the soonest that the drill has seen.
-    ready_after_s: Option<f64>,
-    /// How many of the game's messages of hits since the guns last fired the drill has put down to their shots, which
-    /// take them in the order that they were fired.
-    claimed: usize,
+    /// The times of the game's messages of hits that the drill has put down to its shots, which take them in the order
+    /// that they come.
+    claimed: Vec<f64>,
+    /// The targets of the slugs on their way, one for each, and the targets in reach that those should destroy, which the
+    /// drill leaves to them.
+    on_way: Vec<Value>,
+    doomed: Vec<Value>,
+    /// The most damage that destroyed a target of each kind, as the drill saw.
+    destroyed_by: BTreeMap<String, f64>,
     bursts: Vec<Burst>,
     shots: usize,
     hits: usize,
@@ -623,10 +637,12 @@ pub async fn execute_kite_drill(
         leap_pulses: 0,
         crossed: None,
         cross_gain: 1.0,
-        volleys: 0,
+        slugs_fired: 0,
         misfires: Vec::new(),
-        ready_after_s: None,
-        claimed: 0,
+        claimed: Vec::new(),
+        on_way: Vec::new(),
+        doomed: Vec::new(),
+        destroyed_by: BTreeMap::new(),
         bursts: Vec::new(),
         shots: 0,
         hits: 0,
@@ -683,20 +699,31 @@ pub async fn execute_kite_drill(
 }
 
 impl Drill<'_> {
-    /// Shoots until there is a reason to end, which it returns.
+    /// Shoots until there is a reason to end, which it returns, and then counts and logs the shots still on their way,
+    /// with what is known of them by then.
     async fn run(
         &mut self,
         client: &mut impl GhostClient,
         ctx: &mut ExecContext<'_>,
     ) -> Result<String> {
+        let mut pending = Vec::new();
+        let ended = self.shoot(client, &mut pending, ctx).await;
+        self.log_rest(client, &mut pending, ended.is_ok(), ctx).await;
+        ended
+    }
+
+    /// Shoots until there is a reason to end, which it returns. `pending` holds the shots whose records it has not logged.
+    async fn shoot(
+        &mut self,
+        client: &mut impl GhostClient,
+        pending: &mut Vec<Shot>,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<String> {
         let vitals = client.call("get_vitals", json!({})).await?;
         ctx.baseline_hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
         let weapon = self.weapon.clone();
-        let mut volley = Vec::new();
         loop {
-            let settled = self.settle(client, &mut volley, ctx).await;
-            self.log_rest(client, &mut volley, settled.is_ok(), ctx).await;
-            if let Some(why) = settled? {
+            if let Some(why) = self.settle(client, pending, ctx).await? {
                 return Ok(format!("the {weapon} stays \"{why}\""));
             }
             if self.misfires.len() >= MISFIRES {
@@ -780,45 +807,51 @@ impl Drill<'_> {
                 self.block(ball_id, what, ctx);
                 continue;
             }
-            volley = self.fire(client, sight).await;
-            if volley.is_empty() {
-                wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
-            } else {
-                (self.rounds, self.round_way) = (0, None);
+            match self.fire(client, sight).await {
+                Some(shot) => {
+                    pending.push(shot);
+                    (self.rounds, self.round_way) = (0, None);
+                }
+                None => {
+                    wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+                }
             }
         }
     }
 
-    /// Counts and logs the shots of `volley` that are left once the drill has stopped waiting for its guns, with what is
+    /// Counts and logs the shots of `pending` that are left once the drill has stopped waiting for its guns, with what is
     /// known of them by then.
     async fn log_rest(
         &mut self,
         client: &mut impl GhostClient,
-        volley: &mut Vec<Shot>,
+        pending: &mut Vec<Shot>,
         stayed: bool,
         ctx: &ExecContext<'_>,
     ) {
-        for mut fired in std::mem::take(volley) {
+        for mut fired in std::mem::take(pending) {
             if fired.outcome.is_some() || self.judge(client, &mut fired, stayed).await {
                 fired.log(ctx.options.log.as_ref());
             }
         }
     }
 
-    /// Waits until a gun can fire and the course of the target is known, and until it is known what each shot of
-    /// `volley` did. A shot counts as soon as that is known, and is logged once its gun could fire again, or at once
-    /// when it ends the drill, which then waits for nothing more. A gun that can fire waits for the others while they
-    /// cool down, so that they fire together. Returns what is still missing when the time for that is over.
+    /// Waits until a gun can fire and the course of the target is known, following meanwhile what each shot of `pending`
+    /// does. Each gun fires at its own pace while the slugs of the others are on their way: it can fire again once a
+    /// look after its last shot has shown it in its cycle and then ready, and the drill looks for that from a little
+    /// before it could after an earlier shot. A shot counts as soon as it is known what it did, and is logged once its
+    /// gun could fire again, or at once when it ends the drill, which then waits for nothing more. A spar fires its next
+    /// slug only once it knows what the last did. Returns what is still missing when the time for that is over.
     async fn settle(
         &mut self,
         client: &mut impl GhostClient,
-        volley: &mut Vec<Shot>,
+        pending: &mut Vec<Shot>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<Option<String>> {
         let pause = SOON.min(ctx.options.poll_interval);
         let mut patience = Patience::new(READY_LOOKS, pause);
         let mut looked: Option<Instant> = None;
         let mut switching = vec![false; self.weapons.len()];
+        self.on_way = on_way(pending);
         loop {
             if looked.is_none_or(|at| at.elapsed() >= LOOK) {
                 self.look(client, ctx).await?;
@@ -826,39 +859,72 @@ impl Drill<'_> {
             }
             let held_up = self.held_up(client).await;
             switching.resize(self.weapons.len(), false);
-            for (weapon, why) in self.weapons.iter_mut().zip(&held_up) {
-                weapon.loading &= why.is_some();
+            // The game's message of a hit names no slug, so two slugs at one target that get there within the time it
+            // takes to tell cannot be told apart. Each says so in its record.
+            let pairs = (0..pending.len()).flat_map(|one| (0..pending.len()).map(move |other| (one, other)));
+            let mixed: Vec<(usize, u64)> = pairs
+                .filter(|&(one, other)| one != other && pending[one].is_mixed_with(&pending[other]))
+                .map(|(one, other)| (one, pending[other].at_ms))
+                .collect();
+            for (one, at_ms) in mixed {
+                if !pending[one].mixed_with.contains(&at_ms) {
+                    pending[one].mixed_with.push(at_ms);
+                }
             }
             let (mut known, mut index) = (true, 0);
-            while let Some(fired) = volley.get_mut(index) {
-                let is_known = fired.follow(client, held_up[fired.gun].is_none(), &mut self.claimed).await;
-                if is_known && fired.outcome.is_none() && !self.judge(client, fired, true).await {
-                    volley.remove(index);
-                    continue;
+            while let Some(fired) = pending.get_mut(index) {
+                if fired.seen.is_none() {
+                    fired.seen = self.track.place_at(&fired.target["ball_id"], fired.arrives());
+                }
+                let is_known = fired.follow(client, &mut self.claimed).await;
+                if is_known && fired.outcome.is_none() {
+                    if !self.judge(client, fired, true).await {
+                        pending.remove(index);
+                        continue;
+                    }
+                    // What it did may leave a target to the drill again, or take one away.
+                    looked = None;
                 }
                 known &= is_known;
                 index += 1;
             }
-            let done = self.is_done();
-            for fired in volley.extract_if(.., |fired| fired.outcome.is_some() && (held_up[fired.gun].is_none() || done)) {
-                // A gun may still look ready just after an order to fire, before it starts its cycle, but not as late
-                // as the game tells what the shot did.
-                if let Some(ready_s) = fired.ready_s {
-                    self.ready_after_s = Some(self.ready_after_s.map_or(ready_s, |soonest| soonest.min(ready_s)));
+            self.on_way = on_way(pending);
+            // A gun can fire again once a look after its last shot has shown it in its cycle and then ready, or else once
+            // what the shot did is known.
+            for (gun, (weapon, why)) in self.weapons.iter_mut().zip(&held_up).enumerate() {
+                weapon.loading &= why.is_some();
+                let Some((at, shown)) = weapon.cycle.as_mut() else {
+                    continue;
+                };
+                *shown |= why.is_some();
+                let (at, shown) = (*at, *shown);
+                let shot = pending.iter_mut().find(|fired| fired.gun == gun && fired.at == at);
+                if why.is_none() && (shown || shot.as_ref().is_none_or(|shot| shot.outcome.is_some())) {
+                    let ready_s = at.elapsed().as_secs_f64();
+                    if shown {
+                        weapon.ready_after_s = Some(weapon.ready_after_s.map_or(ready_s, |soonest| soonest.min(ready_s)));
+                        shot.into_iter().for_each(|shot| shot.ready_s = Some(ready_s));
+                    }
+                    weapon.cycle = None;
                 }
+            }
+            let done = self.is_done();
+            let cycles: Vec<Option<Instant>> = self.weapons.iter().map(|weapon| weapon.cycle.map(|(at, _)| at)).collect();
+            for fired in pending.extract_if(.., |fired| fired.outcome.is_some() && (done || cycles[fired.gun] != Some(fired.at))) {
                 fired.log(ctx.options.log.as_ref());
             }
             if done {
                 return Ok(None);
             }
-            // A gun that cools down may soon be ready, as it was that long after an earlier shot. The drill may have
-            // seen that a pause late, and the next pause may end past it.
-            let due = volley.iter().any(|fired| {
-                let since_s = fired.at.elapsed().as_secs_f64();
-                let soon = self.ready_after_s.is_some_and(|soonest| since_s + 2.0 * pause.as_secs_f64() >= soonest);
-                held_up[fired.gun].as_deref() == Some("cooldown") && soon
+            // A gun is due as soon after its last shot as it could fire after an earlier one, and the drill looks quickly
+            // from a pause before, as it may have seen that a pause late.
+            let due = self.weapons.iter().filter_map(|weapon| match weapon.cycle {
+                Some((at, true)) => weapon.ready_after_s.map(|ready_s| at + Duration::from_secs_f64(ready_s)),
+                _ => None,
             });
-            let wait = if due { QUICK } else { pause };
+            let wait = due.min().map_or(pause, |due| {
+                due.saturating_duration_since(Instant::now() + pause).clamp(QUICK.min(pause), pause)
+            });
             for ((weapon, why), switching) in self.weapons.iter_mut().zip(&held_up).zip(&mut switching) {
                 if why.as_deref() == Some("empty") && !weapon.loading && !weapon.spent {
                     weapon.loading = true;
@@ -873,19 +939,24 @@ impl Drill<'_> {
             if self.weapons.iter().all(|weapon| weapon.spent) {
                 return Ok(Some("out of charges".into()));
             }
-            let cooling = held_up.iter().any(|why| matches!(why.as_deref(), Some("active" | "cooldown")));
-            let missing = if held_up.iter().all(Option::is_some) {
-                let mut whys: Vec<&str> = held_up.iter().flatten().map(String::as_str).collect();
+            let can_fire = |gun: usize| held_up[gun].is_none() && self.weapons[gun].cycle.is_none();
+            let missing = if !(0..held_up.len()).any(can_fire) {
+                // A gun that has fired is in its cycle, also before the look shows it.
+                let mut whys: Vec<&str> = held_up.iter().map(|why| why.as_deref().unwrap_or("cooldown")).collect();
                 whys.sort_unstable();
                 whys.dedup();
                 Some(whys.join(", "))
+            } else if self.shots + self.on_way.len() >= self.params.max_shots.max(1) {
+                Some("its last slugs on their way".into())
             } else if self.capacitor_mj < SHOT_MIN_CAP_MJ {
                 Some("short of capacitor".into())
+            } else if self.target.is_none() && !self.doomed.is_empty() {
+                Some("waiting for the slugs on their way".into())
             } else {
-                let has_aim = known && self.has_looked_enough();
+                let has_aim = (known || self.params.spar.is_none()) && self.has_looked_enough();
                 (!has_aim).then(|| "without an aim".into())
             };
-            if (missing.is_none() && !cooling) || !patience.lasts(wait) {
+            if missing.is_none() || !patience.lasts(wait) {
                 return Ok(missing);
             }
             // The last slug has left a gun, which may load while it cools down. It reads empty while it loads, and
@@ -957,9 +1028,14 @@ impl Drill<'_> {
             None => self.is_wanted(ship),
         };
         let in_reach = |ship: &&Value| within(ship, reach_m) && is_wanted(ship);
-        let mut targets: Vec<Value> = self.raiders.iter().filter(in_reach).cloned().collect();
+        let targets: Vec<Value> = self.raiders.iter().filter(in_reach).cloned().collect();
         // A target that leaves reach may come back on another line.
         self.blocked.retain(|(id, _)| targets.iter().any(|ship| ship["ball_id"] == *id));
+        // The slugs on their way to a target that they should destroy are left to it, and the drill counts on that kill:
+        // it turns to a target that it would still want then, or waits.
+        let (doomed, targets): (Vec<Value>, Vec<Value>) = targets.into_iter().partition(|ship| self.is_doomed(ship));
+        let mut targets: Vec<Value> = targets.into_iter().filter(|ship| self.still_wants(ship, &doomed)).collect();
+        self.doomed = doomed;
         targets.retain(|ship| self.blocked.iter().all(|(id, _)| ship["ball_id"] != *id));
         if targets.iter().all(|ship| self.passed.contains(&ship["ball_id"])) {
             self.passed.clear();
@@ -1001,7 +1077,7 @@ impl Drill<'_> {
     }
 
     /// Leaps round the nearest target to which the line is blocked, to where the ship stands as far from it and
-    /// `ROUND_DEG` further round, the same way each time: at most `ROUNDS` times between two volleys, only to a place
+    /// `ROUND_DEG` further round, the same way each time: at most `ROUNDS` times between two slugs, only to a place
     /// that the overlay allows, and where no other ship stands near. Whether the ship leapt.
     async fn go_round(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
         let Some((ball_id, _)) = self.blocked.first().cloned() else {
@@ -1030,7 +1106,7 @@ impl Drill<'_> {
         ctx: &ExecContext<'_>,
     ) -> Result<(Vec3, Vec3), String> {
         if self.rounds >= ROUNDS {
-            return Err(format!("it went round {ROUNDS} times since its last volley"));
+            return Err(format!("it went round {ROUNDS} times since its last slug"));
         }
         let unknown = || "where the ship and the target stand is not known".to_owned();
         let ship = client.call("get_ship_state", json!({})).await.map_err(|err| format!("{err:#}"))?;
@@ -1397,7 +1473,7 @@ impl Drill<'_> {
         self.leaps
     }
 
-    /// Leaps across the line to the target before a volley, to the other side than the last time, so that the ship stays
+    /// Leaps across the line to the target before a slug, to the other side than the last time, so that the ship stays
     /// where it is: square to the line from halfway between here and where the last Leap across began, so that the two
     /// go opposite ways. A ship let go after `t` s comes to rest `leap_mps * t` beyond where it would have without the
     /// Leap, and the Leap goes as far beyond that as the model has the ship let go at `cross_mps`, times what the speed
@@ -1452,75 +1528,55 @@ impl Drill<'_> {
         Ok(after)
     }
 
-    /// Fires every gun that can, as many as there are shots left, one right after the other by `sight`, each with the
-    /// lead of its own moment, while the capacitor holds its slug and the Leap away. Where a gun turns its aim until its
-    /// slug has left, the next fires some 0.5 s later, by a new look and only while its slug would pass near no player
-    /// ship. Empty when none fired.
-    async fn fire(&mut self, client: &mut impl GhostClient, mut sight: Sight) -> Vec<Shot> {
-        let mut volley = Vec::new();
-        let Some(target) = self.target.clone() else {
-            return volley;
-        };
+    /// Fires the first gun that can by `sight`, with the lead of this moment, while the capacitor holds its slug and the
+    /// Leap away and the drill has shots left that are not on their way. `None` when none fired.
+    async fn fire(&mut self, client: &mut impl GhostClient, sight: Sight) -> Option<Shot> {
+        let target = self.target.clone()?;
         let held_up = self.held_up(client).await;
-        let shots_left = self.params.max_shots.max(1).saturating_sub(self.shots);
-        let ready: Vec<usize> = (0..held_up.len()).filter(|gun| held_up[*gun].is_none()).take(shots_left).collect();
-        // Each gun's charges before its shot, counted before the first fires so that the guns fire together.
-        for &gun in &ready {
-            let weapon = &mut self.weapons[gun];
-            if weapon.slugs.is_none() {
-                weapon.slugs = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
-            }
+        let gun = (0..held_up.len()).find(|gun| held_up[*gun].is_none() && self.weapons[*gun].cycle.is_none())?;
+        let has_shots = self.shots + self.on_way.len() < self.params.max_shots.max(1);
+        if !has_shots || self.capacitor_mj < SHOT_MIN_CAP_MJ {
+            return None;
+        }
+        let weapon = &mut self.weapons[gun];
+        if weapon.slugs.is_none() {
+            weapon.slugs = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
         }
         let clear_of: Vec<Value> = self.others.iter().chain(&self.friends).cloned().collect();
-        // What the game tells from here on is of the slugs of this volley.
+        // What the game tells from here on is of this slug or a later one.
         let after = messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0));
-        self.claimed = 0;
-        for gun in ready {
-            if self.follows_lead() && !volley.is_empty() {
-                match self.sight(client).await {
-                    Some(new) if self.is_clear(client, &new, &clear_of).await => sight = new,
-                    _ => break,
-                }
-            }
-            if self.capacitor_mj < SHOT_MIN_CAP_MJ {
-                break;
-            }
-            volley.extend(self.fire_gun(client, gun, &target, sight.clone(), after, &clear_of).await);
-        }
-        self.volleys += usize::from(!volley.is_empty());
-        volley
+        let shot = self.fire_gun(client, gun, &target, sight, after, &clear_of).await?;
+        let unarmed = self.params.unarmed;
+        let weapon = &mut self.weapons[gun];
+        weapon.cycle = Some((shot.at, false));
+        // Its next shot counts from one slug fewer, also where the drill has not counted them since.
+        weapon.slugs = weapon.slugs.map(|slugs| if unarmed { slugs } else { slugs - 1.0 });
+        self.slugs_fired += 1;
+        Some(shot)
     }
 
-    /// Whether the guns of the next volley turn their aim along the target's lead until their slugs have left: as the
-    /// mission says, or the other way for every second volley where it alternates.
+    /// Whether the gun of the next slug turns its aim along the target's lead until the slug has left: as the mission
+    /// says, or the other way for every second slug where it alternates.
     fn follows_lead(&self) -> bool {
-        self.params.follow_lead != (self.params.alternate_follow_lead && self.volleys % 2 == 1)
+        self.params.follow_lead != (self.params.alternate_follow_lead && self.slugs_fired % 2 == 1)
     }
 
-    /// How long after its order to fire the drill takes it that the slug of each gun of the next volley leaves, which
-    /// it aims by: as the mission says, or the other time for the third and fourth of every four volleys where it
-    /// alternates, so that each time sees the ship leap across the line to both sides.
+    /// How long after its order to fire the drill takes it that the next slug leaves, which it aims by: as the mission
+    /// says, or the other time for the third and fourth of every four slugs where it alternates, so that each time sees
+    /// the ship leap across the line to both sides.
     fn launch_s(&self) -> f64 {
-        let other = self.params.alternate_launch_s.filter(|_| (self.volleys / 2) % 2 == 1);
+        let other = self.params.alternate_launch_s.filter(|_| (self.slugs_fired / 2) % 2 == 1);
         other.unwrap_or(self.params.launch_s)
     }
 
-    /// The ways that a slug fired now by `sight`, with the aim of the next volley, could take: from where the ship is
-    /// when it leaves by the time that the volley aims by, and by the other where the drill alternates, as only one of
-    /// them is right. `None` when the target is too fast to hit.
+    /// The ways that a slug fired now by `sight`, with the aim of the next slug, could take: from where the ship is when
+    /// it leaves by the time that the slug aims by, and by the other where the drill alternates, as only one of them is
+    /// right. `None` when the target is too fast to hit.
     fn ways(&self, sight: &Sight) -> Option<Vec<(Vec3, Vec3)>> {
         let speed_mps = self.params.slug_speed_mps;
         let to = aim_after(sight, speed_mps, self.launch_s())?.to;
         let times = [Some(self.params.launch_s), self.params.alternate_launch_s].into_iter().flatten();
         Some(times.map(|leaves_s| way_after(sight, to, speed_mps, leaves_s)).collect())
-    }
-
-    /// Whether a slug fired now by `sight` would pass near none of the player ships `clear_of`.
-    async fn is_clear(&self, client: &mut impl GhostClient, sight: &Sight, clear_of: &[Value]) -> bool {
-        match self.ways(sight) {
-            Some(ways) => line_is_clear(client, sight.ship, &ways, clear_of).await,
-            None => false,
-        }
     }
 
     /// Fires the gun `gun` at `target` by `sight`, and turns its aim where the mission says so. `None` when the game
@@ -1555,8 +1611,8 @@ impl Drill<'_> {
         }
         let (target, told, ready_s, outcome, slug, leaps) = (target.clone(), None, None, None, None, self.leap_pulses);
         Some(Shot {
-            at, at_ms, target, sight, aim, flight_s, after, slugs, told, ready_s, outcome, slug, follow_lead: turns, follows, gun,
-            leaps, launch_s,
+            at, at_ms, target, sight, aim, flight_s, seen: None, after, slugs, told, ready_s, outcome, slug, follow_lead: turns,
+            follows, gun, leaps, launch_s, mixed_with: Vec::new(),
         })
     }
 
@@ -1579,6 +1635,41 @@ impl Drill<'_> {
         let named = self.params.target_ball_id.is_none_or(|id| ship["ball_id"].as_str() == Some(id));
         let is_guard = self.guards.contains(&ship["ball_id"]);
         named && (is_guard || ship_type_label(ship).is_some_and(|kind| self.wants_kind(kind)))
+    }
+
+    /// Whether the slugs on their way to `ship` should destroy it, by the most damage that destroyed one of its kind and
+    /// what the hits on its kind did on average, as the drill saw both. A target that took more than that already is
+    /// tougher than those, and only what is known of it counts.
+    fn is_doomed(&self, ship: &Value) -> bool {
+        let ball_id = &ship["ball_id"];
+        let on_way = self.on_way.iter().filter(|id| *id == ball_id).count();
+        let Some(kind) = ship_type_label(ship).filter(|_| on_way > 0) else {
+            return false;
+        };
+        let Some(destroys) = self.destroyed_by.get(kind) else {
+            return false;
+        };
+        let hits = |of: &dyn Fn(&Burst) -> bool| -> Vec<f64> {
+            self.bursts.iter().filter(|burst| of(burst)).flat_map(|burst| burst.damage.iter().copied()).collect()
+        };
+        let on_kind = hits(&|burst| burst.kind.as_deref() == Some(kind));
+        let dealt: f64 = hits(&|burst| burst.ball_id == *ball_id).iter().sum();
+        let per_hit = on_kind.iter().sum::<f64>() / on_kind.len().max(1) as f64;
+        dealt < *destroys && dealt + on_way as f64 * per_hit >= *destroys
+    }
+
+    /// Whether the drill still wants to destroy `ship` once the `doomed` targets are destroyed, which it then counts
+    /// among its kills. A target that keeps it from a kill is wanted as well.
+    fn still_wants(&self, ship: &Value, doomed: &[Value]) -> bool {
+        if self.guards.contains(&ship["ball_id"]) {
+            return true;
+        }
+        let kind = ship_type_label(ship).unwrap_or_default();
+        let of_kind = doomed.iter().filter(|other| ship_type_label(other).is_some_and(|other| other.eq_ignore_ascii_case(kind)));
+        let left = self.still_wanted.iter().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)).map(|(_, left)| *left as usize);
+        let kills = self.kills as usize + doomed.len();
+        let has_room = self.params.max_kills.is_none_or(|most| kills < most as usize);
+        has_room && left.is_none_or(|left| left > of_kind.count())
     }
 
     /// Whether kills of `kind` are still wanted, which they all are when the mission does not count them.
@@ -1612,8 +1703,8 @@ impl Drill<'_> {
         let ball_id = &shot.target["ball_id"];
         let ships = client.call("list_ships", json!({})).await.unwrap_or_default();
         let gone = ships["ships"].as_array().is_some_and(|s| s.iter().all(|s| s["ball_id"] != *ball_id));
-        // Two slugs of a volley that both hit a target that the second destroys are both judged once it is gone, and the
-        // first takes the kill.
+        // Two slugs that both hit a target that the second destroys may both be judged once it is gone, and the first
+        // takes the kill.
         let kill = !self.killed.contains(ball_id) && (told["kill"] == true || (stayed && hit && gone));
         self.shots += 1;
         self.hits += usize::from(hit);
@@ -1633,8 +1724,7 @@ impl Drill<'_> {
         // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
         let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
         // Where the target was when the slug got there, as the drill saw it, and how far that was from the slug's way.
-        let arrived = shot.at + Duration::from_secs_f64(shot.flight_s);
-        let seen = self.track.place_at(ball_id, arrived);
+        let seen = shot.seen.or_else(|| self.track.place_at(ball_id, shot.arrives()));
         let (muzzle, slug_velocity) = shot.slug_way(self.params.slug_speed_mps);
         let line = normalize(slug_velocity);
         let across = |way: Vec3| line.map_or(norm(way), |line| norm(sub(way, scale(line, dot(way, line)))));
@@ -1647,6 +1737,9 @@ impl Drill<'_> {
         }
         if kill {
             let kind = ship_type_label(&shot.target).unwrap_or_default();
+            let dealt: f64 = self.bursts.iter().filter(|burst| burst.ball_id == *ball_id).flat_map(|burst| &burst.damage).sum();
+            let most = self.destroyed_by.entry(kind.to_owned()).or_default();
+            *most = most.max(dealt);
             if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
                 *left.1 = left.1.saturating_sub(1);
             }
@@ -1683,6 +1776,7 @@ impl Drill<'_> {
             "damage": known.then_some(damage),
             "text": told["text"],
             "kill": known.then_some(kill),
+            "mixed_with": (!shot.mixed_with.is_empty()).then(|| shot.mixed_with.clone()),
             "slugs_left": left,
             "follow_lead": shot.follow_lead,
             "follows": shot.follows,
@@ -1698,9 +1792,8 @@ impl Drill<'_> {
 impl Shot {
     /// Looks at what the shot did and whether its gun is `ready` again. Whether the first is known. A message of a hit
     /// that it takes counts among those `claimed`.
-    async fn follow(&mut self, client: &mut impl GhostClient, ready: bool, claimed: &mut usize) -> bool {
+    async fn follow(&mut self, client: &mut impl GhostClient, claimed: &mut Vec<f64>) -> bool {
         let since_s = self.at.elapsed().as_secs_f64();
-        self.ready_s = ready.then(|| self.ready_s.unwrap_or(since_s));
         if self.outcome.is_some() {
             return true;
         }
@@ -1719,6 +1812,18 @@ impl Shot {
         let (muzzle, velocity, _) =
             predict_coasting_launch(ship, ship_velocity, target, target_velocity, COAST_TAU_S, leaves_s);
         (muzzle, add(scale(self.aim, slug_speed_mps), velocity))
+    }
+
+    /// When the slug is at the target.
+    fn arrives(&self) -> Instant {
+        self.at + Duration::from_secs_f64(self.flight_s)
+    }
+
+    /// Whether a message of a hit could be of this slug as well as of `other`: both go to one target and get there
+    /// within the time that the game takes to tell.
+    fn is_mixed_with(&self, other: &Shot) -> bool {
+        let apart = self.arrives().max(other.arrives()) - self.arrives().min(other.arrives());
+        self.target["ball_id"] == other.target["ball_id"] && apart.as_secs_f64() < TOLD_WITHIN_S
     }
 
     /// Whether the game would have told by now what the slug did.
@@ -2139,16 +2244,24 @@ async fn messages(client: &mut impl GhostClient) -> Option<Vec<Value>> {
     told["messages"].as_array().cloned()
 }
 
-/// What the game has told of the ship's own fire since `after`: the first message of a hit past the `claimed` ones that
-/// shots fired before took, which then counts this one too. The game tells of a hit and of no miss, so a slug that
+/// What the game has told of the ship's own fire since `after`: the first message of a hit that no other shot took, by
+/// the times of those in `claimed`, which then holds this one too. The game tells of a hit and of no miss, so a slug that
 /// missed may take the message of a later slug's hit, which leaves the totals right.
-async fn told_after(client: &mut impl GhostClient, after: Option<f64>, claimed: &mut usize) -> Option<Value> {
+async fn told_after(client: &mut impl GhostClient, after: Option<f64>, claimed: &mut Vec<f64>) -> Option<Value> {
     let after = after?;
     let told = messages(client).await?;
-    let new = told.iter().filter(|message| message["time"].as_f64().is_some_and(|at| at > after));
-    let dealt = new.filter_map(parse_combat_game_message).filter(|told| told["direction"] == "dealt").nth(*claimed)?;
-    *claimed += 1;
+    let mut new = told.iter().filter_map(|message| Some((message["time"].as_f64()?, message)));
+    let (at, dealt) = new.find_map(|(at, message)| {
+        let dealt = parse_combat_game_message(message).filter(|told| told["direction"] == "dealt");
+        dealt.filter(|_| at > after && !claimed.contains(&at)).map(|dealt| (at, dealt))
+    })?;
+    claimed.push(at);
     Some(dealt)
+}
+
+/// The targets of the slugs of `pending` that are on their way, one for each.
+fn on_way(pending: &[Shot]) -> Vec<Value> {
+    pending.iter().filter(|shot| shot.outcome.is_none()).map(|shot| shot.target["ball_id"].clone()).collect()
 }
 
 #[cfg(test)]
@@ -2381,28 +2494,93 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drill_fires_every_online_gun_of_its_name_together_and_counts_all_their_shots_and_hits() {
-        let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
-        game.npcs[0].velocity = [-20.0, 38.0, 0.0];
-        // The second gun cools down after an earlier shot, and the first waits for it.
+    async fn a_drill_fires_each_online_gun_of_its_name_at_its_own_pace_while_the_slugs_of_the_others_fly() {
+        // Two guns that cycle in 3.8 and 4.5 s, as two Railguns did, at a target so far away that the game tells of a
+        // hit some 5.1 s after the order.
+        let mut game = two_guns(&[[39_000.0, 0.0, 0.0]]);
+        (game.npcs[0].hull, game.npcs[0].seen_s, game.order_s) = (100_000.0, Some(-10.0), 0.02);
+        for (gun, cycle_s) in [(&mut game.gun, 3.8), (&mut game.second_gun, 4.5)] {
+            let gun = gun.as_mut().unwrap();
+            (gun.cycle_s, gun.loaded) = (cycle_s, 20);
+        }
+        // The second gun cools down after an earlier shot, and the first does not wait for it.
         game.second_gun.as_mut().unwrap().ready_s = 2.0;
-        let (out, shots) = drill(&mut game, json!({"max_shots": 5}), RunOptions::default()).await;
+        // As many slugs as the capacitor holds without a wait.
+        let (out, shots) = drill(&mut game, json!({"max_shots": 7}), RunOptions::default()).await;
         let out = out.unwrap();
-        assert_eq!((&out["guns"], &out["shots_fired"], &out["hits"]), (&json!(2), &json!(5), &json!(5)), "{out}");
-        assert_eq!(out["damage"], 3.0 * 142.0 + 2.0 * 200.0);
-        // Each shot has the hit of its own gun.
-        let by_gun = shots.iter().map(|shot| (shot["module_id"].as_u64().unwrap(), shot["damage"].as_f64().unwrap()));
-        let (first, second) = ((RAILGUN_ID, 142.0), (SECOND_RAILGUN_ID, 200.0));
-        assert_eq!(by_gun.collect::<Vec<_>>(), [first, second, first, second, first]);
-        // The second order follows the first as soon as the game has taken that.
-        let (first, second) = (fired_s(&game.gun), fired_s(&game.second_gun));
-        let together = |(a, b): (&f64, &f64)| (0.0..=game.order_s + 0.05).contains(&(b - a));
-        assert!(first[0] >= 2.0 && first.iter().zip(&second).all(together), "{first:?} {second:?}");
+        assert_eq!((&out["guns"], &out["shots_fired"], &out["hits"]), (&json!(2), &json!(7), &json!(7)), "{out}");
         assert_eq!(out["bursts"].as_array().unwrap().len(), 1);
-        assert_eq!((&out["bursts"][0]["shots"], &out["bursts"][0]["damage"]), (&json!(5), &json!([142.0, 200.0, 142.0, 200.0, 142.0])));
+        // Each shot has the hit of its own gun.
+        let damage = |shot: &Value| if shot["module_id"] == RAILGUN_ID { 142.0 } else { 200.0 };
+        assert!(shots.iter().all(|shot| shot["damage"] == damage(shot)), "{shots:?}");
+        let (first, second) = (fired_s(&game.gun), fired_s(&game.second_gun));
+        assert!(first[0] < 2.0 && second[0] >= 2.0, "{first:?} {second:?}");
+        // From its second cycle on each gun fires soon after it can, long before the game tells what its last slug did.
+        for (fired, cycle_s) in [(&first, 3.8), (&second, 4.5)] {
+            let gaps: Vec<f64> = fired.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert!(gaps[1..].iter().all(|gap| (cycle_s..cycle_s + 0.3).contains(gap)), "{gaps:?}");
+        }
         for gun in [&game.gun, &game.second_gun] {
             assert!(gun.as_ref().unwrap().offline_s.is_finite());
         }
+        // Slugs that get there within 1.5 s of each other say that their hits cannot be told apart.
+        let fired_ms = |shot: &Value| shot["fired_ms"].as_u64().unwrap();
+        let mixed = |shot: &Value, other: &Value| {
+            shot["mixed_with"].as_array().is_some_and(|mixed| mixed.contains(&json!(fired_ms(other))))
+        };
+        let mut pairs = 0;
+        for (i, shot) in shots.iter().enumerate() {
+            for other in &shots[i + 1..] {
+                let apart_ms = fired_ms(shot).abs_diff(fired_ms(other));
+                assert!(apart_ms > 1_000 || (mixed(shot, other) && mixed(other, shot)), "{shot} {other}");
+                assert!(apart_ms < 2_000 || !(mixed(shot, other) || mixed(other, shot)), "{shot} {other}");
+                pairs += usize::from(apart_ms < 1_000);
+            }
+        }
+        assert!(pairs > 0, "{shots:?}");
+    }
+
+    /// Three Frail Mycenas that three slugs destroy, at which two guns fire about every 2 s while a slug takes some 4 s
+    /// to tell what it did.
+    fn three_to_destroy() -> LeapGame {
+        let mut game = two_guns(&[[29_000.0, 0.0, 0.0], [0.0, 30_000.0, 0.0], [0.0, 0.0, 31_000.0]]);
+        let second = game.second_gun.as_mut().unwrap();
+        (second.damage, second.ready_s) = (142.0, 2.0);
+        for npc in &mut game.npcs {
+            (npc.hull, npc.seen_s) = (300.0, Some(-10.0));
+        }
+        game
+    }
+
+    /// How many of `shots` went to `id`.
+    fn shots_at(shots: &[Value], id: &str) -> usize {
+        shots.iter().filter(|shot| shot["target_ball_id"] == id).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_turns_to_the_next_target_once_the_slugs_on_their_way_should_destroy_this_one() {
+        let mut game = three_to_destroy();
+        let (out, shots) = drill(&mut game, json!({"max_shots": 20, "max_kills": 3}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["kills"], &out["ended"]), (&json!(3), &json!("enough targets destroyed")), "{out}");
+        // The first kill shows what destroys one of the kind, and no slug more goes to the others.
+        assert_eq!((shots_at(&shots, "npc-2"), shots_at(&shots, "npc-3")), (3, 3), "{shots:?}");
+        // The first slug to the third left while the slug that destroyed the second was on its way.
+        let mut second = shots.iter().filter(|shot| shot["target_ball_id"] == "npc-2");
+        let killer = second.find(|shot| shot["kill"] == true).unwrap();
+        let arrived_ms = killer["fired_ms"].as_f64().unwrap() + killer["lead_s"].as_f64().unwrap() * 1_000.0;
+        let third = shots.iter().find(|shot| shot["target_ball_id"] == "npc-3").unwrap();
+        assert!(third["fired_ms"].as_f64().unwrap() < arrived_ms, "{third} {killer}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_at_no_further_target_where_the_slugs_on_their_way_should_make_the_last_kill_that_it_wants() {
+        let mut game = three_to_destroy();
+        let fields = json!({"max_shots": 20, "kills_wanted": {"Frail Mycena": 2}});
+        let (out, shots) = drill(&mut game, fields, RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["kills"], &out["ended"]), (&json!(2), &json!("enough targets destroyed")), "{out}");
+        assert_eq!((shots_at(&shots, "npc-2"), shots_at(&shots, "npc-3")), (3, 0), "{shots:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2695,7 +2873,7 @@ mod tests {
         assert!(shots.is_empty(), "{shots:?}");
         assert_eq!(decisions(&log, "drill_goes_round").len(), 3);
         let refused = decisions(&log, "drill_cannot_go_round");
-        assert_eq!(refused[0]["why"], "it went round 3 times since its last volley");
+        assert_eq!(refused[0]["why"], "it went round 3 times since its last slug");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2940,8 +3118,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drill_loots_the_kill_of_its_last_volley_which_its_last_look_still_listed_as_a_target() {
-        // One gun fires two volleys of a slug, two guns one volley of two, and the last slug destroys the target.
+    async fn a_drill_loots_the_kill_of_its_last_slug_which_its_last_look_still_listed_as_a_target() {
+        // One gun or two fire two slugs, and the last destroys the target.
         for game in [range(&[[0.0, 14_000.0, 0.0]]), two_guns(&[[0.0, 14_000.0, 0.0]])] {
             let mut game = game;
             game.npcs[0].hull = 250.0;
@@ -2984,7 +3162,10 @@ mod tests {
                 (npc.hull, npc.seen_s) = (250.0, Some(-10.0));
             }
             let types = json!(["Ostler", "Frail Mycena"]);
-            let mut fields = json!({"types": types, "kills_wanted": {"Frail Mycena": 1}, "loot_kills": true, "hop_trigger_m": 9_000.0});
+            // The first kill of each kind may take a slug more, which leaves before the drill knows what destroys one.
+            let mut fields = json!({
+                "types": types, "kills_wanted": {"Frail Mycena": 1}, "loot_kills": true, "hop_trigger_m": 9_000.0, "max_shots": 8
+            });
             if let Some(most) = max_kills {
                 fields["max_kills"] = json!(most);
             }
@@ -3238,7 +3419,7 @@ mod tests {
         let charged_s = (SHOT_MIN_CAP_MJ - 50.0) / 2.0;
         let first_s = low.gun.as_ref().unwrap().shots[0].0;
         assert!(first_s >= charged_s, "first shot at {first_s:.1} s, before {charged_s:.1} s");
-        // With two guns, each slug waits until the capacitor holds it and the Leap, also the second of a volley.
+        // With two guns, each slug waits until the capacitor holds it and the Leap.
         let mut two = two_guns(&[[0.0, 14_000.0, 0.0]]);
         two.capacitor_mj = 50.0;
         let (out, _) = drill(&mut two, json!({}), RunOptions::default()).await;
@@ -3358,7 +3539,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drill_leaps_across_the_line_before_each_volley_to_the_speed_that_it_names_and_back_the_other_way() {
+    async fn a_drill_leaps_across_the_line_before_each_slug_to_the_speed_that_it_names_and_back_the_other_way() {
         let mut game = range(&[[20_000.0, 0.0, 0.0]]);
         let fields = json!({"max_shots": 6, "cross_mps": 1_250.0, "max_ship_mps": 1_500.0, "alternate_follow_lead": true});
         let (out, shots) = held(drill(&mut game, fields, RunOptions::default())).await;
@@ -3413,7 +3594,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drill_that_alternates_its_aim_turns_it_for_every_second_volley_and_says_which_in_each_shot() {
+    async fn a_drill_that_alternates_its_aim_turns_it_for_every_second_slug_and_says_which_in_each_shot() {
         for follow_lead in [false, true] {
             let mut game = range(&[[14_000.0, 3_000.0, 0.0]]);
             let fields = json!({"max_shots": 4, "follow_lead": follow_lead, "alternate_follow_lead": true});
@@ -3422,18 +3603,18 @@ mod tests {
             let turned = |at_s: f64| gun.aims.iter().any(|(aimed_s, _)| *aimed_s > at_s && *aimed_s < at_s + 0.5);
             let told: Vec<_> = shots.iter().map(|shot| (shot["follow_lead"].clone(), shot["follows"].is_object())).collect();
             let did: Vec<_> = gun.shots.iter().map(|(at_s, ..)| turned(*at_s)).collect();
-            let wanted: Vec<bool> = (0..4).map(|volley| (volley % 2 == 1) != follow_lead).collect();
+            let wanted: Vec<bool> = (0..4).map(|slug| (slug % 2 == 1) != follow_lead).collect();
             assert_eq!(told, wanted.iter().map(|turns| (json!(turns), *turns)).collect::<Vec<_>>(), "{out:?}");
             assert_eq!(did, wanted, "{:?}", gun.aims);
         }
-        // Of two guns, the second fires by the look of the first in a volley whose aim stays, and by a new one after
-        // the first has turned its aim in the next, which sees the target farther on.
+        // Of two guns, each slug takes the other aim than the one before, by a look of its own, which sees the target
+        // farther on.
         let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
         game.npcs[0].velocity = [-20.0, 38.0, 0.0];
         let (out, shots) = drill(&mut game, json!({"max_shots": 4, "alternate_follow_lead": true}), RunOptions::default()).await;
         let seen: Vec<_> = shots.iter().map(|shot| (shot["follow_lead"].clone(), shot["range_m"].as_f64())).collect();
-        assert_eq!(seen.iter().map(|seen| &seen.0).collect::<Vec<_>>(), [false, false, true, true].map(|turns| json!(turns)).each_ref());
-        assert!(seen[0].1 == seen[1].1 && seen[2].1 != seen[3].1, "{out:?}");
+        assert_eq!(seen.iter().map(|seen| &seen.0).collect::<Vec<_>>(), [false, true, false, true].map(|turns| json!(turns)).each_ref());
+        assert!(seen.windows(2).all(|pair| pair[0].1 != pair[1].1), "{out:?}");
     }
 
     /// One slug of a drill at a Mycena 4 km away, from a ship that flies across the line to it at 1 km/s under thrust
@@ -3571,10 +3752,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drill_that_alternates_its_launch_time_aims_by_each_for_two_volleys_in_turn_and_says_which_in_each_shot() {
-        // Both guns of a volley aim by the same time, in the first three volleys, before either loads.
-        let one_gun = (range as fn(&[Vec3]) -> LeapGame, 6, vec![0.05, 0.05, 0.5, 0.5, 0.05, 0.05]);
-        for (game, shots, times) in [one_gun, (two_guns, 6, vec![0.05, 0.05, 0.05, 0.05, 0.5, 0.5])] {
+    async fn a_drill_that_alternates_its_launch_time_aims_by_each_for_two_slugs_in_turn_and_says_which_in_each_shot() {
+        // With one gun or two, each two slugs in turn aim by one time.
+        let times = vec![0.05, 0.05, 0.5, 0.5, 0.05, 0.05];
+        let one_gun = (range as fn(&[Vec3]) -> LeapGame, 6, times.clone());
+        for (game, shots, times) in [one_gun, (two_guns, 6, times)] {
             let mut game = game(&[[0.0, 14_000.0, 0.0]]);
             game.npcs[0].hull = 10_000.0;
             let fields = json!({"max_shots": shots, "alternate_launch_s": 0.5});
@@ -3586,7 +3768,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_drill_that_alternates_its_launch_time_fires_only_where_its_slug_would_pass_near_no_player_by_either() {
-        // Until 8 s, a friend's ship stands 8 km out on the way that the slug of the first volley, aimed for leaving
+        // Until 8 s, a friend's ship stands 8 km out on the way that the first slug, aimed for leaving
         // 0.05 s after the order, would take by the drill's lead if it left 1.5 s after, and far behind the ship after.
         let on_the_late_way: Change = |game| {
             let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
