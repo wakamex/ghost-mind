@@ -1208,7 +1208,7 @@ enum DaemonCommand {
         /// Timeout in milliseconds for each `--detour-hook` query (default 1500 ms).
         #[arg(long = "detour-hook-timeout-ms", default_value_t = 1500)]
         detour_hook_timeout_ms: u64,
-        /// Stop the client from drawing the game world after each connection to it, which saves one or two processor
+        /// Stop the client from drawing the game world, once each time it has started, which saves one or two processor
         /// cores where only programs play. Needs the `ui` scope; a refusal is only logged.
         #[arg(long = "render-off")]
         render_off: bool,
@@ -4883,6 +4883,7 @@ async fn cmd_daemon_run(
                     log: sink.clone(),
                     detour_hook: cfg.detour_hook.clone(),
                     messenger: messenger(),
+                    instance_id: flown.instance_id.clone(),
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;

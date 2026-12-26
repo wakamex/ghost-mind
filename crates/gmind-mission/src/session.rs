@@ -321,6 +321,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             options.wreck_table = daemon.atlas_path.as_deref().map(wreck_table_beside);
         }
         let tick_interval = daemon.map_or(options.poll_interval.min(RUN_TICK), |daemon| daemon.tick_interval);
+        // Until it starts again, a picture that somebody turns on is theirs.
+        let has_stopped_drawing = options.instance_id.is_some() && state.stopped_drawing == options.instance_id;
         let mut session = Self {
             client,
             daemon,
@@ -354,7 +356,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             sheet_tracker: CharacterSheetTracker::default(),
             sheet_seen: None,
             overview_tick: 0,
-            stops_drawing: daemon.is_some_and(|daemon| daemon.render_off),
+            stops_drawing: daemon.is_some_and(|daemon| daemon.render_off) && !has_stopped_drawing,
             ship: Aboard::default(),
             spars_with: None,
             was_powered: true,
@@ -700,8 +702,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return Ok(None);
         }
         // The client takes no such order before the ship has loaded.
-        if std::mem::take(&mut self.stops_drawing) {
-            Box::pin(stop_drawing(self.client)).await;
+        if std::mem::take(&mut self.stops_drawing) && Box::pin(stop_drawing(self.client)).await {
+            self.state.stopped_drawing.clone_from(&self.options.instance_id);
+            self.save();
         }
         self.look_for_the_log(&snap).await;
 
@@ -2170,11 +2173,12 @@ impl LeapUnderWay {
     }
 }
 
-/// Stops the client from drawing the game world, which it does again each time it starts. The log has a refusal, and
-/// the ship can be flown either way.
-async fn stop_drawing(client: &mut impl GhostClient) {
-    if client.call("get_render_off", json!({})).await.is_ok_and(|reply| reply["render_off"] == false) {
-        let _ = client.call("set_render_off", json!({"on": true})).await;
+/// Stops the client from drawing the game world, which it does again each time it starts, and returns whether it has. The
+/// log has a refusal, and the ship can be flown either way.
+async fn stop_drawing(client: &mut impl GhostClient) -> bool {
+    match client.call("get_render_off", json!({})).await {
+        Ok(reply) if reply["render_off"] == false => client.call("set_render_off", json!({"on": true})).await.is_ok(),
+        told => told.is_ok(),
     }
 }
 

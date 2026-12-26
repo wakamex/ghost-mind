@@ -841,8 +841,13 @@ impl FakeGame {
 
     /// The daemon, once it flies.
     async fn flying_daemon(&self) -> Running {
+        self.flying_daemon_with(&[]).await
+    }
+
+    async fn flying_daemon_with(&self, options: &[&str]) -> Running {
+        self.control.lock().unwrap().flies = false;
         let mut daemon = self.gmind();
-        daemon.args(["daemon", "run"]);
+        daemon.args(["daemon", "run"]).args(options);
         for file in ["stack", "control", "status", "atlas", "overlay"] {
             daemon.arg(format!("--{file}")).arg(self.home.join(file));
         }
@@ -850,7 +855,7 @@ impl FakeGame {
         std::fs::write(self.home.join("stack"), stack).unwrap();
         let daemon = Running(daemon.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(25);
-        while Instant::now() < deadline && !self.flies_under_one_lease() {
+        while Instant::now() < deadline && !self.control.lock().unwrap().flies {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         daemon
@@ -1002,6 +1007,25 @@ async fn the_game_draws_its_world_for_a_while_and_then_stops_again_also_beside_a
     assert_eq!((draws.success(), drawing()), (true, (true, switches + 1)));
     assert!(game.flies_under_one_lease());
     drop(daemon);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_starts_again_leaves_a_picture_on_that_somebody_has_turned_on() {
+    let game = FakeGame::start(ControlLoss::Never, "picture");
+    for (run, looks_after_it) in [("first.ndjson", true), ("second.ndjson", false)] {
+        let path = game.home.join(run);
+        let daemon = game.flying_daemon_with(&["--render-off", "--log", path.to_str().unwrap()]).await;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut log = String::new();
+        while Instant::now() < deadline && !log.contains("fly_to") {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            log = std::fs::read_to_string(&path).unwrap_or_default();
+        }
+        drop(daemon);
+        assert!(log.contains("fly_to"), "it flew: {log}");
+        assert_eq!(log.contains("render_off"), looks_after_it, "{run}: {log}");
+        assert_eq!(std::mem::take(&mut game.control.lock().unwrap().render_off), looks_after_it, "{run}");
+    }
 }
 
 #[cfg(feature = "comms")]

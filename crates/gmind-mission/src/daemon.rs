@@ -1931,7 +1931,7 @@ pub struct DaemonConfig {
     pub duel_policy_path: Option<PathBuf>,
     pub hooks: Vec<PluginHook>,
     pub detour_hook: Option<WaypointDetourHook>,
-    /// Stop the client from drawing the game world after each connection to it.
+    /// Stop the client from drawing the game world, once each time it has started.
     pub render_off: bool,
     pub tick_interval: Duration,
     /// Optional cap on total idle/active ticks (0 = run indefinitely until `--stop`).

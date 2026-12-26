@@ -134,6 +134,8 @@ pub struct RunOptions {
     pub fight_track: Arc<FightTrack>,
     /// When the ship switched its gun on for a fight that may come, shared in the same way.
     pub gun_power: Arc<GunPower>,
+    /// Which running game client this is, by the id in its registry entry. One that starts again gets another.
+    pub instance_id: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -170,6 +172,7 @@ impl Default for RunOptions {
             progress: Arc::default(),
             fight_track: Arc::default(),
             gun_power: Arc::default(),
+            instance_id: None,
         }
     }
 }

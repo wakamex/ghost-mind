@@ -1403,6 +1403,9 @@ pub struct ArbiterState {
     pub next_rounds: BTreeMap<String, NextRound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wreck_clock: Option<WreckClock>,
+    /// The [game client](RunOptions::instance_id) that was last stopped from drawing the game world.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_drawing: Option<String>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -1419,6 +1422,7 @@ impl Default for ArbiterState {
             recent_escape_points: Vec::new(),
             next_rounds: BTreeMap::new(),
             wreck_clock: None,
+            stopped_drawing: None,
             updated_ms: now_ms(),
             file: None,
         }

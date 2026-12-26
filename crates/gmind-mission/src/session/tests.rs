@@ -1688,6 +1688,7 @@ async fn watch_session_from(
     let options = RunOptions {
         allow_raw_call: true,
         log: Some(sink.clone()),
+        instance_id: std::fs::read_to_string(dir.join("client")).ok(),
         ..RunOptions::by(overlay)
     };
     let (looked_dead, ended) = game
@@ -5443,6 +5444,29 @@ async fn the_daemon_stops_a_client_from_drawing_as_soon_as_the_ship_has_loaded()
         assert_eq!(game.calls.contains_key("get_render_off"), !before.is_empty());
         assert_eq!(named(&log, "mission_done").len(), 1, "{before}: {log:#?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_that_somebody_turns_on_stays_on_until_the_client_starts_again() {
+    let dir = temp_dir("picture");
+    put_on_stack(&dir, "[]");
+    let (mut game, _) = game_at_rest();
+    // The client, whether it draws when the daemon starts beside it and afterwards, and all orders so far.
+    for (client, before, after, orders) in [
+        ("client-1", "on", "off", 1),
+        ("client-1", "on", "on", 1),
+        ("client-2", "always", "always", 2),
+        ("client-2", "on", "off", 3),
+        ("client-3", "off", "off", 3),
+        ("client-3", "on", "on", 3),
+    ] {
+        std::fs::write(dir.join("client"), client).unwrap();
+        game.drawing = before;
+        Box::pin(watch_session(&mut game, &dir, 3, None)).await.unwrap();
+        let found = (game.drawing, game.calls.get("set_render_off").map_or(0, |n| *n));
+        assert_eq!(found, (after, orders), "{client}, which was {before}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(start_paused = true)]
