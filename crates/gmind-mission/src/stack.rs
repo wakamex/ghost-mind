@@ -302,6 +302,7 @@ pub struct StackProgress {
 }
 
 /// What the daemon last saved of its work.
+#[derive(Default)]
 pub struct SavedWork {
     state: ArbiterState,
     solar_system_id: Option<u64>,

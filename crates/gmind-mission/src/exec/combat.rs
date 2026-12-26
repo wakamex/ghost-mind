@@ -17,6 +17,7 @@ use crate::exec::weave::perpendicular;
 use crate::friends::Friends;
 use crate::resolve::{ResolvedModule, parse_vec3, place_told, resolve_ability, resolve_modules};
 use crate::runner::{RunOptions, on_heap};
+use crate::stack::{SavedWork, StackFileEntry, StackedState, load_stack_file};
 use crate::raid::Raid;
 use crate::safety::{
     NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, read_safety_snapshot,
@@ -544,6 +545,10 @@ struct Drill<'a> {
     round_way: Option<Vec3>,
     /// The target of the last slugs that should have met it and brought no hit, and how many in a row.
     unmet: Option<(Value, usize)>,
+    /// The missions on the daemon's stack when the drill began.
+    stacked: Vec<String>,
+    /// A mission that needs the ship and was put on the stack since then, for which the drill ends.
+    yields_to: Option<String>,
     /// The ships of the kinds to shoot at that the game lists, nearest first, also those of which no kill is wanted.
     raiders: Vec<Value>,
     /// Ball ids of the targets to which the drill tried to move up since it last destroyed one or stopped short.
@@ -640,6 +645,8 @@ pub async fn execute_kite_drill(
         rounds: 0,
         round_way: None,
         unmet: None,
+        stacked: stacked_ids(ctx.options),
+        yields_to: None,
         raiders: Vec::new(),
         tried_moving_up: Vec::new(),
         moved_up_from_m: None,
@@ -742,6 +749,9 @@ impl Drill<'_> {
         loop {
             if let Some(why) = self.settle(client, pending, ctx).await? {
                 return Ok(format!("the {weapon} stays \"{why}\""));
+            }
+            if let Some(id) = self.yields_to.take() {
+                return Ok(format!("mission \"{id}\" was put on the stack"));
             }
             if self.misfires.len() >= MISFIRES {
                 return Ok(format!("the {weapon} does not fire: {}", self.misfires.join("; ")));
@@ -870,6 +880,9 @@ impl Drill<'_> {
             if looked.is_none_or(|at| at.elapsed() >= LOOK) {
                 self.look(client, ctx).await?;
                 looked = Some(Instant::now());
+                if self.yields_to.is_some() {
+                    return Ok(None);
+                }
             }
             let held_up = self.held_up(client).await;
             switching.resize(self.weapons.len(), false);
@@ -1000,6 +1013,10 @@ impl Drill<'_> {
             let _ = client.call("stop", json!({})).await;
             bail!("kite_drill stopped cleanly: {reason}");
         }
+        if let Some(id) = self.newly_stacked(options) {
+            self.yields_to = Some(id);
+            return Ok(());
+        }
         // Its targets may attack the ship, so what is told of that calls for no escape after the drill. The target of a
         // spar does not, so then it is left to the loop.
         if let Some(signals) = options.signals.as_ref().filter(|_| self.params.spar.is_none()) {
@@ -1123,6 +1140,17 @@ impl Drill<'_> {
                 self.block(ship["ball_id"].clone(), what, ctx);
             }
         }
+    }
+
+    /// A mission that needs the ship and was put on the stack since the drill began. A drill fires for as long as
+    /// nothing else is asked of the ship, and a mission that only works the machines goes on beside it.
+    fn newly_stacked(&self, options: &RunOptions) -> Option<String> {
+        let path = options.stack_file.as_deref()?;
+        let stack = load_stack_file(path).ok()?;
+        let saved = SavedWork::default();
+        let flies = |entry: &StackFileEntry| saved.progress(path, entry).is_ok_and(|now| now.state == StackedState::Flies);
+        let is_new = |entry: &&StackFileEntry| !self.stacked.contains(&entry.id) && flies(entry);
+        stack.missions.iter().find(is_new).map(|entry| entry.id.clone())
     }
 
     /// Leaps round the nearest target to which the line is blocked, to where the ship stands as far from it and
@@ -2181,6 +2209,12 @@ async fn fire_back(
     Ok(shot)
 }
 
+/// The ids of the missions on the daemon's stack, when there is one.
+fn stacked_ids(options: &RunOptions) -> Vec<String> {
+    let stack = options.stack_file.as_deref().and_then(|path| load_stack_file(path).ok());
+    stack.map(|stack| stack.missions.into_iter().map(|entry| entry.id).collect()).unwrap_or_default()
+}
+
 /// Where the ship or other object that the game lists as `object` is, as seen from `here`.
 async fn place_in_view(client: &mut impl GhostClient, object: &Value, here: Vec3) -> Option<Vec3> {
     let way = client.call("get_direction", json!({"ball_id": object["ball_id"]})).await.ok()?;
@@ -2998,6 +3032,38 @@ mod tests {
         assert_eq!(decisions(&log, "drill_goes_round").len(), 3);
         let refused = decisions(&log, "drill_cannot_go_round");
         assert_eq!(refused[0]["why"], "it went round 3 times since a slug last hit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_ends_at_its_next_look_once_another_mission_that_needs_the_ship_is_put_on_the_stack() {
+        use crate::mission::declared;
+        use crate::stack::{StackFile, save_stack_file};
+        let dir = tempfile::tempdir().unwrap();
+        let stack = dir.path().join("stack.toml");
+        let missions = [
+            ("drill", r#"{"do": "kite_drill"}"#),
+            ("print", r#"{"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 2}"#),
+            ("next", r#"{"do": "travel", "point": [20000, 0, 0]}"#),
+        ];
+        for (id, step) in missions {
+            std::fs::write(dir.path().join(format!("{id}.json")), declared(&format!("[{step}]"))).unwrap();
+        }
+        let entry = |id: &str| StackFileEntry { id: id.into(), priority: 1, path: format!("{id}.json"), params: BTreeMap::new() };
+        let save = |ids: &[&str]| save_stack_file(&stack, &StackFile { format: 1, missions: ids.iter().map(|id| entry(id)).collect() });
+        save(&["drill"]).unwrap();
+        let options = RunOptions { stack_file: Some(stack.clone()), active_goal_id: Some("drill".into()), ..RunOptions::default() };
+        // A mission that only works the machines comes at 20 s, and one that flies at 40 s.
+        let stacks = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            save(&["drill", "print"]).unwrap();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            save(&["drill", "print", "next"]).unwrap();
+        };
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        let ((out, _), ()) = tokio::join!(drill(&mut game, json!({"max_shots": 40}), options), stacks);
+        assert_eq!(out.unwrap()["ended"], "mission \"next\" was put on the stack");
+        let fired_s: Vec<f64> = game.gun.unwrap().shots.iter().map(|shot| shot.0).collect();
+        assert!(fired_s.iter().any(|at_s| *at_s > 30.0) && fired_s.iter().all(|at_s| *at_s < 41.5), "{fired_s:?}");
     }
 
     #[tokio::test(start_paused = true)]
