@@ -21,9 +21,9 @@ use std::f64::consts::PI;
 /// The game world's vertical axis.
 pub(crate) const UP: Vec3 = [0.0, 1.0, 0.0];
 /// How many times as strong the drag of a ship is across its nose as along it, in the coasts after 8 short Leaps (2026-12-26).
-const DRAG_ASIDE: f64 = 1.5;
+pub const DRAG_ASIDE: f64 = 1.5;
 /// The share of the top turn rate that is left during a Leap.
-const LEAP_TURNS: f64 = 0.1;
+pub const LEAP_TURNS: f64 = 0.1;
 /// The parts of a second in which [`Flyer::flies`] works.
 const PART_S: f64 = 0.02;
 /// The keys bring the nose onto a heading over so many orders. In one, a Leap that starts next would carry it past.

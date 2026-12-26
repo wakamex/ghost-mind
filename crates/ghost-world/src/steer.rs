@@ -93,6 +93,10 @@ pub struct SteerOrder {
     pub engines: bool,
     /// Where a strafe pushes the ship, as a share of the push of its engines at full, as [`crate::flight::Held`] takes it.
     pub strafe: Vec3,
+    /// Whether the ship simply goes at the other one: with its heading on the line between them, or at a `close to` that
+    /// is near enough, where it has no heading. A pilot flies that by the game's approach, which keeps the nose on the
+    /// other ship as the line turns, without a new order.
+    pub goes_at: bool,
 }
 
 impl Steer {
@@ -161,10 +165,13 @@ impl Dodges {
         // how near they come before that while the other one keeps its course.
         let (mine, theirs, course) = (dot(look.velocity, line), dot(look.target_velocity, line), dot(look.target_course, line));
         let rests_m = distance_m - mine * tau_s + theirs * look.target_tau_s + course * TURNS_ROUND_S;
-        let coasts = |tau_s: f64, after_s: f64| tau_s * (1.0 - (-after_s / tau_s).exp());
-        let nears_m = |t: f64| distance_m - mine * coasts(tau_s, t) + course * t + (theirs - course) * coasts(look.target_tau_s, t);
+        let nears_m = || {
+            let (coasts, theirs_coasts) = (coasts(tau_s), coasts(look.target_tau_s));
+            let near = |i: usize| distance_m - mine * coasts[i] + course * AHEAD_S[i] + (theirs - course) * theirs_coasts[i];
+            (0..AHEAD_S.len()).map(near).fold(rests_m, f64::min)
+        };
         let over_m = match order.go {
-            Go::Close(to) => (AHEAD_S.into_iter().map(nears_m).fold(rests_m, f64::min) - to.plus).max(0.0),
+            Go::Close(to) => (nears_m() - to.plus).max(0.0),
             Go::Open(to) => (rests_m - to.plus).min(0.0),
             Go::Keep(to) | Go::Cast(to) => rests_m - to.plus,
             Go::Leave => -GONE_M,
@@ -204,7 +211,7 @@ impl Dodges {
             let along = self.jumps_away && norm(theirs) > GOES_ACROSS_MPS && dot(to, theirs) > 0.0;
             Some(aside(line, if along { scale(theirs, -1.0 / norm(theirs)) } else { to }, over_m))
         } else if far || over_m.abs() > NEAR_ENOUGH_M {
-            (wants.leap, wants.engines) = (far, true);
+            (wants.leap, wants.engines, wants.goes_at) = (far, true, over_m > 0.0 && weave.is_none());
             let off = self.way * weave.unwrap_or(0.0);
             Some(turned(line, side, if over_m > 0.0 { off } else { PI + off }))
         } else if let Some(by) = weave {
@@ -212,7 +219,9 @@ impl Dodges {
             wants.engines = true;
             Some(turned(line, side, FRAC_PI_2 - if self.way < 0.0 { by } else { 0.0 }))
         } else {
-            // One that keeps away waits with its nose turned away, as its guns turn by themselves.
+            // One that keeps away waits with its nose turned away, as its guns turn by themselves, and one that has closed in
+            // stays there.
+            wants.goes_at = matches!(order.go, Go::Close(_));
             matches!(order.go, Go::Keep(_) | Go::Open(_)).then(|| scale(line, -1.0))
         };
         if how == Some(How::Strafe) {
@@ -227,6 +236,13 @@ impl Dodges {
     pub(crate) fn rolls(&mut self) -> f64 {
         rolls(&mut self.dice)
     }
+}
+
+/// How far a ship coasts by each of [`AHEAD_S`], for each m/s that it has. They are whole quarters of a second, and powers
+/// cost much less than exponentials.
+fn coasts(tau_s: f64) -> [f64; AHEAD_S.len()] {
+    let keeps = (-0.25 / tau_s).exp();
+    AHEAD_S.map(|t| tau_s * (1.0 - keeps.powi((4.0 * t).round() as i32)))
 }
 
 /// `line` turned by `angle` towards `side`, which is square to it.
@@ -394,6 +410,34 @@ pub(crate) mod tests {
         // Nothing else strafes.
         let weaves = order("keep 10 km, weave 20 degrees every 2 s");
         assert_eq!(dodges.steer(0.0, LOOK_S, [7_000.0, 4.6], true, &weaves, &LOOK).strafe, [0.0; 3]);
+    }
+
+    #[test]
+    fn a_ship_coasts_by_the_times_ahead_as_far_as_its_speed_falls_off() {
+        assert!(AHEAD_S.iter().all(|t| (4.0 * t).fract() == 0.0), "{AHEAD_S:?}");
+        for tau_s in [0.5, 4.6, 30.0] {
+            let exact = AHEAD_S.map(|t| tau_s * (1.0 - (-t / tau_s).exp()));
+            assert!(coasts(tau_s).iter().zip(exact).all(|(by_powers, exact)| (by_powers - exact).abs() < 1e-9), "{tau_s}");
+        }
+    }
+
+    #[test]
+    fn the_order_tells_when_the_ship_goes_at_the_other_one_without_new_orders() {
+        let goes_at = |text: &str, distance_m: f64| {
+            let look = SteerLook { to_target: [distance_m, 0.0, 0.0], ..LOOK };
+            let wants = Dodges::new(1.0, 3, true).steer(0.0, LOOK_S, [7_000.0, 4.6], false, &order(text), &look);
+            (wants.goes_at, wants.heading.map(|heading| heading.map(f64::round)))
+        };
+        // Along the line, and at a `close to` that has come near enough, where it has no heading.
+        assert_eq!(goes_at("close to 3 km", 20_000.0), (true, Some([1.0, 0.0, 0.0])));
+        assert_eq!(goes_at("keep 10 km", 20_000.0), (true, Some([1.0, 0.0, 0.0])));
+        assert_eq!(goes_at("close to 3 km", 3_000.0), (true, None));
+        // Off the line, away from it or standing.
+        assert!(!goes_at("close to 3 km, weave 20 degrees every 3 s", 20_000.0).0);
+        assert!(!goes_at("open to 30 km", 10_000.0).0);
+        assert!(!goes_at("keep 10 km", 10_000.0).0);
+        assert!(!goes_at("hold", 10_000.0).0);
+        assert!(!goes_at("close to 3 km, weave 20 degrees every 3 s", 3_000.0).0);
     }
 
     #[test]
