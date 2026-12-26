@@ -2,3 +2,6 @@
 *.token
 .env
 .DS_Store
+GEMINI.md
+CLAUDE.local.md
+AGENTS.override.md
