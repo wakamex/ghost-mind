@@ -436,6 +436,8 @@ pub(crate) struct LeapGame {
     pub stack_kg: f64,
     /// What the game's own steering left on the pitch axis.
     pub pitch: f64,
+    /// The yaw key held: 1 turns the nose left, -1 right.
+    pub yaw: f64,
     /// Time an order takes to reach the ship.
     pub order_s: f64,
     /// How long a Leap is on until the ship's state shows its speed limit. The live ship showed it at the first look, mostly
@@ -811,6 +813,7 @@ impl LeapGame {
             hold_kg: 0.0,
             stack_kg: f64::INFINITY,
             pitch: 0.0,
+            yaw: 0.0,
             order_s: 0.25,
             limit_shown_s: 0.35,
             wrecks: Vec::new(),
@@ -1369,6 +1372,12 @@ impl LeapGame {
         }
     }
 
+    /// Where the held yaw key turns the nose: square to it, to the left for 1.
+    fn yawed_to(&self) -> Vec3 {
+        let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+        scale(right, -self.yaw)
+    }
+
     /// Turns the nose toward `line`.
     fn steer(&mut self, line: Vec3) {
         let off = dot(self.nose, line).clamp(-1.0, 1.0).acos();
@@ -1400,7 +1409,7 @@ impl LeapGame {
             self.time_s += STEP_S;
             let mut push = [0.0; 3];
             if self.leaping() {
-                self.steer(self.steered_to);
+                self.steer(if self.yaw == 0.0 { self.steered_to } else { self.yawed_to() });
                 push = scale(self.nose, self.leap_mps);
                 self.capacitor_mj -= 2.0 * STEP_S;
                 if self.capacitor_mj <= 0.0 {
@@ -1431,6 +1440,9 @@ impl LeapGame {
                     push = scale(self.nose, self.cruise_mps);
                 }
             } else if self.guided.is_none() {
+                if self.yaw != 0.0 {
+                    self.steer(self.yawed_to());
+                }
                 push = scale(self.nose, self.throttle * self.cruise_mps);
             }
             if !self.leaping() {
@@ -1737,8 +1749,12 @@ impl LeapGame {
                 json!({"issued": true, "fraction": self.throttle})
             }
             "set_flight_input" => {
-                self.pitch = at("pitch");
-                json!({"pitch": self.pitch})
+                (self.pitch, self.yaw) = (at("pitch"), at("yaw"));
+                // A key let go stops the turn that it held.
+                if self.yaw == 0.0 {
+                    self.spin = [0.0; 3];
+                }
+                json!({"pitch": self.pitch, "yaw": self.yaw})
             }
             // A plotted cast keeps the Leap from engaging, without a word.
             "activate_module" if self.plotted.is_some() => json!({"issued": true}),
@@ -1944,6 +1960,7 @@ impl LeapGame {
             "get_flight_input" => json!({
                 "throttle": self.commanded_throttle(),
                 "forward": self.nose,
+                "up": cross(normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]), self.nose),
                 "velocity": self.velocity,
                 "suppressed": self.taken(),
                 "guided": self.flight()

@@ -552,10 +552,10 @@ pub enum Step {
         slug_speed_mps: Option<f64>,
     },
     /// Flies short Leaps where the ship is, to measure them: `repeats` bursts of each length of `bursts_s` at each of
-    /// `throttles`, each from rest. For each the ship turns its nose a quarter round, to the side that points back to
-    /// where the step began, sets the throttle and engages the Leap while the nose still turns, lets go as long after
-    /// the game answered as the burst lasts, and reads its flight input as often as the game allows until 3 s after the
-    /// release. Each burst goes to the log as a `leap_burst` decision with the times of the orders and readings. No
+    /// `throttles`, each from rest. For each the ship sets the throttle, holds the yaw key to turn its nose to the side
+    /// that points back to where the step began, engages the Leap while the nose turns, lets go as long after the game
+    /// answered as the burst lasts, and reads its flight input as often as the game allows until 3 s after the release,
+    /// when it lets the key go. Each burst goes to the log as a `leap_burst` decision with the times of the orders and readings. No
     /// burst starts while a ship other than a friend's is within `clear_m`.
     LeapBursts {
         /// How long each Leap is held, in seconds, by default 0.25, 0.5 and 1.

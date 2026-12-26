@@ -3,14 +3,12 @@
 
 use crate::exec::ExecContext;
 use crate::exec::escape::check_stop_or_combat_signal;
-use crate::exec::nav::order_flight;
 use crate::exec::route::come_to_rest;
-use crate::exec::weave::perpendicular;
 use crate::friends::Friends;
 use crate::resolve::{parse_vec3, resolve_ability};
 use crate::safety::{NearbyShipSummary, list_ships};
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::{Vec3, add, dot, scale, sub};
+use ghost_world::shapes::{Vec3, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -18,12 +16,12 @@ use tokio::time::{Instant, sleep_until};
 
 /// The game answers some 20 reads a second on one connection.
 const READ_EVERY: Duration = Duration::from_millis(50);
-/// The Leap engages once the nose has turned this far toward its new heading, 20 degrees, so that it still turns during
-/// the burst, or this long after the order to turn where it turns no farther.
+/// The Leap engages once the nose has turned this far, 20 degrees, so that it still turns during the burst, or this long
+/// after the yaw key went down where it turns no farther.
 const TURNED_RAD: f64 = 0.35;
 const TURNS_FOR: Duration = Duration::from_secs(3);
-/// The ship turns toward a point this far off, a quarter round from its nose.
-const TURN_TO_M: f64 = 100_000.0;
+/// Which way the yaw key turns the nose in the game's axes shows once it has turned this far, 2 degrees.
+const SEEN_RAD: f64 = 0.035;
 /// The reads go on this long after the game answered the release, past the end of the push.
 const READ_AFTER: Duration = Duration::from_secs(3);
 /// The step ends after so many Leaps in a row that the game refuses.
@@ -96,36 +94,43 @@ enum Phase {
     Coasting(Instant),
 }
 
-/// Turns the nose a quarter round, to the side that points back toward `home`, sets the throttle to `throttle` and
-/// engages the Leap while the nose turns, lets go `burst_s` after the game answered that, and reads the ship's flight
-/// input as often as the game allows until `READ_AFTER` past the release. Times are in milliseconds from the start of
-/// the burst: each order's, and of each reading when it was asked for and answered, with the velocity, the nose and the
-/// throttle that it told.
+/// Sets the throttle to `throttle`, holds the yaw key to turn the nose toward the side of `home`, engages the Leap while
+/// the nose turns, lets go `burst_s` after the game answered that, and reads the ship's flight input as often as the game
+/// allows until `READ_AFTER` past the release. The key stays down until then, so the readings show whether the nose
+/// turns on during the burst. A guided flight would not do: setting the throttle ends it, and so does the Leap. Times
+/// are in milliseconds from the start of the burst: each order's, and of each reading when it was asked for and
+/// answered, with the velocity, the nose and the throttle that it told.
 async fn fly<C: GhostClient>(client: &mut C, module_id: &Value, burst_s: f64, throttle: f64, home: Vec3) -> Result<Value> {
     let start = Instant::now();
     let ms = |at: Instant| ((at - start).as_secs_f64() * 1e4).round() / 10.0;
     let state = client.call("get_ship_state", json!({})).await?;
     let input = client.call("get_flight_input", json!({})).await?;
-    let (Some(here), Some(nose)) = (parse_vec3(&state["position"]), parse_vec3(&input["forward"])) else {
-        bail!("where the ship is and where its nose points are not known");
+    let (Some(here), Some(nose), Some(up)) =
+        (parse_vec3(&state["position"]), parse_vec3(&input["forward"]), parse_vec3(&input["up"]))
+    else {
+        bail!("where the ship is and how it is turned are not known");
     };
-    let side = perpendicular(nose).context("the nose points nowhere")?;
+    // The yaw key turns the nose about the ship's up, to one side of it or the other: to home's.
+    let side = normalize(cross(up, nose)).context("the nose points nowhere")?;
     let way = if dot(side, sub(home, here)) >= 0.0 { side } else { scale(side, -1.0) };
-    let [x, y, z] = add(here, scale(way, TURN_TO_M));
+    let assisted = input["assisted_flight"] == true;
     let mut orders = Vec::new();
     let mut order = async |client: &mut C, command: &str, args: Value| {
         let sent = Instant::now();
-        let reply = match command {
-            "fly_to" => order_flight(client, args).await,
-            _ => client.call(command, args).await,
-        };
+        let reply = client.call(command, args).await;
         let answered = Instant::now();
         let error = reply.as_ref().err().map(|err| format!("{err:#}"));
         orders.push(json!({"command": command, "sent_ms": ms(sent), "answered_ms": ms(answered), "error": error}));
         (answered, reply.is_ok())
     };
-    let (turned, _) = order(client, "fly_to", json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0})).await;
+    let keys = |yaw: f64| json!({"pitch": 0, "yaw": yaw, "roll": 0, "horizontal_strafe": 0, "vertical_strafe": 0, "brake": 0});
+    // Under Assisted Flight the yaw key does nothing.
+    if assisted {
+        order(client, "set_flight_mode", json!({"assisted": false})).await;
+    }
     order(client, "set_throttle", json!({"fraction": throttle})).await;
+    let mut yaw = 1.0;
+    let (turned, _) = order(client, "set_flight_input", keys(yaw)).await;
     let (mut phase, mut readings, mut next) = (Phase::Turning(turned), Vec::new(), Instant::now());
     loop {
         let release = match phase {
@@ -145,7 +150,13 @@ async fn fly<C: GhostClient>(client: &mut C, module_id: &Value, burst_s: f64, th
         readings.push(json!([ms(asked), ms(Instant::now()), velocity, forward, input["throttle"]]));
         match phase {
             Phase::Turning(turned) => {
-                let has_turned = forward.is_some_and(|forward| dot(forward, nose) < TURNED_RAD.cos());
+                let moved = forward.map(|forward| sub(forward, nose));
+                if yaw > 0.0 && moved.is_some_and(|moved| norm(moved) > SEEN_RAD && dot(moved, way) < 0.0) {
+                    yaw = -1.0;
+                    order(client, "set_flight_input", keys(yaw)).await;
+                }
+                let has_turned = moved.is_some_and(|moved| dot(moved, way) > 0.0)
+                    && forward.is_some_and(|forward| dot(forward, nose) < TURNED_RAD.cos());
                 if has_turned || asked >= turned + TURNS_FOR {
                     let (engaged, took) = order(client, "activate_module", json!({"module_id": module_id})).await;
                     phase = if took { Phase::Holding(engaged) } else { Phase::Coasting(engaged) };
@@ -156,12 +167,17 @@ async fn fly<C: GhostClient>(client: &mut C, module_id: &Value, burst_s: f64, th
             Phase::Coasting(_) => {}
         }
     }
+    order(client, "set_flight_input", keys(0.0)).await;
     let _ = client.call("stop", json!({})).await;
+    if assisted {
+        order(client, "set_flight_mode", json!({"assisted": true})).await;
+    }
     Ok(json!({
         "burst_s": burst_s,
         "throttle": throttle,
         "nose": nose,
         "turns_to": way,
+        "yaw": yaw,
         "orders": orders,
         "readings": readings,
         "reading": ["asked_ms", "answered_ms", "velocity", "forward", "throttle"],
@@ -174,7 +190,6 @@ mod tests {
     use crate::exec::leap_game::LeapGame;
     use crate::runner::{RunOptions, execute_step};
     use crate::telemetry::LogSink;
-    use ghost_world::shapes::norm;
 
     /// Takes the step with these fields in `game`. Returns how it ended and the bursts that it logged.
     async fn bursts(game: &mut LeapGame, fields: Value) -> (Result<Value>, Vec<Value>) {
@@ -228,7 +243,19 @@ mod tests {
             let times: Vec<f64> = readings.iter().map(|reading| reading[0].as_f64().unwrap()).collect();
             assert!(times.windows(2).all(|pair| pair[1] - pair[0] <= 51.0 + slowest_ms), "{times:?}");
             assert!(times[0] < engaged && *times.last().unwrap() > released + 2_900.0, "{times:?}");
+            // The nose has turned toward home's side, and still turns, when the Leap engages.
+            let (nose, way) = (parse_vec3(&burst["nose"]).unwrap(), parse_vec3(&burst["turns_to"]).unwrap());
+            let noses = readings.iter().filter(|reading| reading[0].as_f64().unwrap() < engaged);
+            let noses: Vec<Vec3> = noses.filter_map(|reading| parse_vec3(&reading[3])).collect();
+            let [.., before, last] = noses[..] else { panic!("{noses:?}") };
+            assert!(dot(sub(last, nose), way) > 0.0 && dot(last, nose) < TURNED_RAD.cos(), "{noses:?}");
+            assert!(norm(sub(last, before)) > 0.01, "{noses:?}");
         }
+        // The yaw key turns the nose to the left in the test game's axes, so the step finds the other way where home is
+        // to the right.
+        let yaws: Vec<_> = logged.iter().map(|burst| burst["yaw"].as_f64().unwrap()).collect();
+        assert!(yaws.contains(&1.0) && yaws.contains(&-1.0), "{yaws:?}");
+        assert_eq!(game.yaw, 0.0, "the step leaves the yaw key up");
         assert!(top_speed(&logged[1]) > top_speed(&logged[0]), "{} {}", top_speed(&logged[1]), top_speed(&logged[0]));
         // Each burst turns the nose to the side that points home, so that the ship stays near where it started.
         assert!(norm(sub(game.position, [500_000.0, 0.0, 0.0])) < 30_000.0, "{:?}", game.position);
