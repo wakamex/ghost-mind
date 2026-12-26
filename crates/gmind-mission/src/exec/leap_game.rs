@@ -501,6 +501,9 @@ pub(crate) struct LeapGame {
     /// Centre and radius of something the game does not list, and the chance that it breaks a cast through it.
     pub cover: Option<(Vec3, f64)>,
     pub cover_breaks: f64,
+    /// Whether a cast quote sees the walls of the gun, which no look shows, as one did along a line that the game's thin
+    /// look saw clear.
+    pub quotes_walls: bool,
     /// Centre and radius of something that breaks casts as well, and of which only the quote of a plot tells.
     pub snag: Option<(Vec3, f64)>,
     /// The players whose ships casts took along.
@@ -851,6 +854,7 @@ impl LeapGame {
             danger: None,
             cover: None,
             cover_breaks: 1.0,
+            quotes_walls: false,
             snag: None,
             carried: Vec::new(),
             beside_m: Vec::new(),
@@ -1197,7 +1201,14 @@ impl LeapGame {
     fn quote(&self, to: Vec3) -> Value {
         let distance_m = norm(sub(to, self.position));
         let too_far = if distance_m > self.reach_m { 0.18 } else { 0.0 };
-        let breaks = if self.is_shut(Some(to)) { self.cover_breaks } else { too_far };
+        let walls = self.gun.iter().flat_map(|gun| &gun.walls).filter(|_| self.quotes_walls);
+        let breaks = if self.is_shut(Some(to)) {
+            self.cover_breaks
+        } else if self.is_shut_by(Some(to), walls) {
+            1.0
+        } else {
+            too_far
+        };
         json!({
             "arrival": 1.0 - breaks,
             "break_chance": (breaks > 0.0).then_some(breaks),
@@ -2046,6 +2057,9 @@ impl LeapGame {
                 {"label": "Mass", "value": self.mass_kg},
                 {"label": "Inertia Modifier", "value": 2.1 * self.inertia_times}
             ]}]}),
+            "get_cast_quote" if args["target_id"] == 0 && args["distance"].as_f64().is_some_and(|hop_m| hop_m < 1_000.0) => {
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", "too_close: a hop is at least 1,000 m"))));
+            }
             "get_cast_quote" => self.quote(self.cast_to(args)),
             "rename_ship" => {
                 self.names.push((self.time_s, args["name"].as_str().unwrap().to_owned()));
