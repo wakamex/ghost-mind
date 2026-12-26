@@ -2889,7 +2889,7 @@ async fn a_ship_leaps_away_from_raiders_before_it_casts_when_it_would_hardly_liv
         ("few", vec![("Shambler", place, [0.0; 3]); 2], 0.0, 0),
         ("pack", vec![("Shambler", place, [0.0; 3]); 5], 0.0, 1),
         // These would still be likely to destroy it from where the Leap is let go of, but by then it is fastest to cast.
-        ("far_guns", vec![("Ostler", place, [0.0; 3]); 6], 1_200.0, 1),
+        ("far_guns", vec![("Wright", place, [0.0; 3]); 4], 600.0, 1),
     ] {
         let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
@@ -3063,13 +3063,13 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
     let unnamed_hit_alone = |game: &mut LeapGame| {
         game.later = vec![(6.0, |game| game.tell_of_hit("9 from Some object - Grazes"))];
     };
-    // They could kill the ship from up to 23 km away, but do not attack it.
+    // They could kill the ship from up to 32 km away, but do not attack it.
     let add_strong_raiders = |game: &mut LeapGame| {
-        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 5];
+        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 6];
     };
     // These do, also once a Leap has brought it farther away.
     let add_strong_attackers = |game: &mut LeapGame| {
-        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 5];
+        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 6];
         (game.attackers, game.npcs, game.hits) = (vec!["Wright"], vec![], vec![]);
     };
     // From the middle of the drill until the flight after it the game lists the raider without details.
@@ -3756,8 +3756,8 @@ async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
     fn mine(from: Vec3, velocity: Vec3, casts: bool) -> LeapGame {
         let mut game = LeapGame::new([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 60.0);
         (game.rock, game.sunny_k, game.sun_k) = (Some(([500_000.0, 0.0, 0.0], 500.0)), 200.0, 22.7);
-        // They could kill a ship with 2,100 hull points from some 35 km, and it gets away best by a cast at once.
-        game.raiders = vec![("Wright", from, velocity); 7];
+        // They could kill a ship with 2,100 hull points from some 32 km, and it gets away best by a cast at once.
+        game.raiders = vec![("Wright", from, velocity); 8];
         if casts {
             game.fit_cast_gear();
         }
@@ -5096,7 +5096,7 @@ async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     assert!(game.looted.len() == 3 && on_the_way >= 2, "{:?} looted until {ends_s} s, {:?}", game.looted, repairs(&game));
 }
 
-/// With 1,600 hull points left, four Wrights would destroy the ship with a chance of 39%, and hardly ever when a run of
+/// With 1,600 hull points left, four Wrights would destroy the ship with a chance of 52%, and hardly ever when a run of
 /// the unit gives points back meanwhile. A Leap would leave it longer in their reach.
 #[tokio::test(start_paused = true)]
 async fn a_ship_with_a_repair_unit_stays_beside_raiders_who_could_destroy_one_without() {

@@ -946,10 +946,10 @@ mod tests {
     async fn a_round_loots_beside_raiders_as_long_as_they_could_not_kill_the_ship() {
         let beside = |km: f64| add(HERE, [0.0, 1_000.0 * km, 0.0]);
         const ALL: [&str; 3] = ["guarded", "beside it", "free"];
-        // Beside a wreck four Shamblers would take some 1,700 of the ship's 2,100 hull points, and five 2,100. By the
+        // Beside a wreck three Shamblers would take some 1,440 of the ship's 2,100 hull points, and five 2,400. By the
         // free one they could do nothing: it is as far from the ship as they are, but on the other side.
         for (shamblers, hit, order, skipped) in
-            [(4, 0.0, &ALL[..], 0), (5, 0.0, &ALL[2..], 2), (2, 1_000.0, &ALL[..], 0), (2, 1_200.0, &ALL[2..], 2)]
+            [(3, 0.0, &ALL[..], 0), (5, 0.0, &ALL[2..], 2), (2, 1_000.0, &ALL[..], 0), (2, 1_200.0, &ALL[2..], 2)]
         {
             let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
             let places = ALL.into_iter().zip([30.0, 33.0, -31.0]);

@@ -1,13 +1,15 @@
 //! What the raiders around the ship could do to it before it got away, if they all attacked now.
 //!
-//! A raider's shot lands at once, so the ship cannot evade it, but many miss, and more of them from farther away. In
-//! eight days of logs, Cairds hit with all 16 shots from within 8 km, with 19 of 121 from 12 to 60 km and with none of 26
-//! from beyond. Frail Mycenas hit only from beside the ship, and Wrights from farthest away. A hit does between half
-//! and one and a half times the usual damage of its kind.
+//! A raider's shot lands at once, so the ship cannot evade it, but many miss, and more of them from farther away. How
+//! often a raider of each kind shoots, how hard its gun hits, how far it reaches and how fast the raider comes nearer are
+//! figures of the game. Only the game's server knows how likely a shot is to hit. One rule fits the 1,005 shots by nine
+//! kinds whose shooter the logs tell, however fast the ship flew: every second one hits from a sixteenth of the gun's
+//! accuracy falloff. It holds from afar too: from beyond a third of the falloff it expects 7 hits of the 1,288 shots in
+//! ten days of logs, and 6 were. A hit does between half and one and a half times the usual damage of its kind.
 //!
 //! So [`Raid`] goes through the shots that they would fire until the ship is gone, and works out the chance of each
-//! number of hull points that it may have left. It does so for five equally likely cases, from guns weaker than they look
-//! to stronger ones. The less was seen of a kind, the farther apart these lie.
+//! number of hull points that it may have left. For a kind that it does not know, it does so for five equally likely
+//! cases, from a gun much weaker than the guess to a much stronger one.
 //!
 //! Their guns still reach the ship after a Leap, so it gets away from them by cast. They hit it far less often from
 //! there, though, and a cast takes a while. So the ship Leaps away first when it is likelier to live through both than
@@ -20,6 +22,7 @@ use crate::safety::{LONGEST_BEAM_M, NearbyShipSummary};
 use ghost_world::leap::DEFAULT_ESCAPE_LEAP_DISTANCE_M;
 use ghost_world::shapes::{Vec3, add, scale};
 use serde::Serialize;
+use std::f64::consts::E;
 
 /// From the decision to cast away until nothing hits the ship any more: 5 to 7 s until the cast charges, 14.4 s of
 /// charge for a place 300 million km away in empty space, and the time in which it forms. In 87 s of transits and
@@ -31,8 +34,8 @@ const HOP_AWAY_S: f64 = 6.0 + 3.7 + FORMS_S;
 const NEXT_CAST_S: f64 = 20.5;
 /// How much less likely the ship has to die by a Leap first, because that takes it half a minute longer.
 const WORTH_A_LEAP: f64 = 0.01;
-/// How fast raiders who attack come nearer: 40 to 90 m/s.
-const APPROACH_MPS: f64 = 60.0;
+/// From this share of a gun's accuracy falloff every second shot hits. The shots in the logs allow 1/17.6 to 1/14.3.
+const EVERY_SECOND_HITS: f64 = 1.0 / 16.5;
 /// Step of the hull points that the ship may have left.
 const STEP_HP: f64 = 10.0;
 /// The middles of five equal shares of all cases, in standard deviations. Neighbours lie apart, because the starts of a
@@ -41,46 +44,65 @@ const CASES: [f64; 5] = [0.0, 0.52, 1.28, -1.28, -0.52];
 /// The same shares for the damage of a hit, as shares of the usual one.
 const HITS: [f64; 5] = [0.6, 0.8, 1.0, 1.2, 1.4];
 
-/// The gun of a kind of raider, by what the game told of its shots.
+/// The gun of a kind of raider, by the game's figures.
 struct Gun {
-    /// How many shots were seen, and how many of them hit.
-    shots: f64,
-    hits: f64,
-    /// Hull points that a usual hit takes.
+    /// Hull points that a usual hit takes: its damage of all four sorts, times its "Damage Modifier". The 147 hits in the
+    /// logs did just that on average.
     hit_hp: f64,
-    /// Seconds between two shots.
+    /// Seconds between two shots, the page's "Rate of fire".
     every_s: f64,
-    /// From how far away every second shot hits.
-    half_m: f64,
+    /// Its "Accuracy falloff".
+    falloff_m: f64,
+    /// How fast the raider comes nearer, its "Maximum Velocity".
+    mps: f64,
+    /// By what factor the damage and the reach may usually be off.
+    doubt: f64,
 }
 
 impl Gun {
     fn of(kind: &str) -> Self {
-        let (shots, hits, hit_hp, every_s, half_m) = match kind {
-            "Frail Mycena" => (389.0, 85.0, 28.0, 8.7, 1_900.0),
-            "Caird" => (328.0, 83.0, 30.0, 7.3, 11_200.0),
-            "Ostler" => (72.0, 9.0, 44.0, 6.0, 16_700.0),
-            "Luthier" => (36.0, 11.0, 37.0, 6.6, 9_900.0),
-            "Shambler" => (48.0, 13.0, 107.0, 10.0, 9_600.0),
-            "Watcher" => (20.0, 1.0, 125.0, 12.0, 6_100.0),
-            "Wright" => (9.0, 9.0, 48.0, 5.0, 56_000.0),
-            "Silphid Guard" => (8.0, 8.0, 260.0, 2.1, 10_000.0),
-            // The middle of these, and a wide guess.
-            _ => (0.0, 0.0, 47.0, 7.0, 10_000.0),
+        let (hit_hp, every_s, falloff_m, mps) = match kind {
+            "Frail Mycena" => (27.5, 9.0, 33_133.0, 40.0),
+            "Mycena" => (44.0, 9.0, 33_133.0, 55.0),
+            "Armilla" => (38.5, 4.0, 50_000.0, 100.0),
+            // Each of these three names stands for two kinds, neither of which has been met. This is the stronger one.
+            "Calliphor" => (567.0, 5.0, 975_001.0, 700.0),
+            "Histerid" => (384.0, 7.0, 323_333.0, 490.0),
+            "Dermestid" => (850.0, 8.0, 318_333.0, 280.0),
+            "Caird" => (30.0, 7.5, 171_889.0, 45.0),
+            "Luthier" => (38.7, 6.5, 196_444.0, 55.0),
+            "Ostler" => (48.0, 6.0, 222_100.0, 65.0),
+            "Wright" => (48.0, 5.0, 978_001.0, 75.0),
+            "Shambler" => (120.0, 10.0, 110_250.0, 85.0),
+            "Collier" => (59.0, 7.0, 191_444.0, 180.0),
+            "Shifter" => (67.1, 5.0, 191_444.0, 180.0),
+            "Quarrier" => (18.0, 10.0, 171_889.0, 100.0),
+            "Hellier" => (182.8, 10.0, 342_500.0, 245.0),
+            "Grave Caird" => (91.0, 7.5, 196_444.0, 55.0),
+            "Grave Luthier" => (112.0, 6.5, 221_000.0, 65.0),
+            "Grave Ostler" => (143.0, 6.0, 245_556.0, 75.0),
+            "Grave Wright" => (149.5, 5.0, 2_333_333.0, 85.0),
+            "Grave Shambler" => (360.0, 10.0, 120_750.0, 95.0),
+            "Watcher" => (140.0, 12.0, 50_000.0, 0.0),
+            "Grave Watcher" => (210.0, 12.0, 50_000.0, 0.0),
+            "Fell Watcher" => (292.5, 12.0, 50_000.0, 0.0),
+            // These have no gun.
+            "Dowser" => (0.0, 10.0, 10_000.0, 200.0),
+            "Scrivener" => (0.0, 10.0, 10_000.0, 300.0),
+            // The game shows no figures of it. It took 260 points every 2.1 s from a ship, and its reach is a guess.
+            "Silphid Guard" => (260.0, 2.1, 165_000.0, 60.0),
+            // About the middle of the kinds above, and as wide a guess as they are apart.
+            _ => return Self { hit_hp: 120.0, every_s: 7.0, falloff_m: 250_000.0, mps: 100.0, doubt: E },
         };
-        Self { shots, hits, hit_hp, every_s, half_m }
+        Self { hit_hp, every_s, falloff_m, mps, doubt: 1.0 }
     }
 
     /// The chance that a shot from this far away hits, and the damage of a usual hit, in one of the [`CASES`].
     fn at(&self, distance_m: f64, case: f64) -> (f64, f64) {
-        let half_m = self.half_m * doubt(self.shots / 5.0).powf(case);
-        (1.0 / (1.0 + (distance_m / half_m).powi(2)), self.hit_hp * doubt(11.0 * self.hits).powf(case))
+        let off = self.doubt.powf(case);
+        let half_m = EVERY_SECOND_HITS * self.falloff_m * off;
+        (1.0 / (1.0 + (distance_m / half_m).powi(2)), self.hit_hp * off)
     }
-}
-
-/// By what factor a guess may be wrong after so much was seen: 2.7 after nothing, 1.1 after 500 shots or 10 hits.
-fn doubt(seen: f64) -> f64 {
-    (1.0 + seen).sqrt().recip().exp()
 }
 
 /// The ship that raiders would shoot at, and what it has to get away with.
@@ -127,11 +149,11 @@ impl Way {
         Self { leap: Some((off_s, mps)), gone_s: off_s + DEFAULT_ESCAPE_LEAP_DISTANCE_M / mps + target.cast_s() }
     }
 
-    /// How far away a raider is then who is `from_m` away now. Nobody knows on which side of the Leap, so it counts as
-    /// abeam of it.
-    fn distance_m(self, from_m: f64, at_s: f64) -> f64 {
+    /// How far away a raider is then who is `from_m` away now and comes nearer at `mps`. Nobody knows on which side of
+    /// the Leap, so it counts as abeam of it.
+    fn distance_m(self, from_m: f64, mps: f64, at_s: f64) -> f64 {
         let flown_m = |(off_s, mps): (f64, f64)| (mps * (at_s - off_s)).clamp(0.0, DEFAULT_ESCAPE_LEAP_DISTANCE_M);
-        (from_m - APPROACH_MPS * at_s).max(0.0).hypot(self.leap.map_or(0.0, flown_m))
+        (from_m - mps * at_s).max(0.0).hypot(self.leap.map_or(0.0, flown_m))
     }
 }
 
@@ -157,7 +179,7 @@ fn shots(raider: &NearbyShipSummary, way: Way, case: f64) -> impl Iterator<Item 
     let (gun, from_m) = (Gun::of(&raider.type_name), raider.distance_m);
     (0..(way.gone_s / gun.every_s).ceil() as u32).map(move |shot| {
         let at_s = f64::from(shot) * gun.every_s;
-        let (hits, hit_hp) = gun.at(way.distance_m(from_m, at_s), case);
+        let (hits, hit_hp) = gun.at(way.distance_m(from_m, gun.mps, at_s), case);
         Shot { at_s, hits, hit_hp }
     })
 }
@@ -362,10 +384,11 @@ mod tests {
 
     #[test]
     fn raiders_are_expected_to_do_what_they_did_in_the_logs() {
+        // With the few hits of one fight, chance alone puts it off by a fifth.
         for (kinds, within_s, took) in [(&WORST[..], 48.0, 1_535.0), (&AT_THE_DRILL[..], 46.0, 901.0)] {
             let by_then = [Way { leap: None, gone_s: within_s }; CASES.len()];
             let expected = Raid::by(raiders(kinds), &ship(3_850.0), &by_then).damage;
-            assert!((0.85..1.15).contains(&(expected / took)), "{expected:.0} for {took}");
+            assert!((0.7..1.3).contains(&(expected / took)), "{expected:.0} for {took}");
         }
     }
 
@@ -373,14 +396,14 @@ mod tests {
     fn a_ship_stays_beside_raiders_who_could_not_kill_it_and_leaves_when_its_hull_is_down() {
         let chance = |kinds: &[(&str, f64)], points| (100.0 * raid(kinds, points).death_chance).round();
         let chances = |kinds: &[(&str, f64)]| [3_850.0, 2_100.0, 1_000.0, 500.0].map(|points| chance(kinds, points));
-        assert_eq!([chances(&AT_THE_DRILL), chances(&WORST)], [[0.0, 0.0, 12.0, 62.0], [0.0, 0.0, 93.0, 100.0]]);
+        assert_eq!([chances(&AT_THE_DRILL), chances(&WORST)], [[0.0, 0.0, 0.0, 58.0], [0.0, 0.0, 97.0, 100.0]]);
         // Twice as many are more than twice as deadly.
         let twice: Vec<_> = AT_THE_DRILL.iter().chain(&AT_THE_DRILL).copied().collect();
         assert_eq!(chance(&twice, 1_000.0), 64.0);
         // The most beside whom a ship with 2,100 points stays, and how near five Shamblers may come.
         let leaves = |kind, km, number| raid(&vec![(kind, km); number], 2_100.0).must_leave();
         for (kind, km, most) in
-            [("Frail Mycena", 0.0, 13), ("Shambler", 0.0, 4), ("Shambler", 6.0, 4), ("Shambler", 7.0, 5)]
+            [("Frail Mycena", 0.0, 14), ("Shambler", 2.0, 4), ("Shambler", 5.0, 4), ("Shambler", 6.0, 5)]
         {
             assert_eq!([most, most + 1].map(|number| leaves(kind, km, number)), [false, true], "{kind} from {km} km");
         }
@@ -391,14 +414,14 @@ mod tests {
         let wrights = [("Wright", 5.0); 6];
         for (kinds, hull, by_cast, leap_first, chance) in [
             // Out of reach of those beside it.
-            (&WORST[..], 1_000.0, 93.0, true, 1.0),
+            (&WORST[..], 1_000.0, 97.0, true, 0.0),
             (&[("Frail Mycena", 0.0); 16], 2_100.0, 99.0, true, 0.0),
-            (&AT_THE_DRILL, 1_000.0, 12.0, true, 9.0),
+            (&AT_THE_DRILL, 800.0, 5.0, true, 3.0),
             // Guns that reach just as far hit it for longer, which matters less the surer they are to kill it at once.
-            (&wrights[..5], 2_100.0, 19.0, false, 19.0),
-            (&wrights, 2_100.0, 79.0, true, 60.0),
+            (&wrights[..5], 2_100.0, 13.0, false, 13.0),
+            (&wrights, 2_100.0, 100.0, true, 94.0),
             // Where a Leap helps little or not at all, the ship saves the time.
-            (&AT_THE_DRILL, 1_300.0, 2.0, false, 2.0),
+            (&AT_THE_DRILL, 920.0, 1.0, false, 1.0),
             (&WORST, 3_850.0, 0.0, false, 0.0),
         ] {
             let raids = [raid(kinds, hull), raid_before_a_leap(kinds, hull)];
@@ -415,14 +438,14 @@ mod tests {
         let by_cast = Target { in_mild_sun: true, ..ship(2_100.0) };
         let by_leap = Target { leap_out_mps: Some(4_000.0), ..by_cast };
         for (target, kind, most) in
-            [(by_cast, "Frail Mycena", 17), (by_cast, "Shambler", 5), (by_leap, "Shambler", 8)]
+            [(by_cast, "Frail Mycena", 17), (by_cast, "Shambler", 5), (by_leap, "Shambler", 9)]
         {
             assert_eq!([most, most + 1].map(|number| leaves(target, kind, number)), [false, true], "{kind} {target:?}");
         }
         // A Leap first is worth it for fewer raiders then, except while the game takes no cast yet.
-        for (since_landing_s, expected) in [(None, [(false, 2.0); 2]), (Some(10.0), [(false, 12.0), (true, 5.0)])] {
+        for (since_landing_s, expected) in [(None, [(false, 0.0); 2]), (Some(10.0), [(false, 5.0), (true, 1.0)])] {
             let found = [by_cast, by_leap].map(|target| {
-                let target = Target { hull_left: 1_000.0, since_landing_s, ..target };
+                let target = Target { hull_left: 800.0, since_landing_s, ..target };
                 let raid = Raid::new(raiders(&AT_THE_DRILL).into_iter(), target);
                 (raid.leap_first, (100.0 * raid.death_chance).round())
             });
@@ -441,10 +464,10 @@ mod tests {
     #[test]
     fn a_ship_that_has_just_landed_can_neither_cast_nor_leap_at_once() {
         for (since_s, by_cast, by_leap) in
-            [(None, 12.0, 9.0), (Some(0.0), 42.0, 16.0), (Some(10.0), 26.0, 9.0), (Some(20.5), 12.0, 9.0)]
+            [(None, 5.0, 3.0), (Some(0.0), 56.0, 9.0), (Some(10.0), 23.0, 3.0), (Some(20.5), 5.0, 3.0)]
         {
             let chance = |leap_out_mps| {
-                let target = Target { leap_out_mps, since_landing_s: since_s, ..ship(1_000.0) };
+                let target = Target { leap_out_mps, since_landing_s: since_s, ..ship(800.0) };
                 (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), target).death_chance).round()
             };
             assert_eq!([None, Some(4_000.0)].map(chance), [by_cast, by_leap], "{since_s:?} s after the landing");
@@ -463,59 +486,57 @@ mod tests {
         assert_eq!(place(&alike, &[here, there, None]), Some([10_000.0, 0.0, 0.0]));
         assert_eq!(place(&alike, &[None; 3]), None);
         let unlike = raid(&[("Caird", 1.0), ("Wright", 2.0)], 2_100.0);
-        assert_eq!(place(&unlike, &[here, there]), Some([19_351.0, 0.0, 0.0]));
+        assert_eq!(place(&unlike, &[here, there]), Some([19_457.0, 0.0, 0.0]));
     }
 
     #[test]
     fn a_shot_misses_more_often_from_farther_away_and_from_a_smaller_gun() {
         let damage = |kind, km| raid(&[(kind, km)], 2_100.0).damage.round();
         let from = [0.0, 5.0, 10.0, 20.0, 40.0, 80.0];
-        assert_eq!(from.map(|km| damage("Caird", km)), [180.0, 160.0, 111.0, 47.0, 14.0, 4.0]);
-        let kinds = ["Frail Mycena", "Caird", "Wright", "Mycena"];
-        assert_eq!(kinds.map(|kind| damage(kind, 20.0)), [1.0, 47.0, 335.0, 216.0]);
+        assert_eq!(from.map(|km| damage("Caird", km)), [180.0, 155.0, 102.0, 41.0, 12.0, 3.0]);
+        let kinds = ["Dowser", "Frail Mycena", "Caird", "Wright", "Newcomer"];
+        assert_eq!(kinds.map(|kind| damage(kind, 20.0)), [0.0, 1.0, 41.0, 349.0, 704.0]);
         // Who would not do a point of damage is no raider to count.
         assert!(raid(&[("Frail Mycena", 60.0), ("Shambler", 600.0)], 100.0).raiders.is_empty());
     }
 
     #[test]
-    fn the_less_was_seen_of_a_kind_the_wider_is_the_guess() {
-        let factors = [0.0, 1.0, 10.0, 100.0].map(|seen| (100.0 * doubt(seen)).round() / 100.0);
-        assert_eq!(factors, [2.72, 2.03, 1.35, 1.1]);
-        // Hardly less damage is expected of a pack that nobody knows, but it is far more likely to kill.
-        let packs = [("Shambler", 4.0), ("Mycena", 0.0)].map(|raider| raid(&[raider; 3], 2_100.0));
-        let found = packs.map(|raid| (raid.damage.round(), (100.0 * raid.death_chance).round()));
-        assert_eq!(found, [(1_155.0, 0.0), (1_210.0, 20.0)]);
+    fn a_kind_that_nobody_knows_is_a_wide_guess() {
+        // Hardly more damage is expected of one of them than of two Shamblers, but it is far more likely to kill.
+        let found = [&[("Shambler", 0.0); 2][..], &[("Newcomer", 0.0)]].map(|raiders| raid(raiders, 2_100.0));
+        let found = found.map(|raid| (raid.damage.round(), (100.0 * raid.death_chance).round()));
+        assert_eq!(found, [(960.0, 0.0), (1_030.0, 19.0)]);
     }
 
     #[test]
     fn a_run_of_the_repair_unit_gives_points_back_when_it_ends_in_time() {
         let chance = |repaired_in_s| {
-            let target = Target { hull_left: 800.0, repaired_in_s, ..ship(3_850.0) };
+            let target = Target { hull_left: 700.0, repaired_in_s, ..ship(3_850.0) };
             (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), target).death_chance).round()
         };
         // No run begins once the cast forms, 20.4 s after the decision.
-        assert_eq!([None, Some(34.5), Some(34.3), Some(14.0)].map(chance), [26.0, 26.0, 20.0, 2.0]);
+        assert_eq!([None, Some(34.5), Some(34.3), Some(14.0)].map(chance), [14.0, 14.0, 8.0, 0.0]);
         // A whole hull takes no points, so there only the second run counts.
         let chance = |hull| {
             let target = Target { hull_left: 500.0, repaired_in_s: Some(-1.0), ..ship(hull) };
             (100.0 * Raid::new(raiders(&AT_THE_DRILL).into_iter(), target).death_chance).round()
         };
-        assert_eq!([3_850.0, 500.0].map(chance), [7.0, 30.0]);
+        assert_eq!([3_850.0, 500.0].map(chance), [0.0, 9.0]);
         // A Leap takes the charge that a run needs.
         let chance = |repaired_in_s| {
             let target = Target { hull_left: 700.0, repaired_in_s, leap_out_mps: Some(4_000.0), ..ship(3_850.0) };
             (100.0 * Raid::new(raiders(&WORST).into_iter(), target).death_chance).round()
         };
-        assert_eq!([None, Some(14.0)].map(chance), [17.0; 2]);
+        assert_eq!([None, Some(14.0)].map(chance), [8.0; 2]);
     }
 
     #[test]
     fn a_run_of_the_repair_unit_waits_for_its_charge() {
         let none = json!({});
         for (charge_mj, has_repair_unit, chance) in
-            [(250.0, true, 2.0), (170.0, true, 19.0), (0.0, true, 26.0), (250.0, false, 26.0)]
+            [(250.0, true, 0.0), (170.0, true, 7.0), (0.0, true, 14.0), (250.0, false, 14.0)]
         {
-            let mut vitals = json!({"hull_hp": 3_850.0, "hull_damage": 3_050.0, "capacitor_capacity": 250.0});
+            let mut vitals = json!({"hull_hp": 3_850.0, "hull_damage": 3_150.0, "capacitor_capacity": 250.0});
             vitals["capacitor"] = json!(charge_mj);
             let limits = SafetyLimits { has_repair_unit, ..SafetyLimits::default() };
             let snap = snapshot_from_values(&none, &none, &none, &vitals, &none, &limits);
@@ -542,9 +563,9 @@ mod tests {
     fn the_reason_tells_who_how_much_and_how_likely() {
         let two = [("Shambler", 7.0), ("Frail Mycena", 0.8)];
         let who = "if every raider attacked now (\"Frail Mycena\" 0.8 km; \"Shambler\" 7.0 km), the ship would take some";
-        let by_cast = "439 damage on 600 hull points in the 39 s until a cast has taken it away (13% chance of dying)";
+        let by_cast = "411 damage on 600 hull points in the 39 s until a cast has taken it away (8% chance of dying)";
         assert_eq!(raid(&two, 600.0).reason(), format!("{who} {by_cast}"));
-        let by_leap = "165 damage on 600 hull points in the 62 s until a Leap and then a cast have taken it away \
+        let by_leap = "129 damage on 600 hull points in the 62 s until a Leap and then a cast have taken it away \
                        (0% chance of dying)";
         assert_eq!(raid_before_a_leap(&two, 600.0).reason(), format!("{who} {by_leap}"));
     }

@@ -2062,8 +2062,8 @@ mod tests {
             game.raiders = kinds.iter().map(|kind| (*kind, place, velocity)).collect();
             game
         };
-        // They could kill a ship with 2,100 hull points from some 35 km, and it gets away best by a cast at once.
-        let pack = ["Wright"; 7];
+        // They could kill a ship with 2,100 hull points from some 32 km, and it gets away best by a cast at once.
+        let pack = ["Wright"; 8];
         // The second time they come that near while the ship is in the Leap to the rock.
         for (place, velocity, flights) in [
             ([440_000.0, 10_000.0, 0.0], [0.0; 3], 0),
@@ -2080,9 +2080,9 @@ mod tests {
             assert!(game.released.iter().all(|(_, place)| norm(sub(*place, rock)) > 20_000.0), "{err}");
         }
         // Nor does the ship stay beside them when there is nothing to cut, to cool down, or to hide in the shade nearby.
-        // In shade and in a hot sun five are enough, because it casts farther from there.
+        // In shade and in a hot sun five are enough so close, because it casts farther from there.
         for (rock, sun_k, heat_grace) in [(None, 22.7, 0.0), (None, 22.7, 0.95), (Some((rock, 500.0)), 700.0, 0.0)] {
-            let mut game = beside(&pack[..5], [440_000.0, 10_000.0, 0.0], [0.0; 3]);
+            let mut game = beside(&pack[..5], [440_000.0, 2_000.0, 0.0], [0.0; 3]);
             (game.rock, game.sun_k) = (rock, sun_k);
             let heat = json!([{"key": "heat", "grace": heat_grace}]);
             let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0, "effects": heat});
