@@ -641,7 +641,11 @@ mod tests {
             assert!(consent.0 < *at_s, "slug {slug} at {at_s:.1} s, agreed at {:.1} s", consent.0);
             assert!(agreed.iter().filter(|consent| consent.0 < *at_s).all(|consent| consent.1 <= *slug));
         }
-        assert_eq!((shooter.ended(), target.ended()), ("3 hits".into(), "gunner ended the spar: 3 hits".into()));
+        // The target counts the hits as well, and may do so before the shooter's word to stop comes, as its legs end at
+        // random.
+        let ended = target.ended();
+        assert_eq!(shooter.ended(), "3 hits");
+        assert!(["3 hits", "gunner ended the spar: 3 hits"].contains(&ended.as_str()), "{ended}");
         // Each side keeps the other's ship in its progress, for the loop's first look after the step.
         let partners = (&shooter.progress["spars_with"], &target.progress["spars_with"]);
         assert_eq!(partners, (&json!(PARTNER_SHIP), &json!(GUNNER)));
