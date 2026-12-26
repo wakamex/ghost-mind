@@ -13,6 +13,7 @@ pub mod safety_filter;
 pub mod shadow;
 pub mod shapes;
 pub mod thermal;
+pub mod track;
 pub mod wire;
 
 pub use atlas::{
