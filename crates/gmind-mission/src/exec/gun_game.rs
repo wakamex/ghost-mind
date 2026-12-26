@@ -1,7 +1,7 @@
 //! The shooting part of the test double `LeapGame`: one or two Railguns on its ship, and NPC ships to shoot at.
 //!
 //! The gun is said to draw 2.61 MW, and is online 2.6 s after it is switched on, and offline 0.2 s after it is switched
-//! off. It fires every 4 s
+//! off. It fires every 4 s, or as often as `Gun::cycle_s` says,
 //! and has to be loaded after 4 slugs, which takes 5 s. A slug leaves 0.05 s after the order, as in the game, or as
 //! long after it as `Gun::launch_s` says, at 8 km/s on top of the ship's velocity at the order, along the last aim that
 //! the gun took by then, flies 45 km and hits a ship whose centre it passes within the radius, unless a rock stands in
@@ -71,8 +71,9 @@ pub(crate) struct Gun {
     pub offline_s: f64,
     pub loaded: u32,
     pub spare: u32,
-    /// When it can fire again.
+    /// When it can fire again, and how long after an order to fire.
     pub ready_s: f64,
+    pub cycle_s: f64,
     /// When it starts the cycle of the last order to fire.
     pub starts_s: f64,
     /// When the slug of the last order to fire leaves.
@@ -115,6 +116,7 @@ impl Default for Gun {
             loaded: MAGAZINE,
             spare: 46,
             ready_s: 0.0,
+            cycle_s: CYCLE_S,
             starts_s: 0.0,
             leaves_s: 0.0,
             launch_s: SLUG_LEAVES_S,
@@ -381,7 +383,7 @@ impl LeapGame {
                 );
                 let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
                 assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
-                (gun.starts_s, gun.ready_s) = (now_s + STARTS_S, now_s + CYCLE_S);
+                (gun.starts_s, gun.ready_s) = (now_s + STARTS_S, now_s + gun.cycle_s);
                 if gun.jams > 0 {
                     gun.jams -= 1;
                     return Some(Ok(json!({"issued": true})));

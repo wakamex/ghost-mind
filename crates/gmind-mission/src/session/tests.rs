@@ -7,7 +7,7 @@ use crate::daemon::{
 };
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap::ACROSS_THE_NOSE;
-use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, SYS_A, SYS_B, heard, listen};
+use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard, listen};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -4286,6 +4286,31 @@ async fn fight_back_leads_its_shots_at_a_moving_attacker_and_loads_the_gun() {
     let gun = game.gun.as_ref().unwrap();
     assert!(gun.shots.len() >= 4 && gun.loads >= 1, "{} shots, {} loads", gun.shots.len(), gun.loads);
     assert_eq!((hits_on(&game, "Raider"), named(&log, "fight_shot").len()), (gun.shots.len(), gun.shots.len()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_back_fires_every_online_gun_of_the_aimed_ones_name_each_at_its_own_pace() {
+    // Two guns that cycle in 3.8 and 4.5 s, as two Railguns did.
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.order_s = 0.02;
+    let first = game.gun.as_mut().unwrap();
+    (first.cycle_s, first.loaded) = (3.8, 20);
+    game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, cycle_s: 4.5, loaded: 20, ..Gun::default() });
+    let log = watch_fight(&mut game, "two_guns", 3_600, 60).await;
+    let fired = |gun: &Option<Gun>| gun.as_ref().unwrap().shots.iter().map(|shot| shot.0).collect::<Vec<f64>>();
+    let (first, second) = (fired(&game.gun), fired(&game.second_gun));
+    assert!(first.len() >= 3 && second.len() >= 3, "{first:?} {second:?}");
+    // Each gun fires again soon after it can, as the daemon looks.
+    for (fired, cycle_s) in [(&first, 3.8), (&second, 4.5)] {
+        let gaps: Vec<f64> = fired.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(gaps.iter().all(|gap| (cycle_s..cycle_s + 1.0).contains(gap)), "{gaps:?}");
+    }
+    let told = |gun: &Option<Gun>| {
+        let gun = gun.as_ref().unwrap();
+        gun.told.iter().filter(|(_, text)| text.contains("to Raider - Railgun - Hits")).count() + gun.hits.len()
+    };
+    assert_eq!(told(&game.gun) + told(&game.second_gun), first.len() + second.len());
+    assert_eq!(named(&log, "fight_shot").len(), first.len() + second.len());
 }
 
 #[tokio::test(start_paused = true)]

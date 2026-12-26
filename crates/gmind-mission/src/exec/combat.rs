@@ -33,7 +33,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -1877,47 +1876,85 @@ async fn blocker(client: &mut impl GhostClient, ball_id: &Value, range_m: f64) -
     Some(format!("{kind} {:.1} km away", at_m / 1000.0))
 }
 
-/// Where fight-back has seen the ship it shoots at, kept from one look of the daemon to the next, and whether
-/// the gun loads on its order.
+/// Where fight-back has seen the ship it shoots at, kept from one look of the daemon to the next, and the guns that
+/// load on its order.
 #[derive(Debug, Default)]
 pub struct FightTrack {
     track: Mutex<Track>,
-    loading: AtomicBool,
+    loading: Mutex<Vec<Value>>,
 }
 
-/// One look of fight-back at the ship `target`, with the gun `module_id` that the pilot aims. When the gun can
-/// fire and the course of the target is known, it fires with a lead, unless another player's ship is near the
-/// way of the slug. It loads an empty gun from the hold, and fails when the gun is unpowered or has nothing left
-/// to fire, which ends the fight.
+/// One look of fight-back at the ship `target`, with the gun `module_id` that the pilot aims and every other gun of its
+/// name that is online, so that each fires at its own pace. Each that can fire, once the course of the target is known,
+/// fires with a lead, unless another player's ship is near the way of its slug or something stands in it. It loads an
+/// empty gun from the hold, and fails when none can fire for good, unpowered or with nothing left to fire, which ends
+/// the fight.
 pub(crate) async fn shoot_back(
     client: &mut impl GhostClient,
     module_id: &Value,
     target: &str,
     options: &RunOptions,
 ) -> Result<Value> {
-    let not_now = |why: &str| Ok(json!({"fired": false, "why": why}));
     let kept = || options.fight_track.track.lock().expect("nothing panics while holding it");
     let mut track = std::mem::take(&mut *kept());
     let sight = track.look(client, &json!(target)).await;
     let knows_course = track.knows_course();
     *kept() = track;
+    let sight = sight.filter(|_| knows_course);
+    let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
+    let modules = abilities["modules"].as_array().map_or(&[][..], Vec::as_slice);
+    let name = modules.iter().find(|module| module["module_id"] == *module_id).map(|module| &module["name"]);
+    let others = modules.iter().filter(|module| module["module_id"] != *module_id && module["online"] == true);
+    let others = others.filter(|module| name.is_some_and(|name| module["name"] == *name)).map(|module| &module["module_id"]);
+    let (mut guns, mut failed) = (Vec::new(), None);
+    for gun in std::iter::once(module_id).chain(others) {
+        let why = why_held_up(&abilities, gun);
+        match fire_back(client, gun, why.as_deref(), target, sight.as_ref(), options).await {
+            Ok(answer) => guns.push(answer),
+            Err(err) => failed = failed.or(Some(err)),
+        }
+    }
+    match failed.filter(|_| guns.is_empty()) {
+        Some(err) => Err(err),
+        None => Ok(json!({"fired": guns.iter().any(|gun| gun["fired"] == true), "guns": guns})),
+    }
+}
+
+/// Fires the gun `module_id`, which the last look at what the ship can do holds up for `why`, at the ship `target` by
+/// `sight`, once the course of the target is known.
+async fn fire_back(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    why: Option<&str>,
+    target: &str,
+    sight: Option<&Sight>,
+    options: &RunOptions,
+) -> Result<Value> {
+    let not_now = |why: &str| Ok(json!({"module_id": module_id, "fired": false, "why": why}));
     // The gun reads empty while it loads, and another order could start that over.
-    let loading = options.fight_track.loading.swap(false, Ordering::AcqRel);
-    match held_up(client, module_id).await.as_deref() {
+    let loading = || options.fight_track.loading.lock().expect("nothing panics while holding it");
+    let was_loading = {
+        let mut loading = loading();
+        let was = loading.contains(module_id);
+        loading.retain(|gun| gun != module_id);
+        was
+    };
+    match why {
         None => {}
         // It fires again once its cycle is over.
         Some(why @ ("cooldown" | "active")) => return not_now(why),
         Some("empty") => {
-            let taken = loading || load(client, module_id).await.context("the gun is out of charges")?;
-            options.fight_track.loading.store(taken, Ordering::Release);
+            if was_loading || load(client, module_id).await.context("the gun is out of charges")? {
+                loading().push(module_id.clone());
+            }
             return not_now("loading");
         }
         Some(why) => bail!("the gun cannot fire: {why}"),
     }
-    let Some(sight) = sight.filter(|_| knows_course) else {
+    let Some(sight) = sight else {
         return not_now("watching the target");
     };
-    let Some(aim) = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S) else {
+    let Some(aim) = aim_after(sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S) else {
         return not_now("the target is too fast to hit");
     };
     if (aim.lead_s - LAUNCH_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
@@ -1933,7 +1970,7 @@ pub(crate) async fn shoot_back(
         return not_now("a player ship is near the line of fire");
     }
     // The line took time to check.
-    let Aim { to: aim, lead_s, .. } = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S).unwrap_or(aim);
+    let Aim { to: aim, lead_s, .. } = aim_after(sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S).unwrap_or(aim);
     let [x, y, z] = aim;
     if let Err(err) = client.call("fire_weapon", json!({"module_id": module_id, "x": x, "y": y, "z": z})).await {
         // It can still be cycling when it was ready just before.
@@ -1944,6 +1981,7 @@ pub(crate) async fn shoot_back(
     }
     let shot = json!({
         "fired": true,
+        "module_id": module_id,
         "target_ball_id": target,
         "range_m": norm(sub(sight.target, sight.ship)),
         "target_mps": norm(sight.target_velocity),
