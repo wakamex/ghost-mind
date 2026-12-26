@@ -5,6 +5,8 @@
 //! those a step looks when they should be due.
 
 use gmind_client::GhostClient;
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -87,6 +89,80 @@ pub(crate) async fn wait_out(client: &mut impl GhostClient, time: Duration) {
     }
 }
 
+/// Why an order of the daemon's own is held back after the game refused it.
+#[derive(Debug)]
+enum HeldBack {
+    /// Refused for another reason: tried again after as long as it has been refused so far.
+    After(Instant, Instant),
+    /// Refused because the hold lacked so many m3: tried again as soon as `list_cargo` shows that much free.
+    Room(f64),
+}
+
+/// Orders of the daemon's own that the game has refused since it last took one.
+#[derive(Debug, Default)]
+pub(crate) struct Refusals(HashMap<String, HeldBack>);
+
+impl Refusals {
+    /// Books that the game has refused such an order, or done nothing with it.
+    pub(crate) fn note(&mut self, order: &str) {
+        let now = Instant::now();
+        match self.0.get_mut(order) {
+            Some(HeldBack::After(_, last)) => *last = now,
+            _ => {
+                self.0.insert(order.into(), HeldBack::After(now, now));
+            }
+        }
+    }
+
+    /// Books that the game refused such an order because the hold lacked `needs_m3` m3. If it was already waiting on
+    /// room and `list_cargo` still showed enough, waits by time instead so the order cannot loop.
+    pub(crate) fn note_room(&mut self, order: &str, needs_m3: f64, free_m3: Option<f64>) {
+        let still_fits = matches!(self.0.get(order), Some(HeldBack::Room(_)))
+            && free_m3.is_some_and(|free| free >= needs_m3);
+        if still_fits {
+            self.note(order);
+        } else {
+            self.0.insert(order.into(), HeldBack::Room(needs_m3));
+        }
+    }
+
+    pub(crate) fn forget(&mut self, order: &str) {
+        self.0.remove(order);
+    }
+
+    /// Forgets a wait for hold room, as when a finished job was collected by hand and the next order starts a new one.
+    pub(crate) fn forget_room(&mut self, order: &str) {
+        if matches!(self.0.get(order), Some(HeldBack::Room(_))) {
+            self.0.remove(order);
+        }
+    }
+
+    /// Forgets those of the orders that are no longer wanted.
+    pub(crate) fn retain(&mut self, is_wanted: impl Fn(&str) -> bool) {
+        self.0.retain(|order, _| is_wanted(order));
+    }
+
+    pub(crate) fn has(&self, order: &str) -> bool {
+        self.0.contains_key(order)
+    }
+
+    pub(crate) fn waits_for_room(&self, order: &str) -> bool {
+        matches!(self.0.get(order), Some(HeldBack::Room(_)))
+    }
+
+    /// Whether another one may go out: after as long as the game has refused them so far, within `pause`, or once
+    /// `free_m3` from `list_cargo` shows at least the room that a full-hold refusal asked for.
+    pub(crate) fn allow(&self, order: &str, pause: RangeInclusive<Duration>, free_m3: Option<f64>) -> bool {
+        match self.0.get(order) {
+            None => true,
+            Some(HeldBack::After(first, last)) => {
+                last.elapsed() >= (*last - *first).clamp(*pause.start(), *pause.end())
+            }
+            Some(HeldBack::Room(needs_m3)) => free_m3.is_some_and(|free| free >= *needs_m3),
+        }
+    }
+}
+
 /// Follows a reading on its way to a limit.
 #[derive(Debug, Default)]
 pub(crate) struct Trend {
@@ -136,6 +212,44 @@ mod tests {
     use gmind_client::MockClient;
 
     const LONGEST: Duration = Duration::from_secs(2);
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_orders_are_tried_ever_more_rarely() {
+        let seconds = Duration::from_secs;
+        for (pause, tries_s) in [
+            (seconds(30)..=Duration::MAX, &[0, 30, 60, 120, 240][..]),
+            (Duration::ZERO..=seconds(60), &[0, 1, 2, 4, 8, 16, 32, 64, 124, 184, 244]),
+        ] {
+            let (mut refusals, begin, mut tried_s) = (Refusals::default(), Instant::now(), Vec::new());
+            while begin.elapsed() < seconds(300) {
+                if refusals.allow("repair", pause.clone(), None) {
+                    tried_s.push(begin.elapsed().as_secs());
+                    refusals.note("repair");
+                }
+                tokio::time::sleep(seconds(1)).await;
+            }
+            assert_eq!(tried_s, tries_s);
+            // Another order has nothing to do with it, and once the game takes one, the next goes out at once.
+            assert!(refusals.has("repair") && !refusals.has("refuel") && refusals.allow("refuel", pause.clone(), None));
+            refusals.forget("repair");
+            assert!(refusals.allow("repair", pause, None));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_hold_refusal_waits_for_room_not_time() {
+        let pause = Duration::ZERO..=Duration::from_secs(60);
+        let mut refusals = Refusals::default();
+        refusals.note_room("P1:fuel_print", 14.3, Some(2.0));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!refusals.allow("P1:fuel_print", pause.clone(), None));
+        assert!(!refusals.allow("P1:fuel_print", pause.clone(), Some(14.2)));
+        assert!(refusals.allow("P1:fuel_print", pause.clone(), Some(14.3)));
+        // If a second hold still made the game refuse it despite enough reported room, fall back to time backoff.
+        refusals.note_room("P1:fuel_print", 14.3, Some(20.0));
+        assert!(!refusals.waits_for_room("P1:fuel_print"));
+        assert!(!refusals.allow("P1:fuel_print", Duration::from_secs(30)..=Duration::MAX, Some(20.0)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_trend_is_due_when_the_rest_runs_out() {

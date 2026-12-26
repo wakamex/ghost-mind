@@ -120,6 +120,45 @@ pub fn is_full_hold_error(reason: &str) -> bool {
         || reason.contains("not enough cargo")
 }
 
+/// The most room free in any cargo hold that takes general goods, by the answer to `list_cargo`.
+pub(crate) fn free_room_m3(cargo: &Value) -> Option<f64> {
+    cargo["containers"]
+        .as_array()?
+        .iter()
+        .filter(|hold| hold["dedicated"] != true)
+        .filter_map(|hold| hold["free"].as_f64())
+        .reduce(f64::max)
+}
+
+/// How many m3 of room in the hold a full-hold refusal says the order needed, if it names that.
+pub(crate) fn room_needed_m3(reason: &str) -> Option<f64> {
+    if !is_full_hold_error(reason) {
+        return None;
+    }
+    let low = reason.to_ascii_lowercase();
+    let leading = |tail: &str| {
+        let num = tail.trim_start_matches([' ', ':', '=']);
+        let end = num.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(num.len());
+        num[..end].parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0)
+    };
+    for tag in ["required", "requires", "needs", "need"] {
+        for (at, _) in low.match_indices(tag) {
+            if let Some(m3) = leading(&low[at + tag.len()..]) {
+                return Some(m3);
+            }
+        }
+    }
+    for tag in [" cargo units", " m3 would be required", " m3 required", " m3 needed"] {
+        if let Some((head, _)) = low.split_once(tag)
+            && let Some(word) = head.split_whitespace().next_back()
+            && let Some(m3) = leading(word)
+        {
+            return Some(m3);
+        }
+    }
+    None
+}
+
 /// The stacks in a hold that go to free `to_free_m3` more in it, beyond what stays of each good and what `keep` names. Of
 /// [`JUNK`] go all stacks that may, so that the next throw is long in coming. [`METAL`] goes a stack at a time, and only
 /// until `metal_frees_m3` are freed.
@@ -1579,5 +1618,26 @@ mod tests {
             .await
             .expect_err("explicit to_kg target must fail cleanly when 0 kg loaded across all stacks");
         assert!(err.to_string().contains("loaded 0 kg across"), "{err:#}");
+    }
+
+    #[test]
+    fn room_needed_and_free_room_read_full_hold_refusals_and_containers() {
+        for (reason, expected) in [
+            ("DestinationFull: free 2, required 14.3", Some(14.3)),
+            ("DestinationFull: free 2.0 m3, required: 14.3 m3", Some(14.3)),
+            ("message:NotEnoughCargoSpace: 21.00 cargo units would be required to complete this operation.", Some(21.0)),
+            ("Your cargo has 2.0 m3 free; the smallest unit here needs 24.0 m3", Some(24.0)),
+            ("DestinationFull", None),
+            ("The facility is busy: required 10", None),
+        ] {
+            assert_eq!(room_needed_m3(reason), expected, "{reason}");
+        }
+        let cargo = json!({"containers": [
+            {"container_id": 1, "free": 2.0, "dedicated": false},
+            {"container_id": 2, "free": 500.0, "dedicated": true},
+            {"container_id": 3, "free": 18.5},
+        ]});
+        assert_eq!(free_room_m3(&cargo), Some(18.5));
+        assert_eq!(free_room_m3(&json!({"items": []})), None);
     }
 }

@@ -15,8 +15,8 @@
 //! none of the daemon's files and duties, and ends with its missions.
 
 use crate::arbiter::{
-    ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
-    GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
+    ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, ESCAPE_POWER, EscapeMode, EscapeTick, FUEL_PRINTER,
+    GoalFailure, GoalKind, GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
     current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
     goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed,
@@ -34,15 +34,17 @@ use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::helm::{self, Helm};
 use crate::exec::combat::{FightMoves, FightTrack, NO_SHIP, NO_TARGET, REFUSED_SHIP, helm_of};
+use crate::exec::dock::{free_room_m3, room_needed_m3};
 use crate::exec::fit::execute_rename_ship;
 use crate::exec::gun_power::{Duty, gun_switch};
 use crate::exec::harvest::summarize_harvest_site_snapshot;
 use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
-use crate::exec::pace::SOON;
+use crate::exec::pace::{Refusals, SOON};
 use crate::exec::repair::{has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair};
 use crate::exec::shell::{INOCULATION, wants_inoculation};
+use crate::exec::shield;
 use crate::exec::wreck::visits_by_then;
 use crate::exec::wreck_clock::chance_of_exchange;
 use crate::exec::wreck_fields::wreck_table_beside;
@@ -58,7 +60,7 @@ use crate::machines::{MachineWork, needs_only_a_machine};
 use crate::mission::{Requirements, mission_sha256};
 use crate::overlay::{load_overlay_from, overlay_written};
 use crate::plan::{UNMET, check_requirements, what_is_lacking};
-use crate::refine::{REFINING, Refusals, is_refining, refining};
+use crate::refine::{REFINING, REFUSED_FOR, is_refining, refining};
 use crate::resolve::SHADE_GAP_M;
 use crate::runner::RunOptions;
 use crate::safety::{
@@ -79,6 +81,7 @@ use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -104,6 +107,10 @@ const CALLED_OFF: &str = "called off";
 const SAME_FLIGHT_M: f64 = 5.0;
 /// How often the loop looks for a repair unit that was left on. One that is told to stop still ends its run of up to 13 s.
 const STOP_REPAIR_TICKS: u64 = 16;
+/// The goal ids of some orders of the daemon's own.
+const PARKING: &str = "P1:park";
+const HOLDING: &str = "P1:hold";
+const FUEL_PRINT: &str = "P1:fuel_print";
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
 const GUN_SHOWS: Duration = Duration::from_secs(10);
@@ -261,7 +268,7 @@ struct Aboard {
     machines_refused: Option<String>,
     /// The tick of the last look at the machines.
     machines_tick: u64,
-    /// What the game has refused to [refine](crate::refine).
+    /// Which of the daemon's own orders the game has refused.
     refusals: Refusals,
     fuel: FuelWatch,
     /// When a gun was last switched for a fight that may come or for the ship's rest, and whether on, as of the last look
@@ -273,7 +280,6 @@ struct Aboard {
 #[derive(Default)]
 struct Fitted {
     leap_id: Option<Value>,
-    miner_id: Option<Value>,
     weapon_id: Option<Value>,
     weapon_range_m: f64,
     weapon_aimed: bool,
@@ -282,8 +288,6 @@ struct Fitted {
 /// What the daemon has done about the fuel.
 #[derive(Default)]
 struct FuelWatch {
-    refuel_tick: u64,
-    print_tick: u64,
     /// The machine and the recipe of the print under way.
     print: Option<(String, u64)>,
     logged: Option<Instant>,
@@ -314,6 +318,17 @@ struct Tick {
 /// Whether an order is the daemon's own, and not a goal's.
 fn is_own(goal_id: &str) -> bool {
     goal_id.starts_with("P0:") || goal_id.starts_with("P1:")
+}
+
+/// How long an order of the daemon's own waits when the game has refused the last one. An escape goes on trying,
+/// but for its order for power, which the game refuses as long as the generator is offline.
+fn waits_for(goal_id: &str) -> RangeInclusive<Duration> {
+    match goal_id {
+        ESCAPE_POWER | PARKING | HOLDING => Duration::ZERO..=Duration::from_secs(5),
+        REFINING => REFUSED_FOR,
+        _ if goal_id.starts_with("P1:") => Duration::ZERO..=Duration::from_secs(60),
+        _ => Duration::ZERO..=Duration::ZERO,
+    }
 }
 
 /// An order of the daemon itself that comes after an escape and before every goal.
@@ -480,6 +495,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.ask_goals(&mut tick);
             }
             self.hold_place(&mut tick).await;
+            self.hold_refused(&mut tick);
             self.log_mode(&tick.world);
             let (speed_mps, stood_raiders) = (tick.world.snap.speed, tick.world.snap.stands_raiders);
             self.act(tick).await?;
@@ -498,7 +514,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let is_at_rest = outcome.failed.is_empty() || speed_mps < CRAFT_PARKED_SPEED_MPS;
         let is_safe = !self.options.auto_escape || !self.escape.active && is_at_rest;
         // What a round has put into a processor last is still to come aboard.
-        let refines = self.ship.refusals.are_none() && is_refining(&self.state, &self.ship.machines);
+        let refines = !self.ship.refusals.has(REFINING) && is_refining(&self.state, &self.ship.machines);
         self.state.goals.is_empty() && self.state.breaks_off_from.is_none() && is_safe && !refines
     }
 
@@ -842,7 +858,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             chain_state,
             industry: self.ship.machines.clone(),
             fitted_leap_id: fitted.leap_id.clone(),
-            fitted_miner_id: fitted.miner_id.clone(),
             fitted_weapon_id: fitted.weapon_id.clone(),
             fitted_weapon_range_m: fitted.weapon_range_m,
             fitted_weapon_aimed: fitted.weapon_aimed,
@@ -1089,9 +1104,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if fitted.leap_id.is_none() {
             let abilities = || ghost_world::wire::parse_abilities(extras.abilities.as_ref()?).leap_module_id;
             fitted.leap_id = self.polls.leap_module_id().or_else(abilities);
-        }
-        if fitted.miner_id.is_none() {
-            fitted.miner_id = self.polls.beam_module_id().cloned();
         }
         if fitted.weapon_id.is_none() {
             let weapon = self.polls.weapon_module();
@@ -1448,12 +1460,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.tell_hooks("park", &what);
             }
         }
-        let order = |resource, command, reason| own_order("P1:park", resource, command, reason);
+        let order = |resource, command, reason| own_order(PARKING, resource, command, reason);
         tick.blocked_slots.extend([ResourceSlot::MinerOrWeapon, ResourceSlot::CargoTransfer]);
-        if world.fitted_miner_id.is_some() {
-            let why = format!("stop mining for emergency park: {reason}");
-            tick.orders.push(order(ResourceSlot::MinerOrWeapon, ShipCommand::StopMining, why));
-        }
         if self.escape.active {
             return true;
         }
@@ -1537,8 +1545,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ship.rested_in_shade = false;
         } else if input["throttle"].as_f64().is_some_and(|throttle| throttle != 0.0) {
             let why = format!("stop: another window is in front, and the throttle is open ({throttle:.4}) without an order");
-            tick.orders.push(own_order("P1:hold", ResourceSlot::HullMotion, ShipCommand::Stop, why));
+            tick.orders.push(own_order(HOLDING, ResourceSlot::HullMotion, ShipCommand::Stop, why));
         }
+    }
+
+    /// Holds back an order of the daemon's own that the game has refused, or done nothing with, for as long as it has
+    /// done so within [these limits](waits_for), or until `list_cargo` shows enough room after a full-hold refusal.
+    /// Meanwhile the lease is free, so that somebody else can change what stands in its way.
+    fn hold_refused(&mut self, tick: &mut Tick) {
+        let free_m3 = self.polls.cached_cargo().and_then(free_room_m3);
+        let refusals = &mut self.ship.refusals;
+        refusals.retain(|goal_id| goal_id == REFINING || tick.orders.iter().any(|order| order.goal_id == goal_id));
+        for order in &tick.orders {
+            if !matches!(order.command, ShipCommand::CollectCraft { .. }) {
+                refusals.forget_room(&order.goal_id);
+            }
+        }
+        tick.orders.retain(|order| refusals.allow(&order.goal_id, waits_for(&order.goal_id), free_m3));
     }
 
     /// Watches the fuel outside of an escape: brings back the ship's power, refuels from the hold, tells when it gets
@@ -1556,26 +1579,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     fn refuel(&mut self, fuel_kg: f64, tick: &mut Tick) {
-        let order = |command, reason| own_order("P1:fuel_guard", ResourceSlot::ShipSystem, command, reason);
-        let cargo_kg = self.polls.cached_cargo_fuel_kg().filter(|kg| *kg > 0.0);
-        let last = self.ship.fuel.refuel_tick;
-        if !tick.world.ws.ship_powered && fuel_kg > 10.0 {
+        let cargo_kg = self.polls.cached_cargo_fuel_kg().filter(|kg| *kg > 0.0 && fuel_kg < FUEL_GUARD_LOW_KG);
+        let (goal_id, command, why) = if !tick.world.ws.ship_powered && fuel_kg > 10.0 {
             let why = format!("restore ship power (fuel={fuel_kg:.0} kg, ship_powered=false)");
-            tick.orders.push(order(ShipCommand::SetShipPower { powered: true }, why));
-            self.options.log_decision("fuel_guard", json!({"action": "power_on", "fuel_kg": fuel_kg}));
-        } else if let Some(cargo_kg) = cargo_kg
-            && fuel_kg < FUEL_GUARD_LOW_KG
-            && (last == 0 || self.ticks.saturating_sub(last) >= 10)
-        {
-            self.ship.fuel.refuel_tick = self.ticks;
+            ("P1:power", ShipCommand::SetShipPower { powered: true }, why)
+        } else if let Some(cargo_kg) = cargo_kg {
             let why = format!(
                 "auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)"
             );
             let step = Box::new(Step::Refuel { amount: None, fuel_type: None, floor_kg: None, to_kg: None });
-            tick.orders.push(order(ShipCommand::ExecuteStep { step, known_wrecks: Vec::new(), drill_reach_m: None }, why));
-            let what = json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cargo_kg});
-            self.options.log_decision("fuel_guard", what);
-        }
+            ("P1:fuel_guard", ShipCommand::ExecuteStep { step, known_wrecks: Vec::new(), drill_reach_m: None }, why)
+        } else {
+            return;
+        };
+        tick.orders.push(own_order(goal_id, ResourceSlot::ShipSystem, command, why));
     }
 
     /// Whether no mission has anything to do with the ship but to wait.
@@ -1589,7 +1606,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Has [Debris refined](crate::refine) at rest. During a step the work beside it sees to that.
     fn watch_debris(&mut self, tick: &mut Tick) {
         let rests = self.rests(tick.world.snap.solar_system_id) && !self.escape.active;
-        if rests && self.ship.refusals.allow_a_try() && let Some(hold) = self.polls.cached_cargo() {
+        if rests && let Some(hold) = self.polls.cached_cargo() {
             tick.orders.extend(refining(&self.state, &tick.world.industry, hold));
         }
     }
@@ -1627,8 +1644,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         };
         tick.orders.push(own_order("P1:repair", ResourceSlot::RepairUnit, command, why));
-        // The next look has to tell whether the unit runs now.
-        self.polls.forget_abilities();
     }
 
     /// Switches the gun on while a player could attack the ship, so that it can fight back, and off again afterwards, and
@@ -1706,9 +1721,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn print_fuel(&mut self, headroom: &FuelHeadroom, tick: &mut Tick) {
         let Some(slot) = tick.world.find_printer(FUEL_PRINTER) else { return };
         let machine_key = format!("type:{}", slot.type_name.to_ascii_lowercase());
-        let order = |command, reason| own_order("P1:fuel_print", slot.resource(), command, reason);
-        let watch = &mut self.ship.fuel;
-        let own_print = watch.print.as_ref().filter(|(machine, _)| *machine == machine_key).map(|(_, recipe)| *recipe);
+        let order = |command, reason| own_order(FUEL_PRINT, slot.resource(), command, reason);
+        let print = self.ship.fuel.print.as_ref();
+        let own_print = print.filter(|(machine, _)| *machine == machine_key).map(|(_, recipe)| *recipe);
         let is_fuel = |recipe: &u64| [RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID].contains(recipe);
         let recipe = own_print.or_else(|| self.state.active_jobs.get(&machine_key).copied().filter(is_fuel));
         match (&slot.state, recipe, headroom.recommended_print) {
@@ -1716,22 +1731,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let why = format!("collect pre-emptive fuel print (recipe {recipe_id})");
                 tick.orders.push(order(ShipCommand::CollectCraft { machine_key, recipe_id, fit: false }, why));
             }
-            (IndustryJobState::Idle, _, Some(print))
-                if watch.print_tick == 0 || self.ticks.saturating_sub(watch.print_tick) >= 10 =>
-            {
-                watch.print_tick = self.ticks;
+            (IndustryJobState::Idle, _, Some(print)) => {
                 let (recipe_id, runs) = (print.recipe_id(), print.runs());
-                let what = json!({
-                    "machine": machine_key,
-                    "recipe_id": recipe_id,
-                    "runs": runs,
-                    "ready_fuel_kg": headroom.ready_fuel_kg,
-                    "preemptive_trigger_kg": headroom.preemptive_trigger_kg,
-                    "oxidiser_units": headroom.oxidiser_units,
-                    "combustible_kg": headroom.combustible_kg,
-                    "electrolysis_kg": headroom.electrolysis_kg,
-                });
-                self.options.log_decision("fuel_print", what);
                 let why = format!(
                     "pre-emptive fuel print r{recipe_id} x{runs} (ready {:.0} kg < trigger {:.0} kg)",
                     headroom.ready_fuel_kg, headroom.preemptive_trigger_kg
@@ -1743,13 +1744,25 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
-    /// Drops every flight of a ship that cannot move. The game would refuse it, so in danger the ship stays, as behind its
-    /// shield.
+    /// Whether the ship can only wait, because it cannot move, as behind its shield, or has to flee without power.
+    fn is_stuck(&self, world: &ArbiterWorld) -> bool {
+        world.is_held_still() || self.escape.active && !world.ws.ship_powered
+    }
+
+    /// Drops every flight of a ship that is [stuck](Session::is_stuck), and every cast of its escape unless only its
+    /// engine is offline. The game would refuse them, so in danger the ship stays where it is.
     fn hold_if_stuck(&mut self, tick: &mut Tick) {
         let mut stays = "";
-        if tick.world.is_held_still() {
+        if self.is_stuck(&tick.world) {
+            let is_shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
+            let can_cast = tick.world.ws.ship_powered && !is_shielded;
             let orders = tick.orders.len();
-            tick.orders.retain(|order| order.resource != ResourceSlot::HullMotion);
+            tick.orders.retain(|order| match order.resource {
+                ResourceSlot::HullMotion => false,
+                // That of a mission goes out and tells by its failure what is in its way.
+                ResourceSlot::CastSlot => can_cast || !is_own(&order.goal_id),
+                _ => true,
+            });
             if tick.orders.len() < orders {
                 (stays, self.escape.last_escape_fly) = ("the ship cannot move and stays where it is", None);
             }
@@ -1895,7 +1908,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         // While nothing is under way, other programs may act on the ship.
         let world = &tick.world;
-        under_way |= self.escape.active && !world.is_held_still();
+        under_way |= self.escape.active && !self.is_stuck(world);
         under_way |= self.ship.leap.is_some() || self.is_order_out();
         under_way |= want_ship(&self.state.goals, world.snap.solar_system_id).next().is_some();
         if !under_way && self.client.holds_lease() {
@@ -2002,6 +2015,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::EscapeCast) {
             self.polls.forget_surroundings();
         }
+        // The next look has to tell whether the unit runs now.
+        if win.resource == ResourceSlot::RepairUnit {
+            self.polls.forget_abilities();
+        }
         let so_far = options.progress.value();
         // A step that has come farther may fail as often as one that begins.
         if so_far != *before {
@@ -2093,12 +2110,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn book_success(&mut self, win: &CommandProposal, found: &Value, started_ms: u64, world: &ArbiterWorld) {
         let options = &self.options;
         self.failures.remove(&win.goal_id);
-        if is_for_machine(win) {
+        if takes_long(win) {
             self.polls.forget_hold();
         }
-        if win.goal_id == REFINING {
-            self.ship.refusals.note(false);
-        }
+        self.ship.refusals.forget(&win.goal_id);
         if let Some(outcome) = &mut self.outcome {
             outcome.found(&win.goal_id, found);
         }
@@ -2108,7 +2123,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
             }
             ShipCommand::StartCraft { machine_key, recipe_id, .. } => {
-                if win.goal_id == "P1:fuel_print" {
+                if win.goal_id == FUEL_PRINT {
                     self.ship.fuel.print = Some((machine_key.clone(), *recipe_id));
                 }
                 book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
@@ -2131,7 +2146,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::FlyToPoint { point, go_around, .. } => self.ordered_flight = Some((*point, *go_around)),
             ShipCommand::SetShipPower { powered: true } => {
                 self.polls.invalidate_modules();
-                (self.ship.fitted.leap_id, self.ship.fitted.miner_id) = (None, None);
+                self.ship.fitted.leap_id = None;
             }
             ShipCommand::SwitchGun { module_ids, online } => {
                 self.options.gun_power.note(module_ids, *online);
@@ -2167,14 +2182,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.ship.machines_tick = 0;
         }
         if win.goal_id == REFINING {
-            self.ship.refusals.note(true);
             self.options.log_decision("craft_refused", json!({"goal_id": win.goal_id, "error": error}));
         }
         // An aimed gun that cannot fire now will not before the escape ends.
         if matches!(win.command, ShipCommand::EngageTarget { .. }) && world.fitted_weapon_aimed {
             self.escape.gun_out = true;
         }
-        if !is_own(&win.goal_id) {
+        if is_own(&win.goal_id) {
+            let needs = matches!(win.command, ShipCommand::CollectCraft { .. })
+                .then(|| room_needed_m3(error))
+                .flatten();
+            if let Some(needs_m3) = needs {
+                let free_m3 = self.polls.cached_cargo().and_then(free_room_m3);
+                self.ship.refusals.note_room(&win.goal_id, needs_m3, free_m3);
+                self.polls.forget_hold();
+            } else {
+                self.ship.refusals.note(&win.goal_id);
+            }
+        } else {
             self.fail_goal(&win.goal_id, error, started_ms, world);
         }
     }
@@ -2211,6 +2236,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "cast destination unreachable",
                 "cast split refused",
                 "cast quote refused",
+                // (the ship's shield is up)
+                "held_still",
                 "no harvestable",
                 UNMET,
                 NO_TARGET,

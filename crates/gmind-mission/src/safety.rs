@@ -458,11 +458,6 @@ impl StaggeredPollCache {
         Self::default()
     }
 
-    /// Returns the cached Cutting Laser / Mining / Extractor `module_id` from `list_modules`, if any.
-    pub fn beam_module_id(&self) -> Option<&Value> {
-        self.cached_beam_module_id.as_ref()
-    }
-
     /// Returns the cached `list_modules` payload, if already fetched.
     pub fn cached_modules(&self) -> Option<&Value> {
         self.cached_modules.as_ref()
@@ -3720,7 +3715,7 @@ mod tests {
         assert!(cache.cached_beam_state.is_none());
         let _ = build_live_world_state_from_tick(&mut client, &snap1, &extras1, &overlay, &mut cache)
             .await;
-        assert_eq!(cache.beam_module_id(), Some(&json!(4242)));
+        assert_eq!(cache.cached_beam_module_id, Some(json!(4242)));
 
         read_live_tick_batch(&mut client, &limits, &mut cache).await.unwrap();
         assert_eq!(cache.cached_beam_state, Some(json!({"firing": true})));

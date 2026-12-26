@@ -6,11 +6,13 @@
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, FUEL_PRINTER, GoalFailure, GoalKind, GoalTick, IndustryJobState,
-    IndustrySlot, Outcome, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step, find_slot, log_order,
-    parse_industry_slots, retire,
+    IndustrySlot, Outcome, ShipCommand, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step, find_slot,
+    log_order, parse_industry_slots, retire,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
-use crate::refine::{REFINING, Refusals, refining};
+use crate::exec::dock::{free_room_m3, room_needed_m3};
+use crate::exec::pace::Refusals;
+use crate::refine::{REFINING, REFUSED_FOR, refining};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot};
 use crate::under_way::{Order, UnderWay, danger_meanwhile, usual_s};
@@ -86,13 +88,10 @@ impl MachineWork<'_> {
         let _ = timeout(Duration::ZERO, signals.feed.next(&mut seen, &[])).await;
         let (mut under_way, mut look_at) = (None::<UnderWay>, Instant::now());
         let throws_out = state.goals.iter().any(|goal| goal.id == flying && goal.throws_out());
-        if throws_out {
-            // It makes the room that a refused job may have lacked.
-            *refusals = Refusals::default();
-        }
-        let mut refines = false;
+        let (mut refines, mut last_free_m3) = (false, None);
         let ended = loop {
-            let is_time = throws_out && signals.only_waits() && refusals.allow_a_try();
+            let may_refine = refusals.waits_for_room(REFINING) || refusals.allow(REFINING, REFUSED_FOR, last_free_m3);
+            let is_time = throws_out && signals.only_waits() && may_refine;
             // Something can have come aboard since the last time.
             if is_time && !refines {
                 look_at = Instant::now();
@@ -133,16 +132,28 @@ impl MachineWork<'_> {
                             book_craft(state, slots, &win, &found, options);
                             failures.remove(&win.goal_id);
                             if win.goal_id == REFINING {
-                                refusals.note(false);
+                                refusals.forget(REFINING);
                             }
                         }
                         Err(error) => {
+                            let text = format!("{error:#}");
                             if let Some(sink) = &options.log {
-                                let what = json!({"goal_id": win.goal_id, "error": format!("{error:#}")});
+                                let what = json!({"goal_id": win.goal_id, "error": text});
                                 sink.write("decision", "craft_refused", what);
                             }
                             if win.goal_id == REFINING {
-                                refusals.note(true);
+                                let needs = matches!(win.command, ShipCommand::CollectCraft { .. })
+                                    .then(|| room_needed_m3(&text))
+                                    .flatten();
+                                match needs {
+                                    Some(needs_m3) => refusals.note_room(REFINING, needs_m3, last_free_m3),
+                                    None => refusals.note(REFINING),
+                                }
+                                if !state.goals.iter().any(needs_only_a_machine) {
+                                    let _ = state.save();
+                                    look_at = Instant::now() + LOOK_AGAIN;
+                                    continue;
+                                }
                             } else {
                                 refused.insert(win.goal_id, Instant::now());
                             }
@@ -186,7 +197,15 @@ impl MachineWork<'_> {
             let (mut orders, mut finished) = (Vec::new(), Vec::new());
             // The step may have gone on during the look.
             if refines && signals.only_waits() {
-                orders = refining(state, slots, &hold);
+                last_free_m3 = free_room_m3(&hold);
+                let mut wanted = refining(state, slots, &hold);
+                for order in &wanted {
+                    if !matches!(order.command, ShipCommand::CollectCraft { .. }) {
+                        refusals.forget_room(REFINING);
+                    }
+                }
+                wanted.retain(|_| refusals.allow(REFINING, REFUSED_FOR, last_free_m3));
+                orders = wanted;
             }
             for (idx, goal) in state.goals.iter_mut().enumerate() {
                 let told = match &mut outcome {

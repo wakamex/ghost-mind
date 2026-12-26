@@ -9,35 +9,18 @@ use crate::arbiter::{ActiveGoal, ArbiterState, CommandProposal, IndustryJobState
 use crate::machines::LOOK_AGAIN;
 use serde_json::Value;
 use std::collections::HashMap;
-use tokio::time::Instant;
+use std::ops::RangeInclusive;
+use std::time::Duration;
 
 /// The goal id of these orders, which are the daemon's own.
 pub(crate) const REFINING: &str = "P1:refine";
+/// How long the next one waits when the game has refused one. A ship whose pairing does not allow them tries ever more
+/// rarely.
+pub(crate) const REFUSED_FOR: RangeInclusive<Duration> = LOOK_AGAIN..=Duration::MAX;
 /// The goods to refine, by which recipe, and how many pieces a run takes.
 const SALVAGE: [(&str, u64, f64); 2] = [("Debris", 158, 10.0), ("Cargo Debris", 157, 5.0)];
 /// How many runs of these the game takes in one job.
 const MOST_RUNS: f64 = 10.0;
-
-/// The first and the last time that the game has refused one of these orders since it last took one.
-#[derive(Debug, Default)]
-pub(crate) struct Refusals(Option<(Instant, Instant)>);
-
-impl Refusals {
-    pub(crate) fn note(&mut self, is_refused: bool) {
-        let now = Instant::now();
-        self.0 = is_refused.then(|| (self.0.map_or(now, |(first, _)| first), now));
-    }
-
-    pub(crate) fn are_none(&self) -> bool {
-        self.0.is_none()
-    }
-
-    /// Whether another order may go out: at first after 30 s, and then after as long as the game has refused them so far.
-    /// A ship whose pairing does not allow them tries ever more rarely.
-    pub(crate) fn allow_a_try(&self) -> bool {
-        self.0.is_none_or(|(first, last)| last.elapsed() >= LOOK_AGAIN.max(last - first))
-    }
-}
 
 /// The next orders to the processors aboard, by what is in the `hold`: to take a job with such goods out, and to put the
 /// next one in. Without a mission that throws goods out, only what these orders have put in comes out again.
@@ -108,7 +91,6 @@ mod tests {
     use crate::arbiter::tests::goal_of;
     use crate::arbiter::{arbitrate, parse_industry_slots};
     use serde_json::json;
-    use std::time::Duration;
 
     const ROUND: &str = r#"[{"do": "wreck_round", "repeat": true}]"#;
     const FLIGHT: &str = r#"[{"do": "travel", "point": [0, 0, 0]}]"#;
@@ -198,24 +180,5 @@ mod tests {
         orders.push(wanted);
         let winners = arbitrate(orders, &Default::default());
         assert_eq!(winners.iter().map(|win| &win.goal_id[..]).collect::<Vec<_>>(), ["ore"]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn refused_orders_are_tried_ever_more_rarely() {
-        let mut refusals = Refusals::default();
-        let begin = Instant::now();
-        let mut tried_s = Vec::new();
-        while begin.elapsed() < Duration::from_secs(3_600) {
-            if refusals.allow_a_try() {
-                tried_s.push(begin.elapsed().as_secs());
-                refusals.note(true);
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        assert_eq!(tried_s, [0, 30, 60, 120, 240, 480, 960, 1_920]);
-        refusals.note(false);
-        assert!(refusals.are_none() && refusals.allow_a_try());
-        refusals.note(true);
-        assert!(!refusals.allow_a_try());
     }
 }

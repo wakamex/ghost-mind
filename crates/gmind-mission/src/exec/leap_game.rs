@@ -46,6 +46,7 @@ use crate::exec::cast::FORMS_S;
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::hunter_game::GameHunter;
 use crate::exec::laid_cast;
+use crate::fuel::{FIELD_FUEL_OUTPUT_KG_PER_RUN, RECIPE_FIELD_FUEL_ID};
 use anyhow::{Result, anyhow, bail, ensure};
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::safety_filter::point_to_segment_distance;
@@ -178,6 +179,10 @@ pub(crate) const RAILGUN_ID: u64 = 111;
 const REPAIR_ID: u64 = 112;
 pub(crate) const SECOND_RAILGUN_ID: u64 = 113;
 pub(crate) const REFINER_ID: u64 = 114;
+const SHIELD_ID: u64 = 115;
+/// How long after the order to lower it the shield still holds the ship, and how long until it can go up again.
+const SHIELD_DROPS_S: f64 = 11.0;
+const SHIELD_COOLS_S: f64 = 66.0;
 /// How long a run of the unit that repairs the hull lasts, what it takes as it begins, and what it gives back as it ends.
 const RUN_S: f64 = 12.5;
 const RUN_MJ: f64 = 30.0;
@@ -227,6 +232,8 @@ pub(crate) struct Printer {
     pub most_runs: Option<u64>,
     /// Whether the answer to an order that takes out a job is lost, by how many came before it.
     pub loses: Option<fn(usize) -> bool>,
+    /// An order that the game refuses, and why.
+    pub refuses: Option<(&'static str, &'static str)>,
     orders: usize,
     /// Whether the game takes no connection beside the first.
     pub has_no_link: bool,
@@ -237,12 +244,17 @@ pub(crate) struct Printer {
     pub started: Vec<f64>,
     pub runs: Vec<u64>,
     pub collected: Vec<f64>,
+    /// How much D-Fuel it has made, which all lies in the hold.
+    pub fuel_kg: f64,
 }
 
 impl Printer {
     fn reply(&mut self, command: &str, args: &Value, now_s: f64) -> Option<Result<Value>> {
         let job_s = self.job_s?;
         let refused = |why: &str| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+        if let Some((_, why)) = self.refuses.filter(|(refused, _)| *refused == command) {
+            return refused(why);
+        }
         match command {
             "list_industry" => {
                 let job = self.job.map(|(recipe_id, done_s)| {
@@ -275,8 +287,11 @@ impl Printer {
                 if self.job.is_none() {
                     return refused("The facility has no job: start_job first");
                 }
-                if self.job.take_if(|(_, done_s)| now_s >= *done_s).is_none() {
+                let Some((recipe_id, _)) = self.job.take_if(|(_, done_s)| now_s >= *done_s) else {
                     return refused("The job is not done");
+                };
+                if recipe_id == RECIPE_FIELD_FUEL_ID {
+                    self.fuel_kg += self.runs[self.runs.len() - 1] as f64 * FIELD_FUEL_OUTPUT_KG_PER_RUN;
                 }
                 self.collected.push(now_s);
                 if self.loses.is_some_and(|loses| loses(self.collected.len() - 1)) {
@@ -411,6 +426,36 @@ impl RepairUnit {
     /// One that somebody has switched on before.
     pub fn left_on() -> Self {
         Self { is_on: true, on_since_s: -RUNS_SHOWN_S, ..Self::default() }
+    }
+}
+
+/// A Displacement Shield. Until it has dropped, the ship cannot move nor turn onto a plot, and nothing comes of an order
+/// to repair it.
+pub(crate) struct Shield {
+    is_up: bool,
+    /// When it was last raised or lowered.
+    since_s: f64,
+}
+
+impl Shield {
+    /// One that has been up for long.
+    pub fn up() -> Self {
+        Self { is_up: true, since_s: f64::NEG_INFINITY }
+    }
+
+    fn holds(&self, now_s: f64) -> bool {
+        self.is_up || now_s < self.since_s + SHIELD_DROPS_S
+    }
+
+    fn told(&self, now_s: f64) -> Value {
+        let (name, cools) = ("Displacement Shield", !self.is_up && now_s < self.since_s + SHIELD_COOLS_S);
+        json!({
+            "module_id": SHIELD_ID, "name": name, "type_name": name, "online": true, "slot_online": true,
+            "active": self.is_up, "cooldown": cools, "abilities": [
+                {"ability": "activate_effect", "commands": ["activate_module"], "usable": !self.is_up && !cools},
+                {"ability": "deactivate_effect", "commands": ["deactivate_module"], "usable": self.is_up},
+            ]
+        })
     }
 }
 
@@ -716,6 +761,10 @@ pub(crate) struct LeapGame {
     pub hits: Vec<(f64, f64)>,
     pub signals: Arc<EventSignals>,
     pub repair_unit: Option<RepairUnit>,
+    pub shield: Option<Shield>,
+    /// Whether the ship's breaker has tripped, which leaves it without power, and what the game refuses for now.
+    pub is_dark: bool,
+    pub refuses: &'static [&'static str],
     /// What an Armilla among the `raiders` brings to the pilot's shell. Without it, one does nothing.
     pub corruption: Option<Corruption>,
     /// A gun on the ship, with NPC ships around, and a second one of the same kind.
@@ -1032,6 +1081,9 @@ impl LeapGame {
             hits: Vec::new(),
             signals: EventSignals::new(),
             repair_unit: None,
+            shield: None,
+            is_dark: false,
+            refuses: &[],
             corruption: None,
             gun: None,
             second_gun: None,
@@ -1175,6 +1227,20 @@ impl LeapGame {
         }
     }
 
+    fn is_shielded(&self) -> bool {
+        self.shield.as_ref().is_some_and(|shield| shield.holds(self.time_s))
+    }
+
+    /// Lowers the shield, as another program or the pilot does.
+    pub fn lower_shield(&mut self) {
+        self.shield = Some(Shield { is_up: false, since_s: self.time_s });
+    }
+
+    /// How fast the ship can fly now without a Leap.
+    fn cruises_at_mps(&self) -> f64 {
+        if self.is_dark || self.is_shielded() { 0.0 } else { self.cruise_mps }
+    }
+
     fn repair_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         let unit = self.repair_unit.as_ref()?;
         let shows_run = unit.ends_s.is_some() && self.time_s >= unit.on_since_s + RUNS_SHOWN_S;
@@ -1197,13 +1263,15 @@ impl LeapGame {
                 if !is_on && !shows_run {
                     return Some(Err(anyhow!(GameError::new(-32000, "game_error", "The module is not active"))));
                 }
-                // The game takes the order also while it holds the ship after a landing, but then nothing comes of it.
-                let (is_on, now) = (is_on && !self.taken(), self.time_s);
+                // The game takes the order also while it holds the ship after a landing, and behind a shield, but then
+                // nothing comes of it.
+                let (is_on, now) = (is_on && !self.taken() && !self.is_shielded(), self.time_s);
                 let unit = self.repair_unit.as_mut()?;
                 (unit.is_on, unit.on_since_s) = (is_on, if is_on { now } else { unit.on_since_s });
                 self.run_repair_unit();
                 let runs = self.repair_unit.as_ref()?.ends_s.is_some();
-                Some(Ok(json!({"active": runs, "issued": true, "pending": false})))
+                let note = (!runs).then_some("its slot does not show it running");
+                Some(Ok(json!({"active": runs, "issued": true, "pending": false, "note": note})))
             }
             _ => None,
         }
@@ -1946,6 +2014,10 @@ impl LeapGame {
             let gone = GameError::new(-32000, "no_character", "No character is in session");
             return Some(Err(anyhow!(gone)));
         }
+        if self.refuses.contains(&command) {
+            let why = "The game refused it (declined: Breaker tripped: No generator)";
+            return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+        }
         if command == "get_shell_status" && self.danger.is_some_and(|(at, locks)| !locks && self.requests > at) {
             return Some(Ok(json!({"shell_points": 65.0, "shell_points_cap": 100.0})));
         }
@@ -1971,7 +2043,7 @@ impl LeapGame {
                         "The Leap is engaged: release it with stop or deactivate_module",
                     ))));
                 }
-                if self.cruise_mps == 0.0 {
+                if self.cruises_at_mps() == 0.0 {
                     self.refused_flights += 1;
                     return Some(Err(anyhow!(GameError::new(-32000, "can_move", "The ship cannot move: its max speed is 0"))));
                 }
@@ -2228,7 +2300,7 @@ impl LeapGame {
                 "max_speed": if self.leaping() && self.time_s > self.engaged[self.engaged.len() - 1].0 + self.limit_shown_s {
                     self.leap_mps
                 } else {
-                    self.cruise_mps
+                    self.cruises_at_mps()
                 },
                 "radius": 28.3
             }),
@@ -2335,6 +2407,18 @@ impl LeapGame {
                     (self.scan_since_s, self.scanning) = (self.time_s, true);
                 }
                 json!({"issued": true})
+            }
+            "set_ship_power" if self.is_dark => {
+                self.is_dark = false;
+                json!({"changed": true, "issued": true, "on": true, "pending": true})
+            }
+            "cast_plot" if self.is_dark => {
+                let why = "The game refused it (RefuseNoCastingVector)";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            }
+            "cast_plot" if self.is_shielded() => {
+                let why = "A Mass Displacement Shield holds the ship still, so it cannot turn onto a plot";
+                return Some(Err(anyhow!(GameError::new(-32000, "held_still", why))));
             }
             "cast_plot" => {
                 let to = self.cast_to(args);
@@ -2561,7 +2645,10 @@ impl LeapGame {
                 json!({"aimed": true})
             }
             "stop_mining" => {
-                self.cuts_s.extend(self.beam.take().map(|beam| self.time_s - beam.since_s));
+                let Some(beam) = self.beam.take() else {
+                    return Some(Err(anyhow!(GameError::new(-32000, "not_firing", "The beam is not on"))));
+                };
+                self.cuts_s.push(self.time_s - beam.since_s);
                 self.cut_s = self.time_s;
                 json!({"issued": true})
             }
@@ -2962,6 +3049,17 @@ impl LeapGame {
         if let (Ok(hold), "list_cargo", 1..) = (&mut told, command, debris) {
             let stack = json!({"item_id": 9_001, "type_name": "Debris", "quantity": debris, "volume": 0.15});
             hold["items"].as_array_mut().unwrap().push(stack);
+        }
+        let printed_kg = self.printer.borrow().fuel_kg;
+        if let (Ok(hold), "list_cargo", 1.0..) = (&mut told, command, printed_kg) {
+            let stack = json!({"item_id": 9_002, "type_name": "D-Fuel", "type_id": 98667, "quantity": printed_kg});
+            hold["items"].as_array_mut().unwrap().push(stack);
+        }
+        if let (Ok(told), "list_abilities" | "list_modules", Some(shield)) = (&mut told, command, &self.shield) {
+            told["modules"].as_array_mut().unwrap().push(shield.told(self.time_s));
+        }
+        if let (Ok(told), "list_abilities", true) = (&mut told, command, self.is_dark) {
+            told["ship_powered"] = json!(false);
         }
         told
     }

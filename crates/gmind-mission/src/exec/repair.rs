@@ -5,8 +5,10 @@
 //! through flights and Leaps, and while a cast charges and forms, but the transit of a cast cuts it off.
 
 use crate::exec::pace::{Patience, SOON, up_to};
+use crate::exec::shield;
 use crate::runner::RunOptions;
 use crate::safety::SafetySnapshot;
+use anyhow::{Result, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 
@@ -36,9 +38,10 @@ pub(crate) fn has_repair_unit(modules: &Value) -> bool {
     repair_units(modules).next().is_some()
 }
 
-/// The id of a unit that can begin a run now, by the answer to `list_abilities`.
+/// The id of a unit that can begin a run now, by the answer to `list_abilities`. Behind a shield the game shows one as
+/// usable too, but nothing comes of the order.
 pub(crate) fn idle_repair_unit(abilities: &Value) -> Option<&Value> {
-    unit_with(abilities, "activate_effect")
+    unit_with(abilities, "activate_effect").filter(|_| !shield::is_up(abilities))
 }
 
 /// The id of a unit that runs, also when it has been told to stop at the end of the run.
@@ -70,21 +73,24 @@ pub(crate) fn repaired_in_s(snap: &SafetySnapshot) -> f64 {
 }
 
 /// Has the unit do one run if the hull [wants it](wants_repair). The orders take about a second, so this is not for a look
-/// at a Leap, which has to be let go of on time. A run that the game refuses is tried again at the next look.
-pub(crate) async fn repair_hull(client: &mut impl GhostClient, snap: &SafetySnapshot, options: &RunOptions) {
+/// at a Leap, which has to be let go of on time. It fails when the unit does not start.
+pub(crate) async fn repair_hull(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    options: &RunOptions,
+) -> Result<()> {
     if !options.limits.has_repair_unit || !wants_repair(snap) {
-        return;
+        return Ok(());
     }
-    let Ok(abilities) = client.call("list_abilities", json!({})).await else { return };
-    let Some(unit) = idle_repair_unit(&abilities).map(|id| json!({"module_id": id})) else { return };
-    let started = client.call("activate_module", unit.clone()).await;
-    if !started.is_ok_and(|told| told["active"] == true) {
-        return;
-    }
+    let abilities = client.call("list_abilities", json!({})).await?;
+    let Some(unit) = idle_repair_unit(&abilities).map(|id| json!({"module_id": id})) else { return Ok(()) };
+    let told = client.call("activate_module", unit.clone()).await?;
+    ensure!(told["active"] == true, "the repair unit does not start: {}", told["note"].as_str().unwrap_or_default());
     // Left on, it would do one run after the other, also with a whole hull. Told to stop, it still ends this one.
     let pause = up_to(SOON, options.poll_interval);
     let mut patience = Patience::new(STOP_TRIES, pause);
     while patience.wait(client, &[], pause).await && client.call("deactivate_module", unit.clone()).await.is_err() {}
+    Ok(())
 }
 
 #[cfg(test)]

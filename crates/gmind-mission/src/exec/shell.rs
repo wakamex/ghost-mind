@@ -50,5 +50,6 @@ pub(crate) async fn inoculate(client: &mut impl GhostClient, snap: &SafetySnapsh
 /// Sees to the pilot's shell and to the hull after a look that found no danger.
 pub(crate) async fn look_after(client: &mut impl GhostClient, snap: &SafetySnapshot, options: &RunOptions) {
     inoculate(client, snap, options).await;
-    repair_hull(client, snap, options).await;
+    // A run that the game refuses is tried again at the next look.
+    let _ = repair_hull(client, snap, options).await;
 }

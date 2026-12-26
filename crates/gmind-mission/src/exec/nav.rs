@@ -1084,7 +1084,7 @@ impl TravelLeg {
                 inoculate(client, &snap, options).await;
                 // A flight that waits for the charge of its next Leap has none to spare.
                 if self.leap.is_none() && self.recharging_for_mps.is_none() {
-                    repair_hull(client, &snap, options).await;
+                    let _ = repair_hull(client, &snap, options).await;
                 }
             }
 

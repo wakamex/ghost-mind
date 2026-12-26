@@ -10,8 +10,8 @@ use crate::exec::hunter_game::GameHunter;
 use ghost_world::hunter::HunterShip;
 use crate::exec::leap::ACROSS_THE_NOSE;
 use crate::exec::leap_game::{
-    Change, Changes, Corruption, LeapGame, PRINTER_ID, RAILGUN_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard,
-    listen,
+    Change, Changes, Corruption, LeapGame, PRINTER_ID, RAILGUN_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, Shield,
+    heard, listen,
 };
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
@@ -661,7 +661,7 @@ async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_r
     assert!(inner.history().iter().any(|c| c.command == "refuel" && c.arguments == json!({"item_id": 5001})));
     assert!(inner.history().iter().any(|c| c.command == "set_ship_power" && c.arguments == json!({"on": true})));
     let body = std::fs::read_to_string(&log_path).unwrap();
-    assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_guard\""), "{body}");
+    assert!(body.contains("\"goal_id\":\"P1:fuel_guard\"") && body.contains("\"goal_id\":\"P1:power\""), "{body}");
     assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_low\""), "{body}");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -912,7 +912,7 @@ async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
     );
     let body = std::fs::read_to_string(&log_path).unwrap();
     assert!(body.contains("\"name\":\"fuel_headroom\""), "{body}");
-    assert!(body.contains("\"name\":\"fuel_print\""), "{body}");
+    assert!(body.contains("\"goal_id\":\"P1:fuel_print\""), "{body}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3842,13 +3842,9 @@ fn game_in_sunlight(cruise_mps: f64) -> LeapGame {
     game
 }
 
-/// Fills the hold with fuel and leaves so little in the bays that the daemon refuels at once.
+/// Leaves so little fuel in the bays that the daemon refuels at once from the hold.
 fn run_low_on_fuel(game: &mut LeapGame) {
-    game.fuel_kg = 100.0;
-    let fuel = json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]});
-    game.mock.set_default("list_cargo", fuel);
-    // That fills the bays, so not all of it goes in.
-    game.mock.set_default("refuel", json!({"loads": 1, "pending": false, "amount": 60.0, "requested": 100.0}));
+    (game.fuel_kg, game.hold_kg) = (100.0, 100.0);
 }
 
 /// Runs the daemon with `steps` put on its stack after 10 s.
@@ -4131,9 +4127,14 @@ async fn a_ship_that_cannot_move_gives_the_lease_back_in_danger() {
 
 #[tokio::test(start_paused = true)]
 async fn a_ship_that_cannot_move_stays_behind_its_shield_and_leaves_the_lease_free() {
-    // Shot at in sunlight, where a ship that can move flies off.
-    for (cruise_mps, flies) in [(77.7, true), (0.0, false)] {
+    // Shot at in sunlight, where a ship that can move flies or casts off.
+    let shield: fn(&mut LeapGame) = |game| {
+        game.shield = Some(Shield::up());
+        game.fit_cast_gear();
+    };
+    for (cruise_mps, prepare, flies) in [(77.7, None, true), (0.0, None, false), (77.7, Some(shield), false)] {
         let mut game = game_in_sunlight(cruise_mps);
+        prepare.iter().for_each(|prepare| prepare(&mut game));
         game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
         game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
         let (_, log) = watch_game(&mut game, "sealed", 90, None).await;
@@ -5999,6 +6000,190 @@ async fn a_repair_waits_for_the_answer_of_a_machine_and_of_a_refuelling() {
     assert!(game.time_s < 21.0, "20 ticks took {:.1} s", game.time_s);
 }
 
+/// Behind its shield the game shows the repair unit as usable, but nothing comes of the order until the shield is down.
+#[tokio::test(start_paused = true)]
+async fn a_worn_ship_behind_its_shield_leaves_the_lease_free_and_is_repaired_once_the_shield_is_down() {
+    let (mut game, _) = game_at_rest();
+    (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 41.0);
+    game.shield = Some(Shield::up());
+    game.later = vec![(60.0, LeapGame::lower_shield)];
+    let (_, log) = watch_game(&mut game, "worn_shielded", 120, None).await;
+    let [began_s] = repairs(&game)[..] else { panic!("{:?}", repairs(&game)) };
+    assert!((71.0..80.0).contains(&began_s) && game.hull_damage() == 0.0, "at {began_s} s");
+    let ordered = named(&log, "arbiter").len();
+    let is_short = |held: &[(f64, bool); 2]| held[1].0 - held[0].0 < 2.5;
+    assert!(ordered <= 7 && game.leases.as_chunks::<2>().0.iter().all(is_short), "{ordered} orders, {:?}", game.leases);
+    assert!(game.leases[0].0 > 60.0, "{:?}", game.leases);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_of_the_daemons_own_that_the_game_refuses_goes_out_ever_more_rarely() {
+    let dark: Change = |game| (game.is_dark, game.refuses) = (true, &["set_ship_power"]);
+    let dry: Change = |game| {
+        run_low_on_fuel(game);
+        game.refuses = &["refuel"];
+    };
+    let spent: Change = |game| {
+        (game.printer.borrow_mut().job_s, game.printer.borrow_mut().is_for_emergencies) = (Some(10.0), true);
+        (game.fuel_kg, game.refuses) = (350.0, &["start_job"]);
+        game.mock.set_default("list_cargo", json!({"items": [
+            {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+            {"type_name": "Organics", "type_id": 96697, "quantity": 600.0},
+        ]}));
+    };
+    let worn: Change = |game| {
+        (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 500.0);
+        game.refuses = &["activate_module"];
+    };
+    for (goal_id, prepare) in [
+        ("P1:power", dark),
+        ("P1:fuel_guard", dry),
+        ("P1:fuel_print", spent),
+        ("P1:repair", worn),
+    ] {
+        let (dir, (mut game, _)) = (temp_dir(&goal_id[3..]), game_at_rest());
+        let overlay = dir.join("overlay.toml");
+        let policy = "home_system_id = 30000009\nreturn_casts_from_away = 1\nper_cast_fuel_kg = 170.0\n";
+        std::fs::write(&overlay, format!("[fuel]\n{policy}")).unwrap();
+        prepare(&mut game);
+        game.later = vec![(130.0, |game| game.refuses = &[])];
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, Some(overlay))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let ordered = told(&log, "arbiter");
+        assert!(ordered.iter().all(|order| order.0 == goal_id), "{ordered:?}");
+        let (refused, taken): (Vec<f64>, Vec<f64>) = ordered.iter().map(|order| order.1).partition(|at| *at < 130.0);
+        // The answer to a refuelling takes 3 s, so its second order goes out after 3 s and not after one.
+        assert!((6..=9).contains(&refused.len()), "{goal_id}: {refused:?}");
+        assert!(!taken.is_empty() && taken[0] - refused[refused.len() - 1] < 65.0, "{goal_id}: {refused:?}, {taken:?}");
+        // Others can act on the ship in between. Only the second order follows the first at once.
+        let held = game.leases.as_chunks::<2>().0.iter().filter(|held| held[0].0 < 130.0);
+        let held_s: Vec<f64> = held.map(|held| held[1].0 - held[0].0).collect();
+        let is_free = held_s.iter().sum::<f64>() < 30.0;
+        assert!(is_free && held_s.len() + 1 >= refused.len(), "{goal_id}: {held_s:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_print_or_refining_run_waits_for_hold_room_without_pausing_a_mission() {
+    let cargo = |free: f64| json!({
+        "containers": [{"container_id": 1, "capacity": 350.0, "free": free, "dedicated": false}],
+        "items": [
+            {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+            {"type_name": "Organics", "type_id": 96697, "quantity": 600.0},
+        ],
+    });
+    const FULL: (&str, &str) = ("collect_output", "DestinationFull: free 2, required 14.3");
+
+    let (dir, (mut game, _)) = (temp_dir("print_full_hold"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    let policy = "home_system_id = 30000009\nreturn_casts_from_away = 1\nper_cast_fuel_kg = 170.0\n";
+    std::fs::write(&overlay, format!("[fuel]\n{policy}")).unwrap();
+    (game.printer.borrow_mut().job_s, game.printer.borrow_mut().is_for_emergencies) = (Some(5.0), true);
+    game.printer.borrow_mut().refuses = Some(FULL);
+    (game.fuel_kg, game.hold_slow_s) = (350.0, 10.0);
+    game.mock.set_default("list_cargo", cargo(2.0));
+    let [out, back] = [25.0, 7.0].map(flight_for);
+    put_on_stack(&dir, &json!([out, back, out, back, out]).to_string());
+    let some_room: Change = |game| {
+        game.mock.set_default("list_cargo", json!({
+            "containers": [{"container_id": 1, "capacity": 350.0, "free": 10.0, "dedicated": false}],
+            "items": [
+                {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+                {"type_name": "Organics", "type_id": 96697, "quantity": 600.0},
+            ],
+        }));
+    };
+    let enough_room: Change = |game| {
+        game.printer.borrow_mut().refuses = None;
+        game.mock.set_default("list_cargo", json!({
+            "containers": [{"container_id": 1, "capacity": 350.0, "free": 20.0, "dedicated": false}],
+            "items": [
+                {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+                {"type_name": "Organics", "type_id": 96697, "quantity": 600.0},
+            ],
+        }));
+    };
+    game.later = vec![(170.0, some_room), (200.0, enough_room)];
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 240, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let print_orders: Vec<f64> = told(&log, "arbiter").into_iter().filter(|order| order.0 == "P1:fuel_print").map(|o| o.1).collect();
+    let [(_, done_s)] = told(&log, "mission_done")[..] else { panic!("{:?}", named(&log, "goal_error")) };
+    let collected = game.printer.borrow().collected.clone();
+    // One start, one refused collect, then nothing while the mission flies and while only 10 m3 are free, then one collect.
+    assert_eq!((print_orders.len(), game.calls["collect_output"], collected.len()), (3, 2, 1), "{print_orders:?}, {collected:?}");
+    assert!((200.0..216.0).contains(&collected[0]), "collected at {collected:?}");
+    // Five flights (~125 s) plus start + one refused collect (~22 s) finish well before 175 s with no pauses in between.
+    assert!(done_s < 175.0, "mission paused: done at {done_s} s, print orders {print_orders:?}");
+
+    // A finished refining run also waits until `list_cargo` shows enough room, not after 30 s.
+    let (mut game, _) = game_at_rest();
+    game.refiner = Some(Refiner { debris: 20, refuses: Some(FULL), ..Refiner::default() });
+    game.mock.set_default("list_cargo", json!({
+        "containers": [{"container_id": 1, "capacity": 350.0, "free": 2.0, "dedicated": false}],
+        "items": [],
+    }));
+    let free_for_refine: Change = |game| {
+        game.refiner.as_mut().unwrap().refuses = None;
+        game.mock.set_default("list_cargo", json!({
+            "containers": [{"container_id": 1, "capacity": 350.0, "free": 14.3, "dedicated": false}],
+            "items": [],
+        }));
+    };
+    game.later = vec![(110.0, free_for_refine)];
+    let (_, _) = watch_game(&mut game, "refine_full_hold", 150, Some(ROUNDS)).await;
+    let refiner = game.refiner.as_ref().unwrap();
+    let collects: Vec<f64> = refiner.orders.iter().filter(|order| order.2 == 0).map(|order| order.0).collect();
+    assert_eq!((refiner.made, collects.len()), (2, 2), "{:?}", refiner.orders);
+    assert!((110.0..126.0).contains(&collects[1]), "{collects:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn power_that_another_program_cuts_comes_back_soon_each_time() {
+    let (mut game, _) = game_at_rest();
+    let cut: Change = |game| game.is_dark = true;
+    game.later = vec![(5.0, cut), (40.0, cut)];
+    let (_, log) = watch_game(&mut game, "cut_power", 60, None).await;
+    let ordered_s: Vec<f64> = told(&log, "arbiter").iter().map(|order| order.1).collect();
+    let soon = [5.0, 40.0].iter().zip(&ordered_s).all(|(cut_s, at)| (*cut_s..cut_s + 7.0).contains(at));
+    assert!(soon && ordered_s.len() == 2, "{:?}", told(&log, "arbiter"));
+}
+
+/// As when the generator is offline: the game gives the ship no power, so it can neither fly nor cast away.
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_gets_no_power_leaves_the_lease_free_in_danger_and_flees_once_it_has_some() {
+    let mut game = game_in_sunlight(77.7);
+    game.fit_cast_gear();
+    let attacks: Change = |game| {
+        game.players = vec![("Raider", add(game.position, [0.0, 0.0, 30_000.0]), [0.0; 3])];
+        game.attackers = vec!["Raider"];
+    };
+    (game.is_dark, game.refuses) = (true, &["set_ship_power"]);
+    game.later = vec![(10.0, attacks), (90.0, |game| game.refuses = &[])];
+    let (_, log) = watch_game(&mut game, "no_power", 110, None).await;
+    let [danger] = &escapes(&log)[..] else { panic!("{:?}", escapes(&log)) };
+    let orders = told(&log, "arbiter");
+    let asked: Vec<f64> = orders.iter().filter(|order| order.0 == "P0:power").map(|order| order.1).collect();
+    let gaps: Vec<f64> = asked.windows(2).map(|two| two[1] - two[0]).collect();
+    assert!(danger.start < 15.0 && gaps.iter().all(|gap| *gap < 6.5) && asked.len() < 25, "{danger:?}, {asked:?}");
+    let in_the_dark = game.leases.as_chunks::<2>().0.iter().filter(|held| held[0].0 < 90.0);
+    let held_s: f64 = in_the_dark.map(|held| held[1].0 - held[0].0).sum();
+    assert!(held_s < 25.0, "{held_s} s: {:?}", game.leases);
+    let left_s = game.flown_from.first().map_or(game.set_out_s, |flight| flight.0);
+    assert!((90.0..100.0).contains(&left_s) && game.refused_flights <= 1, "{left_s} s, {}", game.refused_flights);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cast_behind_the_shield_fails_once_and_tells_why() {
+    let (mut game, _) = game_at_rest();
+    game.fit_cast_gear();
+    game.shield = Some(Shield::up());
+    let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    let (_, log) = watch_game(&mut game, "cast_shielded", 60, Some(cast)).await;
+    let [failed] = &named(&log, "goal_failed")[..] else { panic!("{log:#?}") };
+    let why = failed["error"].as_str().unwrap();
+    assert!(game.calls["cast_plot"] == 1 && why.contains("held_still (active Mass Displacement Shield)"), "{failed}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     let here = [500_000.0, 0.0, 0.0];
@@ -6206,7 +6391,7 @@ async fn a_run_ends_with_what_its_ship_has_refined_aboard() {
         let refiner = game.refiner.as_ref().unwrap();
         // A job of ten runs takes longer than the cast home.
         let taken_out = refiner.orders.iter().filter(|order| order.2 == 0).count();
-        let expected = if refuses.is_none() { (true, 30, 3) } else { (false, 0, 2) };
+        let expected = if refuses.is_none() { (true, 30, 3) } else { (false, 0, 1) };
         assert_eq!((refiner.job.is_none(), refiner.made, taken_out), expected, "{:?}", refiner.orders);
         assert!(refined_in_peace(&game), "{refuses:?}: {:?}", refiner.orders);
     }

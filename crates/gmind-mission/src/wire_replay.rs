@@ -471,7 +471,6 @@ fn ship_command_to_wire_calls(
             json!({"module_id": 1, "recipe_id": recipe_id, "runs": runs}),
         )],
         ShipCommand::CollectCraft { .. } => vec![("collect_output", json!({"module_id": 1}))],
-        ShipCommand::StopMining => vec![("stop_mining", json!({"module_id": 1}))],
         ShipCommand::RepairHull => {
             ["activate_module", "deactivate_module"].map(|order| (order, json!({"module_id": 1}))).to_vec()
         }
@@ -508,7 +507,6 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::EscapeCast => "EscapeCast",
         ShipCommand::StartCraft { .. } => "StartCraft",
         ShipCommand::CollectCraft { .. } => "CollectCraft",
-        ShipCommand::StopMining => "StopMining",
         ShipCommand::RepairHull => "RepairHull",
         ShipCommand::StopRepair { .. } => "StopRepair",
         ShipCommand::EngageTarget { .. } => "EngageTarget",
@@ -838,7 +836,6 @@ fn nearest_logged_player_name(ships_val: Option<&Value>, self_char_id: Option<u6
 struct ReplayWorldBuild {
     ws: ghost_world::safety_filter::WorldState,
     fitted_leap_id: Option<Value>,
-    fitted_miner_id: Option<Value>,
     fitted_weapon_id: Option<Value>,
     fitted_weapon_range_m: f64,
     fitted_weapon_aimed: bool,
@@ -960,7 +957,6 @@ fn build_replay_world_state(
     }
 
     let mut fitted_leap_id = None;
-    let mut fitted_miner_id = None;
     let mut fitted_weapon_id = None;
     let mut fitted_weapon_range_m = 0.0;
     let mut fitted_weapon_aimed = false;
@@ -993,7 +989,6 @@ fn build_replay_world_state(
         if parsed.leap_module_id.is_some() {
             fitted_leap_id = parsed.leap_module_id;
         }
-        fitted_miner_id = parsed.laser_module_id;
         let abilities = state.abilities.as_ref();
         if let Some(weapon) = abilities.and_then(|abilities| ghost_world::wire::fight_weapon(mods, abilities)) {
             (fitted_weapon_id, fitted_weapon_range_m, fitted_weapon_aimed) =
@@ -1021,7 +1016,6 @@ fn build_replay_world_state(
     ReplayWorldBuild {
         ws,
         fitted_leap_id,
-        fitted_miner_id,
         fitted_weapon_id,
         fitted_weapon_range_m,
         fitted_weapon_aimed,
@@ -1585,7 +1579,6 @@ pub fn replay_wire_logs(
                     );
                     let mut ws = built.ws;
                     let fitted_leap_id = built.fitted_leap_id;
-                    let fitted_miner_id = built.fitted_miner_id;
                     let fitted_weapon_id = built.fitted_weapon_id;
                     let fitted_weapon_range_m = built.fitted_weapon_range_m;
                     let fitted_weapon_aimed = built.fitted_weapon_aimed;
@@ -1657,7 +1650,6 @@ pub fn replay_wire_logs(
                         chain_state,
                         industry: HashMap::new(),
                         fitted_leap_id: fitted_leap_id.clone(),
-                        fitted_miner_id,
                         fitted_weapon_id,
                         fitted_weapon_range_m,
                         fitted_weapon_aimed,

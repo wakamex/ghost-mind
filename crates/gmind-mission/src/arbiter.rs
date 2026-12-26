@@ -150,7 +150,6 @@ pub enum ShipCommand {
         recipe_id: u64,
         fit: bool,
     },
-    StopMining,
     /// One run of the unit that repairs the hull.
     RepairHull,
     /// Has that unit stop at the end of its run.
@@ -244,7 +243,6 @@ pub struct ArbiterWorld {
     pub chain_state: ChainState,
     pub industry: HashMap<String, IndustrySlot>,
     pub fitted_leap_id: Option<Value>,
-    pub fitted_miner_id: Option<Value>,
     pub fitted_weapon_id: Option<Value>,
     pub fitted_weapon_range_m: f64,
     /// Whether the pilot aims that weapon, which then fires with `fire_weapon`.
@@ -874,6 +872,9 @@ pub struct EscapeMode {
     pub goal_flies_on: bool,
 }
 
+/// The goal id of an escape's order to give the ship its power back.
+pub(crate) const ESCAPE_POWER: &str = "P0:power";
+
 impl EscapeMode {
     /// Records an `EscapeCast` failure so subsequent ticks fall back to Leap escape for 15 s.
     pub fn note_cast_failed(&mut self, now_ms: u64) {
@@ -1063,7 +1064,7 @@ impl EscapeMode {
             if !world.ws.ship_powered {
                 proposals.push(CommandProposal {
                     priority: 0,
-                    goal_id: "P0:safety".into(),
+                    goal_id: ESCAPE_POWER.into(),
                     resource: ResourceSlot::ShipSystem,
                     command: ShipCommand::SetShipPower { powered: true },
                     reason: "restore ship power before escape".into(),
@@ -1823,13 +1824,8 @@ pub(crate) async fn execute_arbiter_command(
             }
             Ok(collected)
         }
-        ShipCommand::StopMining => match &world.fitted_miner_id {
-            Some(id) => client.call("stop_mining", json!({"module_id": id})).await,
-            None => Ok(Value::Null),
-        },
         ShipCommand::RepairHull => {
-            repair_hull(client, &world.snap, options).await;
-            Ok(Value::Null)
+            repair_hull(client, &world.snap, options).await.map(|()| Value::Null)
         }
         ShipCommand::StopRepair { module_id } => {
             client.call("deactivate_module", json!({"module_id": module_id})).await
@@ -2825,7 +2821,6 @@ pub(crate) mod tests {
             "start_job",
             "collect_output",
             "start_mining",
-            "stop_mining",
             "set_ship_power",
             "cast_plot",
             "cast_commit",
@@ -2872,7 +2867,6 @@ pub(crate) mod tests {
             ),
             industry,
             fitted_leap_id: Some(json!(22)),
-            fitted_miner_id: Some(json!(55)),
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
             fitted_weapon_aimed: false,
@@ -2915,11 +2909,6 @@ pub(crate) mod tests {
             .is_ok()
         );
         assert!(
-            execute_arbiter_command(&mut client, &world, &ShipCommand::StopMining, 0.0, &opts)
-                .await
-                .is_ok()
-        );
-        assert!(
             execute_arbiter_command(
                 &mut client,
                 &world,
@@ -2942,7 +2931,6 @@ pub(crate) mod tests {
         };
         assert_eq!(args_of("start_job"), json!({"module_id": 11, "recipe_id": 121, "runs": 2}));
         assert_eq!(args_of("collect_output"), json!({"module_id": 11}));
-        assert_eq!(args_of("stop_mining"), json!({"module_id": 55}));
         assert_eq!(args_of("set_ship_power"), json!({"on": true}));
     }
 
@@ -2958,7 +2946,6 @@ pub(crate) mod tests {
             chain_state,
             industry: HashMap::new(),
             fitted_leap_id: None,
-            fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
             fitted_weapon_aimed: false,
@@ -3377,7 +3364,6 @@ pub(crate) mod tests {
             chain_state: chain_state.clone(),
             industry: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
-            fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
             fitted_weapon_aimed: false,
@@ -3479,7 +3465,6 @@ pub(crate) mod tests {
             ),
             industry: HashMap::new(),
             fitted_leap_id: Some(json!(22)),
-            fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
             fitted_weapon_aimed: false,
@@ -3636,7 +3621,6 @@ pub(crate) mod tests {
             },
             industry: HashMap::new(),
             fitted_leap_id: Some(json!(101)),
-            fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
             fitted_weapon_aimed: false,
@@ -3880,7 +3864,6 @@ pub(crate) mod tests {
             },
             industry: HashMap::new(),
             fitted_leap_id: Some(json!(101)),
-            fitted_miner_id: None,
             fitted_weapon_id: None,
             fitted_weapon_range_m: 0.0,
             fitted_weapon_aimed: false,
