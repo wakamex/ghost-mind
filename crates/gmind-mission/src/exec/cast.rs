@@ -1,6 +1,6 @@
 //! Casting: the plot and the turn onto its line, the commit, the landing, and the ways round what blocks the line.
 
-use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M};
+use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M, OnlyWaits};
 use crate::exec::ExecContext;
 use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
@@ -1183,6 +1183,8 @@ async fn commit_and_land_cast(
     let mut saw_active_charge = false;
     let mut cleared_without_arrival_polls = 0u32;
     let mut wait = poll_wait;
+    // Once the cast forms, nothing stops it any more.
+    let mut only_waits = None;
 
     while patience.wait(client, &["cast_arrived"], std::mem::replace(&mut wait, poll_wait)).await {
         let st = client.call("get_cast_status", json!({})).await?;
@@ -1211,6 +1213,8 @@ async fn commit_and_land_cast(
                     {
                         return Err(why);
                     }
+                } else if only_waits.is_none() {
+                    only_waits = OnlyWaits::new(options.signals.as_ref());
                 }
                 watch_cast(client, &format!("the cast to {label}"), &parsed, FORMS_S, options).await?;
                 continue;

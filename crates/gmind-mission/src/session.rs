@@ -55,6 +55,7 @@ use crate::machines::{MachineWork, needs_only_a_machine};
 use crate::mission::{Requirements, mission_sha256};
 use crate::overlay::{load_overlay_from, overlay_written};
 use crate::plan::{UNMET, check_requirements, what_is_lacking};
+use crate::refine::{REFINING, Refusals, is_refining, refining};
 use crate::resolve::SHADE_GAP_M;
 use crate::runner::RunOptions;
 use crate::safety::{
@@ -243,6 +244,8 @@ struct Aboard {
     machines_refused: Option<String>,
     /// The tick of the last look at the machines.
     machines_tick: u64,
+    /// What the game has refused to [refine](crate::refine).
+    refusals: Refusals,
     fuel: FuelWatch,
     /// When the gun was switched on for a fight that may come, as of the last look for it.
     gun_switched: Option<Instant>,
@@ -441,6 +444,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             let is_parking = self.park(&mut tick);
             self.watch_fuel(&mut tick);
+            self.watch_debris(&mut tick);
             self.watch_hull(&mut tick);
             self.watch_gun(&mut tick).await;
             self.hold_if_stuck(&mut tick);
@@ -466,7 +470,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let Some(outcome) = &self.outcome else { return false };
         let is_at_rest = outcome.failed.is_empty() || speed_mps < CRAFT_PARKED_SPEED_MPS;
         let is_safe = !self.options.auto_escape || !self.escape.active && is_at_rest;
-        self.state.goals.is_empty() && is_safe
+        // What a round has put into a processor last is still to come aboard.
+        let refines = self.ship.refusals.are_none() && is_refining(&self.state, &self.ship.machines);
+        self.state.goals.is_empty() && is_safe && !refines
     }
 
     /// Ends the missions that are left.
@@ -737,7 +743,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let prints_fuel = self.daemon.is_some() && self.options.overlay.fuel.effective_auto_print();
         let wants_fuel = prints_fuel
             && (headroom.as_ref().is_some_and(|fuel| fuel.recommended_print.is_some()) || self.ship.fuel.print.is_some());
-        self.look_at_machines(wants_fuel).await;
+        self.look_at_machines(wants_fuel, snap.solar_system_id).await;
 
         let envelope = RiskEnvelope {
             parked_ok: parked_ok.filter(|_| snap.danger.is_none() && !snap.stranded),
@@ -1068,8 +1074,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Looks at the machines while someone wants them: when a job is done, and every 30 ticks. What one of them does that
     /// has an order tells the answer to that.
-    async fn look_at_machines(&mut self, wants_fuel: bool) {
-        let is_wanted = wants_fuel || self.state.goals.iter().any(|goal| goal_contains_craft(&goal.goal));
+    async fn look_at_machines(&mut self, wants_fuel: bool, solar_system_id: u64) {
+        let rests = self.rests(solar_system_id);
+        let wants_them = |goal: &ActiveGoal| goal_contains_craft(&goal.goal) || rests && goal.throws_out();
+        let refines = is_refining(&self.state, &self.ship.machines);
+        let is_wanted = wants_fuel || refines || self.state.goals.iter().any(wants_them);
         let last = self.ship.machines_tick;
         let is_due = last == 0 || self.ticks.saturating_sub(last) >= 30;
         if is_wanted && is_due && !self.is_order_out() {
@@ -1438,6 +1447,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
             tick.orders.push(order(ShipCommand::ExecuteStep { step, known_wrecks: Vec::new() }, why));
             let what = json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cargo_kg});
             self.options.log_decision("fuel_guard", what);
+        }
+    }
+
+    /// Whether no mission has anything to do with the ship but to wait.
+    fn rests(&self, solar_system_id: u64) -> bool {
+        let waits = |goal: &ActiveGoal| {
+            matches!(current_step(&goal.goal), Some(GoalKind::WaitUntil { .. } | GoalKind::RechargeCap { .. }))
+        };
+        want_ship(&self.state.goals, solar_system_id).next().is_none_or(waits)
+    }
+
+    /// Has [Debris refined](crate::refine) at rest. During a step the work beside it sees to that.
+    fn watch_debris(&mut self, tick: &mut Tick) {
+        let rests = self.rests(tick.world.snap.solar_system_id) && !self.escape.active;
+        if rests && self.ship.refusals.allow_a_try() && let Some(hold) = self.polls.cached_cargo() {
+            tick.orders.extend(refining(&self.state, &tick.world.industry, hold));
         }
     }
 
@@ -1879,6 +1904,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             flying: &win.goal_id,
             world: &tick.world,
             wants_fuel: tick.wants_fuel,
+            refusals: &mut self.ship.refusals,
             options: &self.options,
             signals: &self.signals,
             stacks: self.polls.stacks(),
@@ -1895,6 +1921,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn book_success(&mut self, win: &CommandProposal, found: &Value, started_ms: u64, world: &ArbiterWorld) {
         let options = &self.options;
         self.failures.remove(&win.goal_id);
+        if is_for_machine(win) {
+            self.polls.forget_hold();
+        }
+        if win.goal_id == REFINING {
+            self.ship.refusals.note(false);
+        }
         if let Some(outcome) = &mut self.outcome {
             outcome.found(&win.goal_id, found);
         }
@@ -1960,6 +1992,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The machine can have a job that somebody else has started.
         if is_for_machine(win) {
             self.ship.machines_tick = 0;
+        }
+        if win.goal_id == REFINING {
+            self.ship.refusals.note(true);
+            self.options.log_decision("craft_refused", json!({"goal_id": win.goal_id, "error": error}));
         }
         // An aimed gun that cannot fire now will not before the escape ends.
         if matches!(win.command, ShipCommand::EngageTarget { .. }) && world.fitted_weapon_aimed {

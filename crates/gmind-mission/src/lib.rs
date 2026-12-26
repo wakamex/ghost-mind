@@ -23,6 +23,7 @@ pub mod overlay;
 pub mod pack;
 pub mod plan;
 pub mod raid;
+mod refine;
 pub mod spar;
 pub mod resolve;
 pub mod runner;

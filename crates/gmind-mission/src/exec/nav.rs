@@ -1,6 +1,7 @@
 //! Navigation executors: multi-hop Leap-chain travel, rock-field waypoint flight, backtrack to
 //! clear cast, system scouting, static cast, and Creche exit.
 
+use crate::daemon::OnlyWaits;
 use crate::exec::ExecContext;
 use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
@@ -915,6 +916,8 @@ impl TravelLeg {
         let mut patience = Patience::new(options.max_flight_polls.clamp(1, 120), poll);
         let mut recharge = Trend::default();
         let mut wait = SOON.min(poll);
+        let is_recharging = self.leap.is_none() && self.recharging_for_mps.is_some();
+        let _only_waits = is_recharging.then(|| OnlyWaits::new(options.signals.as_ref()));
         loop {
             if let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &ctx.limits) {
                 let stopped = match self.leap {

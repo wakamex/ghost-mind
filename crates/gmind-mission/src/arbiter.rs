@@ -30,7 +30,7 @@ use crate::safety::{
     stays_in_shade,
 };
 use crate::stack::{HotReloadEvent, StackedMission, load_stacked_missions_from_file};
-use crate::step::{MissionStep, ModuleTarget, Step};
+use crate::step::{MissionStep, ModuleTarget, Right, Step};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
@@ -217,6 +217,8 @@ pub struct IndustrySlot {
     pub state: IndustryJobState,
     /// Recipe of the job in the slot, if it holds one.
     pub recipe_id: Option<u64>,
+    /// Whether it is a processor, which makes materials of ore and salvage, and online.
+    pub is_refiner: bool,
 }
 
 impl IndustrySlot {
@@ -447,6 +449,14 @@ impl ActiveGoal {
         let is_for_machines = |step: &GoalKind| matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders);
         let mut left = self.steps().iter().enumerate().skip(self.steps_done());
         !self.background && left.any(|(at, step)| !is_for_machines(step) || self.parked_ok.contains_key(&at))
+    }
+
+    /// Whether one of its steps may throw goods out of the hold.
+    pub(crate) fn throws_out(&self) -> bool {
+        let throws = |step: &GoalKind| {
+            matches!(step, GoalKind::DelegatedStep { step, .. } if step.rights().contains(&Right::Jettison))
+        };
+        self.steps().iter().any(throws)
     }
 
     /// Whether it is at a step that comes back for as long as it is on the stack.
@@ -2124,6 +2134,7 @@ pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot>
             type_name: type_name.clone(),
             state,
             recipe_id: m["job"]["recipe_id"].as_u64(),
+            is_refiner: m["kind"] == "processor" && m["online"] == true,
         };
         let type_key = format!("type:{}", type_name.to_ascii_lowercase());
         map.insert(type_key, slot.clone());
@@ -2312,7 +2323,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn goal_of(steps: &str) -> ActiveGoal {
+    pub(crate) fn goal_of(steps: &str) -> ActiveGoal {
         mission_to_active_goal("mission", 1, "sha123", &crate::step::parse_mission_str(steps).unwrap()).unwrap()
     }
 
@@ -2567,6 +2578,7 @@ pub(crate) mod tests {
                 type_name: "Emergency Printer".into(),
                 state: IndustryJobState::Idle,
                 recipe_id: None,
+                is_refiner: false,
             },
         );
         let snap = crate::safety::snapshot_from_values(

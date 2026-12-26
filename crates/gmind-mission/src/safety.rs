@@ -524,6 +524,11 @@ impl StaggeredPollCache {
         (self.cached_dock_status, self.cached_abilities) = (None, None);
     }
 
+    /// Has the next look into the hold come soon, after something that has changed what is in it.
+    pub(crate) fn forget_hold(&mut self) {
+        self.last_cargo_tick = None;
+    }
+
     /// Marks that an `object_added` or `object_removed` event arrived so `list_nearby` wakes
     /// within 3 ticks even while parked.
     pub fn notify_object_event(&mut self) {

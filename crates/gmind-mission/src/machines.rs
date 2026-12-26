@@ -2,7 +2,7 @@
 //!
 //! Missions that only craft share the stack with one that flies. A step can keep the daemon's loop for minutes, and a
 //! job that is done meanwhile would wait that long to be collected, and the next one to be started. [`MachineWork`]
-//! does both beside the step.
+//! does both beside the step, and has [Debris refined](crate::refine) while the step only waits.
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, FUEL_PRINTER, GoalFailure, GoalKind, GoalTick, IndustryJobState,
@@ -10,6 +10,7 @@ use crate::arbiter::{
     parse_industry_slots, retire,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
+use crate::refine::{REFINING, Refusals, refining};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot};
 use crate::under_way::{Order, UnderWay, danger_meanwhile, usual_s};
@@ -24,8 +25,10 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 /// The event that tells of a finished job.
 const JOB_READY: &str = "industry_job_ready";
+/// The event that tells of the end of a cast.
+const LANDED: &str = "cast_arrived";
 /// Time after which the machines are looked at without that event, and an order that was refused is tried again.
-const LOOK_AGAIN: Duration = Duration::from_secs(30);
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_secs(30);
 /// How often the stack file is looked at for a change.
 const FOLLOW_STACK: Duration = Duration::from_secs(1);
 
@@ -43,6 +46,8 @@ pub(crate) struct MachineWork<'a> {
     pub world: &'a ArbiterWorld,
     /// Whether the daemon wants the Emergency Printer for fuel.
     pub wants_fuel: bool,
+    /// What the game has refused to refine.
+    pub refusals: &'a mut Refusals,
     pub options: &'a RunOptions,
     pub signals: &'a EventSignals,
     /// How many stacks were in the hold before the step.
@@ -64,12 +69,13 @@ impl MachineWork<'_> {
     /// Sees `step` through, and meanwhile gives the machines their orders, one at a time and each on a connection that is
     /// opened for it beside `other`, because the step needs its own and the game closes one that is idle for 30 s. The
     /// game's client holds an order to fly back until one to a machine is answered, which can take seconds, so none goes
-    /// out while a Leap or an escape is under way, once something has attacked the ship, or while the players around it
-    /// could kill it before it got away after that. What the stack file gains or loses meanwhile counts at once, but for the
-    /// step's own goal.
+    /// out while a Leap or an escape is under way, once something has attacked the ship until a cast has taken it away
+    /// from there, or while the players around it could kill it before it got away after that. What the stack file gains
+    /// or loses meanwhile counts at once, but for the step's own goal.
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
-            state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, options, signals, stacks,
+            state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, refusals, options, signals,
+            stacks,
         } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
@@ -79,8 +85,20 @@ impl MachineWork<'_> {
         // Only what happens from now on counts.
         let _ = timeout(Duration::ZERO, signals.feed.next(&mut seen, &[])).await;
         let (mut under_way, mut look_at) = (None::<UnderWay>, Instant::now());
+        let throws_out = state.goals.iter().any(|goal| goal.id == flying && goal.throws_out());
+        if throws_out {
+            // It makes the room that a refused job may have lacked.
+            *refusals = Refusals::default();
+        }
+        let mut refines = false;
         let ended = loop {
-            let is_wanted = under_way.is_none() && !attacked && state.goals.iter().any(needs_only_a_machine);
+            let is_time = throws_out && signals.only_waits() && refusals.allow_a_try();
+            // Something can have come aboard since the last time.
+            if is_time && !refines {
+                look_at = Instant::now();
+            }
+            refines = is_time;
+            let is_wanted = under_way.is_none() && !attacked && (refines || state.goals.iter().any(needs_only_a_machine));
             let is_due = async {
                 sleep_until(look_at).await;
                 // Only the step changes this, and whenever the step goes on, this is looked at again.
@@ -95,8 +113,13 @@ impl MachineWork<'_> {
             tokio::select! {
                 biased;
                 ended = &mut step => break ended,
-                event = signals.feed.next(&mut seen, &[JOB_READY]) => {
-                    attacked |= event["event"] != JOB_READY;
+                event = signals.feed.next(&mut seen, &[JOB_READY, LANDED]) => {
+                    match event["event"].as_str() {
+                        Some(JOB_READY) => {}
+                        // Whoever attacked the ship has stayed behind.
+                        Some(LANDED) => attacked = false,
+                        _ => attacked = true,
+                    }
                     look_at = Instant::now();
                     continue;
                 }
@@ -109,13 +132,20 @@ impl MachineWork<'_> {
                             }
                             book_craft(state, slots, &win, &found, options);
                             failures.remove(&win.goal_id);
+                            if win.goal_id == REFINING {
+                                refusals.note(false);
+                            }
                         }
                         Err(error) => {
                             if let Some(sink) = &options.log {
                                 let what = json!({"goal_id": win.goal_id, "error": format!("{error:#}")});
                                 sink.write("decision", "craft_refused", what);
                             }
-                            refused.insert(win.goal_id, Instant::now());
+                            if win.goal_id == REFINING {
+                                refusals.note(true);
+                            } else {
+                                refused.insert(win.goal_id, Instant::now());
+                            }
                         }
                     }
                     let _ = state.save();
@@ -137,10 +167,10 @@ impl MachineWork<'_> {
             let looked = tokio::select! {
                 biased;
                 ended = &mut step => break ended,
-                looked = look_at_machines(other, options) => looked,
+                looked = look_at_machines(other, refines, options) => looked,
             };
             look_at = Instant::now() + LOOK_AGAIN;
-            let Some((client, now, snap)) = looked else {
+            let Some((client, now, hold, snap)) = looked else {
                 let goals = state.goals.iter().filter(|goal| needs_only_a_machine(goal));
                 refused.extend(goals.map(|goal| (goal.id.clone(), Instant::now())));
                 continue;
@@ -154,6 +184,10 @@ impl MachineWork<'_> {
                 }
             }
             let (mut orders, mut finished) = (Vec::new(), Vec::new());
+            // The step may have gone on during the look.
+            if refines && signals.only_waits() {
+                orders = refining(state, slots, &hold);
+            }
             for (idx, goal) in state.goals.iter_mut().enumerate() {
                 let told = match &mut outcome {
                     Some(outcome) => outcome.tick(goal, &world),
@@ -199,14 +233,16 @@ pub(crate) fn needs_only_a_machine(goal: &ActiveGoal) -> bool {
     matches!(current_step(&goal.goal), Some(GoalKind::CraftOrder { .. } | GoalKind::FinishOrders))
 }
 
-/// Looks at the machines, and at the ship, because the step may have brought it near others, on a connection of its own,
-/// which an order can then go out on.
+/// Looks at the machines, into the hold if asked to, and at the ship, because the step may have brought it near others,
+/// on a connection of its own, which an order can then go out on.
 async fn look_at_machines<C: GhostClient>(
     other: Option<&C>,
+    into_the_hold: bool,
     options: &RunOptions,
-) -> Option<(C::Beside, HashMap<String, IndustrySlot>, SafetySnapshot)> {
+) -> Option<(C::Beside, HashMap<String, IndustrySlot>, Value, SafetySnapshot)> {
     let mut client = other?.beside().await.ok()?;
     let machines = client.call("list_industry", json!({})).await.ok()?;
+    let hold = if into_the_hold { client.call("list_cargo", json!({})).await.ok()? } else { Value::Null };
     let snap = read_safety_snapshot(&mut client, &options.limits).await.ok()?;
-    Some((client, parse_industry_slots(&machines), snap))
+    Some((client, parse_industry_slots(&machines), hold, snap))
 }

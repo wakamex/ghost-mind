@@ -32,7 +32,8 @@
 //! not steered around them here, but a Leap or a flight straight on into the rock or the gate fails the test.
 //!
 //! A printer does what it is told at once, but the game answers 1 s after an order to start a job, and 2.5 s after
-//! one to collect what a job has made. It tells of a finished job 0.3 s late.
+//! one to collect what a job has made. It tells of a finished job 0.3 s late. A processor that refines Debris does the
+//! same, and takes 3 s and ten pieces for each run.
 //!
 //! The game is itself a client, for a test that has one connection. [`LeapGame::share`] serves any number of them.
 //!
@@ -171,6 +172,7 @@ pub(crate) fn heard() -> Vec<String> {
 pub(crate) const RAILGUN_ID: u64 = 111;
 const REPAIR_ID: u64 = 112;
 pub(crate) const SECOND_RAILGUN_ID: u64 = 113;
+pub(crate) const REFINER_ID: u64 = 114;
 /// How long a run of the unit that repairs the hull lasts, what it takes as it begins, and what it gives back as it ends.
 const RUN_S: f64 = 12.5;
 const RUN_MJ: f64 = 30.0;
@@ -267,6 +269,55 @@ impl Printer {
                 Some(Ok(json!({"collected": true, "items": [{"type_name": "Railgun"}]})))
             }
             _ => None,
+        }
+    }
+}
+
+/// The processor of a ship, and the Debris in its hold.
+#[derive(Debug, Default)]
+pub(crate) struct Refiner {
+    pub is_offline: bool,
+    /// An order that the game refuses, and why.
+    pub refuses: Option<(&'static str, &'static str)>,
+    /// How many pieces are aboard, and how many every wreck brings.
+    pub debris: u64,
+    pub a_wreck: u64,
+    /// The runs of the job in it, and when it is done.
+    pub job: Option<(u64, f64)>,
+    /// When it was given each order, what the ship did then, and the runs of the job, or 0 to take one out.
+    pub orders: Vec<(f64, &'static str, u64)>,
+    /// How many runs have come out of it.
+    pub made: u64,
+}
+
+impl Refiner {
+    fn listed(&self, now_s: f64) -> Value {
+        let state = |done_s: f64| if now_s < done_s { "running" } else { "ready" };
+        json!({
+            "module_id": REFINER_ID, "name": "Emergency Processor", "kind": "processor", "online": !self.is_offline,
+            "job": self.job.map(|(_, done_s)| json!({"recipe_id": 158, "state": state(done_s)}))
+        })
+    }
+
+    fn reply(&mut self, command: &str, args: &Value, now_s: f64, does: &'static str) -> Result<Value> {
+        let asked = args["runs"].as_u64().unwrap_or(0);
+        self.orders.push((now_s, does, asked));
+        let refused = |why: &str| Err(anyhow!(GameError::new(-32000, "game_error", why)));
+        if let Some((_, why)) = self.refuses.filter(|(refused, _)| *refused == command) {
+            return refused(why);
+        }
+        match (command, self.job) {
+            ("start_job", None) => {
+                let is_right = args["recipe_id"] == 158 && (1..=10).contains(&asked) && 10 * asked <= self.debris;
+                assert!(is_right && !self.is_offline, "{args} with {} pieces aboard", self.debris);
+                (self.debris, self.job) = (self.debris - 10 * asked, Some((asked, now_s + 3.0 * asked as f64)));
+                Ok(json!({"started": true, "runs": asked as f64}))
+            }
+            ("collect_output", Some((runs, done_s))) if now_s >= done_s => {
+                (self.made, self.job) = (self.made + runs, None);
+                Ok(json!({"collected": true, "items": [{"type_name": "Nickel-iron"}]}))
+            }
+            _ => refused("The facility is busy"),
         }
     }
 }
@@ -638,6 +689,7 @@ pub(crate) struct LeapGame {
     pub locus: Option<(Vec3, bool)>,
     pub laid: LaidCasts,
     pub printer: Rc<RefCell<Printer>>,
+    pub refiner: Option<Refiner>,
     /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
     pub jump_times: [f64; 4],
     gear: Vec<(u64, &'static str)>,
@@ -951,6 +1003,7 @@ impl LeapGame {
                 laid: Vec::new(),
             },
             printer: Rc::default(),
+            refiner: None,
             jump_times: JUMP_S,
             gear: Vec::new(),
             plotted: None,
@@ -1572,6 +1625,9 @@ impl LeapGame {
             if self.wrecks.iter().any(|&(other, _, place)| other == id && is_in_reach(place)) {
                 self.looted.push(id);
                 self.junk.push(self.looted.len() as u64);
+                if let Some(refiner) = &mut self.refiner {
+                    refiner.debris += refiner.a_wreck;
+                }
             }
         }
         let (now_s, events) = (self.time_s, &mut self.events);
@@ -1659,10 +1715,14 @@ impl LeapGame {
             self.events.push("locked_by");
             self.tell_of_hit(&format!("{damage} from Frail Mycena - Penetrates"));
         }
-        let told_s = self.printer.borrow().job.map(|(_, done_s)| done_s + JOB_TOLD_S);
-        if told_s.is_some_and(|at| (at..at + STEP_S).contains(&self.time_s)) {
-            self.events.push("industry_job_ready");
-            self.signal("industry_job_ready", json!({"module_id": PRINTER_ID}));
+        let printed_s = self.printer.borrow().job.map(|(_, done_s)| done_s);
+        let refined_s = self.refiner.as_ref().and_then(|refiner| refiner.job).map(|(_, done_s)| done_s);
+        for (module_id, done_s) in [(PRINTER_ID, printed_s), (REFINER_ID, refined_s)] {
+            let told_s = done_s.map(|at| at + JOB_TOLD_S);
+            if told_s.is_some_and(|at| (at..at + STEP_S).contains(&self.time_s)) {
+                self.events.push("industry_job_ready");
+                self.signal("industry_job_ready", json!({"module_id": module_id}));
+            }
         }
         let since_landing = self.time_s - self.landed_s;
         if LISTED_S.iter().any(|at| (at - since_landing).abs() < STEP_S / 2.0) {
@@ -1750,7 +1810,7 @@ impl LeapGame {
         if let Some(reply) = self.repair_reply(command, args).or_else(|| self.gun_reply(command, args)) {
             return Some(reply);
         }
-        let reply = self.printer.borrow_mut().reply(command, args, self.time_s);
+        let reply = self.refiner_reply(command, args).or_else(|| self.printer_reply(command, args));
         if let Some(reply) = reply {
             return Some(reply);
         }
@@ -2732,10 +2792,37 @@ impl LeapGame {
     }
 
     fn answer(&mut self, command: &str, arguments: Value) -> Result<Value> {
-        match self.reply(command, &arguments) {
+        let mut told = match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.answer(command, arguments),
+        };
+        let debris = self.refiner.as_ref().map_or(0, |refiner| refiner.debris);
+        if let (Ok(hold), "list_cargo", 1..) = (&mut told, command, debris) {
+            let stack = json!({"item_id": 9_001, "type_name": "Debris", "quantity": debris, "volume": 0.15});
+            hold["items"].as_array_mut().unwrap().push(stack);
         }
+        told
+    }
+
+    fn printer_reply(&self, command: &str, args: &Value) -> Option<Result<Value>> {
+        self.printer.borrow_mut().reply(command, args, self.time_s)
+    }
+
+    fn refiner_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
+        let does = match self.cast_phase() {
+            _ if self.leaping() => "leap",
+            Some((phase @ ("charge" | "formation" | "transit"), _)) => phase,
+            _ if norm(self.velocity) > 1.0 => "flight",
+            _ => "rest",
+        };
+        let printers = if command == "list_industry" { self.printer_reply(command, args) } else { None };
+        let refiner = self.refiner.as_mut()?;
+        if command == "list_industry" {
+            let mut listed = printers.map_or_else(|| json!({"modules": []}), Result::unwrap);
+            listed["modules"].as_array_mut().unwrap().push(refiner.listed(self.time_s));
+            return Some(Ok(listed));
+        }
+        (args["module_id"] == REFINER_ID).then(|| refiner.reply(command, args, self.time_s, does))
     }
 
     fn lease_out(&mut self) -> Result<Value> {

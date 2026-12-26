@@ -147,6 +147,8 @@ pub struct EventSignals {
     pub got_away: AtomicBool,
     /// How many [`NeedsAnswers`] there are.
     need_answers: AtomicUsize,
+    /// How many [`OnlyWaits`] there are.
+    wait: AtomicUsize,
     pub events_received: AtomicU64,
     /// Counts the events that change what a goal can do, such as an object coming into view.
     pub changes: AtomicU64,
@@ -181,6 +183,25 @@ impl Drop for NeedsAnswers {
     }
 }
 
+/// Tells for as long as it lives that the step does nothing but wait, as while a cast takes the ship along. So the daemon
+/// can give an order now that nothing hurries, and none of the step's own has to wait for the answer to it.
+#[derive(Debug)]
+pub(crate) struct OnlyWaits(Arc<EventSignals>);
+
+impl OnlyWaits {
+    pub(crate) fn new(signals: Option<&Arc<EventSignals>>) -> Option<Self> {
+        let signals = Arc::clone(signals?);
+        signals.wait.fetch_add(1, Ordering::AcqRel);
+        Some(Self(signals))
+    }
+}
+
+impl Drop for OnlyWaits {
+    fn drop(&mut self) {
+        self.0.wait.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Whether one of these `ships`, by ball id, locks or attacks the ship as the game tells it.
 fn is_by_one_of(ships: &HashSet<String>, attack: &Value) -> bool {
     attack["ball_id"].as_str().is_some_and(|id| ships.contains(id))
@@ -194,6 +215,11 @@ impl EventSignals {
     /// Whether something is under way that needs every answer of the game at once.
     pub(crate) fn needs_answers(&self) -> bool {
         self.need_answers.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether the step under way does nothing but wait.
+    pub(crate) fn only_waits(&self) -> bool {
+        self.wait.load(Ordering::Acquire) > 0
     }
 
     /// Classifies a subscribed Ghost Protocol event JSON frame, updating lock-free threat/wakeup

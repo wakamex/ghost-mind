@@ -7,7 +7,9 @@ use crate::daemon::{
 };
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::leap::ACROSS_THE_NOSE;
-use crate::exec::leap_game::{Change, Changes, LeapGame, PRINTER_ID, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard, listen};
+use crate::exec::leap_game::{
+    Change, Changes, LeapGame, PRINTER_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard, listen,
+};
 use crate::mission::{Mission, declared};
 use crate::overlay::LocalOverlay;
 use crate::plan::{ExecutionPlan, apply_plan, build_plan};
@@ -5173,6 +5175,139 @@ async fn a_round_goes_on_where_it_was_after_players_came_by_who_did_nothing() {
     let ended = [done.len(), named(&log, "goal_failed").len(), named(&log, "lookout_left").len()];
     let went_on = game.looted.len() > 2 && game.looted.last() == Some(&"next");
     assert!(went_on && ended == [1, 0, 0], "{:?}, {ended:?}: {done:?}", game.looted);
+}
+
+/// A ship with a processor, and a round through three fields. Each has two wrecks a Leap apart, with so much Debris each.
+fn round_with_debris(a_wreck: u64) -> (LeapGame, Value) {
+    let home = [500_000.0, 0.0, 0.0];
+    let fields = [128.0e9, 40.0e9, 200.0e9].map(|x| [x, 0.0, 0.0]);
+    let mut game = LeapGame::new(home, fields[0], 72.0);
+    game.fuel_kg = 5_000.0;
+    let ids = [["a1", "a2"], ["b1", "b2"], ["c1", "c2"]];
+    let wrecks = fields.iter().zip(ids).flat_map(|(at, ids)| {
+        ids.into_iter().zip([1.0e3, 60.0e3]).map(|(id, m)| (id, "Spawn Container", add(*at, [0.0, 0.0, m])))
+    });
+    game.wrecks = wrecks.collect();
+    game.refiner = Some(Refiner { a_wreck, ..Refiner::default() });
+    let lookouts = fields.map(|at| json!({"point": at, "beacons": [add(at, [0.0, 90_000.0, 0.0])]}));
+    (game, json!([{"do": "wreck_round", "refuel": false, "return_to": home, "lookouts": lookouts}]))
+}
+
+/// What a ship did whenever its processor got an order, and the runs of each job, or 0 for one taken out.
+fn refined(game: &LeapGame) -> Vec<(&'static str, u64)> {
+    game.refiner.as_ref().unwrap().orders.iter().map(|&(_, does, runs)| (does, runs)).collect()
+}
+
+/// Whether it was given all orders at a time when nothing hurried.
+fn refined_in_peace(game: &LeapGame) -> bool {
+    refined(game).iter().all(|(does, _)| ["formation", "transit", "rest"].contains(does))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_refines_its_debris_while_casts_take_the_ship_along_and_at_rest() {
+    // Two wrecks bring 28 pieces, so a job is done within the cast that it begins in. Of 120 it takes a hundred.
+    for (tag, aboard, a_wreck, jobs, left) in [
+        ("some_debris", 0, 14, &[2, 3, 3][..], 4),
+        ("much_debris", 0, 60, &[10, 10, 10, 6], 0),
+        ("debris_aboard", 57, 0, &[5], 7),
+    ] {
+        let (mut game, mut round) = round_with_debris(a_wreck);
+        game.refiner.as_mut().unwrap().debris = aboard;
+        round[0]["repeat"] = json!(true);
+        let (_, log) = watch_game(&mut game, tag, 160, Some(&round.to_string())).await;
+        let orders = refined(&game);
+        let refiner = game.refiner.as_ref().unwrap();
+        assert_eq!((game.looted.len(), named(&log, "round_done").len()), (6, 1), "{tag}");
+        let started: Vec<u64> = orders.iter().map(|order| order.1).filter(|runs| *runs > 0).collect();
+        assert_eq!((&started[..], refiner.debris, refiner.job), (jobs, left, None), "{tag}: {orders:?}");
+        assert_eq!(refiner.made, jobs.iter().sum::<u64>(), "{tag}: {orders:?}");
+        assert!(orders[0].0 == "formation" && refined_in_peace(&game), "{tag}: {:?}", refiner.orders);
+        let at_rest = orders.iter().filter(|order| order.0 == "rest").count();
+        assert_eq!(at_rest > 0, a_wreck == 60, "{tag}: {orders:?}");
+        // The log says whose orders these are.
+        let own = named(&log, "arbiter").iter().filter(|order| order["goal_id"] == "P1:refine").count();
+        assert_eq!((own, named(&log, "craft_refused").len()), (orders.len(), 0), "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_refines_nothing_after_an_attack_until_a_cast_has_taken_the_ship_away() {
+    let (mut game, round) = round_with_debris(14);
+    watch_game(&mut game, "unharmed", 60, Some(&round.to_string())).await;
+    let first_s = game.refiner.as_ref().unwrap().orders[0].0;
+    let (mut game, round) = round_with_debris(14);
+    // One that could not kill the ship, while it loots in the first field.
+    game.raiders = vec![("Frail Mycena", add(game.wrecks[1].2, [0.0, 9_000.0, 0.0]), [0.0; 3])];
+    game.hits = vec![(first_s - 40.0, 20.0)];
+    let (_, log) = watch_game(&mut game, "harmed", 60, Some(&round.to_string())).await;
+    assert_eq!((game.looted.len(), escapes(&log).len()), (6, 0), "{:?}", named(&log, "goal_error"));
+    // The job that would have gone out as the next cast formed goes out right after its landing, while the game still has
+    // the ship.
+    let orders = &game.refiner.as_ref().unwrap().orders;
+    assert!(orders[0].0 > first_s + 18.0 && refined_in_peace(&game), "not at {first_s} s: {orders:?}");
+    let jobs: Vec<u64> = orders.iter().map(|order| order.2).filter(|runs| *runs > 0).collect();
+    assert_eq!((orders[0].1, &jobs[..]), ("rest", &[2, 3, 3][..]), "{orders:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_refines_while_it_recharges_for_a_leap_and_not_while_it_leaps() {
+    let here = [500_000.0, 0.0, 0.0];
+    for (capacitor_mj, jobs) in [(10.0, 1), (250.0, 0)] {
+        let wreck = add(here, [0.0, 0.0, 60_000.0]);
+        let mut game = LeapGame::new(here, wreck, 0.0);
+        (game.capacitor_mj, game.wrecks) = (capacitor_mj, vec![("wreck", "Wreck", wreck)]);
+        game.refiner = Some(Refiner { debris: 10, ..Refiner::default() });
+        let steps = json!([{"do": "loot_nearby", "radius": 100_000}]);
+        run(&mut game, &steps, RunOptions::default()).await.unwrap();
+        let orders = refined(&game);
+        assert_eq!((game.looted.len(), game.refiner.as_ref().unwrap().made), (1, jobs), "{capacitor_mj} MJ: {orders:?}");
+        assert!(orders.iter().all(|order| order.0 == "flight"), "{capacitor_mj} MJ: {orders:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_refines_nothing_while_it_escapes() {
+    let (mut game, _) = game_at_rest();
+    game.refiner = Some(Refiner { debris: 5_000, ..Refiner::default() });
+    (game.hits, game.later) = (vec![(100.0, 300.0)], strong_raiders_come(99.0));
+    let (_, log) = watch_game(&mut game, "refines_and_escapes", 400, Some(ROUNDS)).await;
+    let (escape, orders) = (escapes(&log).remove(0), &game.refiner.as_ref().unwrap().orders);
+    // The look that ends it can order the next job.
+    let over_s = escape.end - 1.0;
+    let [before, meanwhile, after] = [0.0..escape.start, escape.start..over_s, over_s..f64::INFINITY]
+        .map(|span| orders.iter().filter(|order| span.contains(&order.0)).count());
+    assert!(before > 2 && meanwhile == 0 && after > 2, "{before}, {meanwhile}, {after} of {orders:?} in {escape:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_ends_with_what_its_ship_has_refined_aboard() {
+    const NO_ROOM: (&str, &str) = ("collect_output", "DestinationFull: free 2, required 14.3");
+    for refuses in [None, Some(NO_ROOM)] {
+        let (mut game, round) = round_with_debris(60);
+        game.refiner.as_mut().unwrap().refuses = refuses;
+        run(&mut game, &round, RunOptions::default()).await.unwrap();
+        let refiner = game.refiner.as_ref().unwrap();
+        // A job of ten runs takes longer than the cast home.
+        let taken_out = refiner.orders.iter().filter(|order| order.2 == 0).count();
+        let expected = if refuses.is_none() { (true, 30, 3) } else { (false, 0, 2) };
+        assert_eq!((refiner.job.is_none(), refiner.made, taken_out), expected, "{:?}", refiner.orders);
+        assert!(refined_in_peace(&game), "{refuses:?}: {:?}", refiner.orders);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_may_not_refine_tries_it_ever_more_rarely() {
+    const NOT_ALLOWED: &str = "This program is not allowed 'industry' (allowed: observe, nav, cargo, ship)";
+    let (mut game, _) = game_at_rest();
+    game.refiner = Some(Refiner { debris: 57, refuses: Some(("start_job", NOT_ALLOWED)), ..Refiner::default() });
+    let (_, log) = watch_game(&mut game, "not_allowed", 600, Some(ROUNDS)).await;
+    let tried_s: Vec<f64> = game.refiner.as_ref().unwrap().orders.iter().map(|order| order.0).collect();
+    assert!((5..=6).contains(&tried_s.len()), "{tried_s:?}");
+    let refused = named(&log, "craft_refused");
+    assert!(refused.len() == tried_s.len() && refused[0]["error"].to_string().contains("not allowed"), "{refused:?}");
+    // Others may act on the ship meanwhile.
+    let held: Vec<bool> = game.leases.iter().map(|lease| lease.1).collect();
+    assert_eq!((held.last(), held.len() >= 2 * tried_s.len()), (Some(&false), true), "{held:?}");
 }
 
 #[tokio::test(start_paused = true)]

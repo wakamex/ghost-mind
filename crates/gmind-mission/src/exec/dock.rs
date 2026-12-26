@@ -30,14 +30,16 @@ const QUESTIONS: usize = 6;
 /// How much room a ship makes at least when a loot needs some, as a multiple of what that loot needs. The loots after it
 /// then find room as well: a throw takes 3 s.
 const SPARE_ROOM: f64 = 3.0;
+/// How much room metal makes, as a multiple of what the next loot needs. Much less than [`SPARE_ROOM`], because metal is
+/// worth more than the throws that it takes.
+const METAL_ROOM: f64 = 1.5;
 /// The game allows this many throws in such a time. It refuses one more, but only after 11 s.
 const THROWS: usize = 5;
 const THROWS_PER: Duration = Duration::from_secs(300);
 
 /// The goods that a ship may throw out to make room for salvage, the first to go first, and how much of each stays
-/// aboard. They are bulky and easy to get again. Debris is last: ten pieces refine into a tonne of metal and more.
-/// Whatever is not named here stays, such as rare loot, lenses, salves, fuel and modules.
-const JUNK: [(&str, f64); 14] = [
+/// aboard. They are bulky and easy to get again.
+const JUNK: [(&str, f64); 10] = [
     ("Emergency Container", 0.0),
     ("Iron sulfide", 0.0),
     ("Silica", 1_000.0),
@@ -48,11 +50,17 @@ const JUNK: [(&str, f64); 14] = [
     ("Carbon", 10_000.0),
     ("Organics", 20_000.0),
     ("Water", 15_000.0),
-    ("Nickel-iron", 80_000.0),
-    ("Copper", 80_000.0),
-    ("Debris", 0.0),
-    ("Cargo Debris", 0.0),
 ];
+/// What goes after all of these, and only as much of it as the next loot needs room: metal, and Debris, of which ten
+/// pieces refine into a tonne of metal and more. Whatever is not named in either list stays, such as rare loot, lenses,
+/// salves, fuel and modules.
+const METAL: [(&str, f64); 4] =
+    [("Nickel-iron", 80_000.0), ("Copper", 80_000.0), ("Debris", 0.0), ("Cargo Debris", 0.0)];
+
+/// All goods that a ship may throw out, in the order in which they go.
+fn goods() -> impl Iterator<Item = (&'static str, f64)> {
+    JUNK.into_iter().chain(METAL)
+}
 
 /// How much of these goods a ship keeps at least when it throws some out, by their names. It keeps no less than it does
 /// anyway.
@@ -66,8 +74,8 @@ impl TryFrom<BTreeMap<String, f64>> for Keep {
     /// Refuses a name that would keep nothing, such as one with a slip in it.
     fn try_from(amounts: BTreeMap<String, f64>) -> Result<Self> {
         for (name, amount) in &amounts {
-            if !JUNK.iter().any(|(junk, _)| junk == name) {
-                let goods = JUNK.map(|(junk, _)| junk).join(", ");
+            if !goods().any(|(good, _)| good == name) {
+                let goods = goods().map(|(good, _)| good).collect::<Vec<_>>().join(", ");
                 bail!("`keep` names {name:?}, which no ship throws out. It takes these goods: {goods}");
             }
             if amount.is_nan() || *amount < 0.0 {
@@ -99,9 +107,9 @@ impl Keep {
 
     /// The place of a good among those that may go, the lowest first, and how much of it stays. `None` when none may go.
     fn rule(&self, type_name: &str) -> Option<(usize, f64)> {
-        let place = JUNK.iter().position(|(junk, _)| *junk == type_name)?;
+        let (place, (_, stays)) = goods().enumerate().find(|(_, (good, _))| *good == type_name)?;
         let kept = self.0.get(type_name).copied().unwrap_or_default();
-        Some((place, kept.max(JUNK[place].1)))
+        Some((place, kept.max(stays)))
     }
 }
 
@@ -112,58 +120,23 @@ pub fn is_full_hold_error(reason: &str) -> bool {
         || reason.contains("not enough cargo")
 }
 
-/// Frees at least `to_free_m3` in the largest non-dedicated cargo hold when less than `min_free_m3` are free in it, by
-/// throwing out whole stacks of [`JUNK`] beyond what stays of each good and what `ctx` [keeps](Keep). Of a good it throws
-/// out all that may go, so that the next throw is long in coming. Whether it threw out any: while the game would refuse
-/// a throw, it throws out nothing, or it `waits` until the game takes one again.
-pub async fn make_loot_room(
-    client: &mut impl GhostClient,
-    min_free_m3: f64,
-    to_free_m3: f64,
-    waits: bool,
-    ctx: &mut ExecContext<'_>,
-) -> Result<bool> {
-    if min_free_m3 <= 0.0 {
-        return Ok(false);
-    }
-    let cargo = client.call("list_cargo", json!({})).await.unwrap_or_default();
-    let Some((main_cid, free_m3)) = cargo["containers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["dedicated"] != true)
-        .filter_map(|c| {
-            let cap = c["capacity"].as_f64().unwrap_or(0.0);
-            let free = c["free"].as_f64()?;
-            Some((c["container_id"].clone(), cap, free))
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(cid, _, free)| (cid, free))
-    else {
-        return Ok(false);
-    };
-    if free_m3 >= min_free_m3 {
-        return Ok(false);
-    }
-    let need = to_free_m3 - free_m3;
-
+/// The stacks in a hold that go to free `to_free_m3` more in it, beyond what stays of each good and what `keep` names. Of
+/// [`JUNK`] go all stacks that may, so that the next throw is long in coming. [`METAL`] goes a stack at a time, and only
+/// until `metal_frees_m3` are freed.
+fn stacks_to_throw_out(cargo: &Value, hold: &Value, to_free_m3: f64, metal_frees_m3: f64, keep: &Keep) -> Vec<Value> {
+    let items = || cargo["items"].as_array().into_iter().flatten();
     let mut totals: HashMap<String, f64> = HashMap::new();
-    for it in cargo["items"].as_array().into_iter().flatten() {
+    for it in items() {
         if let Some(name) = it["type_name"].as_str() {
             *totals.entry(name.to_owned()).or_insert(0.0) += it["quantity"].as_f64().unwrap_or(0.0);
         }
     }
 
-    let mut cands: Vec<(usize, f64, f64, Value, String, f64)> = cargo["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|it| {
-            it["container_id"].is_null() || main_cid.is_null() || it["container_id"] == main_cid
-        })
+    let mut cands: Vec<(usize, f64, f64, Value, String, f64)> = items()
+        .filter(|it| it["container_id"].is_null() || hold.is_null() || it["container_id"] == *hold)
         .filter_map(|it| {
             let name = it["type_name"].as_str()?;
-            let (place, floor) = ctx.keep.rule(name)?;
+            let (place, floor) = keep.rule(name)?;
             let vol = it["volume"].as_f64().unwrap_or(1.0).max(0.01);
             let qty = it["quantity"].as_f64().unwrap_or(0.0);
             let id = it["item_id"].clone();
@@ -175,8 +148,10 @@ pub async fn make_loot_room(
     let mut freed = 0.0;
     let mut ids = Vec::new();
     let mut last = String::new();
-    for (_, floor, vol, id, name, qty) in cands {
-        if freed >= need && name != last {
+    for (place, floor, vol, id, name, qty) in cands {
+        let is_metal = place >= JUNK.len();
+        let is_enough = freed >= if is_metal { metal_frees_m3 } else { to_free_m3 };
+        if is_enough && (is_metal || name != last) {
             break;
         }
         last.clone_from(&name);
@@ -188,9 +163,38 @@ pub async fn make_loot_room(
         freed += vol;
         ids.push(id);
     }
-    if ids.is_empty() {
+    ids
+}
+
+/// Frees `to_free_m3` in a cargo hold when no hold has `min_free_m3` free, by [throwing out](stacks_to_throw_out) goods
+/// from the largest one, and of equal ones from that with the most room. When nothing in it may go, the next one has its
+/// turn. Metal goes only until [`METAL_ROOM`] times `min_free_m3` are free. Whether it threw out any: while the game
+/// would refuse a throw, it throws out nothing, or it `waits` until the game takes one again.
+pub async fn make_loot_room(
+    client: &mut impl GhostClient,
+    min_free_m3: f64,
+    to_free_m3: f64,
+    waits: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    if min_free_m3 <= 0.0 {
         return Ok(false);
     }
+    let cargo = client.call("list_cargo", json!({})).await.unwrap_or_default();
+    let holds = cargo["containers"].as_array().into_iter().flatten().filter(|hold| hold["dedicated"] != true);
+    let room = |hold: &Value| Some((hold["capacity"].as_f64().unwrap_or(0.0), hold["free"].as_f64()?));
+    let mut holds: Vec<_> = holds.filter_map(|hold| Some((&hold["container_id"], room(hold)?))).collect();
+    if holds.iter().any(|(_, (_, free_m3))| *free_m3 >= min_free_m3) {
+        return Ok(false);
+    }
+    holds.sort_by(|(_, a), (_, b)| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)));
+    let metal_to_m3 = to_free_m3.min(METAL_ROOM * min_free_m3);
+    let mut thrown = holds.into_iter().map(|(hold, (_, free_m3))| {
+        stacks_to_throw_out(&cargo, hold, to_free_m3 - free_m3, metal_to_m3 - free_m3, &ctx.keep)
+    });
+    let Some(ids) = thrown.find(|ids| !ids.is_empty()) else {
+        return Ok(false);
+    };
     if let Some(fifth_last) = ctx.thrown.len().checked_sub(THROWS) {
         let again_in = (ctx.thrown[fifth_last] + THROWS_PER).saturating_duration_since(Instant::now());
         if !again_in.is_zero() && !waits {
@@ -1366,6 +1370,74 @@ mod tests {
         assert_eq!(kinds, order);
         let whole: Vec<_> = thrown.iter().filter_map(|name| name.strip_suffix("/4")).collect();
         assert_eq!(whole, ["Emergency Container", "Iron sulfide", "Serpentine", "Debris", "Cargo Debris"]);
+    }
+
+    #[tokio::test]
+    async fn metal_makes_no_more_room_than_the_next_loots_need() {
+        // One stack of the iron has to stay.
+        let iron = ["iron", "iron too", "iron that stays"].map(|id| (id, "Nickel-iron", 6.0));
+        // So many m3 are free. A loot needs 20, for which metal makes 30, and other goods as many as the ship would like.
+        for (free_m3, to_free_m3, junk_m3, thrown) in [
+            (19.0, 60.0, 0.0, &["iron", "iron too"][..]),
+            (14.0, 60.0, 0.0, &["iron", "iron too", "debris"]),
+            (14.0, 60.0, 5.0, &["junk", "iron", "iron too"]),
+            (14.0, 60.0, 11.0, &["junk", "iron"]),
+            (14.0, 60.0, 16.0, &["junk"]),
+            (14.0, 60.0, 80.0, &["junk"]),
+            (14.0, 20.0, 0.0, &["iron"]),
+        ] {
+            let junk = (junk_m3 > 0.0).then_some(("junk", "Iron sulfide", junk_m3));
+            let stack = |(id, name, m3): (&str, &str, f64)| {
+                json!({"item_id": id, "container_id": 1, "type_name": name, "quantity": 1.0e5, "volume": m3})
+            };
+            let items: Vec<_> = iron.into_iter().chain([("debris", "Debris", 6.0)]).chain(junk).map(stack).collect();
+            let holds = json!([{"container_id": 1, "capacity": 200.0, "free": free_m3, "dedicated": false}]);
+            let mut client = MockClient::new();
+            client.set_default("list_cargo", json!({"containers": holds, "items": items}));
+            client.set_default("jettison", json!({"ok": true}));
+            let opts = fast_opts();
+            let mut ctx = ExecContext::new(0.0, &opts);
+            assert!(make_loot_room(&mut client, 20.0, to_free_m3, false, &mut ctx).await.unwrap());
+            let order = client.history().iter().rfind(|call| call.command == "jettison").unwrap();
+            assert_eq!(order.arguments["item_ids"], json!(thrown), "{free_m3} m3 free, {junk_m3} m3 of junk");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ship_throws_out_nothing_while_one_of_its_holds_has_room() {
+        // The capacity of each container and how much of it is used. The last one takes only ore.
+        let ore = (900.0, 0.0);
+        for (holds, thrown) in [
+            ([(349.8, 349.76), (12.3, 12.29), (12.3, 12.25), (349.8, 28.48), ore], None),
+            ([(349.8, 28.48), (12.3, 12.29), (12.3, 12.25), (349.8, 349.76), ore], None),
+            // From the one with more room, wherever it stands in the list.
+            ([(349.8, 349.76), (12.3, 0.0), (12.3, 12.25), (349.8, 345.0), ore], Some(3)),
+            ([(349.8, 345.0), (12.3, 0.0), (12.3, 12.25), (349.8, 349.76), ore], Some(0)),
+        ] {
+            let containers: Vec<_> = holds.iter().enumerate().map(|(id, (capacity, used))| {
+                json!({"container_id": id, "capacity": capacity, "used": used, "free": capacity - used,
+                    "dedicated": *capacity == ore.0})
+            }).collect();
+            // Each of them holds a stack that may go, or only the full one of the two large ones does.
+            let full = holds.iter().position(|(_, used)| *used == 349.76).unwrap();
+            for (all, thrown) in [(true, thrown), (false, thrown.map(|_| full))] {
+                let stacks = (0..holds.len()).filter(|id| all || *id == full);
+                let iron = |id| {
+                    let kind = "Iron sulfide";
+                    json!({"item_id": id, "container_id": id, "type_name": kind, "quantity": 1e3, "volume": 9.0})
+                };
+                let items: Vec<_> = stacks.map(iron).collect();
+                let mut client = MockClient::new();
+                client.set_default("list_cargo", json!({"containers": containers, "items": items}));
+                client.set_default("jettison", json!({"ok": true}));
+                let opts = fast_opts();
+                let mut ctx = ExecContext::new(0.0, &opts);
+                let has_thrown = make_loot_room(&mut client, 20.0, 60.0, false, &mut ctx).await.unwrap();
+                let order = client.history().iter().rfind(|call| call.command == "jettison");
+                let ids = order.map(|call| call.arguments["item_ids"].clone());
+                assert_eq!((has_thrown, ids), (thrown.is_some(), thrown.map(|id| json!([id]))), "{holds:?}, all: {all}");
+            }
+        }
     }
 
     #[tokio::test]
