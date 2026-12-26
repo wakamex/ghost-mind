@@ -959,7 +959,7 @@ pub async fn execute_kite_drill(
         ahead: BTreeMap::new(),
         slow_since: None,
         target: None,
-        track: Track::default(),
+        track: Track { coast_tau_s: helm.as_ref().map(|(h, _)| h.tau_s()), ..Track::default() },
         friends: Vec::new(),
         others: Vec::new(),
         passers: Passers::default(),
@@ -2190,10 +2190,13 @@ impl Drill<'_> {
                 return;
             };
             let coasts = |was: (Vec3, Vec3)| flown_s(was, now).is_none() || coasted_s(was, now, tau_s).is_some();
-            if last.is_some_and(coasts) {
+            if flown_s(now, now).is_none() || last.is_some_and(coasts) {
                 return;
             }
-            last = Some(now);
+            if last.is_none_or(|was| flown_s(was, now).is_some_and(|dt| dt > 0.0)) {
+                last = Some(now);
+            }
+            wait_out(client, QUICK).await;
         }
     }
 
@@ -2641,9 +2644,18 @@ impl Drill<'_> {
         if turns && !self.params.unarmed {
             let fired = Fired { module_id: &module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps, launch_s };
             // On the heap, so that the drill's other ways to fire leave room on the stack for the loop around it.
-            let followed =
-                on_heap(|| follow_lead(client, &fired, &mut self.track, &mut self.passers, &target["ball_id"], clear_of))
-                    .await;
+            let followed = on_heap(|| {
+                follow_lead(
+                    client,
+                    &fired,
+                    &mut self.track,
+                    &mut self.passers,
+                    &target["ball_id"],
+                    clear_of,
+                    &self.eyes.breaks_off,
+                )
+            })
+            .await;
             (aim, flight_s, follows) = (followed.aim, followed.lead_s.unwrap_or(flight_s), Some(followed.record));
         }
         let (target, told, ready_s, outcome, slug, leaps) = (target.clone(), None, None, None, None, self.leap_pulses);
@@ -2986,15 +2998,6 @@ impl Track {
         let span_s = (after.asked - before.asked).as_secs_f64();
         let share = if span_s > 0.0 { (at - before.asked).as_secs_f64() / span_s } else { 0.0 };
         Some(add(before.target, scale(sub(after.target, before.target), share)))
-    }
-
-    /// Looks where the ship is and how it moves, and where `ball_id` is and how that one moves by its course. `None`
-    /// when either cannot be read.
-    async fn look(&mut self, client: &mut impl GhostClient, ball_id: &Value) -> Option<Sight> {
-        // The game tells how the ships were when it got the question, which counts for a ship that flies fast.
-        let asked = Instant::now();
-        let [state, way] = Self::ask(client, ball_id).await;
-        self.saw(ball_id, asked, state, way)
     }
 
     /// Asks the game for the ship's state and the direction to `ball_id` in one batch, so that both are of one tick.
@@ -3654,14 +3657,17 @@ pub(crate) async fn shoot_back(
     *options.fight_track.watched.lock().expect("nothing panics while holding it") = Some((json!(target), Instant::now()));
     let moves_on = moves.is_some();
     *options.fight_track.moves.lock().expect("nothing panics while holding it") = moves;
-    let mut track = std::mem::take(&mut *kept());
-    let sight = track.look(client, &json!(target)).await;
-    let knows_course = track.knows_course();
-    for off_m in std::mem::take(&mut track.checks) {
+    let asked = Instant::now();
+    let [state, way] = Track::ask(client, &json!(target)).await;
+    let (sight, checks) = {
+        let mut track = kept();
+        let sight = track.saw(&json!(target), asked, state, way).filter(|_| track.knows_course());
+        let checks = std::mem::take(&mut track.checks);
+        (sight, checks)
+    };
+    for off_m in checks {
         options.log_decision("fight_track", json!({"target_ball_id": target, "ahead_s": AHEAD_S, "off_m": off_m}));
     }
-    *kept() = track;
-    let sight = sight.filter(|_| knows_course);
     let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
     let modules = abilities["modules"].as_array().map_or(&[][..], Vec::as_slice);
     let name = modules.iter().find(|module| module["module_id"] == *module_id).map(|module| &module["name"]);
@@ -3675,6 +3681,7 @@ pub(crate) async fn shoot_back(
     let ordered = options.fight_track.guns.lock().expect("nothing panics while holding it").clone();
     let cycles = |gun: &Value| ordered.iter().any(|(id, at)| id == gun && at.is_some_and(|at| at.elapsed() < CYCLES_FROM));
     let mut checked_ships: Option<Value> = None;
+    let mut checked_blocker: Option<Option<String>> = None;
     for gun in &ids {
         let why = if leaping {
             Some("leaping".to_owned())
@@ -3694,7 +3701,18 @@ pub(crate) async fn shoot_back(
             recall(client, &mut ships);
             checked_ships = Some(ships);
         }
-        match fire_back(client, gun, why.as_deref(), target, sight.as_ref(), checked_ships.as_ref(), options).await {
+        match fire_back(
+            client,
+            gun,
+            why.as_deref(),
+            target,
+            sight.as_ref(),
+            checked_ships.as_ref(),
+            &mut checked_blocker,
+            options,
+        )
+        .await
+        {
             Ok(answer) => {
                 if answer["fired"] == true {
                     capacitor_mj -= SLUG_MJ;
@@ -3725,28 +3743,28 @@ async fn fire_back(
     target: &str,
     sight: Option<&Sight>,
     ships: Option<&Value>,
+    checked_blocker: &mut Option<Option<String>>,
     options: &RunOptions,
 ) -> Result<Value> {
     let not_now = |why: &str| Ok(json!({"module_id": module_id, "fired": false, "why": why}));
-    // The gun reads empty while it loads, and another order could start that over.
+    // The gun reads empty while it loads, and another order could start that over. Transient holds such as a Leap or low
+    // capacitor must keep the loading state intact so the reload is not restarted on the next tick.
     let loading = || options.fight_track.loading.lock().expect("nothing panics while holding it");
-    let was_loading = {
-        let mut loading = loading();
-        let was = loading.contains(module_id);
-        loading.retain(|gun| gun != module_id);
-        was
-    };
     match why {
-        None => {}
+        None => loading().retain(|gun| gun != module_id),
         // It fires again once its cycle is over, or the Leap.
         Some(why @ ("cooldown" | "active" | "leaping" | "capacitor")) => return not_now(why),
         Some("empty") => {
-            if was_loading || load(client, module_id).await.context("the gun is out of charges")? {
+            let was_loading = loading().contains(module_id);
+            if !was_loading && load(client, module_id).await.context("the gun is out of charges")? {
                 loading().push(module_id.clone());
             }
             return not_now("loading");
         }
-        Some(why) => bail!("the gun cannot fire: {why}"),
+        Some(why) => {
+            loading().retain(|gun| gun != module_id);
+            bail!("the gun cannot fire: {why}");
+        }
     }
     let Some(sight) = sight else {
         return not_now("watching the target");
@@ -3760,7 +3778,15 @@ async fn fire_back(
     if let Some(what) = slug_blocker(sight, options) {
         return not_now(&format!("line blocked by {what}"));
     }
-    if let Some(what) = blocker(client, &json!(target), norm(sub(sight.target, sight.ship))).await {
+    let blocked = match checked_blocker {
+        Some(found) => found.clone(),
+        None => {
+            let found = blocker(client, &json!(target), norm(sub(sight.target, sight.ship))).await;
+            *checked_blocker = Some(found.clone());
+            found
+        }
+    };
+    if let Some(what) = blocked {
         return not_now(&format!("line blocked by {what}"));
     }
     let mut others = match ships {
@@ -3777,6 +3803,12 @@ async fn fire_back(
     let Some(Aim { to: aim, lead_s, way }) = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S) else {
         return not_now("the target is too fast to hit");
     };
+    if (lead_s - LAUNCH_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
+        return not_now("the target is beyond the reach of a slug");
+    }
+    if let Some(what) = slug_blocker(&sight, options) {
+        return not_now(&format!("line blocked by {what}"));
+    }
     match options.fight_track.passers.lock().expect("nothing panics while holding it").clear_of(&[way], &players) {
         Some(true) => {}
         Some(false) => return not_now("a player ship is near the line of fire"),
@@ -3864,26 +3896,54 @@ impl SlugWay {
 /// time from now until it does. The ship coasts from its look on, and the target keeps to its course, turning as it
 /// turned. `None` while the course of the target is not known, or when no slug can catch it.
 fn aim_after(sight: &Sight, slug_speed_mps: f64, delay_s: f64) -> Option<Aim> {
+    if slug_speed_mps <= 0.0 {
+        return None;
+    }
     let course = sight.course?;
     let after_s = sight.at.elapsed().as_secs_f64() + delay_s;
     let ((muzzle, ship_velocity), target) = (coasted(sight, after_s), course.place_after(after_s));
-    // The lead meets a target that turns with the velocity that takes it from where it is when the slug leaves to where
-    // its course has it when the slug gets there, which the time of flight tells in turn.
-    let mut flight_s = norm(sub(target, muzzle)) / slug_speed_mps;
-    let mut to = None;
-    for _ in 0..3 {
-        let velocity = scale(sub(course.place_after(after_s + flight_s), target), 1.0 / flight_s.max(1e-3));
-        let (way, next_s) = compute_railgun_lead(muzzle, ship_velocity, target, velocity, slug_speed_mps)?;
-        (to, flight_s) = (Some(way), next_s);
+    if course.turns == [0.0; 3] {
+        let (to, flight_s) = compute_railgun_lead(muzzle, ship_velocity, target, course.velocity, slug_speed_mps)?;
+        return Some(Aim { to, lead_s: delay_s + flight_s, way: way_after_at(muzzle, ship_velocity, to, slug_speed_mps, delay_s) });
     }
-    let to = to?;
-    Some(Aim { to, lead_s: delay_s + flight_s, way: way_after(sight, to, slug_speed_mps, delay_s) })
+    // Solve `|course.place_after(after_s + t) - (muzzle + ship_velocity * t)| - slug_speed_mps * t = 0` by Newton's method.
+    let mut flight_s = compute_railgun_lead(muzzle, ship_velocity, target, course.velocity_after(after_s), slug_speed_mps)
+        .map_or_else(|| norm(sub(target, muzzle)) / slug_speed_mps, |(_, t)| t);
+    for _ in 0..16 {
+        let rel = sub(course.place_after(after_s + flight_s), add(muzzle, scale(ship_velocity, flight_s)));
+        let dist_m = norm(rel);
+        let err_m = dist_m - slug_speed_mps * flight_s;
+        if err_m.abs() < 0.05 {
+            let to = normalize(rel)?;
+            return Some(Aim {
+                to,
+                lead_s: delay_s + flight_s,
+                way: way_after_at(muzzle, ship_velocity, to, slug_speed_mps, delay_s),
+            });
+        }
+        let dir = normalize(rel)?;
+        let rel_vel = sub(course.velocity_after(after_s + flight_s), ship_velocity);
+        let slope = dot(dir, rel_vel) - slug_speed_mps;
+        if slope >= -1e-3 {
+            return None;
+        }
+        let next_s = (flight_s - err_m / slope).max(0.0);
+        if !next_s.is_finite() || next_s > 100.0 {
+            return None;
+        }
+        flight_s = next_s;
+    }
+    None
 }
 
 /// The way of a slug fired now along `to` by `sight`, should it leave `delay_s` from now: from where the ship is then,
 /// with the ship's velocity then on top of its own, for as long as the slug takes to fly as far as it can.
 fn way_after(sight: &Sight, to: Vec3, slug_speed_mps: f64, delay_s: f64) -> SlugWay {
     let (from, ship_velocity) = coasted(sight, sight.at.elapsed().as_secs_f64() + delay_s);
+    way_after_at(from, ship_velocity, to, slug_speed_mps, delay_s)
+}
+
+fn way_after_at(from: Vec3, ship_velocity: Vec3, to: Vec3, slug_speed_mps: f64, delay_s: f64) -> SlugWay {
     let velocity = add(scale(to, slug_speed_mps), ship_velocity);
     SlugWay { from, velocity, leaves_in_s: delay_s, flight_s: SLUG_REACH_M / slug_speed_mps }
 }
@@ -3954,13 +4014,20 @@ async fn follow_lead(
     passers: &mut Passers,
     ball_id: &Value,
     clear_of: &[Value],
+    breaks_off: &RefCell<Option<(Value, String, f64)>>,
 ) -> Followed {
     let mut followed = Followed { aim: fired.aim, lead_s: None, record: Value::Null };
     // When the game took each new aim, from the order on.
     let (mut taken, mut refused, mut refusal) = (Vec::new(), 0, None);
     let since_s = || fired.at.elapsed().as_secs_f64();
     let ended = loop {
+        if breaks_off.borrow().is_some() {
+            break "the helm broke off".into();
+        }
         wait_out(client, AIM_EVERY).await;
+        if breaks_off.borrow().is_some() {
+            break "the helm broke off".into();
+        }
         // The gun reads ready until its cycle starts, and active until the slug has left.
         match held_up(client, fired.module_id).await {
             Some(why) if why != "active" => break why,
@@ -4021,18 +4088,37 @@ async fn messages(client: &mut impl GhostClient) -> Option<Vec<Value>> {
 }
 
 /// What the game has told of the ship's own fire since `after`: the first message of a hit that no other shot took, by
-/// the times of those in `claimed`, which then holds this one too. The game tells of a hit and of no miss, so a slug that
-/// missed may take the message of a later slug's hit, which leaves the totals right.
+/// the times of those in `claimed`, which then holds this one too. Multiple hits sharing the same server message timestamp
+/// are claimed in order. The game tells of a hit and of no miss, so a slug that missed may take the message of a later
+/// slug's hit, which leaves the totals right.
 async fn told_after(client: &mut impl GhostClient, after: Option<f64>, claimed: &mut Vec<f64>) -> Option<Value> {
     let after = after?;
     let told = messages(client).await?;
-    let mut new = told.iter().filter_map(|message| Some((message["time"].as_f64()?, message)));
-    let (at, dealt) = new.find_map(|(at, message)| {
-        let dealt = parse_combat_game_message(message).filter(|told| told["direction"] == "dealt");
-        dealt.filter(|_| at > after && !claimed.contains(&at)).map(|dealt| (at, dealt))
-    })?;
-    claimed.push(at);
-    Some(dealt)
+    let mut seen_at: Vec<(f64, usize)> = Vec::new();
+    for message in &told {
+        let Some(at) = message["time"].as_f64().filter(|&at| at > after) else {
+            continue;
+        };
+        let Some(dealt) = parse_combat_game_message(message).filter(|told| told["direction"] == "dealt") else {
+            continue;
+        };
+        let count = match seen_at.iter_mut().find(|(t, _)| *t == at) {
+            Some((_, n)) => {
+                *n += 1;
+                *n - 1
+            }
+            None => {
+                seen_at.push((at, 1));
+                0
+            }
+        };
+        let already = claimed.iter().filter(|&&t| t == at).count();
+        if count >= already {
+            claimed.push(at);
+            return Some(dealt);
+        }
+    }
+    None
 }
 
 /// The targets of the slugs of `pending` that are on their way, one for each.
@@ -6675,5 +6761,111 @@ mod tests {
         let (out, shots) = drill(&mut none, base_fields, friend_options("Pal")).await;
         let err = format!("{:#}", out.unwrap_err());
         assert!(shots.is_empty() && err.contains(NO_SHIP), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shoot_back_keeps_loading_state_across_low_capacitor_and_leaping_ticks() {
+        let mut game = range(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.gun.as_mut().unwrap().loaded = 0;
+        game.gun.as_mut().unwrap().spare = 8;
+        game.npcs = vec![Npc::player("p-1", "Raider", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        let options = RunOptions::default();
+
+        // Tick 1 (t = 0.0 s): empty gun starts loading.
+        let r1 = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
+        assert_eq!(r1["guns"][0]["why"], "loading", "{r1}");
+        assert_eq!(game.calls.get("load_charge"), Some(&1));
+
+        // Tick 2 (t = 0.5 s): low capacitor tick must not clear the loading flag.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let r2 = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 50.0, &options).await.unwrap();
+        assert_eq!(r2["guns"][0]["why"], "capacitor", "{r2}");
+
+        // Tick 3 (t = 1.0 s, 3rd look so course is known): leaping tick with moves active must not clear the loading flag.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        game.engaged.push((0.0, [1.0, 0.0, 0.0]));
+        game.time_s = 2.0;
+        let moves = Some(FightMoves { name: None, lines: vec!["otherwise: keep 14 km".into()], reach_m: 43_000.0 });
+        let r3 = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", moves, 250.0, &options).await.unwrap();
+        assert_eq!(r3["guns"][0]["why"], "leaping", "{r3}");
+        game.engaged.clear();
+
+        // Tick 4 (t = 1.5 s): gun still reports empty while loading; must not send a second load_charge.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let r4 = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
+        assert_eq!(r4["guns"][0]["why"], "loading", "{r4}");
+        assert_eq!(game.calls.get("load_charge"), Some(&1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn told_after_credits_two_simultaneous_hits_sharing_a_timestamp() {
+        let mut game = range(&[]);
+        game.time_s = 2.0;
+        let gun = game.gun.as_mut().unwrap();
+        gun.told.push((1.0, "420 to Frail Mycena - Railgun - Hits".into()));
+        gun.told.push((1.0, "415 to Frail Mycena - Railgun - Hits".into()));
+        let mut claimed = Vec::new();
+        let first = told_after(&mut game, Some(0.0), &mut claimed).await.expect("first hit claimed");
+        let second = told_after(&mut game, Some(0.0), &mut claimed).await.expect("second simultaneous hit claimed");
+        let third = told_after(&mut game, Some(0.0), &mut claimed).await;
+        assert_eq!(first["damage"].as_f64(), Some(420.0));
+        assert_eq!(second["damage"].as_f64(), Some(415.0));
+        assert!(third.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aim_after_converges_accurately_on_fast_turning_target_at_long_range() {
+        // Target 36 km away circling at 7 km/s on a 10 km radius circle (turns ~160 deg during slug flight).
+        let radius_m = 10_000.0;
+        let speed_mps = 7_000.0;
+        let rate = speed_mps / radius_m;
+        let course = Course {
+            at_s: 0.0,
+            place: [36_000.0 + radius_m, 0.0, 0.0],
+            velocity: [0.0, speed_mps, 0.0],
+            turns: [0.0, 0.0, rate],
+        };
+        let sight = Sight {
+            at: Instant::now(),
+            ship: [0.0; 3],
+            ship_velocity: [0.0, -1_200.0, 400.0],
+            target: course.place,
+            course: Some(course),
+            bearing: [json!(1.0), json!(0.0), json!(0.0)],
+            target_radius_m: 10.0,
+            solar_system_id: Some(1),
+            coast_tau_s: 4.6,
+            leaping: false,
+            target_leap: None,
+        };
+        let aim = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S).expect("converged intercept");
+        let flight_s = aim.lead_s - LAUNCH_S;
+        let (muzzle, ship_vel) = coasted(&sight, LAUNCH_S);
+        let slug_at = add(muzzle, scale(add(scale(aim.to, DEFAULT_SLUG_SPEED_MPS), ship_vel), flight_s));
+        let target_at = course.place_after(LAUNCH_S + flight_s);
+        let miss_m = norm(sub(slug_at, target_at));
+        assert!(miss_m < 0.2, "expected < 0.2 m miss on fast curved intercept, got {miss_m:.2} m");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shoot_back_two_guns_caches_blocker_check_per_tick() {
+        let mut game = two_guns(&[]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.second_gun.as_mut().unwrap().online_s = 0.0;
+        game.npcs = vec![Npc::player("p-1", "Raider", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        let options = RunOptions::default();
+        // Prime 3 looks over 1.0 s so Track knows the target's course.
+        for _ in 0..3 {
+            let _ = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        game.calls.remove("look_around");
+        game.calls.remove("fire_weapon");
+        tokio::time::advance(CYCLES_FROM).await;
+        let out = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
+        assert_eq!(out["fired"], true, "{out}");
+        assert_eq!(game.calls.get("fire_weapon"), Some(&2), "{out}");
+        assert_eq!(game.calls.get("look_around"), Some(&1), "two-gun volley should only call look_around once per tick");
     }
 }

@@ -605,6 +605,11 @@ impl Helm {
         self.reach_m
     }
 
+    /// How fast the ship slows down when coasting, from `get_ship_stats`.
+    pub(crate) fn tau_s(&self) -> f64 {
+        self.flyer.tau_s
+    }
+
     /// Puts down how the ship moved round its last target.
     fn end_record(&mut self) {
         let Some(flown) = self.flown.take().filter(|flown| !flown.distances_m.is_empty()) else {
