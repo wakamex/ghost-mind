@@ -12,7 +12,7 @@
 //! other side at the beat. [`Dodges`] steers so for a person who sees all at once, without what our ship adds: the circle, and
 //! a nose that has to come round before a Leap.
 
-use crate::circle::{Circle, CircleLook};
+use crate::circle::{Circle, CircleLook, Friend, avoid_friends, engine_blocked, leap_blocked};
 use crate::flight::Flyer;
 use crate::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use crate::strategy::{Beat, Go, How, Order};
@@ -55,7 +55,7 @@ pub struct Steer {
 
 /// What a look at the two ships tells, for the moment when the order counts.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SteerLook {
+pub struct SteerLook<'a> {
     /// The way from the ship to the other one.
     pub to_target: Vec3,
     pub velocity: Vec3,
@@ -72,6 +72,8 @@ pub struct SteerLook {
     pub leaping: bool,
     /// The side on which it weaves and goes round, square to the line to the other ship.
     pub side: Vec3,
+    /// Friends' ships in view, which the ship keeps clear of.
+    pub friends: &'a [Friend],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,8 +111,8 @@ impl Steer {
 
     /// What the ship that `look` shows does by `order` until the next look, `time_s` being when the order counts. Its
     /// distances are in metres, as [`crate::strategy::Order::in_metres`] gives them.
-    pub fn order(&mut self, time_s: f64, order: &Order, look: &SteerLook) -> SteerOrder {
-        let Flyer { leap_mps, tau_s, .. } = self.ship;
+    pub fn order(&mut self, time_s: f64, order: &Order, look: &SteerLook<'_>) -> SteerOrder {
+        let Flyer { leap_mps, tau_s, drag_aside, .. } = self.ship;
         let may_leap = leap_mps > 0.0 && look.charge_mj - self.keeps_mj > self.leap_mw * self.step_s;
         let wants = self.dodges.steer(time_s, self.step_s, [leap_mps, tau_s], may_leap, order, look);
         if may_leap && order.dodge.is_some_and(|dodge| dodge.how == How::Circle) {
@@ -119,15 +121,32 @@ impl Steer {
                 Go::Leave | Go::Hold => norm(look.to_target),
             };
             let circle = Circle { steers_for_m: round_m.max(CIRCLES_FROM_M), ship: self.ship, leap_mw: self.leap_mw, keeps_mj: self.keeps_mj };
-            let SteerLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side, .. } = *look;
+            let SteerLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side, friends, .. } = *look;
             let side = scale(side, self.dodges.way);
-            let order = circle.order(&CircleLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side });
-            return SteerOrder { heading: Some(order.heading), turns: order.turns, leap: order.leap, engines: true, ..SteerOrder::default() };
+            let order = circle.order(&CircleLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side, friends });
+            let engines = order.leap || !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends);
+            return SteerOrder { heading: Some(order.heading), turns: order.turns, leap: order.leap, engines, ..SteerOrder::default() };
         }
         let within = if look.leaping { LEAPS_ON_WITHIN } else { LEAPS_WITHIN };
-        let leap = wants.leap && wants.heading.is_some_and(|heading| dot(heading, look.nose) > within.cos());
+        let leap_hold = if look.leaping { self.step_s } else { self.step_s.max(0.5) };
+        let base_push = if wants.leap { leap_mps } else if wants.engines { self.ship.engine_mps } else { 0.0 };
+        let base_accel = wants.heading.map_or([0.0; 3], |h| scale(sub(scale(h, base_push), look.velocity), 1.0 / tau_s));
+        let (avoid_accel, avoiding) = avoid_friends(self.ship, look.velocity, base_accel, look.friends);
+        if avoiding {
+            let drive = add(scale(look.velocity, drag_aside), scale(avoid_accel, tau_s));
+            let heading = normalize(drive).or(wants.heading).unwrap_or(look.nose);
+            let push_mps = norm(drive) - (drag_aside - 1.0) * dot(look.velocity, heading);
+            let blocked_leap = leap_blocked(self.ship, look.velocity, look.nose, leap_hold, look.friends);
+            let leap = may_leap && !blocked_leap && push_mps > 0.05 * leap_mps && dot(heading, look.nose) > within.cos();
+            let engines = leap || !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends);
+            return SteerOrder { heading: Some(heading), turns: [0.0; 3], leap, engines, strafe: [0.0; 3], goes_at: false };
+        }
+        let blocked_leap = leap_blocked(self.ship, look.velocity, look.nose, leap_hold, look.friends);
+        let leap = wants.leap && !blocked_leap && wants.heading.is_some_and(|heading| dot(heading, look.nose) > within.cos());
         let jumps = may_leap && order.dodge.is_some_and(|dodge| matches!(dodge.how, How::Jump(_)));
-        SteerOrder { leap, engines: wants.engines || jumps || leap, ..wants }
+        let want_engines = wants.engines || jumps || leap;
+        let engines = leap || (want_engines && !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends));
+        SteerOrder { leap, engines, ..wants }
     }
 }
 
@@ -155,7 +174,7 @@ impl Dodges {
     /// point, whether to Leap where `may_leap`, whether the engines run, and where it strafes. `ship` is the speed that its
     /// Leaps reach in the end and the time in which it loses 63% of its speed, and `time_s` is when the order counts. Its
     /// distances are in metres, as [`crate::strategy::Order::in_metres`] gives them. It does not circle.
-    pub fn steer(&mut self, time_s: f64, step_s: f64, ship: [f64; 2], may_leap: bool, order: &Order, look: &SteerLook) -> SteerOrder {
+    pub fn steer(&mut self, time_s: f64, step_s: f64, ship: [f64; 2], may_leap: bool, order: &Order, look: &SteerLook<'_>) -> SteerOrder {
         let [leap_mps, tau_s] = ship;
         let distance_m = norm(look.to_target).max(1.0);
         let line = normalize(look.to_target).unwrap_or([1.0, 0.0, 0.0]);
@@ -276,7 +295,7 @@ pub(crate) mod tests {
     /// From one look to the next, and from a look until its order counts.
     pub(crate) const LOOK_S: f64 = 0.25;
     const COUNTS_AFTER_S: f64 = 0.2;
-    pub(crate) const LOOK: SteerLook = SteerLook {
+    pub(crate) const LOOK: SteerLook<'static> = SteerLook {
         to_target: [10_000.0, 0.0, 0.0],
         velocity: [0.0; 3],
         target_velocity: [0.0; 3],
@@ -287,6 +306,7 @@ pub(crate) mod tests {
         charge_mj: 10.0,
         leaping: false,
         side: [0.0, 0.0, 1.0],
+        friends: &[],
     };
 
     /// The order of a strategy's rule, such as `keep 2 km, circle`.
@@ -463,9 +483,9 @@ pub(crate) mod tests {
         let look = SteerLook { velocity: [0.0, 3_000.0, 0.0], ..LOOK };
         let order = steer.order(0.0, &order("keep 2 km, circle"), &look);
         let circle = Circle { steers_for_m: 2_000.0, ship: SHIP, leap_mw: 2.0, keeps_mj: 1.0 };
-        let SteerLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side, .. } = look;
+        let SteerLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side, friends, .. } = look;
         let side = scale(side, steer.dodges.way);
-        let alone = circle.order(&CircleLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side });
+        let alone = circle.order(&CircleLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side, friends });
         assert_eq!(order, SteerOrder { heading: Some(alone.heading), turns: alone.turns, leap: alone.leap, engines: true, ..SteerOrder::default() });
         // Without the charge for a Leap it keeps the distance on its engines.
         let order = steer.order(0.25, &self::order("keep 2 km, circle"), &SteerLook { charge_mj: 1.4, ..look });
@@ -484,5 +504,97 @@ pub(crate) mod tests {
         assert!(out.leap && out.engines && out.heading.is_some_and(|heading| dot(heading, nose) > 0.9999), "{out:?}");
         let short = steer.order(0.0, &order("keep 9.5 km"), &SteerLook { nose: [1.0, 0.0, 0.0], ..LOOK });
         assert!(!short.leap && short.engines && short.heading == Some([1.0, 0.0, 0.0]), "{short:?}");
+    }
+
+    #[test]
+    fn no_friend_near_gives_identical_steer_orders_across_moves() {
+        let far = Friend { to_friend: [15_000.0, 0.0, 0.0], velocity: [0.0; 3] };
+        let receding = Friend { to_friend: [4_000.0, 0.0, 0.0], velocity: [1_500.0, 0.0, 0.0] };
+        let friends = [far, receding];
+        for text in [
+            "keep 2 km, circle",
+            "close to 3 km, weave 20 degrees every 3 s",
+            "keep 10 km, jump 0.25 s every 1 s",
+            "open to 20 km",
+            "keep 10 km, strafe every 2 s",
+            "hold",
+        ] {
+            let ord = order(text);
+            let (mut a, mut b) = (Steer::new(SHIP, 2.0, 0.0, LOOK_S, 7), Steer::new(SHIP, 2.0, 0.0, LOOK_S, 7));
+            for step in 0..20 {
+                let t = LOOK_S * f64::from(step);
+                assert_eq!(a.order(t, &ord, &LOOK), b.order(t, &ord, &SteerLook { friends: &friends, ..LOOK }), "{text} @ {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn steer_keeps_clear_of_a_friend_while_closing_in_and_leaving_and_blocks_burns_into_them() {
+        // Closing in toward target at +X with a stationary friend standing 2 km directly on the line: no Leap starts into them.
+        let mut steer = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 1);
+        let ahead = Friend { to_friend: [2_000.0, 0.0, 0.0], velocity: [0.0; 3] };
+        let look = SteerLook { to_target: [20_000.0, 0.0, 0.0], nose: [1.0, 0.0, 0.0], friends: &[ahead], ..LOOK };
+        let ord = steer.order(0.0, &order("close to 3 km"), &look);
+        assert!(!ord.leap, "must not Leap through friend ahead: {ord:?}");
+        assert!(ord.heading.is_some_and(|h| dot(h, [1.0, 0.0, 0.0]) < 0.8), "must steer clear of friend: {ord:?}");
+        // Leaving (-X) with a friend 1.1 km directly behind us (along -X): neither Leap nor engine burn starts into them.
+        let behind = Friend { to_friend: [-1_100.0, 0.0, 0.0], velocity: [0.0; 3] };
+        let leave_look = SteerLook { to_target: [5_000.0, 0.0, 0.0], nose: [-1.0, 0.0, 0.0], friends: &[behind], ..LOOK };
+        let leave_ord = steer.order(0.25, &order("open to 20 km"), &leave_look);
+        assert!(!leave_ord.leap && !leave_ord.engines, "must not Leap or burn into friend behind: {leave_ord:?}");
+
+        // Simulated run: ship closing in and ship leaving past a passive friend crossing/standing on the line stay > 1 km apart.
+        for (moves, start, friend_at, friend_vel) in [
+            ("close to 3 km, weave 20 degrees every 3 s", [-20_000.0, 0.0, 0.0], [-10_000.0, 0.0, 0.0], [0.0; 3]),
+            ("open to 20 km", [-4_000.0, 0.0, 0.0], [-10_000.0, 0.0, 0.0], [0.0; 3]),
+            ("keep 2 km, circle", [4_000.0, 0.0, 0.0], [4_000.0, 12_000.0, 0.0], [0.0, -2_000.0, 0.0]),
+        ] {
+            let mut steer = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 3);
+            let ord = order(moves);
+            let mut ship = Moving { at: start, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], turns: [0.0; 2] };
+            let mut held = Held::default();
+            let mut f_at = friend_at;
+            let mut nearest_m = f64::INFINITY;
+            // Stale 0.5 s friend reading + finite-difference velocity.
+            let mut samples: Vec<(f64, Vec3)> = Vec::new();
+            for look in 0..240 {
+                let now_s = LOOK_S * f64::from(look);
+                if look % 2 == 0 {
+                    samples.push((now_s, f_at));
+                    if samples.len() > 2 {
+                        samples.remove(0);
+                    }
+                }
+                let then = SHIP.flies(&ship, &held, COUNTS_AFTER_S);
+                let order_s = now_s + COUNTS_AFTER_S;
+                let (t1, p1) = *samples.last().unwrap();
+                let vel = if samples.len() >= 2 {
+                    scale(sub(p1, samples[0].1), 1.0 / (t1 - samples[0].0).max(1e-6))
+                } else {
+                    [0.0; 3]
+                };
+                let pred_f = add(p1, scale(vel, order_s - t1));
+                let friend = Friend { to_friend: sub(pred_f, then.at), velocity: vel };
+                let seen = SteerLook {
+                    to_target: scale(then.at, -1.0),
+                    velocity: then.velocity,
+                    nose: then.nose,
+                    leaping: held.leap,
+                    friends: std::slice::from_ref(&friend),
+                    ..LOOK
+                };
+                let wanted = steer.order(order_s, &ord, &seen);
+                let keys = wanted.heading.map_or(Keys::default(), |h| SHIP.keys(&then, h, wanted.turns, wanted.leap, LOOK_S));
+                held = Held { keys, leap: wanted.leap, engines: wanted.engines, strafe: wanted.strafe };
+                let prev_gap = sub(f_at, ship.at);
+                ship = SHIP.flies(&then, &held, LOOK_S - COUNTS_AFTER_S);
+                f_at = add(f_at, scale(friend_vel, LOOK_S));
+                let next_gap = sub(f_at, ship.at);
+                let step = sub(next_gap, prev_gap);
+                let u = (-dot(prev_gap, step) / dot(step, step).max(1e-9)).clamp(0.0, 1.0);
+                nearest_m = nearest_m.min(norm(add(prev_gap, scale(step, u))));
+            }
+            assert!(nearest_m > 1_000.0, "{moves}: came {nearest_m:.0} m from passive friend");
+        }
     }
 }

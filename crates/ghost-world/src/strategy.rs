@@ -259,9 +259,18 @@ impl Strategy {
     /// The strategy `text` as our ship flies it, by rules that [`Rule::check_ours`] takes. The guns aim and fire by their
     /// own rules, so it takes no `aim:` or `fire:` line.
     pub fn parse_ours(name: &str, text: &str) -> Result<Self> {
+        Self::parse_ours_by(name, text, Rule::check_ours)
+    }
+
+    /// As [`Self::parse_ours`], for the moves of a drill, whose rules may also leave by [`Rule::check_ours_leaving`].
+    pub fn parse_ours_leaving(name: &str, text: &str) -> Result<Self> {
+        Self::parse_ours_by(name, text, Rule::check_ours_leaving)
+    }
+
+    fn parse_ours_by(name: &str, text: &str, check: fn(&Rule) -> Result<()>) -> Result<Self> {
         let strategy = Self::parse(name, text)?;
         for rule in &strategy.rules {
-            rule.check_ours()?;
+            check(rule)?;
         }
         if strategy.aim != Aim::Drive || strategy.fires_within_s != Some(0.0) {
             bail!("the guns aim and fire by their own rules, so the moves take no aim: or fire: line");
@@ -520,6 +529,16 @@ impl Rule {
     /// time, and orders only what its helm flies, while it fires at its own beat and the escape casts and leaves. The reach
     /// of the other ship and the beat of its shots are not known, and the helm does not strafe.
     pub fn check_ours(&self) -> Result<()> {
+        self.check_ours_by(false)
+    }
+
+    /// As [`Self::check_ours`], where the rule may also leave, as in a drill: the drill then ends, and the escape gets the
+    /// ship away.
+    pub fn check_ours_leaving(&self) -> Result<()> {
+        self.check_ours_by(true)
+    }
+
+    fn check_ours_by(&self, may_leave: bool) -> Result<()> {
         let theirs = |length: Length| length.from == Base::TheirReach;
         for test in &self.when {
             match test.ask {
@@ -529,7 +548,9 @@ impl Rule {
             }
         }
         match self.order.go {
-            Go::Cast(_) | Go::Leave => bail!("casts and leaving are the escape's, not the moves': {self}"),
+            Go::Leave if may_leave => {}
+            Go::Cast(_) => bail!("casts are the escape's, not the moves': {self}"),
+            Go::Leave => bail!("leaving a fight is the escape's, not the moves': {self}"),
             Go::Close(to) | Go::Open(to) | Go::Keep(to) if theirs(to) => bail!("their reach is not known: {self}"),
             _ => {}
         }
@@ -568,7 +589,12 @@ mod tests {
             assert!(error.contains(why), "{line}: {error}");
             let rule = &Strategy::parse("moves", line).unwrap().rules[0];
             assert_eq!(rule.check_ours().is_ok(), why.contains("aim:"), "{line}");
+            // A drill's moves may leave, and nothing else more.
+            let leaves = line.ends_with(": leave");
+            assert_eq!(Strategy::parse_ours_leaving("moves", line).is_ok(), leaves, "{line}");
         }
+        let drill = "when distance < 13 km: leave\nwhen distance > 16 km: close to 16 km\notherwise: hold";
+        assert_eq!(Strategy::parse_ours_leaving("moves", drill).unwrap().rules[0].order.go, Go::Leave);
     }
 
     #[test]

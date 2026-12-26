@@ -1316,6 +1316,7 @@ impl ContactTracker {
                 _ => PilotThreatAction::Ignore,
             });
 
+            let attacks_us = ship.attacking_me || (ship.targeting_me && !(snap.left_only && limits.is_left(ship)));
             let (level, action_taken, prefer_cast, reason, mark_hostile_evade) = match overlay_action
             {
                 PilotThreatAction::Evade {
@@ -1323,7 +1324,7 @@ impl ContactTracker {
                     reason,
                 } => (ContactLevel::Evade, "evade", prefer_cast, reason, true),
                 PilotThreatAction::Watch { reason } => {
-                    if ship.attacking_me || ship.targeting_me {
+                    if attacks_us {
                         (
                             ContactLevel::Evade,
                             "evade",
@@ -1344,7 +1345,7 @@ impl ContactTracker {
                 PilotThreatAction::Ignore => {
                     let is_explicit_neutral =
                         profile.is_some_and(|p| p.tier == crate::overlay::PilotThreatTier::Neutral);
-                    if ship.attacking_me || ship.targeting_me {
+                    if attacks_us {
                         (
                             ContactLevel::Evade,
                             "evade",
@@ -3548,6 +3549,7 @@ mod tests {
                 leap_out_mps: None,
                 since_landing_s: None,
                 aggressors: Vec::new(),
+                left_only: false,
             }
         };
 

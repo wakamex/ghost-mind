@@ -4,11 +4,13 @@
 //! It flies by looks four a second, each of which tells where the ship and the target are, how the ship moves and where its
 //! nose points, and it gives its orders on another connection than they take, so that a slow order delays no look: the keys
 //! that turn the nose in manual flight, the throttle and the Leap. Once a second it checks the strategy's lines for the
-//! order. No slug leaves during a Leap, so the helm lets go of the Leap while a gun may fire and starts none until the slug
-//! has left.
+//! order, and at every look for a line that leaves, which ends a drill. No slug leaves during a Leap, so the helm lets go
+//! of the Leap while a gun may fire and starts none until the slug has left.
 
-use crate::resolve::parse_vec3;
+use crate::resolve::{parse_vec3, place_told};
+use crate::safety::NearbyShipSummary;
 use anyhow::Result;
+use ghost_world::circle::Friend;
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, add, cross, norm, normalize, scale, sub};
@@ -38,6 +40,20 @@ pub(crate) const TURNS_RAD_S: f64 = 1.59;
 const SHOWN_WITHIN: Duration = Duration::from_millis(600);
 /// The helm lets go of a Leap that it would have to hold for longer than this without a new look.
 const BLIND_FOR: Duration = Duration::from_secs(1);
+/// How near a friend has to be in `list_ships` before the eyes ask where they are.
+const FRIEND_WATCH_M: f64 = 25_000.0;
+/// Shortest gap between friend `get_direction` calls on the eyes' connection: at most one every second look, keeping the
+/// connection at 18 requests a second out of 20.
+const FRIEND_POLL: Duration = Duration::from_millis(450);
+/// A friend beyond this range (once velocity is known) is refreshed less often so close friends keep a 0.5 s cadence.
+const FRIEND_FAR_M: f64 = 15_000.0;
+const FRIEND_FAR_POLL: Duration = Duration::from_secs(2);
+/// Readings older than this drop out, and positions are projected forward by at most [`FRIEND_PROJECT_S`].
+const FRIEND_STALE: Duration = Duration::from_secs(3);
+const FRIEND_PROJECT_S: f64 = 1.5;
+/// Shortest span between two readings from which a friend's velocity is taken.
+const FRIEND_VEL_DT_S: f64 = 0.05;
+const FRIEND_VEL_PREF_S: f64 = 0.15;
 
 /// What one look of the eyes tells the helm.
 pub(crate) struct Look {
@@ -46,6 +62,8 @@ pub(crate) struct Look {
     pub velocity: Vec3,
     pub nose: Vec3,
     pub to_target: Vec3,
+    /// Friends' world positions and velocities at `asked`, from the eyes' and drill's looks.
+    pub friends: Vec<(Vec3, Vec3)>,
     /// Whether the ship's state shows the speed limit of a Leap, and whether Assisted Flight is on.
     pub shows_leap: bool,
     pub assisted: bool,
@@ -53,7 +71,7 @@ pub(crate) struct Look {
 
 impl Look {
     /// Reads a look from the game's answers to `get_ship_state`, `get_direction` and `get_flight_input`.
-    pub(crate) fn read(asked: Instant, state: &Value, way: &Value, input: &Value) -> Option<Self> {
+    pub(crate) fn read(asked: Instant, state: &Value, way: &Value, input: &Value, friends: Vec<(Vec3, Vec3)>) -> Option<Self> {
         let to_target = scale(parse_vec3(&way["direction"])?, way["centre_distance"].as_f64()?);
         let shows_leap = shows_leap(state);
         Some(Self {
@@ -62,9 +80,149 @@ impl Look {
             velocity: parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]),
             nose: parse_vec3(&input["forward"])?,
             to_target,
+            friends,
             shows_leap,
             assisted: input["assisted_flight"] == true,
         })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedFriend {
+    id: Value,
+    key: String,
+    distance_m: f64,
+    samples: Vec<(Instant, Vec3)>,
+}
+
+/// Tracks the places and velocities of friends' ships in view for the helm, pacing `get_direction` polls so the eyes'
+/// connection stays below 20 requests a second and reusing readings already taken by `list_ships` or shot-line checks.
+#[derive(Debug, Default)]
+pub(crate) struct FriendTracks {
+    friends: Vec<TrackedFriend>,
+    last_asked: Option<Instant>,
+}
+
+fn id_key(id: &Value) -> Option<String> {
+    id.as_str().map(str::to_owned).or_else(|| id.as_u64().map(|n| n.to_string()))
+}
+
+impl FriendTracks {
+    /// Updates which ships are friends from `list_ships` entries already filtered by [`crate::friends::Friends::is_friend`].
+    /// Drops any ship no longer listed as a friend, and takes a `position` field directly if the reply holds one.
+    pub(crate) fn set_listed(&mut self, listed: &[Value], asked: Instant) {
+        let prev = std::mem::take(&mut self.friends);
+        for ship in listed {
+            let distance_m = ship["distance"].as_f64().unwrap_or(f64::INFINITY);
+            if distance_m > FRIEND_WATCH_M {
+                continue;
+            }
+            let id = ship["ball_id"].clone();
+            let Some(key) = id_key(&id) else { continue };
+            let mut samples = prev.iter().find(|f| f.key == key).map(|f| f.samples.clone()).unwrap_or_default();
+            if let Some(pos) = parse_vec3(&ship["position"]) {
+                record_sample(&mut samples, asked, pos);
+            }
+            self.friends.push(TrackedFriend { id, key, distance_m, samples });
+        }
+    }
+
+    /// Updates which ships are friends from [`NearbyShipSummary`] entries (such as `SafetySnapshot::friends`).
+    pub(crate) fn set_summaries(&mut self, listed: &[NearbyShipSummary], asked: Instant) {
+        let prev = std::mem::take(&mut self.friends);
+        for ship in listed {
+            if ship.distance_m > FRIEND_WATCH_M || ship.ball_id.is_empty() {
+                continue;
+            }
+            let key = ship.ball_id.clone();
+            let mut samples = prev.iter().find(|f| f.key == key).map(|f| f.samples.clone()).unwrap_or_default();
+            if let Some(pos) = ship.position {
+                record_sample(&mut samples, asked, pos);
+            }
+            self.friends.push(TrackedFriend { id: json!(ship.ball_id), key, distance_m: ship.distance_m, samples });
+        }
+    }
+
+    /// The next friend whose direction the eyes should ask for at `now`, at most one every [`FRIEND_POLL`].
+    pub(crate) fn next_to_ask(&mut self, now: Instant) -> Option<Value> {
+        if self.friends.is_empty() || self.last_asked.is_some_and(|at| now.saturating_duration_since(at) < FRIEND_POLL) {
+            return None;
+        }
+        let due = |f: &&TrackedFriend| {
+            let every = if f.distance_m > FRIEND_FAR_M && f.samples.len() >= 2 { FRIEND_FAR_POLL } else { FRIEND_POLL };
+            f.samples.last().is_none_or(|(at, _)| now.saturating_duration_since(*at) >= every)
+        };
+        let pick = self.friends.iter().filter(due).min_by(|a, b| {
+            let age = |f: &TrackedFriend| f.samples.last().map(|(at, _)| *at);
+            age(a).cmp(&age(b)).then_with(|| a.distance_m.total_cmp(&b.distance_m))
+        })?;
+        self.last_asked = Some(now);
+        Some(pick.id.clone())
+    }
+
+    /// Records a `get_direction` reading for `ball_id` taken from `ship` at `asked`, if `ball_id` is a watched friend.
+    pub(crate) fn saw(&mut self, ball_id: &Value, asked: Instant, ship: Vec3, way: &Value) {
+        let Some(key) = id_key(ball_id) else { return };
+        let Some(friend) = self.friends.iter_mut().find(|f| f.key == key) else { return };
+        let Some(body) = place_told(way, ship) else { return };
+        friend.distance_m = norm(sub(body.center, ship));
+        record_sample(&mut friend.samples, asked, body.center);
+    }
+
+    /// Records what one look, asked at `asked`, told of the directions `found` to each of `ships`, in that order, with the
+    /// ship's own `state` of the same tick.
+    pub(crate) fn saw_all(&mut self, ships: &[Value], asked: Instant, state: Option<&Value>, found: &[Option<Value>]) {
+        let Some(here) = state.and_then(|state| parse_vec3(&state["position"])) else { return };
+        for (ship, way) in ships.iter().zip(found) {
+            if let Some(way) = way {
+                self.saw(&ship["ball_id"], asked, here, way);
+            }
+        }
+    }
+
+    /// World `(position, velocity)` of each tracked friend projected to `now`.
+    pub(crate) fn at(&self, now: Instant) -> Vec<(Vec3, Vec3)> {
+        let mut out = Vec::new();
+        for friend in &self.friends {
+            let Some(&(t1, p1)) = friend.samples.last() else { continue };
+            if now.saturating_duration_since(t1) > FRIEND_STALE {
+                continue;
+            }
+            let prev = friend
+                .samples
+                .iter()
+                .rev()
+                .skip(1)
+                .find(|(t, _)| t1.saturating_duration_since(*t).as_secs_f64() >= FRIEND_VEL_PREF_S)
+                .or_else(|| {
+                    friend
+                        .samples
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .find(|(t, _)| t1.saturating_duration_since(*t).as_secs_f64() >= FRIEND_VEL_DT_S)
+                });
+            let vel = match prev {
+                Some(&(t0, p0)) => scale(sub(p1, p0), 1.0 / t1.saturating_duration_since(t0).as_secs_f64()),
+                None => [0.0; 3],
+            };
+            let dt = now.saturating_duration_since(t1).as_secs_f64().min(FRIEND_PROJECT_S);
+            out.push((add(p1, scale(vel, dt)), vel));
+        }
+        out
+    }
+}
+
+fn record_sample(samples: &mut Vec<(Instant, Vec3)>, asked: Instant, pos: Vec3) {
+    if samples.last().is_some_and(|(at, _)| *at >= asked) {
+        return;
+    }
+    if samples.last().is_some_and(|(at, _)| asked.saturating_duration_since(*at) > FRIEND_STALE) {
+        samples.clear();
+    }
+    samples.push((asked, pos));
+    if samples.len() > 4 {
+        samples.remove(0);
     }
 }
 
@@ -131,6 +289,8 @@ pub(crate) struct Helm {
     flown: Option<Flown>,
     /// The `drill_moved` records that the drill has yet to log.
     pub(crate) records: Vec<Value>,
+    /// The line of the strategy that said to leave, once one did, after which the helm flies no more.
+    leaves: Option<String>,
 }
 
 /// How the ship flies by the rules of flight, from its answer to `get_ship_stats` and the speed of its Leap.
@@ -140,10 +300,14 @@ pub(crate) fn flyer(stats: &Value, leap_mps: f64) -> Option<Flyer> {
     Some(Flyer { turns_rad_s: TURNS_RAD_S, ..Flyer::new(&ship, 8.03) })
 }
 
-/// The strategy of a drill's `moves` or of a pilot's in the duel policy, as our ship flies it by
-/// [`Strategy::parse_ours`].
+/// The strategy of a pilot's in the duel policy, as our ship flies it in a fight by [`Strategy::parse_ours`].
 pub(crate) fn strategy(lines: &[String]) -> Result<Strategy> {
     Strategy::parse_ours("moves", &lines.join("\n"))
+}
+
+/// A drill's `moves`, as our ship flies them by [`Strategy::parse_ours_leaving`]: a line that leaves ends the drill.
+pub(crate) fn drill_strategy(lines: &[String]) -> Result<Strategy> {
+    Strategy::parse_ours_leaving("moves", &lines.join("\n"))
 }
 
 impl Helm {
@@ -170,7 +334,13 @@ impl Helm {
             fires: false,
             flown: None,
             records: Vec::new(),
+            leaves: None,
         }
+    }
+
+    /// The line of the strategy that said to leave, once one did.
+    pub(crate) fn leaving(&self) -> Option<&str> {
+        self.leaves.as_deref()
     }
 
     /// Whether the helm holds the keys, a Leap or the flight mode, which it has to let go of before anything else flies the
@@ -217,26 +387,31 @@ impl Helm {
                 rule_looks: vec![0; self.strategy.rules.len() + 1],
             });
         }
+        let began = self.flown.as_ref().map_or(look.asked, |flown| flown.began);
+        let seen = strategy::Look {
+            distance_m,
+            my_reach_m: self.reach_m,
+            hull: self.hull,
+            battery: self.battery,
+            time_s: (look.asked - began).as_secs_f64(),
+            // A drill's moves ask for nothing else.
+            their_reach_m: f64::NAN,
+            their_hull: f64::NAN,
+            since_hit_s: f64::INFINITY,
+            ready: false,
+            reloading: false,
+            can_cast: false,
+            safe_to_cast: false,
+        };
+        // A line that leaves counts from the look at which it holds, as a target that Leaps comes 2 km nearer in a second.
+        let holds = self.strategy.rule(&seen);
+        if let Some(rule) = holds.filter(|rule| self.strategy.rules[*rule].order.go == Go::Leave) {
+            self.leaves = Some(self.strategy.rules[rule].to_string());
+            return Orders::default();
+        }
         if self.order.as_ref().is_none_or(|(at, ..)| at.elapsed() >= RULES_EVERY) {
-            let began = self.flown.as_ref().map_or(look.asked, |flown| flown.began);
-            let seen = strategy::Look {
-                distance_m,
-                my_reach_m: self.reach_m,
-                hull: self.hull,
-                battery: self.battery,
-                time_s: (look.asked - began).as_secs_f64(),
-                // A drill's moves ask for nothing else.
-                their_reach_m: f64::NAN,
-                their_hull: f64::NAN,
-                since_hit_s: f64::INFINITY,
-                ready: false,
-                reloading: false,
-                can_cast: false,
-                safe_to_cast: false,
-            };
-            let rule = self.strategy.rule(&seen);
-            let order = rule.map_or(Order { go: Go::Hold, dodge: None }, |rule| self.strategy.rules[rule].order.in_metres(&seen));
-            self.order = Some((Instant::now(), rule, order));
+            let order = holds.map_or(Order { go: Go::Hold, dodge: None }, |rule| self.strategy.rules[rule].order.in_metres(&seen));
+            self.order = Some((Instant::now(), holds, order));
         }
         let turns = self.model.map_or([0.0; 2], |(at, model)| {
             let since_s = look.asked.saturating_duration_since(at).as_secs_f64();
@@ -248,6 +423,11 @@ impl Helm {
         let charge_mj = self.charge.map_or(0.0, |(at, charge_mj)| {
             charge_mj - if self.held.leap { LEAP_MW * at.elapsed().as_secs_f64() } else { 0.0 }
         });
+        let friends: Vec<Friend> = look
+            .friends
+            .iter()
+            .map(|&(pos, velocity)| Friend { to_friend: sub(add(pos, scale(velocity, COUNTS_AFTER_S)), then.at), velocity })
+            .collect();
         let seen = SteerLook {
             to_target: sub(add(look.to_target, scale(self.target_velocity, COUNTS_AFTER_S)), sub(then.at, look.ship)),
             velocity: then.velocity,
@@ -259,6 +439,7 @@ impl Helm {
             charge_mj: charge_mj - drawn_mj,
             leaping: self.held.leap,
             side: self.side.unwrap_or([0.0, 0.0, 1.0]),
+            friends: &friends,
         };
         let time_s = (look.asked - self.began).as_secs_f64() + COUNTS_AFTER_S;
         let (Some((_, steer)), Some((_, rule, order))) = (self.steer.as_mut(), self.order.as_ref()) else {
@@ -408,4 +589,41 @@ fn spread(mut values: Vec<f64>, mut more: Value) -> Value {
 
 fn keys_json(keys: Keys) -> Value {
     json!({"pitch": keys.pitch, "yaw": keys.yaw, "roll": 0, "horizontal_strafe": 0, "vertical_strafe": 0, "brake": 0})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friend_tracks_paces_polls_projects_velocity_and_drops_unlisted_ships() {
+        let mut tracks = FriendTracks::default();
+        let t0 = Instant::now();
+        // No friends -> never asks.
+        assert_eq!(tracks.next_to_ask(t0), None);
+        // One close friend and one beyond watch range (30 km).
+        let listed = [
+            json!({"ball_id": "mate-1", "distance": 4_000.0}),
+            json!({"ball_id": "far-2", "distance": 30_000.0}),
+        ];
+        tracks.set_listed(&listed, t0);
+        // First ask goes out at once, next look (250 ms) is skipped to stay at 18 req/s, third look (500 ms) asks again.
+        assert_eq!(tracks.next_to_ask(t0), Some(json!("mate-1")));
+        assert_eq!(tracks.next_to_ask(t0 + Duration::from_millis(250)), None);
+        tracks.saw(&json!("mate-1"), t0, [0.0; 3], &json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 4_000.0}));
+        let t1 = t0 + Duration::from_millis(500);
+        assert_eq!(tracks.next_to_ask(t1), Some(json!("mate-1")));
+        tracks.saw(&json!("mate-1"), t1, [0.0; 3], &json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 3_000.0}));
+        // Friend moved -1,000 m along X in 0.5 s -> velocity [-2,000, 0, 0], projected 0.25 s later to [2,500, 0, 0].
+        let seen = tracks.at(t1 + Duration::from_millis(250));
+        assert_eq!(seen.len(), 1);
+        assert!((seen[0].0[0] - 2_500.0).abs() < 1e-6 && (seen[0].1[0] + 2_000.0).abs() < 1e-6, "{seen:?}");
+        // A list_ships entry that already carries a position updates without an extra get_direction call.
+        let t2 = t1 + Duration::from_millis(500);
+        tracks.set_listed(&[json!({"ball_id": "mate-1", "distance": 2_000.0, "position": [2_000.0, 0.0, 0.0]})], t2);
+        assert_eq!(tracks.next_to_ask(t2), None);
+        // Dropping the friend clears its track immediately.
+        tracks.set_listed(&[], t2 + Duration::from_millis(500));
+        assert!(tracks.at(t2 + Duration::from_millis(500)).is_empty());
+    }
 }

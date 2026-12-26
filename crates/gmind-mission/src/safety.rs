@@ -12,7 +12,7 @@ use crate::friends::{Partner, know_tribe, set_friends_apart};
 use crate::group_fire::{self, Arms, Company, Exposure, Stronger};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::raid::{self, Raid, Target};
-use crate::resolve::{add, norm, normalize, parse_vec3, place_told, scale, shades_behind, sub};
+use crate::resolve::{add, norm, normalize, object_ball_id, parse_vec3, place_told, scale, shades_behind, sub};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::leap::LeapShipParams;
@@ -104,6 +104,10 @@ pub struct SafetyLimits {
     /// and what these do to the hull are no attack. Only for a step that spars, which also keeps this in its
     /// [progress](crate::arbiter::spars_with).
     pub spars_with: Option<String>,
+    /// The ship, by ball id, that a drill broke off from by a line of its moves. It counts as one that locks ours, raider or
+    /// player, and its attack as a reason to leave, until the escape has got the ship away. The drill names it in its
+    /// [progress](crate::arbiter::breaks_off_from).
+    pub breaks_off_from: Option<String>,
 }
 
 impl SafetyLimits {
@@ -112,8 +116,13 @@ impl SafetyLimits {
         self.spars_with.as_ref() == Some(&ship.ball_id)
     }
 
+    /// Whether `ship` is the one that a drill [broke off from](Self::breaks_off_from).
+    pub(crate) fn is_left(&self, ship: &NearbyShipSummary) -> bool {
+        !ship.ball_id.is_empty() && self.breaks_off_from.as_deref() == Some(ship.ball_id.as_str())
+    }
+
     /// Whether `ship` is farther away than any weapon reaches. One whose distance the game does not tell may be near.
-    fn is_out_of_reach(&self, ship: &NearbyShipSummary) -> bool {
+    pub(crate) fn is_out_of_reach(&self, ship: &NearbyShipSummary) -> bool {
         ship.distance_m.is_finite() && ship.distance_m > self.weapon_reach_m
     }
 }
@@ -142,6 +151,7 @@ impl Default for SafetyLimits {
             indoors: false,
             has_repair_unit: false,
             spars_with: None,
+            breaks_off_from: None,
         }
     }
 }
@@ -723,9 +733,19 @@ pub struct SafetySnapshot {
     pub hit_by_another: bool,
     /// Those who attack or lock the ship, unless it stands that or they do so [in vain](Self::attacks_in_vain).
     pub aggressors: Vec<NearbyShipSummary>,
+    /// Whether `aggressors` holds only the ship that a drill broke off from, and the game did not list it as attacking
+    /// or locking this one.
+    #[serde(skip)]
+    pub(crate) left_only: bool,
 }
 
 impl SafetySnapshot {
+    /// The ship of `ball_id` in this look, if the game listed it.
+    pub(crate) fn listed(&self, ball_id: &str) -> Option<&NearbyShipSummary> {
+        let mut ships = self.npcs.iter().chain(&self.all_players).chain(&self.friends).chain(&self.aggressors);
+        ships.find(|ship| ship.ball_id == ball_id)
+    }
+
     /// Notes that nothing could get the ship away, so that no company is a reason to leave.
     pub(crate) fn strand(&mut self) {
         (self.stranded, self.danger, self.stronger) = (true, None, Vec::new());
@@ -788,7 +808,7 @@ impl SafetySnapshot {
             true => !raid::could_harm(who, &self.as_target(limits)),
             false => !self.raiders_are_dangerous,
         };
-        limits.is_out_of_reach(who) || who.npc && who.distance_m.is_finite() && is_no_danger()
+        limits.is_out_of_reach(who) || who.npc && who.distance_m.is_finite() && !limits.is_left(who) && is_no_danger()
     }
 
     /// The ships in view, by ball id, whose attacks are no reason to leave as long as they do not hit. To be asked for
@@ -1771,7 +1791,8 @@ fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, lim
     let let_go = snap.all_players.iter().filter(has_let_go).cloned();
     snap.aggressors.extend(let_go.map(|who| NearbyShipSummary { targeting_me: true, ..who }));
     snap.hit_by_another = was_hit_by_another(client, snap, partner.as_ref());
-    snap.stands_raiders = !snap.hit_by_another && snap.aggressors.iter().all(|who| stands_raiders && who.npc);
+    snap.stands_raiders =
+        !snap.hit_by_another && snap.aggressors.iter().all(|who| stands_raiders && who.npc && !limits.is_left(who));
     if snap.stands_raiders {
         snap.aggressors.clear();
     }
@@ -1827,6 +1848,14 @@ async fn see_surroundings(
     limits: &SafetyLimits,
 ) -> Result<SafetySnapshot> {
     recall(client, &mut ships);
+    // The ship that a drill broke off from, raider or player, counts as locking ours on every list that comes of this one.
+    let left = limits.breaks_off_from.as_deref().filter(|id| !id.is_empty());
+    let is_left = |entry: &Value| left.is_some() && object_ball_id(entry).as_deref() == left;
+    let mut left_attacks = false;
+    for entry in ships["ships"].as_array_mut().into_iter().flatten().filter(|entry| is_left(entry)) {
+        left_attacks |= entry["targeting_me"] == true || entry["attacking_me"] == true;
+        entry["targeting_me"] = json!(true);
+    }
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     snap.corruption_immune |= just_inoculated(client);
@@ -1850,6 +1879,7 @@ async fn see_surroundings(
         }
     }
     see_who_attacks(client, &mut snap, limits);
+    snap.left_only = !snap.aggressors.is_empty() && !left_attacks && snap.aggressors.iter().all(|who| limits.is_left(who));
     report_group_fire(client, &snap);
     Ok(snap)
 }
@@ -2107,6 +2137,19 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
     }
 }
 
+/// The nearest that the ship a drill broke off from may be when the escape casts, as a cast holds ours still for 24 to
+/// 30 s.
+const LEFT_CASTS_FROM_M: f64 = 13_000.0;
+
+/// Makes the escape Leap away from the ship that a drill broke off from before it casts, raider or player alike, while
+/// that ship is within [`LEFT_CASTS_FROM_M`].
+pub(crate) fn leap_from_left(world: &mut WorldState, snapshot: &SafetySnapshot, limits: &SafetyLimits) {
+    let left = snapshot.aggressors.iter().find(|ship| limits.is_left(ship));
+    if left.is_some_and(|ship| ship.distance_m <= LEFT_CASTS_FROM_M) {
+        world.threats.leap_first = true;
+    }
+}
+
 /// Marks the nearest player to leave behind as hostile when the ship has to leave, which opens the safety
 /// chain and makes the escape Leap away from a laser before anything else, or else [marks the raiders](mark_raid).
 pub(crate) fn mark_group_fire(client: &mut impl GhostClient, world: &mut WorldState, snapshot: &SafetySnapshot) {
@@ -2299,6 +2342,7 @@ pub fn snapshot_from_values(
         stands_raiders: limits.stands_raiders,
         hit_by_another: false,
         aggressors,
+        left_only: false,
     };
     snap.judge_raiders(limits);
     snap
@@ -2476,8 +2520,10 @@ impl Fight {
     pub fn is_over(&mut self, now: Duration, struck: bool, snap: &SafetySnapshot, may_rest: bool) -> bool {
         let last = self.damage.replace(snap.hull_damage);
         let more = last.is_some_and(|last| snap.hull_damage > last + 0.5);
-        if struck || more || !snap.aggressors.is_empty() {
+        if struck || more || (!snap.aggressors.is_empty() && !snap.left_only) {
             self.last = Some(now);
+        } else if snap.left_only {
+            self.last.get_or_insert(now);
         }
         let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && may_rest;
         rests && self.last.take_if(|last| now.saturating_sub(*last) >= FIGHT_OVER).is_some()
@@ -3160,6 +3206,63 @@ mod tests {
             assert_eq!(found, evade_only_raiders_leap_first, "{:?} {hit_by_another}", snap.aggressors);
             assert_eq!(marks.known_hostile_pos, place.filter(|_| marks.npc_fire_only));
         }
+    }
+
+    #[test]
+    fn the_escape_leaps_away_from_the_ship_that_a_drill_broke_off_from_while_that_is_within_13_km() {
+        let limits = SafetyLimits { breaks_off_from: Some("left".into()), ..SafetyLimits::default() };
+        let ship = |ball_id: &str, km: f64| NearbyShipSummary {
+            ball_id: ball_id.into(),
+            npc: true,
+            distance_m: km * 1_000.0,
+            targeting_me: true,
+            ..NearbyShipSummary::default()
+        };
+        for (aggressors, leaps) in [
+            (vec![ship("left", 12.9)], true),
+            (vec![ship("other", 5.0), ship("left", 12.9)], true),
+            (vec![ship("left", 13.1)], false),
+            (vec![ship("other", 5.0)], false),
+            (vec![], false),
+        ] {
+            let mut snap = safe_snapshot();
+            snap.aggressors = aggressors;
+            let mut world = WorldState::default();
+            leap_from_left(&mut world, &snap, &limits);
+            assert_eq!(world.threats.leap_first, leaps, "{:?}", snap.aggressors);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_breaks_off_from_marks_no_ship_and_left_only_ends_by_fight_is_over() {
+        let empty = SafetyLimits { breaks_off_from: Some(String::new()), ..SafetyLimits::default() };
+        let blank_ship = NearbyShipSummary { ball_id: String::new(), distance_m: 5_000.0, ..NearbyShipSummary::default() };
+        assert!(!empty.is_left(&blank_ship));
+
+        let mut mock = MockClient::new();
+        mock.set_default("get_ship_state", json!({"ball_id": "self-1", "in_space": true, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        mock.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        mock.set_default("get_vitals", json!({"hull_hp": 2_100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0}));
+        mock.set_default("get_temperature", json!({"external": 2.7, "internal": 150.0, "overheat_at": 800.0}));
+        mock.set_default("list_ships", json!({"ships": [{"ball_id": "", "npc": true, "type_name": "Frail Mycena", "distance": 5_000.0}]}));
+        let snap = read_safety_snapshot(&mut mock, &empty).await.unwrap();
+        assert!(snap.aggressors.is_empty(), "empty breaks_off_from marked a ship: {:?}", snap.aggressors);
+
+        // A ship marked only by breaks_off_from starts the fight timer once and ends after FIGHT_OVER at rest.
+        let mut fight = Fight::default();
+        let mut marked = safe_snapshot();
+        marked.left_only = true;
+        marked.aggressors = vec![NearbyShipSummary { ball_id: "left".into(), npc: true, distance_m: 70_000.0, targeting_me: true, ..NearbyShipSummary::default() }];
+        assert!(!fight.is_over(Duration::from_secs(5), false, &marked, true));
+        assert!(!fight.is_over(Duration::from_secs(64), false, &marked, true));
+        assert!(fight.is_over(Duration::from_secs(65), false, &marked, true));
+
+        // A real aggressor keeps resetting the timer.
+        let mut real = marked.clone();
+        real.left_only = false;
+        assert!(!fight.is_over(Duration::from_secs(100), false, &real, true));
+        assert!(!fight.is_over(Duration::from_secs(159), false, &real, true));
+        assert!(!fight.is_over(Duration::from_secs(160), false, &real, true));
     }
 
     #[test]

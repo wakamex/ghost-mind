@@ -17,10 +17,11 @@
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
-    active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step,
-    execute_arbiter_command, fight_moves, flees_locks, flees_raiders, flies_drill, flies_on, goal_contains_craft,
-    is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed, mission_to_active_goal,
-    parse_industry_slots, partner, progress_of, retire, should_use_leap, spars_with, stands_raiders, want_ship,
+    active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
+    current_step, execute_arbiter_command, fight_moves, flees_locks, flees_raiders, flies_drill, flies_on,
+    goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed,
+    mission_to_active_goal, parse_industry_slots, partner, progress_of, retire, should_use_leap, spars_with,
+    stands_raiders, want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -32,7 +33,7 @@ use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::helm::{self, Helm};
-use crate::exec::combat::{FightMoves, FightTrack, NO_TARGET, SHOT_MIN_CAP_MJ, helm_of};
+use crate::exec::combat::{FightMoves, FightTrack, NO_TARGET, helm_of};
 use crate::exec::fit::execute_rename_ship;
 use crate::exec::gun_power::{Duty, gun_switch};
 use crate::exec::harvest::summarize_harvest_site_snapshot;
@@ -63,12 +64,13 @@ use crate::runner::RunOptions;
 use crate::safety::{
     CRAFT_PARKED_SPEED_MPS, CRAFT_VERIFIED_SHADE_K, Fight, LiveTickExtras, SafetyLimits, SafetySnapshot,
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, hull_base,
-    is_cast_plotted, is_system_loading, mark_raid, place_ships, read_live_tick_batch,
+    is_cast_plotted, is_system_loading, leap_from_left, mark_raid, place_ships, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
 use crate::under_way::{Order, UnderWay, danger_meanwhile, drive, is_for_machine, refuels, takes_long, usual_s};
 use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade, WreckVisit};
+use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
     BackupPrimitive, ChainState, RECENT_ESCAPE_MEMORY_S, RiskEnvelope, SafetyCalibration, WorldState, chain,
 };
@@ -105,6 +107,8 @@ const STOP_REPAIR_TICKS: u64 = 16;
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
 const GUN_SHOWS: Duration = Duration::from_secs(10);
+/// Consecutive looks that omit a ship a drill broke off from after which it counts as gone.
+const LEFT_MISSING_LOOKS: u8 = 3;
 
 /// Runs the daemon on `client` until it is asked to stop or to hand over, or loses the connection or the lease.
 ///
@@ -210,6 +214,8 @@ struct Session<'a, G: GhostClient> {
     fight_helm: Option<(FightMoves, Helm, G::Beside)>,
     /// The ship, by ball id, that the last step spars with, or has until the last look.
     spars_with: Option<String>,
+    /// Consecutive looks that omitted `state.breaks_off_from`.
+    left_missing: u8,
     was_powered: bool,
     /// Where the last guided flight goes, and whether it goes around things.
     ordered_flight: Option<(Vec3, bool)>,
@@ -380,6 +386,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             fight_draw: None,
             fight_helm: None,
             spars_with: None,
+            left_missing: 0,
             was_powered: true,
             ordered_flight: None,
             flown: false,
@@ -698,7 +705,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
         if let Some(leap) = self.ship.leap.take() {
+            let flees = leap.flees();
             self.ship.leap = leap.look(self.client, &self.options).await;
+            self.escape.has_fled |= flees && self.ship.leap.is_none();
         }
 
         let mut limits = self.options.limits.clone();
@@ -716,6 +725,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The first look after a spar still goes by it. What the partner has done until then counts no more.
         let partner = partner(&self.state.goals, system);
         limits.spars_with = partner.clone().or_else(|| self.spars_with.clone());
+        limits.breaks_off_from = self.state.breaks_off_from.clone();
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {
                 self.wait_for_system().await;
@@ -724,6 +734,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
             look => look?,
         };
         self.spars_with = partner;
+        self.options.fight_track.watch_friends(&snap.friends);
+        if let Some(left) = self.state.breaks_off_from.as_deref() {
+            match snap.listed(left) {
+                Some(ship) if !self.escape.active && limits.is_out_of_reach(ship) => self.clear_left(),
+                Some(_) => self.left_missing = 0,
+                None => {
+                    self.left_missing = self.left_missing.saturating_add(1);
+                    if !self.escape.active && self.left_missing >= LEFT_MISSING_LOOKS {
+                        self.clear_left();
+                    }
+                }
+            }
+        }
         if extras.new_ship {
             self.ship = Aboard::default();
             self.options.gun_power.forget();
@@ -770,6 +793,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let _ = self.contacts.evaluate_tick(&snap, &limits, &self.options.overlay, &mut ws, log);
         self.see_raiders(&mut snap, &limits, is_attacked || ws.threats.hull_damage_rose).await;
         mark_raid(self.client, &mut ws, &snap);
+        leap_from_left(&mut ws, &snap, &limits);
         self.remember_places(&mut ws);
         self.find_modules(&extras);
         self.record_shade(&snap, &ws);
@@ -999,7 +1023,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         ws.threats.targeting_me |= locked;
         let may_rest = snap.is_shaded(self.options.limits.sunlit_k) || snap.cannot_move() || self.escape.rests_here;
         let is_over = self.ship.fight.is_over(self.started.elapsed(), hit || locked, snap, may_rest);
-        let got_away = self.signals.take_got_away() || is_over || snap.stands_raiders;
+        let got_away_signal = self.signals.take_got_away();
+        let got_away = got_away_signal || is_over || snap.stands_raiders;
+        if got_away_signal || is_over {
+            self.clear_left();
+        }
         let base_hull = hull_base(&mut self.ship.base_hull, snap.hull_damage, got_away);
         ws.threats.hull_damage_rose |= snap.hull_damage > base_hull + 0.5;
         (hit || locked, base_hull)
@@ -1141,6 +1169,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    /// Clears the mark of a ship that a drill broke off from and persists the change when one was set.
+    fn clear_left(&mut self) {
+        self.left_missing = 0;
+        if self.state.breaks_off_from.take().is_some() {
+            self.save();
+        }
+    }
+
     fn assess_duel(&mut self, snap: &SafetySnapshot, ws: &WorldState) -> Option<DuelAssessment> {
         let rule = self.options.overlay.when_attacked;
         if rule == WhenAttacked::Leave || !snap.stronger.is_empty() {
@@ -1151,6 +1187,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.fight_draw = None;
             return None;
         };
+        // A ship that a drill broke off from is to be left, whether or not it has hit ours.
+        let is_left = self.state.breaks_off_from.as_deref().is_some_and(|left| {
+            duel.attacker_ball_id.as_deref() == Some(left)
+                || duel.attacker_ball_id.is_none()
+                    && self.client.kept().and_then(|kept| kept.ships.get(left)).is_some_and(|ship| {
+                        ship["pilot_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&duel.attacker_name))
+                    })
+        });
+        if is_left {
+            self.fight_draw = None;
+            return None;
+        }
         // Each fight draws the strategy of the pilot's moves once, and keeps it until it ends, also while the attacker is
         // out of view.
         let (roll, refused) = match &self.fight_draw {
@@ -1210,11 +1258,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         self.escape.goal_flies_on =
             want_ship(&self.state.goals, world.snap.solar_system_id).any(|goal| flies_on(&goal.goal));
-        if tick.is_attacked || !world.snap.aggressors.is_empty() {
+        let real_attack = tick.is_attacked || (!world.snap.aggressors.is_empty() && !world.snap.left_only);
+        if real_attack || world.ws.threats.leap_first {
             self.escape.has_fled = false;
         }
-        self.escape.rests_here = self.escape.has_fled
-            && is_safe_but_hurt(&world.ws, &tick.envelope, &SafetyCalibration::default());
+        self.escape.rests_here = self.escape.has_fled && {
+            let mut ws = world.ws.clone();
+            if world.snap.left_only && !tick.is_attacked {
+                ws.threats.targeting_me = false;
+            }
+            is_safe_but_hurt(&ws, &tick.envelope, &SafetyCalibration::default())
+        };
         if self.signals.leap_refused.swap(false, Ordering::AcqRel) {
             self.escape.note_leap_refused(world.now_ms);
         }
@@ -1296,6 +1350,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Goes back to the goals once the ship is safe. After an attack those that fly are dropped, but a wreck round goes on
     /// with its next lookout.
     fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, contact: &str) {
+        // A ship that dropped out of the last look or two may be back in the next.
+        if !(1..LEFT_MISSING_LOOKS).contains(&self.left_missing) {
+            self.clear_left();
+        }
         if let Some(id) = self.escape_occluder.take() {
             record_recent_escape_occluder(&mut self.recent_escape_occluders, id, Instant::now());
         }
@@ -1312,7 +1370,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let mut goes_on = |id: &String| leave_lookout(&mut self.state.goals, id, &why, &self.options);
             let go_on: Vec<_> = ids.into_iter().filter(|id| goes_on(id)).collect();
             self.failures.retain(|id, _| !go_on.contains(id));
-            let is_dropped = |goal: &ActiveGoal| !(goal.background || goal.repeats() || go_on.contains(&goal.id));
+            let is_dropped = |goal: &ActiveGoal| !(goal.background || goal.repeats() || go_on.contains(&goal.id) || goal.is_finished());
             let (dropped, kept): (Vec<_>, Vec<_>) = self.state.goals.drain(..).partition(is_dropped);
             self.state.goals = kept;
             for goal in dropped {
@@ -1715,6 +1773,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (mut done, mut failed) = (Vec::new(), None);
         let mut is_first = true;
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
+            // Do not advance or launch ship-using goals during an escape or while waiting to leave a broken-off target.
+            if (self.escape.active || self.state.breaks_off_from.is_some()) && goal.needs_ship() {
+                is_first = false;
+                continue;
+            }
             // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
             // because another one would leave the ship in another place.
             tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
@@ -1896,6 +1959,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.limits.stands_raiders = goal.is_some_and(|goal| stands_raiders(&goal.goal));
         options.limits.flees_locks = goal.is_some_and(|goal| flees_locks(&goal.goal));
         options.limits.spars_with = self.spars_with.clone();
+        options.limits.breaks_off_from = self.state.breaks_off_from.clone();
         let parked_ok = active_step_parked_ok(&self.state.goals, tick.world.snap.solar_system_id);
         options.limits.parked_ok |= parked_ok.is_some();
         options.limits.parked_ok_limit = parked_ok;
@@ -1925,6 +1989,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.record_wrecks(&visits_by_then(&so_far), world.snap.solar_system_id);
         self.spars_with = spars_with(&so_far).or(self.spars_with.take());
+        if let Some(left) = breaks_off_from(&so_far) {
+            self.state.breaks_off_from = Some(left);
+            self.left_missing = 0;
+        }
         if let Some(kept) = progress_of(&mut self.state.goals, &win.goal_id) {
             *kept = so_far;
         }
@@ -2357,7 +2425,7 @@ async fn wait_for_tick(
                 match seen {
                     Some((ball_id, look, velocity)) => {
                         helm.target_velocity = velocity;
-                        let orders = helm.steer(&ball_id, &look, SHOT_MIN_CAP_MJ);
+                        let orders = helm.steer(&ball_id, &look, ESCAPE_LEAP_MIN_CAP_MJ);
                         helm.give(&mut **orders_link, orders).await;
                     }
                     None if helm.leaps() && (helm.fires || helm.is_blind()) => helm.drop_leap(&mut **orders_link).await,

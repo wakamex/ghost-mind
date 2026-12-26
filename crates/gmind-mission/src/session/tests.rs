@@ -10,7 +10,7 @@ use crate::exec::hunter_game::GameHunter;
 use ghost_world::hunter::HunterShip;
 use crate::exec::leap::ACROSS_THE_NOSE;
 use crate::exec::leap_game::{
-    Change, Changes, Corruption, LeapGame, PRINTER_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard,
+    Change, Changes, Corruption, LeapGame, PRINTER_ID, RAILGUN_ID, Refiner, RepairUnit, SECOND_RAILGUN_ID, SYS_A, SYS_B, heard,
     listen,
 };
 use crate::mission::{Mission, declared};
@@ -3275,6 +3275,199 @@ async fn a_hit_is_a_reason_to_leave_once_the_player_shows_up_who_may_have_fired_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_drill_that_breaks_off_by_its_moves_leaps_away_from_its_target_before_it_casts_and_drops_the_rest_of_its_mission() {
+    // A feral 10 km away that neither locks the ship nor hits it, so that it could do little harm, and which the drill
+    // leaves by a line of its moves after 4 s.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 10_000.0, 0.0])) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!([drill, {"do": "wait", "seconds": 100}]).to_string();
+    let (_, log) = watch_game(&mut game, "breaks_off", 90, Some(&mission)).await;
+    let at_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+    let broke: Vec<f64> = log.iter().filter(|record| record["name"] == "drill_break_off").map(at_s).collect();
+    let [broke_s] = broke[..] else { panic!("{broke:?}") };
+    let escape = escapes(&log).first().cloned().expect("an escape");
+    assert!((broke_s..broke_s + 2.0).contains(&escape.start), "broke off at {broke_s:.1} s, escape from {:.1} s", escape.start);
+    // A Leap first, and a cast only once the feral is more than 13 km away.
+    let leapt_s = game.engaged.iter().map(|(at_s, _)| *at_s).find(|at_s| *at_s >= broke_s).expect("a Leap");
+    assert!(!game.casts.is_empty() && game.set_out_s > leapt_s, "Leap at {leapt_s:.1} s, cast at {:.1} s", game.set_out_s);
+    let dropped = named(&log, "goal_failed");
+    assert!(dropped.iter().any(|failed| failed["displaced_by_escape"] == true), "{dropped:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_break_off_survives_a_missing_look_and_starts_no_duel_when_the_target_returns() {
+    // 1. Before escape starts: target drops out of one list_ships look right after break-off, then returns.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let place = add(game.position, [0.0, 10_000.0, 0.0]);
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", place) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    // Drop npc-1 for one tick right after the drill breaks off at ~4 s, then put it back.
+    let drop_once: Change = |game| game.npcs.clear();
+    let restore: Change = |game| {
+        let place = add([500_000.0, 0.0, 0.0], [0.0, 10_000.0, 0.0]);
+        game.npcs = vec![Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", place) }];
+    };
+    game.later = vec![(4.3, drop_once), (5.5, restore)];
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!([drill, {"do": "wait", "seconds": 100}]).to_string();
+    let (_, log) = watch_game(&mut game, "breaks_off_blip", 90, Some(&mission)).await;
+    assert!(!escapes(&log).is_empty(), "blip cancelled escape: {:?}", named(&log, "mode"));
+    assert!(!game.casts.is_empty(), "did not cast away after target returned");
+    assert!(named(&log, "goal_failed").iter().any(|failed| failed["displaced_by_escape"] == true));
+
+    // 2. During an active escape: player target who already hit the ship drops out of one list_ships look and returns.
+    // Even with when_attacked = "defend" and a favourable duel policy, no duel or fire-back starts against it.
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.fit_cast_gear();
+    let drop_player: Change = |game| {
+        game.players.clear();
+        game.attackers.clear();
+    };
+    let return_player: Change = |game| {
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        game.attackers = vec!["Raider"];
+    };
+    game.later = vec![(0.0, RAIDER_HITS), (1.5, drop_player), (2.5, return_player)];
+    let dir = temp_dir("breaks_off_blip_duel");
+    let policy_path = dir.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("when_attacked = \"defend\"\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let state_file = dir.join("daemon_state.json");
+    let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some("Raider".into()), ..ArbiterState::default() };
+    saved.save().unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let during_escape: Vec<_> = named(&log, "duel_gate").into_iter().filter(|gate| !gate["attacker_ball_id"].is_null()).collect();
+    assert!(during_escape.is_empty(), "duel started against broken-off target: {during_escape:?}");
+    assert!(game.gun.as_ref().unwrap().shots.is_empty(), "fired back at broken-off target");
+    assert!(!game.casts.is_empty(), "did not escape from broken-off player");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_break_off_survives_a_daemon_restart_between_break_off_and_escape() {
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 10_000.0, 0.0])) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!([drill, {"do": "wait", "seconds": 100}]).to_string();
+    let dir = temp_dir("breaks_off_restart");
+    put_on_stack(&dir, &mission);
+    // Session 1 ends right after tick 1 books the break-off, before tick 2 observes and escapes.
+    let (state1, log1) = Box::pin(watch_session(&mut game, &dir, 1, None)).await.unwrap();
+    assert_eq!(named(&log1, "drill_break_off").len(), 1);
+    assert_eq!(state1.breaks_off_from.as_deref(), Some("npc-1"));
+    let persisted = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert_eq!(persisted.breaks_off_from.as_deref(), Some("npc-1"));
+
+    // Session 2 starts anew from the saved state and escapes immediately.
+    let (state2, log2) = Box::pin(watch_session(&mut game, &dir, 90, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!escapes(&log2).is_empty(), "restarted daemon did not escape: {:?}", named(&log2, "mode"));
+    assert!(!game.casts.is_empty(), "restarted daemon did not cast away");
+    assert!(named(&log2, "goal_failed").iter().any(|failed| failed["displaced_by_escape"] == true));
+    assert_eq!(state2.breaks_off_from, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_break_off_without_cast_gear_leaps_once_and_ends_when_the_fight_is_over() {
+    // Without cast gear, in a weak sun, target stays listed within 100 km after the Leap and neither locks nor hits.
+    for (tag, is_player) in [("feral", false), ("player", true)] {
+        let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        game.rock = Some(([4.0e9, 0.0, 9.0e9], 1_000.0));
+        (game.sun_k, game.sunny_k) = (40.0, 120.0);
+        let dir = temp_dir(&format!("breaks_off_no_cast_{tag}"));
+        let state_file = dir.join("daemon_state.json");
+        let target_pos = add(game.position, [0.0, 10_000.0, 0.0]);
+        let left_id = if is_player {
+            game.players = vec![("Wanderer", target_pos, [0.0; 3])];
+            "Wanderer"
+        } else {
+            game.npcs = vec![Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", target_pos) }];
+            "npc-1"
+        };
+        let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some(left_id.into()), ..ArbiterState::default() };
+        saved.save().unwrap();
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 140, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let modes: Vec<_> = named(&log, "mode").iter().map(|m| m["to"].clone()).collect();
+        assert_eq!(modes, [json!("Rest"), json!("Escape"), json!("Rest")], "{tag}: {modes:?}");
+        assert_eq!(game.engaged.len(), 1, "{tag}: kept leaping instead of resting after one Leap: {:?}", game.engaged);
+        assert_eq!(state.breaks_off_from, None, "{tag}");
+        // Target was still within 100 km after the 60 km Leap.
+        let dist_m = norm(sub(game.position, target_pos));
+        assert!(dist_m > 30_000.0 && dist_m < 95_000.0, "{tag}: ended {dist_m:.0} m from target");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_off_target_out_of_reach_keeps_nobody_from_anything_and_other_players_are_judged_as_ever() {
+    // 1. Target listed beyond 100 km (out of reach) clears the mark and triggers no escape.
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.players = vec![("Far", add(game.position, [0.0, 120_000.0, 0.0]), [0.0; 3])];
+    let dir = temp_dir("breaks_off_far");
+    let state_file = dir.join("daemon_state.json");
+    let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some("Far".into()), ..ArbiterState::default() };
+    saved.save().unwrap();
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(escapes(&log).is_empty(), "out-of-reach target started escape: {:?}", escapes(&log));
+    assert_eq!(state.breaks_off_from, None);
+
+    // 2. While a broken-off mark names one ship, another player who hits the ship is still judged by assess_duel as ever.
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.npcs = vec![Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 20_000.0, 0.0])) }];
+    let dir = temp_dir("breaks_off_other_player");
+    let policy_path = dir.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("when_attacked = \"defend\"\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let state_file = dir.join("daemon_state.json");
+    let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some("npc-1".into()), ..ArbiterState::default() };
+    saved.save().unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 30, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let gates = named(&log, "duel_gate");
+    assert!(!gates.is_empty(), "other player was not judged by assess_duel");
+    assert_eq!((&gates[0]["attacker_name"], &gates[0]["gate_pass"]), (&json!("Raider"), &json!(true)), "{}", gates[0]);
+    assert!(!game.gun.as_ref().unwrap().shots.is_empty(), "did not fire back at other player");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_that_breaks_off_drops_a_mission_whose_last_step_repeats() {
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 10_000.0, 0.0])) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    game.wrecks = vec![("w-1", "Spawn Container", add(game.position, [0.0, 300.0, 0.0]))];
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let round = json!({"do": "wreck_round", "refuel": false, "repeat": true});
+    let mission = json!([drill, round]).to_string();
+    let dir = temp_dir("breaks_off_repeat");
+    put_on_stack(&dir, &mission);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 90, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!escapes(&log).is_empty(), "did not escape");
+    assert!(named(&log, "goal_failed").iter().any(|failed| failed["displaced_by_escape"] == true), "{:?}", named(&log, "goal_failed"));
+    assert!(state.goals.is_empty(), "repeating mission was not dropped: {:?}", state.goals);
+    assert!(named(&log, "round_done").is_empty(), "wreck_round ran after break-off");
+    assert!(game.looted.is_empty(), "wreck_round looted after break-off: {:?}", game.looted);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fight_ends_without_a_cast_when_nobody_hits_the_resting_ship_any_more() {
     // Without cast gear, in the light of a weak sun. Two hits 30 s apart belong to one fight.
     for (tag, more, escapes) in [("one_fight", None, 1), ("two_fights", Some((160.0, 16.0)), 2)] {
@@ -4526,6 +4719,71 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
     }
     // The looks tell a Leap of the hunter's half a second late at most, so that few slugs leave or arrive by then.
     assert!(leaps_read * 5 >= leaps_seen * 4, "{leaps_read} of {leaps_seen} read right");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_helm_keeps_its_leap_on_at_45_mj_after_a_shot() {
+    let mut game = hunted("otherwise: close to 8 km, weave 10 degrees every 3 s", 2_100.0);
+    // Moving across the line with nose already turned aside so the circle engages its Leap right away.
+    (game.order_s, game.capacitor_mj) = (0.02, 75.0);
+    (game.velocity, game.nose) = ([1_000.0, 0.0, 0.0], [0.6, 0.0, 0.8]);
+    let options = RunOptions::default();
+    let strategy = helm::strategy(&["otherwise: keep 2 km, circle".into()]).unwrap();
+    let signals = EventSignals::default();
+    game.share(async |mut client| {
+        let mut helm = helm_of(&mut client, strategy, 43_000.0).await.unwrap();
+        let mut look_link = client.beside().await.unwrap();
+        let mut orders_link = client.beside().await.unwrap();
+        // Watch Raider and fire one 30 MJ slug from 75 MJ, leaving ~45 MJ.
+        let _ = crate::exec::combat::shoot_back(&mut client, &json!(RAILGUN_ID), "Raider", None, 75.0, &options).await;
+        client.call("fire_weapon", json!({"module_id": RAILGUN_ID, "x": 0.0, "y": 0.0, "z": 1.0})).await.unwrap();
+        let tick_ends = Instant::now() + Duration::from_secs(3);
+        wait_for_tick(
+            tick_ends,
+            None,
+            Some((&options.fight_track, &mut look_link)),
+            Some((&mut helm, &mut orders_link)),
+            &signals,
+            &mut client,
+            &options,
+        )
+        .await;
+        helm.release(&mut orders_link, false).await;
+    })
+    .await;
+    let fired_s = game.gun.as_ref().unwrap().shots[0].0;
+    // The ship holds ~45 MJ after the shot (below 70 MJ), yet the fight helm engages and holds its Leap down to 40 MJ.
+    assert!(
+        game.engaged.iter().any(|(at_s, _)| *at_s > fired_s)
+            && (ESCAPE_LEAP_MIN_CAP_MJ..45.0).contains(&game.capacitor_mj),
+        "expected fight helm to Leap at ~45 MJ after shot at {fired_s:.2} s (cap {:.1} MJ); engaged: {:?}",
+        game.capacitor_mj,
+        game.engaged,
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fight_back_moves_keep_more_than_1_km_from_a_friend_in_view() {
+    let mut game = hunted("otherwise: close to 8 km, weave 10 degrees every 3 s", 2_100.0);
+    game.order_s = 0.02;
+    // A tribe mate starts 200 m sideways beside us at the start of the duel.
+    let mate_at = add(game.position, [0.0, 200.0, 0.0]);
+    game.players.push(("Mate", mate_at, [0.0; 3]));
+    game.tribe = Some(vec!["Mate"]);
+    let sample: Change = |game| {
+        let mate = game.players.iter().find(|(who, ..)| *who == "Mate").unwrap();
+        let at = add(mate.1, scale(mate.2, game.time_s));
+        game.beside_m.push(norm(sub(at, game.position)));
+    };
+    game.later = (1..=300).map(|n| (f64::from(n) * 0.1, sample)).collect();
+    let mut policy: Value = serde_json::from_str(&fight_policy(0.05, 3_600)).unwrap();
+    policy["strategies"] = json!({"circle": ["otherwise: keep 2 km, circle"]});
+    policy["pilots"]["Raider"]["moves"] = json!([["circle", 1.0]]);
+    let log = watch_by_policy(&mut game, "fight_friend", "defend", &policy.to_string(), 25, None).await;
+    assert_eq!(named(&log, "fight_moved").len(), 1);
+    let opened = game.beside_m.iter().position(|d| *d > 1_000.0).expect("must open beyond 1 km from friend");
+    let min_m = game.beside_m[opened..].iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(min_m > 1_000.0, "fight-back came {min_m:.0} m from friend after opening");
 }
 
 #[tokio::test(start_paused = true)]

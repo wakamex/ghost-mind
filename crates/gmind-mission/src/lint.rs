@@ -514,7 +514,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     Some(_) if hop_trigger_m.is_some() => Some(keeps_distance("hop_trigger_m")),
                     Some(_) if move_up_m.is_some() => Some(keeps_distance("move_up_m")),
                     Some(_) if *leap_backoff == Some(true) => Some(keeps_distance("leap_backoff")),
-                    Some(lines) => crate::exec::combat::helm::strategy(lines).err().map(|error| format!("{error:#}")),
+                    Some(lines) => crate::exec::combat::helm::drill_strategy(lines).err().map(|error| format!("{error:#}")),
                     None => None,
                 };
                 if let Some(message) = why {
@@ -813,9 +813,11 @@ mod tests {
             "when battery > 20%: hold, jump 0.25 s every 1 s",
             "otherwise: open to 20 km",
         ]));
+        let leaves = moves(&["when distance < 13 km: leave", "when distance > 16 km: close to 16 km", "otherwise: hold"]);
         let mut cases = vec![
             (circle.clone(), 0),
             (rule.clone(), 0),
+            (leaves, 0),
             (format!("{circle}, \"max_ship_mps\": 3000"), 0),
             (format!("{circle}, \"cross_mps\": 1250, \"max_ship_mps\": 1500"), 1),
             (format!("{rule}, \"min_range_m\": 5000"), 1),
@@ -830,7 +832,6 @@ mod tests {
             "when ready: hold",
             "when distance < their reach: open to 30 km",
             "otherwise: keep their reach + 3 km",
-            "otherwise: leave",
             "otherwise: cast to 6 km",
             "otherwise: hold, strafe every 4 s",
             "otherwise: hold, jump 0.25 s on their beat",

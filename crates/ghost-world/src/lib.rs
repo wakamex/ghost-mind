@@ -30,7 +30,7 @@ pub use cast::{
     shade_within_a_leap, should_cast_for_escape, should_cast_out_of_heat, sun_dogleg_waypoint,
     sun_in_cast_gabriel_sphere,
 };
-pub use circle::{Circle, CircleLook, CircleOrder};
+pub use circle::{Circle, CircleLook, CircleOrder, Friend};
 pub use decision_replay::{
     DecisionSnapshot, FlipClass, ReplayFlip, ReplaySummary, SnapshotKind, ThermalAuditReport,
     audit_thermal_logs, replay_log_files, replay_snapshot,

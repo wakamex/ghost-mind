@@ -168,6 +168,7 @@ impl Hunter {
             charge_mj: look.charge_mj,
             leaping: look.leaping,
             side: self.side,
+            friends: &[],
         };
         let HunterShip { leap_mps, leap_mw, tau_s, .. } = self.ship;
         let may_leap = leap_mps > 0.0 && look.charge_mj > leap_mw * LOOK_S;
@@ -300,6 +301,7 @@ mod tests {
                     charge_mj: 50.0,
                     leaping: our_keys.leap,
                     side: [0.0, 0.0, 1.0],
+                    friends: &[],
                 });
                 let keys = OURS.keys(&then, order.heading, order.turns, order.leap, LOOK_S);
                 Held { keys, leap: order.leap, engines: true, ..Held::default() }

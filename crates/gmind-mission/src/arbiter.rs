@@ -481,6 +481,12 @@ impl ActiveGoal {
         matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { step, .. }) if step.repeats())
     }
 
+    /// Whether every step of its mission has already completed.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.steps_done() + 1 >= self.steps().len()
+            && matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { completed: true, .. }))
+    }
+
     /// Its next round, once it has flown one.
     pub(crate) fn next_round(&self) -> Option<&NextRound> {
         match current_step(&self.goal) {
@@ -1502,6 +1508,9 @@ pub struct ArbiterState {
     /// The [game client](RunOptions::instance_id) that was last stopped from drawing the game world.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_drawing: Option<String>,
+    /// The ship, by ball id, that a drill broke off from, until the escape or fight is over or it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaks_off_from: Option<String>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -1519,6 +1528,7 @@ impl Default for ArbiterState {
             next_rounds: BTreeMap::new(),
             wreck_clock: None,
             stopped_drawing: None,
+            breaks_off_from: None,
             updated_ms: now_ms(),
             file: None,
         }
@@ -1539,7 +1549,9 @@ impl ArbiterState {
             goals.iter_mut().filter_map(|goal| goal.get_mut("goal")).for_each(delegate_old_kinds);
             goals.retain(|goal| ActiveGoal::deserialize(goal).is_ok());
         }
-        serde_json::from_value(state).with_context(parsing)
+        let mut loaded: Self = serde_json::from_value(state).with_context(parsing)?;
+        loaded.breaks_off_from = loaded.breaks_off_from.filter(|id| !id.is_empty());
+        Ok(loaded)
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -1867,6 +1879,11 @@ fn current_step_mut(goal: &mut GoalKind) -> Option<&mut GoalKind> {
 /// goes by it as well, between two tries of the step and in its first look after it.
 pub(crate) fn spars_with(progress: &Value) -> Option<String> {
     progress["spars_with"].as_str().map(str::to_owned)
+}
+
+/// The ship, by ball id, that a drill broke off from by a line of its moves, by the step's progress.
+pub(crate) fn breaks_off_from(progress: &Value) -> Option<String> {
+    progress["breaks_off_from"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
 /// The ship that the first goal that wants ours spars with, by ball id.
@@ -3352,6 +3369,7 @@ pub(crate) mod tests {
             leap_out_mps: None,
             since_landing_s: None,
             aggressors: Vec::new(),
+            left_only: false,
         };
         let world1 = ArbiterWorld {
             tick: 1,
@@ -3593,6 +3611,7 @@ pub(crate) mod tests {
             leap_out_mps: None,
             since_landing_s: None,
             aggressors: Vec::new(),
+            left_only: false,
         };
 
         // Tick 1: attacker at 5 km -> must Leap clear (NOT stationary EscapeCast) even with cast gear!
@@ -4016,5 +4035,23 @@ pub(crate) mod tests {
             let before = failure(passing, 7, 0.0);
             assert!(!failure(passing, 7, 0.0).repeats(&before), "{passing}");
         }
+    }
+
+    #[test]
+    fn breaks_off_from_ignores_empty_ball_id_and_persists_in_arbiter_state() {
+        assert_eq!(breaks_off_from(&json!({"breaks_off_from": ""})), None);
+        assert_eq!(breaks_off_from(&json!({"breaks_off_from": "npc-1"})), Some("npc-1".into()));
+
+        let dir = std::env::temp_dir().join(format!("gmind_arbiter_left_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("daemon_state.json");
+        let mut state = ArbiterState { file: Some(file.clone()), breaks_off_from: Some("npc-1".into()), ..ArbiterState::default() };
+        state.save().unwrap();
+        assert_eq!(ArbiterState::load(&file).unwrap().breaks_off_from.as_deref(), Some("npc-1"));
+
+        state.breaks_off_from = Some(String::new());
+        state.save().unwrap();
+        assert_eq!(ArbiterState::load(&file).unwrap().breaks_off_from, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
