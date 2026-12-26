@@ -5,10 +5,10 @@ use crate::exec::ExecContext;
 use crate::exec::cast::execute_cast;
 use crate::exec::jump::execute_jump;
 use crate::exec::nav::travel_point_multihop;
+use crate::exec::shade::seek_shade;
 use crate::resolve::{norm, resolve_stargate, sub};
-use crate::runner::{RunOptions, execute_step};
+use crate::runner::RunOptions;
 use crate::safety::read_safety_snapshot;
-use crate::step::Step;
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -319,11 +319,8 @@ pub(crate) async fn execute_go_home(
 
     // Guarantee we end in verified shade when `shade = true` and still sunlit.
     if shade && !snap.is_shaded(home_opts.limits.sunlit_k) {
-        let shade_step = Step::Shade {
-            radius: None,
-            clearance: None,
-        };
-        Box::pin(execute_step(client, &shade_step, baseline_hull_damage, &home_opts)).await?;
+        let mut ctx = ExecContext::new(baseline_hull_damage, &home_opts);
+        Box::pin(seek_shade(client, None, None, &mut ctx)).await?;
         snap = read_safety_snapshot(client, &home_opts.limits).await?;
     }
 

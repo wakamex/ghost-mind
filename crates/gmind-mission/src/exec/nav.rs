@@ -5,7 +5,8 @@ use crate::daemon::OnlyWaits;
 use crate::exec::ExecContext;
 use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
-use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::escape::break_off;
+use crate::exec::gate::{check_signals, evaluate_step_safety, pending_signal, verify_snapshot};
 use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
@@ -20,7 +21,7 @@ use crate::resolve::{
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
-    NearbyShipSummary, SafetySnapshot, SafetyVerdict, evaluate_inflight, list_ships, npcs_in, place_ships,
+    NearbyShipSummary, SafetySnapshot, SafetyVerdict, list_ships, npcs_in, place_ships,
     read_safety_snapshot, recall, see_company,
 };
 use crate::step::Target;
@@ -315,25 +316,21 @@ pub async fn fly_rock_waypoints(
         let mut patience = Patience::new(ctx.options.max_flight_polls.clamp(1, 120), poll);
         let mut wait = SOON.min(poll);
         loop {
-            if let Some((is_stop, reason)) =
-                check_stop_or_combat_signal(ctx.options, &ctx.limits)
-            {
-                let _ = client.call("stop", json!({})).await;
-                if is_stop {
-                    bail!("rock waypoint flight stopped cleanly: {reason}");
-                }
-                return Err(break_off(client, "aborted during rock waypoint flight for combat signal", &[reason]).await);
-            }
+            check_signals(client, ctx.options, &ctx.limits, "rock waypoint flight", true).await?;
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 break;
             }
 
             let snap = ctx.read(client).await?;
-            if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-            {
-                return Err(break_off(client, "aborted during rock waypoint flight", &reasons).await);
-            }
+            verify_snapshot(
+                client,
+                &snap,
+                ctx.baseline_hull_damage,
+                &ctx.limits,
+                ctx.options,
+                "aborted during rock waypoint flight",
+            )
+            .await?;
             look_after(client, &snap, ctx.options).await;
 
             let dist = snap
@@ -900,11 +897,7 @@ async fn travel(
 
     loop {
         let snap = ctx.read(client).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
-            return Err(break_off(client, "aborted during multi-hop travel", &reasons).await);
-        }
+        verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted during multi-hop travel").await?;
         let here = snap.position.unwrap_or(to.center);
         let dist = norm(sub(to.center, here)) - to.radius;
         let stops_short = ctx.sees_others(&snap);
@@ -1100,7 +1093,7 @@ impl TravelLeg {
         let is_recharging = self.leap.is_none() && self.recharging_for_mps.is_some();
         let _only_waits = is_recharging.then(|| OnlyWaits::new(options.signals.as_ref()));
         loop {
-            if let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &ctx.limits) {
+            if let Some((is_stop, reason)) = pending_signal(options, &ctx.limits) {
                 let stopped = match self.leap {
                     Some(ref mut leap) => leap.release(client).await,
                     None => false,
@@ -1126,9 +1119,13 @@ impl TravelLeg {
             // connection would run out of room for requests.
             if self.leap.is_none() || is_woken || ctx.look_due().is_zero() {
                 snap = ctx.read(client).await?;
-                if let SafetyVerdict::Refuse(reasons) =
-                    evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-                {
+                if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+                    &snap,
+                    ctx.baseline_hull_damage,
+                    &ctx.limits,
+                    Some(&options.overlay),
+                    options.atlas.as_ref(),
+                ) {
                     if let Some(ref mut leap) = self.leap {
                         leap.release(client).await;
                     }
@@ -1424,24 +1421,12 @@ pub async fn execute_backtrack(
         let mut patience = Patience::new(ctx.options.max_flight_polls.clamp(1, 60), poll);
         let mut wait = SOON.min(poll);
         loop {
-            if let Some((is_stop, reason)) =
-                check_stop_or_combat_signal(ctx.options, &ctx.limits)
-            {
-                let _ = client.call("stop", json!({})).await;
-                if is_stop {
-                    bail!("backtrack flight stopped cleanly: {reason}");
-                }
-                return Err(break_off(client, "aborted during backtrack flight for combat signal", &[reason]).await);
-            }
+            check_signals(client, ctx.options, &ctx.limits, "backtrack flight", true).await?;
             if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
                 break;
             }
             let snap = read_safety_snapshot(client, &ctx.limits).await?;
-            if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-            {
-                return Err(break_off(client, "aborted during backtrack", &reasons).await);
-            }
+            verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted during backtrack").await?;
             let to_go_m = snap.position.map_or(0.0, |p| norm(sub(wp, p)) - dist_m);
             if snap.position.is_some() && to_go_m <= 25.0 {
                 break;
@@ -1628,9 +1613,13 @@ pub async fn execute_static_cast(
     let mut ready = false;
     loop {
         let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&poll_snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
+        if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+            &poll_snap,
+            ctx.baseline_hull_damage,
+            &ctx.limits,
+            Some(&ctx.options.overlay),
+            ctx.options.atlas.as_ref(),
+        ) {
             let _ = client.call("cast_abort", json!({})).await;
             return Err(break_off(client, "aborted during static_cast positioning", &reasons).await);
         }

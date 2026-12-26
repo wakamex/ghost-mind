@@ -282,3 +282,42 @@ async fn an_interrupted_wreck_round_goes_on_where_it_was() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_loot_nearby_loots_each_wreck_at_most_once() {
+    interrupt_everywhere(Scene {
+        step: json!({"do": "loot_nearby", "radius": 30_000.0}),
+        begin: || {
+            let mut game = in_mild_sunlight([0.0; 3], 0.0);
+            game.wrecks = vec![
+                ("w-1", "Wreck", add(HERE, [8_000.0, 0.0, 0.0])),
+                ("w-2", "Wreck", add(HERE, [0.0, 10_000.0, 0.0])),
+            ];
+            game
+        },
+        away: [0.0; 3],
+        end: |game, _| {
+            let mut looted = game.looted.clone();
+            looted.sort_unstable();
+            let unique_before = looted.len();
+            looted.dedup();
+            json!([unique_before == looted.len(), looted])
+        },
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_refuel_reaches_target_fuel_once() {
+    interrupt_everywhere(Scene {
+        step: json!({"do": "refuel", "to_kg": 4_000.0}),
+        begin: || {
+            let mut game = in_mild_sunlight([0.0; 3], 0.0);
+            game.fuel_kg = 1_000.0;
+            game
+        },
+        away: [0.0; 3],
+        end: |game, _| json!(game.fuel_kg >= 4_000.0),
+    })
+    .await;
+}

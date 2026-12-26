@@ -2642,47 +2642,20 @@ pub(crate) fn hull_base(seen: &mut Option<(f64, f64)>, damage: f64, got_away: bo
     seen.insert((base, damage)).0
 }
 
-/// Evaluates safety during an active flight or wait step.
-pub fn evaluate_inflight(
-    snapshot: &SafetySnapshot,
-    baseline_hull_damage: f64,
-    limits: &SafetyLimits,
-) -> SafetyVerdict {
-    let mut reasons = match evaluate_preflight(snapshot, limits) {
-        SafetyVerdict::Safe => Vec::new(),
-        SafetyVerdict::Refuse(r) => r,
-    };
-    if snapshot.hull_damage > baseline_hull_damage + 0.5 && !snapshot.stands_raiders {
-        reasons.push(format!(
-            "hull damage increased from {:.1} to {:.1}",
-            baseline_hull_damage, snapshot.hull_damage
-        ));
-    }
-    if snapshot.hit_by_another {
-        reasons.push(match limits.spars_with {
-            Some(_) => "hit by someone other than the ship it spars with".into(),
-            None => "hit by someone who may be no raider, with other players in view".into(),
-        });
-    }
-    let heat_limit = (snapshot.overheat_at_k - limits.overheat_margin_k).max(0.0);
-    if !snapshot.is_shaded(limits.sunlit_k) && snapshot.internal_k >= heat_limit {
-        reasons.push(format!(
-            "internal temperature {:.1} K reached warning margin ({:.1} K below overheat {:.1} K) in sunlight",
-            snapshot.internal_k, limits.overheat_margin_k, snapshot.overheat_at_k
-        ));
-    }
-    if reasons.is_empty() {
-        SafetyVerdict::Safe
-    } else {
-        SafetyVerdict::Refuse(reasons)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::gate::evaluate_step_safety;
     use crate::exec::leap_game::LeapGame;
     use gmind_client::MockClient;
+
+    fn evaluate_inflight(
+        snapshot: &SafetySnapshot,
+        baseline_hull_damage: f64,
+        limits: &SafetyLimits,
+    ) -> SafetyVerdict {
+        evaluate_step_safety(snapshot, baseline_hull_damage, limits, None, None)
+    }
 
     #[test]
     fn cargo_fuel_counts_only_stacks_the_game_can_load() {

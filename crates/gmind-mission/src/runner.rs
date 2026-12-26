@@ -25,6 +25,7 @@ use crate::exec::shade::seek_shade;
 use crate::exec::shell::use_item;
 use crate::exec::shield::execute_shield;
 use crate::exec::wreck_clock::WreckClock;
+use crate::exec::gate::StackManifestCache;
 use crate::exec::{ExecContext, Progress};
 use crate::guard::{EscapeMemory, NoShade};
 use crate::lint::is_forbidden_raw_command;
@@ -108,9 +109,14 @@ pub struct RunOptions {
     /// Optional `stack.toml` manifest path monitored while a mission step is running so removing
     /// `active_goal_id` from the manifest interrupts the running step immediately.
     pub stack_file: Option<PathBuf>,
+    /// Mtime-cached view of `stack_file` active mission IDs to avoid per-poll TOML parsing.
+    pub stack_cache: Arc<StackManifestCache>,
     /// Mission ID in `stack_file` currently executing this delegated step. Leave unset for goals
     /// that are never listed there, such as the daemon's own `bingo-home` return.
     pub active_goal_id: Option<String>,
+    /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
+    /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
+    pub allowed_scopes: Vec<String>,
     /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
     pub exempt_from_bingo: bool,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
@@ -167,7 +173,9 @@ impl Default for RunOptions {
             heartbeat: Arc::default(),
             detour_hook: None,
             stack_file: None,
+            stack_cache: Arc::default(),
             active_goal_id: None,
+            allowed_scopes: Vec::new(),
             exempt_from_bingo: false,
             is_fleeing: false,
             casts_anyway: false,
@@ -376,7 +384,11 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
     let own = steps.iter().filter(|merged| merged.mission_id == mission.id);
     let own: Vec<_> = own.map(|merged| MissionStep::new(merged.step.clone())).collect();
     let goal = mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &own)?;
-    Some(ActiveGoal { requires: mission.requires.clone(), ..goal })
+    Some(ActiveGoal {
+        requires: mission.requires.clone(),
+        allowed_scopes: mission.allowed_scopes.clone(),
+        ..goal
+    })
 }
 
 /// Runs `steps` once and in turn, without the loop of [`run_mission`]. For tests that script the answers of the game or
@@ -407,8 +419,27 @@ pub(crate) fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<
     Box::pin(step())
 }
 
-/// Does a step once, and returns what it has found.
+/// Does a step once through the single-authority `GuardedClient` boundary, and returns what it
+/// has found.
 pub(crate) async fn execute_step(
+    client: &mut impl GhostClient,
+    step: &Step,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let defer_combat_signal = matches!(
+        step,
+        Step::KiteDrill { .. } | Step::Weave { .. } | Step::LeapBursts { .. } | Step::Shield { .. }
+    );
+    let mut guarded = crate::exec::gate::GuardedClient::new(client, options, defer_combat_signal);
+    let result = Box::pin(execute_step_inner(&mut guarded, step, baseline_hull_damage, options)).await;
+    if let Some(cut) = guarded.cut_reason() {
+        return Err(cut.into_error());
+    }
+    result
+}
+
+async fn execute_step_inner(
     client: &mut impl GhostClient,
     step: &Step,
     baseline_hull_damage: f64,

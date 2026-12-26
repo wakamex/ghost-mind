@@ -2,15 +2,16 @@
 //! that is left, so one held on the same point bores a hole and then cuts nothing.
 
 use crate::exec::ExecContext;
-use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::escape::break_off;
+use crate::exec::gate::{check_signals, evaluate_step_safety};
 use crate::exec::harvest::tell_parked_from_moving;
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::resolve::parse_vec3;
 use crate::safety::{
     SafetySnapshot, SafetyVerdict, certify_aim_mining_live, certify_start_mining_live,
-    ensure_certified, evaluate_inflight, near_the_beam,
+    ensure_certified, near_the_beam,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -338,8 +339,9 @@ impl Beam<'_> {
                 let err = refused.unwrap_or_else(|| anyhow!("the laser stays on cooldown"));
                 return Err(err).context("start_mining failed");
             }
-            if let Some(signal) = check_stop_or_combat_signal(ctx.options, &ctx.limits) {
-                self.look(client, Some(signal), ctx).await?;
+            if let Err(err) = check_signals(client, ctx.options, &ctx.limits, "harvest", false).await {
+                let _ = client.call("stop_mining", json!({"module_id": self.laser})).await;
+                return Err(err);
             }
         }
     }
@@ -351,35 +353,34 @@ impl Beam<'_> {
     }
 
     /// Looks after the ship during a cut, as often as in flight, and reads the state of the beam. Turns the beam off
-    /// before the step ends for a stop or a `signal` from the game, and before the ship gets away from a danger.
+    /// before the step ends for a stop or a signal from the game, and before the ship gets away from a danger.
     async fn look(
         &mut self,
         client: &mut impl GhostClient,
-        signal: Option<(bool, String)>,
+        _signal: Option<(bool, String)>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<Value> {
         let laser = json!({"module_id": self.laser});
-        let signal = signal.or_else(|| check_stop_or_combat_signal(ctx.options, &ctx.limits));
-        if let Some((true, reason)) = signal {
+        if let Err(err) = check_signals(client, ctx.options, &ctx.limits, "harvest", false).await {
             let _ = client.call("stop_mining", laser).await;
-            bail!("harvest stopped cleanly: {reason}");
+            return Err(err);
         }
-        if signal.is_some() || ctx.look_due().is_zero() {
+        if ctx.look_due().is_zero() {
             (self.snap, self.is_checked) = (ctx.read(client).await?, false);
             tell_parked_from_moving(client, &mut self.snap, ctx).await;
         }
-        let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
-        if let SafetyVerdict::Refuse(more) =
-            evaluate_inflight(&self.snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
-            reasons.extend(more);
+        if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+            &self.snap,
+            ctx.baseline_hull_damage,
+            &ctx.limits,
+            Some(&ctx.options.overlay),
+            ctx.options.atlas.as_ref(),
+        ) {
+            let _ = client.call("stop_mining", laser).await;
+            let label = "aborted during harvest";
+            return Err(break_off(client, label, &reasons).await);
         }
-        if reasons.is_empty() {
-            return Ok(client.call("get_beam_state", laser).await.unwrap_or_default());
-        }
-        let _ = client.call("stop_mining", laser).await;
-        let label = "aborted during harvest";
-        Err(break_off(client, label, &reasons).await)
+        Ok(client.call("get_beam_state", laser).await.unwrap_or_default())
     }
 }
 

@@ -17,6 +17,7 @@ pub mod dock;
 pub(crate) mod escape;
 pub(crate) mod fit;
 pub(crate) mod flight;
+pub mod gate;
 #[cfg(test)]
 pub(crate) mod gun_game;
 pub mod gun_power;
@@ -46,15 +47,14 @@ pub mod wreck_clock;
 pub mod wreck_fields;
 
 use crate::exec::dock::Keep;
-use crate::exec::escape::{break_off, combat_signal, stop_asked};
+use crate::exec::gate::{check_signals, check_stop_only, verify_snapshot};
 use crate::exec::gun_power::power_gun;
 use crate::exec::shell::look_after;
 use crate::runner::RunOptions;
 use crate::safety::{
-    NearbyShipSummary, ObservedShipSample, SafetyLimits, SafetySnapshot, SafetyVerdict,
-    evaluate_inflight, read_safety_snapshot,
+    NearbyShipSummary, ObservedShipSample, SafetyLimits, SafetySnapshot, read_safety_snapshot,
 };
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
 use serde::Serialize;
@@ -168,27 +168,16 @@ impl<'a> ExecContext<'a> {
         doing: &str,
     ) -> Result<SafetySnapshot> {
         let options = self.options;
-        if let Some(reason) = stop_asked(options) {
-            let _ = client.call("stop", json!({})).await;
-            bail!("{doing} stopped cleanly: {reason}");
-        }
+        check_stop_only(client, options, doing).await?;
         let snap = self.read(client).await?;
         // Only now, since the look tells whether an attack that the game has told of is a danger.
-        let mut reasons: Vec<String> = combat_signal(options, &self.limits).into_iter().collect();
-        if let SafetyVerdict::Refuse(more) =
-            evaluate_inflight(&snap, self.baseline_hull_damage, &self.limits)
-        {
-            reasons.extend(more);
+        check_signals(client, options, &self.limits, doing, true).await?;
+        verify_snapshot(client, &snap, self.baseline_hull_damage, &self.limits, options, &format!("aborted while {doing}")).await?;
+        look_after(client, &snap, options).await;
+        if !self.unarmed {
+            power_gun(client, &snap, options).await;
         }
-        if reasons.is_empty() {
-            look_after(client, &snap, options).await;
-            if !self.unarmed {
-                power_gun(client, &snap, options).await;
-            }
-            return Ok(snap);
-        }
-        let label = format!("aborted while {doing}");
-        Err(break_off(client, &label, &reasons).await)
+        Ok(snap)
     }
 
     /// Reads how the ship and its company are.

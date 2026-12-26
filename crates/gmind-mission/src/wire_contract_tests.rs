@@ -585,7 +585,8 @@ async fn jump_gate_60km_away_waits_for_suppression_uses_multihop_and_jumps_clean
 #[test]
 fn parked_ok_watches_parked_non_hostile_at_13km_but_refuses_hostiles_movers_and_within_5km() {
     use crate::overlay::{CastCapability, PilotProfile, PilotThreatTier};
-    use crate::safety::{SafetyVerdict, evaluate_inflight, snapshot_from_values};
+    use crate::exec::gate::evaluate_step_safety;
+    use crate::safety::{SafetyVerdict, snapshot_from_values};
 
     let ship = json!({"in_space": true, "ball_id": "9000000000000000001", "position": [0.0, 0.0, 0.0], "speed": 0.0, "solar_system_id": 30000001});
     let temp = json!({"external": 2.7, "internal": 300.0, "overheat_at": 500.0});
@@ -614,7 +615,7 @@ fn parked_ok_watches_parked_non_hostile_at_13km_but_refuses_hostiles_movers_and_
         &json!({"ships": [{"ball_id": "9000000000000000101", "pilot_id": 1000010, "pilot_name": "Neutral Gate", "npc": false, "distance": 13_000.0, "speed": 0.0}]}),
         &limits,
     );
-    assert_eq!(evaluate_inflight(&parked_13km, 0.0, &limits), SafetyVerdict::Safe);
+    assert_eq!(evaluate_step_safety(&parked_13km, 0.0, &limits, None, None), SafetyVerdict::Safe);
 
     // 2. Parked non-hostile within 1 km (under 5 km close floor): refused.
     let parked_1km = snapshot_from_values(
@@ -625,7 +626,7 @@ fn parked_ok_watches_parked_non_hostile_at_13km_but_refuses_hostiles_movers_and_
         &json!({"ships": [{"ball_id": "9000000000000000102", "pilot_id": 1000011, "pilot_name": "Close Miner", "npc": false, "distance": 1_000.0, "speed": 0.0}]}),
         &limits,
     );
-    assert!(!evaluate_inflight(&parked_1km, 0.0, &limits).is_safe());
+    assert!(!evaluate_step_safety(&parked_1km, 0.0, &limits, None, None).is_safe());
 
     // 3. Moving pilot at 13 km: refused.
     let moving_13km = snapshot_from_values(
@@ -636,7 +637,7 @@ fn parked_ok_watches_parked_non_hostile_at_13km_but_refuses_hostiles_movers_and_
         &json!({"ships": [{"ball_id": "9000000000000000103", "pilot_id": 1000012, "pilot_name": "Fast Pilot", "npc": false, "distance": 13_000.0, "speed": 65.0}]}),
         &limits,
     );
-    assert!(!evaluate_inflight(&moving_13km, 0.0, &limits).is_safe());
+    assert!(!evaluate_step_safety(&moving_13km, 0.0, &limits, None, None).is_safe());
 
     // 4. Parked Hunter at 60 km (beyond 25 km clearance): still refused via tiered profile.
     let hunter_60km = snapshot_from_values(
@@ -647,7 +648,7 @@ fn parked_ok_watches_parked_non_hostile_at_13km_but_refuses_hostiles_movers_and_
         &json!({"ships": [{"ball_id": "9000000000000000104", "pilot_id": 1000013, "pilot_name": "Ganker One", "npc": false, "distance": 60_000.0, "speed": 0.0}]}),
         &limits,
     );
-    assert!(!evaluate_inflight(&hunter_60km, 0.0, &limits).is_safe());
+    assert!(!evaluate_step_safety(&hunter_60km, 0.0, &limits, None, None).is_safe());
 }
 
 #[tokio::test]

@@ -8,7 +8,8 @@
 use crate::daemon::{now_ms, parse_combat_game_message};
 use crate::exec::{ExecContext, Lookout};
 use crate::exec::dock::{loot_with_room, see_emptied};
-use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::escape::break_off;
+use crate::exec::gate::{check_stop_only, verify_snapshot};
 use crate::exec::leap::{LONGEST_LOOK_M, LeapLeg, coast_tau_s};
 use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
@@ -20,7 +21,7 @@ use crate::runner::{RunOptions, on_heap};
 use crate::stack::{SavedWork, StackFileEntry, StackedState, load_stack_file};
 use crate::raid::Raid;
 use crate::safety::{
-    NearbyShipSummary, SafetyLimits, SafetySnapshot, SafetyVerdict, character_id, evaluate_inflight, fire_back_refusal,
+    NearbyShipSummary, SafetyLimits, SafetySnapshot, character_id, fire_back_refusal,
     list_ships, read_safety_snapshot_with, recall,
 };
 use crate::step::ModuleTarget;
@@ -1605,10 +1606,7 @@ impl Drill<'_> {
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         let options = ctx.options;
-        if let Some((true, reason)) = check_stop_or_combat_signal(options, &ctx.limits) {
-            let _ = client.call("stop", json!({})).await;
-            bail!("kite_drill stopped cleanly: {reason}");
-        }
+        check_stop_only(client, options, "kite_drill").await?;
         if let Some(id) = self.newly_stacked(options) {
             self.yields_to = Some(id);
             return Ok(());
@@ -1633,11 +1631,7 @@ impl Drill<'_> {
             };
             without_targets.aggressors.retain(|ship| !is_target(ship));
         }
-        let verdict = evaluate_inflight(&without_targets, ctx.baseline_hull_damage, &ctx.limits);
-        if let SafetyVerdict::Refuse(reasons) = verdict {
-            let label = "aborted during kite_drill";
-            return Err(break_off(client, label, &reasons).await);
-        }
+        verify_snapshot(client, &without_targets, ctx.baseline_hull_damage, &ctx.limits, options, "aborted during kite_drill").await?;
         ctx.baseline_hull_damage = ctx.baseline_hull_damage.min(snap.hull_damage);
         self.capacitor_mj = snap.capacitor;
         self.slow_since = (snap.speed <= CRUISE_MPS).then(|| self.slow_since.unwrap_or_else(Instant::now));

@@ -462,6 +462,10 @@ pub struct ActiveGoal {
     /// How many players may be near the ship as long as they stay where they are, by the steps that say so (`parked_ok`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parked_ok: BTreeMap<usize, usize>,
+    /// Runtime least-privilege scopes declared by the mission (`allow.scopes`), enforced at the
+    /// `GuardedClient` boundary while the mission executes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_scopes: Vec<String>,
     pub goal: GoalKind,
 }
 
@@ -1665,6 +1669,7 @@ pub fn mission_to_active_goal(
         background: steps.iter().all(|ms| ms.step.is_background()) && parked_ok.is_empty(),
         requires: Requirements::default(),
         parked_ok,
+        allowed_scopes: Vec::new(),
         goal,
     })
 }
@@ -1672,7 +1677,16 @@ pub fn mission_to_active_goal(
 /// The goal of a mission that a stack lists.
 pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal> {
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps)?;
-    Some(ActiveGoal { requires: sm.mission.requires.clone(), ..goal })
+    Some(ActiveGoal {
+        requires: sm.mission.requires.clone(),
+        allowed_scopes: sm
+            .mission
+            .allow
+            .as_ref()
+            .map(|a| a.scopes.clone())
+            .unwrap_or_default(),
+        ..goal
+    })
 }
 
 /// The loop itself waits and works the machines, and `runner::execute_step` does everything else.
@@ -2537,6 +2551,7 @@ pub(crate) mod tests {
             background: true,
             requires: Requirements::default(),
             parked_ok: BTreeMap::from([(0, 12)]),
+            allowed_scopes: Vec::new(),
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

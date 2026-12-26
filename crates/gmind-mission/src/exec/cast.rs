@@ -3,7 +3,8 @@
 use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M, OnlyWaits};
 use crate::exec::ExecContext;
 use crate::exec::dock::{FuelWanted, execute_refuel};
-use crate::exec::escape::{Interrupted, break_off, check_stop_or_combat_signal};
+use crate::exec::escape::{Interrupted, break_off};
+use crate::exec::gate::{check_signals, evaluate_step_safety, pending_signal, verify_snapshot};
 use crate::exec::laid_cast::{
     BESIDE_M, TOO_NEAR, distance_m, has_come_along, keeps_away, missing, name_of, ships_near, too_near, unnamed,
 };
@@ -22,7 +23,7 @@ use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{add, count_cargo_qty, norm, parse_vec3, resolve_stargate, scale, sub};
 use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, count_with, ensure_certified, evaluate_inflight,
+    SafetyLimits, SafetySnapshot, SafetyVerdict, count_with, ensure_certified,
     read_safety_snapshot,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -383,19 +384,18 @@ async fn execute_cast_depth(
                         .clamp(Duration::from_millis(1), Duration::from_secs(2));
                 let mut waited = Duration::ZERO;
                 while waited < wait_total {
-                    if let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &options.limits) {
-                        if is_stop {
-                            bail!("cast cooldown wait stopped cleanly: {reason}");
-                        }
-                        return Err(break_off(client, "aborted during cast cooldown wait", &[reason]).await);
-                    }
+                    check_signals(client, options, &options.limits, "cast cooldown wait", false).await?;
                     waited += wait_for(client, &[], (wait_total - waited).min(slice)).await;
                     let cur = read_safety_snapshot(client, &options.limits).await?;
-                    if let SafetyVerdict::Refuse(reasons) =
-                        evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
-                    {
-                        return Err(break_off(client, "aborted during cast cooldown wait for safety", &reasons).await);
-                    }
+                    verify_snapshot(
+                        client,
+                        &cur,
+                        baseline_hull_damage,
+                        &options.limits,
+                        options,
+                        "aborted during cast cooldown wait for safety",
+                    )
+                    .await?;
                 }
             }
             CastQuoteVerdict::LowArrivalRisk { .. }
@@ -954,7 +954,7 @@ async fn align_cast_plot(
 
     loop {
         let mut wait = poll_wait;
-        if check_inflight && let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &options.limits) {
+        if check_inflight && let Some((is_stop, reason)) = pending_signal(options, &options.limits) {
             if is_stop {
                 return Ok(CastAlignOutcome::Stopped(reason));
             }
@@ -1050,9 +1050,13 @@ async fn align_cast_plot(
 
         if check_inflight {
             let cur = read_safety_snapshot(client, &options.limits).await?;
-            if let SafetyVerdict::Refuse(reasons) =
-                evaluate_inflight(&cur, baseline_hull_damage, &options.limits)
-            {
+            if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+                &cur,
+                baseline_hull_damage,
+                &options.limits,
+                Some(&options.overlay),
+                options.atlas.as_ref(),
+            ) {
                 return Ok(CastAlignOutcome::Preempted {
                     context: "cast aborted before commit for safety".into(),
                     reasons,

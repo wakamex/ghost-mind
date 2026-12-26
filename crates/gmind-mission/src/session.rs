@@ -2035,6 +2035,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             options.active_goal_id = Some(win.goal_id.clone());
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
+        options.allowed_scopes = goal.map(|goal| goal.allowed_scopes.clone()).unwrap_or_default();
         options.limits.stands_raiders = goal.is_some_and(|goal| stands_raiders(&goal.goal));
         options.limits.flees_locks = goal.is_some_and(|goal| flees_locks(&goal.goal));
         options.limits.spars_with = self.spars_with.clone();

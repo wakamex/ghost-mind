@@ -5,7 +5,8 @@
 
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
-use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::escape::break_off;
+use crate::exec::gate::{check_signals, evaluate_step_safety, verify_snapshot};
 use crate::exec::flight::wait_for_flight_unsuppressed;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
@@ -19,7 +20,7 @@ use crate::resolve::{
 };
 use crate::runner::{POINT_GAP_M, on_heap};
 use crate::safety::{
-    SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot,
+    SafetySnapshot, SafetyVerdict, read_safety_snapshot,
     verify_unknown_player_speeds,
 };
 use crate::step::Target;
@@ -532,18 +533,9 @@ async fn scan_harvest_belt_signatures(
         };
         summary.scanner_used = true;
 
-        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options, &ctx.limits) {
-            if is_stop {
-                bail!("harvest belt scan stopped cleanly: {reason}");
-            }
-            return Err(break_off(client, "aborted during harvest belt scan", &[reason]).await);
-        }
+        check_signals(client, ctx.options, &ctx.limits, "harvest belt scan", false).await?;
         let snap = read_safety_snapshot(client, &ctx.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
-            return Err(break_off(client, "aborted during harvest belt scan", &reasons).await);
-        }
+        verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted during harvest belt scan").await?;
 
         let chosen = &targets_to_scan[0];
         let angle = belt_scan_angle_deg(chosen.distance_m);
@@ -757,13 +749,7 @@ pub(crate) async fn approach_object_for_harvest(
     let mut patience = Patience::new(ctx.options.max_flight_polls.max(1), poll);
     let mut wait = SOON.min(poll);
     loop {
-        if let Some((is_stop, reason)) = check_stop_or_combat_signal(ctx.options, &ctx.limits) {
-            let _ = client.call("stop", json!({})).await;
-            if is_stop {
-                bail!("harvest approach stopped cleanly: {reason}");
-            }
-            return Err(break_off(client, "aborted while approaching harvest target", &[reason]).await);
-        }
+        check_signals(client, ctx.options, &ctx.limits, "harvest approach", true).await?;
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
             let _ = client.call("stop", json!({})).await;
             return Err(NoWay("the approach did not end in time".into()).into());
@@ -771,11 +757,15 @@ pub(crate) async fn approach_object_for_harvest(
 
         let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
         tell_parked_from_moving(client, &mut snap, ctx).await;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
-            return Err(break_off(client, "aborted while approaching harvest target", &reasons).await);
-        }
+        verify_snapshot(
+            client,
+            &snap,
+            ctx.baseline_hull_damage,
+            &ctx.limits,
+            ctx.options,
+            "aborted while approaching harvest target",
+        )
+        .await?;
 
         wait = poll;
         if let Ok(dir) = client.call("get_direction", json!({"ball_id": ball_id})).await
@@ -1045,14 +1035,7 @@ pub async fn execute_harvest(
                 let landing = last_scan_summary.scans_run == 0;
                 let wait = if landing { up_to(FIRST_OBJECT, poll) } else { Duration::ZERO };
                 let news = client.wait_event(&["object_added"], wait).await.ok().flatten();
-                if let Some((is_stop, reason)) =
-                    check_stop_or_combat_signal(ctx.options, &ctx.limits)
-                {
-                    if is_stop {
-                        bail!("harvest stopped cleanly: {reason}");
-                    }
-                    return Err(break_off(client, "aborted while waiting for harvest grid", &[reason]).await);
-                }
+                check_signals(client, ctx.options, &ctx.limits, "waiting for harvest grid", false).await?;
                 if news.is_some() {
                     continue;
                 }
@@ -1125,11 +1108,7 @@ pub async fn execute_harvest(
 
         let mut snap = read_safety_snapshot(client, &ctx.limits).await?;
         tell_parked_from_moving(client, &mut snap, ctx).await;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
-            return Err(break_off(client, "aborted before harvest cut", &reasons).await);
-        }
+        verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted before harvest cut").await?;
         let rock = Rock::see(client, &ball_id, &snap).await;
         if rock.is_some_and(|rock| used_up.iter().any(|other| other.is_at(&rock))) {
             rocks_seen.forget(&ball_id);
@@ -1400,9 +1379,13 @@ pub async fn execute_extract(
             break;
         }
         let snap = read_safety_snapshot(client, &ctx.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, ctx.baseline_hull_damage, &ctx.limits)
-        {
+        if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+            &snap,
+            ctx.baseline_hull_damage,
+            &ctx.limits,
+            Some(&ctx.options.overlay),
+            ctx.options.atlas.as_ref(),
+        ) {
             let _ = client
                 .call("stop_mining", json!({"module_id": extractor}))
                 .await;

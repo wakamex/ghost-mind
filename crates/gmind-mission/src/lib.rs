@@ -65,6 +65,7 @@ pub use duel::{
     is_unknown_attacker_label, normalize_attacker_name, update_lens_from_hits,
 };
 pub use exec::ExecContext;
+pub use exec::gate::{StackManifestCache, evaluate_step_safety};
 pub use exec::jump::most_casts;
 pub use exec::wreck_fields::wreck_table_beside;
 pub use exec::nav::{
@@ -119,7 +120,7 @@ pub use safety::{
     LiveTickExtras, NearbyShipSummary, PARKED_OK_CLOSE_FLOOR_M, SafetyLimits, SafetySnapshot,
     SafetyVerdict, StaggeredPollCache, build_live_world_state,
     build_live_world_state_from_tick, certify_jump_live, certify_start_mining_live,
-    craft_player_hold, ensure_certified, evaluate_backup_decision, evaluate_inflight,
+    craft_player_hold, ensure_certified, evaluate_backup_decision,
     evaluate_preflight, player_refusal_reason, read_live_tick_batch, read_safety_snapshot,
 };
 pub use session::run_arbiter_daemon_session;

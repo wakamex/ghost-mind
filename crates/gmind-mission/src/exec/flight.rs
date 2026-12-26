@@ -2,15 +2,15 @@
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{docked, undock};
-use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near};
 use crate::exec::pace::{Patience, SOON, arrival_due};
 use crate::exec::shell::look_after;
 use crate::resolve::{norm, object_ball_id, sub};
 use crate::runner::RunOptions;
-use crate::safety::{SafetySnapshot, SafetyVerdict, evaluate_inflight, read_safety_snapshot};
-use anyhow::{Context, Result, bail};
+use crate::safety::{SafetySnapshot, read_safety_snapshot};
+use anyhow::{Context, Result};
 use gmind_client::GhostClient;
 use serde_json::json;
 
@@ -158,23 +158,13 @@ pub(crate) async fn monitor_guided_flight(
     let tau_s = coast_tau_s(client).await;
     let mut wait = SOON.min(poll);
     loop {
-        if let Some((is_stop, reason)) = check_stop_or_combat_signal(options, &options.limits) {
-            let _ = client.call("stop", json!({})).await;
-            if is_stop {
-                bail!("guided flight stopped cleanly: {reason}");
-            }
-            return Err(break_off(client, "aborted flight for combat signal", &[reason]).await);
-        }
+        check_signals(client, options, &options.limits, "guided flight", true).await?;
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
             let _ = client.call("stop", json!({})).await;
             return Err(NoWay("guided flight did not finish before safety poll timeout".into()).into());
         }
         let snap = read_safety_snapshot(client, &options.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) =
-            evaluate_inflight(&snap, baseline_hull_damage, &options.limits)
-        {
-            return Err(break_off(client, "aborted flight for safety", &reasons).await);
-        }
+        verify_snapshot(client, &snap, baseline_hull_damage, &options.limits, options, "aborted flight for safety").await?;
         look_after(client, &snap, options).await;
         let flight = client.call("get_flight_input", json!({})).await?;
         if flight["guided"]["flight"].is_null() {

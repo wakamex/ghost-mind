@@ -148,6 +148,8 @@ pub struct StackedMissionSummary {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
     pub step_count: usize,
@@ -521,6 +523,12 @@ pub(crate) fn merge_mission_stack(
             mission_sha256: mission_sha256(&sm.mission)?,
             name: sm.mission.name.clone(),
             source: sm.source.clone(),
+            allowed_scopes: sm
+                .mission
+                .allow
+                .as_ref()
+                .map(|allow| allow.scopes.clone())
+                .unwrap_or_default(),
             requires: sm.mission.requires.clone(),
             step_count: sm.mission.steps.len(),
         });

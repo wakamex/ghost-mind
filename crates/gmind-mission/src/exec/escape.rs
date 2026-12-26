@@ -16,6 +16,12 @@ const LOCKED: &str = "Pipe 1 event (locked by another ship)";
 #[derive(Debug)]
 pub(crate) struct Interrupted(String);
 
+impl Interrupted {
+    pub(crate) fn new(reason: String) -> Self {
+        Self(reason)
+    }
+}
+
 impl std::fmt::Display for Interrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -23,13 +29,6 @@ impl std::fmt::Display for Interrupted {
 }
 
 impl std::error::Error for Interrupted {}
-
-/// Checks whether a manual `--stop`/`--park` control file or Pipe 1 combat event requires
-/// immediate preemption during an active mission, which goes by `limits`.
-pub(crate) fn check_stop_or_combat_signal(options: &RunOptions, limits: &SafetyLimits) -> Option<(bool, String)> {
-    let stop = stop_asked(options).map(|reason| (true, reason));
-    stop.or_else(|| Some((false, combat_signal(options, limits)?)))
-}
 
 /// Why the mission is to stop, as its pilot asks by the control file or by taking it off the stack.
 pub(crate) fn stop_asked(options: &RunOptions) -> Option<String> {
@@ -45,9 +44,7 @@ pub(crate) fn stop_asked(options: &RunOptions) -> Option<String> {
         }
     }
     if let (Some(stack_path), Some(goal_id)) = (&options.stack_file, &options.active_goal_id)
-        && stack_path.exists()
-        && let Ok(sf) = crate::stack::load_stack_file(stack_path)
-        && !sf.missions.iter().any(|m| m.id == *goal_id)
+        && options.stack_cache.is_removed(stack_path, goal_id)
     {
         return Some(format!("mission \"{goal_id}\" removed from stack manifest"));
     }
@@ -87,7 +84,11 @@ mod tests {
         for (event, payload, why) in [("locked_by", json!({}), LOCKED), ("game_message", hit, UNDER_FIRE)] {
             let signals = Arc::new(EventSignals::default());
             let options = RunOptions { signals: Some(Arc::clone(&signals)), ..RunOptions::default() };
-            let told = |limits| check_stop_or_combat_signal(&options, &limits);
+            let told = |limits| {
+                stop_asked(&options)
+                    .map(|reason| (true, reason))
+                    .or_else(|| combat_signal(&options, &limits).map(|reason| (false, reason)))
+            };
             assert_eq!(told(SafetyLimits::default()), None);
             signals.ingest(&json!({"event": event, "payload": payload}), None);
             for _ in 0..2 {

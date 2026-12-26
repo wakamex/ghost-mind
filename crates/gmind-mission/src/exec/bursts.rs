@@ -2,7 +2,7 @@
 //! what the nose does meanwhile.
 
 use crate::exec::ExecContext;
-use crate::exec::escape::check_stop_or_combat_signal;
+use crate::exec::gate::check_stop_only;
 use crate::exec::route::come_to_rest;
 use crate::friends::Friends;
 use crate::resolve::{parse_vec3, resolve_ability};
@@ -48,10 +48,7 @@ pub(crate) async fn execute_leap_bursts(
     for &throttle in &params.throttles {
         for &burst_s in &params.bursts_s {
             for _ in 0..params.repeats {
-                if let Some((true, reason)) = check_stop_or_combat_signal(ctx.options, &ctx.limits) {
-                    let _ = client.call("stop", json!({})).await;
-                    bail!("leap_bursts stopped cleanly: {reason}");
-                }
+                check_stop_only(client, ctx.options, "leap_bursts").await?;
                 if let Some(why) = company(client, ctx, params.clear_m).await? {
                     return Ok(json!({"bursts": flown, "ended": why}));
                 }
