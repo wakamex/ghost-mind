@@ -96,13 +96,14 @@ impl Flyer {
         let parts = (seconds / PART_S).ceil().max(1.0);
         let part_s = seconds / parts;
         let (keeps, keeps_aside) = ((-part_s / self.tau_s).exp(), (-part_s * self.drag_aside / self.tau_s).exp());
+        let keeps_turning = (-part_s / self.turn_lag_s).exp();
         let (coasts, coasts_aside) = (self.tau_s * (1.0 - keeps), self.tau_s / self.drag_aside * (1.0 - keeps_aside));
         let push = if held.leap { self.leap_mps } else if held.engines { self.engine_mps } else { 0.0 };
         let strafe = scale(held.strafe, self.engine_mps);
         let mut now = *moving;
         for _ in 0..parts as u32 {
             let [rises, swings] = [(now.turns[0], held.keys.pitch), (now.turns[1], held.keys.yaw)]
-                .map(|(rate, key)| self.rate_after(rate, -key, held.leap, part_s));
+                .map(|(rate, key)| self.rate_after(rate, -key, held.leap, keeps_turning));
             // Not a unit vector: a nose that points up or down covers less way for the same turn about the vertical axis.
             let right = cross(now.nose, UP);
             let above = cross(normalize(right).unwrap_or([0.0, 0.0, 1.0]), now.nose);
@@ -123,20 +124,18 @@ impl Flyer {
         now
     }
 
-    /// The turn rate about one axis after `seconds` with its key at `key`.
-    fn rate_after(&self, rate: f64, key: f64, leaping: bool, seconds: f64) -> f64 {
+    /// The turn rate about one axis with its key at `key`, after a time in which a steady push leaves the share `keeps` of what
+    /// it works against: `exp(-seconds / turn_lag_s)`.
+    pub fn rate_after(&self, rate: f64, key: f64, leaping: bool, keeps: f64) -> f64 {
         let top = self.turns_rad_s * if leaping { LEAP_TURNS } else { 1.0 };
-        let nears = |rate: f64, goal: f64, seconds: f64| goal + (rate - goal) * (-seconds / self.turn_lag_s).exp();
+        let nears = |goal: f64| goal + (rate - goal) * keeps;
         if rate == 0.0 || key * rate > 0.0 {
-            return nears(rate, key * top, seconds);
+            return nears(key * top);
         }
-        // A key that is let go or held against the turn first stops it with full strength.
-        let stops_s = self.turn_lag_s * (rate.abs() / top).ln_1p();
-        if stops_s < seconds {
-            nears(0.0, key * top, seconds - stops_s)
-        } else {
-            nears(rate, -rate.signum() * top, seconds)
-        }
+        // A key that is let go or held against the turn first stops it with full strength, in `turn_lag_s * ln(1 + rate / top)`,
+        // and then has the rest of the time.
+        let lacks = keeps * (1.0 + rate.abs() / top);
+        if lacks < 1.0 { key * top * (1.0 - lacks) } else { nears(-rate.signum() * top) }
     }
 
     /// The keys that bring the nose onto `heading` and keep it there, if they hold for `holds_s`. `moving` is how the ship
@@ -149,14 +148,21 @@ impl Flyer {
         let (level, moves) = (heading[0].hypot(heading[2]).max(0.05), cross(turns, heading));
         let goes = [moves[1] / level, (heading[0] * moves[2] - heading[2] * moves[0]) / level.powi(2)];
         let off = [wants_height - height, (wants_round - round + PI).rem_euclid(2.0 * PI) - PI];
+        let keeps = (-holds_s / self.turn_lag_s).exp();
         let key = |axis: usize| {
             // As fast as the ship can still stop on the heading.
             let off = off[axis];
             let nears = (2.0 * self.turns_rad_s / self.turn_lag_s * off.abs()).sqrt().min(off.abs() / (NEARS_IN * holds_s));
             let wants = goes[axis] + nears.copysign(off);
-            let misses = |key: f64| (self.rate_after(moving.turns[axis], -key, leaping, holds_s) - wants).abs();
-            // In steps of a twentieth, so that not every look needs an order, and of two as good the smaller.
-            let steps = (0..=20).flat_map(|step| [0.05 * f64::from(step), -0.05 * f64::from(step)]);
+            let after = |key: f64| self.rate_after(moving.turns[axis], -key, leaping, keeps);
+            let misses = |key: f64| (after(key) - wants).abs();
+            // In steps of a twentieth, so that not every look needs an order. The rate runs evenly from the first step of a side
+            // to its last, so each side has one that can be the best. Of two as good the smaller.
+            let nearest = |side: f64| {
+                let (first, last) = (after(0.05 * side), after(side));
+                0.05 * side * (1.0 + (19.0 * (wants - first) / (last - first)).clamp(0.0, 19.0).round())
+            };
+            let steps = [0.0, nearest(1.0), nearest(-1.0)].into_iter();
             steps.min_by(|a, b| misses(*a).total_cmp(&misses(*b))).unwrap_or(0.0)
         };
         Keys { pitch: key(0), yaw: key(1) }
@@ -186,6 +192,35 @@ mod tests {
         let after = SHIP.flies(&coasts, &Held::default(), 4.6);
         assert!((after.velocity[0] - 1_000.0 * (-1.0_f64).exp()).abs() < 1e-6, "{after:?}");
         assert!((after.velocity[1] - 1_000.0 * (-1.5_f64).exp()).abs() < 1e-6, "{after:?}");
+    }
+
+    #[test]
+    fn a_key_against_the_turn_stops_it_first_and_the_keys_are_the_best_of_all_steps() {
+        let top = |leaping: bool| SHIP.turns_rad_s * if leaping { LEAP_TURNS } else { 1.0 };
+        let nears = |rate: f64, goal: f64, seconds: f64| goal + (rate - goal) * (-seconds / SHIP.turn_lag_s).exp();
+        for step in 0..4_000 {
+            // Rates, headings and times spread over all that can happen.
+            let share = |by: f64| (f64::from(step) * by).fract();
+            let (rate, key, leaping) = (3.0 * share(0.618) - 1.5, 2.0 * share(0.414) - 1.0, step % 3 == 0);
+            let (seconds, goal) = (0.02 + share(0.732), key * top(leaping));
+            let after = |key: f64| SHIP.rate_after(rate, key, leaping, (-seconds / SHIP.turn_lag_s).exp());
+            let stops_s = SHIP.turn_lag_s * (rate.abs() / top(leaping)).ln_1p();
+            let wants = match key * rate > 0.0 {
+                true => nears(rate, goal, seconds),
+                false if stops_s < seconds => nears(0.0, goal, seconds - stops_s),
+                false => nears(rate, -rate.signum() * top(leaping), seconds),
+            };
+            assert!((after(key) - wants).abs() < 1e-12, "{rate} {key} {leaping} {seconds}");
+
+            let round = 2.0 * PI * share(0.236);
+            let (heading, moving) = ([round.cos(), 0.0, round.sin()], Moving { turns: [0.0, rate], ..REST });
+            let yaw = SHIP.keys(&moving, heading, [0.0; 3], leaping, seconds).yaw;
+            let off = (round + PI).rem_euclid(2.0 * PI) - PI;
+            let nears = (2.0 * SHIP.turns_rad_s / SHIP.turn_lag_s * off.abs()).sqrt().min(off.abs() / (NEARS_IN * seconds));
+            let misses = |key: f64| (after(-key) - nears.copysign(off)).abs();
+            let best = (-20..=20).map(|step| misses(0.05 * f64::from(step))).fold(f64::INFINITY, f64::min);
+            assert!((yaw * 20.0 - (yaw * 20.0).round()).abs() < 1e-9 && misses(yaw) < best + 1e-9, "{rate} {round} {yaw}");
+        }
     }
 
     #[test]
