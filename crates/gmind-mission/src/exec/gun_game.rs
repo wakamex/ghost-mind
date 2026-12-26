@@ -80,8 +80,9 @@ pub(crate) struct Gun {
     pub leaves_s: f64,
     /// How long after an order to fire its slug leaves.
     pub launch_s: f64,
-    /// Where that slug leaves from and the ship's velocity at the order, until it has left.
-    pub leaving: Option<(Vec3, Vec3)>,
+    /// Whether that slug has yet to leave. It leaves from where the ship is then, with the ship's velocity then on top of
+    /// its own.
+    pub leaving: bool,
     /// Time and direction of each new aim that the gun took after an order to fire.
     pub aims: Vec<(f64, Vec3)>,
     /// Whether the game refuses every new aim.
@@ -120,7 +121,7 @@ impl Default for Gun {
             starts_s: 0.0,
             leaves_s: 0.0,
             launch_s: SLUG_LEAVES_S,
-            leaving: None,
+            leaving: false,
             aims: Vec::new(),
             refuses_aims: false,
             loaded_s: 0.0,
@@ -188,7 +189,11 @@ impl LeapGame {
         if self.time_s < gun.leaves_s {
             return;
         }
-        let Some((muzzle, velocity)) = gun.leaving.take() else { return };
+        if !std::mem::take(&mut gun.leaving) {
+            return;
+        }
+        // The game moves the ship by steps, so the slug leaves from where the ship was at its time.
+        let (muzzle, velocity) = (sub(self.position, scale(self.velocity, self.time_s - gun.leaves_s)), self.velocity);
         let (leaves_s, aim) = (gun.leaves_s, gun.shots.last().unwrap().1);
         let slug = add(scale(aim, 8_000.0), velocity);
         let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);
@@ -393,7 +398,7 @@ impl LeapGame {
                 gun.empty_s = (gun.loaded == 0).then_some(gun.starts_s);
                 gun.shots.push((now_s, aim, self.position));
                 gun.leaves_s = now_s + gun.launch_s;
-                gun.leaving = Some((add(self.position, scale(self.velocity, gun.launch_s)), self.velocity));
+                gun.leaving = true;
                 json!({"issued": true})
             }
             "aim_weapon" if gun.refuses_aims => return refused("The game refused it"),
@@ -404,7 +409,7 @@ impl LeapGame {
                 let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
                 assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
                 gun.aims.push((now_s, aim));
-                if gun.leaving.is_some() {
+                if gun.leaving {
                     gun.shots.last_mut().unwrap().1 = aim;
                 }
                 json!({"issued": true})

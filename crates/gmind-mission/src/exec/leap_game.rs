@@ -400,6 +400,9 @@ pub(crate) struct LeapGame {
     pub inertia_times: f64,
     /// How long after an order has taken effect its reply arrives.
     pub late_reply_s: f64,
+    /// How long after a Leap ends the game goes on showing the ship as if the Leap went on, as the client does until the
+    /// server's word that it ended arrives. The directions to other objects are from where it shows the ship.
+    pub pushes_on_s: f64,
     /// From when a Leap engages until the game answers the order for it. The live one took 0.08 to 0.31 s.
     pub engaged_s: f64,
     pub capacitor_mj: f64,
@@ -792,6 +795,7 @@ impl LeapGame {
             across_drag: 1.0,
             inertia_times: 1.0,
             late_reply_s: 0.0,
+            pushes_on_s: 0.0,
             engaged_s: 0.19,
             capacitor_mj: 250.0,
             generator_mw: 16.6,
@@ -1372,6 +1376,18 @@ impl LeapGame {
         }
     }
 
+    /// Where the game shows the ship and how fast: [`LeapGame::pushes_on_s`] after a Leap has ended, as if it had gone on
+    /// along the nose until now.
+    fn shown(&self) -> (Vec3, Vec3) {
+        let since_s = self.released.last().map_or(f64::INFINITY, |(at, _)| self.time_s - at);
+        if self.leaping() || since_s >= self.pushes_on_s {
+            return (self.position, self.velocity);
+        }
+        let tau = self.mass_kg * 2.1e-6;
+        let (drive, kept) = (scale(self.nose, self.leap_mps), (-since_s / tau).exp());
+        (add(self.position, scale(drive, since_s - tau * (1.0 - kept))), add(self.velocity, scale(drive, 1.0 - kept)))
+    }
+
     /// Where the held yaw key turns the nose: square to it, to the left for 1.
     fn yawed_to(&self) -> Vec3 {
         let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
@@ -1946,10 +1962,10 @@ impl LeapGame {
                     BEYOND => (self.laid.out_there)(command, args).unwrap_or_default(),
                     id => json!(id),
                 },
-                "position": self.position,
+                "position": self.shown().0,
                 "speed_fraction": if self.landing.is_some() { Value::Null } else { json!(self.commanded_throttle()) },
-                "velocity": self.velocity,
-                "speed": ship_speed,
+                "velocity": self.shown().1,
+                "speed": norm(self.shown().1),
                 "max_speed": if self.leaping() && self.time_s > self.engaged[self.engaged.len() - 1].0 + self.limit_shown_s {
                     self.leap_mps
                 } else {
@@ -1961,7 +1977,7 @@ impl LeapGame {
                 "throttle": self.commanded_throttle(),
                 "forward": self.nose,
                 "up": cross(normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]), self.nose),
-                "velocity": self.velocity,
+                "velocity": self.shown().1,
                 "suppressed": self.taken(),
                 "guided": self.flight()
             }),
@@ -2325,7 +2341,7 @@ impl LeapGame {
                 let Some((centre, radius)) = self.ball(id) else {
                     return Some(Err(no_object(id)));
                 };
-                let to = sub(centre, self.position);
+                let to = sub(centre, self.shown().0);
                 let way = normalize(to);
                 let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
                 let along = |axis: Vec3| way.map(|way| dot(way, axis));

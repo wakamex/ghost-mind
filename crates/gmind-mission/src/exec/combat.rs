@@ -25,8 +25,9 @@ use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
+use ghost_world::lead::flown_s;
 use ghost_world::safety_filter::{NearbyPlayer, check_beam_corridor};
-use ghost_world::shapes::{Vec3, add, dot, norm, normalize, scale, sub};
+use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use ghost_world::wire::parse_fitted_modules;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -83,6 +84,16 @@ const UNMET: usize = 2;
 const QUICK: Duration = Duration::from_millis(50);
 /// Two looks at a target this far apart tell how it moves.
 const COURSE: Duration = Duration::from_millis(900);
+/// How long a look at a target counts for its course: longer than a drill's turn and Leap across the line to the target
+/// take, which see no look at it, 5 to 9 s in the game.
+const COURSE_KEPT: Duration = Duration::from_secs(12);
+/// How far the speed of a coasting ship may stray from its coast between two looks that both show it as it moves. The
+/// game's looks agreed within 0.4%, and one taken just after a Leap ended was 37 to 43% off.
+const SETTLED: f64 = 0.01;
+/// How long after a Leap the drill looks at most for the game to show the ship as it moves. It took the game up to
+/// 0.5 s after the order to stop. One look at the ship is one request, and the looks of a second fit in the 40 that the
+/// game takes at once.
+const SETTLES_WITHIN: Duration = Duration::from_secs(1);
 /// The game tells of a hit within this time after the slug should be there.
 const TOLD_WITHIN_S: f64 = 1.5;
 /// The game lists an NPC ship some seconds after the ship comes near it, by a cast or by a Leap. After 6 landings
@@ -404,6 +415,8 @@ struct Sight {
     target_velocity: Vec3,
     /// The target's direction as seen from the ship: ahead, right and up.
     bearing: [Value; 3],
+    /// The time constant with which the ship slows down as it coasts.
+    coast_tau_s: f64,
 }
 
 struct Shot {
@@ -1343,6 +1356,33 @@ impl Drill<'_> {
         }
     }
 
+    /// Looks at the ship after a Leap until the game shows it as it moves. For a moment after a Leap ends, the game goes
+    /// on moving the ship as the Leap would have, until the server's word that it ended arrives, and then puts it back,
+    /// so that a look then shows the ship hundreds of m/s too fast. The game shows it as it moves once two looks in a row
+    /// show it slowing down as it coasts, timed by how far it has come between them, as the game's places are of its
+    /// last tick. A ship too slow to time by its way is shown as it moves.
+    async fn wait_for_true_state(&self, client: &mut impl GhostClient) {
+        let tau_s = self.track.coast_tau_s.unwrap_or(COAST_TAU_S);
+        let ends = Instant::now() + SETTLES_WITHIN;
+        let mut last: Option<(Vec3, Vec3)> = None;
+        while Instant::now() < ends {
+            let state = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+            let Some(now) = parse_vec3(&state["position"]).zip(parse_vec3(&state["velocity"])) else {
+                return;
+            };
+            let coasts = |was: (Vec3, Vec3)| {
+                flown_s(was, now).is_none_or(|flown_s| {
+                    let slows = norm(now.1) / norm(was.1).max(1.0);
+                    flown_s > 0.0 && (slows - (-flown_s / tau_s).exp()).abs() <= SETTLED
+                })
+            };
+            if last.is_some_and(coasts) {
+                return;
+            }
+            last = Some(now);
+        }
+    }
+
     /// Looks where the target is. `None` when there is none, or it cannot be read.
     async fn sight(&mut self, client: &mut impl GhostClient) -> Option<Sight> {
         let target = self.target.as_ref()?["ball_id"].clone();
@@ -1505,6 +1545,7 @@ impl Drill<'_> {
             return Err(format!("the ship leaps at {leap_mps:.0} m/s, too slow to cross the line at {cross_mps:.0} m/s"));
         }
         let tau_s = coast_tau_s(client).await;
+        self.track.coast_tau_s = Some(tau_s);
         let beyond_m = self.cross_gain * leap_mps * tau_s * (leap_mps / (leap_mps - cross_mps)).ln();
         let rests = add(sight.ship, scale(sight.ship_velocity, tau_s));
         let system = self.snapshot.as_ref().map_or(0, |snap| snap.solar_system_id);
@@ -1520,6 +1561,7 @@ impl Drill<'_> {
             return Err("the Leap across the line to the target did not engage".into());
         }
         (self.leap_pulses, self.crossed) = (self.leap_pulses + 1, Some((way, sight.ship)));
+        self.wait_for_true_state(client).await;
         let after = self.sight(client).await;
         let across_mps = after.as_ref().map_or(0.0, |after| dot(after.ship_velocity, way));
         if across_mps > 0.0 {
@@ -1720,7 +1762,7 @@ impl Drill<'_> {
             (burst.shots, burst.to_ms) = (burst.shots + 1, burst.to_ms.max(shot.at_ms));
             burst.damage.extend(hit.then_some(damage));
         }
-        let Sight { at: looked, ship, ship_velocity, target, target_velocity, ref bearing } = shot.sight;
+        let Sight { at: looked, ship, ship_velocity, target, target_velocity, ref bearing, .. } = shot.sight;
         // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
         let meets_at = add(target, scale(target_velocity, (shot.at - looked).as_secs_f64() + shot.flight_s));
         // Where the target was when the slug got there, as the drill saw it, and how far that was from the slug's way.
@@ -1807,10 +1849,10 @@ impl Shot {
     /// with the ship's on top of its own. A ship that crosses the line at speed carries a slug kilometres beside the
     /// line of its aim.
     fn slug_way(&self, slug_speed_mps: f64) -> (Vec3, Vec3) {
-        let Sight { at, ship, ship_velocity, target, target_velocity, .. } = self.sight;
+        let Sight { at, ship, ship_velocity, target, target_velocity, coast_tau_s, .. } = self.sight;
         let leaves_s = (self.at - at).as_secs_f64() + self.launch_s;
         let (muzzle, velocity, _) =
-            predict_coasting_launch(ship, ship_velocity, target, target_velocity, COAST_TAU_S, leaves_s);
+            predict_coasting_launch(ship, ship_velocity, target, target_velocity, coast_tau_s, leaves_s);
         (muzzle, add(scale(self.aim, slug_speed_mps), velocity))
     }
 
@@ -1841,11 +1883,13 @@ impl Shot {
     }
 }
 
-/// Where the ship has seen another, to know how that one moves.
+/// Where the ship has seen another, to know how that one moves, and how the ship itself slows down as it coasts, where
+/// that is known.
 #[derive(Debug, Default)]
 pub struct Track {
     ball_id: Value,
     seen: Vec<(Instant, Vec3)>,
+    coast_tau_s: Option<f64>,
 }
 
 impl Track {
@@ -1878,7 +1922,7 @@ impl Track {
             return None;
         };
         let now = asked;
-        self.seen.retain(|(at, _)| now - *at < 3 * COURSE);
+        self.seen.retain(|(at, _)| now - *at < COURSE_KEPT);
         let before = self.seen.iter().rev().find(|(at, _)| now - *at >= COURSE);
         let target_velocity = before.map_or([0.0; 3], |(at, was)| {
             scale(sub(target, *was), 1.0 / (now - *at).as_secs_f64())
@@ -1891,6 +1935,7 @@ impl Track {
             target,
             target_velocity,
             bearing: ["ahead", "right", "up"].map(|axis| way[axis].clone()),
+            coast_tau_s: self.coast_tau_s.unwrap_or(COAST_TAU_S),
         })
     }
 
@@ -2143,13 +2188,14 @@ fn way_after(sight: &Sight, to: Vec3, slug_speed_mps: f64, delay_s: f64) -> (Vec
     (muzzle, add(muzzle, flown))
 }
 
-/// Where the ship of `sight` is `delay_s` from now and how it moves then, and the same of its target.
+/// Where the ship of `sight` is `delay_s` from now and how it moves then, and the same of its target. The ship slows down
+/// from the look on, also before the order: in the game the looks by which the drill fired came 0.2 to 0.5 s before it,
+/// and a ship that came out of a Leap at 1.3 km/s had lost some 80 m/s by then.
 fn launch_after(sight: &Sight, delay_s: f64) -> (Vec3, Vec3, Vec3, Vec3) {
-    let Sight { at, ship, ship_velocity, target, target_velocity, .. } = *sight;
-    let since_s = at.elapsed().as_secs_f64();
-    let (ship, target) = (add(ship, scale(ship_velocity, since_s)), add(target, scale(target_velocity, since_s)));
+    let Sight { at, ship, ship_velocity, target, target_velocity, coast_tau_s, .. } = *sight;
+    let after_s = at.elapsed().as_secs_f64() + delay_s;
     let (muzzle, ship_velocity, target) =
-        predict_coasting_launch(ship, ship_velocity, target, target_velocity, COAST_TAU_S, delay_s);
+        predict_coasting_launch(ship, ship_velocity, target, target_velocity, coast_tau_s, after_s);
     (muzzle, ship_velocity, target, target_velocity)
 }
 
@@ -2225,7 +2271,8 @@ async fn follow_lead(
             }
         }
     };
-    let turned_deg = dot(fired.aim, followed.aim).clamp(-1.0, 1.0).acos().to_degrees();
+    // Nought for an aim that did not turn, where the arc cosine of a dot product rounded below 1 is not.
+    let turned_deg = norm(cross(fired.aim, followed.aim)).atan2(dot(fired.aim, followed.aim)).to_degrees();
     followed.record = json!({
         "aims_s": taken, "refused": refused, "refusal": refusal, "turned_deg": turned_deg, "ended": ended,
     });
@@ -3569,6 +3616,30 @@ mod tests {
         assert!(shots.iter().all(|shot| shot["miss_m"].as_f64().unwrap() < 150.0), "{shots:?}");
     }
 
+    /// A drill that leaps across the line before each slug leads a target that moves at 40 m/s, as a Frail Mycena did in
+    /// the game. The target's course comes from looks before the turn and the Leap across, which the game took 5 to 9 s
+    /// for. The lead slows the ship from the look on, as it coasts out of the Leap. Where the game goes on showing the
+    /// ship as if the Leap went on for 0.3 s after it ended, the drill fires by a look once the game shows the ship as it
+    /// moves. Every slug hits.
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_that_leaps_across_the_line_leads_a_moving_target_by_where_the_ship_really_is() {
+        for pushes_on_s in [0.0, 0.3] {
+            let mut game = range(&[[20_000.0, 0.0, 0.0]]);
+            game.npcs[0].velocity = [0.0, 0.0, 40.0];
+            // The game takes an order as fast as it does an order to fire, so that the slug leaves as soon after the aim
+            // as in the game.
+            (game.order_s, game.pushes_on_s) = (0.02, pushes_on_s);
+            let fields = json!({"max_shots": 4, "cross_mps": 1_250.0, "max_ship_mps": 1_500.0});
+            let (out, shots) = held(drill(&mut game, fields, RunOptions::default())).await;
+            let out = out.unwrap();
+            assert_eq!(out["shots_fired"], 4, "{pushes_on_s}: {out:?}");
+            let target_mps: Vec<f64> = shots.iter().map(|shot| shot["target_mps"].as_f64().unwrap()).collect();
+            assert!(target_mps.iter().all(|mps| (mps - 40.0).abs() < 2.0), "{pushes_on_s}: {target_mps:?}");
+            let ship_mps: Vec<f64> = shots.iter().map(|shot| shot["ship_mps"].as_f64().unwrap()).collect();
+            assert_eq!(out["hits"], 4, "{pushes_on_s}: ship at {ship_mps:?}, {shots:?}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_drill_that_cannot_leap_across_the_line_ends_without_a_shot() {
         let mut game = range(&[[20_000.0, 0.0, 0.0]]);
@@ -3772,7 +3843,8 @@ mod tests {
         // 0.05 s after the order, would take by the drill's lead if it left 1.5 s after, and far behind the ship after.
         let on_the_late_way: Change = |game| {
             let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
-            let sight = Sight { at: Instant::now(), ship, ship_velocity, target, target_velocity: [0.0; 3], bearing: Default::default() };
+            let (at, bearing, coast_tau_s) = (Instant::now(), Default::default(), COAST_TAU_S);
+            let sight = Sight { at, ship, ship_velocity, target, target_velocity: [0.0; 3], bearing, coast_tau_s };
             let (muzzle, end) = way_after(&sight, aim_after(&sight, 8_000.0, 0.05).unwrap().to, 8_000.0, 1.5);
             let out = add(muzzle, scale(normalize(sub(end, muzzle)).unwrap(), 8_000.0));
             game.players[0].1 = if game.time_s < 8.0 { out } else { add(SHIP, [0.0, -40_000.0, 0.0]) };
