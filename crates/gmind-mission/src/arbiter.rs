@@ -1755,7 +1755,7 @@ pub(crate) async fn execute_arbiter_command(
 pub(crate) fn fight_moves(world: &ArbiterWorld) -> Option<FightMoves> {
     let duel = world.active_duel_assessment.as_ref().filter(|duel| !duel.strategy.is_empty())?;
     let can = world.fitted_weapon_aimed && world.fitted_leap_id.is_some();
-    can.then(|| FightMoves { lines: duel.strategy.clone(), reach_m: world.fitted_weapon_range_m })
+    can.then(|| FightMoves { name: duel.strategy_name.clone(), lines: duel.strategy.clone(), reach_m: world.fitted_weapon_range_m })
 }
 
 /// Flies a step for the loop. In danger the step only stops the ship, and the loop gets it away and starts the step again.

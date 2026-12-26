@@ -201,8 +201,9 @@ struct Session<'a, G: GhostClient> {
     ship: Aboard,
     /// A connection of its own for fight-back's looks at the ship it shoots at between the ticks, while it fights.
     fight_link: Option<G::Beside>,
-    /// The attacker of the fight, and the number from 0 to 1 by which it drew the strategy of the pilot's moves.
-    fight_roll: Option<(String, f64)>,
+    /// The attacker of the fight, the number from 0 to 1 by which it drew the strategy of the pilot's moves, and whether
+    /// the helm could not fly that strategy, so that the fight goes on by the rules without moves.
+    fight_draw: Option<(String, f64, bool)>,
     /// The helm by which the ship moves while it fights by a pilot's strategy, with the moves that it flies and a connection
     /// of its own for its orders, so that no order waits behind the questions of a tick during a Leap.
     fight_helm: Option<(FightMoves, Helm, G::Beside)>,
@@ -228,8 +229,6 @@ struct Logged {
     mode: &'static str,
     chain: Option<String>,
     duel_gate: Option<String>,
-    /// The moves of a fight that the helm could not take.
-    fight_moves: Option<Vec<String>>,
     heat_guard: bool,
     park: bool,
 }
@@ -354,7 +353,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             started: Instant::now(),
             ticks: 0,
             status: DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into())),
-            logged: Logged { mode: "Rest", chain: None, duel_gate: None, fight_moves: None, heat_guard: false, park: false },
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false },
             duel_policy_path: None,
             duel_policy_written: None,
             state,
@@ -375,7 +374,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             stops_drawing: daemon.is_some_and(|daemon| daemon.render_off) && !has_stopped_drawing,
             ship: Aboard::default(),
             fight_link: None,
-            fight_roll: None,
+            fight_draw: None,
             fight_helm: None,
             spars_with: None,
             was_powered: true,
@@ -412,6 +411,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "character_id": session.options.limits.self_character_id,
             });
             sink.write("meta", "start", start);
+        }
+        if let Some(policy) = session.options.duel_policy.clone() {
+            session.log_left_out(&policy);
         }
         session.options.log_decision("mode", json!({"from": "Init", "to": session.logged.mode}));
         if daemon.is_some() {
@@ -657,6 +659,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "pilots": policy.pilots.len(),
                     });
                     self.options.log_decision("duel_policy_reloaded", what);
+                    self.log_left_out(&policy);
                     self.options.duel_policy = Some(Arc::new(policy));
                 }
                 Err(error) => self.options.log_decision("duel_policy_refused", json!({"error": format!("{error:#}")})),
@@ -1131,20 +1134,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let policy = self.options.duel_policy.as_deref();
         let Some(mut duel) = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker) else {
-            self.fight_roll = None;
+            self.fight_draw = None;
             return None;
         };
         // Each fight draws the strategy of the pilot's moves once, and keeps it until it ends, also while the attacker is
         // out of view.
-        let roll = match &self.fight_roll {
-            Some((attacker, roll)) if *attacker == duel.attacker_name => *roll,
-            _ => roll(),
+        let (roll, refused) = match &self.fight_draw {
+            Some((attacker, roll, refused)) if *attacker == duel.attacker_name => (*roll, *refused),
+            _ => (roll(), false),
         };
-        self.fight_roll = Some((duel.attacker_name.clone(), roll));
+        self.fight_draw = Some((duel.attacker_name.clone(), roll, refused));
         if let Some(policy) = policy
             && let Some((name, lines)) = policy.draw(policy.policy_for(duel.matched_policy_pilot.as_deref()).0, roll)
         {
-            (duel.strategy_name, duel.strategy) = (Some(name.to_owned()), lines.to_vec());
+            duel.strategy_name = Some(name.to_owned());
+            if !refused {
+                duel.strategy = lines.to_vec();
+            }
         }
         let key = format!(
             "{}:{}:{}:{}:{}",
@@ -2193,11 +2199,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.escape.has_fled |= flees && self.ship.leap.is_none();
     }
 
-    /// Takes the helm for the moves that fire-back asked for at this tick, where its looks have a connection of their own
-    /// and no Leap of the daemon's flies, and lets go of it once fire-back no longer asks.
+    /// Takes the helm for the moves that fire-back asked for at this tick, where no Leap of the daemon's flies, and lets go
+    /// of it once fire-back no longer asks. Moves that the helm cannot fly leave the rest of the fight to the rules without
+    /// moves.
     async fn take_helm(&mut self, leaps: bool) {
-        let asked = self.options.fight_track.take_moves().filter(|_| self.fight_link.is_some() && !leaps);
-        let Some((_, moves)) = asked else {
+        let Some((_, moves)) = self.options.fight_track.take_moves().filter(|_| !leaps) else {
             return self.release_helm(leaps).await;
         };
         if self.fight_helm.as_ref().is_some_and(|(flown, ..)| *flown == moves) {
@@ -2205,6 +2211,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.release_helm(false).await;
         let helm = match helm::strategy(&moves.lines) {
+            Ok(_) if self.fight_link.is_none() => Err(anyhow::anyhow!("the helm sees by fire-back's looks, which have no connection")),
             Ok(strategy) => helm_of(self.client, strategy, moves.reach_m).await,
             Err(err) => Err(err),
         };
@@ -2214,11 +2221,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         match helm {
             Ok((helm, link)) => self.fight_helm = Some((moves, helm, link)),
-            Err(err) if self.logged.fight_moves.as_ref() != Some(&moves.lines) => {
-                self.options.log_decision("fight_moves_refused", json!({"moves": moves.lines, "error": format!("{err:#}")}));
-                self.logged.fight_moves = Some(moves.lines);
+            Err(err) => {
+                // The fight goes on by the rules without moves.
+                if let Some((_, _, refused)) = &mut self.fight_draw {
+                    *refused = true;
+                }
+                let refused = json!({"strategy": moves.name, "moves": moves.lines, "error": format!("{err:#}")});
+                self.options.log_decision("fight_moves_refused", refused);
             }
-            Err(_) => {}
+        }
+    }
+
+    /// Logs what of `policy`'s strategies and moves its load left out, as the ship cannot fly it.
+    fn log_left_out(&self, policy: &DuelPolicy) {
+        if !policy.refused_strategies.is_empty() || !policy.refused_moves.is_empty() {
+            let left_out = json!({"strategies": policy.refused_strategies, "pilots": policy.refused_moves});
+            self.options.log_decision("duel_moves_refused", left_out);
         }
     }
 
@@ -2236,13 +2254,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.release_helm(keeps_leap).await;
     }
 
-    /// Lets go of the helm of a fight, and logs how the ship moved by it.
+    /// Lets go of the helm of a fight, and logs how the ship moved by it round each attacker.
     async fn release_helm(&mut self, keeps_leap: bool) {
-        let Some((_, mut helm, mut link)) = self.fight_helm.take() else {
+        let Some((moves, mut helm, mut link)) = self.fight_helm.take() else {
             return;
         };
         helm.release(&mut link, keeps_leap).await;
-        for record in std::mem::take(&mut helm.records) {
+        for mut record in std::mem::take(&mut helm.records) {
+            record["strategy"] = json!(moves.name);
             self.options.log_decision("fight_moved", record);
         }
     }
@@ -2284,6 +2303,9 @@ async fn wait_for_tick(
         let is_due = |due: Option<Instant>| due.is_some_and(|due| due <= Instant::now());
         if let Some((track, link)) = fight.as_mut() {
             let seen = if is_due(fight_due) { track.look(&mut **link, steers).await } else { None };
+            for slug in track.arrived() {
+                options.log_decision("fight_slug", slug);
+            }
             if let Some((helm, orders_link)) = helm.as_mut() {
                 in_reach = seen.as_ref().map_or(in_reach, |(_, look, _)| norm(look.to_target) <= helm.reach_m());
                 helm.fires = in_reach && track.holds_leaps(tick_ends, HOLDS_BEFORE_TICK);

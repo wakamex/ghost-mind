@@ -4328,6 +4328,7 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
     let side = vec!["otherwise: keep 10 km, jump 0.25 s every 1 s"];
     let circle = vec!["otherwise: keep 2 km, circle"];
     let closes = vec!["when distance > 4.5 km: close to 3 km, weave 20 degrees every 3 s", "otherwise: hold, jump 0.25 s every 1 s"];
+    let (mut leaps_read, mut leaps_seen) = (0, 0);
     for (moves, distances_m) in [(side, 7_000.0..16_000.0), (circle, 1_500.0..9_000.0), (closes, 2_500.0..12_000.0)] {
         // Until the run ends, and until the hull is below the policy's line, when the escape takes the ship.
         for retreats in [false, true] {
@@ -4349,6 +4350,15 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
                 gun.shots.len(), hits_on(&game, "Raider"), them.hit, them.fired
             );
             let moved = named(&log, "fight_moved");
+            // Each slug that got to Raider tells whether a Leap drove them as it left and as it got there.
+            let slugs = named(&log, "fight_slug");
+            assert_eq!(slugs.len(), them.taken.len(), "{summary}: {slugs:?}");
+            for (slug, (launch, arrival, _)) in slugs.iter().zip(&them.taken) {
+                let read = [&slug["leaping_at_launch"], &slug["leaping_at_arrival"]].map(Value::as_bool);
+                assert!(read.iter().all(Option::is_some), "{summary}: {slug}");
+                leaps_read += [(*launch, read[0]), (*arrival, read[1])].iter().filter(|(leapt, read)| Some(*leapt) == *read).count();
+                leaps_seen += 2;
+            }
             assert_eq!(moved.len(), 1, "{summary}");
             // It has let go of the keys, and of its Leap where the escape does not fly on by one.
             assert!(game.assisted && (game.pitch, game.yaw) == (0.0, 0.0), "{summary}");
@@ -4366,6 +4376,31 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
             }
         }
     }
+    // The looks tell a Leap of the hunter's half a second late at most, so that few slugs leave or arrive by then.
+    assert!(leaps_read * 5 >= leaps_seen * 4, "{leaps_read} of {leaps_seen} read right");
+}
+
+#[tokio::test(start_paused = true)]
+async fn moves_that_cannot_be_flown_leave_the_rest_of_the_policy_and_the_fight_to_the_rules_without_moves() {
+    // Raider's moves are flown by looks on a connection of their own, which the game does not open. A line that leaves is not
+    // the moves' to fly, and costs only the moves of whoever names it.
+    let mut game = hunted("otherwise: close to 8 km, weave 10 degrees every 3 s", 2_100.0);
+    game.printer.borrow_mut().has_no_link = true;
+    let mut policy: Value = serde_json::from_str(&fight_policy(0.05, 3_600)).unwrap();
+    policy["strategies"] = json!({"side": ["otherwise: keep 10 km, jump 0.25 s every 1 s"], "gone": ["otherwise: leave"]});
+    policy["pilots"]["Raider"]["moves"] = json!([["side", 1.0]]);
+    policy["default_unknown"]["moves"] = json!([["gone", 1.0]]);
+    let log = watch_by_policy(&mut game, "unflown_moves", "defend", &policy.to_string(), 20, None).await;
+    let left_out = named(&log, "duel_moves_refused");
+    assert_eq!(left_out.len(), 1, "{left_out:?}");
+    assert!(left_out[0]["strategies"]["gone"].as_str().is_some_and(|why| why.contains("leaving")), "{}", left_out[0]);
+    assert_eq!(left_out[0]["pilots"], json!({"default_unknown": "they name \"gone\", which the ship cannot fly"}));
+    // Raider's fight draws their moves, which the helm cannot fly, once, and goes on as it would without them: away to 12 km.
+    let refused = named(&log, "fight_moves_refused");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["strategy"], "side");
+    assert!(refused[0]["error"].as_str().is_some_and(|error| error.contains("no connection")), "{}", refused[0]);
+    assert!(named(&log, "fight_moved").is_empty() && game.calls.get("fly_to") > Some(&0), "{:?}", game.calls);
 }
 
 #[tokio::test(start_paused = true)]

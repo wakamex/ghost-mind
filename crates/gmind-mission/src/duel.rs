@@ -382,6 +382,13 @@ pub struct DuelPolicy {
     /// `"when hull < 60%: keep 2 km, circle"`, by name.
     #[serde(default)]
     pub strategies: BTreeMap<String, Vec<String>>,
+    /// The strategies that the ship cannot fly, which the load left out, each with the reason.
+    #[serde(skip)]
+    pub refused_strategies: BTreeMap<String, String>,
+    /// The pilots whose moves the load set aside, each with the reason: they name a strategy that was left out or that the
+    /// policy does not have, or give one a share that is not above 0. They are fought by the rules without moves.
+    #[serde(skip)]
+    pub refused_moves: BTreeMap<String, String>,
 }
 
 impl DuelPolicy {
@@ -395,31 +402,46 @@ impl DuelPolicy {
 
     /// Parses and validates a `ghost.duel_policy.v1` JSON string.
     pub fn from_json_str(raw: &str) -> Result<Self> {
-        let policy: Self = serde_json::from_str(raw)?;
+        let mut policy: Self = serde_json::from_str(raw)?;
         if policy.schema != DUEL_POLICY_SCHEMA {
             bail!(
                 "unsupported duel policy schema {:?} (expected {DUEL_POLICY_SCHEMA:?})",
                 policy.schema
             );
         }
-        for (name, lines) in &policy.strategies {
-            crate::exec::combat::helm::strategy(lines).with_context(|| format!("the strategy {name:?}"))?;
-        }
-        let pilots = policy.pilots.iter().map(|(name, pilot)| (name.as_str(), pilot));
-        for (pilot, entry) in std::iter::once(("default_unknown", &policy.default_unknown)).chain(pilots) {
-            for (name, weight) in &entry.moves {
-                if !policy.strategies.contains_key(name) {
-                    bail!("the moves of {pilot} name {name:?}, which is not among the strategies");
-                }
-                if !(weight.is_finite() && *weight > 0.0) {
-                    bail!("the moves of {pilot} give {name:?} the weight {weight}, which is not above 0");
-                }
-            }
-        }
+        policy.leave_out_what_cannot_be_flown();
         Ok(policy)
     }
 
-    /// The strategy of `pilot`'s moves on which `roll`, from 0 to 1, falls by their weights, with its name and lines.
+    /// Leaves out each strategy that the ship cannot fly, and the moves of each pilot that cannot be drawn, so that one
+    /// line costs only the moves that need it: those pilots are fought by the rules without moves.
+    fn leave_out_what_cannot_be_flown(&mut self) {
+        let refused: Vec<(String, String)> = self.strategies.iter()
+            .filter_map(|(name, lines)| Some((name.clone(), format!("{:#}", crate::exec::combat::helm::strategy(lines).err()?))))
+            .collect();
+        for (name, why) in refused {
+            self.strategies.remove(&name);
+            self.refused_strategies.insert(name, why);
+        }
+        let (strategies, left_out) = (&self.strategies, &self.refused_strategies);
+        let why_not = |moves: &[(String, f64)]| {
+            moves.iter().find_map(|(name, share)| match () {
+                _ if left_out.contains_key(name) => Some(format!("they name {name:?}, which the ship cannot fly")),
+                _ if !strategies.contains_key(name) => Some(format!("they name {name:?}, which is not among the strategies")),
+                _ if !(share.is_finite() && *share > 0.0) => Some(format!("they give {name:?} the share {share}, which is not above 0")),
+                _ => None,
+            })
+        };
+        let pilots = self.pilots.iter_mut().map(|(name, pilot)| (name.as_str(), pilot));
+        for (pilot, entry) in std::iter::once(("default_unknown", &mut self.default_unknown)).chain(pilots) {
+            if let Some(why) = why_not(&entry.moves) {
+                entry.moves.clear();
+                self.refused_moves.insert(pilot.to_owned(), why);
+            }
+        }
+    }
+
+    /// The strategy of `pilot`'s moves on which `roll`, from 0 to 1, falls by their shares, with its name and lines.
     pub fn draw(&self, pilot: &PilotDuelPolicy, roll: f64) -> Option<(&str, &[String])> {
         let total: f64 = pilot.moves.iter().map(|(_, weight)| weight).sum();
         let mut left = roll.clamp(0.0, 1.0) * total;
@@ -1151,28 +1173,35 @@ mod tests {
     }
 
     #[test]
-    fn a_pilots_moves_name_strategies_that_are_checked_at_load_and_drawn_by_weight() {
+    fn a_pilots_moves_are_drawn_by_their_shares_and_a_strategy_that_cannot_be_flown_costs_only_the_moves_that_name_it() {
         let with = |strategies: serde_json::Value, moves: serde_json::Value| {
             let mut policy = serde_json::to_value(sample_policy()).unwrap();
             policy["strategies"] = strategies;
             policy["pilots"]["Raider Alpha"]["moves"] = moves;
-            DuelPolicy::from_json_str(&policy.to_string())
+            policy["default_unknown"]["moves"] = json!([["far", 1.0]]);
+            DuelPolicy::from_json_str(&policy.to_string()).unwrap()
         };
         let circle = ["when hull < 60%: keep 2 km, circle", "otherwise: close to 3 km, weave 20 degrees every 3 s"];
-        let strategies = json!({"round": circle, "far": ["otherwise: keep 30 km, jump 0.25 s every 1 s"]});
-        let policy = with(strategies.clone(), json!([["round", 3.0], ["far", 1.0]])).unwrap();
+        let far = ["otherwise: keep 30 km, jump 0.25 s every 1 s"];
+        let policy = with(json!({"round": circle, "far": far}), json!([["round", 3.0], ["far", 1.0]]));
         let (pilot, _) = policy.policy_for(Some("Raider Alpha"));
         let drawn = |roll| policy.draw(pilot, roll).map(|(name, lines)| (name, lines.len()));
         assert_eq!([0.0, 0.74, 0.76, 1.0].map(drawn), [Some(("round", 2)), Some(("round", 2)), Some(("far", 1)), Some(("far", 1))]);
-        // A pilot without moves has none.
-        assert!(policy.draw(&policy.default_unknown, 0.5).is_none());
-        // A line that the ship cannot fly, a name that no strategy has and a weight of 0 fail the load.
-        let err = with(json!({"round": ["otherwise: leave"]}), json!([["round", 1.0]])).unwrap_err();
-        assert!(format!("{err:#}").contains("the strategy \"round\""), "{err:#}");
-        assert!(with(json!({"round": ["when their hull < 50%: hold"]}), json!([])).is_err());
-        let err = with(strategies.clone(), json!([["square", 1.0]])).unwrap_err();
-        assert!(format!("{err:#}").contains("Raider Alpha name \"square\""), "{err:#}");
-        assert!(with(strategies, json!([["round", 0.0]])).is_err());
+        assert!(policy.refused_strategies.is_empty() && policy.refused_moves.is_empty());
+        // A line that the ship cannot fly leaves out its strategy and the moves of whoever names it, and nothing else.
+        let policy = with(json!({"round": ["otherwise: leave"], "far": far}), json!([["round", 1.0], ["far", 1.0]]));
+        assert_eq!(policy.refused_strategies.keys().collect::<Vec<_>>(), ["round"]);
+        assert!(policy.refused_strategies["round"].contains("leaving"), "{:?}", policy.refused_strategies);
+        assert_eq!(policy.refused_moves["Raider Alpha"], "they name \"round\", which the ship cannot fly");
+        let (pilot, matched) = policy.policy_for(Some("Raider Alpha"));
+        assert!(matched.is_some() && pilot.moves.is_empty() && policy.draw(pilot, 0.9).is_none());
+        assert_eq!(policy.draw(&policy.default_unknown, 0.5).map(|(name, _)| name), Some("far"));
+        // So do a name that no strategy has and a share that is not above 0.
+        let policy = with(json!({"far": far}), json!([["square", 1.0]]));
+        assert_eq!(policy.refused_moves["Raider Alpha"], "they name \"square\", which is not among the strategies");
+        let policy = with(json!({"far": far}), json!([["far", 0.0]]));
+        assert!(policy.refused_moves["Raider Alpha"].contains("not above 0") && policy.refused_strategies.is_empty());
+        assert_eq!(policy.refused_moves.len(), 1);
     }
 
     #[test]

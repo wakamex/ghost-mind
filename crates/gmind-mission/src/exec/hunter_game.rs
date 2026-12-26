@@ -38,9 +38,12 @@ pub(crate) struct GameHunter {
     ready_s: f64,
     looked_s: Option<f64>,
     /// Their slugs on the way, where each is and how it moves, and those of the ship's guns at them, with how far each has
-    /// still to fly.
+    /// still to fly and whether they were in a Leap when it left.
     slugs: Vec<(Vec3, Vec3)>,
-    incoming: Vec<(Vec3, Vec3, f64)>,
+    incoming: Vec<(Vec3, Vec3, f64, bool)>,
+    /// For each of the ship's slugs at them, once it hit or went past: whether they were in a Leap when it left and when it
+    /// got to them, and whether it hit.
+    pub taken: Vec<(bool, bool, bool)>,
     /// How many slugs they fired and how many of those hit, and when they were destroyed.
     pub fired: usize,
     pub hit: usize,
@@ -66,6 +69,7 @@ impl GameHunter {
             looked_s: None,
             slugs: Vec::new(),
             incoming: Vec::new(),
+            taken: Vec::new(),
             fired: 0,
             hit: 0,
             destroyed_s: None,
@@ -151,13 +155,17 @@ impl LeapGame {
         }
         // The ship's slugs at them.
         let target = (was, scale(sub(them.moving.at, was), 1.0 / step_s));
-        let (mut taken, mut gone) = (0, false);
-        them.incoming.retain_mut(|(at, velocity, left_m)| {
+        let (mut taken, mut gone, leaps) = (0, false, them.held.leap);
+        them.incoming.retain_mut(|(at, velocity, left_m, leapt)| {
             let hits_now = passes(*at, *velocity, target, step_s);
             *at = add(*at, scale(*velocity, step_s));
             *left_m -= norm(*velocity) * step_s;
+            let past = dot(sub(*at, them.moving.at), sub(*velocity, target.1)) > 0.0;
+            if hits_now || past {
+                them.taken.push((*leapt, leaps, hits_now));
+            }
             taken += usize::from(hits_now);
-            !hits_now && *left_m > 0.0
+            !hits_now && !past && *left_m > 0.0
         });
         if let Some(gun) = self.gun.as_mut() {
             for _ in 0..taken {
@@ -183,7 +191,7 @@ impl LeapGame {
         let Some(them) = self.hunter.as_mut().filter(|them| them.destroyed_s.is_none()) else {
             return false;
         };
-        them.incoming.push((at, velocity, SLUG_REACH_M));
+        them.incoming.push((at, velocity, SLUG_REACH_M, them.held.leap));
         true
     }
 }

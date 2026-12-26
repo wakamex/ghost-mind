@@ -136,6 +136,10 @@ const SHIPS_LISTED: Duration = Duration::from_secs(9);
 const MISFIRES: usize = 3;
 /// Time constant with which a coasting ship slows down.
 const COAST_TAU_S: f64 = 4.0;
+/// A ship that goes faster than this is in a Leap or coasts from one, as no engine drives a ship so fast. Whether a Leap
+/// still drives it, its speed over the newest looks of at least so long tells, against its speed over as long before.
+const LEAPS_FROM_MPS: f64 = 500.0;
+const LEAP_SEEN_OVER_S: f64 = 0.4;
 /// Ships fly no faster than this without a Leap.
 pub(crate) const CRUISE_MPS: f64 = 80.0;
 /// How near a drill has to come to the point from which it shoots at a target that was out of reach.
@@ -461,6 +465,9 @@ struct Sight {
     coast_tau_s: f64,
     /// Whether the ship's state showed the speed limit of a Leap.
     leaping: bool,
+    /// Whether a Leap drove the target at the newest look, and how fast it went over the newest looks, by
+    /// [`Track::target_leaps`].
+    target_leap: Option<(bool, f64)>,
 }
 
 struct Shot {
@@ -2306,7 +2313,22 @@ impl Track {
             solar_system_id: state["solar_system_id"].as_u64(),
             coast_tau_s: self.coast_tau_s.unwrap_or(COAST_TAU_S),
             leaping: shows_leap(&state),
+            target_leap: self.target_leaps(),
         })
+    }
+
+    /// Whether a Leap drove the other ship at the newest look, and how fast it went over the newest looks of
+    /// [`LEAP_SEEN_OVER_S`] or more: a Leap drove it if it went faster than [`LEAPS_FROM_MPS`] and lost speed against the
+    /// looks before them less than half as fast as a ship that coasts. `None` until the looks reach back so far twice.
+    fn target_leaps(&self) -> Option<(bool, f64)> {
+        let newest = self.seen.last()?;
+        let before = |seen: &Seen| self.seen.iter().rev().find(|was| seen.tick_s - was.tick_s >= LEAP_SEEN_OVER_S);
+        let middle = before(newest)?;
+        let oldest = before(middle)?;
+        let speed = |from: &Seen, to: &Seen| norm(sub(to.target, from.target)) / (to.tick_s - from.tick_s);
+        let (now_mps, was_mps) = (speed(middle, newest), speed(oldest, middle));
+        let keeps = (-0.5 * (newest.tick_s - oldest.tick_s) / (2.0 * COAST_TAU_S)).exp();
+        Some((now_mps > LEAPS_FROM_MPS && now_mps > was_mps * keeps, now_mps))
     }
 
     /// The course of the other ship by the looks at it.
@@ -2583,12 +2605,16 @@ pub struct FightTrack {
     moves: Mutex<Option<FightMoves>>,
     /// The guns that fight-back fires, each with when it last gave the order to fire.
     guns: Mutex<Vec<(Value, Option<Instant>)>>,
+    /// How many slugs fight-back fired, and the record of each that is on its way, with when it gets to the target.
+    slugs: Mutex<(u64, Vec<(Instant, Value)>)>,
 }
 
 /// How the ship moves while it fights a pilot by the strategy that the duel policy gives for them: its lines, and how far
 /// the guns reach, which is `my reach` to them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FightMoves {
+    /// The name that the policy gives the strategy.
+    pub name: Option<String>,
     pub lines: Vec<String>,
     pub reach_m: f64,
 }
@@ -2624,6 +2650,46 @@ impl FightTrack {
         let sight = track.saw(&ball_id, asked, Some(state), Some(way));
         let velocity = sight.and_then(|sight| sight.target_velocity()).unwrap_or([0.0; 3]);
         Some((ball_id, look?, velocity))
+    }
+
+    /// Keeps the slug that fight-back fired now at `target`, which gets there in `lead_s`, with whether a Leap drove the
+    /// target as it left and how fast it went, and gives its number.
+    fn fired(&self, target: &str, lead_s: f64, leap: Option<(bool, f64)>) -> u64 {
+        let mut slugs = self.slugs.lock().expect("nothing panics while holding it");
+        slugs.0 += 1;
+        let record = json!({
+            "slug": slugs.0,
+            "target_ball_id": target,
+            "lead_s": lead_s,
+            "arrives_ms": now_ms() + (lead_s * 1_000.0) as u64,
+            "leaping_at_launch": leap.map(|(leaps, _)| leaps),
+            "mps_at_launch": leap.map(|(_, mps)| mps),
+        });
+        slugs.1.push((Instant::now() + Duration::from_secs_f64(lead_s), record));
+        slugs.0
+    }
+
+    /// The `fight_slug` records of the slugs that got to their target by the newest look, each with whether a Leap drove
+    /// the target then and how fast it went, and how long after the slug that look came. A slug whose target the looks no
+    /// longer follow comes without them, once the game would have told what it did.
+    pub(crate) fn arrived(&self) -> Vec<Value> {
+        let track = self.track.lock().expect("nothing panics while holding it");
+        let (newest, watched, leap) = (track.seen.last().map(|seen| seen.asked), ball_id_text(&track.ball_id), track.target_leaps());
+        let mut slugs = self.slugs.lock().expect("nothing panics while holding it");
+        let mut arrived = Vec::new();
+        slugs.1.retain_mut(|(arrives, record)| {
+            let seen = newest.filter(|seen| seen >= arrives && watched.as_deref() == record["target_ball_id"].as_str());
+            if let Some(seen) = seen {
+                record["leaping_at_arrival"] = json!(leap.map(|(leaps, _)| leaps));
+                record["mps_at_arrival"] = json!(leap.map(|(_, mps)| mps));
+                record["seen_after_s"] = json!((seen - *arrives).as_secs_f64());
+            } else if arrives.elapsed().as_secs_f64() <= TOLD_WITHIN_S {
+                return true;
+            }
+            arrived.push(record.take());
+            false
+        });
+        arrived
     }
 
     /// The moves that fight-back asked for since the daemon last took them, at the ship that it shoots at.
@@ -2767,12 +2833,15 @@ async fn fire_back(
         }
         return Err(err).context("fire_weapon refused");
     }
+    let slug = options.fight_track.fired(target, lead_s, sight.target_leap);
     let shot = json!({
         "fired": true,
+        "slug": slug,
         "module_id": module_id,
         "target_ball_id": target,
         "range_m": norm(sub(sight.target, sight.ship)),
         "target_mps": sight.target_velocity().map(norm),
+        "target_leaping": sight.target_leap.map(|(leaps, _)| leaps),
         "ship_mps": norm(sight.ship_velocity),
         "aim": aim,
         "lead_s": lead_s,
@@ -3112,7 +3181,7 @@ mod tests {
     async fn the_lead_meets_a_target_that_goes_round_where_its_circle_takes_it() {
         let course = Course { at_s: 0.0, place: [0.0, 14_000.0, 0.0], velocity: [400.0, 0.0, 0.0], turns: [0.0, 0.0, 0.1] };
         let (at, ship, bearing) = (Instant::now(), [0.0; 3], Default::default());
-        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S, leaping: false };
+        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S, leaping: false, target_leap: None };
         let aim = aim_after(&sight, 8_000.0, 0.05).unwrap();
         let closest_m = (500..40_000)
             .map(|step| f64::from(step) * 1e-4)
@@ -4727,7 +4796,7 @@ mod tests {
             let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
             let (at, bearing, coast_tau_s) = (Instant::now(), Default::default(), COAST_TAU_S);
             let course = Some(Course { at_s: 0.0, place: target, velocity: [0.0; 3], turns: [0.0; 3] });
-            let sight = Sight { at, ship, ship_velocity, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s, leaping: false };
+            let sight = Sight { at, ship, ship_velocity, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s, leaping: false, target_leap: None };
             let (muzzle, end) = way_after(&sight, aim_after(&sight, 8_000.0, 0.05).unwrap().to, 8_000.0, 1.5);
             let out = add(muzzle, scale(normalize(sub(end, muzzle)).unwrap(), 8_000.0));
             game.players[0].1 = if game.time_s < 8.0 { out } else { add(SHIP, [0.0, -40_000.0, 0.0]) };
