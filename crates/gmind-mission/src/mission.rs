@@ -1341,6 +1341,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 unarmed,
                 max_ship_mps,
                 cross_mps,
+                moves: None,
                 hop_trigger_m,
                 min_range_m,
                 max_range_m,
@@ -2056,6 +2057,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             unarmed,
             max_ship_mps,
             cross_mps,
+            moves,
             hop_trigger_m,
             min_range_m,
             max_range_m,
@@ -2068,6 +2070,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if spar.is_some() {
                 bail!("cannot format a kite_drill spar into portable plain text");
+            }
+            if moves.is_some() {
+                bail!("cannot format kite_drill moves into portable plain text");
             }
             let mut s = "kite_drill".to_owned();
             match weapon {

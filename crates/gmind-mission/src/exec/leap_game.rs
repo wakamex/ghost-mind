@@ -45,6 +45,7 @@ use crate::exec::cast::FORMS_S;
 use crate::exec::gun_game::{Gun, Npc};
 use crate::exec::laid_cast;
 use anyhow::{Result, anyhow, bail, ensure};
+use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, Kept, MockClient};
@@ -388,6 +389,12 @@ pub(crate) struct LeapGame {
     pub in_front: Option<bool>,
     /// How the nose turns, in rad/s about this axis.
     spin: Vec3,
+    /// Where set, the ship flies by these rules of flight in manual flight, under its keys, its Leap and its throttle, and
+    /// the nose turns as fast as they have it: up and to the right about the level axes, in rad/s.
+    pub flyer: Option<Flyer>,
+    turns: [f64; 2],
+    /// Whether Assisted Flight is on.
+    pub assisted: bool,
     /// Where the last guided flight steered the nose.
     steered_to: Vec3,
     pub leap_mps: f64,
@@ -791,6 +798,9 @@ impl LeapGame {
             throttle: 0.0,
             in_front: None,
             spin: [0.0; 3],
+            flyer: None,
+            turns: [0.0; 2],
+            assisted: true,
             steered_to: line,
             leap_mps: 6_996.0,
             cruise_mps: 77.7,
@@ -1399,6 +1409,20 @@ impl LeapGame {
         (add(self.position, scale(drive, since_s - tau * (1.0 - kept))), add(self.velocity, scale(drive, 1.0 - kept)))
     }
 
+    /// Flies one step by `flyer`'s rules of flight, with the keys, the Leap and the throttle that the ship holds.
+    fn fly_by(&mut self, flyer: Flyer) {
+        let held = Held { keys: Keys { pitch: self.pitch, yaw: self.yaw }, leap: self.leaping(), engines: self.throttle >= 1.0 };
+        let moving = Moving { at: self.position, velocity: self.velocity, nose: self.nose, turns: self.turns };
+        let moved = flyer.flies(&moving, &held, STEP_S);
+        (self.position, self.velocity, self.nose, self.turns) = (moved.at, moved.velocity, moved.nose, moved.turns);
+        if self.leaping() {
+            self.capacitor_mj -= 2.0 * STEP_S;
+            if self.capacitor_mj <= 0.0 {
+                self.end_leap();
+            }
+        }
+    }
+
     /// Where the held yaw key turns the nose: square to it, to the left for 1.
     fn yawed_to(&self) -> Vec3 {
         let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
@@ -1435,7 +1459,10 @@ impl LeapGame {
         for _ in 0..(seconds / STEP_S).round() as usize {
             self.time_s += STEP_S;
             let mut push = [0.0; 3];
-            if self.leaping() {
+            let by_rules = self.flyer.filter(|_| self.guided.is_none() && !self.assisted);
+            if let Some(flyer) = by_rules {
+                self.fly_by(flyer);
+            } else if self.leaping() {
                 self.steer(if self.yaw == 0.0 { self.steered_to } else { self.yawed_to() });
                 push = scale(self.nose, self.leap_mps);
                 self.capacitor_mj -= 2.0 * STEP_S;
@@ -1475,19 +1502,21 @@ impl LeapGame {
             if !self.leaping() {
                 self.capacitor_mj = (self.capacitor_mj + 2.0 * STEP_S).min(250.0);
             }
-            let slows = sub(push, self.velocity);
-            let across = sub(slows, scale(self.nose, dot(slows, self.nose)));
-            let drag = add(slows, scale(across, self.across_drag - 1.0));
-            self.velocity = add(self.velocity, scale(drag, STEP_S / tau));
-            let next = add(self.position, scale(self.velocity, STEP_S));
-            if (self.wall)(self.position, next) {
-                assert!(!self.leaping(), "a Leap into the wall at {next:?}");
-                self.velocity = [0.0; 3];
-                if !(self.wanders && self.goes_around) {
-                    self.end_flight("blocked: something is in the way");
+            if by_rules.is_none() {
+                let slows = sub(push, self.velocity);
+                let across = sub(slows, scale(self.nose, dot(slows, self.nose)));
+                let drag = add(slows, scale(across, self.across_drag - 1.0));
+                self.velocity = add(self.velocity, scale(drag, STEP_S / tau));
+                let next = add(self.position, scale(self.velocity, STEP_S));
+                if (self.wall)(self.position, next) {
+                    assert!(!self.leaping(), "a Leap into the wall at {next:?}");
+                    self.velocity = [0.0; 3];
+                    if !(self.wanders && self.goes_around) {
+                        self.end_flight("blocked: something is in the way");
+                    }
+                } else {
+                    self.position = next;
                 }
-            } else {
-                self.position = next;
             }
             if !self.goes_around || self.leaping() || norm(self.velocity) > 2.0 * self.cruise_mps {
                 for (centre, radius) in self.rock.iter().chain(&self.gate) {
@@ -1776,6 +1805,10 @@ impl LeapGame {
                 self.open_throttle(at("fraction"));
                 json!({"issued": true, "fraction": self.throttle})
             }
+            "set_flight_mode" => {
+                self.assisted = args["assisted"] == true;
+                json!({"issued": true, "assisted": self.assisted})
+            }
             "set_flight_input" => {
                 (self.pitch, self.yaw) = (at("pitch"), at("yaw"));
                 // A key let go stops the turn that it held.
@@ -1990,6 +2023,7 @@ impl LeapGame {
                 "forward": self.nose,
                 "up": cross(normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]), self.nose),
                 "velocity": self.shown().1,
+                "assisted_flight": self.assisted,
                 "suppressed": self.taken(),
                 "guided": self.flight()
             }),

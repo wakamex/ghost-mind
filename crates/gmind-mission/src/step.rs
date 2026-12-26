@@ -119,6 +119,27 @@ pub struct ModuleTypeTarget {
     pub type_name: String,
 }
 
+/// A way of moving round the target while the guns fire at it, by the rules that the duel simulator flies by.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Moves {
+    /// Round the target by short Leaps, steering for a circle of `steers_for_m` metres. The nose turns late, so a small circle
+    /// comes out wider than the one that the ship steers for: one of 2 km by some 2 km.
+    Circle {
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        steers_for_m: f64,
+    },
+    /// A Leap of `for_s` seconds square to the line to the target every `every_s` seconds or so, never quite on the beat, to
+    /// the side to which the nose points, so that each carries the ship on round the target. Each turns towards the distance
+    /// at which the first began, and the ship comes to fly up to 3 km beyond it, from 3 km out to 6 or 7.
+    SideLeaps {
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        for_s: f64,
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        every_s: f64,
+    },
+}
+
 /// The other ship of a spar, a drill against one manned ship whose pilot agrees to each slug in messages signed by the keys
 /// of gmind comms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -506,6 +527,15 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
         cross_mps: Option<f64>,
+        /// How the ship moves round its target while it fires, by the rules that the duel simulator flies by, as
+        /// `{"circle": {"steers_for_m": 2000}}` or `{"side_leaps": {"for_s": 0.25, "every_s": 1}}`. It flies by four looks a
+        /// second at the target on a connection of its own, gives its orders on another, and lets go of its Leap for each
+        /// slug. Such a drill fires at any speed unless `max_ship_mps` says otherwise, keeps its own distance, so takes
+        /// neither `cross_mps`, `min_range_m` nor `hop_trigger_m`, and is no spar. For each target it logs how the ship
+        /// moved as a `drill_moved` decision: the distances and speeds of its looks, how many Leaps it took and for what
+        /// share of the time, and how far the ship moved from where it began. Unset, the drill fires from where it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moves: Option<Moves>,
         /// Distance under which the drill leaps back from its target, in place of `min_range_m`. When another ship of
         /// the game that could hit the ship comes this close, the drill leaps up to its reach away to where those in
         /// view could do the least, and shoots on. When that Leap does not engage, the drill breaks off, so that the
@@ -540,7 +570,7 @@ pub enum Step {
         /// spar, when a player ship that is not a friend's comes into view, or when the ship is in sunlight. It holds
         /// fire for every other player as it does without a spar. The `weave` step is the target's side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        spar: Option<Spar>,
+        spar: Option<Box<Spar>>,
     },
     /// The target's side of a spar (see `spar` of `kite_drill`): agrees to one slug at a time from the ship of
     /// `spar.pilot` when `spar.with` asks, flies across that ship's line of sight on legs that change sides at moments
@@ -1088,7 +1118,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, offline_after?, spar?",
+        fields: "weapon?, types?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

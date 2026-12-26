@@ -5,6 +5,7 @@
 //! give one order at a time, and shoot once their turret has come round. The caller flies the ship and its slugs, and picks the
 //! [`Tactic`] at every look, so that a hunter can back off while the guns load.
 
+use crate::circle::{JUMPS_WITHIN_M, aside, rolls};
 use crate::lead::Course;
 use crate::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use std::collections::VecDeque;
@@ -20,8 +21,6 @@ const COURSE_S: f64 = 1.0;
 const AHEAD_S: [f64; 5] = [0.75, 1.5, 2.5, 3.5, TURNS_ROUND_S];
 /// A ship so near to where it wants to be corrects nothing.
 const NEAR_ENOUGH_M: f64 = 200.0;
-/// One that jumps aside corrects its distance with its jumps if it is off by less than this.
-const JUMPS_WITHIN_M: f64 = 8_000.0;
 /// A Leap goes on as long as the nose is so near the heading, 35 degrees, and starts there. A pilot whose target circles them
 /// would else turn after a heading that turns away, and never Leap.
 const LEAPS_WITHIN: f64 = 0.61;
@@ -230,8 +229,7 @@ impl Hunter {
         let mut order = HunterOrder::default();
         if jumps && !far {
             // To the side on which the nose is, and towards the distance that it is to keep.
-            let side = normalize(across(look.nose)).unwrap_or(side);
-            order.heading = towards(FRAC_PI_2 - over_m / JUMPS_WITHIN_M, side);
+            order.heading = Some(aside(line, normalize(across(look.nose)).unwrap_or(side), over_m));
             order.leap = self.jumps_until > now_s + 0.5 * LOOK_S;
         } else if far || over_m.abs() > NEAR_ENOUGH_M {
             let aside = self.way * weaves.unwrap_or(0.0);
@@ -280,12 +278,9 @@ impl Hunter {
         normalize(add(way, scale(off, by.tan()))).unwrap_or(way)
     }
 
-    /// Evenly from 0 to 1 (xorshift64*).
+    /// Evenly from 0 to 1.
     fn rolls(&mut self) -> f64 {
-        self.dice ^= self.dice >> 12;
-        self.dice ^= self.dice << 25;
-        self.dice ^= self.dice >> 27;
-        (self.dice.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        rolls(&mut self.dice)
     }
 }
 

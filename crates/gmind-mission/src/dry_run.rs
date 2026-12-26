@@ -385,6 +385,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             unarmed,
             max_ship_mps,
             cross_mps,
+            moves,
             spar,
             ..
         } => {
@@ -399,8 +400,10 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "launch_s": launch_s.unwrap_or(crate::exec::combat::LAUNCH_S),
                 "alternate_launch_s": alternate_launch_s,
                 "unarmed": *unarmed == Some(true),
-                "max_ship_mps": max_ship_mps.unwrap_or(crate::exec::combat::CRUISE_MPS),
+                // A drill that moves fires at any speed unless the step says otherwise.
+                "max_ship_mps": max_ship_mps.or(moves.is_none().then_some(crate::exec::combat::CRUISE_MPS)),
                 "cross_mps": cross_mps,
+                "moves": moves,
                 "spar_with": spar.as_ref().map(|spar| &spar.with),
             })
         }

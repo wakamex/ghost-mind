@@ -1,7 +1,9 @@
-//! A circle around another ship by short Leaps.
+//! Two ways round another ship by short Leaps: a circle, and Leaps aside now and then.
 //!
 //! [`Circle::order`] takes what one look at the two ships tells, and says where to point the nose and whether to Leap until
 //! the next one. It keeps nothing and calls nothing, so that a mission and a simulator can fly by the same rules.
+//! [`SideLeaps::order`] says the same for a ship that Leaps square to the line to the other one for a moment every second or
+//! so, and keeps only when it Leaps.
 //!
 //! The ship goes round as fast as its Leaps can hold it, and in short bursts: a course that never stays straight or even is
 //! hard to lead. Its nose turns late and slower still during a Leap, so a small circle comes out wider than the one that it
@@ -10,6 +12,7 @@
 
 use crate::flight::Flyer;
 use crate::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
+use std::f64::consts::FRAC_PI_2;
 
 /// On its way to the circle a ship would be there in so many seconds, with at most this share of its Leap's speed.
 const CLOSES_S: f64 = 2.0;
@@ -31,6 +34,11 @@ const GOES_ROUND_FROM_MPS: f64 = 100.0;
 /// to point after that, until the ship crosses the line with this share of its Leap's speed.
 const SETS_OFF_FROM: f64 = 0.35;
 const SETS_OFF_TO: f64 = 0.2;
+/// A ship that Leaps aside turns its Leaps towards the distance that it keeps by a right angle times the share of this that it is
+/// off, and once it is off by more, it Leaps straight back.
+pub(crate) const JUMPS_WITHIN_M: f64 = 8_000.0;
+/// Its orders are made for four looks a second: a Leap that would end within half of the time to the next look ends now.
+const LOOK_S: f64 = 0.25;
 
 /// The circle, and what the ship that flies it can do.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +65,24 @@ pub struct CircleLook {
     pub leaping: bool,
     /// The way to go round while the ship does not yet.
     pub side: Vec3,
+}
+
+/// A ship that Leaps square to the line to the other one for `for_s` every `every_s` or so, never quite on the beat, to the side to
+/// which its nose points, so that it seldom has to turn far and each Leap carries it on round the other ship.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideLeaps {
+    pub for_s: f64,
+    pub every_s: f64,
+    /// How far from the other ship it keeps.
+    pub keeps_m: f64,
+    pub ship: Flyer,
+    /// The charge that its Leaps draw each second, and the charge that they leave for something else.
+    pub leap_mw: f64,
+    pub keeps_mj: f64,
+    /// When the next Leap may start, and when the one under way ends.
+    next_s: f64,
+    until_s: f64,
+    dice: u64,
 }
 
 /// What to do until the next look.
@@ -118,6 +144,60 @@ impl Circle {
     }
 }
 
+impl SideLeaps {
+    /// Leaps that start as soon as the nose has come round, at the time 0. Equal seeds give equal beats.
+    pub fn new(for_s: f64, every_s: f64, keeps_m: f64, ship: Flyer, leap_mw: f64, keeps_mj: f64, seed: u64) -> Self {
+        let dice = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        Self { for_s, every_s, keeps_m, ship, leap_mw, keeps_mj, next_s: 0.0, until_s: f64::NEG_INFINITY, dice }
+    }
+
+    /// What the ship that `look` shows does until the next look, `time_s` being when its order counts. A Leap starts once the
+    /// nose is within 10 degrees of the heading with the charge for the whole of it.
+    pub fn order(&mut self, time_s: f64, look: &CircleLook) -> CircleOrder {
+        let distance_m = norm(look.to_target).max(1.0);
+        let line = normalize(look.to_target).unwrap_or([1.0, 0.0, 0.0]);
+        let across = |way: Vec3| sub(way, scale(line, dot(way, line)));
+        let way = normalize(across(look.nose))
+            .or_else(|| normalize(across(look.side)))
+            .or_else(|| normalize(cross(line, [0.0, 0.0, 1.0])))
+            .unwrap_or([0.0, 1.0, 0.0]);
+        // How much farther than it keeps it would come to rest from the other ship, both coasting from now.
+        let moves = sub(look.velocity, look.target_velocity);
+        let over_m = distance_m - dot(moves, line) * self.ship.tau_s - self.keeps_m;
+        let charged = |seconds: f64| look.charge_mj - self.keeps_mj >= self.leap_mw * seconds;
+        let (heading, leap) = if over_m.abs() > JUMPS_WITHIN_M {
+            let heading = if over_m > 0.0 { line } else { scale(line, -1.0) };
+            let within = if look.leaping { LEAPS_ON_WITHIN } else { LEAPS_WITHIN };
+            (heading, charged(GOES_ON_WITH_S) && dot(heading, look.nose) > within.cos())
+        } else {
+            let heading = aside(line, way, over_m);
+            let comes = time_s >= self.next_s && time_s >= self.until_s;
+            if comes && dot(heading, look.nose) > LEAPS_WITHIN.cos() && charged(self.for_s) {
+                self.until_s = time_s + self.for_s;
+                self.next_s = time_s + self.every_s * (0.75 + 0.5 * rolls(&mut self.dice));
+            }
+            (heading, self.until_s > time_s + 0.5 * LOOK_S)
+        };
+        // The heading turns with the line between the ships.
+        CircleOrder { heading, turns: scale(cross(across(moves), line), 1.0 / distance_m), leap }
+    }
+}
+
+/// The way square to `line` towards `side`, turned towards the line by a right angle times the share of [`JUMPS_WITHIN_M`] by
+/// which a ship that Leaps that way would come to rest `over_m` too far from the other one, or away from it where too near.
+pub(crate) fn aside(line: Vec3, side: Vec3, over_m: f64) -> Vec3 {
+    let angle = FRAC_PI_2 - over_m / JUMPS_WITHIN_M;
+    add(scale(line, angle.cos()), scale(side, angle.sin()))
+}
+
+/// Evenly from 0 to 1 (xorshift64*).
+pub(crate) fn rolls(dice: &mut u64) -> f64 {
+    *dice ^= *dice >> 12;
+    *dice ^= *dice << 25;
+    *dice ^= *dice >> 27;
+    (dice.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,7 +225,16 @@ mod tests {
     /// Gives the least and the greatest distance and turn of the line in degrees a second after the first 20 s, the share of the
     /// time that the ship Leaps, and after how many seconds it first crosses the line at 1 km/s.
     fn fly(circle: &Circle, at: Vec3, target: impl Fn(f64) -> Vec3) -> ([f64; 2], [f64; 2], f64, f64) {
-        let ship = circle.ship;
+        flies(circle.ship, at, target, |_, look| circle.order(look))
+    }
+
+    /// The same for the ship `ship` by any `order`, which takes the time when the order counts as well.
+    fn flies(
+        ship: Flyer,
+        at: Vec3,
+        target: impl Fn(f64) -> Vec3,
+        mut order: impl FnMut(f64, &CircleLook) -> CircleOrder,
+    ) -> ([f64; 2], [f64; 2], f64, f64) {
         let mut moving = Moving { at, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], turns: [0.0; 2] };
         let (mut held, mut target_at) = (Held { engines: true, ..Held::default() }, [0.0; 3]);
         let (mut distances, mut turns, mut leapt) = ([f64::INFINITY, 0.0], [f64::INFINITY, 0.0], 0);
@@ -155,8 +244,9 @@ mod tests {
             let then = ship.flies(&moving, &held, COUNTS_AFTER_S);
             let to_target = sub(add(target_at, scale(target_velocity, COUNTS_AFTER_S)), then.at);
             let (velocity, nose, leaping) = (then.velocity, then.nose, held.leap);
+            let look_s = LOOK_S * f64::from(look) + COUNTS_AFTER_S;
             let order =
-                circle.order(&CircleLook { to_target, velocity, target_velocity, nose, leaping, side: [0.0, 0.0, 1.0], ..LOOK });
+                order(look_s, &CircleLook { to_target, velocity, target_velocity, nose, leaping, side: [0.0, 0.0, 1.0], ..LOOK });
             held.keys = ship.keys(&then, order.heading, order.turns, order.leap, LOOK_S);
             held.leap = order.leap;
             moving = ship.flies(&then, &held, LOOK_S - COUNTS_AFTER_S);
@@ -224,6 +314,48 @@ mod tests {
         let coasts = CircleLook { to_target: [4_000.0, 0.0, 0.0], velocity: [1_593.0, 2_408.0, 0.0], ..LOOK };
         let nose = CIRCLE.order(&coasts).heading;
         assert!(!CIRCLE.order(&CircleLook { nose, ..coasts }).leap);
+    }
+
+    #[test]
+    fn a_ship_that_leaps_aside_holds_its_distance_and_goes_round() {
+        // From 3 km it flies out to where its Leaps hold it.
+        for (keeps_m, least_m, most_m) in [(3_000.0, 5_500.0, 8_000.0), (10_000.0, 10_000.0, 13_500.0), (40_000.0, 40_000.0, 42_000.0)] {
+            for target_velocity in [[0.0; 3], [0.0, 60.0, 0.0]] {
+                let mut side = SideLeaps::new(0.25, 1.0, keeps_m, SHIP, 2.0, 0.0, 1);
+                let at = [-keeps_m, 0.0, 0.0];
+                let (distances, turns, leapt, _) = flies(SHIP, at, |_| target_velocity, |time_s, look| side.order(time_s, look));
+                let flown = format!("{keeps_m} m, {target_velocity:?}: {distances:.0?} m, {turns:.1?} degrees a second, {leapt:.2}");
+                assert!(distances[0] > least_m && distances[1] < most_m, "{flown}");
+                assert!(turns[0] > 1.5 && (0.15..0.35).contains(&leapt), "{flown}");
+            }
+        }
+    }
+
+    #[test]
+    fn side_leaps_come_about_every_second_never_quite_on_the_beat_and_need_their_charge() {
+        // The nose points square to the line, where the Leaps go.
+        let aside = CircleLook { to_target: [10_000.0, 0.0, 0.0], velocity: [0.0; 3], nose: [0.0, 1.0, 0.0], ..LOOK };
+        let starts = |for_s: f64, charge_mj: f64| {
+            let mut side = SideLeaps::new(for_s, 1.0, 10_000.0, SHIP, 2.0, 5.0, 7);
+            let leaps: Vec<bool> =
+                (0..200).map(|look| side.order(LOOK_S * f64::from(look), &CircleLook { charge_mj, ..aside }).leap).collect();
+            let began: Vec<usize> = (0..leaps.len()).filter(|&look| leaps[look] && (look == 0 || !leaps[look - 1])).collect();
+            let lasts = leaps.iter().filter(|leap| **leap).count() as f64 / began.len().max(1) as f64;
+            (began, lasts)
+        };
+        let (began, lasts) = starts(0.25, 10.0);
+        let gaps: Vec<usize> = began.windows(2).map(|two| two[1] - two[0]).collect();
+        assert!(gaps.iter().all(|gap| (3..=6).contains(gap)) && gaps.iter().any(|gap| *gap != gaps[0]), "{gaps:?}");
+        assert_eq!((began[0], lasts), (0, 1.0));
+        assert_eq!(starts(0.5, 10.0).1, 2.0);
+        // It keeps 5 MJ and a Leap of half a second draws 1.
+        assert!(starts(0.5, 5.9).0.is_empty() && !starts(0.5, 6.1).0.is_empty());
+        // One 9 km too far Leaps straight back, once its nose is there.
+        let mut side = SideLeaps::new(0.25, 1.0, 10_000.0, SHIP, 2.0, 0.0, 7);
+        let far = CircleLook { to_target: [19_000.0, 0.0, 0.0], velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], ..LOOK };
+        let order = side.order(0.0, &far);
+        assert!(order.leap && order.heading == [1.0, 0.0, 0.0], "{order:?}");
+        assert!(!side.order(0.0, &CircleLook { nose: [0.0, 1.0, 0.0], ..far }).leap);
     }
 
     #[test]

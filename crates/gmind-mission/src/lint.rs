@@ -5,7 +5,7 @@
 //! shaded endings.
 
 use crate::mission::{Mission, check_mission_permissions};
-use crate::step::{MissionStep, Step};
+use crate::step::{MissionStep, Moves, Step};
 use anyhow::{Result, ensure};
 use gmind_client::WALLET_COMMANDS;
 use serde::Serialize;
@@ -427,7 +427,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::KiteDrill { target_ball_id, cross_mps, max_ship_mps, spar, .. } => {
+            Step::KiteDrill { target_ball_id, cross_mps, max_ship_mps, spar, moves, min_range_m, hop_trigger_m, .. } => {
                 if target_ball_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
@@ -447,6 +447,23 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 };
                 if let Some(message) = why {
                     diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_cross".into(), message });
+                }
+                let keeps_distance = |name: &str| format!("a drill that moves keeps its own distance, so takes no {name}");
+                let why = match moves {
+                    Some(_) if spar.is_some() => Some("a spar does not move by these rules yet".into()),
+                    Some(_) if cross_mps.is_some() => Some(keeps_distance("cross_mps")),
+                    Some(_) if min_range_m.is_some() => Some(keeps_distance("min_range_m")),
+                    Some(_) if hop_trigger_m.is_some() => Some(keeps_distance("hop_trigger_m")),
+                    Some(Moves::Circle { steers_for_m }) if *steers_for_m <= 0.0 => {
+                        Some(format!("a circle of {steers_for_m} m is none"))
+                    }
+                    Some(Moves::SideLeaps { for_s, every_s }) if *for_s <= 0.0 || *for_s >= *every_s => {
+                        Some(format!("a Leap of {for_s} s every {every_s} s is no Leap now and then"))
+                    }
+                    _ => None,
+                };
+                if let Some(message) = why {
+                    diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_moves".into(), message });
                 }
             }
             Step::Call {
@@ -647,6 +664,31 @@ mod tests {
             let report = lint_str(&format!(r#"[{{"do": "kite_drill", {fields}}}]"#), LintOptions { strict: true });
             let found = report.diagnostics.iter().filter(|found| found.code == "kite_drill_cross").count();
             assert_eq!((found, report.error_count()), (errors, errors), "{fields}");
+        }
+    }
+
+    #[test]
+    fn a_drill_that_moves_keeps_its_own_distance_and_is_no_spar() {
+        let spar = r#", "spar": {"with": "peer", "pilot": "Pilot", "min_hull": 0.5, "max_slug_damage": 400}"#;
+        let (circle, side) = (r#""moves": {"circle": {"steers_for_m": 2000}}"#, r#""moves": {"side_leaps": {"for_s": 0.25, "every_s": 1}}"#);
+        for (fields, errors) in [
+            (circle.to_owned(), 0),
+            (side.to_owned(), 0),
+            (format!("{circle}, \"max_ship_mps\": 3000"), 0),
+            (format!("{circle}, \"cross_mps\": 1250, \"max_ship_mps\": 1500"), 1),
+            (format!("{side}, \"min_range_m\": 5000"), 1),
+            (format!("{side}, \"hop_trigger_m\": 5000"), 1),
+            (format!("{circle}{spar}"), 1),
+            (r#""moves": {"circle": {"steers_for_m": 0}}"#.to_owned(), 1),
+            (r#""moves": {"side_leaps": {"for_s": 1, "every_s": 1}}"#.to_owned(), 1),
+        ] {
+            let report = lint_str(&format!(r#"[{{"do": "kite_drill", {fields}}}]"#), LintOptions { strict: true });
+            let found = report.diagnostics.iter().filter(|found| found.code == "kite_drill_moves").count();
+            assert_eq!((found, report.error_count()), (errors, errors), "{fields}");
+        }
+        // Each way of moving takes its own numbers and no others, which the mission's parse holds to.
+        for fields in [r#""moves": {"circle": {"for_s": 1}}"#, r#""moves": {"weave": {}}"#, r#""moves": "circle""#] {
+            assert!(serde_json::from_str::<MissionStep>(&format!(r#"{{"do": "kite_drill", {fields}}}"#)).is_err(), "{fields}");
         }
     }
 

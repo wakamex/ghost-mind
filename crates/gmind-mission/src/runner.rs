@@ -828,6 +828,7 @@ pub(crate) async fn execute_step(
             unarmed,
             max_ship_mps,
             cross_mps,
+            moves,
             hop_trigger_m,
             min_range_m,
             max_range_m,
@@ -866,8 +867,9 @@ pub(crate) async fn execute_step(
                 launch_s: launch_s.unwrap_or(combat::LAUNCH_S),
                 alternate_launch_s: *alternate_launch_s,
                 unarmed: *unarmed == Some(true),
-                max_ship_mps: max_ship_mps.unwrap_or(combat::CRUISE_MPS),
+                max_ship_mps: max_ship_mps.unwrap_or(if moves.is_some() { f64::INFINITY } else { combat::CRUISE_MPS }),
                 cross_mps: *cross_mps,
+                moves: *moves,
                 offline_after: *offline_after,
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,
