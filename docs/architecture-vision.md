@@ -36,12 +36,12 @@ Common verification bar for every stage: full workspace tests, 3-OS clippy (-D w
 
 Stage 1: Transport soundness, async hot-path hygiene, and durable persistence (rebase arch/m1-transport-hygiene 4c26eac onto settled main).
 - Owner: gmindreview prepares the rebased branch in a separate worktree; gmind reviews and lands on main once all gates pass.
-- Scope: take-and-restore transport drop safety in Client::exchange; shared Arc<Mutex<Kept>> across Client::beside(); async WaypointDetourHook::query using tokio::process::Command with kill_on_drop(true), timeout, and quote-aware argument parsing; explicit curl connect/max timeouts in update.rs; deletion of unused MissionCheckpoint; moving guard.rs globals into per-session state; one shared Windows-safe atomic_write_file helper with logged errors; and AtomicU64 dropped-record telemetry in LogSink.
+- Scope: take-and-restore transport drop safety in Client::exchange; shared Arc<Mutex<Kept>> across Client::beside(); async WaypointDetourHook::query using tokio::process::Command with kill_on_drop(true), timeout, and quote-aware argument parsing; explicit curl connect/max timeouts in update.rs; deletion of unused MissionCheckpoint; moving guard.rs globals into per-session state; removing EventSignals::leap_refused by returning LeapLook { ongoing, refused } directly; one shared Windows-safe atomic_write_file helper with logged errors; and AtomicU64 dropped-record telemetry in LogSink.
 - Stage-specific gate: unit tests for mid-exchange future drop, shared Kept across beside(), async detour timeout child cleanup, and isolated parallel escape tests.
 
-Stage 2: Declarative Step::spec() table and bundled-mission glob inside gmind-mission (no new crate).
+Stage 2: Declarative Step::spec() table, bundled-mission glob, and CLI update.rs relocation (no new crate).
 - Owner: gmindreview prepares on top of Stage 1; gmind reviews and lands on main.
-- Scope: add Step::spec(&self) -> StepSpec in crates/gmind-mission/src/step.rs carrying kind, action (preserving c2ad448's "attack_player" distinction for pilot drills), required scopes, co-pilot Rights (including Right::AttackPlayer and Right::Shield), resource slot, background eligibility, repeatability, indoors, and goes_far; drive mission.rs, lint.rs, stack.rs, plan.rs, dry_run.rs, and arbiter.rs from that single table with an exhaustive unit test tied to STEP_DOCS and mission_json_schema(). Replace hardcoded 8-file bundled mission lists in .github/workflows/validation.yml and crates/gmind/tests/cli_smoke.rs with directory globbing asserting a non-empty count.
+- Scope: add Step::spec(&self) -> StepSpec in crates/gmind-mission/src/step.rs carrying kind, action (preserving c2ad448's "attack_player" distinction for pilot drills), required scopes, co-pilot Rights (including Right::AttackPlayer and Right::Shield), resource slot, background eligibility, repeatability, indoors, and goes_far; drive mission.rs, lint.rs, stack.rs, plan.rs, dry_run.rs, and arbiter.rs from that single table with an exhaustive unit test tied to STEP_DOCS and mission_json_schema(). Replace hardcoded 8-file bundled mission lists in .github/workflows/validation.yml and crates/gmind/tests/cli_smoke.rs with directory globbing asserting a non-empty count. Move crates/gmind-mission/src/update.rs into crates/gmind/src/update.rs so CLI self-update lives in the binary crate.
 - Stage-specific gate: cargo check -p gmind --no-default-features.
 
 Stage 3: Unified safety and runtime allow.scopes gate at the GhostClient boundary (rebase arch/m2-safety-scope-gate fd038b0 onto Stage 2).
@@ -53,9 +53,9 @@ Stage 3: Unified safety and runtime allow.scopes gate at the GhostClient boundar
   3. Add explicit unit tests verifying both shieldstep fixes plus pilotdrill (spars_with/without_targets) and oneship (unarmed named-ship target) compatibility.
 - Stage-specific gate: expanded cut-at-k suite, runtime scope rejection tests (including shield down without ship scope and wallet RPC refusal), and architecture test asserting exec/ outside escape/gate has zero evaluate_inflight or combat_signal calls.
 
-Stage 4: Timed mechanical splits of the hottest monoliths at a quiet boundary.
+Stage 4: Timed mechanical splits of the largest monoliths at a quiet boundary.
 - Owner: coordinated between gmindreview, gmind, and firecontrol only when no combat or session/tests branch is open.
-- Scope: pure zero-behavior-change splits of crates/gmind-mission/src/exec/combat.rs (6,679 lines) into combat/{ballistics,track,drill,defend,helm,spar}.rs (folding in replacing Eyes tokio::time::sleep(QUICK) with Notify while combat.rs is open) and crates/gmind-mission/src/session/tests.rs (7,889 lines) into domain submodules, plus optionally crates/gmind/src/main.rs (4,958 lines) into cmd/ submodules. Optionally fold removing EventSignals::leap_refused (returning LeapLook { ongoing, refused } directly) only when session.rs is already open.
+- Scope: pure zero-behavior-change splits of crates/gmind-mission/src/exec/combat.rs (6,679 lines) into combat/{ballistics,track,drill,defend,helm,spar}.rs (folding in replacing Eyes tokio::time::sleep(QUICK) with Notify while combat.rs is open), crates/gmind-mission/src/session/tests.rs (7,889 lines) into domain submodules, crates/gmind/src/main.rs (4,958 lines) into cmd/ submodules, crates/gmind-mission/src/daemon.rs (3,633 lines) into signals/shadow/swap/control submodules, and crates/ghost-world/src/safety_filter.rs (5,856 lines) into safety_filter/{mod,corridor,rollout,backup,chain}.rs.
 - Stage-specific gate: all existing tests pass without weakening assertions.
 
 ### Explicit cut and deferral list
@@ -63,12 +63,10 @@ Stage 4: Timed mechanical splits of the hottest monoliths at a quiet boundary.
 | Cut or deferred item | Why it is cut now | Concrete trigger to revisit |
 |---|---|---|
 | Extract crates/gmind-spec (6th crate) | High import/branch churn and forces a duplicate SavedDaemonState serde projection for SavedWork while gmind-comms incremental builds are already fast. | A second independent binary requires offline mission parsing without gmind-mission, or gmind-comms incremental builds become a measured bottleneck. |
-| Move update.rs from gmind-mission to gmind | Removes zero dependencies from gmind-mission because pack.rs uses zip and mission.rs/signature.rs use sha2. | pack.rs, mission.rs, and signature.rs drop zip/sha2 or binary layout changes. |
 | Move duel.rs, group_fire.rs, and raid.rs to ghost-world (f714fe0) | Pure 3,000-line file churn without consolidating crates/ghost-world/src/safety_filter.rs Contact 3 fallback. | Ready to delete the duplicate Contact 3 path inside safety_filter.rs in the same change and verify zero regressions against recorded wire/psf_snapshot logs. |
 | Rewrite EscapeMode booleans into EscapeCause/EscapePhase | Even f714fe0 needed LeapingOn { fled: bool }; changes every EscapeMode reader right after breakoff, pilotdrill, vain, and shieldstep without an observed state bug. | A real invalid-state-combination bug occurs in EscapeMode. |
 | Unify decision_replay.rs and wire_replay.rs NDJSON readers | Zero observed divergence bug today. | A schema change breaks one replay reader while passing the other. |
 | Rewrite MachineWork (267 lines) into MachineLane and split RunOptions into RunConfig + StepContext | machines.rs is 267 lines and delegates cleanly; RunOptions split touches every executor without an observed bug. | A live concurrency bug in MachineWork or a real ownership bug caused by RunOptions mutability. |
-| Split safety_filter.rs and daemon.rs | Neither is causing daily parallel merge collisions like combat.rs and session/tests.rs. | Active parallel work starts colliding regularly in either file. |
 
 ### Coordination and cleanup rules
 
