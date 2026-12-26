@@ -3,7 +3,8 @@
 use crate::connect_authenticated;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
-use std::future::pending;
+use std::future::{pending, poll_fn};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -17,7 +18,7 @@ pub async fn draw_for_a_while(
     command: &[String],
 ) -> Result<()> {
     // From here on a stop ends only the wait below.
-    let stopped = tokio::spawn(stopped());
+    let stopped = stopped();
     let (instance, mut client) = connect_authenticated(program, character, pid).await?;
     let was_off = client.call("get_render_off", json!({})).await?["render_off"] == true;
     // The standard output is left to the command.
@@ -32,7 +33,7 @@ pub async fn draw_for_a_while(
     }
     let ended = tokio::select! {
         ended = run(command) => ended,
-        _ = stopped => Ok(()),
+        () = stopped => Ok(()),
         () = tokio::time::sleep(longest) => match command {
             [] => Ok(()),
             _ => Err(anyhow!("{} did not end within {} s", command.join(" "), longest.as_secs())),
@@ -59,17 +60,18 @@ async fn run(command: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Ends when somebody stops gmind, with Ctrl+C or as another program does it.
-async fn stopped() {
+/// Ends when somebody stops gmind, with Ctrl+C or as another program does it. A stop does nothing else from the call on,
+/// also before anybody waits for this.
+fn stopped() -> impl Future<Output = ()> {
     #[cfg(unix)]
-    {
+    let mut stops = {
         use tokio::signal::unix::{SignalKind, signal};
-        let Ok(mut terminated) = signal(SignalKind::terminate()) else { return pending().await };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminated.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+        [SignalKind::interrupt(), SignalKind::terminate()].map(|kind| signal(kind).ok())
+    };
+    #[cfg(windows)]
+    let mut stops = [tokio::signal::windows::ctrl_c().ok()];
+    poll_fn(move |cx| match stops.iter_mut().flatten().any(|stop| stop.poll_recv(cx).is_ready()) {
+        true => Poll::Ready(()),
+        false => Poll::Pending,
+    })
 }

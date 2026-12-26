@@ -17,6 +17,10 @@ fn gmind_bin() -> &'static str {
     env!("CARGO_BIN_EXE_gmind")
 }
 
+/// The game renews its sign of life every 2 s, and gmind takes one older than 30 s for that of a game that has ended. The
+/// games of these tests give theirs once, for as long as a test can last.
+const NEVER_STALE_S: f64 = 3_600.0;
+
 fn registry_path_under(home: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -157,7 +161,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
         "pid": std::process::id(),
         "socket_path": sock_path.to_str().unwrap(),
         "started_at": now - 5.0,
-        "heartbeat": now,
+        "heartbeat": now + NEVER_STALE_S,
         "character_id": 1001,
         "character_name": "MacPilot",
         "solar_system_id": 30000001
@@ -787,7 +791,7 @@ impl FakeGame {
             "pid": std::process::id(),
             "socket_path": sock_path,
             "started_at": now,
-            "heartbeat": now,
+            "heartbeat": now + NEVER_STALE_S,
             "character_id": 1001,
             "character_name": "MacPilot",
             "solar_system_id": 30000001
