@@ -13,6 +13,7 @@ use crate::group_fire::{self, Arms, Company, Exposure, Stronger};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::raid::{self, Raid, Target};
 use crate::resolve::{add, norm, normalize, object_ball_id, parse_vec3, place_told, scale, shades_behind, sub};
+use crate::sightings::Sightings;
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::leap::LeapShipParams;
@@ -87,6 +88,8 @@ pub struct SafetyLimits {
     pub parked_ok_limit: Option<usize>,
     /// What other players shoot with, mirrored from `LocalOverlay::arms`.
     pub arms: Arc<Arms>,
+    /// What other observers tell of the ships around, which completes what the game lists.
+    pub sightings: Option<Arc<Sightings>>,
     /// The pilot's own odds against other players and their ships, by which `when_attacked = "defend"` in the overlay
     /// fights back, and the ship leaves [stronger ones](Stronger) on sight.
     pub duel_policy: Option<Arc<DuelPolicy>>,
@@ -147,6 +150,7 @@ impl Default for SafetyLimits {
             parked_ok: false,
             parked_ok_limit: None,
             arms: Arc::default(),
+            sightings: None,
             duel_policy: None,
             leave_on_sight_above: 0.10,
             avoid_pilots: Vec::new(),
@@ -1914,6 +1918,9 @@ async fn see_surroundings(
         limits
     };
     recall(client, &mut ships);
+    if let Some(sightings) = &limits.sightings {
+        sightings.complete(client, &ship, &mut ships);
+    }
     // The ship that a drill broke off from, raider or player, counts as locking ours on every list that comes of this one.
     let left = limits.breaks_off_from.as_deref().filter(|id| !id.is_empty());
     let is_left = |entry: &Value| left.is_some() && object_ball_id(entry).as_deref() == left;

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How often to look whether the log has grown.
@@ -446,25 +446,26 @@ fn written_ms(line: &str) -> Option<u64> {
 }
 
 /// The whole lines of a log that grows, and that a new one replaces every day.
-pub struct LogLines<'a> {
-    path: &'a Path,
+#[derive(Debug)]
+pub struct LogLines {
+    path: PathBuf,
     read_to: u64,
     open: Option<BufReader<File>>,
 }
 
-impl<'a> LogLines<'a> {
-    pub fn new(path: &'a Path) -> Self {
-        Self { path, read_to: 0, open: None }
+impl LogLines {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), read_to: 0, open: None }
     }
 
     /// Only those that are written from now on.
-    pub fn from_now_on(path: &'a Path) -> Self {
+    pub fn from_now_on(path: &Path) -> Self {
         Self { read_to: std::fs::metadata(path).map_or(0, |log| log.len()), ..Self::new(path) }
     }
 
     fn reader(&mut self) -> std::io::Result<&mut BufReader<File>> {
         if self.open.is_none() {
-            let mut log = File::open(self.path)?;
+            let mut log = File::open(&self.path)?;
             if log.metadata()?.len() < self.read_to {
                 self.read_to = 0;
             }
@@ -475,7 +476,7 @@ impl<'a> LogLines<'a> {
     }
 }
 
-impl Iterator for LogLines<'_> {
+impl Iterator for LogLines {
     type Item = String;
 
     /// The next line, or `None` when there is none for now.
@@ -899,7 +900,7 @@ mod tests {
         };
         let _ = std::fs::remove_file(&path);
         append("one\ntwo\nthr");
-        let mut log = LogLines { path: &path, read_to: 0, open: None };
+        let mut log = LogLines::new(&path);
         let mut read = || std::iter::from_fn(|| log.next()).collect::<Vec<_>>().concat();
         assert_eq!(read(), "one\ntwo\n");
         assert_eq!(read(), "");

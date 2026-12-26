@@ -13,6 +13,7 @@ use gmind_client::{
     default_token_dir, goes_beside_flight, instances, lease_file, load_token, registry_dir, save_token, scan_registry,
     select_instance,
 };
+use gmind_mission::sightings::Sightings;
 use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
@@ -1210,6 +1211,10 @@ enum DaemonCommand {
         /// Timeout in milliseconds for each `--detour-hook` query (default 1500 ms).
         #[arg(long = "detour-hook-timeout-ms", default_value_t = 1500)]
         detour_hook_timeout_ms: u64,
+        /// A file in which another observer, such as a friend's ship, tells of the ships around (repeatable). Who comes
+        /// after the ship or shoots at it then counts as an attacker before the game tells of it.
+        #[arg(long = "sightings", value_name = "FILE")]
+        sightings: Vec<PathBuf>,
         /// Stop the client from drawing the game world, once each time it has started, which saves one or two processor
         /// cores where only programs play. Needs the `ui` scope; a refusal is only logged.
         #[arg(long = "render-off")]
@@ -1691,6 +1696,7 @@ async fn rt_dispatch(
                     hooks,
                     detour_hook,
                     detour_hook_timeout_ms,
+                    sightings,
                     render_off,
                     deadman_timeout_s,
                     fallback_cmd,
@@ -1714,6 +1720,7 @@ async fn rt_dispatch(
                 &hooks,
                 detour_hook.as_deref(),
                 detour_hook_timeout_ms,
+                &sightings,
                 render_off,
                 deadman_timeout_s,
                 fallback_cmd.as_deref(),
@@ -4818,6 +4825,7 @@ async fn cmd_daemon_run(
     hook_specs: &[String],
     detour_hook_spec: Option<&str>,
     detour_hook_timeout_ms: u64,
+    sightings: &[PathBuf],
     render_off: bool,
     deadman_timeout_s: u64,
     fallback_cmd: Option<&str>,
@@ -4871,6 +4879,7 @@ async fn cmd_daemon_run(
         clear_control_file(&cfg.control_file);
     }
 
+    let sightings = Sightings::of(sightings);
     let connect = async || connect_authenticated(program, character, pid).await;
     let mut reconnect = ReconnectState::default();
     loop {
@@ -4905,6 +4914,7 @@ async fn cmd_daemon_run(
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;
+                options.limits.sightings = sightings.clone();
                 let (signals, heartbeat) = (Arc::clone(&flown.signals), Arc::clone(&flown.heartbeat));
                 let session = run_arbiter_daemon_session(
                     &mut flown.client,

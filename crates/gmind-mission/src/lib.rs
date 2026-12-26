@@ -29,6 +29,7 @@ pub mod resolve;
 pub mod runner;
 pub mod safety;
 mod session;
+pub mod sightings;
 pub mod signature;
 pub mod stack;
 pub mod step;
