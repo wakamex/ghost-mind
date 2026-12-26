@@ -548,10 +548,17 @@ pub struct CastStatus {
 impl CastStatus {
     /// Whether a committed cast is charging or flying. The game drops the plot when it commits a cast,
     /// so a phase beside a plot is left over from an earlier cast. It normally reads `landing`, but it
-    /// stays at `formation` when the client loses the server during that cast.
+    /// stays at `formation` when the client loses the server during that cast, and at `stopped` when its charge
+    /// was broken off.
     pub fn under_way(&self) -> bool {
         let phase = self.phase_name.as_deref().unwrap_or("");
         self.charging || (!self.plotted && matches!(phase, "charge" | "formation" | "transit"))
+    }
+
+    /// Whether the last charge was broken off. The game says so until the next cast charges, so it tells nothing of
+    /// a cast that has not charged yet.
+    pub fn was_stopped(&self) -> bool {
+        !self.charging && self.phase_name.as_deref() == Some("stopped")
     }
 
     /// Whether a Locus, or the Speculum of a gate, caught the last cast.
@@ -692,7 +699,7 @@ pub enum CastProgress {
     WaitTransit,
     /// Cast landed (`phase = landing, left_s = 0` or `arrival` updated).
     Landed { outcome: String },
-    /// Cast charge was aborted/stopped by the server.
+    /// The last charge was [broken off](CastStatus::was_stopped), and there is no newer plot.
     Stopped,
 }
 
@@ -704,11 +711,11 @@ pub fn next_cast_action(
     prior_arrival_outcome: Option<&str>,
 ) -> CastProgress {
     let phase = status.phase_name.as_deref().unwrap_or("");
-    if phase == "stopped" {
-        return CastProgress::Stopped;
-    }
     if status.under_way() {
         return CastProgress::WaitTransit;
+    }
+    if status.was_stopped() && !status.plotted {
+        return CastProgress::Stopped;
     }
     if phase == "landing" && status.phase_left_s.unwrap_or(1.0) <= 0.0 && !status.plotted {
         let out = status
@@ -1066,13 +1073,16 @@ mod tests {
             next_cast_action(&parse_cast_status(&status).unwrap(), false, None)
         };
         let plot = |aligned: bool| json!({"aligned": aligned, "circle_rad": 0.2, "off_rad": 0.0});
-        for phase in ["charge", "formation", "transit", "landing"] {
+        for phase in ["charge", "formation", "transit", "landing", "stopped"] {
             assert_eq!(action(false, phase, 0.0, plot(true)), CastProgress::ReadyToCommit, "{phase}");
             assert_eq!(action(false, phase, 0.0, plot(false)), CastProgress::WaitAlign, "{phase}");
         }
-        for (charging, phase) in [(true, "charge"), (true, "formation"), (true, "transit"), (false, "transit")] {
+        // Without a plot it is that of this cast, but it can come later than the word that the ship charges.
+        let under_way = [(true, "charge"), (true, "formation"), (true, "transit"), (false, "transit"), (true, "stopped")];
+        for (charging, phase) in under_way {
             assert_eq!(action(charging, phase, 2.0, Value::Null), CastProgress::WaitTransit, "{phase}");
         }
+        assert_eq!(action(false, "stopped", 0.0, Value::Null), CastProgress::Stopped);
     }
 
     #[test]

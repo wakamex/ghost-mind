@@ -514,7 +514,7 @@ async fn comes_down(
         // The game refuses this while it loads the next system.
         let status = client.call("get_cast_status", json!({})).await.unwrap_or_default();
         if let Some(cast) = parse_cast_status(&status) {
-            if charged && !cast.charging && cast.phase_name.as_deref() == Some("stopped") {
+            if charged && cast.was_stopped() {
                 bail!("laid cast to {label} failed: the game stopped the charge");
             }
             charged |= cast.charging;

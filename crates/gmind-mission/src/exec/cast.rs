@@ -973,7 +973,6 @@ async fn align_cast_plot(
         }
         waited_for = awaited(&parsed);
         match next_cast_action(&parsed, false, None) {
-            CastProgress::Stopped => bail!("cast aborted while aligning for {label}"),
             CastProgress::ReadyToCommit => {
                 let way = parse_vec3(&st["plot"]["direction"]);
                 match why_not_now(client, args, &st, way, label, options).await {
@@ -991,7 +990,8 @@ async fn align_cast_plot(
                     }
                 }
             }
-            CastProgress::NeedPlot => {
+            // (without a plot, `Stopped` is what is left of an earlier cast)
+            CastProgress::NeedPlot | CastProgress::Stopped => {
                 if !replotted {
                     replotted = true;
                     let _ = client.call("cast_plot", args.clone()).await;
@@ -1198,8 +1198,11 @@ async fn commit_and_land_cast(
             .and_then(|a| a.get("outcome"))
             .and_then(Value::as_str);
 
-        let is_told = match next_cast_action(&parsed, commit_pending, prior_outcome) {
-            CastProgress::Stopped => bail!("cast charge stopped before landing for {label}"),
+        let progress = next_cast_action(&parsed, commit_pending, prior_outcome);
+        if progress == CastProgress::Stopped || saw_active_charge && parsed.was_stopped() {
+            bail!("cast charge stopped before landing for {label}");
+        }
+        let is_told = match progress {
             CastProgress::WaitTransit if parsed.under_way() => {
                 saw_active_charge = true;
                 cleared_without_arrival_polls = 0;
@@ -2183,19 +2186,20 @@ mod tests {
         );
         client.set_default("cast_plot", json!({"aligning": true}));
         client.set_default("cast_commit", json!({"pending": true}));
-        // Real live Stillness get_cast_status sequence (no top-level "plotted" or "aligned" keys):
-        client.push_reply(
-            "get_cast_status",
-            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": false, "off_rad": 1.12}}),
-        );
-        client.push_reply(
-            "get_cast_status",
-            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "off_rad": 5.7e-6}}),
-        );
-        client.push_reply(
-            "get_cast_status",
-            json!({"arrival": null, "charging": true, "phase": {"name": "charge", "left_s": 10.0}, "plot": {"aligned": true}}),
-        );
+        // As the game answers after a cast whose charge was broken off. Its phase and the arrival of the one before stay
+        // until the next cast charges, and so does the plot when the game answers the commit with `pending`.
+        let left = json!({"name": "stopped", "left_s": 0.0, "within_system": true});
+        for (phase, charging, plot) in [
+            (left.clone(), false, json!({"aligned": false, "off_rad": 1.12})),
+            (left.clone(), false, json!({"aligned": true, "off_rad": 5.7e-6})),
+            (left.clone(), false, json!({"aligned": true, "off_rad": 5.7e-6})),
+            (left, true, Value::Null),
+            (json!({"name": "charge", "left_s": 10.0}), true, Value::Null),
+        ] {
+            let last = json!({"outcome": "arrived"});
+            let status = json!({"arrival": last, "charging": charging, "phase": phase, "plot": plot});
+            client.push_reply("get_cast_status", status);
+        }
         client.set_default(
             "get_cast_status",
             json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
@@ -2205,16 +2209,10 @@ mod tests {
             r#"[{"do": "cast", "point": [1000000000.0, 0.0, 0.0], "refuel": true}]"#,
         )
         .unwrap();
-        let report = run_mission(
-            &mut client,
-            &steps,
-            &RunOptions {
-                poll_interval: Duration::ZERO,
-                ..RunOptions::default()
-            },
-        )
-        .await
-        .expect("cast must commit on nested plot.aligned and land cleanly");
+        let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let report = run_mission(&mut client, &steps, &options)
+            .await
+            .expect("cast must commit on nested plot.aligned and land cleanly");
         assert_eq!(report.steps[0].status, "ok");
         assert_eq!(
             client
@@ -2225,12 +2223,42 @@ mod tests {
             1,
             "must commit exactly once even when commit returns pending: true"
         );
+
+        // A charge that is broken off ends the cast, whatever the game then tells of a plot.
+        for plot in [Value::Null, json!({"aligned": true})] {
+            let told = |charging: bool, phase: &str, plot: &Value| {
+                let phase = json!({"name": phase, "left_s": 0.0});
+                json!({"arrival": {"outcome": "arrived"}, "charging": charging, "phase": phase, "plot": plot})
+            };
+            client.push_reply("get_cast_status", told(false, "landing", &json!({"aligned": true})));
+            client.push_reply("get_cast_status", told(true, "charge", &Value::Null));
+            client.set_default("get_cast_status", told(false, "stopped", &plot));
+            let failed = run_steps(&mut client, &steps, &options).await.unwrap_err();
+            assert!(format!("{failed:#}").contains("stopped before landing"), "{plot}: {failed:#}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cast_and_an_escape_go_after_a_cast_whose_charge_was_broken_off() {
+        let (from, to) = ([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 5.0e10]);
+        for escapes in [false, true] {
+            let mut game = LeapGame::new(from, to, 40.0);
+            (game.outcome, game.phase) = (Some("arrived"), Some("stopped"));
+            let options = RunOptions::default();
+            if escapes {
+                let ws = WorldState { pos: from, ..Default::default() };
+                Box::pin(crate::guard::cast_away(&mut game, &ws, &options)).await.unwrap();
+            } else {
+                Box::pin(execute_cast(&mut game, None, Some(to), None, false, 0.0, &options)).await.unwrap();
+            }
+            assert_eq!((game.casts.len(), game.phase), (1, Some("landing")), "escapes: {escapes}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_committed_cast_that_never_charges_is_given_up_whatever_phase_is_shown() {
         let to = [500_000.0, 0.0, 5.0e10];
-        for phase in ["landing", "formation"] {
+        for phase in ["landing", "formation", "stopped"] {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], to, 0.0);
             (game.phase, game.dud) = (Some(phase), true);
             let options = RunOptions::default();

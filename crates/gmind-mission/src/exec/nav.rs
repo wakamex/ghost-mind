@@ -1491,39 +1491,27 @@ pub async fn execute_static_cast(
     }
 
     let commit = client.call("cast_commit", json!({})).await?;
-    let mut arrival = Value::Null;
     let mut patience = Patience::new(max_polls, poll);
+    let mut charged = false;
     while patience.wait(client, &["cast_arrived"], poll).await {
         let status = client.call("get_cast_status", json!({})).await?;
-        let parsed = ghost_world::cast::parse_cast_status(&status);
-        let phase_name = parsed
-            .as_ref()
-            .and_then(|s| s.phase_name.as_deref())
-            .unwrap_or("");
-        if phase_name == "stopped" {
+        let Some(cast) = ghost_world::cast::parse_cast_status(&status) else { continue };
+        // Until this cast charges, the game tells how the one before it ended.
+        charged |= cast.under_way();
+        if !charged {
+            continue;
+        }
+        if cast.was_stopped() {
             bail!("static_cast charge was stopped before landing");
         }
-        if let Some(cast) = &parsed {
-            watch_cast(client, "the cast through a static", cast, FORMS_S, ctx.options).await?;
-        }
-        let landed = parsed.as_ref().is_some_and(|s| {
-            s.arrival_present
-                || (s.phase_name.as_deref() == Some("landing")
-                    && s.phase_left_s.unwrap_or(1.0) <= 0.0)
-                || (!s.plotted && !s.charging && status["static"].is_null())
-        });
-        if landed {
+        watch_cast(client, "the cast through a static", &cast, FORMS_S, ctx.options).await?;
+        let is_down = cast.phase_name.as_deref() == Some("landing") && cast.phase_left_s.unwrap_or(1.0) <= 0.0;
+        if !cast.under_way() && (cast.arrival_present || is_down || !cast.plotted && status["static"].is_null()) {
             surroundings_listed(client, ctx.options).await;
-            arrival = status["arrival"].clone();
-            break;
+            return Ok(json!({"target_ball_id": resolved.ball_id, "commit": commit, "arrival": status["arrival"]}));
         }
     }
-
-    Ok(json!({
-        "target_ball_id": resolved.ball_id,
-        "commit": commit,
-        "arrival": arrival,
-    }))
+    bail!("static_cast did not land in time")
 }
 
 /// Helper: escapes via 300 Gm cold open-space cast (used by `Extract` and `WreckRound` fallbacks).
@@ -1707,15 +1695,15 @@ mod tests {
             "get_cast_status",
             json!({"static": {"inside": true, "ready": true, "refused": null}}),
         );
-        for (phase, left_s) in [("charge", 5.0), ("formation", 3.0), ("transit", 2.0)] {
-            let phase = json!({"name": phase, "left_s": left_s});
-            let status = json!({"charging": phase["name"] != "transit", "phase": phase, "static": {}});
+        // At first the game still tells of the last casts: one arrived, and the charge of the next was broken off.
+        for (phase, left_s) in [("stopped", 0.0), ("charge", 5.0), ("formation", 3.0), ("transit", 2.0)] {
+            let (phase, last) = (json!({"name": phase, "left_s": left_s}), json!({"outcome": "arrived", "off_m": 1.0}));
+            let charging = phase["name"] != "transit";
+            let status = json!({"arrival": last, "charging": charging, "phase": phase, "static": {}});
             client.push_reply("get_cast_status", status);
         }
-        client.set_default(
-            "get_cast_status",
-            json!({"phase": {"name": "landing", "left_s": 0.0}, "arrival": {"ok": true}}),
-        );
+        let arrival = json!({"outcome": "arrived", "off_m": 2.0});
+        client.set_default("get_cast_status", json!({"arrival": arrival, "phase": {"name": "landing", "left_s": 0.0}}));
         client.set_default("cast_commit", json!({"ok": true}));
 
         let opts = fast_opts();
@@ -1727,10 +1715,32 @@ mod tests {
         let out = execute_static_cast(&mut client, &target, &mut ctx)
             .await
             .unwrap();
-        assert_eq!(out["target_ball_id"], json!("55"));
+        assert_eq!((&out["target_ball_id"], &out["arrival"]["off_m"]), (&json!("55"), &json!(2.0)));
         let mut calls = client.history().iter().map(|call| call.command.as_str());
         assert!(calls.any(|command| command == "cast_commit"));
-        assert_eq!(calls.filter(|command| *command == "get_vitals").count(), 2, "looks while it charges and forms");
+        assert_eq!(calls.filter(|command| *command == "get_vitals").count(), 3, "looks while it charges and forms");
+
+        // A charge that is broken off fails the step, and so does a cast that never charges, whatever is still told.
+        let ready = json!({"static": {"inside": true, "ready": true, "refused": null}});
+        let told = |charging: bool, phase: &str| {
+            let phase = json!({"name": phase, "left_s": 0.0});
+            json!({"arrival": {"outcome": "arrived"}, "charging": charging, "phase": phase, "static": {}})
+        };
+        for (charges, last, says) in [
+            (true, "stopped", "charge was stopped before landing"),
+            (false, "stopped", "did not land in time"),
+            (false, "landing", "did not land in time"),
+        ] {
+            client.push_reply("get_cast_status", ready.clone());
+            if charges {
+                client.push_reply("get_cast_status", told(true, "charge"));
+            }
+            client.set_default("get_cast_status", told(false, last));
+            let failed = execute_static_cast(&mut client, &target, &mut ctx).await.unwrap_err();
+            assert!(failed.to_string().contains(says), "{charges}, {last}: {failed}");
+        }
+        let commits = client.history().iter().filter(|call| call.command == "cast_commit").count();
+        assert_eq!(commits, 4);
 
         // It has to start right there, so nobody else may be near, friend or not.
         let pal = json!({"ball_id": "77", "type_name": "Assembly", "npc": false, "pilot_id": 9_001,
@@ -1743,7 +1753,7 @@ mod tests {
         let refused = execute_static_cast(&mut client, &target, &mut ctx).await.unwrap_err();
         assert!(refused.to_string().contains("Pal is too near for a cast: 900 m away"), "{refused}");
         let count = |name: &str| client.history().iter().filter(|call| call.command == name).count();
-        assert_eq!((count("cast_commit"), count("cast_abort")), (1, 1));
+        assert_eq!((count("cast_commit"), count("cast_abort")), (4, 1));
     }
 
     #[tokio::test(start_paused = true)]

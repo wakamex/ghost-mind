@@ -2225,6 +2225,10 @@ impl LeapGame {
             }
             "cast_abort" => {
                 self.aborts += 1;
+                if self.landing.is_some() {
+                    // The game tells this until the next cast charges.
+                    self.phase = Some("stopped");
+                }
                 (self.plotted, self.cast_from, self.landing) = (None, None, None);
                 if self.jump_stage() == 0 {
                     self.jumped_s = None;
