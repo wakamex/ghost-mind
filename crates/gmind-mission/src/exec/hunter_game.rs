@@ -122,7 +122,8 @@ impl LeapGame {
             };
             let told = them.hunter.look(&order, &seen);
             let keys = |heading| them.flyer.keys(&them.moving, heading, [0.0; 3], told.leap, LOOK_S);
-            them.held = Held { keys: told.heading.map_or(Keys::default(), keys), leap: told.leap, engines: told.engines };
+            let keys = told.heading.map_or(Keys::default(), keys);
+            them.held = Held { keys, leap: told.leap, engines: told.engines, strafe: told.strafe };
             if let Some(way) = told.shot {
                 let slug = add(them.moving.velocity, scale(way, them.hunter.ship.slug_mps));
                 them.slugs.push((them.moving.at, slug));

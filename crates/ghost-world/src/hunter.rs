@@ -4,7 +4,7 @@
 //! slug leaves now. It is made for four looks a second. It goes by what a person can do: they answer what they saw a moment ago,
 //! give one order at a time, and shoot once their turret has come round. The caller flies the ship and its slugs, and picks the
 //! order at every look, as the first rule of a [`crate::strategy`] that holds, so that a hunter can back off while the guns
-//! load. They steer by that order as [`crate::steer`] has it, but do not circle: no pilot has been seen to.
+//! load. They steer by that order as [`crate::steer::Dodges`] has it, and do not circle: no pilot has been seen to.
 
 use crate::lead::Course;
 use crate::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -72,8 +72,9 @@ pub struct HunterOrder {
     /// Where the nose has to point, if it has to turn.
     pub heading: Option<Vec3>,
     pub leap: bool,
-    /// Whether the engines run at full.
+    /// Whether the engines run at full, and where a strafe pushes the ship, as [`crate::flight::Held`] takes them.
     pub engines: bool,
+    pub strafe: Vec3,
     /// Which way a slug leaves now. The ship's own speed comes on top of the slug's.
     pub shot: Option<Vec3>,
 }
@@ -107,7 +108,7 @@ impl Hunter {
             person,
             target_tau_s,
             side,
-            dodges: Dodges::new(-1.0, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, false),
+            dodges: Dodges::new(-1.0, seed, false),
             looked: None,
             course: [0.0; 3],
             gun: None,
@@ -171,7 +172,7 @@ impl Hunter {
         let HunterShip { leap_mps, leap_mw, tau_s, .. } = self.ship;
         let may_leap = leap_mps > 0.0 && look.charge_mj > leap_mw * LOOK_S;
         let wants = self.dodges.steer(look.time_s, LOOK_S, [leap_mps, tau_s], may_leap, order, &seen);
-        HunterOrder { heading: wants.heading, leap: wants.leap, engines: wants.engines, shot: None }
+        HunterOrder { heading: wants.heading, leap: wants.leap, engines: wants.engines, strafe: wants.strafe, shot: None }
     }
 
     /// Holds back what the pilot `wants` until they have taken it in and have a hand free.
@@ -186,7 +187,8 @@ impl Hunter {
             (Some(new), Some(old)) => dot(new, old) < if self.told.leap { LEAPS_WITHIN } else { SAME_HEADING }.cos(),
             (new, old) => new.is_some() != old.is_some(),
         };
-        if (turns || want.leap && !self.told.leap || want.engines != self.told.engines) && now_s >= self.orders_at {
+        let speeds = want.leap && !self.told.leap || want.engines != self.told.engines || want.strafe != self.told.strafe;
+        if (turns || speeds) && now_s >= self.orders_at {
             self.told = want;
             self.orders_at = now_s + self.person.orders_every_s;
         }
@@ -282,7 +284,8 @@ mod tests {
             };
             let order = hunter.look(order, &seen);
             let keys = |heading| THEIRS.keys(&they, heading, [0.0; 3], order.leap, LOOK_S);
-            their_keys = Held { keys: order.heading.map_or(Keys::default(), keys), leap: order.leap, engines: order.engines };
+            let keys = order.heading.map_or(Keys::default(), keys);
+            their_keys = Held { keys, leap: order.leap, engines: order.engines, strafe: order.strafe };
             if let Some(way) = order.shot {
                 slugs.push((they.at, add(they.velocity, scale(way, SHIP.slug_mps))));
                 (left, ready_s) = (left + 1, time_s + 4.0);
@@ -299,7 +302,7 @@ mod tests {
                     side: [0.0, 0.0, 1.0],
                 });
                 let keys = OURS.keys(&then, order.heading, order.turns, order.leap, LOOK_S);
-                Held { keys, leap: order.leap, engines: true }
+                Held { keys, leap: order.leap, engines: true, ..Held::default() }
             });
             for part in 0..20 {
                 if part == 16 {
@@ -368,6 +371,17 @@ mod tests {
         }
         assert_eq!(orders[0], 0.5);
         assert!(orders.len() > 5 && orders.windows(2).all(|two| two[1] - two[0] >= 1.0), "{orders:?}");
+    }
+
+    #[test]
+    fn a_hunter_strafes_from_side_to_side_and_each_change_is_an_order() {
+        let mut hunter = Hunter::new(SHIP, PERSON, 2.0, [0.0, 1.0, 0.0], 1);
+        let strafes = order("hold, strafe every 2 s");
+        let pushes: Vec<Vec3> =
+            (0..40).map(|look| hunter.look(&strafes, &HunterLook { time_s: f64::from(look) * LOOK_S, ready_in_s: 9.0, ..LOOK }).strafe).collect();
+        assert_eq!(pushes[..2], [[0.0; 3]; 2], "they answer half a second late");
+        assert!(pushes[2..].iter().all(|push| (norm(*push) - 0.4).abs() < 1e-12), "{pushes:?}");
+        assert!(pushes.windows(2).filter(|two| two[0] != two[1]).count() >= 4, "{pushes:?}");
     }
 
     #[test]

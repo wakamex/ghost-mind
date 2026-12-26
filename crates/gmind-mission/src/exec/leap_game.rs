@@ -1468,7 +1468,8 @@ impl LeapGame {
 
     /// Flies one step by `flyer`'s rules of flight, with the keys, the Leap and the throttle that the ship holds.
     fn fly_by(&mut self, flyer: Flyer) {
-        let held = Held { keys: Keys { pitch: self.pitch, yaw: self.yaw }, leap: self.leaping(), engines: self.throttle >= 1.0 };
+        let keys = Keys { pitch: self.pitch, yaw: self.yaw };
+        let held = Held { keys, leap: self.leaping(), engines: self.throttle >= 1.0, ..Held::default() };
         let moving = Moving { at: self.position, velocity: self.velocity, nose: self.nose, turns: self.turns };
         let moved = flyer.flies(&moving, &held, STEP_S);
         (self.position, self.velocity, self.nose, self.turns) = (moved.at, moved.velocity, moved.nose, moved.turns);

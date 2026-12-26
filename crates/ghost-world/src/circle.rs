@@ -143,7 +143,7 @@ mod tests {
         crate::steer::tests::flies(circle.ship, at, target, |_, look| {
             let SteerLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side, .. } = *look;
             let order = circle.order(&CircleLook { to_target, velocity, target_velocity, nose, charge_mj, leaping, side });
-            SteerOrder { heading: Some(order.heading), turns: order.turns, leap: order.leap, engines: true }
+            SteerOrder { heading: Some(order.heading), turns: order.turns, leap: order.leap, engines: true, ..SteerOrder::default() }
         })
     }
 

@@ -297,7 +297,7 @@ impl Helm {
         orders.keys = (keys != self.held.keys).then_some(keys);
         orders.leap = (leap != self.held.leap).then_some(leap);
         orders.charge = self.charge.is_none_or(|(at, _)| at.elapsed() >= CHARGE_EVERY);
-        self.held = Held { keys, leap, engines: wants.engines };
+        self.held = Held { keys, leap, engines: wants.engines, ..Held::default() };
         self.model = Some((look.asked + Duration::from_secs_f64(COUNTS_AFTER_S), then));
         if let Some(flown) = self.flown.as_mut() {
             (flown.last, flown.at) = (look.asked, look.ship);

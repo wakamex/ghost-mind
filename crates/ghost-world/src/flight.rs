@@ -1,7 +1,8 @@
 //! How a ship flies by held flight keys and short Leaps, and which keys bring its nose onto a heading.
 //!
-//! Speed: a ship's engines and Leap push along its nose. Drag takes its speed along the nose with the time constant `tau_s`, and
-//! its speed across the nose faster, `drag_aside` times as fast.
+//! Speed: a ship's engines and Leap push along its nose, and a strafe pushes it sideways on its engines without turning it. Drag
+//! takes its speed along the nose with the time constant `tau_s`, and its speed across the nose faster, `drag_aside` times as
+//! fast, so that a strafe square to the nose drives it to a speed `drag_aside` times as low as the same push along it.
 //!
 //! Turning: the keys turn the nose about axes that are level in the game's world, however the hull is rolled or banked: yaw about
 //! the vertical axis, and pitch about the level line across the nose. A key drives the rate about its axis towards its share of the
@@ -58,6 +59,8 @@ pub struct Held {
     pub leap: bool,
     /// Whether the throttle is at full.
     pub engines: bool,
+    /// Where a strafe pushes the ship, as a share of the push of its engines at full.
+    pub strafe: Vec3,
 }
 
 /// How a ship moves at one moment.
@@ -95,6 +98,7 @@ impl Flyer {
         let (keeps, keeps_aside) = ((-part_s / self.tau_s).exp(), (-part_s * self.drag_aside / self.tau_s).exp());
         let (coasts, coasts_aside) = (self.tau_s * (1.0 - keeps), self.tau_s / self.drag_aside * (1.0 - keeps_aside));
         let push = if held.leap { self.leap_mps } else if held.engines { self.engine_mps } else { 0.0 };
+        let strafe = scale(held.strafe, self.engine_mps);
         let mut now = *moving;
         for _ in 0..parts as u32 {
             let [rises, swings] = [(now.turns[0], held.keys.pitch), (now.turns[1], held.keys.yaw)]
@@ -106,12 +110,15 @@ impl Flyer {
             now.nose = normalize(add(now.nose, scale(sweep, part_s))).unwrap_or(now.nose);
             now.turns = [rises, swings];
 
+            // The speed that the drive takes the ship to along the nose and across it, and what it has besides.
+            let goes_ahead = scale(now.nose, push + dot(strafe, now.nose));
+            let goes_aside = scale(sub(strafe, scale(now.nose, dot(strafe, now.nose))), 1.0 / self.drag_aside);
             let ahead = scale(now.nose, dot(now.velocity, now.nose));
-            let aside = sub(now.velocity, ahead);
-            let extra = sub(ahead, scale(now.nose, push));
-            let moved = add(scale(now.nose, push * part_s), add(scale(extra, coasts), scale(aside, coasts_aside)));
+            let (extra, aside) = (sub(ahead, goes_ahead), sub(sub(now.velocity, ahead), goes_aside));
+            let goes = add(goes_ahead, goes_aside);
+            let moved = add(scale(goes, part_s), add(scale(extra, coasts), scale(aside, coasts_aside)));
             now.at = add(now.at, moved);
-            now.velocity = add(scale(now.nose, push), add(scale(extra, keeps), scale(aside, keeps_aside)));
+            now.velocity = add(goes, add(scale(extra, keeps), scale(aside, keeps_aside)));
         }
         now
     }
@@ -182,6 +189,19 @@ mod tests {
     }
 
     #[test]
+    fn a_strafe_drives_the_ship_sideways_without_turning_it_and_slower_than_along_its_nose() {
+        let strafes = |engines: bool| Held { engines, strafe: [0.0, 0.0, 0.4], ..Held::default() };
+        let after = SHIP.flies(&REST, &strafes(false), 60.0);
+        assert!((after.velocity[2] - 0.4 * 78.0 / 1.5).abs() < 0.01 && after.velocity[0].abs() < 1e-9, "{after:?}");
+        assert_eq!(after.nose, REST.nose);
+        let after = SHIP.flies(&REST, &strafes(true), 60.0);
+        assert!((after.velocity[0] - 78.0).abs() < 0.01 && (after.velocity[2] - 20.8).abs() < 0.01, "{after:?}");
+        // Along the nose, a strafe adds to the engines.
+        let ahead = SHIP.flies(&REST, &Held { strafe: [0.4, 0.0, 0.0], ..Held::default() }, 60.0);
+        assert!((ahead.velocity[0] - 0.4 * 78.0).abs() < 0.01, "{ahead:?}");
+    }
+
+    #[test]
     fn a_ship_on_a_larger_root_section_turns_slower_but_answers_as_soon() {
         let params = LeapShipParams { mass_kg: 2_000_000.0, agility: 2.1, ..WorldState::default().ship_params };
         let (small, large) = (Flyer::new(&params, 8.03), Flyer::new(&params, 26.65));
@@ -191,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_nose_turns_about_level_axes_and_goes_on_turning_through_a_short_leap() {
-        let holds = |pitch: f64, yaw: f64, leap: bool| Held { keys: Keys { pitch, yaw }, leap, engines: true };
+        let holds = |pitch: f64, yaw: f64, leap: bool| Held { keys: Keys { pitch, yaw }, leap, engines: true, ..Held::default() };
         let turning = SHIP.flies(&REST, &holds(0.0, -1.0, false), 2.3);
         assert!((turning.turns[1] - 1.6 * (1.0 - (-1.0_f64).exp())).abs() < 1e-9, "{turning:?}");
         // Right is forward x up.
@@ -221,7 +241,7 @@ mod tests {
                     let leap = leaps_half && look % 4 < 2;
                     let then = SHIP.flies(&ship, &held, 0.2);
                     let keys = SHIP.keys(&then, turned(heading, 0.2), heading_turns, leap, 0.25);
-                    held = Held { keys, leap, engines: true };
+                    held = Held { keys, leap, engines: true, ..Held::default() };
                     ship = SHIP.flies(&then, &held, 0.05);
                     for _ in 0..25 {
                         heading = turned(heading, 0.01);
