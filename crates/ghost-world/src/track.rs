@@ -19,6 +19,10 @@ const LINE_LOOKS: (usize, f64) = (3, 0.8);
 const TURN_LOOKS: (usize, f64) = (4, 1.2);
 /// A line slower than this tells no turn.
 const TURNS_FROM_MPS: f64 = 1.0;
+/// Maximum fit residual tolerated across the full [`WINDOW_S`] before trimming older pre-maneuver looks: at least 25 m
+/// or 40 ms of travel (1.6x typical 25 ms tick jitter).
+const FIT_RESIDUAL_MIN_M: f64 = 25.0;
+const FIT_RESIDUAL_S: f64 = 0.04;
 
 /// How a ship moves by the looks at it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,15 +37,41 @@ pub struct Course {
 
 impl Course {
     /// The course through the looks of the last [`WINDOW_S`] of `looks`, each the time of its tick in seconds and the
-    /// ship's place then, the oldest first. `None` where they are too few or too near in time to tell.
+    /// ship's place then, the oldest first. `None` where they are too few or too near in time to tell. When a sudden
+    /// maneuver or Leap transition makes the full window fit poorly, older looks are trimmed down to the longest recent
+    /// suffix that fits cleanly (at least [`LINE_LOOKS`]).
     pub fn through(looks: &[(f64, Vec3)]) -> Option<Self> {
-        let &(at_s, _) = looks.last()?;
         let part = window(looks);
+        let full = Self::fit(part)?;
+        let tol = |course: &Self| FIT_RESIDUAL_MIN_M.max(FIT_RESIDUAL_S * norm(course.velocity));
+        let mut best = full;
+        let mut best_err = max_residual(&full, part);
+        if best_err <= tol(&full) {
+            return Some(full);
+        }
+        for start in 1..part.len().saturating_sub(LINE_LOOKS.0 - 1) {
+            let sub = &part[start..];
+            let Some(cand) = Self::fit(sub) else {
+                break;
+            };
+            let err = max_residual(&cand, sub);
+            if err <= tol(&cand) {
+                return Some(cand);
+            }
+            if err < best_err {
+                (best, best_err) = (cand, err);
+            }
+        }
+        Some(best)
+    }
+
+    fn fit(part: &[(f64, Vec3)]) -> Option<Self> {
+        let &(at_s, _) = part.last()?;
         let (middle_s, middle, velocity) = line(part, LINE_LOOKS)?;
         let straight = Self { at_s, place: add(middle, scale(velocity, at_s - middle_s)), velocity, turns: [0.0; 3] };
         let half = part.len() / 2;
         let halves = line(&part[..=half], (2, 0.0)).zip(line(&part[half..], (2, 0.0)));
-        let turns = halves.filter(|_| Self::tells_turn(looks)).and_then(|((older_s, _, older), (newer_s, _, newer))| {
+        let turns = halves.filter(|_| line(part, TURN_LOOKS).is_some()).and_then(|((older_s, _, older), (newer_s, _, newer))| {
             let axis = cross(older, newer);
             let slow = norm(older).min(norm(newer)) < TURNS_FROM_MPS;
             (!slow && norm(axis) > 0.0 && newer_s > older_s)
@@ -128,6 +158,11 @@ fn circle(looks: &[(f64, Vec3)], turns: Vec3) -> Option<Course> {
     let in_plane = |z: Complex| add(scale(across, z.0 / det), scale(aside, z.1 / det));
     let place = add(in_plane(z0), add(middle, scale(climbs, at_s - middle_s)));
     Some(Course { at_s, place, velocity: add(in_plane(u), climbs), turns })
+}
+
+/// Largest position residual between `course` and the looks it was fit to.
+fn max_residual(course: &Course, looks: &[(f64, Vec3)]) -> f64 {
+    looks.iter().map(|&(time_s, place)| norm(sub(place, course.place_after(time_s - course.at_s)))).fold(0.0, f64::max)
 }
 
 /// The looks of the last [`WINDOW_S`] of `looks`.
@@ -227,5 +262,35 @@ mod tests {
         let course = Course::through(&looks).unwrap();
         assert_eq!((course.velocity, course.turns), ([0.0; 3], [0.0; 3]));
         assert_eq!(course.place_after(4.0), [7.0, 8.0, 9.0]);
+    }
+
+    #[test]
+    fn a_sudden_maneuver_or_reversal_trims_pre_maneuver_looks_without_hurting_steady_circles() {
+        // Sudden 180-degree dodge reversal 1 s before the newest look (with 25 ms tick jitter).
+        let reversal = |t: f64| if t <= -1.0 { [0.0, 1_500.0 * (t + 1.0), 0.0] } else { [0.0, -1_500.0 * (t + 1.0), 0.0] };
+        let looks: Vec<_> = (-15..=0)
+            .map(|step| {
+                let t = f64::from(step) * 0.2;
+                (t + 0.025 * (f64::from(step) * 2.39).sin(), reversal(t))
+            })
+            .collect();
+        let course = Course::through(&looks).unwrap();
+        let off_m = norm(sub(course.place_after(2.0), reversal(2.0)));
+        assert!(off_m < 80.0, "expected < 80 m after reversal, got {off_m:.1} m ({course:?})");
+
+        // Sudden 20-degree weave flip 1 s before the newest look.
+        let weave = |t: f64| {
+            let ang = if t <= -1.0 { 20.0_f64.to_radians() } else { -20.0_f64.to_radians() };
+            [1_000.0 * ang.cos() * (t + 1.0), 1_000.0 * ang.sin() * (t + 1.0), 0.0]
+        };
+        let looks: Vec<_> = (-15..=0)
+            .map(|step| {
+                let t = f64::from(step) * 0.2;
+                (t + 0.025 * (f64::from(step) * 2.39).sin(), weave(t))
+            })
+            .collect();
+        let course = Course::through(&looks).unwrap();
+        let off_m = norm(sub(course.place_after(2.0), weave(2.0)));
+        assert!(off_m < 60.0, "expected < 60 m after weave flip, got {off_m:.1} m ({course:?})");
     }
 }
