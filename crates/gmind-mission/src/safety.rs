@@ -48,6 +48,10 @@ pub struct SafetyLimits {
     /// How far in metres from every ship that somebody else flies a cast starts that is not to take them along. A cast
     /// takes along whoever is right beside the ship, and nobody can take it back once its charge is over.
     pub cast_clearance_m: f64,
+    /// How far in metres the farthest weapon reaches. Whoever attacks or locks the ship from farther away is only
+    /// watched until a shot hits. The farthest hit in ten days of logs came from 68 km, and a player's ship locks up to
+    /// 100 km far.
+    pub weapon_reach_m: f64,
     /// Whether raiders who could kill the ship before a cast gets it away are a reason to leave even before they
     /// attack. Only for a harvest that has not cut anything yet, and for steps that extract, take or loot.
     pub flee_raiders: bool,
@@ -96,6 +100,11 @@ impl SafetyLimits {
     pub(crate) fn is_partner(&self, ship: &NearbyShipSummary) -> bool {
         self.spars_with.as_ref() == Some(&ship.ball_id)
     }
+
+    /// Whether `ship` is farther away than any weapon reaches. One whose distance the game does not tell may be near.
+    fn is_out_of_reach(&self, ship: &NearbyShipSummary) -> bool {
+        ship.distance_m.is_finite() && ship.distance_m > self.weapon_reach_m
+    }
 }
 
 impl Default for SafetyLimits {
@@ -104,6 +113,7 @@ impl Default for SafetyLimits {
             player_clearance_m: 25_000.0,
             keep_distance: false,
             cast_clearance_m: 2_500.0,
+            weapon_reach_m: 100_000.0,
             flee_raiders: false,
             stands_raiders: false,
             max_shell_injuries: 30.0,
@@ -151,6 +161,9 @@ pub struct NearbyShipSummary {
     pub speed_known: bool,
     pub targeting_me: bool,
     pub attacking_me: bool,
+    /// Whether it does either from farther away than any weapon reaches. It then counts as doing neither.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attacks_from_afar: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[f64; 3]>,
     /// A friend or a member of the ship's tribe. The lists of players hold one only while they lock or hit the ship.
@@ -175,6 +188,7 @@ impl NearbyShipSummary {
             speed_known: raw_speed.is_some(),
             targeting_me: entry["targeting_me"].as_bool().unwrap_or(false),
             attacking_me: entry["attacking_me"].as_bool().unwrap_or(false),
+            attacks_from_afar: false,
             position: None,
             friend: false,
         }
@@ -251,7 +265,7 @@ pub const CRAFT_VERIFIED_SHADE_K: f64 = 50.0;
 
 /// Returns `Some((distance_m, reason))` when a nearby player contact should hold crafting.
 ///
-/// Aggressors block at any range. Of the others, those do whom the ship has to leave by its
+/// Aggressors always block. Of the others, those do whom the ship has to leave by its
 /// [`SafetySnapshot::danger`]. Where that does not decide, parked non-hostiles beyond 25 km do not block
 /// crafting in verified shade (`external_k < 50 K`) or docked, and moving players and sunlit space keep
 /// 100 km.
@@ -713,10 +727,18 @@ impl SafetySnapshot {
         Raid::new(raiders, self.as_target(limits))
     }
 
-    /// Whether `who` is a raider too far away to do the ship any harm. From 2,500 km they locked it and went on shooting,
-    /// and hit nothing.
+    /// Whether `who` is too far away to do the ship any harm: farther than any weapon reaches, or a raider whose gun hits
+    /// too little from there. From 2,500 km raiders locked the ship and went on shooting, and hit nothing.
     pub(crate) fn attacks_in_vain(&self, who: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
-        who.npc && who.distance_m.is_finite() && !raid::could_harm(who, &self.as_target(limits))
+        let hits_nothing = || who.npc && who.distance_m.is_finite() && !raid::could_harm(who, &self.as_target(limits));
+        limits.is_out_of_reach(who) || hits_nothing()
+    }
+
+    /// The ships in view, by ball id, whose attacks would be [in vain](Self::attacks_in_vain). To be asked for before the
+    /// friends are [set apart](set_friends_apart), since one who is far away is on no list after that.
+    pub(crate) fn out_of_reach(&self, limits: &SafetyLimits) -> HashSet<String> {
+        let ships = self.npcs.iter().chain(&self.all_players);
+        ships.filter(|ship| self.attacks_in_vain(ship, limits)).map(|ship| ship.ball_id.clone()).collect()
     }
 
     /// Works out what the raiders around the ship could do to it, and whether it stands them. Returns whether it matters
@@ -1724,6 +1746,7 @@ async fn see_surroundings(
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
     let raiders_are_deadly = snap.judge_raiders(limits);
+    client.set_out_of_reach(snap.out_of_reach(limits));
     know_tribe(client, &snap).await;
     set_friends_apart(client, &mut snap, limits);
     if let Some((abilities, dock)) = known {
@@ -2048,11 +2071,15 @@ pub fn snapshot_from_values(
     let mut aggressors = Vec::new();
 
     for entry in ships["ships"].as_array().into_iter().flatten() {
-        let summary = NearbyShipSummary::read(entry);
+        let mut summary = NearbyShipSummary::read(entry);
         if !summary.ball_id.is_empty() && Some(&summary.ball_id) == ship_ball_id.as_ref() {
             continue;
         }
-        let is_aggressive = summary.attacking_me || summary.targeting_me;
+        let mut is_aggressive = summary.attacking_me || summary.targeting_me;
+        if is_aggressive && limits.is_out_of_reach(&summary) {
+            (summary.attacking_me, summary.targeting_me, summary.attacks_from_afar) = (false, false, true);
+            is_aggressive = false;
+        }
         if is_aggressive && !limits.is_partner(&summary) {
             aggressors.push(summary.clone());
         }
@@ -2477,29 +2504,44 @@ mod tests {
     }
 
     #[test]
-    fn only_a_raider_too_far_away_to_harm_the_ship_attacks_in_vain() {
-        let look = |ship: Value| {
+    fn whoever_is_too_far_away_to_harm_the_ship_attacks_in_vain() {
+        let look = |ship: Value, limits: &SafetyLimits| {
             let state = json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]});
             let vitals = json!({"hull_hp": 2_100.0, "hull_damage": 0.0});
             let ships = json!({"ships": [ship]});
             let temperature = json!({"external": 2.7, "internal": 100.0});
-            snapshot_from_values(&state, &temperature, &json!({}), &vitals, &ships, &SafetyLimits::default())
+            snapshot_from_values(&state, &temperature, &json!({}), &vitals, &ships, limits)
         };
-        for (who, npc, km, counts) in [
-            ("Shambler", true, Some(2_567.0), false),
-            ("Shambler", true, Some(70.0), true),
-            ("Frail Mycena", true, Some(30.0), false),
-            ("Frail Mycena", true, Some(15.0), true),
-            ("never seen", true, Some(200.0), true),
-            ("told without a distance", true, None, true),
-            ("Assembly", false, Some(2_567.0), true),
+        const UNTOLD: &str = "";
+        for (who, npc, km, reach_km, counts) in [
+            ("Shambler", true, Some(2_567.0), 100.0, false),
+            ("Shambler", true, Some(70.0), 100.0, true),
+            ("Frail Mycena", true, Some(30.0), 100.0, false),
+            ("Frail Mycena", true, Some(15.0), 100.0, true),
+            ("never seen", true, Some(101.0), 100.0, false),
+            ("never seen", true, Some(99.0), 100.0, true),
+            ("told without a distance", true, None, 100.0, true),
+            ("Assembly", false, Some(101.0), 100.0, false),
+            ("Assembly", false, Some(99.0), 100.0, true),
+            (UNTOLD, false, Some(178.5), 100.0, false),
+            (UNTOLD, false, Some(178.5), 200.0, true),
+            (UNTOLD, false, Some(99.0), 100.0, true),
+            (UNTOLD, false, None, 100.0, true),
         ] {
-            let ship = json!({"ball_id": "p-1", "type_name": who, "npc": npc, "attacking_me": true,
-                "distance": km.map(|km| km * 1_000.0)});
-            let snap = look(ship);
-            assert_eq!(snap.aggressors.len(), usize::from(counts), "{who} at {km:?} km");
-            let verdict = evaluate_inflight(&snap, 0.0, &SafetyLimits::default());
-            assert_eq!(verdict != SafetyVerdict::Safe, counts, "{who} at {km:?} km: {verdict:?}");
+            let limits = SafetyLimits { weapon_reach_m: reach_km * 1_000.0, ..SafetyLimits::default() };
+            for does in ["attacking_me", "targeting_me"] {
+                let case = format!("{who:?} at {km:?} km, {does}");
+                let ship = json!({"ball_id": "p-1", "type_name": who, "npc": npc, does: true,
+                    "distance": km.map(|km| km * 1_000.0)});
+                let snap = look(ship, &limits);
+                assert_eq!(snap.aggressors.len(), usize::from(counts), "{case}");
+                let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                assert_eq!(verdict != SafetyVerdict::Safe, counts, "{case}: {verdict:?}");
+                assert_eq!(snap.out_of_reach(&limits).contains("p-1"), !counts, "{case}");
+                // It stays in view.
+                let told: Vec<_> = snap.all_players.iter().map(|ship| ship.attacks_from_afar).collect();
+                assert_eq!(told, if npc { vec![] } else { vec![!counts] }, "{case}");
+            }
         }
     }
 
@@ -2512,7 +2554,7 @@ mod tests {
         const STRANGERS: &str = "90 from Stranger - Railgun - Hits";
         type Case = (&'static str, &'static [&'static str], &'static [&'static str], fn(&mut LeapGame), bool);
         fn joins(game: &mut LeapGame, name: &'static str) {
-            game.players.push((name, [700_000.0, 0.0, 0.0], [0.0; 3]));
+            game.players.push((name, [590_000.0, 0.0, 0.0], [0.0; 3]));
         }
         fn raider(game: &mut LeapGame) {
             game.raiders.push(("Frail Mycena", [520_000.0, 0.0, 0.0], [0.0; 3]));
@@ -2748,6 +2790,7 @@ mod tests {
                 speed_known: true,
                 targeting_me: false,
                 attacking_me: false,
+                attacks_from_afar: false,
                 position: None,
                 friend: false,
             })
@@ -3012,6 +3055,7 @@ mod tests {
             speed_known: true,
             targeting_me: false,
             attacking_me: false,
+            attacks_from_afar: false,
             position: None,
             friend: false,
         };

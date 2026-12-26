@@ -27,15 +27,21 @@ impl std::error::Error for Interrupted {}
 /// Checks whether a manual `--stop`/`--park` control file or Pipe 1 combat event requires
 /// immediate preemption during an active mission, which goes by `limits`.
 pub(crate) fn check_stop_or_combat_signal(options: &RunOptions, limits: &SafetyLimits) -> Option<(bool, String)> {
+    let stop = stop_asked(options).map(|reason| (true, reason));
+    stop.or_else(|| Some((false, combat_signal(options, limits)?)))
+}
+
+/// Why the mission is to stop, as its pilot asks by the control file or by taking it off the stack.
+pub(crate) fn stop_asked(options: &RunOptions) -> Option<String> {
     if let Some(ref ctrl) = options.control_file {
         if let Some(reason) = stop_requested(ctrl) {
-            return Some((true, format!("daemon stop requested: {reason}")));
+            return Some(format!("daemon stop requested: {reason}"));
         }
         if let Some(reason) = swap_requested(ctrl) {
-            return Some((true, format!("daemon swap requested: {reason}")));
+            return Some(format!("daemon swap requested: {reason}"));
         }
         if let Some(reason) = park_requested(ctrl) {
-            return Some((true, format!("daemon park requested: {reason}")));
+            return Some(format!("daemon park requested: {reason}"));
         }
     }
     if let (Some(stack_path), Some(goal_id)) = (&options.stack_file, &options.active_goal_id)
@@ -43,18 +49,20 @@ pub(crate) fn check_stop_or_combat_signal(options: &RunOptions, limits: &SafetyL
         && let Ok(sf) = crate::stack::load_stack_file(stack_path)
         && !sf.missions.iter().any(|m| m.id == *goal_id)
     {
-        return Some((
-            true,
-            format!("mission \"{goal_id}\" removed from stack manifest"),
-        ));
+        return Some(format!("mission \"{goal_id}\" removed from stack manifest"));
     }
+    None
+}
+
+/// What the game has told of an attack on the ship, which is a reason to leave under `limits`.
+pub(crate) fn combat_signal(options: &RunOptions, limits: &SafetyLimits) -> Option<String> {
     // The loop takes them up when it gets the ship away. Where the ship stands raiders or spars, the next look tells
     // whether such an attack is a reason to leave.
     let looks_first = limits.stands_raiders || limits.spars_with.is_some();
     let signals = options.signals.as_ref().filter(|_| !looks_first)?;
     let hit = signals.tells_of_hit();
     let why = if hit { UNDER_FIRE } else { LOCKED };
-    (hit || signals.tells_of_lock()).then(|| (false, why.into()))
+    (hit || signals.tells_of_lock()).then(|| why.into())
 }
 
 /// Stops the ship, and tells why the step breaks off.

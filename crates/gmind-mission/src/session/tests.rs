@@ -18,7 +18,7 @@ use crate::telemetry::LoggingClient;
 use ghost_world::atlas::WreckField;
 use ghost_world::shapes::{add, dot, normalize, scale};
 use gmind_client::{GameError, MockClient};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 /// A session that has just begun, aboard a ship at rest in shade.
@@ -1367,6 +1367,8 @@ impl GhostClient for PrinterGame {
     fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
         None
     }
+
+    fn set_out_of_reach(&self, _ships: HashSet<String>) {}
 
     fn is_in_front(&self) -> Option<bool> {
         None
@@ -2959,19 +2961,31 @@ async fn raiders_who_shoot_from_where_they_hit_nothing_neither_end_a_mission_nor
         }
     };
     let listed: Change = |game| game.attackers = vec!["Shambler"];
-    for (tag, km, shots, casts) in [
-        ("far_shots", 2_567.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], 0),
-        ("near_shots", 30.0, vec![(5.0, listed), (5.0, first_shot)], 1),
-        ("near_first_shot", 30.0, vec![(5.0, first_shot)], 1),
+    let hit: Change = |game| {
+        game.ship.hull_damage += 26.0;
+        game.tell_of_hit("26 from Some object - Hits");
+    };
+    // The game leaves out what some ships are, and so they could be players'.
+    let (told, untold) = (None, Some("Shambler"));
+    for (tag, details, km, shots, casts) in [
+        ("far_shots", told, 2_567.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], 0),
+        ("near_shots", told, 30.0, vec![(5.0, listed), (5.0, first_shot)], 1),
+        ("near_first_shot", told, 30.0, vec![(5.0, first_shot)], 1),
+        ("untold_far_shots", untold, 178.5, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], 0),
+        ("untold_far_hit", untold, 178.5, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], 1),
+        ("untold_near_shots", untold, 90.0, vec![(5.0, listed), (5.0, first_shot)], 1),
+        ("untold_near_first_shot", untold, 90.0, vec![(5.0, first_shot)], 1),
     ] {
         let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
         game.raiders = vec![("Shambler", add(HERE, [0.0, km * 1_000.0, 0.0]), [0.0; 3])];
-        game.later = shots;
+        (game.later, game.untold) = (shots, details);
         let flight = json!([{"do": "travel", "point": add(HERE, [3_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
         let (_, log) = watch_game(&mut game, tag, 90, Some(&flight)).await;
         assert_eq!((game.casts.len(), game.engaged.len()), (casts, 0), "{tag}: {:?}", named(&log, "arbiter"));
         assert_eq!(named(&log, "mission_done").len(), 1 - casts, "{tag}: {:?}", named(&log, "goal_failed"));
+        let errors = named(&log, "goal_error");
+        assert!(casts > 0 || errors.is_empty(), "{tag}: {errors:?}");
     }
 }
 
@@ -3030,6 +3044,10 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
     };
     let add_lock = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -90_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(8.0, |game| game.attackers = vec!["Stranger"])];
+    };
+    let add_far_lock = |game: &mut LeapGame| {
         game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
         game.later = vec![(8.0, |game| game.attackers = vec!["Stranger"])];
     };
@@ -3065,6 +3083,7 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         ("raider_without_details", &alone, lose_its_details, None),
         ("raider_and_player", &drill, add_stranger, None),
         ("raider_and_player_who_locks", &drill, add_lock, Some(8.0..10.0)),
+        ("raider_and_player_who_locks_from_afar", &drill, add_far_lock, None),
         ("raider_and_player_who_hits", &drill, add_laser_hit, Some(6.0..8.0)),
         ("raider_and_player_and_unnamed_hit", &drill, add_unnamed_hit, Some(6.0..8.0)),
         ("unnamed_hit", &drill, unnamed_hit_alone, None),
@@ -5553,6 +5572,8 @@ impl GhostClient for CastingGame {
     fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
         None
     }
+
+    fn set_out_of_reach(&self, _ships: HashSet<String>) {}
 
     fn is_in_front(&self) -> Option<bool> {
         None

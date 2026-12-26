@@ -145,6 +145,9 @@ pub struct LocalOverlay {
     /// A larger distance than the default at which a cast starts from ships that it does not take along.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cast_clearance_m: Option<f64>,
+    /// A larger distance than the default from which an attacker counts, before any shot has hit the ship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_weapon_reach_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shell_injuries: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,6 +251,11 @@ impl LocalOverlay {
             && clearance.is_finite()
         {
             base.cast_clearance_m = base.cast_clearance_m.max(clearance);
+        }
+        if let Some(reach) = self.min_weapon_reach_m
+            && reach.is_finite()
+        {
+            base.weapon_reach_m = base.weapon_reach_m.max(reach);
         }
         if let Some(shell) = self.max_shell_injuries
             && shell.is_finite()
@@ -560,6 +568,7 @@ pub fn starter_overlay_toml() -> &'static str {
      # A larger distance than this also counts while the Leap could get the ship away.\n\
      # min_player_clearance_m = 25000.0\n\
      # min_cast_clearance_m = 2500.0\n\
+     # min_weapon_reach_m = 100000.0\n\
      # max_shell_injuries = 30.0\n\
      # min_overheat_margin_k = 50.0\n\
      \n\
@@ -658,6 +667,10 @@ radius_m = 25000.0
             let overlay: LocalOverlay = toml::from_str(&format!("min_cast_clearance_m = {asked}")).unwrap();
             assert_eq!(overlay.tighten_limits(SafetyLimits::default()).cast_clearance_m, clearance_m, "{asked}");
         }
+        for (asked, reach_m) in [("150e3", 150_000.0), ("50e3", 100_000.0), ("inf", 100_000.0), ("nan", 100_000.0)] {
+            let overlay: LocalOverlay = toml::from_str(&format!("min_weapon_reach_m = {asked}")).unwrap();
+            assert_eq!(overlay.tighten_limits(SafetyLimits::default()).weapon_reach_m, reach_m, "{asked}");
+        }
 
         let hit = overlay.check_destination(30000001, [12_200.0, 0.0, 0.0]);
         assert!(hit.unwrap().contains("Known Camp"));
@@ -714,6 +727,7 @@ cast_ability = "casts"
             speed_known: true,
             targeting_me: false,
             attacking_me: false,
+            attacks_from_afar: false,
             position: None,
             friend: false,
         };

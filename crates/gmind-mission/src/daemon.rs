@@ -181,6 +181,11 @@ impl Drop for NeedsAnswers {
     }
 }
 
+/// Whether one of these `ships`, by ball id, locks or attacks the ship as the game tells it.
+fn is_by_one_of(ships: &HashSet<String>, attack: &Value) -> bool {
+    attack["ball_id"].as_str().is_some_and(|id| ships.contains(id))
+}
+
 impl EventSignals {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -251,6 +256,8 @@ impl EventSignals {
                     combat = true;
                 }
             }
+            // Nobody hits the ship from there, so the next look is early enough.
+            "attacked_by" | "locked_by" if is_by_one_of(&self.feed.out_of_reach(), &payload) => {}
             "attacked_by" => {
                 self.attacked_by.store(true, Ordering::Release);
                 combat = true;
@@ -405,10 +412,12 @@ impl EventSignals {
         hit || atk || low
     }
 
-    /// Drops the attacks and locks by those whom `is_meant` picks by ball id, as if the game had not told of them.
-    pub(crate) fn forget_attackers(&self, is_meant: impl Fn(&str) -> bool) {
+    /// Drops the attacks and locks by ships that the last look has found too far away to do ours any harm, as if the game
+    /// had not told of them.
+    pub(crate) fn forget_far_attackers(&self) {
+        let far = self.feed.out_of_reach();
         for (name, told) in [("attacked_by", &self.attacked_by), ("locked_by", &self.locked_by)] {
-            let any = self.feed.forget(name, |event| event["payload"]["ball_id"].as_str().is_some_and(&is_meant));
+            let any = self.feed.forget(name, |event| is_by_one_of(&far, &event["payload"]));
             if any && self.feed.recent(name, fight_so_far(self.feed.since_landing())).is_empty() {
                 told.store(false, Ordering::Release);
             }
@@ -1317,6 +1326,10 @@ impl ContactTracker {
                             ),
                             true,
                         )
+                    } else if ship.attacks_from_afar {
+                        let (who, km) = (&ship.name, ship.distance_m / 1000.0);
+                        let why = format!("player \"{who}\" attacks from {km:.1} km, where no weapon reaches");
+                        (ContactLevel::Watch, "watch", false, why, false)
                     } else if in_clearance {
                         // FCU quad Cutting Laser lethality guard (~1.7-4.6 s TTK inside 12 km):
                         // any fast/closing unknown player inside clearance, or any unprofiled
@@ -2744,7 +2757,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn attacks_are_forgotten_only_when_nobody_else_has_attacked_since_the_last_cast() {
-        let far = |who: &str| who.starts_with("far");
+        let far = || ["far-1", "far-2"].map(str::to_owned).into();
         type Told = &'static [(&'static str, &'static str)];
         let cases: [(Told, [bool; 2]); 7] = [
             (&[("attacked_by", "far-1"), ("attacked_by", "far-2"), ("locked_by", "far-1")], [false, false]),
@@ -2765,14 +2778,36 @@ mod tests {
                 signals.ingest(&json!({"event": event, "payload": payload}), None);
                 tokio::time::advance(Duration::from_secs(1)).await;
             }
-            signals.forget_attackers(far);
+            signals.feed.set_out_of_reach(far());
+            signals.forget_far_attackers();
             assert_eq!([signals.take_under_fire(), signals.take_locked()], counts, "{events:?}");
         }
         let signals = EventSignals::new();
         signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "far-1"}}), None);
         signals.ingest(&json!({"event": "hull_low", "payload": {}}), None);
-        signals.forget_attackers(far);
+        signals.feed.set_out_of_reach(far());
+        signals.forget_far_attackers();
         assert!(signals.take_under_fire(), "the hull tells of a hit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attack_from_out_of_reach_neither_counts_nor_ends_a_wait_until_the_ship_has_landed_elsewhere() {
+        let signals = EventSignals::new();
+        let mut seen = 0;
+        let mut counts = async |event: &str, who: &str| {
+            signals.ingest(&json!({"event": event, "payload": {"ball_id": who, "outcome": "arrived"}}), None);
+            let ends_a_wait = tokio::time::timeout(Duration::ZERO, signals.feed.next(&mut seen, &[])).await.is_ok();
+            (signals.take_under_fire() || signals.take_locked(), ends_a_wait)
+        };
+        signals.feed.set_out_of_reach(["far".to_owned()].into());
+        for event in ["attacked_by", "locked_by"] {
+            assert_eq!(counts(event, "far").await, (false, false), "{event}");
+            assert_eq!(counts(event, "near").await, (true, true), "{event}");
+        }
+        assert_eq!(counts("cast_arrived", "").await, (false, false));
+        for event in ["attacked_by", "locked_by"] {
+            assert_eq!(counts(event, "far").await, (true, true), "{event} at another place");
+        }
     }
 
     #[test]
@@ -3325,6 +3360,7 @@ mod tests {
                 npc: false,
                 attacking_me: false,
                 targeting_me: false,
+                attacks_from_afar: false,
                 friend: false,
             };
             SafetySnapshot {
@@ -3414,6 +3450,18 @@ mod tests {
             let mut ws = ghost_world::WorldState::default();
             ContactTracker::default().evaluate_tick(&snap, &limits, &overlay, &mut ws, None);
             assert_eq!(ws.threats.known_hostile_evade, leave, "attacking: {attacking}");
+        }
+
+        // One who attacks from farther away than any weapon reaches is only watched, and told of once.
+        for from_afar in [true, false] {
+            let mut tracker = ContactTracker::default();
+            for emitted in [u64::from(from_afar), 0] {
+                let mut snap = make_snap("", "p-far", 178_500.0, 0.0);
+                (snap.nearby_players, snap.all_players[0].attacks_from_afar) = (vec![], from_afar);
+                let mut ws = ghost_world::WorldState::default();
+                assert_eq!(tracker.evaluate_tick(&snap, &limits, &overlay, &mut ws, None), emitted, "{from_afar}");
+                assert!(!ws.threats.known_hostile_evade);
+            }
         }
 
         // 6. Three within reach are, until none of them could come in time.

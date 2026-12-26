@@ -50,7 +50,7 @@ use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, Kept, MockClient};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2618,6 +2618,10 @@ macro_rules! serve {
 
             fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
                 self.see(|game| Some(game.signals.feed.recent(name, within)))
+            }
+
+            fn set_out_of_reach(&self, ships: HashSet<String>) {
+                self.see(|game| game.signals.feed.set_out_of_reach(ships));
             }
 
             fn is_in_front(&self) -> Option<bool> {

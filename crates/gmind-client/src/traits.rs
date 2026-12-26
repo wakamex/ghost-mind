@@ -127,6 +127,10 @@ pub trait GhostClient {
     /// hears of no events. No default either.
     fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>>;
 
+    /// Takes note of the ships, by ball id, that are too far away to do this one any harm, for everybody who
+    /// [follows the same events](crate::events::EventFeed::set_out_of_reach). No default either.
+    fn set_out_of_reach(&self, ships: HashSet<String>);
+
     /// Whether the game's window is in front, as it is for a pilot who flies by hand. `None` where nothing tells. No
     /// default either.
     fn is_in_front(&self) -> Option<bool>;

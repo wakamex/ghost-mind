@@ -11,7 +11,7 @@ use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
 use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, WorldState};
 use gmind_client::{GhostClient, Kept};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -342,6 +342,10 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
 
     fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
         self.inner.recent_events(name, within)
+    }
+
+    fn set_out_of_reach(&self, ships: HashSet<String>) {
+        self.inner.set_out_of_reach(ships);
     }
 
     fn is_in_front(&self) -> Option<bool> {

@@ -861,16 +861,16 @@ mod tests {
         see(7_291, 7_300, &[parked.clone(), doing(near(11.0), "attacking_me")]);
         // Out of sight for a moment, and beyond the range by a little, it is not gone.
         see(7_301, 7_330, std::slice::from_ref(&parked));
-        see(7_331, 7_400, &[parked.clone(), near(120.0)]);
+        see(7_331, 7_400, &[parked.clone(), near(99.0)]);
         // A minute after its last threat, a new one from there is news. It then comes back.
-        see(7_401, 7_401, &[parked.clone(), doing(near(120.0), "targeting_me")]);
+        see(7_401, 7_401, &[parked.clone(), doing(near(99.0), "targeting_me")]);
         see(7_402, 7_470, &[parked.clone(), near(29.0)]);
         // One that attacks as it comes into view does not wait for its minute either. Then both leave.
         see(7_471, 7_471, &[parked.clone(), near(29.0), doing(player("Ambusher", 5.0), "attacking_me")]);
         see(7_472, 7_560, &[parked.clone(), near(151.0)]);
         see(7_561, 7_660, &[]);
         lines.push(goal(7_661, "mission_done", "a"));
-        let all = told(When::new(vec![Condition::PlayerWithin { km: 100.0 }], true, None), 1, &lines);
+        let all = told(When::new(vec![Condition::PlayerWithin { km: 90.0 }], true, None), 1, &lines);
         let texts: Vec<&str> = all.iter().map(|(text, _)| text.as_str()).collect();
         let expected = [
             "00:00:01 UTC: player \"Parked\" 30.0 km away",
@@ -878,8 +878,8 @@ mod tests {
             "02:01:01 UTC: player \"Near\" 39.0 km away, 80.0 before",
             "02:01:21 UTC: player \"Near\" 12.0 km away, 39.0 before, has locked the ship",
             "02:01:31 UTC: player \"Near\" 11.0 km away, 12.0 before, attacks the ship",
-            "02:03:21 UTC: player \"Near\" 120.0 km away, 60.0 before, has locked the ship",
-            "02:04:21 UTC: player \"Near\" 29.0 km away, 120.0 before",
+            "02:03:21 UTC: player \"Near\" 99.0 km away, 49.5 before, has locked the ship",
+            "02:04:21 UTC: player \"Near\" 29.0 km away, 99.0 before",
             "02:04:31 UTC: player \"Ambusher\" 5.0 km away, attacks the ship",
             "02:05:31 UTC: player \"Ambusher\" is gone, last seen 5.0 km away; \
              player \"Near\" is gone, last seen 29.0 km away",

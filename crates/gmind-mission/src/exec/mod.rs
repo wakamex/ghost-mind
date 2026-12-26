@@ -41,7 +41,7 @@ pub mod wreck_clock;
 pub mod wreck_fields;
 
 use crate::exec::dock::Keep;
-use crate::exec::escape::{break_off, check_stop_or_combat_signal};
+use crate::exec::escape::{break_off, combat_signal, stop_asked};
 use crate::exec::gun_power::power_gun;
 use crate::exec::repair::repair_hull;
 use crate::runner::RunOptions;
@@ -154,13 +154,16 @@ impl<'a> ExecContext<'a> {
         doing: &str,
     ) -> Result<SafetySnapshot> {
         let options = self.options;
-        let signal = check_stop_or_combat_signal(options, &self.limits);
-        if let Some((true, reason)) = signal {
+        if let Some(reason) = stop_asked(options) {
             let _ = client.call("stop", json!({})).await;
             bail!("{doing} stopped cleanly: {reason}");
         }
         let snap = self.read(client).await?;
-        let mut reasons: Vec<String> = signal.into_iter().map(|(_, reason)| reason).collect();
+        // Whether an attack that the game has told of counts depends on how far away the attacker is.
+        if let Some(signals) = &options.signals {
+            signals.forget_far_attackers();
+        }
+        let mut reasons: Vec<String> = combat_signal(options, &self.limits).into_iter().collect();
         if let SafetyVerdict::Refuse(more) =
             evaluate_inflight(&snap, self.baseline_hull_damage, &self.limits)
         {

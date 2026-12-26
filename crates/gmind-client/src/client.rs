@@ -9,7 +9,7 @@ use crate::traits::{GameError, GhostClient, Kept, MAX_BATCH_CALLS, rate_limit_wa
 use crate::transport::Transport;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -607,6 +607,12 @@ impl GhostClient for Client {
         Some(self.events.as_ref()?.recent(name, within))
     }
 
+    fn set_out_of_reach(&self, ships: HashSet<String>) {
+        if let Some(events) = &self.events {
+            events.set_out_of_reach(ships);
+        }
+    }
+
     fn is_in_front(&self) -> Option<bool> {
         Some(process_in_front()? == self.game_pid?)
     }
@@ -912,6 +918,9 @@ mod unix_tests {
         let short = Duration::from_millis(30);
         assert_eq!(client.wait_event(&["scan_finished"], short).await.unwrap(), None);
         assert!(started.elapsed() >= short);
+        // What a look finds out of reach holds for all who follow the feed.
+        client.set_out_of_reach(["far".to_owned()].into());
+        assert_eq!(feed.out_of_reach(), ["far".to_owned()].into());
     }
 
     #[tokio::test]

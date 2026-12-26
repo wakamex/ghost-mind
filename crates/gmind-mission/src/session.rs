@@ -950,9 +950,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.lens_tracker.prune_stale(now_ms());
 
-        let in_vain = snap.npcs.iter().filter(|npc| snap.attacks_in_vain(npc, limits));
-        let in_vain: HashSet<&str> = in_vain.map(|npc| npc.ball_id.as_str()).collect();
-        self.signals.forget_attackers(|who| in_vain.contains(who));
+        self.signals.forget_far_attackers();
         let (hit, locked) = (self.signals.take_under_fire(), self.signals.take_locked());
         let (hit, locked) = (hit && !snap.stands_raiders || snap.hit_by_another, locked && !snap.stands_raiders);
         ws.threats.under_active_fire |= hit;

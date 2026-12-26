@@ -202,6 +202,18 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_friend_who_locks_the_ship_from_farther_than_any_weapon_reaches_stays_one() {
+        for (km, is_friend) in [(99.0, false), (101.0, true)] {
+            let mut game = beside_two();
+            game.players = vec![("Mate", [501_505.0, km * 1_000.0, 0.0], [0.0; 3])];
+            game.attackers = vec!["Mate"];
+            let snap = read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
+            assert_eq!(snap.all_players.is_empty(), is_friend, "{km} km");
+            assert_eq!(game.signals.feed.out_of_reach().contains("Mate"), is_friend, "{km} km");
+        }
+    }
+
     #[test]
     fn a_ship_that_only_bears_the_name_of_a_friend_is_none() {
         let limits = profile("Pal", "friend");

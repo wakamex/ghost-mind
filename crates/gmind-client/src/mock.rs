@@ -4,7 +4,7 @@ use crate::catalog::CatalogSchema;
 use crate::traits::{GameError, GhostClient, Kept};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -350,6 +350,8 @@ impl GhostClient for MockClient {
     fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
         None
     }
+
+    fn set_out_of_reach(&self, _ships: HashSet<String>) {}
 
     fn is_in_front(&self) -> Option<bool> {
         None

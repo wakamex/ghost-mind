@@ -303,6 +303,10 @@ struct RollingWireState {
     baseline_hull: Option<(f64, f64)>,
     fight: Fight,
     got_away: bool,
+    /// Attacks and locks of which the game has told: whether it was more than a lock, by whom and when.
+    attacks: Vec<(bool, Value, u64)>,
+    /// When the game last listed the ships.
+    listed_ms: u64,
     pending_under_fire: bool,
     pending_locked: bool,
     under_fire_until_ms: u64,
@@ -314,8 +318,29 @@ struct RollingWireState {
 }
 
 impl RollingWireState {
+    /// Takes up the attacks of which the game has told, but for those by ships too far away to do this one any harm. The
+    /// next list tells how far away a ship is, so until then an attack waits. Returns whether any was more than a lock.
+    fn weigh_attacks(&mut self, snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
+        let far = snap.out_of_reach(limits);
+        let listed_ms = self.listed_ms;
+        let mut is_shot_at = false;
+        for (is_shot, by, at_ms) in self.attacks.extract_if(.., |(.., at_ms)| *at_ms <= listed_ms) {
+            if by.as_str().is_some_and(|by| far.contains(by)) {
+                continue;
+            }
+            if is_shot {
+                (is_shot_at, self.pending_under_fire) = (true, true);
+                self.under_fire_until_ms = self.under_fire_until_ms.max(at_ms.saturating_add(15_000));
+            } else {
+                self.pending_locked = true;
+            }
+        }
+        is_shot_at
+    }
+
     fn reset_session(&mut self, override_char: Option<u64>) {
         (self.baseline_hull, self.fight) = (None, Fight::default());
+        self.attacks.clear();
         self.pending_under_fire = false;
         self.pending_locked = false;
         self.under_fire_until_ms = 0;
@@ -1151,12 +1176,8 @@ pub fn replay_wire_logs(
                 let payload = rec.get("payload").unwrap_or(&Value::Null);
                 let ev_ts = ts_ms.unwrap_or(report.ticks_evaluated * 1_000);
                 match name {
-                    "attacked_by" => {
-                        if is_incoming_combat_hit(payload) || payload.get("ball_id").is_some() {
-                            state.pending_under_fire = true;
-                            state.under_fire_until_ms = ev_ts.saturating_add(15_000);
-                            fight_active = true;
-                        }
+                    "attacked_by" | "locked_by" => {
+                        state.attacks.push((name == "attacked_by", payload["ball_id"].clone(), ev_ts));
                     }
                     "game_message" => {
                         if is_incoming_combat_hit(payload) {
@@ -1280,15 +1301,13 @@ pub fn replay_wire_logs(
                                 Some((state.hull_max_hp - hull).max(0.0));
                         }
                     }
-                    "locked_by" => {
-                        state.pending_locked = true;
-                    }
                     "cast_arrived" | "cast_landed" => {
                         if let Some(t) = ts_ms {
                             state.cast_cooldown_until_ms = t.saturating_add(20_000);
                         }
                         if cast_got_away(payload) {
                             (state.baseline_hull, state.got_away) = (None, true);
+                            state.attacks.clear();
                             state.pending_under_fire = false;
                             state.pending_locked = false;
                             state.under_fire_until_ms = 0;
@@ -1386,6 +1405,7 @@ pub fn replay_wire_logs(
                 "list_ships" => {
                     let ships = state.ships.insert(result.clone());
                     recall_ships(ships, &mut state.ships_known);
+                    state.listed_ms = ts_ms.unwrap_or_default();
                 }
                 "get_cast_status" => state.cast_status = Some(result.clone()),
                 "get_dock_status" => state.dock_status = Some(result.clone()),
@@ -1560,6 +1580,7 @@ pub fn replay_wire_logs(
                     if built.synthetic_fit_from_policy {
                         fight_val.synthetic_fit_from_policy = true;
                     }
+                    fight_active |= state.weigh_attacks(&snap, &limits);
                     let struck = state.pending_under_fire || state.pending_locked;
                     let now = Duration::from_millis(tick_now);
                     let may_rest = snap.is_shaded(limits.sunlit_k) || snap.cannot_move();
@@ -2508,7 +2529,7 @@ mod tests {
             look(260_000, &[("Third", 5_000.0), ("First", 3_000.0), ("Second", 4_000.0)], false).to_vec(),
             look(380_000, &[("First", 3_000.0)], false).to_vec(),
             look(500_001, &[("Raider", 3_000.0)], true).to_vec(),
-            look(510_000, &[("Raider", 200_000.0)], true).to_vec(),
+            look(510_000, &[("Raider", 90_000.0)], true).to_vec(),
             look(599_000, &[("Husk", 3_000.0)], true).to_vec(),
             look(600_000, &[("Husk", 3_000.0)], true).to_vec(),
             vec![poll(700_000, "list_abilities", bare)],
@@ -2684,6 +2705,29 @@ mod tests {
             assert_eq!(report.ticks_evaluated, 6);
             let attacked = BTreeMap::from([("Hit".to_owned(), attacked_ticks)]);
             assert_eq!(report.escape_ticks_by_contact, attacked, "{outcome}");
+        }
+    }
+
+    #[test]
+    fn a_replay_weighs_an_attack_by_how_far_away_the_next_list_shows_the_attacker() {
+        // A lock alone counts at one look, as in the daemon.
+        for (told, from_near) in [("attacked_by", 2), ("locked_by", 1)] {
+            for (km, attacked_ticks) in [(178.5, 0), (99.0, from_near)] {
+                let look = || look_from(1);
+                let ship = json!({"ball_id": "s-1", "type_name": "", "npc": false, "distance": km * 1_000.0});
+                let records = alone_in_shade().into_iter().chain([
+                    look(),
+                    event(told, json!({"ball_id": "s-1"})),
+                    look(),
+                    poll("list_ships", json!({"ships": [ship]})),
+                    look(),
+                    look(),
+                ]);
+                let report = replayed(records, 1..);
+                assert_eq!(report.ticks_evaluated, 4);
+                let ticks: u64 = report.escape_ticks_by_contact.values().sum();
+                assert_eq!(ticks, attacked_ticks, "{told} from {km} km: {:?}", report.escape_ticks_by_contact);
+            }
         }
     }
 

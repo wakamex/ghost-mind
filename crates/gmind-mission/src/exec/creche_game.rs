@@ -19,6 +19,7 @@ use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::{GameError, GhostClient, Kept};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::Duration;
 
 const DOCK_REACH_M: f64 = 250.0;
@@ -646,6 +647,10 @@ impl GhostClient for CrecheGame {
 
     fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
         None
+    }
+
+    fn set_out_of_reach(&self, ships: HashSet<String>) {
+        self.ship.set_out_of_reach(ships);
     }
 
     fn is_in_front(&self) -> Option<bool> {

@@ -5,7 +5,7 @@
 //! `wait_event` then ends the moment the event arrives.
 
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -27,6 +27,8 @@ struct EventLog {
     latest: VecDeque<Event>,
     /// When the ship last landed from a cast.
     landed: Option<Instant>,
+    /// The ships, by ball id, that are too far away to do this one any harm.
+    out_of_reach: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -48,6 +50,7 @@ impl EventFeed {
         log.latest.push_back(Event { at: Instant::now(), name: name.to_owned(), urgent, body });
         if name == "cast_arrived" {
             log.landed = Some(Instant::now());
+            log.out_of_reach.clear();
         }
         drop(log);
         self.arrived.notify_waiters();
@@ -57,6 +60,16 @@ impl EventFeed {
     pub fn since_landing(&self) -> Option<Duration> {
         let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         log.landed.map(|at| at.elapsed())
+    }
+
+    /// Takes note of the ships, by ball id, that are too far away to do this one any harm, in place of those from before.
+    /// It holds until the next landing at most.
+    pub fn set_out_of_reach(&self, ships: HashSet<String>) {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner).out_of_reach = ships;
+    }
+
+    pub fn out_of_reach(&self) -> HashSet<String> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner).out_of_reach.clone()
     }
 
     /// The events called `name` that came within the last `within`, unless too many have come since.
