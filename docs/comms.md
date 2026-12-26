@@ -31,7 +31,9 @@ gmind comms join                      # the first one of the tribe
 gmind comms join --tell npub1...      # everybody else names one member who has joined
 ```
 
-`join` shows you the text that names your character and your keys, and the game asks whether gmind may use your wallet. Click Allow within a minute. The wallet then signs this one text, which sends nothing and spends nothing, and gmind keeps no token for the wallet. The gminds of the tribe tell each other who has joined, so it is enough to name one member. With `gmind comms watch` running it takes a few seconds until everybody knows a newcomer, and without it until their next `gmind comms inbox --sync`.
+`join` shows you the text that names your character and your keys, and the game asks whether gmind may use your wallet. Click Allow within a minute. The game has no permission for signing a text alone, so what you allow the program `gmind-join` there covers everything that your wallet can do: spend, trade and sign transactions. gmind signs this one text with it, which sends nothing and spends nothing, and then forgets its key, so that nobody can use the permission any more. The game lists it until you revoke it there (Settings, GHOST PROTOCOL), and what the wallet has signed holds without it. Allow it only when you have just run `join` yourself, since any program on your PC could ask under this name.
+
+The gminds of the tribe tell each other who has joined, so it is enough to name one member. With `gmind comms watch` running it takes a few seconds until everybody knows a newcomer, and without it until their next `gmind comms inbox --sync`.
 
 Whoever you know in this way stands in `gmind comms room` with the name of their character, as in `Bob (tribe)`. You can write to them with `--to bob`, `--tribe` goes to them as well, and they can write to you and send you [missions that wait for your answer](#missions-from-your-tribe). They get nothing else from it: only somebody on your roster can see or fly your ship.
 

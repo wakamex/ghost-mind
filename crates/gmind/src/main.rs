@@ -3196,12 +3196,17 @@ fn character_in_game(character: Option<&str>, pid: Option<u64>) -> Result<(Insta
 #[cfg(feature = "comms")]
 async fn sign_text(inst: &Instance, name: &str, text: &str) -> Result<gmind_comms::Proof> {
     println!("The wallet of {name} signs this text:\n\n{text}\n");
-    println!("For this alone gmind asks for the scope \"wallet\", as the program \"gmind-join\", and it keeps no token.");
+    println!("The game has no permission for signing a text alone. So its prompt lets the program \"gmind-join\" use \
+              your wallet for everything: spend, trade and sign transactions. gmind signs this one text with it and \
+              then forgets its key to it. Allow it only now that you have run this yourself, since any program could \
+              ask under this name.");
     println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
     let mut client = Client::connect(inst).await?;
     let record = client.pair("gmind-join", name, &["wallet"]).await.context("pairing failed")?;
     client.login_record(&record);
     let answer = client.call("sign_dapp_message", json!({"message": text})).await;
+    println!("The game lists \"gmind-join\" with this permission until you revoke it (Settings, GHOST PROTOCOL). What \
+              the wallet has signed holds without it.");
     let answer = answer.context("the wallet has not signed. While a daemon flies the ship, the game takes this from no \
                                  other program, so stop the daemon for a moment")?;
     serde_json::from_value(answer).context("the game has answered without a signature")
