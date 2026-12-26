@@ -44,9 +44,10 @@ pub(crate) struct GameHunter {
     /// For each of the ship's slugs at them, once it hit or went past: whether they were in a Leap when it left and when it
     /// got to them, and whether it hit.
     pub taken: Vec<(bool, bool, bool)>,
-    /// How many slugs they fired and how many of those hit, and when they were destroyed.
+    /// How many slugs they fired and how many of those hit, when the first hit, and when they were destroyed.
     pub fired: usize,
     pub hit: usize,
+    pub first_hit_s: Option<f64>,
     pub destroyed_s: Option<f64>,
 }
 
@@ -72,6 +73,7 @@ impl GameHunter {
             taken: Vec::new(),
             fired: 0,
             hit: 0,
+            first_hit_s: None,
             destroyed_s: None,
         }
     }
@@ -147,6 +149,7 @@ impl LeapGame {
         });
         for _ in 0..hits {
             them.hit += 1;
+            them.first_hit_s.get_or_insert(now_s);
             self.ship.hull_damage += them.damage;
             if !self.attackers.contains(&them.name) {
                 self.attackers.push(them.name);

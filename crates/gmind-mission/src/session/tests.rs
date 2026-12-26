@@ -4350,6 +4350,11 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
                 gun.shots.len(), hits_on(&game, "Raider"), them.hit, them.fired
             );
             let moved = named(&log, "fight_moved");
+            // The fight begins with the hit that the game tells at its start. The ship moves by the strategy from its first
+            // second and fires from its second, before Raider's first slug gets there.
+            let moves_s = game.keyed_s.into_iter().chain(game.engaged.first().map(|(at, _)| *at)).fold(f64::INFINITY, f64::min);
+            let (fires_s, hit_s) = (gun.shots[0].0, them.first_hit_s.unwrap_or(f64::INFINITY));
+            assert!(moves_s < 1.0 && fires_s < 2.0 && fires_s < hit_s, "{summary}: moves at {moves_s:.2} s, fires at {fires_s:.2} s, hit at {hit_s:.2} s");
             // Each slug that got to Raider tells whether a Leap drove them as it left and as it got there.
             let slugs = named(&log, "fight_slug");
             assert_eq!(slugs.len(), them.taken.len(), "{summary}: {slugs:?}");

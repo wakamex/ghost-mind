@@ -481,6 +481,8 @@ pub(crate) struct LeapGame {
     pub sun_k: f64,
     /// Time and position of every Leap engagement and release.
     pub engaged: Vec<(f64, Vec3)>,
+    /// When a flight key was first held.
+    pub keyed_s: Option<f64>,
     pub released: Vec<(f64, Vec3)>,
     /// How many Leaps the game lets start.
     pub most_leaps: usize,
@@ -873,6 +875,7 @@ impl LeapGame {
             tells_hull: true,
             sunny_k: 480.0,
             sun_k: 560.0,
+            keyed_s: None,
             engaged: Vec::new(),
             released: Vec::new(),
             most_leaps: usize::MAX,
@@ -1877,6 +1880,9 @@ impl LeapGame {
             }
             "set_flight_input" => {
                 (self.pitch, self.yaw) = (at("pitch"), at("yaw"));
+                if (self.pitch, self.yaw) != (0.0, 0.0) {
+                    self.keyed_s.get_or_insert(self.time_s);
+                }
                 // A key let go stops the turn that it held.
                 if self.yaw == 0.0 {
                     self.spin = [0.0; 3];
