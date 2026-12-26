@@ -32,10 +32,10 @@ use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 /// JSON request sent over stdin to an optional private local collision/octree detour hook.
 /// Keeps client-extracted collision meshes and octree caches strictly outside public `gmind`.
@@ -82,9 +82,51 @@ pub struct WaypointDetourHook {
     pub timeout: Duration,
 }
 
+/// Splits a hook command line into argv tokens, honoring single and double quotes at token
+/// boundaries (or immediately after `=`) while preserving Windows path backslashes and unquoted
+/// inline JSON payloads such as `echo {"kind":"clear"}`.
+pub(crate) fn split_command_line(spec: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = spec.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') if ch == '\'' => quote = None,
+            Some('"') if ch == '"' => quote = None,
+            Some('"') if ch == '\\' && chars.peek() == Some(&'"') => {
+                current.push(chars.next().unwrap_or('"'));
+            }
+            Some(_) => current.push(ch),
+            None if (ch == '\'' || ch == '"') && (!in_token || current.ends_with('=')) => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        bail!("unterminated quote in command specification");
+    }
+    if in_token {
+        args.push(current);
+    }
+    Ok(args)
+}
+
 impl WaypointDetourHook {
     pub fn parse_spec(spec: &str) -> Result<Self> {
-        let command: Vec<String> = spec.split_whitespace().map(str::to_owned).collect();
+        let command = split_command_line(spec)?;
         if command.is_empty() {
             bail!("detour hook command cannot be empty");
         }
@@ -99,56 +141,64 @@ impl WaypointDetourHook {
         self
     }
 
-    /// Queries the external local detour hook with a strict timeout, killing the child process if
-    /// it fails to answer in time. Returns `DetourReply::Clear` if no command is configured.
-    pub fn query(&self, req: &DetourQuery) -> Result<DetourReply> {
-        use std::io::Read;
-
+    /// Queries the external local detour hook asynchronously with a wall-clock timeout, killing
+    /// the child process on timeout or drop (`kill_on_drop(true)`). Uses a real wall-clock waiter
+    /// so paused-time Tokio tests do not prematurely time out real OS subprocesses.
+    pub async fn query(&self, req: &DetourQuery) -> Result<DetourReply> {
         if self.command.is_empty() {
             return Ok(DetourReply::Clear);
         }
         let body = serde_json::to_vec(req)?;
-        let mut child = Command::new(&self.command[0])
-            .args(&self.command[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("spawning detour hook {}", self.command[0]))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&body);
-        }
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("detour hook missing stdout pipe")?;
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait()? {
-                Some(st) => break st,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!(
-                        "detour hook {} timed out after {} ms",
-                        self.command[0],
-                        self.timeout.as_millis()
-                    );
+        let command = self.command.clone();
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let run = async {
+                let mut child = tokio::process::Command::new(&command[0])
+                    .args(&command[1..])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .with_context(|| format!("spawning detour hook {}", command[0]))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&body).await;
                 }
-                None => std::thread::sleep(Duration::from_millis(5)),
+                let out = child
+                    .wait_with_output()
+                    .await
+                    .with_context(|| format!("waiting for detour hook {}", command[0]))?;
+                if !out.status.success() {
+                    bail!("detour hook exited with status {}", out.status);
+                }
+                serde_json::from_slice(&out.stdout).context("parsing DetourReply JSON from detour hook")
+            };
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let deadline = tokio::task::spawn_blocking(move || {
+                matches!(done_rx.recv_timeout(timeout), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+            });
+            let res = tokio::select! {
+                biased;
+                res = run => Some(res),
+                timed_out = deadline => {
+                    if timed_out.unwrap_or(true) {
+                        None
+                    } else {
+                        Some(Err(anyhow::anyhow!("detour hook waiter cancelled")))
+                    }
+                }
+            };
+            drop(done_tx);
+            match res {
+                Some(res) => res,
+                None => bail!(
+                    "detour hook {} timed out after {} ms",
+                    command[0],
+                    timeout.as_millis()
+                ),
             }
-        };
-        let out = reader.join().unwrap_or_default();
-        if !status.success() {
-            bail!("detour hook exited with status {status}");
-        }
-        serde_json::from_slice(&out).context("parsing DetourReply JSON from detour hook")
+        })
+        .await
     }
 }
 
@@ -900,24 +950,33 @@ async fn travel(
         (leg_from_m, leg_since) = (dist, tokio::time::Instant::now());
 
         // Consult optional external local collision/octree detour hook (strictly timed).
-        let ask_hook = |to: Vec3| {
-            let solar_system_id = snap.solar_system_id;
+        let detour_hook = ctx.options.detour_hook.as_ref();
+        let solar_system_id = snap.solar_system_id;
+        let ask_hook = |to: Vec3| async move {
+            let hook = detour_hook?;
             let way = DetourQuery { solar_system_id, from: here, to, ship_radius_m: 30.0, surroundings: None };
-            ctx.options.detour_hook.as_ref()?.query(&way).ok()
+            hook.query(&way).await.ok()
         };
         let pass_from_m = if passed { MULTIHOP_LEAP_MIN_M } else { PASS_FROM_M };
         let beside = pass.filter(|_| dist >= pass_from_m).and_then(|pass| aim_beside(here, to, pass));
-        let beside = beside.filter(|Beside { aim, .. }| {
-            ctx.options.check_destination(snap.solar_system_id, *aim).is_ok()
-                && danger_at(*aim).is_none()
-                && ask_hook(*aim).map_or(pass.is_some_and(|pass| pass.is_free), |reply| reply == DetourReply::Clear)
-        });
+        let beside = match beside {
+            Some(cand)
+                if ctx.options.check_destination(snap.solar_system_id, cand.aim).is_ok()
+                    && danger_at(cand.aim).is_none() =>
+            {
+                let clear = ask_hook(cand.aim)
+                    .await
+                    .map_or(pass.is_some_and(|pass| pass.is_free), |reply| reply == DetourReply::Clear);
+                clear.then_some(cand)
+            }
+            _ => None,
+        };
         // A guided flight goes around what is in the way. A Leap has to be aimed past it.
         let mut leg_target = destination;
         let mut aim = around.map_or(Some(destination), |body| aim_past(here, destination, body));
         if let Some(Beside { aim: clear, .. }) = beside {
             aim = Some(clear);
-        } else if let Some(reply) = ask_hook(aim.unwrap_or(destination)) {
+        } else if let Some(reply) = ask_hook(aim.unwrap_or(destination)).await {
             match reply {
                 DetourReply::Clear => {}
                 DetourReply::Shut => {
@@ -2345,12 +2404,30 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn detour_hook_enforces_timeout_without_hanging() {
+    fn split_command_line_handles_quotes_and_windows_paths() {
+        let parsed = WaypointDetourHook::parse_spec(
+            r#""C:\Program Files\Ghost Tools\router.exe" --map 'C:\Data Dir\atlas.json' --fast"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.command,
+            vec![
+                r"C:\Program Files\Ghost Tools\router.exe",
+                "--map",
+                r"C:\Data Dir\atlas.json",
+                "--fast",
+            ]
+        );
+        assert!(WaypointDetourHook::parse_spec(r#""unterminated"#).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detour_hook_enforces_timeout_without_hanging() {
         let mut hook = WaypointDetourHook::parse_spec("sleep 5").unwrap();
         hook.timeout = Duration::from_millis(60);
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let err = hook
             .query(&DetourQuery {
                 solar_system_id: 1,
@@ -2359,6 +2436,7 @@ mod tests {
                 ship_radius_m: 30.0,
                 surroundings: None,
             })
+            .await
             .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
         assert!(

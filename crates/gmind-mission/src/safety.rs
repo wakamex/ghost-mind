@@ -310,7 +310,7 @@ pub(crate) fn recall_ships(ships: &mut Value, known: &mut HashMap<String, Value>
 
 /// Fills in what this reply to `list_ships` leaves out, as far as the game has told `client` of it before.
 pub(crate) fn recall(client: &mut impl GhostClient, ships: &mut Value) {
-    if let Some(kept) = client.kept() {
+    if let Some(mut kept) = client.kept() {
         recall_ships(ships, &mut kept.ships);
     }
 }
@@ -1688,7 +1688,7 @@ async fn build_live_world_state_inner(
         (mods, stats) = (replies.next().flatten(), replies.next().flatten());
         let radius_m = replies.next().flatten().as_ref().and_then(ghost_world::wire::parse_root_turn_radius);
         if let Some(told) = snapshot.ship_ball_id.clone().zip(radius_m)
-            && let Some(kept) = client.kept()
+            && let Some(mut kept) = client.kept()
         {
             kept.turn_radius_m = Some(told);
         }
@@ -1792,23 +1792,28 @@ async fn read_temperature(
     let moving = ship["speed"].as_f64().unwrap_or(0.0) >= CRAFT_PARKED_SPEED_MPS;
     let mut others = ships["ships"].as_array().into_iter().flatten();
     let attacked = others.any(|s| s["attacking_me"] == true || s["targeting_me"] == true);
-    let kept = client.kept().and_then(|kept| kept.temperature.as_ref()).filter(|kept| {
-        let here = match (place, kept.place) {
-            (Some(now), Some(then)) => norm(sub(now, then)) < SAME_PLACE_M,
-            (now, then) => now == then,
-        };
-        let below_sunlit = |key: &str| kept.reply[key].as_f64().is_some_and(|k| k < limits.sunlit_k);
-        let cool = below_sunlit("external") && below_sunlit("internal");
-        let holds = if here && cool { COOL_READING_HOLDS } else { READING_HOLDS };
-        let same_ship = kept.ship_item_id == ship_item_id;
-        same_ship && !attacked && (here || moving) && kept.at.elapsed() < holds
+    let kept_reply = client.kept().and_then(|kept| {
+        kept.temperature
+            .as_ref()
+            .filter(|kept| {
+                let here = match (place, kept.place) {
+                    (Some(now), Some(then)) => norm(sub(now, then)) < SAME_PLACE_M,
+                    (now, then) => now == then,
+                };
+                let below_sunlit = |key: &str| kept.reply[key].as_f64().is_some_and(|k| k < limits.sunlit_k);
+                let cool = below_sunlit("external") && below_sunlit("internal");
+                let holds = if here && cool { COOL_READING_HOLDS } else { READING_HOLDS };
+                let same_ship = kept.ship_item_id == ship_item_id;
+                same_ship && !attacked && (here || moving) && kept.at.elapsed() < holds
+            })
+            .map(|kept| kept.reply.clone())
     });
-    if let Some(kept) = kept {
-        return Ok(kept.reply.clone());
+    if let Some(reply) = kept_reply {
+        return Ok(reply);
     }
     let reply =
         client.call("get_temperature", json!({})).await.context("get_temperature failed")?;
-    if let Some(kept) = client.kept() {
+    if let Some(mut kept) = client.kept() {
         let at = Instant::now();
         kept.temperature = Some(KeptReply { at, ship_item_id, place, reply: reply.clone() });
     }
@@ -1866,9 +1871,22 @@ fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot, part
         return false;
     }
     let Some(hits) = hits_told(client) else { return partner.is_none_or(|partner| !partner.is_alone) };
-    let kept = client.kept().into_iter().flat_map(|kept| kept.ships.values()).filter(|ship| ship["npc"] == true);
-    let kept = kept.filter_map(|ship| ship["type_name"].as_str());
-    let raiders: HashSet<&str> = snap.npcs.iter().map(|npc| npc.type_name.as_str()).chain(kept).collect();
+    let kept_raiders: Vec<String> = client
+        .kept()
+        .map(|kept| {
+            kept.ships
+                .values()
+                .filter(|ship| ship["npc"] == true)
+                .filter_map(|ship| ship["type_name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let raiders: HashSet<&str> = snap
+        .npcs
+        .iter()
+        .map(|npc| npc.type_name.as_str())
+        .chain(kept_raiders.iter().map(String::as_str))
+        .collect();
     let is_raiders = |text: &str| {
         let by = text.split_once(" from ").and_then(|(_, by)| by.split_once(" - "));
         by.is_some_and(|(who, how)| raiders.contains(who) && !how.contains(" - "))
@@ -1891,8 +1909,9 @@ fn pilot_target_ball_id(
 ) -> Option<String> {
     let is_theirs = |entry: &&Value| entry["npc"] != true && character_id(&entry["pilot_id"]) == Some(pilot_id);
     let ship = ships["ships"].as_array()?.iter().find(is_theirs)?;
-    let tribe = client.kept().and_then(|kept| kept.tribe.as_ref());
-    let is_member = tribe.is_some_and(|(_, members)| members.contains(&pilot_id));
+    let is_member = client
+        .kept()
+        .is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id)));
     let name = ship["pilot_name"].as_str().unwrap_or("");
     let is_friend_profile = !name.is_empty()
         && limits.pilot_profiles.iter().any(|profile| {
@@ -1942,7 +1961,7 @@ async fn see_surroundings(
     know_tribe(client, &snap, limits).await;
     set_friends_apart(client, &mut snap, limits);
     if snap.all_players.iter().any(|ship| !ship.friend)
-        && let Some(kept) = client.kept()
+        && let Some(mut kept) = client.kept()
     {
         kept.stranger = Some(Instant::now());
     }

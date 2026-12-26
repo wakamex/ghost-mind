@@ -145,8 +145,6 @@ pub struct EventSignals {
     pub scan_finished: AtomicBool,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
-    /// Whether a Leap that was to take the ship out of danger did not start.
-    pub(crate) leap_refused: AtomicBool,
     /// How many [`NeedsAnswers`] there are.
     need_answers: AtomicUsize,
     /// How many [`OnlyWaits`] there are.
@@ -1092,45 +1090,6 @@ impl CharacterSheetTracker {
         }
 
         events
-    }
-}
-
-/// Step-boundary mission checkpoint (`mission_state.json`) enabling safe restarts and binary swaps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MissionCheckpoint {
-    pub mission_path: String,
-    pub next_step: usize,
-    pub updated_ms: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub note: String,
-}
-
-impl MissionCheckpoint {
-    pub fn load(path: &Path) -> Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading mission checkpoint {}", path.display()))?;
-        let cp: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing mission checkpoint {}", path.display()))?;
-        Ok(Some(cp))
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    }
-
-    pub fn clear(path: &Path) {
-        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -2677,16 +2636,10 @@ pub fn read_daemon_status(status_file: &Path) -> Result<Option<DaemonStatus>> {
 }
 
 pub(crate) fn write_daemon_status(status_file: &Path, status: &DaemonStatus) {
-    if let Some(parent) = status_file.parent()
-        && !parent.as_os_str().is_empty()
+    if let Ok(text) = serde_json::to_string_pretty(status)
+        && let Err(err) = ghost_world::atomic_write_file(status_file, text.as_bytes())
     {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(status) {
-        let tmp = status_file.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, status_file);
-        }
+        eprintln!("warning: failed to write daemon status {}: {err}", status_file.display());
     }
 }
 
@@ -3090,23 +3043,6 @@ mod tests {
         let log = std::fs::read_to_string(&log_path).unwrap();
         assert!(log.contains("psf_snapshot") && !log.contains(r#""contact":"Hit""#), "{log}");
         assert!(!log.contains(r#""name":"repair""#), "{log}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mission_checkpoint_round_trips_and_clears() {
-        let dir = temp_dir("ckpt");
-        let path = dir.join("mission_state.json");
-        let cp = MissionCheckpoint {
-            mission_path: "missions/mine-and-shade.gmind".into(),
-            next_step: 2,
-            updated_ms: 12345,
-            note: "in shade".into(),
-        };
-        cp.save(&path).unwrap();
-        assert_eq!(MissionCheckpoint::load(&path).unwrap(), Some(cp));
-        MissionCheckpoint::clear(&path);
-        assert_eq!(MissionCheckpoint::load(&path).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

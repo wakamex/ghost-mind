@@ -50,7 +50,7 @@ pub(crate) async fn know_tribe_now(client: &mut impl GhostClient, me: Option<u64
         }
         Err(err) => return Err(err),
     };
-    if let Some(kept) = client.kept() {
+    if let Some(mut kept) = client.kept() {
         kept.tribe = Some((Instant::now(), members));
     }
     Ok(())
@@ -76,15 +76,15 @@ pub(crate) fn set_friends_apart(client: &mut impl GhostClient, snap: &mut Safety
 pub(crate) struct Friends<'a> {
     limits: &'a SafetyLimits,
     /// The members of the ship's tribe, when the game has told them.
-    members: Option<&'a HashSet<u64>>,
+    members: Option<HashSet<u64>>,
     /// What the game has told of the hits on the ship in the present fight.
     hits: Vec<String>,
 }
 
 impl<'a> Friends<'a> {
-    pub(crate) fn of(client: &'a mut impl GhostClient, limits: &'a SafetyLimits) -> Self {
+    pub(crate) fn of(client: &mut impl GhostClient, limits: &'a SafetyLimits) -> Self {
         let hits = hits_told(client).unwrap_or_default();
-        let members = client.kept().and_then(|kept| kept.tribe.as_ref()).map(|(_, members)| members);
+        let members = client.kept().and_then(|kept| kept.tribe.as_ref().map(|(_, members)| members.clone()));
         Self { limits, members, hits }
     }
 
@@ -99,7 +99,7 @@ impl<'a> Friends<'a> {
         ship.pilot_id.is_some_and(|id| match profile {
             Some(profile) => profile.tier == PilotThreatTier::Friend,
             None => {
-                self.members.is_some_and(|members| members.contains(&id))
+                self.members.as_ref().is_some_and(|members| members.contains(&id))
                     && !self.limits.avoid_pilots.iter().any(is_named)
             }
         })
@@ -125,11 +125,16 @@ impl Partner {
     /// `None` for a ship that does not spar. The friends have to be [set apart](set_friends_apart) in `snap`.
     pub(crate) fn of(client: &mut impl GhostClient, snap: &SafetySnapshot, limits: &SafetyLimits) -> Option<Self> {
         let ball_id = limits.spars_with.as_ref()?;
-        let ship = client.kept().and_then(|kept| kept.ships.get(ball_id));
-        let name = ship
-            .and_then(|ship| ship["pilot_name"].as_str())
-            .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
+        let name = client
+            .kept()
+            .and_then(|kept| {
+                kept.ships
+                    .get(ball_id)?
+                    .get("pilot_name")?
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| {
                 snap.friends
                     .iter()

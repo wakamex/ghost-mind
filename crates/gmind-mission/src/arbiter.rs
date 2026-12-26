@@ -21,8 +21,7 @@ use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::exec::wreck_clock::WreckClock;
 use crate::guard::{
     LASER_KILL_RANGE_M, can_cast_away, cast_away, close_armed_attacker_needs_leap_first, far_escape_point,
-    leaps_from_a_player, next_escape_seed, open_range_escape_point, place_aside, recent_escape_points,
-    record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
+    leaps_from_a_player, open_range_escape_point, place_aside, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::{Requirements, mission_sha256};
 use crate::raid::cast_away_s;
@@ -1362,15 +1361,15 @@ impl EscapeMode {
                                     candidate_point,
                                     here,
                                     &world.ws,
-                                    &recent_escape_points(),
-                                    next_escape_seed(),
+                                    &options.escape_memory.recent(),
+                                    options.escape_memory.next_seed(),
                                 );
                                 let company = company_in(&world.ws, &world.snap, &options.limits);
                                 let aside = company
                                     .filter(|_| steps_aside)
                                     .and_then(|company| place_aside(&company, &world.ws, here, varied));
                                 let away = aside.unwrap_or(varied);
-                                record_recent_escape_point(away);
+                                options.escape_memory.record(away);
                                 away
                             } else {
                                 candidate_point
@@ -1591,14 +1590,8 @@ impl ArbiterState {
     pub fn save(&mut self) -> Result<()> {
         let Some(path) = &self.file else { return Ok(()) };
         self.updated_ms = now_ms();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
+        let text = serde_json::to_string_pretty(self)?;
+        ghost_world::atomic_write_file(path, text.as_bytes())?;
         Ok(())
     }
 

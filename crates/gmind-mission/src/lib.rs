@@ -51,7 +51,7 @@ pub use daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S,
     DEFAULT_CLIENT_EXIT_AFTER_S, DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S,
     DaemonConfig, DaemonControl, DaemonHealth, DaemonReport, DaemonStatus, EventSignals,
-    LEASE_HEARTBEAT_MAX_AGE, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, MissionCheckpoint,
+    LEASE_HEARTBEAT_MAX_AGE, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat,
     PluginHook, ReconnectState, ShadowConfig, ShadowReport, SwapOptions, SwapReport,
     check_daemon_health, classify_skills_pipe_event, clear_control_file, default_daemon_dir, execute_daemon_swap,
     extract_system_security, is_incoming_combat_hit, park_requested, parse_combat_game_message, read_daemon_status,
@@ -82,12 +82,11 @@ pub use fuel::{
 };
 pub use ghost_world;
 pub use guard::{
-    COLD_SPACE_CAST_DIST_M, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_ESCAPE_LEAP_M,
+    COLD_SPACE_CAST_DIST_M, EscapeMemory, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_ESCAPE_LEAP_M,
     MAX_UNPROVEN_HEAT_SHADE_M, MIN_AWAY_ESCAPE_REPEAT_M, MIN_COLD_ESCAPE_REPEAT_M, cast_away,
     cast_to_cold_space, close_armed_attacker_needs_leap_first,
     cold_space_cast_candidates, ensure_leap_reachable, evaluate_guard_chain,
-    next_escape_seed, open_range_escape_point, point_within_a_leap, recent_escape_points,
-    record_recent_escape_point, seed_recent_escape_points, shade_within_a_leap,
+    open_range_escape_point, point_within_a_leap, shade_within_a_leap,
     should_cast_out_of_heat, vary_away_escape_point,
 };
 pub use lint::{Diagnostic, LintOptions, LintReport, Severity, lint_mission, lint_steps};

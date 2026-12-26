@@ -14,11 +14,13 @@ use gmind_client::{
     select_instance,
 };
 use gmind_mission::sightings::Sightings;
+#[cfg(feature = "comms")]
+use gmind_mission::{LocalOverlay, printable};
 use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LintOptions, LintReport, LocalOverlay, LogSink, LoggingClient, Mission, NewMission,
+    ExecutionPlan, LintOptions, LintReport, LogSink, LoggingClient, Mission, NewMission,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
     SafetyVerdict, SavedWork, Severity, ShadowConfig, StackedMission, StackedState,
     SwapOptions, TribeRoster, UpdateChannel, WaypointDetourHook, add_to_stack, apply_plan,
@@ -29,7 +31,7 @@ use gmind_mission::{
     ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
     load_stack_file, load_stacked_missions_from_file, lock_stack_file, mission_json_schema, mission_sha256,
-    parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, printable, probe_live_wire_schema,
+    parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
     read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
     run_missions, run_shadow_session, run_update, save_overlay_to,
     save_roster_to, spawn_detached_command, split_signed_mission_text, starter_overlay_toml,

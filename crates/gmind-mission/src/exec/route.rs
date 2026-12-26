@@ -151,12 +151,11 @@ async fn plan(
         ship_radius_m: ship["radius"].as_f64().unwrap_or(30.0),
         surroundings: Some(surroundings),
     };
-    // Planning would hold up everything else this thread does.
     let hook = hook.clone().with_timeout(PLAN_TIME);
-    let mut answer = tokio::task::spawn_blocking(move || hook.query(&query));
+    let mut answer = std::pin::pin!(hook.query(&query));
     loop {
         if let Ok(reply) = tokio::time::timeout(Duration::from_secs(1), &mut answer).await {
-            return Ok(reply?.map_err(|err| format!("planning a way through the structure: {err:#}")));
+            return Ok(reply.map_err(|err| format!("planning a way through the structure: {err:#}")));
         }
         ctx.look(client, "planning a way").await?;
     }

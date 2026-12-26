@@ -1,7 +1,7 @@
 //! Offline scripted `GhostClient` implementation for deterministic unit and mission tests.
 
 use crate::catalog::CatalogSchema;
-use crate::traits::{GameError, GhostClient, Kept};
+use crate::traits::{GameError, GhostClient, KeptGuard};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -339,7 +339,7 @@ impl GhostClient for MockClient {
         Err(anyhow!("a scripted client has one connection"))
     }
 
-    fn kept(&mut self) -> Option<&mut Kept> {
+    fn kept(&mut self) -> Option<KeptGuard<'_>> {
         None
     }
 

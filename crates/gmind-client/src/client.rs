@@ -5,13 +5,13 @@ use crate::events::EventFeed;
 use crate::registry::{Endpoint, Instance, process_in_front};
 use crate::secret_file::{read_sealed_secret, write_sealed_secret};
 use crate::token_store::TokenRecord;
-use crate::traits::{GameError, GhostClient, Kept, MAX_BATCH_CALLS, rate_limit_wait, room_wait};
+use crate::traits::{GameError, GhostClient, Kept, KeptGuard, MAX_BATCH_CALLS, rate_limit_wait, room_wait};
 use crate::transport::Transport;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -51,7 +51,7 @@ pub struct Client {
     next_id: u64,
     events: Option<Arc<EventFeed>>,
     events_seen: u64,
-    kept: Kept,
+    kept: Arc<Mutex<Kept>>,
     /// The process of the game, where it is known.
     game_pid: Option<u64>,
 }
@@ -78,7 +78,7 @@ impl Client {
             next_id: 1,
             events: None,
             events_seen: 0,
-            kept: Kept::default(),
+            kept: Arc::default(),
             game_pid: None,
         };
         let reply = client
@@ -100,7 +100,7 @@ impl Client {
             lease_file: self.lease_file.clone(),
             events: self.events.clone(),
             events_seen: self.events_seen,
-            kept: self.kept.clone(),
+            kept: Arc::clone(&self.kept),
             game_pid: self.game_pid,
             ..Self::open(self.endpoint.clone()).await?
         })
@@ -197,8 +197,9 @@ impl Client {
         }
     }
 
-    /// Sends `message` and returns the first reply that `take` accepts, within `limit`. When there is none by
-    /// then, the connection is closed, because whatever is wrong with it holds up the next call as well.
+    /// Sends `message` and returns the first reply that `take` accepts, within `limit`. Taking ownership
+    /// of the transport for the exchange guarantees that a timeout, I/O error, or dropped future closes
+    /// the connection instead of leaving a half-read frame on a live socket.
     async fn exchange<T>(
         &mut self,
         message: &Value,
@@ -206,19 +207,22 @@ impl Client {
         limit: Duration,
         take: impl Fn(Value) -> Option<T>,
     ) -> Result<T> {
-        let transport = self.transport.as_mut().context(NO_CONNECTION)?;
+        let encoded = Transport::encode_json(message)?;
+        let mut transport = self.transport.take().context(NO_CONNECTION)?;
         let answer = async {
-            transport.write_json(message).await?;
+            transport.write_encoded(&encoded).await?;
             loop {
                 if let Some(answer) = take(transport.read_json().await?) {
                     return Ok(answer);
                 }
             }
         };
-        if let Ok(answer) = tokio::time::timeout(limit, answer).await {
-            return answer;
+        if let Ok(result) = tokio::time::timeout(limit, answer).await {
+            if result.is_ok() {
+                self.transport = Some(transport);
+            }
+            return result;
         }
-        self.transport = None;
         bail!("the game gave no answer to {asked} within {} s", limit.as_secs_f64())
     }
 
@@ -595,8 +599,8 @@ impl GhostClient for Client {
         Client::call_batch(self, calls).await
     }
 
-    fn kept(&mut self) -> Option<&mut Kept> {
-        Some(&mut self.kept)
+    fn kept(&mut self) -> Option<KeptGuard<'_>> {
+        Some(KeptGuard::Locked(self.kept.lock().unwrap_or_else(PoisonError::into_inner)))
     }
 
     fn since_landing(&self) -> Option<Duration> {
@@ -873,10 +877,16 @@ mod unix_tests {
         feed.push("locked_by", json!({"event": "locked_by"}), true);
         assert!(client.wait_event(&[], Duration::ZERO).await.unwrap().is_some());
         let place = KeptReply { at: Instant::now(), ship_item_id: Some(7), place: None, reply: Value::Null };
-        client.kept.temperature = Some(place);
+        client.kept.lock().unwrap().temperature = Some(place);
 
         let mut other = client.beside().await.unwrap();
-        assert_eq!((other.game_pid, other.kept.temperature.as_ref().unwrap().ship_item_id), (Some(7), Some(7)));
+        assert_eq!(
+            (other.game_pid, other.kept.lock().unwrap().temperature.as_ref().unwrap().ship_item_id),
+            (Some(7), Some(7))
+        );
+        // Updates on one connection are visible immediately on its sibling.
+        other.kept.lock().unwrap().leap = Some(("ship-7".to_owned(), 7_100.0));
+        assert_eq!(client.kept.lock().unwrap().leap, Some(("ship-7".to_owned(), 7_100.0)));
         // It has heard what the first one has, and hears what comes from now on.
         let short = Duration::from_millis(30);
         assert_eq!(other.wait_event(&[], short).await.unwrap(), None);
@@ -1145,6 +1155,20 @@ mod unix_tests {
         assert_eq!(batches[0], ["get_ship_state", "get_vitals", "list_ships"]);
         assert_eq!(batches[1], ["get_vitals"]);
         assert_eq!(batches.len(), 2 + 1 + BATCH_RATE_LIMIT_RETRIES);
+    }
+
+    #[tokio::test]
+    async fn dropping_an_exchange_mid_read_closes_the_transport() {
+        let mut client = client_of_game(|request| {
+            let cmd = request["params"]["command"].as_str();
+            (cmd != Some("loot")).then(|| json!({"result": {}}))
+        })
+        .await;
+        let cancelled = tokio::time::timeout(Duration::from_millis(40), client.call("loot", json!({}))).await;
+        assert!(cancelled.is_err(), "silent server should cause caller timeout/drop");
+        assert!(client.transport.is_none(), "dropping exchange mid-read must close the transport");
+        let follow_up = client.call("get_temperature", json!({})).await.unwrap_err();
+        assert!(follow_up.to_string().contains(NO_CONNECTION), "{follow_up:#}");
     }
 
     #[tokio::test]

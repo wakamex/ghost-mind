@@ -3067,8 +3067,8 @@ macro_rules! serve {
                 self.see(|game| game.mock.holds_lease())
             }
 
-            fn kept(&mut self) -> Option<&mut Kept> {
-                Some(&mut self.wire.kept)
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                Some(gmind_client::KeptGuard::Borrowed(&mut self.wire.kept))
             }
 
             fn since_landing(&self) -> Option<Duration> {

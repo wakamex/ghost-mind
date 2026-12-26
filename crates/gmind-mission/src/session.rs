@@ -53,9 +53,7 @@ use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, MIN_LOADABLE_FUEL_STACK_KG, compute_fuel_headroom,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
-use crate::guard::{
-    close_armed_attacker_needs_leap_first, recent_escape_points, seed_recent_escape_points, should_cast_out_of_heat,
-};
+use crate::guard::{close_armed_attacker_needs_leap_first, should_cast_out_of_heat};
 use crate::machines::{MachineWork, needs_only_a_machine};
 use crate::mission::{Requirements, mission_sha256};
 use crate::overlay::{load_overlay_from, overlay_written};
@@ -355,7 +353,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(daemon) = daemon {
             let file = daemon.status_file.with_file_name("daemon_state.json");
             state = ArbiterState { file: Some(file.clone()), ..ArbiterState::load(&file).unwrap_or_default() };
-            seed_recent_escape_points(&state.recent_escape_points);
+            options.escape_memory.seed(&state.recent_escape_points);
             options.control_file.get_or_insert_with(|| daemon.control_file.clone());
             atlas = daemon.atlas_path.as_deref().and_then(|path| Atlas::load(path).ok());
             options.wreck_table = daemon.atlas_path.as_deref().map(wreck_table_beside);
@@ -484,7 +482,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Some(report) = self.hand_over_if_asked(&tick.world).await {
                 return Ok(report);
             }
-            let is_parking = self.park(&mut tick);
+            let is_parking = Box::pin(self.park(&mut tick)).await;
             self.watch_fuel(&mut tick);
             self.watch_debris(&mut tick);
             self.watch_shell(&mut tick);
@@ -544,12 +542,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     fn save(&mut self) {
-        let _ = self.state.save();
+        if let Err(err) = self.state.save() {
+            self.options.log_decision("state_save_error", json!({"kind": "daemon_state", "error": format!("{err:#}")}));
+        }
     }
 
     fn save_atlas(&self) {
-        if let Some(path) = self.daemon.and_then(|daemon| daemon.atlas_path.as_deref()) {
-            let _ = self.atlas.save(path);
+        if let Some(path) = self.daemon.and_then(|daemon| daemon.atlas_path.as_deref())
+            && let Err(err) = self.atlas.save(path)
+        {
+            self.options.log_decision("state_save_error", json!({"kind": "atlas", "error": format!("{err:#}")}));
         }
     }
 
@@ -723,8 +725,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
         if let Some(leap) = self.ship.leap.take() {
             let flees = leap.flees();
-            self.ship.leap = leap.look(self.client, &self.options).await;
-            self.escape.has_fled |= flees && self.ship.leap.is_none();
+            let look = leap.look(self.client, &self.options).await;
+            self.ship.leap = look.ongoing;
+            if look.refused {
+                self.escape.note_leap_refused(now_ms());
+            } else {
+                self.escape.has_fled |= flees && self.ship.leap.is_none();
+            }
         }
 
         let mut limits = self.options.limits.clone();
@@ -1233,8 +1240,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let is_left = self.state.breaks_off_from.as_deref().is_some_and(|left| {
             duel.attacker_ball_id.as_deref() == Some(left)
                 || duel.attacker_ball_id.is_none()
-                    && self.client.kept().and_then(|kept| kept.ships.get(left)).is_some_and(|ship| {
-                        ship["pilot_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&duel.attacker_name))
+                    && self.client.kept().is_some_and(|kept| {
+                        kept.ships.get(left).is_some_and(|ship| {
+                            ship["pilot_name"]
+                                .as_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(&duel.attacker_name))
+                        })
                     })
         });
         if is_left {
@@ -1311,9 +1322,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             is_safe_but_hurt(&ws, &tick.envelope, &SafetyCalibration::default())
         };
-        if self.signals.leap_refused.swap(false, Ordering::AcqRel) {
-            self.escape.note_leap_refused(world.now_ms);
-        }
         let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
         (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
         match self.escape.tick(world, tick.base_hull, &options) {
@@ -1418,7 +1426,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(id) = self.escape_occluder.take() {
             record_recent_escape_occluder(&mut self.recent_escape_occluders, id, Instant::now());
         }
-        sync_recent_escape_points(&mut self.state);
+        sync_recent_escape_points(&mut self.state, &self.options.escape_memory);
         self.status.last_event = Some(format!(
             "escape_resolved_{}",
             if drop_foreground { "dropped_foreground" } else { "resuming" }
@@ -1470,7 +1478,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Parks the ship in shade when it is asked to, and also after a goal has failed in the sun or the ship has lost its
     /// shade, until it is in shade, cannot move or finds none. Returns whether it does, because then no goal has a say.
-    fn park(&mut self, tick: &mut Tick) -> bool {
+    async fn park(&mut self, tick: &mut Tick) -> bool {
         let world = &tick.world;
         let is_shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
         let asked = self.is_asked(park_requested);
@@ -1534,7 +1542,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ship_radius_m: world.ws.ship_radius_m.max(28.0),
             surroundings: None,
         };
-        let detour = self.options.detour_hook.as_ref().and_then(|hook| hook.query(&query).ok());
+        let detour = match self.options.detour_hook.as_ref() {
+            Some(hook) => hook.query(&query).await.ok(),
+            None => None,
+        };
         let (point, go_around) = match detour {
             Some(DetourReply::LeapVia { point }) => (point, false),
             Some(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => (waypoints[0], false),
@@ -2170,7 +2181,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         LeapLeg::toward(self.client, id, *point, *distance, &self.options).await
                     };
                     let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, coasts: false, due: Instant::now() };
-                    self.ship.leap = leap.look(self.client, options).await;
+                    let look = leap.look(self.client, options).await;
+                    self.ship.leap = look.ongoing;
+                    if look.refused {
+                        self.escape.note_leap_refused(world.now_ms);
+                    }
                 }
             }
             ShipCommand::FlyToPoint { point, go_around, .. } => self.ordered_flight = Some((*point, *go_around)),
@@ -2195,7 +2210,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             ShipCommand::EscapeCast => {
                 self.escape.from_a_player = false;
-                sync_recent_escape_points(&mut self.state);
+                sync_recent_escape_points(&mut self.state, &self.options.escape_memory);
                 self.save();
             }
             ShipCommand::ExecuteStep { step, .. } if step.repeats() => {
@@ -2397,8 +2412,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.take_helm(leap.is_some()).await;
         let fight = self.fight_link.as_mut().map(|link| (&*self.options.fight_track, link));
         let helm = self.fight_helm.as_mut().map(|(_, helm, link)| (helm, link));
-        self.ship.leap = wait_for_tick(tick_ends, leap, fight, helm, &self.signals, self.client, &self.options).await;
-        self.escape.has_fled |= flees && self.ship.leap.is_none();
+        let look = wait_for_tick(tick_ends, leap, fight, helm, &self.signals, self.client, &self.options).await;
+        self.ship.leap = look.ongoing;
+        if look.refused {
+            self.escape.note_leap_refused(now_ms());
+        } else {
+            self.escape.has_fled |= flees && self.ship.leap.is_none();
+        }
     }
 
     /// Takes the helm for the moves that fire-back asked for at this tick, where no Leap of the daemon's flies, and lets go
@@ -2488,7 +2508,7 @@ async fn wait_for_tick(
     signals: &EventSignals,
     client: &mut impl GhostClient,
     options: &RunOptions,
-) -> Option<LeapUnderWay> {
+) -> LeapLook {
     // Whether the target was within the guns' reach at the last look, which holds back the Leaps for them.
     let mut in_reach = true;
     loop {
@@ -2500,7 +2520,7 @@ async fn wait_for_tick(
         let due = [fight_due, leap_due, holds_due].into_iter().flatten().fold(tick_ends, Instant::min);
         let woken = signals.wait_or_timeout(due - Instant::now()).await;
         if woken || Instant::now() >= tick_ends {
-            return leap_leg;
+            return LeapLook { ongoing: leap_leg, refused: false };
         }
         let is_due = |due: Option<Instant>| due.is_some_and(|due| due <= Instant::now());
         if let Some((track, link)) = fight.as_mut() {
@@ -2522,10 +2542,23 @@ async fn wait_for_tick(
                 }
             }
         }
-        if is_due(leap_due) {
-            leap_leg = Some(leap_leg?.look(client, options).await?);
+        if is_due(leap_due)
+            && let Some(leap) = leap_leg.take()
+        {
+            let look = leap.look(client, options).await;
+            if look.ongoing.is_none() {
+                return look;
+            }
+            leap_leg = look.ongoing;
         }
     }
+}
+
+/// Outcome of polling an active [`LeapUnderWay`].
+struct LeapLook {
+    ongoing: Option<LeapUnderWay>,
+    /// True when an escape Leap ended without ever engaging (so the daemon falls back to cast).
+    refused: bool,
 }
 
 /// A Leap the daemon is flying.
@@ -2545,28 +2578,25 @@ impl LeapUnderWay {
         self.goal_id == "P0:safety"
     }
 
-    /// Engages or releases the Leap when a look is due. `None` once the leg is over.
-    async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> Option<Self> {
+    /// Engages or releases the Leap when a look is due. Returns `ongoing: None` once the leg is over.
+    async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> LeapLook {
         if Instant::now() < self.due {
-            return Some(self);
+            return LeapLook { ongoing: Some(self), refused: false };
         }
         let state = self.leg.look(client).await;
         self.coasts = matches!(state, Ok(LegState::Coasting(_)));
         match state {
             Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {
                 self.due = Instant::now() + wait;
-                Some(self)
+                LeapLook { ongoing: Some(self), refused: false }
             }
             ended => {
                 if let Ok(LegState::Refused(err)) = &ended {
                     options.log_decision("leap_activate_error", json!({"error": format!("{err:#}")}));
                 }
-                let never_left = ended.is_ok() && self.flees() && !self.leg.engaged();
-                if let Some(signals) = options.signals.as_ref().filter(|_| never_left) {
-                    signals.leap_refused.store(true, Ordering::Release);
-                }
+                let refused = ended.is_ok() && self.flees() && !self.leg.engaged();
                 self.leg.release(client).await;
-                None
+                LeapLook { ongoing: None, refused }
             }
         }
     }
@@ -2613,8 +2643,8 @@ fn record_recent_escape_occluder(
     }
 }
 
-fn sync_recent_escape_points(state: &mut ArbiterState) {
-    let mut pts = recent_escape_points();
+fn sync_recent_escape_points(state: &mut ArbiterState, memory: &crate::guard::EscapeMemory) {
+    let mut pts = memory.recent();
     if pts.len() > 8 {
         let drop_n = pts.len() - 8;
         pts.drain(0..drop_n);

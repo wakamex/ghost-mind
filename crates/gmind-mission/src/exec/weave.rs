@@ -11,7 +11,6 @@ use crate::exec::ExecContext;
 use crate::exec::escape::break_off;
 use crate::exec::nav::order_flight;
 use crate::exec::pace::wait_out;
-use crate::guard::next_escape_seed;
 use crate::resolve::parse_vec3;
 use crate::safety::SafetySnapshot;
 use crate::spar::{Message, Talk};
@@ -151,7 +150,7 @@ pub async fn execute_weave(
         params,
         ship,
         shooter: None,
-        weave: Weave::new(next_escape_seed(), params.weave_deg),
+        weave: Weave::new(ctx.options.escape_memory.next_seed(), params.weave_deg),
         axis: None,
         read_to: None,
         injuries: None,

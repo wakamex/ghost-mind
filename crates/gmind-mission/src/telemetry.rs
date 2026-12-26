@@ -9,7 +9,7 @@ use crate::daemon::now_ms;
 use anyhow::{Context, Result};
 use ghost_world::decision_replay::{DecisionSnapshot, SnapshotKind};
 use ghost_world::safety_filter::{ChainState, RiskEnvelope, SafetyCalibration, WorldState};
-use gmind_client::{GhostClient, Kept};
+use gmind_client::{GhostClient, KeptGuard};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -121,10 +121,24 @@ struct Writer {
     seq: u64,
     src: String,
     last_write_ms: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl Writer {
     fn write(&mut self, entry: Entry) {
+        let dropped = self.dropped.swap(0, Ordering::AcqRel);
+        if dropped > 0 {
+            self.write_raw(Entry {
+                ts_ms: entry.ts_ms,
+                kind: "meta".to_owned(),
+                name: "telemetry_dropped".to_owned(),
+                fields: json!({"payload": {"dropped": dropped}}),
+            });
+        }
+        self.write_raw(entry);
+    }
+
+    fn write_raw(&mut self, entry: Entry) {
         self.seq += 1;
         let ts_ms = entry.ts_ms;
         let mut record = json!({
@@ -151,6 +165,7 @@ impl Writer {
 pub struct LogSink {
     tx: mpsc::Sender<WriterMsg>,
     last_write_ms: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for LogSink {
@@ -163,8 +178,15 @@ impl LogSink {
     pub fn spawn(path: impl AsRef<Path>, src: impl Into<String>) -> Result<Self> {
         let path = path.as_ref().to_owned();
         let last_write_ms = Arc::new(AtomicU64::new(now_ms()));
+        let dropped = Arc::new(AtomicU64::new(0));
         let log = DayLog::open(path).context("opening watch.ndjson telemetry log")?;
-        let mut writer = Writer { log, seq: 0, src: src.into(), last_write_ms: Arc::clone(&last_write_ms) };
+        let mut writer = Writer {
+            log,
+            seq: 0,
+            src: src.into(),
+            last_write_ms: Arc::clone(&last_write_ms),
+            dropped: Arc::clone(&dropped),
+        };
         let (tx, mut rx) = mpsc::channel::<WriterMsg>(QUEUE);
         std::thread::spawn(move || {
             while let Some(msg) = rx.blocking_recv() {
@@ -177,9 +199,14 @@ impl LogSink {
                 }
             }
         });
-        let sink = Self { tx, last_write_ms };
+        let sink = Self { tx, last_write_ms, dropped };
         sink.write_calibration(&SafetyCalibration::default());
         Ok(sink)
+    }
+
+    /// Number of telemetry records currently awaiting reporting after queue overflow.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Acquire)
     }
 
     /// Unix timestamp (ms) of the most recent record written to `watch.ndjson`.
@@ -202,12 +229,14 @@ impl LogSink {
     }
 
     fn send(&self, kind: &str, name: &str, fields: Value) {
-        let _ = self.tx.try_send(WriterMsg::Entry(Entry {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(WriterMsg::Entry(Entry {
             ts_ms: now_ms(),
             kind: kind.to_owned(),
             name: name.to_owned(),
             fields,
-        }));
+        })) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Writes a meta, event, or decision record whose structured content is `payload`.
@@ -332,7 +361,7 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         }
     }
 
-    fn kept(&mut self) -> Option<&mut Kept> {
+    fn kept(&mut self) -> Option<KeptGuard<'_>> {
         self.inner.kept()
     }
 
@@ -505,7 +534,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let open = || {
             let log = DayLog::open(dir.path().join("watch.ndjson")).unwrap();
-            Writer { log, seq: 0, src: "gmind-test".into(), last_write_ms: Arc::default() }
+            Writer { log, seq: 0, src: "gmind-test".into(), last_write_ms: Arc::default(), dropped: Arc::default() }
         };
         let write = |writer: &mut Writer, days: f64, name: &str| {
             let ts_ms = (days * DAY_MS as f64) as u64;
@@ -580,5 +609,33 @@ mod tests {
         assert_eq!(summary.loosening, 0);
         assert_eq!(summary.tightening, 0);
         assert_eq!(summary.parse_errors, 0);
+    }
+
+    #[test]
+    fn writer_emits_telemetry_dropped_record_when_overflow_occurred() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch.ndjson");
+        let dropped = Arc::new(AtomicU64::new(7));
+        let mut writer = Writer {
+            log: DayLog::open(path.clone()).unwrap(),
+            seq: 0,
+            src: "gmind-test".into(),
+            last_write_ms: Arc::default(),
+            dropped: Arc::clone(&dropped),
+        };
+        writer.write(Entry {
+            ts_ms: 1_700_000_000_000,
+            kind: "decision".into(),
+            name: "ping".into(),
+            fields: json!({"payload": {}}),
+        });
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let records: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["kind"], "meta");
+        assert_eq!(records[0]["name"], "telemetry_dropped");
+        assert_eq!(records[0]["payload"]["dropped"], 7);
+        assert_eq!(records[1]["name"], "ping");
     }
 }

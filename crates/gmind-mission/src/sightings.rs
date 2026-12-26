@@ -146,7 +146,7 @@ impl Sightings {
                 && let Some(raider) = sighted.raider
             {
                 (entry["type_name"], entry["npc"]) = (json!(raider), json!(true));
-                if let Some(kept) = client.kept() {
+                if let Some(mut kept) = client.kept() {
                     kept.ships.insert(id.clone(), entry.clone());
                 }
             }

@@ -17,7 +17,7 @@
 use crate::exec::leap_game::{GameLink, LeapGame};
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, norm, sub};
-use gmind_client::{GameError, GhostClient, Kept};
+use gmind_client::{GameError, GhostClient, KeptGuard};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -637,7 +637,7 @@ impl GhostClient for CrecheGame {
         Ok(replies)
     }
 
-    fn kept(&mut self) -> Option<&mut Kept> {
+    fn kept(&mut self) -> Option<KeptGuard<'_>> {
         self.ship.kept()
     }
 

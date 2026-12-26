@@ -197,22 +197,13 @@ impl SeenRumors {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating dedup dir {}", parent.display()))?;
-        }
         let stored = StoredSeenRumors {
             schema: 1,
             ids: self.order.iter().cloned().collect(),
             synced: self.synced.clone(),
         };
         let bytes = serde_json::to_vec(&stored)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes)
-            .with_context(|| format!("writing temp dedup store {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
+        gmind_mission::ghost_world::atomic_write_file(path, &bytes)
             .with_context(|| format!("replacing dedup store {}", path.display()))?;
         Ok(())
     }
@@ -285,16 +276,8 @@ impl InboxCursor {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating cursor dir {}", parent.display()))?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
-            .with_context(|| format!("writing temp cursor {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
+        let bytes = serde_json::to_vec_pretty(self)?;
+        gmind_mission::ghost_world::atomic_write_file(path, &bytes)
             .with_context(|| format!("replacing cursor {}", path.display()))?;
         Ok(())
     }
@@ -319,16 +302,8 @@ impl PerKeyRateLimiter {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating rate-limit dir {}", parent.display()))?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self)?)
-            .with_context(|| format!("writing temp rate limiter {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
+        let bytes = serde_json::to_vec(self)?;
+        gmind_mission::ghost_world::atomic_write_file(path, &bytes)
             .with_context(|| format!("replacing rate limiter {}", path.display()))?;
         Ok(())
     }

@@ -26,8 +26,7 @@ use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
@@ -63,11 +62,25 @@ const MAX_RECENT_ESCAPE_POINTS: usize = 12;
 /// Golden angle (rad) for well-distributed azimuth sampling around an escape cone.
 const GOLDEN_ANGLE_RAD: f64 = 2.399_963_229_728_653;
 
-static ESCAPE_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
-static RECENT_ESCAPE_POINTS: OnceLock<Mutex<VecDeque<Vec3>>> = OnceLock::new();
+/// Per-session escape anti-repeat memory and entropy counter (no process-global statics).
+#[derive(Debug, Default)]
+pub struct EscapeMemory {
+    state: Mutex<EscapeMemoryState>,
+}
 
-fn recent_escape_store() -> &'static Mutex<VecDeque<Vec3>> {
-    RECENT_ESCAPE_POINTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT_ESCAPE_POINTS)))
+#[derive(Debug)]
+struct EscapeMemoryState {
+    points: VecDeque<Vec3>,
+    seq: u64,
+}
+
+impl Default for EscapeMemoryState {
+    fn default() -> Self {
+        Self {
+            points: VecDeque::with_capacity(MAX_RECENT_ESCAPE_POINTS),
+            seq: 1,
+        }
+    }
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -82,58 +95,63 @@ fn u64_unit_f64(x: u64) -> f64 {
     ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-/// Returns a fresh per-escape entropy seed from wall clock, process ID, and monotonic counter.
-pub fn next_escape_seed() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let pid = std::process::id() as u64;
-    let seq = ESCAPE_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
-    splitmix64(
-        nanos
-            ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9),
-    )
-}
-
-/// Records an escape destination in the process-wide anti-repeat ring buffer.
-pub fn record_recent_escape_point(point: Vec3) {
-    if !point.iter().all(|c| c.is_finite()) {
-        return;
+impl EscapeMemory {
+    /// Returns a fresh per-escape entropy seed from wall clock, process ID, and per-instance counter.
+    pub fn next_seed(&self) -> u64 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = guard.seq;
+        guard.seq = guard.seq.wrapping_add(1);
+        splitmix64(
+            nanos
+                ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+        )
     }
-    if let Ok(mut guard) = recent_escape_store().lock() {
-        guard.push_back(point);
-        while guard.len() > MAX_RECENT_ESCAPE_POINTS {
-            guard.pop_front();
+
+    /// Records an escape destination in this session's anti-repeat ring buffer.
+    pub fn record(&self, point: Vec3) {
+        if !point.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.points.push_back(point);
+        while guard.points.len() > MAX_RECENT_ESCAPE_POINTS {
+            guard.points.pop_front();
         }
     }
-}
 
-/// Returns the most recently used escape points (oldest to newest).
-pub fn recent_escape_points() -> Vec<Vec3> {
-    recent_escape_store()
-        .lock()
-        .map(|g| g.iter().copied().collect())
-        .unwrap_or_default()
-}
-
-/// Seeds the process-wide recent-escape ring buffer from persisted state (e.g. `daemon_state.json`).
-pub fn seed_recent_escape_points(points: &[Vec3]) {
-    if points.is_empty() {
-        return;
+    /// Returns the most recently used escape points (oldest to newest).
+    pub fn recent(&self) -> Vec<Vec3> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .points
+            .iter()
+            .copied()
+            .collect()
     }
-    if let Ok(mut guard) = recent_escape_store().lock() {
+
+    /// Seeds this session's recent-escape ring buffer from persisted state (e.g. `daemon_state.json`).
+    pub fn seed(&self, points: &[Vec3]) {
+        if points.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for &pt in points {
             if !pt.iter().all(|c| c.is_finite()) {
                 continue;
             }
-            if guard.iter().all(|&existing| norm(sub(existing, pt)) > 1.0) {
-                guard.push_back(pt);
+            if guard.points.iter().all(|&existing| norm(sub(existing, pt)) > 1.0) {
+                guard.points.push_back(pt);
             }
         }
-        while guard.len() > MAX_RECENT_ESCAPE_POINTS {
-            guard.pop_front();
+        while guard.points.len() > MAX_RECENT_ESCAPE_POINTS {
+            guard.points.pop_front();
         }
     }
 }
@@ -558,8 +576,8 @@ pub async fn cast_to_cold_space(
     let mut tried_per_ring: std::collections::HashMap<usize, usize> =
         std::collections::HashMap::new();
     let mut skipped_rings: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let recent = recent_escape_points();
-    let seed = next_escape_seed();
+    let recent = options.escape_memory.recent();
+    let seed = options.escape_memory.next_seed();
     let mut ahead = None;
     if options.is_fleeing
         && state.threats.npc_fire_only
@@ -643,9 +661,9 @@ pub async fn cast_to_cold_space(
                 Err(err) if err.to_string().contains(CAST_WAY_BLOCKED) => continue,
                 cast => cast?,
             }
-            record_recent_escape_point(pt);
+            options.escape_memory.record(pt);
             if ring_idx < COLD_SPACE_RING_DISTANCES_M.len()
-                && let Some(kept) = client.kept()
+                && let Some(mut kept) = client.kept()
             {
                 // Somebody who sees the ship vanish needs as long for the same cast as it did itself.
                 kept.empty_place = Some((Instant::now(), Instant::now() + begins.elapsed()));
@@ -701,7 +719,7 @@ pub async fn cast_away(
     let mut refueled = false;
 
     // 2. Remembered safe atlas shades (> 1 Gm), preferring shades not recently used.
-    let recent = recent_escape_points();
+    let recent = options.escape_memory.recent();
     let mut fresh_shades: Vec<Vec3> = Vec::new();
     let mut stale_shades: Vec<Vec3> = Vec::new();
     for &pt in &state.atlas_shades {
@@ -723,7 +741,7 @@ pub async fn cast_away(
     // Rotate fresh shades using escape entropy so multiple safe shades are varied instead of
     // always picking the single farthest entry.
     if fresh_shades.len() > 1 {
-        let rot = (next_escape_seed() as usize) % fresh_shades.len();
+        let rot = (options.escape_memory.next_seed() as usize) % fresh_shades.len();
         fresh_shades.rotate_left(rot);
     }
     stale_shades.sort_by(|a, b| norm(sub(*b, state.pos)).total_cmp(&norm(sub(*a, state.pos))));
@@ -751,7 +769,7 @@ pub async fn cast_away(
         }
         if quote_is_clean(&quote, true) {
             execute_escape_cast(client, req, options).await?;
-            record_recent_escape_point(pt);
+            options.escape_memory.record(pt);
             return Ok(format!("CastToShade [{:.0}, {:.0}, {:.0}]", pt[0], pt[1], pt[2]));
         }
     }
@@ -1185,5 +1203,18 @@ mod tests {
             }
             recent.push(varied);
         }
+    }
+
+    #[test]
+    fn escape_memory_isolates_parallel_sessions_without_globals() {
+        let first = EscapeMemory::default();
+        let second = EscapeMemory::default();
+        first.record([100_000.0, 0.0, 0.0]);
+        assert_eq!(first.recent(), vec![[100_000.0, 0.0, 0.0]]);
+        assert!(second.recent().is_empty());
+        second.seed(&[[200_000.0, 0.0, 0.0]]);
+        assert_eq!(second.recent(), vec![[200_000.0, 0.0, 0.0]]);
+        assert_eq!(first.recent(), vec![[100_000.0, 0.0, 0.0]]);
+        assert_ne!(first.next_seed(), first.next_seed());
     }
 }

@@ -273,14 +273,8 @@ impl CommsConfig {
     /// Saves `CommsConfig` to `path` as TOML, creating parent directories if needed.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating comms config dir {}", parent.display()))?;
-        }
         let text = toml::to_string_pretty(self).context("serializing comms config")?;
-        std::fs::write(path, text)
+        gmind_mission::ghost_world::atomic_write_file(path, text.as_bytes())
             .with_context(|| format!("writing comms config {}", path.display()))
     }
 

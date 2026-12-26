@@ -88,8 +88,8 @@ impl Transport {
         })
     }
 
-    /// Writes one JSON message frame to the game client.
-    pub async fn write_json(&mut self, value: &Value) -> Result<()> {
+    /// Validates and encodes one JSON frame without touching the underlying socket or pipe.
+    pub(crate) fn encode_json(value: &Value) -> Result<Vec<u8>> {
         let payload = serde_json::to_vec(value)?;
         if payload.is_empty() {
             bail!("refusing to send empty JSON frame");
@@ -101,7 +101,17 @@ impl Transport {
                 MAX_REQUEST_FRAME_BYTES
             );
         }
+        Ok(payload)
+    }
+
+    /// Writes one JSON message frame to the game client.
+    pub async fn write_json(&mut self, value: &Value) -> Result<()> {
+        let payload = Self::encode_json(value)?;
         self.write_raw(&payload).await
+    }
+
+    pub(crate) async fn write_encoded(&mut self, payload: &[u8]) -> Result<()> {
+        self.write_raw(payload).await
     }
 
     /// Reads one JSON message frame from the game client.

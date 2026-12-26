@@ -295,6 +295,10 @@ fn curl_get_text(url: &str) -> Result<String> {
     let out = Command::new("curl")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
@@ -314,7 +318,16 @@ fn curl_get_text(url: &str) -> Result<String> {
 
 fn curl_download_file(url: &str, dest: &Path) -> Result<()> {
     let out = Command::new("curl")
-        .args(["-fsSL", "-H", "User-Agent: gmind-updater", "-o"])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "60",
+            "-H",
+            "User-Agent: gmind-updater",
+            "-o",
+        ])
         .arg(dest)
         .arg(url)
         .output()

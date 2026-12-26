@@ -51,3 +51,52 @@ pub use safety_filter::{
 pub use shapes::{Hull, HullClass, Vec3, add, cross, dot, norm, normalize, scale, sub};
 pub use thermal::{MAX_SAFE_LEAP_INTERNAL_K, SHADOW_TEMP_K, SHIP_CRITICAL_TEMP_K};
 pub use wire::{AbilitiesSummary, FittedModulesSummary, parse_abilities, parse_fitted_modules};
+
+/// Atomically replaces `path` with `bytes` via a unique sibling temp file and rename.
+/// Retries briefly on Windows sharing violations when another reader transiently holds `path` open.
+pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let stem = path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    let rename_res = {
+        let mut attempt = 0u8;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => break Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => break Err(err),
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp, path);
+    if let Err(err) = rename_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}

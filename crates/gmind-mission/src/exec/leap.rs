@@ -532,7 +532,7 @@ impl LeapLeg {
                 if leap_mps < LEAPING_MPS && starting {
                     return Ok(LegState::Flying(FIRST_LOOK));
                 }
-                if leap_mps >= LEAPING_MPS && let (Some(kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
+                if leap_mps >= LEAPING_MPS && let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
                     kept.leap = Some((id.to_owned(), leap_mps));
                 }
                 let pushing = leap_mps >= LEAPING_MPS && (speed >= LEAPING_MPS || starting);

@@ -1441,12 +1441,8 @@ impl ReplayCheckpoint {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string(self)?)?;
-        std::fs::rename(&tmp, path)?;
+        let text = serde_json::to_string(self)?;
+        crate::atomic_write_file(path, text.as_bytes())?;
         Ok(())
     }
 }

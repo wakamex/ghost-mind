@@ -374,18 +374,9 @@ impl Atlas {
 
     /// Atomically writes this `Atlas` as pretty JSON to `path` (temp file + rename).
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating atlas directory {}", parent.display()))?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(self).context("serializing local atlas")?;
-        std::fs::write(&tmp, text)
-            .with_context(|| format!("writing temporary atlas {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("renaming atlas into {}", path.display()))?;
+        crate::atomic_write_file(path, text.as_bytes())
+            .with_context(|| format!("writing local atlas {}", path.display()))?;
         Ok(())
     }
 

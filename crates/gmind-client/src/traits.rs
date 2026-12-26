@@ -3,6 +3,8 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::MutexGuard;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -80,6 +82,33 @@ pub struct Kept {
     pub empty_place: Option<(Instant, Instant)>,
 }
 
+/// Borrowed or mutex-locked handle to a client's [`Kept`] cache, allowing sibling connections to
+/// share one live cache without changing mock clients.
+pub enum KeptGuard<'a> {
+    Borrowed(&'a mut Kept),
+    Locked(MutexGuard<'a, Kept>),
+}
+
+impl Deref for KeptGuard<'_> {
+    type Target = Kept;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(kept) => kept,
+            Self::Locked(guard) => guard,
+        }
+    }
+}
+
+impl DerefMut for KeptGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Borrowed(kept) => kept,
+            Self::Locked(guard) => guard,
+        }
+    }
+}
+
 /// Minimal async client interface shared between live `Client` and offline test clients.
 #[allow(async_fn_in_trait)]
 pub trait GhostClient {
@@ -126,7 +155,7 @@ pub trait GhostClient {
 
     /// What is kept from earlier replies. A client without room for it has everything read at every look. There
     /// is no default, because a wrapper that forgets to pass this on would go unnoticed.
-    fn kept(&mut self) -> Option<&mut Kept>;
+    fn kept(&mut self) -> Option<KeptGuard<'_>>;
 
     /// Time since the ship last landed from a cast, after which the game keeps hold of it for some
     /// seconds. `None` when this client has heard of no landing. No default either, for the same reason.

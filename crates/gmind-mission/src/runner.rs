@@ -26,7 +26,7 @@ use crate::exec::shell::use_item;
 use crate::exec::shield::execute_shield;
 use crate::exec::wreck_clock::WreckClock;
 use crate::exec::{ExecContext, Progress};
-use crate::guard::NoShade;
+use crate::guard::{EscapeMemory, NoShade};
 use crate::lint::is_forbidden_raw_command;
 #[cfg(test)]
 use crate::mission::Mission;
@@ -128,6 +128,8 @@ pub struct RunOptions {
     pub rocks_seen: Arc<RocksSeen>,
     /// Where the ship was to find shade and stood in the sun, shared in the same way.
     pub no_shade: Arc<NoShade>,
+    /// Per-session escape anti-repeat ring buffer and entropy counter.
+    pub escape_memory: Arc<EscapeMemory>,
     /// The wrecks that a round leaves out, because one before it has been to them.
     pub known_wrecks: Vec<String>,
     /// How far the targets of the `kite_drill` that comes after the step under way may be. A travel to a ship that the
@@ -174,6 +176,7 @@ impl Default for RunOptions {
             faces: Arc::default(),
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),
+            escape_memory: Arc::default(),
             known_wrecks: Vec::new(),
             drill_reach_m: None,
             progress: Arc::default(),

@@ -100,22 +100,22 @@ async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
     let started = Instant::now();
     let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0, &RunOptions::default()).await;
     let leap = LeapUnderWay { goal_id: "flight".into(), leg, coasts: false, due: started + tick / 2 };
-    let leap = leap.look(&mut client, &options).await;
+    let leap = leap.look(&mut client, &options).await.ongoing;
     assert_eq!(looks(&client), 0, "it looked before the look was due");
 
     signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
     let no_fight = || None::<(&FightTrack, &mut MockClient)>;
     let no_helm = || None::<(&mut Helm, &mut MockClient)>;
-    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
     assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
 
     // The game refuses the Leap at the first look.
     client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
-    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
     assert!(leap.is_none());
     assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
 
-    let leap = wait_for_tick(started + tick, None, no_fight(), no_helm(), &signals, &mut client, &options).await;
+    let leap = wait_for_tick(started + tick, None, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
     assert!(leap.is_none());
     assert_eq!(started.elapsed(), tick);
 }
@@ -1363,7 +1363,7 @@ impl GhostClient for PrinterGame {
         }
     }
 
-    fn kept(&mut self) -> Option<&mut gmind_client::Kept> {
+    fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
         None
     }
 
@@ -6886,7 +6886,7 @@ impl GhostClient for CastingGame {
         self.mock.call(command, arguments).await
     }
 
-    fn kept(&mut self) -> Option<&mut gmind_client::Kept> {
+    fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
         None
     }
 

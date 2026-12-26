@@ -22,7 +22,7 @@ pub(crate) async fn use_item(client: &mut impl GhostClient, type_name: &str) -> 
     let item_id = item_id.with_context(|| format!("no \"{type_name}\" found in cargo"))?;
     let used = client.call("use_item", json!({"item_id": item_id})).await?;
     if type_name.eq_ignore_ascii_case(INOCULATION)
-        && let Some(kept) = client.kept()
+        && let Some(mut kept) = client.kept()
     {
         kept.inoculated = Some(Instant::now());
     }

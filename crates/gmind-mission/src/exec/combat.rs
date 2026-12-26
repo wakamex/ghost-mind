@@ -235,7 +235,7 @@ fn is_pilot_id(ship: &Value, pilot_id: u64) -> bool {
 /// Whether the player `pilot_id` flying `ship` is a friend or member of the ship's own tribe, ignoring `spars_with` and
 /// regardless of `avoid_pilots` or non-friend `pilot_profiles`.
 fn is_friend_or_tribe(client: &mut impl GhostClient, ship: &Value, pilot_id: u64, limits: &SafetyLimits) -> bool {
-    if client.kept().and_then(|kept| kept.tribe.as_ref()).is_some_and(|(_, members)| members.contains(&pilot_id)) {
+    if client.kept().is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id))) {
         return true;
     }
     let no_partner = SafetyLimits { spars_with: None, ..limits.clone() };
@@ -300,7 +300,7 @@ async fn preflight_pilot(
     let ships = client.call("list_ships", json!({})).await?;
     let ship = ships["ships"].as_array().into_iter().flatten().find(|ship| is_pilot_id(ship, pilot_id));
     let Some(ship) = ship else {
-        if client.kept().and_then(|kept| kept.tribe.as_ref()).is_some_and(|(_, members)| members.contains(&pilot_id)) {
+        if client.kept().is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id))) {
             bail!("kite_drill with pilot refused: pilot {pilot_id} is a member of our tribe");
         }
         bail!("kite_drill with pilot refused: pilot {pilot_id} is not in list_ships");
