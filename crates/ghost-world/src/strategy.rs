@@ -256,6 +256,19 @@ impl Strategy {
         Ok(out)
     }
 
+    /// The strategy `text` as our ship flies it, by rules that [`Rule::check_ours`] takes. The guns aim and fire by their
+    /// own rules, so it takes no `aim:` or `fire:` line.
+    pub fn parse_ours(name: &str, text: &str) -> Result<Self> {
+        let strategy = Self::parse(name, text)?;
+        for rule in &strategy.rules {
+            rule.check_ours()?;
+        }
+        if strategy.aim != Aim::Drive || strategy.fires_within_s != Some(0.0) {
+            bail!("the guns aim and fire by their own rules, so the moves take no aim: or fire: line");
+        }
+        Ok(strategy)
+    }
+
     /// All strategies of a file, in which `[name]` begins each.
     pub fn parse_all(text: &str) -> Result<Vec<Self>> {
         let mut parts: Vec<(String, String)> = Vec::new();
@@ -502,9 +515,61 @@ impl fmt::Display for Strategy {
     }
 }
 
+impl Rule {
+    /// Whether our ship can fly the rule: it asks only what the ship can tell, the distance, its hull, its battery and the
+    /// time, and orders only what its helm flies, while it fires at its own beat and the escape casts and leaves. The reach
+    /// of the other ship and the beat of its shots are not known, and the helm does not strafe.
+    pub fn check_ours(&self) -> Result<()> {
+        let theirs = |length: Length| length.from == Base::TheirReach;
+        for test in &self.when {
+            match test.ask {
+                Ask::Is(_, _, limit) if theirs(limit) => bail!("their reach is not known: {self}"),
+                Ask::Is(Reading::Distance | Reading::Hull | Reading::Battery | Reading::Time, ..) => {}
+                _ => bail!("the ship cannot tell whether {test}: {self}"),
+            }
+        }
+        match self.order.go {
+            Go::Cast(_) | Go::Leave => bail!("casts and leaving are the escape's, not the moves': {self}"),
+            Go::Close(to) | Go::Open(to) | Go::Keep(to) if theirs(to) => bail!("their reach is not known: {self}"),
+            _ => {}
+        }
+        match self.order.dodge.map(|dodge| (dodge.how, dodge.beat)) {
+            Some((How::Strafe, _)) => bail!("the helm does not strafe: {self}"),
+            Some((_, Beat::Theirs)) => bail!("their beat is not known: {self}"),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_ship_takes_only_rules_that_it_can_tell_and_its_helm_flies() {
+        let flown = "when hull < 60%: keep 2 km, circle\nwhen distance > 4.5 km: close to 3 km, weave 20 degrees every 3 s\n\
+            when battery < 20% and time > 60 s: open to 30 km\nwhen distance > my reach - 2 km: close to my reach - 5 km\n\
+            otherwise: hold, jump 0.25 s every 1 s";
+        assert_eq!(Strategy::parse_ours("moves", flown).unwrap().rules.len(), 5);
+        for (line, why) in [
+            ("when their hull < 50%: hold", "cannot tell whether their hull < 50%"),
+            ("when ready: hold", "cannot tell whether ready"),
+            ("when hit within 5 s: open to 60 km", "cannot tell whether hit within 5 s"),
+            ("when distance < their reach: open to 30 km", "their reach is not known"),
+            ("otherwise: keep their reach + 3 km", "their reach is not known"),
+            ("otherwise: leave", "the escape's"),
+            ("when distance > 25 km: cast to 6 km", "the escape's"),
+            ("otherwise: hold, strafe every 4 s", "does not strafe"),
+            ("otherwise: hold, jump 0.25 s on their beat", "their beat is not known"),
+            ("otherwise: hold\nfire: never", "no aim: or fire: line"),
+            ("otherwise: hold\naim: marker", "no aim: or fire: line"),
+        ] {
+            let error = format!("{:#}", Strategy::parse_ours("moves", line).unwrap_err());
+            assert!(error.contains(why), "{line}: {error}");
+            let rule = &Strategy::parse("moves", line).unwrap().rules[0];
+            assert_eq!(rule.check_ours().is_ok(), why.contains("aim:"), "{line}");
+        }
+    }
 
     #[test]
     fn strategies_read_and_print_back_the_same() {

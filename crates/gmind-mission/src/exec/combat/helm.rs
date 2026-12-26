@@ -8,12 +8,12 @@
 //! has left.
 
 use crate::resolve::parse_vec3;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, add, cross, norm, normalize, scale, sub};
 use ghost_world::steer::{Steer, SteerLook};
-use ghost_world::strategy::{self, Aim, Ask, Base, Beat, Go, How, Length, Order, Reading, Strategy};
+use ghost_world::strategy::{self, Go, Order, Strategy};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -140,34 +140,10 @@ pub(crate) fn flyer(stats: &Value, leap_mps: f64) -> Option<Flyer> {
     Some(Flyer { turns_rad_s: TURNS_RAD_S, ..Flyer::new(&ship, 8.03) })
 }
 
-/// The strategy of a drill's `moves` or of a pilot's in the duel policy, which may ask only what the ship can tell and
-/// order only what the helm flies. Casts and leaving are the escape's, and the guns aim and fire by their own rules.
+/// The strategy of a drill's `moves` or of a pilot's in the duel policy, as our ship flies it by
+/// [`Strategy::parse_ours`].
 pub(crate) fn strategy(lines: &[String]) -> Result<Strategy> {
-    let strategy = Strategy::parse("moves", &lines.join("\n"))?;
-    let theirs = |length: Length| length.from == Base::TheirReach;
-    for rule in &strategy.rules {
-        for test in &rule.when {
-            match test.ask {
-                Ask::Is(_, _, limit) if theirs(limit) => bail!("their reach is not known: {rule}"),
-                Ask::Is(Reading::Distance | Reading::Hull | Reading::Battery | Reading::Time, ..) => {}
-                _ => bail!("the ship cannot tell whether {test}: {rule}"),
-            }
-        }
-        match rule.order.go {
-            Go::Cast(_) | Go::Leave => bail!("casts and leaving are the escape's, not the moves': {rule}"),
-            Go::Close(to) | Go::Open(to) | Go::Keep(to) if theirs(to) => bail!("their reach is not known: {rule}"),
-            _ => {}
-        }
-        match rule.order.dodge.map(|dodge| (dodge.how, dodge.beat)) {
-            Some((How::Strafe, _)) => bail!("the helm does not strafe: {rule}"),
-            Some((_, Beat::Theirs)) => bail!("their beat is not known: {rule}"),
-            _ => {}
-        }
-    }
-    if strategy.aim != Aim::Drive || strategy.fires_within_s != Some(0.0) {
-        bail!("the guns aim and fire by their own rules, so the moves take no aim: or fire: line");
-    }
-    Ok(strategy)
+    Strategy::parse_ours("moves", &lines.join("\n"))
 }
 
 impl Helm {
