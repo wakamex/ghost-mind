@@ -54,12 +54,14 @@ pub(crate) fn stop_asked(options: &RunOptions) -> Option<String> {
     None
 }
 
-/// What the game has told of an attack on the ship, which is a reason to leave under `limits`.
+/// What the game has told of an attack on the ship, which is a reason to leave under `limits`. An attack by a ship that
+/// the last look has found to be [no danger](crate::safety::SafetySnapshot::harmless) is none.
 pub(crate) fn combat_signal(options: &RunOptions, limits: &SafetyLimits) -> Option<String> {
     // The loop takes them up when it gets the ship away. Where the ship stands raiders or spars, the next look tells
     // whether such an attack is a reason to leave.
     let looks_first = limits.stands_raiders || limits.spars_with.is_some();
     let signals = options.signals.as_ref().filter(|_| !looks_first)?;
+    signals.forget_harmless_attackers();
     let hit = signals.tells_of_hit();
     let why = if hit { UNDER_FIRE } else { LOCKED };
     (hit || signals.tells_of_lock()).then(|| why.into())

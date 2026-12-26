@@ -18,9 +18,9 @@ use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
-    execute_arbiter_command, fight_moves, flees_raiders, flies_on, goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout,
-    log_order, mark_one_shot_goal_completed, mission_to_active_goal, parse_industry_slots, partner, progress_of, retire,
-    should_use_leap, spars_with, stands_raiders, want_ship,
+    execute_arbiter_command, fight_moves, flees_locks, flees_raiders, flies_on, goal_contains_craft, is_indoors,
+    is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed, mission_to_active_goal,
+    parse_industry_slots, partner, progress_of, retire, should_use_leap, spars_with, stands_raiders, want_ship,
 };
 use crate::daemon::{
     CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
@@ -703,9 +703,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
         // An escape goes on until the raiders in view could not kill the ship any more, and leads away from them.
         limits.flee_raiders |= self.escape.active || flees_raiders(&self.state.goals, system);
-        // Once the ship gets away from raiders, each who attacks it counts.
-        limits.stands_raiders = !self.escape.active
-            && want_ship(&self.state.goals, system).next().is_some_and(|goal| stands_raiders(&goal.goal));
+        // Once the ship gets away from raiders, each who attacks it counts. So does each when a flight without the daemon
+        // is over, after which nobody looks after the ship.
+        let first = want_ship(&self.state.goals, system).next();
+        limits.stands_raiders = !self.escape.active && first.is_some_and(|goal| stands_raiders(&goal.goal));
+        let ends = self.outcome.is_some() && self.state.goals.is_empty();
+        limits.flees_locks = self.escape.active || ends || first.is_some_and(|goal| flees_locks(&goal.goal));
         // The first look after a spar still goes by it. What the partner has done until then counts no more.
         let partner = partner(&self.state.goals, system);
         limits.spars_with = partner.clone().or_else(|| self.spars_with.clone());
@@ -979,7 +982,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.lens_tracker.prune_stale(now_ms());
 
-        self.signals.forget_far_attackers();
+        self.signals.forget_harmless_attackers();
         let (hit, locked) = (self.signals.take_under_fire(), self.signals.take_locked());
         let (hit, locked) = (hit && !snap.stands_raiders || snap.hit_by_another, locked && !snap.stands_raiders);
         ws.threats.under_active_fire |= hit;
@@ -1868,6 +1871,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.limits.stands_raiders = goal.is_some_and(|goal| stands_raiders(&goal.goal));
+        options.limits.flees_locks = goal.is_some_and(|goal| flees_locks(&goal.goal));
         options.limits.spars_with = self.spars_with.clone();
         let parked_ok = active_step_parked_ok(&self.state.goals, tick.world.snap.solar_system_id);
         options.limits.parked_ok |= parked_ok.is_some();

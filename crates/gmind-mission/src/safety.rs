@@ -59,6 +59,10 @@ pub struct SafetyLimits {
     /// Whether raiders who could not are no reason to leave even when they attack. Only for a wreck round, and for a mission
     /// from its drill on.
     pub stands_raiders: bool,
+    /// Whether every raider who attacks or locks the ship and could take a hull point from where they are is a reason to
+    /// leave, also when they could not kill it. Only while the ship gets away, and for a mission from a drill on that
+    /// breaks off at a lock.
+    pub flees_locks: bool,
     /// Maximum tolerated shell injury points before refusing flight.
     pub max_shell_injuries: f64,
     /// External temperature (K) at or above which the ship is treated as sunlit.
@@ -117,6 +121,7 @@ impl Default for SafetyLimits {
             weapon_reach_m: 100_000.0,
             flee_raiders: false,
             stands_raiders: false,
+            flees_locks: false,
             max_shell_injuries: 30.0,
             sunlit_k: 300.0,
             overheat_margin_k: 50.0,
@@ -692,6 +697,9 @@ pub struct SafetySnapshot {
     /// What the raiders around the ship could do to it, during an attack and where `SafetyLimits::flee_raiders` asks for
     /// it.
     pub raid: Option<Raid>,
+    /// Whether the raiders in view could destroy the ship, or one of their hits bring Corruption, before it got away, if
+    /// they attacked now. Otherwise their attacks are no reason to leave as long as they do not hit.
+    pub raiders_are_dangerous: bool,
     /// Whether an attack is no reason to leave where `SafetyLimits::stands_raiders` says so: the raiders in view could not
     /// kill the ship, and nobody else can be behind it. Or where the ship spars, and nobody but its partner can be.
     pub stands_raiders: bool,
@@ -742,36 +750,43 @@ impl SafetySnapshot {
         Raid::new(raiders, self.as_target(limits))
     }
 
-    /// Whether `who` is too far away to do the ship any harm: farther than any weapon reaches, or a raider whose gun hits
-    /// too little from there. From 2,500 km raiders locked the ship and went on shooting, and hit nothing.
-    pub(crate) fn attacks_in_vain(&self, who: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
-        let hits_nothing = || who.npc && who.distance_m.is_finite() && !raid::could_harm(who, &self.as_target(limits));
-        limits.is_out_of_reach(who) || hits_nothing()
+    /// Whether an attack by `who` is no reason to leave as long as it does not hit: one from farther away than any weapon
+    /// reaches, or by raiders who are not [dangerous](Self::raiders_are_dangerous). A ship that
+    /// [flees locks](SafetyLimits::flees_locks) leaves these as well, unless they hit too little from where they are.
+    /// Whoever is at a distance that the game does not tell may be right beside the ship.
+    fn is_harmless(&self, who: &NearbyShipSummary, limits: &SafetyLimits) -> bool {
+        let is_no_danger = || match limits.flees_locks {
+            true => !raid::could_harm(who, &self.as_target(limits)),
+            false => !self.raiders_are_dangerous,
+        };
+        limits.is_out_of_reach(who) || who.npc && who.distance_m.is_finite() && is_no_danger()
     }
 
-    /// The ships in view, by ball id, whose attacks would be [in vain](Self::attacks_in_vain). To be asked for before the
-    /// friends are [set apart](set_friends_apart), since one who is far away is on no list after that.
-    pub(crate) fn out_of_reach(&self, limits: &SafetyLimits) -> HashSet<String> {
+    /// The ships in view, by ball id, whose attacks are no reason to leave as long as they do not hit. To be asked for
+    /// before the friends are [set apart](set_friends_apart), since one who is far away is on no list after that.
+    pub(crate) fn harmless(&self, limits: &SafetyLimits) -> HashSet<String> {
         let ships = self.npcs.iter().chain(&self.all_players);
-        ships.filter(|ship| self.attacks_in_vain(ship, limits)).map(|ship| ship.ball_id.clone()).collect()
+        ships.filter(|ship| self.is_harmless(ship, limits)).map(|ship| ship.ball_id.clone()).collect()
     }
 
-    /// Works out what the raiders around the ship could do to it, and whether it stands them. Returns whether it matters
-    /// if a Leap could get it away from them.
+    /// Works out what the raiders around the ship could do to it, and so whether their attacks count, and whether it
+    /// stands their hits as well. Returns whether it matters if a Leap could get it away from them.
     pub(crate) fn judge_raiders(&mut self, limits: &SafetyLimits) -> bool {
-        let mut aggressors = std::mem::take(&mut self.aggressors);
-        aggressors.retain(|who| !self.attacks_in_vain(who, limits));
-        self.aggressors = aggressors;
-        // (the game may list who attacks only seconds after the first hit)
-        let is_told = limits.flee_raiders || !self.aggressors.is_empty() || self.corruption().is_some();
-        if !is_told && !limits.stands_raiders {
-            return false;
-        }
         let raid = self.raid_by(self.npcs.iter().cloned(), limits);
+        self.raiders_are_dangerous = raid.is_to_be_avoided();
+        let attack = |raider: &&NearbyShipSummary| raider.attacking_me || raider.targeting_me;
+        let (vain, counting): (Vec<_>, Vec<_>) =
+            self.npcs.iter().filter(attack).cloned().partition(|raider| self.is_harmless(raider, limits));
+        let is_shot_at = !counting.is_empty() || vain.iter().any(|raider| !limits.is_out_of_reach(raider));
+        self.aggressors.retain(|who| !who.npc);
+        self.aggressors.extend(counting);
+        self.aggressors.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        // (the game may list who attacks only seconds after the first hit)
+        let is_told = limits.flee_raiders || is_shot_at || !self.aggressors.is_empty() || self.corruption().is_some();
         self.stands_raiders = limits.stands_raiders && !raid.must_leave();
         let are_deadly = raid.is_worth_a_leap();
         self.raid = is_told.then_some(raid);
-        are_deadly
+        are_deadly && (is_told || limits.stands_raiders)
     }
 
     /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel.
@@ -1787,7 +1802,7 @@ async fn see_surroundings(
     snap.corruption_immune |= just_inoculated(client);
     snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
     let raiders_are_deadly = snap.judge_raiders(limits);
-    client.set_out_of_reach(snap.out_of_reach(limits));
+    client.set_harmless(snap.harmless(limits));
     know_tribe(client, &snap).await;
     set_friends_apart(client, &mut snap, limits);
     if let Some((abilities, dock)) = known {
@@ -2233,6 +2248,7 @@ pub fn snapshot_from_values(
         friends: Vec::new(),
         npcs,
         raid: None,
+        raiders_are_dangerous: false,
         stands_raiders: limits.stands_raiders,
         hit_by_another: false,
         aggressors,
@@ -2575,44 +2591,56 @@ mod tests {
         }
     }
 
+    /// One of the ships attacks, on 2,100 hull points in the shade.
     #[test]
-    fn whoever_is_too_far_away_to_harm_the_ship_attacks_in_vain() {
-        let look = |ship: Value, limits: &SafetyLimits| {
+    fn an_attack_counts_by_what_the_ships_in_view_could_do() {
+        let look = |ships: Vec<Value>, limits: &SafetyLimits| {
             let state = json!({"in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0]});
             let vitals = json!({"hull_hp": 2_100.0, "hull_damage": 0.0});
-            let ships = json!({"ships": [ship]});
             let temperature = json!({"external": 2.7, "internal": 100.0});
-            snapshot_from_values(&state, &temperature, &json!({}), &vitals, &ships, limits)
+            snapshot_from_values(&state, &temperature, &json!({}), &vitals, &json!({"ships": ships}), limits)
         };
         const UNTOLD: &str = "";
-        for (who, npc, km, reach_km, counts) in [
-            ("Shambler", true, Some(2_567.0), 100.0, false),
-            ("Shambler", true, Some(70.0), 100.0, true),
-            ("Frail Mycena", true, Some(30.0), 100.0, false),
-            ("Frail Mycena", true, Some(15.0), 100.0, true),
-            ("never seen", true, Some(101.0), 100.0, false),
-            ("never seen", true, Some(99.0), 100.0, true),
-            ("told without a distance", true, None, 100.0, true),
-            ("Assembly", false, Some(101.0), 100.0, false),
-            ("Assembly", false, Some(99.0), 100.0, true),
-            (UNTOLD, false, Some(178.5), 100.0, false),
-            (UNTOLD, false, Some(178.5), 200.0, true),
-            (UNTOLD, false, Some(99.0), 100.0, true),
-            (UNTOLD, false, None, 100.0, true),
+        // How many there are, from where they attack, whether that counts, and whether it does for one that flees locks.
+        for (who, npc, many, km, reach_km, counts, counts_then) in [
+            ("Shambler", true, 4, Some(2.0), 100.0, false, true),
+            ("Shambler", true, 5, Some(2.0), 100.0, true, true),
+            ("Shambler", true, 1, Some(70.0), 100.0, false, true),
+            ("Shambler", true, 12, Some(2_567.0), 100.0, false, false),
+            ("Frail Mycena", true, 1, Some(15.0), 100.0, false, true),
+            ("Frail Mycena", true, 1, Some(30.0), 100.0, false, false),
+            // These bring Corruption with a hit, and the kind that nobody has seen could kill the ship as well.
+            ("Armilla", true, 1, Some(10.0), 100.0, true, true),
+            ("Armilla", true, 1, Some(50.0), 100.0, false, true),
+            ("never seen", true, 1, Some(10.0), 100.0, true, true),
+            ("never seen", true, 1, Some(99.0), 100.0, false, true),
+            ("never seen", true, 1, Some(101.0), 100.0, false, false),
+            ("told without a distance", true, 1, None, 100.0, true, true),
+            ("Assembly", false, 1, Some(101.0), 100.0, false, false),
+            ("Assembly", false, 1, Some(99.0), 100.0, true, true),
+            (UNTOLD, false, 1, Some(178.5), 100.0, false, false),
+            (UNTOLD, false, 1, Some(178.5), 200.0, true, true),
+            (UNTOLD, false, 1, Some(99.0), 100.0, true, true),
+            (UNTOLD, false, 1, None, 100.0, true, true),
         ] {
-            let limits = SafetyLimits { weapon_reach_m: reach_km * 1_000.0, ..SafetyLimits::default() };
-            for does in ["attacking_me", "targeting_me"] {
-                let case = format!("{who:?} at {km:?} km, {does}");
-                let ship = json!({"ball_id": "p-1", "type_name": who, "npc": npc, does: true,
-                    "distance": km.map(|km| km * 1_000.0)});
-                let snap = look(ship, &limits);
-                assert_eq!(snap.aggressors.len(), usize::from(counts), "{case}");
-                let verdict = evaluate_inflight(&snap, 0.0, &limits);
-                assert_eq!(verdict != SafetyVerdict::Safe, counts, "{case}: {verdict:?}");
-                assert_eq!(snap.out_of_reach(&limits).contains("p-1"), !counts, "{case}");
-                // It stays in view.
-                let told: Vec<_> = snap.all_players.iter().map(|ship| ship.attacks_from_afar).collect();
-                assert_eq!(told, if npc { vec![] } else { vec![!counts] }, "{case}");
+            for (flees_locks, counts) in [(false, counts), (true, counts_then)] {
+                let limits = SafetyLimits { weapon_reach_m: reach_km * 1_000.0, flees_locks, ..SafetyLimits::default() };
+                for does in ["attacking_me", "targeting_me"] {
+                    let case = format!("{many} {who:?} at {km:?} km, one is {does}, flees locks: {flees_locks}");
+                    let ship = |i: usize| {
+                        json!({"ball_id": format!("p-{i}"), "type_name": who, "npc": npc, does: i == 0,
+                            "distance": km.map(|km| km * 1_000.0)})
+                    };
+                    let snap = look((0..many).map(ship).collect(), &limits);
+                    assert_eq!(snap.aggressors.len(), usize::from(counts), "{case}");
+                    let verdict = evaluate_inflight(&snap, 0.0, &limits);
+                    assert_eq!(verdict != SafetyVerdict::Safe, counts, "{case}: {verdict:?}");
+                    assert_eq!(snap.harmless(&limits).contains("p-0"), !counts, "{case}");
+                    // It stays in view, and the log tells what raiders could do as soon as somebody within reach attacks.
+                    let told: Vec<_> = snap.all_players.iter().map(|ship| ship.attacks_from_afar).collect();
+                    assert_eq!(told, if npc { vec![] } else { vec![!counts] }, "{case}");
+                    assert_eq!(snap.raid.is_some(), km.is_none_or(|km| km <= reach_km), "{case}");
+                }
             }
         }
     }
@@ -2624,6 +2652,7 @@ mod tests {
         const UNNAMED: &str = "90 from Some object - Hits";
         const RAIDERS: &str = "90 from Frail Mycena - Penetrates";
         const STRANGERS: &str = "90 from Stranger - Railgun - Hits";
+        const HERE: [f64; 3] = [500_000.0, 0.0, 0.0];
         type Case = (&'static str, &'static [&'static str], &'static [&'static str], fn(&mut LeapGame), bool);
         fn joins(game: &mut LeapGame, name: &'static str) {
             game.players.push((name, [590_000.0, 0.0, 0.0], [0.0; 3]));
@@ -2645,13 +2674,13 @@ mod tests {
             ("a stranger's hit", &[], &[PARTNERS, STRANGERS], |game| joins(game, "Stranger"), false),
             ("a stranger's lock", &["Stranger"], &[], |game| joins(game, "Stranger"), false),
             ("a raider's hit", &[], &[RAIDERS], raider, false),
-            ("a raider's lock", &["Frail Mycena"], &[], raider, false),
+            ("a raider's lock", &["Armilla"], &[], |game| game.raiders = vec![("Armilla", HERE, [0.0; 3])], false),
             ("a friend's hit", &[], &["90 from Mate - Railgun - Hits"], |game| joins(game, "Mate"), false),
         ];
         let spars_with = |name: &str| SafetyLimits { spars_with: Some(name.into()), ..SafetyLimits::default() };
         for (case, attackers, hits, then, stands) in cases {
             for (limits, is_partner) in [(spars_with("Partner"), true), (spars_with("Mate"), false)] {
-                let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+                let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
                 (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
                 (game.players, game.tribe) = (vec![("Partner", [500_000.0, 9_000.0, 0.0], [0.0; 3])], Some(vec!["Mate"]));
                 read_safety_snapshot(&mut game, &limits).await.unwrap();

@@ -878,6 +878,7 @@ pub(crate) async fn execute_step(
                     max_slug_damage: spar.max_slug_damage,
                 }),
             };
+            ctx.limits.flees_locks |= params.break_on_lock;
             on_heap(|| combat::execute_kite_drill(client, &params, &mut ctx)).await?
         }
         Step::Weave { spar, consent_s, watch_s, weave_deg, slug_speed_mps } => {

@@ -210,7 +210,7 @@ mod tests {
             game.attackers = vec!["Mate"];
             let snap = read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
             assert_eq!(snap.all_players.is_empty(), is_friend, "{km} km");
-            assert_eq!(game.signals.feed.out_of_reach().contains("Mate"), is_friend, "{km} km");
+            assert_eq!(game.signals.feed.harmless().contains("Mate"), is_friend, "{km} km");
         }
     }
 

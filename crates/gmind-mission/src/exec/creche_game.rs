@@ -649,8 +649,8 @@ impl GhostClient for CrecheGame {
         None
     }
 
-    fn set_out_of_reach(&self, ships: HashSet<String>) {
-        self.ship.set_out_of_reach(ships);
+    fn set_harmless(&self, ships: HashSet<String>) {
+        self.ship.set_harmless(ships);
     }
 
     fn is_in_front(&self) -> Option<bool> {

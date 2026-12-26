@@ -168,10 +168,7 @@ impl<'a> ExecContext<'a> {
             bail!("{doing} stopped cleanly: {reason}");
         }
         let snap = self.read(client).await?;
-        // Whether an attack that the game has told of counts depends on how far away the attacker is.
-        if let Some(signals) = &options.signals {
-            signals.forget_far_attackers();
-        }
+        // Only now, since the look tells whether an attack that the game has told of is a danger.
         let mut reasons: Vec<String> = combat_signal(options, &self.limits).into_iter().collect();
         if let SafetyVerdict::Refuse(more) =
             evaluate_inflight(&snap, self.baseline_hull_damage, &self.limits)

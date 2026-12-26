@@ -344,8 +344,8 @@ impl<T: GhostClient> GhostClient for LoggingClient<T> {
         self.inner.recent_events(name, within)
     }
 
-    fn set_out_of_reach(&self, ships: HashSet<String>) {
-        self.inner.set_out_of_reach(ships);
+    fn set_harmless(&self, ships: HashSet<String>) {
+        self.inner.set_harmless(ships);
     }
 
     fn is_in_front(&self) -> Option<bool> {

@@ -1809,26 +1809,35 @@ pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool 
     )
 }
 
-/// Whether raiders who attack the ship are no reason to leave by themselves: for a goal that is at a wreck round, or at its
-/// drill or past it. They are for a drill that breaks off when its targets lock the ship, and for what comes after it.
+/// Whether not even the hits of raiders are a reason to leave by themselves: for a goal that is at a wreck round, or at
+/// its drill or past it. They are for a drill that breaks off when its targets lock the ship, and for what comes after.
 pub(crate) fn stands_raiders(goal: &GoalKind) -> bool {
-    if let Some(GoalKind::DelegatedStep { step, .. }) = current_step(goal)
-        && matches!(**step, Step::WreckRound { .. })
-    {
-        return true;
-    }
+    is_at_a_round(goal) || drill_breaks_off_at_a_lock(goal) == Some(false)
+}
+
+/// Whether already a lock by raiders is a reason to leave: for a goal that is at a drill that breaks off when its targets
+/// lock the ship, or past it.
+pub(crate) fn flees_locks(goal: &GoalKind) -> bool {
+    !is_at_a_round(goal) && drill_breaks_off_at_a_lock(goal) == Some(true)
+}
+
+fn is_at_a_round(goal: &GoalKind) -> bool {
+    matches!(current_step(goal), Some(GoalKind::DelegatedStep { step, .. }) if matches!(**step, Step::WreckRound { .. }))
+}
+
+/// Whether the last drill up to where a goal is breaks off when its targets lock the ship. `None` before its first.
+fn drill_breaks_off_at_a_lock(goal: &GoalKind) -> Option<bool> {
     let flown = match goal {
         GoalKind::Sequence { steps, cursor } => &steps[..steps.len().min(cursor + 1)],
         step => std::slice::from_ref(step),
     };
-    let stands = |step: &GoalKind| match step {
+    flown.iter().rev().find_map(|step| match step {
         GoalKind::DelegatedStep { step, .. } => match **step {
-            Step::KiteDrill { break_on_lock, .. } => Some(break_on_lock != Some(true)),
+            Step::KiteDrill { break_on_lock, .. } => Some(break_on_lock == Some(true)),
             _ => None,
         },
         _ => None,
-    };
-    flown.iter().rev().find_map(stands).unwrap_or(false)
+    })
 }
 
 /// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
@@ -2386,26 +2395,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_goal_stands_raiders_in_a_round_and_from_a_drill_on_unless_that_breaks_off_when_they_lock_the_ship() {
+    fn a_goal_stands_raiders_in_a_round_and_from_a_drill_on_and_flees_them_from_one_that_breaks_off_at_a_lock() {
         let (wait, drill) = (r#"{"do": "wait", "seconds": 5}"#, r#"{"do": "kite_drill"}"#);
         let (breaks_off, round) = (r#"{"do": "kite_drill", "break_on_lock": true}"#, r#"{"do": "wreck_round"}"#);
+        const LEAVES_AT_A_HIT: (bool, bool) = (false, false);
+        const STANDS: (bool, bool) = (true, false);
+        const FLEES_LOCKS: (bool, bool) = (false, true);
+        let of = |goal: &GoalKind| (stands_raiders(goal), flees_locks(goal));
         for (steps, expected) in [
-            ([wait, round, wait], [false, true, false]),
-            ([drill, round, wait], [true, true, true]),
-            ([breaks_off, round, wait], [false, true, false]),
-            ([wait, drill, wait], [false, true, true]),
-            ([drill, breaks_off, wait], [true, false, false]),
-            ([breaks_off, wait, drill], [false, false, true]),
+            ([wait, round, wait], [LEAVES_AT_A_HIT, STANDS, LEAVES_AT_A_HIT]),
+            ([drill, round, wait], [STANDS, STANDS, STANDS]),
+            ([breaks_off, round, wait], [FLEES_LOCKS, STANDS, FLEES_LOCKS]),
+            ([wait, drill, wait], [LEAVES_AT_A_HIT, STANDS, STANDS]),
+            ([drill, breaks_off, wait], [STANDS, FLEES_LOCKS, FLEES_LOCKS]),
+            ([breaks_off, wait, drill], [FLEES_LOCKS, FLEES_LOCKS, STANDS]),
         ] {
-            let stands_at = |done| {
+            let at = |done| {
                 let mut goal = goal_of(&format!("[{}]", steps.join(", ")));
                 let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
                 *cursor = done;
-                stands_raiders(&goal.goal)
+                of(&goal.goal)
             };
-            assert_eq!([0, 1, 2].map(stands_at), expected, "{steps:?}");
+            assert_eq!([0, 1, 2].map(at), expected, "{steps:?}");
         }
-        assert!(stands_raiders(&goal_of(&format!("[{drill}]")).goal));
+        assert_eq!(of(&goal_of(&format!("[{drill}]")).goal), STANDS);
     }
 
     #[test]
@@ -3205,6 +3218,7 @@ pub(crate) mod tests {
             all_players: Vec::new(),
             npcs: Vec::new(),
             raid: None,
+            raiders_are_dangerous: false,
             stands_raiders: false,
             hit_by_another: false,
             leap_out_mps: None,
@@ -3332,6 +3346,7 @@ pub(crate) mod tests {
             all_players: Vec::new(),
             npcs: Vec::new(),
             raid: None,
+            raiders_are_dangerous: false,
             stands_raiders: false,
             hit_by_another: false,
             leap_out_mps: None,

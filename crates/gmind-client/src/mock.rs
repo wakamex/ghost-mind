@@ -351,7 +351,7 @@ impl GhostClient for MockClient {
         None
     }
 
-    fn set_out_of_reach(&self, _ships: HashSet<String>) {}
+    fn set_harmless(&self, _ships: HashSet<String>) {}
 
     fn is_in_front(&self) -> Option<bool> {
         None

@@ -1374,7 +1374,7 @@ impl GhostClient for PrinterGame {
         None
     }
 
-    fn set_out_of_reach(&self, _ships: HashSet<String>) {}
+    fn set_harmless(&self, _ships: HashSet<String>) {}
 
     fn is_in_front(&self) -> Option<bool> {
         None
@@ -2960,40 +2960,73 @@ async fn a_ship_casts_only_a_short_way_from_raiders_where_it_may_stay_in_the_lig
 /// Raiders lock a ship again some seconds after its landing and shoot from thousands of kilometers away. Neither the list
 /// of ships nor the events tell that they hit nothing from there.
 #[tokio::test(start_paused = true)]
-async fn raiders_who_shoot_from_where_they_hit_nothing_neither_end_a_mission_nor_start_an_escape() {
+async fn raiders_who_shoot_end_a_mission_only_when_they_hit_or_could_kill_the_ship() {
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
     // The list of ships names an attacker only after its first shot.
-    let first_shot: Change = |game| {
-        for event in ["locked_by", "attacked_by"] {
-            game.signals.ingest(&json!({"event": event, "payload": {"ball_id": "Shambler"}}), None);
-        }
-    };
+    let first_shot: Change = |game| game.tell_of_attack("Shambler");
     let listed: Change = |game| game.attackers = vec!["Shambler"];
+    let pack: Change = |game| game.raiders = vec![("Shambler", add(game.position, [0.0, 5_000.0, 0.0]), [0.0; 3]); 12];
     let hit: Change = |game| {
         game.ship.hull_damage += 26.0;
         game.tell_of_hit("26 from Some object - Hits");
     };
     // The game leaves out what some ships are, and so they could be players'.
     let (told, untold) = (None, Some("Shambler"));
-    for (tag, details, km, shots, casts) in [
-        ("far_shots", told, 2_567.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], 0),
-        ("near_shots", told, 30.0, vec![(5.0, listed), (5.0, first_shot)], 1),
-        ("near_first_shot", told, 30.0, vec![(5.0, first_shot)], 1),
-        ("untold_far_shots", untold, 178.5, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], 0),
-        ("untold_far_hit", untold, 178.5, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], 1),
-        ("untold_near_shots", untold, 90.0, vec![(5.0, listed), (5.0, first_shot)], 1),
-        ("untold_near_first_shot", untold, 90.0, vec![(5.0, first_shot)], 1),
+    for (tag, details, many, km, shots, leaves) in [
+        ("far_shots", told, 8, 2_567.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
+        ("near_shots", told, 1, 30.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
+        ("near_hit", told, 1, 30.0, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], Some(8.0..10.0)),
+        ("pack_shots", told, 0, 0.0, vec![(5.0, pack), (5.0, listed), (5.0, first_shot)], Some(5.0..7.0)),
+        ("pack_first_shot", told, 0, 0.0, vec![(5.0, pack), (5.0, first_shot)], Some(5.0..7.0)),
+        ("untold_far_shots", untold, 1, 178.5, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
+        ("untold_far_hit", untold, 1, 178.5, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], Some(8.0..10.0)),
+        ("untold_near_shots", untold, 1, 90.0, vec![(5.0, listed), (5.0, first_shot)], Some(5.0..7.0)),
+        ("untold_near_first_shot", untold, 1, 90.0, vec![(5.0, first_shot)], Some(5.0..7.0)),
     ] {
         let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
-        game.raiders = vec![("Shambler", add(HERE, [0.0, km * 1_000.0, 0.0]), [0.0; 3])];
+        game.raiders = vec![("Shambler", add(HERE, [0.0, km * 1_000.0, 0.0]), [0.0; 3]); many];
         (game.later, game.untold) = (shots, details);
         let flight = json!([{"do": "travel", "point": add(HERE, [3_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
         let (_, log) = watch_game(&mut game, tag, 90, Some(&flight)).await;
-        assert_eq!((game.casts.len(), game.engaged.len()), (casts, 0), "{tag}: {:?}", named(&log, "arbiter"));
-        assert_eq!(named(&log, "mission_done").len(), 1 - casts, "{tag}: {:?}", named(&log, "goal_failed"));
-        let errors = named(&log, "goal_error");
-        assert!(casts > 0 || errors.is_empty(), "{tag}: {errors:?}");
+        let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
+        let (errors, failed) = (named(&log, "goal_error"), named(&log, "goal_failed"));
+        let done = named(&log, "mission_done").len();
+        let Some(due_s) = leaves else {
+            assert!(left_s.is_empty() && game.casts.is_empty(), "{tag}: left at {left_s:?}");
+            assert!(errors.is_empty() && done == 1, "{tag}: {errors:?}");
+            continue;
+        };
+        assert!(left_s.len() == 1 && due_s.contains(&left_s[0]), "{tag}: left at {left_s:?}, not in {due_s:?}");
+        // From those who do not go on attacking a Leap is enough.
+        let is_gone = game.casts.len() == 1 || game.attackers.is_empty() && !game.engaged.is_empty();
+        assert!(is_gone && done == 0, "{tag}: {failed:?} {:?}", named(&log, "arbiter"));
+    }
+}
+
+/// Until the next look the game's word of its first shot is all that gmind knows of a ship that has just come into view.
+#[tokio::test(start_paused = true)]
+async fn a_shot_by_a_ship_that_no_look_has_shown_yet_counts_by_what_the_next_one_tells_of_it() {
+    fn comes(game: &mut LeapGame, km: f64) {
+        game.raiders = vec![("Shambler", add(game.position, [0.0, km * 1_000.0, 0.0]), [0.0; 3])];
+        game.tell_of_attack("Shambler");
+    }
+    let (far, near): (Change, Change) = (|game| comes(game, 178.5), |game| comes(game, 90.0));
+    let wait = json!([{"do": "wait", "seconds": 15}]);
+    let flight = json!([{"do": "travel", "point": [597_000.0, 0.0, 0.0], "gap": 100}]);
+    for (what, steps) in [("waits", &wait), ("flies", &flight)] {
+        for (from, change, stays) in [("far", far, true), ("near", near, false)] {
+            for at_s in [2.0, 5.3, 8.1] {
+                let tag = format!("comes_{from}_{what}_{at_s}");
+                let mut game = LeapGame::new([600_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+                game.fit_cast_gear();
+                // Its shot could be a player's, since the game does not tell what the ship is.
+                (game.later, game.untold) = (vec![(at_s, change)], Some("Shambler"));
+                let (_, log) = watch_game(&mut game, &tag, 40, Some(&steps.to_string())).await;
+                let (left_s, errors) = (escapes(&log), named(&log, "goal_error"));
+                assert_eq!(left_s.is_empty() && errors.is_empty(), stays, "{tag}: left at {left_s:?}, {errors:?}");
+            }
+        }
     }
 }
 
@@ -3176,22 +3209,24 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         ("strong_attackers", &drill, add_strong_attackers, Some(0.0..2.0)),
         ("armilla", &drill, add_armilla, Some(0.0..2.0)),
         ("raider_who_ends_the_drill", &ends_with_a_lock, as_it_is, Some(5.0..7.0)),
-        ("raider_without_drill", &wait, as_it_is, Some(5.0..7.0)),
+        // It has locked the ship since 5 s, and hits it at 8 s.
+        ("raider_without_drill", &wait, as_it_is, Some(8.0..10.0)),
     ] {
         let mut game = game_beside_a_raider();
         beside(&mut game);
         let mission = json!([first, fly(600_000.0), fly(503_000.0)]).to_string();
         let ticks = if leaves.is_some() { 30 } else { 160 };
         let (_, log) = watch_game(&mut game, tag, ticks, Some(&mission)).await;
-        // The raider still attacks the ship when the mission is over, and then it leaves.
-        let done_s = told(&log, "mission_done").first().map(|done| done.1);
-        assert_eq!(done_s.is_some(), leaves.is_none(), "{tag}: {:?}", named(&log, "goal_failed"));
-        let errors = named(&log, "goal_error");
-        assert!(leaves.is_some() || errors.is_empty(), "{tag}: {errors:?}");
-        let summary = named(&log, "drill_summary");
-        assert!(leaves.is_some() || summary[0]["shots_fired"] == 2, "{tag}: {summary:?}");
+        let done = named(&log, "mission_done").len();
+        assert_eq!(done, usize::from(leaves.is_none()), "{tag}: {:?}", named(&log, "goal_failed"));
         let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
-        let due_s = leaves.unwrap_or_else(|| done_s.unwrap()..done_s.unwrap() + 1.0);
+        let Some(due_s) = leaves else {
+            let (errors, summary) = (named(&log, "goal_error"), named(&log, "drill_summary"));
+            assert!(errors.is_empty() && summary[0]["shots_fired"] == 2, "{tag}: {errors:?} {summary:?}");
+            // The raider still attacks the ship when the mission is over, but hits it no more.
+            assert!(left_s.is_empty(), "{tag}: left at {left_s:?}");
+            continue;
+        };
         assert!(left_s.len() == 1 && due_s.contains(&left_s[0]), "{tag}: left at {left_s:?}, not in {due_s:?}");
         // It gets away from someone who attacks it, not only from who might.
         let orders = named(&log, "arbiter");
@@ -5906,7 +5941,7 @@ impl GhostClient for CastingGame {
         None
     }
 
-    fn set_out_of_reach(&self, _ships: HashSet<String>) {}
+    fn set_harmless(&self, _ships: HashSet<String>) {}
 
     fn is_in_front(&self) -> Option<bool> {
         None
@@ -6906,7 +6941,8 @@ async fn a_stack_run_begins_nothing_when_a_mission_may_not_fly_or_the_ship_is_in
         put_all_on_stack(&dir, &[("first", &fly), ("second", second)]);
         let (mut game, _) = game_at_rest();
         if attacked {
-            game.raiders = vec![("Shambler", [501_505.0, 20_000.0, 0.0], [0.0; 3])];
+            // From eight a Leap would still save it.
+            game.raiders = vec![("Shambler", [501_505.0, 1_000.0, 0.0], [0.0; 3]); 12];
             game.attackers = vec!["Shambler"];
         }
         let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;

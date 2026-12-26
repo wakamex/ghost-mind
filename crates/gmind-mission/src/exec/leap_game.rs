@@ -1868,6 +1868,14 @@ impl LeapGame {
         self.signal("game_message", json!({"kind": "combat", "text": text}));
     }
 
+    /// Tells that a ship locks this one and attacks it, which ends every wait.
+    pub fn tell_of_attack(&mut self, ball_id: &str) {
+        for event in ["locked_by", "attacked_by"] {
+            self.signal(event, json!({"ball_id": ball_id}));
+        }
+        self.events.push("locked_by");
+    }
+
     fn signal(&self, event: &str, payload: Value) {
         self.signals.ingest(&json!({"event": event, "payload": payload}), None);
     }
@@ -2832,8 +2840,8 @@ macro_rules! serve {
                 self.see(|game| Some(game.signals.feed.recent(name, within)))
             }
 
-            fn set_out_of_reach(&self, ships: HashSet<String>) {
-                self.see(|game| game.signals.feed.set_out_of_reach(ships));
+            fn set_harmless(&self, ships: HashSet<String>) {
+                self.see(|game| game.signals.feed.set_harmless(ships));
             }
 
             fn is_in_front(&self) -> Option<bool> {

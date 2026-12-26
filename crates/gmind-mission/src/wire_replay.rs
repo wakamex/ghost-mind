@@ -322,11 +322,11 @@ impl RollingWireState {
     /// Takes up the attacks of which the game has told, but for those by ships too far away to do this one any harm. The
     /// next list tells how far away a ship is, so until then an attack waits. Returns whether any was more than a lock.
     fn weigh_attacks(&mut self, snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
-        let far = snap.out_of_reach(limits);
+        let harmless = snap.harmless(limits);
         let listed_ms = self.listed_ms;
         let mut is_shot_at = false;
         for (is_shot, by, at_ms) in self.attacks.extract_if(.., |(.., at_ms)| *at_ms <= listed_ms) {
-            if by.as_str().is_some_and(|by| far.contains(by)) {
+            if by.as_str().is_some_and(|by| harmless.contains(by)) {
                 continue;
             }
             if is_shot {

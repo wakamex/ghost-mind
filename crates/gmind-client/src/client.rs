@@ -607,9 +607,9 @@ impl GhostClient for Client {
         Some(self.events.as_ref()?.recent(name, within))
     }
 
-    fn set_out_of_reach(&self, ships: HashSet<String>) {
+    fn set_harmless(&self, ships: HashSet<String>) {
         if let Some(events) = &self.events {
-            events.set_out_of_reach(ships);
+            events.set_harmless(ships);
         }
     }
 
@@ -919,8 +919,8 @@ mod unix_tests {
         assert_eq!(client.wait_event(&["scan_finished"], short).await.unwrap(), None);
         assert!(started.elapsed() >= short);
         // What a look finds out of reach holds for all who follow the feed.
-        client.set_out_of_reach(["far".to_owned()].into());
-        assert_eq!(feed.out_of_reach(), ["far".to_owned()].into());
+        client.set_harmless(["far".to_owned()].into());
+        assert_eq!(feed.harmless(), ["far".to_owned()].into());
     }
 
     #[tokio::test]

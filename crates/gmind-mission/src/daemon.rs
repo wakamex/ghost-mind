@@ -282,8 +282,8 @@ impl EventSignals {
                     combat = true;
                 }
             }
-            // Nobody hits the ship from there, so the next look is early enough.
-            "attacked_by" | "locked_by" if is_by_one_of(&self.feed.out_of_reach(), &payload) => {}
+            // The ship stays until such an attack hits.
+            "attacked_by" | "locked_by" if is_by_one_of(&self.feed.harmless(), &payload) => {}
             "attacked_by" => {
                 self.attacked_by.store(true, Ordering::Release);
                 combat = true;
@@ -438,12 +438,12 @@ impl EventSignals {
         hit || atk || low
     }
 
-    /// Drops the attacks and locks by ships that the last look has found too far away to do ours any harm, as if the game
-    /// had not told of them.
-    pub(crate) fn forget_far_attackers(&self) {
-        let far = self.feed.out_of_reach();
+    /// Drops the attacks and locks by ships that the last look has found to be no danger, as if the game had not told of
+    /// them.
+    pub(crate) fn forget_harmless_attackers(&self) {
+        let harmless = self.feed.harmless();
         for (name, told) in [("attacked_by", &self.attacked_by), ("locked_by", &self.locked_by)] {
-            let any = self.feed.forget(name, |event| is_by_one_of(&far, &event["payload"]));
+            let any = self.feed.forget(name, |event| is_by_one_of(&harmless, &event["payload"]));
             if any && self.feed.recent(name, fight_so_far(self.feed.since_landing())).is_empty() {
                 told.store(false, Ordering::Release);
             }
@@ -2804,15 +2804,15 @@ mod tests {
                 signals.ingest(&json!({"event": event, "payload": payload}), None);
                 tokio::time::advance(Duration::from_secs(1)).await;
             }
-            signals.feed.set_out_of_reach(far());
-            signals.forget_far_attackers();
+            signals.feed.set_harmless(far());
+            signals.forget_harmless_attackers();
             assert_eq!([signals.take_under_fire(), signals.take_locked()], counts, "{events:?}");
         }
         let signals = EventSignals::new();
         signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "far-1"}}), None);
         signals.ingest(&json!({"event": "hull_low", "payload": {}}), None);
-        signals.feed.set_out_of_reach(far());
-        signals.forget_far_attackers();
+        signals.feed.set_harmless(far());
+        signals.forget_harmless_attackers();
         assert!(signals.take_under_fire(), "the hull tells of a hit");
     }
 
@@ -2825,7 +2825,7 @@ mod tests {
             let ends_a_wait = tokio::time::timeout(Duration::ZERO, signals.feed.next(&mut seen, &[])).await.is_ok();
             (signals.take_under_fire() || signals.take_locked(), ends_a_wait)
         };
-        signals.feed.set_out_of_reach(["far".to_owned()].into());
+        signals.feed.set_harmless(["far".to_owned()].into());
         for event in ["attacked_by", "locked_by"] {
             assert_eq!(counts(event, "far").await, (false, false), "{event}");
             assert_eq!(counts(event, "near").await, (true, true), "{event}");
@@ -3427,6 +3427,7 @@ mod tests {
                 nearby_players: vec![ship.clone()],
                 all_players: vec![ship],
                 raid: None,
+                raiders_are_dangerous: false,
                 stands_raiders: false,
                 hit_by_another: false,
                 leap_out_mps: None,
@@ -3487,6 +3488,8 @@ mod tests {
                 let mut ws = ghost_world::WorldState::default();
                 assert_eq!(tracker.evaluate_tick(&snap, &limits, &overlay, &mut ws, None), emitted, "{from_afar}");
                 assert!(!ws.threats.known_hostile_evade);
+                let level = tracker.seen.get("p-far").map(|contact| contact.last_level);
+                assert_eq!(level, from_afar.then_some(ContactLevel::Watch));
             }
         }
 
