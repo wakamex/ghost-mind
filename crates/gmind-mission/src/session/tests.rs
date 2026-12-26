@@ -3119,6 +3119,13 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         game.players = vec![("Stranger", [500_000.0, -90_000.0, 0.0], [0.0; 3])];
         game.later = vec![(8.0, |game| game.attackers = vec!["Stranger"])];
     };
+    // The list of ships tells of no lock that is gone again.
+    let add_brief_lock = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -90_000.0, 0.0], [0.0; 3])];
+        let lock: Change =
+            |game| game.signals.ingest(&json!({"event": "locked_by", "payload": {"ball_id": "Stranger"}}), None);
+        game.later = vec![(6.0, lock)];
+    };
     let add_far_lock = |game: &mut LeapGame| {
         game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
         game.later = vec![(8.0, |game| game.attackers = vec!["Stranger"])];
@@ -3160,6 +3167,7 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         ("raider_without_details", &alone, lose_its_details, None),
         ("raider_and_player", &drill, add_stranger, None),
         ("raider_and_player_who_locks", &drill, add_lock, Some(8.0..10.0)),
+        ("raider_and_player_who_locks_briefly", &drill, add_brief_lock, Some(6.0..8.0)),
         ("raider_and_player_who_locks_from_afar", &drill, add_far_lock, None),
         ("raider_and_player_who_hits", &drill, add_laser_hit, Some(6.0..8.0)),
         ("raider_and_player_and_unnamed_hit", &drill, add_unnamed_hit, Some(6.0..8.0)),

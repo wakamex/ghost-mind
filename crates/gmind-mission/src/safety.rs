@@ -1700,14 +1700,21 @@ async fn read_temperature(
     Ok(reply)
 }
 
-/// Looks who is behind an attack on a ship that stands raiders. It stands no player who attacks or locks it. The game lists
-/// hardly any of them as attackers, so while one is in view who is no friend, every hit has to be a raider's. A ship that
-/// spars stands its partner, too.
+/// Looks who is behind an attack on a ship that stands raiders. It stands no player who attacks or locks it, or has done so
+/// in the present fight and let go of it since. The game lists hardly any of them as attackers, so while one is in view
+/// who is no friend, every hit has to be a raider's. A ship that spars stands its partner, too.
 fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, limits: &SafetyLimits) {
     let (partner, stands_raiders) = (Partner::of(client, snap, limits), snap.stands_raiders);
     if !stands_raiders && partner.is_none() {
         return;
     }
+    let told = attackers_told(client);
+    let listed: HashSet<String> = snap.aggressors.iter().map(|who| who.ball_id.clone()).collect();
+    let has_let_go = |who: &&NearbyShipSummary| {
+        told.contains(&who.ball_id) && !listed.contains(&who.ball_id) && !limits.is_out_of_reach(who)
+    };
+    let let_go = snap.all_players.iter().filter(has_let_go).cloned();
+    snap.aggressors.extend(let_go.map(|who| NearbyShipSummary { targeting_me: true, ..who }));
     snap.hit_by_another = was_hit_by_another(client, snap, partner.as_ref());
     snap.stands_raiders = !snap.hit_by_another && snap.aggressors.iter().all(|who| stands_raiders && who.npc);
     if snap.stands_raiders {
@@ -1725,6 +1732,13 @@ pub(crate) fn hits_told(client: &impl GhostClient) -> Option<Vec<String>> {
     let messages = client.recent_events("game_message", fight_so_far(client.since_landing()))?;
     let hits = messages.iter().map(|message| &message["payload"]).filter(|message| is_incoming_combat_hit(message));
     Some(hits.filter_map(|hit| hit["text"].as_str()).map(str::to_owned).collect())
+}
+
+/// Who has locked or attacked the ship in the present fight, by ball id, as the game has told of it.
+fn attackers_told(client: &impl GhostClient) -> HashSet<String> {
+    let within = fight_so_far(client.since_landing());
+    let told = ["locked_by", "attacked_by"].into_iter().filter_map(|name| client.recent_events(name, within));
+    told.flatten().filter_map(|event| parse_id_string(&event["payload"]["ball_id"])).collect()
 }
 
 /// Whether a player is in view who is no friend, and a hit of the present fight is not known to be a raider's. The
@@ -2515,6 +2529,37 @@ mod tests {
             then(&mut game);
             let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
             assert_eq!((snap.stands_raiders, snap.hit_by_another), (stands, !stands), "{case}");
+            let verdict = evaluate_inflight(&snap, 0.0, &limits);
+            assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_player_who_locks_a_ship_that_stands_raiders_counts_also_after_letting_go_of_it() {
+        const STRANGER: (&str, f64) = ("Stranger", 40.0);
+        let as_it_is: fn(&mut LeapGame) = |_| ();
+        let has_cast: fn(&mut LeapGame) = |game| game.landed_s = game.time_s - 1.0;
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        for (case, (who, km), event, later_s, then, stands) in [
+            ("a lock", STRANGER, "locked_by", 2.0, as_it_is, false),
+            ("a shot", STRANGER, "attacked_by", 2.0, as_it_is, false),
+            ("a lock long ago", STRANGER, "locked_by", 61.0, as_it_is, true),
+            ("a lock before the last cast", STRANGER, "locked_by", 2.0, has_cast, true),
+            ("a lock from out of reach", ("Stranger", 101.0), "locked_by", 2.0, as_it_is, true),
+            ("a friend's lock", ("Mate", 40.0), "locked_by", 2.0, as_it_is, true),
+            ("a raider's lock", ("Frail Mycena", 40.0), "locked_by", 2.0, as_it_is, true),
+        ] {
+            let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+            (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
+            let ship = (who, [500_000.0 + km * 1_000.0, 0.0, 0.0], [0.0; 3]);
+            if who == "Frail Mycena" { &mut game.raiders } else { &mut game.players }.push(ship);
+            game.tribe = Some(vec!["Mate"]);
+            read_safety_snapshot(&mut game, &limits).await.unwrap();
+            game.signals.ingest(&json!({"event": event, "payload": {"ball_id": who}}), None);
+            game.pass(later_s).await;
+            then(&mut game);
+            let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+            assert_eq!((snap.stands_raiders, snap.aggressors.len()), (stands, usize::from(!stands)), "{case}");
             let verdict = evaluate_inflight(&snap, 0.0, &limits);
             assert_eq!(verdict == SafetyVerdict::Safe, stands, "{case}: {verdict:?}");
         }
