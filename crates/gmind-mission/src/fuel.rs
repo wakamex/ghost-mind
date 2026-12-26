@@ -112,6 +112,16 @@ pub struct FuelPolicy {
     pub bingo_enforce: Option<bool>,
 }
 
+/// The fuel (kg) in the tanks that feed the engine, by the answer to `get_vitals`. For about a second after some casts
+/// the game tells 0 of it, although the tanks that it lists are not empty, or lists none.
+pub(crate) fn tank_fuel_kg(vitals: &Value) -> Option<f64> {
+    let told_kg = vitals["fuel"].as_f64()?;
+    let Some(tanks) = vitals["fuel_tanks"].as_array().filter(|_| told_kg <= 0.0) else { return Some(told_kg) };
+    let online = tanks.iter().filter(|tank| tank["online"] != false);
+    let held_kg = online.filter_map(|tank| tank["fuel"].as_f64()).sum();
+    (!tanks.is_empty()).then_some(held_kg)
+}
+
 impl FuelPolicy {
     pub fn effective_per_cast_kg(&self) -> f64 {
         self.per_cast_fuel_kg
@@ -483,6 +493,22 @@ mod tests {
     use super::*;
     use crate::mission::declared;
     use serde_json::json;
+
+    #[test]
+    fn a_tank_that_the_game_does_not_tell_of_is_not_an_empty_one() {
+        let tank = |kg: f64, online: bool| json!({"capacity": 499.0, "fuel": kg, "online": online});
+        for (vitals, held_kg) in [
+            (json!({"fuel": 910.4, "fuel_tanks": [tank(455.0, true), tank(455.0, true)]}), Some(910.4)),
+            (json!({"fuel": 0.0, "fuel_tanks": [tank(455.0, true), tank(454.0, true)]}), Some(909.0)),
+            (json!({"fuel": 0.0, "fuel_tanks": []}), None),
+            (json!({"fuel": null, "fuel_tanks": []}), None),
+            // An offline tank does not feed the engine.
+            (json!({"fuel": 0.0, "fuel_tanks": [tank(0.0, true), tank(499.0, false)]}), Some(0.0)),
+            (json!({"fuel": 0.0}), Some(0.0)),
+        ] {
+            assert_eq!(tank_fuel_kg(&vitals), held_kg, "{vitals}");
+        }
+    }
 
     #[test]
     fn a_home_mission_that_nothing_may_fly_is_refused_when_the_policy_is_taken_up() {

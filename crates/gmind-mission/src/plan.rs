@@ -6,7 +6,9 @@
 
 use crate::arbiter::StackWatch;
 use crate::exec::jump::{Gate, casts_to_gate};
+use crate::exec::pace::{Patience, SOON};
 use crate::exec::shade;
+use crate::fuel::tank_fuel_kg;
 use crate::mission::{PermissionBlock, Requirements};
 use crate::overlay::LocalOverlay;
 use crate::resolve::{
@@ -386,6 +388,17 @@ pub(crate) fn what_is_lacking(requires: &Requirements, modules: &Value, cargo: &
     }
 }
 
+/// The fuel in the tanks. A mission can begin right after a landing, when the game does not tell it for a moment.
+async fn read_tank_fuel_kg(client: &mut impl GhostClient) -> Result<f64> {
+    let mut patience = Patience::new(12, SOON);
+    loop {
+        if let Some(kg) = tank_fuel_kg(&client.call("get_vitals", json!({})).await?) {
+            return Ok(kg);
+        }
+        ensure!(patience.wait(client, &[], SOON).await, "the game does not tell how much fuel the tanks hold");
+    }
+}
+
 /// Fails with [`UNMET`] when the ship lacks something that a mission requires.
 pub(crate) async fn check_requirements(client: &mut impl GhostClient, requires: &Requirements) -> Result<()> {
     let mut ask = async |command: &str, is_needed: bool| match is_needed {
@@ -394,8 +407,11 @@ pub(crate) async fn check_requirements(client: &mut impl GhostClient, requires: 
     };
     let modules = ask("list_modules", !requires.modules.is_empty()).await?;
     let cargo = ask("list_cargo", requires.min_salves.is_some()).await?;
-    let vitals = ask("get_vitals", requires.min_fuel.is_some()).await?;
-    match what_is_lacking(requires, &modules, &cargo, vitals["fuel"].as_f64().unwrap_or(0.0)) {
+    let fuel_kg = match requires.min_fuel {
+        Some(_) => read_tank_fuel_kg(client).await?,
+        None => 0.0,
+    };
+    match what_is_lacking(requires, &modules, &cargo, fuel_kg) {
         Some(what) => bail!("{UNMET}: {what}"),
         None => Ok(()),
     }
@@ -896,6 +912,22 @@ mod tests {
             let told = check_requirements(&mut client, &requires).await.map_err(|error| error.to_string());
             assert_eq!(told, lacks.map_or(Ok(()), |what| Err(format!("{UNMET}: {what}"))));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mission_that_requires_fuel_waits_until_the_game_tells_how_much_there_is() {
+        let requires: Requirements = serde_json::from_value(json!({"min_fuel": 300})).unwrap();
+        let untold = json!({"fuel": 0.0, "fuel_tanks": []});
+        let mut client = MockClient::new();
+        client.push_reply("get_vitals", untold.clone());
+        client.push_reply("get_vitals", json!({"fuel": 910.4}));
+        check_requirements(&mut client, &requires).await.unwrap();
+        assert_eq!(client.history().len(), 2);
+
+        // That says nothing of what the ship lacks, so the mission can be tried again.
+        client.set_default("get_vitals", untold);
+        let failed = check_requirements(&mut client, &requires).await.unwrap_err().to_string();
+        assert!(!failed.contains(UNMET), "{failed}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -5,7 +5,7 @@ use crate::exec::ExecContext;
 use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, up_to};
-use crate::fuel::MIN_LOADABLE_FUEL_STACK_KG;
+use crate::fuel::{MIN_LOADABLE_FUEL_STACK_KG, tank_fuel_kg};
 use crate::mission::format_amounts;
 use crate::resolve::{ball_id_json_value, resolve_target};
 use crate::runner::RunOptions;
@@ -444,7 +444,7 @@ async fn pick_cargo_fuel_args(
 }
 
 fn fuel_bays_full(vitals: &Value) -> bool {
-    let cur = vitals["fuel"].as_f64().unwrap_or(0.0);
+    let cur = tank_fuel_kg(vitals).unwrap_or(0.0);
     let cap = vitals["fuel_capacity"]
         .as_f64()
         .or_else(|| vitals["fuel_max"].as_f64())
@@ -491,7 +491,7 @@ async fn wait_for_fuel(
     let mut patience = Patience::new(4, poll);
     while patience.wait(client, &[], SOON.min(poll)).await {
         if let Ok(v) = client.call("get_vitals", json!({})).await
-            && (fuel_bays_full(&v) || v["fuel"].as_f64().is_some_and(|kg| kg > before_kg + 0.5))
+            && (fuel_bays_full(&v) || tank_fuel_kg(&v).is_some_and(|kg| kg > before_kg + 0.5))
         {
             return;
         }
@@ -525,7 +525,7 @@ pub async fn execute_refuel(
     const DOING: &str = "refuelling";
     let FuelWanted { amount, fuel_type, floor_kg, to_kg } = wanted;
     let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
-    let mut fuel_kg = vitals["fuel"].as_f64().unwrap_or(0.0);
+    let mut fuel_kg = tank_fuel_kg(&vitals).unwrap_or(0.0);
     if let Some(floor) = floor_kg.filter(|floor| fuel_kg >= *floor) {
         return Ok(json!({"skipped": true, "fuel_kg": fuel_kg, "floor_kg": floor}));
     }
@@ -543,7 +543,7 @@ pub async fn execute_refuel(
             ctx.look(client, DOING).await?;
         }
         let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
-        fuel_kg = vitals["fuel"].as_f64().unwrap_or(fuel_kg);
+        fuel_kg = tank_fuel_kg(&vitals).unwrap_or(fuel_kg);
         if fuel_bays_full(&vitals) || to_kg.is_some_and(|goal| fuel_kg >= goal) {
             break;
         }
@@ -585,7 +585,7 @@ pub async fn execute_refuel(
     }
 
     let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
-    fuel_kg = vitals["fuel"].as_f64().unwrap_or(fuel_kg);
+    fuel_kg = tank_fuel_kg(&vitals).unwrap_or(fuel_kg);
     let is_refused = loads == 0 && tried > 0;
     if let Some(goal) = to_kg.filter(|goal| is_refused && fuel_kg < *goal) {
         anyhow::bail!(

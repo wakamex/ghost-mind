@@ -10,6 +10,7 @@ use crate::exec::fit::{fit_inside, fit_outside, modules};
 use crate::exec::nav::ensure_arrived;
 use crate::exec::pace::Patience;
 use crate::exec::route::{MISSED_M, fly_by, fly_near, fly_on, place_of, surroundings};
+use crate::fuel::tank_fuel_kg;
 use crate::overlay::{CrechePlan, HullBox};
 use crate::resolve::{find_cargo_item, parse_vec3};
 use anyhow::{Context, Result, bail};
@@ -491,7 +492,7 @@ async fn modules_when(
 /// block the way in to one, so the ship tries all that are marked, or all in sight when none is.
 async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<Value> {
     let vitals = client.call("get_vitals", json!({})).await?;
-    let (fuel, room) = (vitals["fuel"].as_f64(), vitals["fuel_capacity"].as_f64());
+    let (fuel, room) = (tank_fuel_kg(&vitals), vitals["fuel_capacity"].as_f64());
     if fuel.zip(room).is_some_and(|(fuel, room)| fuel > room / 2.0) {
         return Ok(json!({"fuel": fuel, "fuel_capacity": room}));
     }
