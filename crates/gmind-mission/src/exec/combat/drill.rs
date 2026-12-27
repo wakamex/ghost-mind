@@ -1446,7 +1446,7 @@ impl Drill<'_> {
         self.take_in();
         let way = way.pop().and_then(Result::ok);
         match (sighted, self.target.as_ref().map(|target| target["ball_id"].clone())) {
-            (Some(was), Some(ball_id)) if was == ball_id => _ = self.saw(&ball_id, asked, Some(state), way, None),
+            (Some(was), Some(ball_id)) if was == ball_id => _ = self.saw(&ball_id, asked, Some(&state), way.as_ref(), None),
             _ => _ = self.sight(client).await,
         }
         Ok(())
@@ -1873,8 +1873,8 @@ impl Drill<'_> {
         let with_nose = self.ship_mps > 1.0 || self.has_helm;
         let ([state, way, input], found) = Track::ask_with(client, &ball_id, with_nose, &players).await;
         self.eyes.friends.borrow_mut().saw_all(&players, asked, state.as_ref(), &found);
-        self.passers.saw_all(&players, asked, state.as_ref(), found);
-        self.saw(&ball_id, asked, state, way, input.as_ref())
+        self.passers.saw_all(&players, asked, state.as_ref(), &found);
+        self.saw(&ball_id, asked, state.as_ref(), way.as_ref(), input.as_ref())
     }
 
     /// Whether a slug along `ways` keeps clear of where each player's ship will be as it flies past, by their courses, or
@@ -1922,12 +1922,12 @@ impl Drill<'_> {
         looks.sort_by_key(|look| look.1);
         let target = self.target.as_ref().map(|target| target["ball_id"].clone());
         for (ball_id, asked, state, way) in looks.into_iter().filter(|look| target.as_ref() == Some(&look.0)) {
-            self.saw(&ball_id, asked, Some(state), Some(way), None);
+            self.saw(&ball_id, asked, Some(&state), Some(&way), None);
         }
         let mut looks = std::mem::take(&mut *self.eyes.players_seen.borrow_mut());
         looks.sort_by_key(|look| look.1);
         for (ball_id, asked, state, way) in looks {
-            self.passers.saw(&ball_id, asked, &state, way);
+            self.passers.saw(&ball_id, asked, &state, &way);
         }
     }
 
@@ -1937,8 +1937,8 @@ impl Drill<'_> {
         &mut self,
         ball_id: &Value,
         asked: Instant,
-        state: Option<Value>,
-        way: Option<Value>,
+        state: Option<&Value>,
+        way: Option<&Value>,
         input: Option<&Value>,
     ) -> Option<Sight> {
         self.sighted = self.sighted.max(Some(asked));
@@ -2351,8 +2351,7 @@ impl Drill<'_> {
         let (module_id, slugs, launch_s) = (self.weapons[gun].module.module_id.clone(), self.weapons[gun].slugs, self.launch_s());
         let Aim { to: aim, lead_s: flight_s, .. } = aim_after(&sight, self.params.slug_speed_mps, launch_s)?;
         let look_age_s = sight.at.elapsed().as_secs_f64();
-        let [x, y, z] = aim;
-        let order = json!({"module_id": module_id, "x": x, "y": y, "z": z});
+        let order = weapon_aim_order(&module_id, aim);
         if self.eyes.breaks_off.borrow().is_some() {
             return None;
         }

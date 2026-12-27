@@ -43,6 +43,7 @@ pub struct Track {
     pub(super) ball_id: Value,
     pub(super) seen: Vec<Seen>,
     pub(super) coast_tau_s: Option<f64>,
+    pub(super) ship_item_id: Option<u64>,
     /// When the course of a look is due to be checked, and where it put the other ship by then.
     pub(super) forecasts: Vec<(Instant, Vec3)>,
     /// How far off such places were, in metres, since the owner last took them.
@@ -126,13 +127,13 @@ impl Track {
 
     /// Takes in what the game told of the ship's state, the direction to `ball_id`, and optionally the flight input
     /// (nose and throttle) for a question asked at `asked`. `None` also for a look asked before the newest, which tells
-    /// nothing new.
+    /// nothing new. Invalidates any cached `coast_tau_s` when `state["ship_item_id"]` changes mid-session.
     pub(super) fn saw(
         &mut self,
         ball_id: &Value,
         asked: Instant,
-        state: Option<Value>,
-        way: Option<Value>,
+        state: Option<&Value>,
+        way: Option<&Value>,
         input: Option<&Value>,
     ) -> Option<Sight> {
         if self.ball_id != *ball_id {
@@ -150,6 +151,12 @@ impl Track {
             self.clear();
             return None;
         };
+        if let Some(ship_id) = state["ship_item_id"].as_u64() {
+            if self.ship_item_id.is_some_and(|prev| prev != ship_id) {
+                self.coast_tau_s = None;
+            }
+            self.ship_item_id = Some(ship_id);
+        }
         let ship_velocity = parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]);
         let ship_nose = input.and_then(|input| parse_vec3(&input["forward"]));
         let engine_mps = state["max_speed"]
@@ -189,7 +196,7 @@ impl Track {
             target_radius_m: way["centre_distance"].as_f64().zip(way["distance"].as_f64()).map_or(0.0, |(centre_m, m)| centre_m - m),
             solar_system_id: state["solar_system_id"].as_u64(),
             coast_tau_s: self.coast_tau_s.unwrap_or(COAST_TAU_S),
-            leaping: shows_leap(&state),
+            leaping: shows_leap(state),
             target_leap: self.target_leaps(),
         })
     }
@@ -321,13 +328,6 @@ impl Eyes {
         self.helm_wake.notify_one();
     }
 
-    /// The players' ships to look at with the target this time: on every second look, one of those within a slug's reach,
-    /// each in turn.
-    pub(super) fn players_now(&self) -> Vec<Value> {
-        let looks = self.looks.replace(self.looks.get() + 1);
-        in_turn(&self.players.borrow(), looks)
-    }
-
     /// Waits until the helm has let go of the ship, as it does once the eyes watch no target or the drill no longer moves.
     pub(super) async fn let_go_first(&self) {
         let gives_up = Instant::now() + LET_GO_WITHIN;
@@ -394,14 +394,15 @@ impl Eyes {
                 let next = Instant::now() + if moves { helm::LOOK } else { EYES_EVERY };
                 let target = self.target.borrow().clone();
                 if let Some(ball_id) = target {
-                    let mut others = self.players_now();
                     let asked = Instant::now();
-                    // A look asks about one other ship at most so the eyes stay under 20 req/s: where it is no player's
-                    // turn, about a friend's.
-                    if moves && others.is_empty() {
-                        let friend = self.friends.borrow_mut().next_to_ask(asked);
-                        others.extend(friend.map(|ball_id| json!({"ball_id": ball_id})));
-                    }
+                    let looks_idx = self.looks.replace(self.looks.get() + 1);
+                    let others = pick_look_others(
+                        &self.players.borrow(),
+                        looks_idx,
+                        moves,
+                        &mut self.friends.borrow_mut(),
+                        asked,
+                    );
                     // Only what can be read: the drill's own looks tell when the target cannot be.
                     let ([state, way, input], found) = Track::ask_more(&mut link, &ball_id, moves, &others).await;
                     self.friends.borrow_mut().saw_all(&others, asked, state.as_ref(), &found);
@@ -414,7 +415,7 @@ impl Eyes {
                         let friends = if moves { self.friends.borrow().at(asked) } else { Vec::new() };
                         let look = input.as_ref().and_then(|input| helm::Look::read(asked, &state, &way, input, friends));
                         let mut track = self.track.borrow_mut();
-                        if let Some(sight) = track.saw(&ball_id, asked, Some(state.clone()), Some(way.clone()), input.as_ref())
+                        if let Some(sight) = track.saw(&ball_id, asked, Some(&state), Some(&way), input.as_ref())
                             && let Some(velocity) = sight.target_velocity()
                         {
                             self.target_velocity.set(velocity);
@@ -512,7 +513,7 @@ pub(super) struct Passers(Vec<(Track, f64)>);
 impl Passers {
     /// Takes in what one look told of the directions `found` to each of the ships `players`, in that order, with the
     /// ship's own `state` of the same tick, asked at `asked`. A look that cannot be read tells nothing.
-    pub(super) fn saw_all(&mut self, players: &[Value], asked: Instant, state: Option<&Value>, found: Vec<Option<Value>>) {
+    pub(super) fn saw_all(&mut self, players: &[Value], asked: Instant, state: Option<&Value>, found: &[Option<Value>]) {
         let Some(state) = state else {
             return;
         };
@@ -524,13 +525,13 @@ impl Passers {
     }
 
     /// Takes in a look at the player's ship `ball_id`.
-    pub(super) fn saw(&mut self, ball_id: &Value, asked: Instant, state: &Value, way: Value) {
+    pub(super) fn saw(&mut self, ball_id: &Value, asked: Instant, state: &Value, way: &Value) {
         let index = self.0.iter().position(|(track, _)| track.ball_id == *ball_id).unwrap_or_else(|| {
             self.0.push((Track::default(), 0.0));
             self.0.len() - 1
         });
         let (track, radius_m) = &mut self.0[index];
-        if let Some(sight) = track.saw(ball_id, asked, Some(state.clone()), Some(way), None) {
+        if let Some(sight) = track.saw(ball_id, asked, Some(state), Some(way), None) {
             *radius_m = sight.target_radius_m;
         }
         track.checks.clear();
@@ -583,6 +584,23 @@ pub(super) fn in_turn(players: &[Value], looks: usize) -> Vec<Value> {
         return if looks.is_multiple_of(2) { vec![players[0].clone()] } else { Vec::new() };
     }
     vec![players[looks % players.len()].clone()]
+}
+
+/// Picks at most one extra ship (`others`) for a background look so the connection stays under 20 req/s: a passer from
+/// `players` by [`in_turn`], or else a friend due for helm spacing when `with_nose` is active.
+pub(super) fn pick_look_others(
+    players: &[Value],
+    looks: usize,
+    with_nose: bool,
+    friends: &mut FriendTracks,
+    asked: Instant,
+) -> Vec<Value> {
+    let mut others = in_turn(players, looks);
+    if with_nose && others.is_empty() {
+        let friend = friends.next_to_ask(asked);
+        others.extend(friend.map(|ball_id| json!({"ball_id": ball_id})));
+    }
+    others
 }
 /// Which place of the overlay that stops slugs stands in the line from the ship to the target by `sight`, in words.
 pub(super) fn slug_blocker(sight: &Sight, options: &RunOptions) -> Option<String> {

@@ -346,8 +346,8 @@ pub(super) async fn follow_lead(
         let players: Vec<Value> = near_players(clear_of).cloned().collect();
         let asked = Instant::now();
         let ([state, way, input], found) = Track::ask_with(client, ball_id, true, &players).await;
-        passers.saw_all(&players, asked, state.as_ref(), found);
-        let Some(sight) = track.saw(ball_id, asked, state, way, input.as_ref()) else {
+        passers.saw_all(&players, asked, state.as_ref(), &found);
+        let Some(sight) = track.saw(ball_id, asked, state.as_ref(), way.as_ref(), input.as_ref()) else {
             break "the target was out of sight".into();
         };
         // From the time that the look tells of until the slug leaves.
@@ -361,8 +361,7 @@ pub(super) async fn follow_lead(
             Some(false) => break "a player ship was near the new line of fire".into(),
             None => break "the course of a player ship within reach was not known".into(),
         }
-        let [x, y, z] = aim;
-        match client.call("aim_weapon", json!({"module_id": fired.module_id, "x": x, "y": y, "z": z})).await {
+        match client.call("aim_weapon", weapon_aim_order(fired.module_id, aim)).await {
             Ok(_) => {
                 let taken_s = since_s();
                 taken.push((taken_s * 1_000.0).round() / 1_000.0);
@@ -382,4 +381,30 @@ pub(super) async fn follow_lead(
         "aims_s": taken, "refused": refused, "refusal": refusal, "turned_deg": turned_deg, "ended": ended,
     });
     followed
+}
+
+/// JSON argument payload for `fire_weapon` and `aim_weapon`.
+pub(super) fn weapon_aim_order(module_id: &Value, aim: Vec3) -> Value {
+    let [x, y, z] = aim;
+    json!({"module_id": module_id, "x": x, "y": y, "z": z})
+}
+
+/// Computes the firing solution for `sight`, verifying that the slug reaches the intercept within [`SLUG_REACH_M`] and
+/// that no overlay slug-blocking zone stands in the line.
+pub(super) fn check_aim_and_line(
+    sight: &Sight,
+    slug_speed_mps: f64,
+    launch_s: f64,
+    options: &RunOptions,
+) -> Result<Aim, String> {
+    let Some(aim) = aim_after(sight, slug_speed_mps, launch_s) else {
+        return Err("the target is too fast to hit".into());
+    };
+    if (aim.lead_s - launch_s) * slug_speed_mps > SLUG_REACH_M {
+        return Err("the target is beyond the reach of a slug".into());
+    }
+    if let Some(what) = slug_blocker(sight, options) {
+        return Err(format!("line blocked by {what}"));
+    }
+    Ok(aim)
 }

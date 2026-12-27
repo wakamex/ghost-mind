@@ -2781,7 +2781,7 @@ async fn in_turn_keeps_multiple_passers_fresh_within_course_fresh_at_helm_cadenc
                 Some(json!({"direction": dir, "centre_distance": dist, "distance": dist - 10.0}))
             })
             .collect();
-        passers.saw_all(&batch, asked, Some(&ship_state), found);
+        passers.saw_all(&batch, asked, Some(&ship_state), &found);
         // After 9 ticks (2.25 s), every one of the 3 players has >= 3 looks and age <= 0.50 s < COURSE_FRESH.
         if tick >= 8 {
             assert_eq!(passers.clear_of(&[way], &three), Some(true), "tick {tick}: expected all 3 players fresh");
@@ -3162,4 +3162,69 @@ async fn eyes_updates_target_velocity_directly_from_its_own_looks() {
     eyes.look_during(Some(game), None::<&mut (Helm, LeapGame)>, tokio::time::sleep(Duration::from_millis(1_500))).await;
     let vel = eyes.target_velocity.get();
     assert!(norm(sub(vel, [0.0, 0.0, 200.0])) < 5.0, "expected direct target_velocity ~[0, 0, 200], got {vel:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn track_invalidates_cached_coast_tau_s_when_ship_item_id_changes() {
+    let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+    game.gun.as_mut().unwrap().online_s = 0.0;
+    game.npcs = vec![Npc::player("p-1", "Raider", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+    game.inertia_times = 1.0;
+    let tau1_expected = game.mass_kg * 2.1 * 1.0 * 1e-6;
+    let options = RunOptions::default();
+
+    let _ = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
+    let tau1 = options.fight_track.track.lock().unwrap().coast_tau_s.expect("tau1");
+    assert!((tau1 - tau1_expected).abs() < 0.05, "{tau1:.3} vs {tau1_expected:.3}");
+
+    // Simulate boarding a different hull mid-session (different ship_item_id and heavier inertia).
+    tokio::time::advance(Duration::from_millis(500)).await;
+    game.ship.item_id += 1;
+    game.inertia_times = 2.0;
+    let tau2_expected = game.mass_kg * 2.1 * 2.0 * 1e-6;
+    let _ = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
+    let tau2 = options.fight_track.track.lock().unwrap().coast_tau_s.expect("tau2");
+    assert!((tau2 - tau2_expected).abs() < 0.05, "expected refreshed tau ~{tau2_expected:.3}, got {tau2:.3}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_aim_and_line_rejects_unreachable_and_blocked_shots_and_pick_look_others_unifies_cadence() {
+    let options = RunOptions::default();
+    let far_course = Course { at_s: 0.0, place: [0.0, 50_000.0, 0.0], velocity: [0.0; 3], turns: [0.0; 3] };
+    let far_sight = Sight {
+        at: Instant::now(),
+        ship: [0.0; 3],
+        ship_velocity: [0.0; 3],
+        ship_nose: None,
+        engine_mps: 0.0,
+        target: far_course.place,
+        course: Some(far_course),
+        bearing: [json!(1.0), json!(0.0), json!(0.0)],
+        target_radius_m: 10.0,
+        solar_system_id: Some(1),
+        coast_tau_s: COAST_TAU_S,
+        leaping: false,
+        target_leap: None,
+    };
+    let err = check_aim_and_line(&far_sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S, &options).err().unwrap();
+    assert!(err.contains("beyond the reach"), "{err}");
+
+    let zone = AvoidZone { name: "Shielded".into(), solar_system_id: Some(1), position: [0.0, 7_000.0, 0.0], radius_m: 1_000.0 };
+    let blocked_opts = RunOptions {
+        overlay: Arc::new(LocalOverlay { slug_blockers: vec![zone], ..LocalOverlay::default() }),
+        ..RunOptions::default()
+    };
+    let near_course = Course { at_s: 0.0, place: [0.0, 14_000.0, 0.0], velocity: [0.0; 3], turns: [0.0; 3] };
+    let near_sight = Sight { target: near_course.place, course: Some(near_course), ..far_sight };
+    let err = check_aim_and_line(&near_sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S, &blocked_opts).err().unwrap();
+    assert!(err.contains("line blocked by"), "{err}");
+    assert!(check_aim_and_line(&near_sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S, &options).is_ok());
+
+    // pick_look_others falls back to FriendTracks on odd look with 1 passer and with_nose = true.
+    let mut friends = FriendTracks::default();
+    let now = Instant::now();
+    friends.set_listed(&[json!({"ball_id": "mate-1", "distance": 5_000.0})], now);
+    let one = [json!({"ball_id": "p-0"})];
+    assert_eq!(pick_look_others(&one, 0, true, &mut friends, now)[0]["ball_id"], "p-0");
+    assert_eq!(pick_look_others(&one, 1, true, &mut friends, now)[0]["ball_id"], "mate-1");
 }

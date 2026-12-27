@@ -140,17 +140,16 @@ impl FightTrack {
     /// points, and returns the ship looked at, what the look tells the helm, and how the ship moves by its course.
     pub(crate) async fn look(&self, link: &mut impl GhostClient, with_nose: bool) -> Option<(Value, helm::Look, Vec3)> {
         let ball_id = self.watched()?;
-        let mut others = self.players_now();
         let asked = Instant::now();
-        // A look asks about one other ship at most so the link stays under 20 req/s: where it is no player's turn, about a
-        // friend's.
-        if with_nose && others.is_empty() {
-            let friend = self.friends.lock().expect("nothing panics while holding it").next_to_ask(asked);
-            others.extend(friend.map(|ball_id| json!({"ball_id": ball_id})));
-        }
+        let others = {
+            let mut players = self.players.lock().expect("nothing panics while holding it");
+            players.1 += 1;
+            let mut friends = self.friends.lock().expect("nothing panics while holding it");
+            pick_look_others(&players.0, players.1 - 1, with_nose, &mut friends, asked)
+        };
         let ([state, way, input], found) = Track::ask_more(link, &ball_id, with_nose, &others).await;
         self.friends.lock().expect("nothing panics while holding it").saw_all(&others, asked, state.as_ref(), &found);
-        self.passers.lock().expect("nothing panics while holding it").saw_all(&others, asked, state.as_ref(), found);
+        self.passers.lock().expect("nothing panics while holding it").saw_all(&others, asked, state.as_ref(), &found);
         // Only what can be read: fire-back's own look tells when the target cannot be.
         let (state, way) = state.zip(way)?;
         let friends = match with_nose {
@@ -159,7 +158,7 @@ impl FightTrack {
         };
         let look = input.as_ref().and_then(|input| helm::Look::read(asked, &state, &way, input, friends));
         let mut track = self.track.lock().expect("nothing panics while holding it");
-        let sight = track.saw(&ball_id, asked, Some(state), Some(way), input.as_ref());
+        let sight = track.saw(&ball_id, asked, Some(&state), Some(&way), input.as_ref());
         let velocity = sight.and_then(|sight| sight.target_velocity()).unwrap_or([0.0; 3]);
         Some((ball_id, look?, velocity))
     }
@@ -181,18 +180,10 @@ impl FightTrack {
         self.players.lock().expect("nothing panics while holding it").0 = players.to_vec();
         let mut passers = self.passers.lock().expect("nothing panics while holding it");
         passers.keep(players);
-        passers.saw_all(players, asked, state.as_ref(), found);
+        passers.saw_all(players, asked, state.as_ref(), &found);
         drop(passers);
         let mut track = self.track.lock().expect("nothing panics while holding it");
-        track.saw(&ball_id, asked, state, way, input.as_ref()).filter(|_| track.knows_course())
-    }
-
-    /// The players' ships to look at with the watched ship this time: on every second look, one of those within a slug's
-    /// reach at fight-back's last look before a slug, each in turn.
-    pub(super) fn players_now(&self) -> Vec<Value> {
-        let mut players = self.players.lock().expect("nothing panics while holding it");
-        players.1 += 1;
-        in_turn(&players.0, players.1 - 1)
+        track.saw(&ball_id, asked, state.as_ref(), way.as_ref(), input.as_ref()).filter(|_| track.knows_course())
     }
 
     /// Keeps the slug that fight-back fired now at `target`, which gets there in `lead_s`, with whether a Leap drove the
@@ -275,7 +266,7 @@ pub(crate) async fn shoot_back(
     let [state, way] = Track::ask(client, &json!(target)).await;
     let (mut sight, checks, need_tau) = {
         let mut track = kept();
-        let sight = track.saw(&json!(target), asked, state, way, None).filter(|_| track.knows_course());
+        let sight = track.saw(&json!(target), asked, state.as_ref(), way.as_ref(), None).filter(|_| track.knows_course());
         let checks = std::mem::take(&mut track.checks);
         let moving = sight.as_ref().is_some_and(|s| norm(s.ship_velocity) > 1.0);
         let need_tau = track.coast_tau_s.is_none() && (sight.is_none() || moving || moves_on);
@@ -405,14 +396,8 @@ pub(super) async fn fire_back(
     let Some(sight) = sight else {
         return not_now("watching the target");
     };
-    let Some(aim) = aim_after(sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S) else {
-        return not_now("the target is too fast to hit");
-    };
-    if (aim.lead_s - LAUNCH_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
-        return not_now("the target is beyond the reach of a slug");
-    }
-    if let Some(what) = slug_blocker(sight, options) {
-        return not_now(&format!("line blocked by {what}"));
+    if let Err(why) = check_aim_and_line(sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S, options) {
+        return not_now(&why);
     }
     let blocked = match checked_blocker {
         Some(found) => found.clone(),
@@ -439,23 +424,17 @@ pub(super) async fn fire_back(
     if ctx.moves_on && sight.leaping {
         return not_now("leaping");
     }
-    let Some(Aim { to: aim, lead_s, way }) = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S) else {
-        return not_now("the target is too fast to hit");
+    let Aim { to: aim, lead_s, way } = match check_aim_and_line(&sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S, options) {
+        Ok(aim) => aim,
+        Err(why) => return not_now(&why),
     };
-    if (lead_s - LAUNCH_S) * DEFAULT_SLUG_SPEED_MPS > SLUG_REACH_M {
-        return not_now("the target is beyond the reach of a slug");
-    }
-    if let Some(what) = slug_blocker(&sight, options) {
-        return not_now(&format!("line blocked by {what}"));
-    }
     match options.fight_track.passers.lock().expect("nothing panics while holding it").clear_of(&[way], &players) {
         Some(true) => {}
         Some(false) => return not_now("a player ship is near the line of fire"),
         None => return not_now("watching the players' ships within reach"),
     }
     let look_age_s = sight.at.elapsed().as_secs_f64();
-    let [x, y, z] = aim;
-    if let Err(err) = client.call("fire_weapon", json!({"module_id": module_id, "x": x, "y": y, "z": z})).await {
+    if let Err(err) = client.call("fire_weapon", weapon_aim_order(module_id, aim)).await {
         // It can still be cycling when it was ready just before.
         if format!("{err:#}").contains("cooldown") {
             return not_now("cooldown");
