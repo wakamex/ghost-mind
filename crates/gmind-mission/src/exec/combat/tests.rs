@@ -3291,6 +3291,12 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         guards: Vec::new(),
         left: Vec::new(),
         watch_from: Instant::now(),
+        scan_cone: 0,
+        scanner_id: None,
+        scan_in_flight: None,
+        scan_retry_at: None,
+        scan_unavailable: false,
+        last_scan: None,
         leaps: true,
         leap_pulses: 0,
         crossed: None,
@@ -3647,4 +3653,69 @@ async fn check_aim_and_line_rejects_unreachable_and_blocked_shots_and_pick_look_
     let one = [json!({"ball_id": "p-0"})];
     assert_eq!(pick_look_others(&one, 0, true, &mut friends, now)[0]["ball_id"], "p-0");
     assert_eq!(pick_look_others(&one, 1, true, &mut friends, now)[0]["ball_id"], "mate-1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn kite_drill_self_scans_for_npc_pilot_and_hunt_targets_before_giving_up() {
+    // 1. NPC kite_drill: Frail Mycena only appears in list_ships once directional_scan runs.
+    let spawn_mycena_on_scan: Change = |game| {
+        if !game.scans.is_empty() && game.npcs.is_empty() {
+            let mut npc = Npc::new("npc-scanned", "Frail Mycena", add(SHIP, [0.0, 14_000.0, 0.0]));
+            npc.seen_s = Some(-10.0);
+            game.npcs.push(npc);
+        }
+    };
+    let mut npc_game = range(&[]);
+    npc_game.later = (1..200).map(|i| (f64::from(i) * 0.5, spawn_mycena_on_scan)).collect();
+    let (out, shots) = drill(&mut npc_game, json!({"max_shots": 1, "watch_s": 30.0}), RunOptions::default()).await;
+    assert_eq!(out.unwrap()["shots_fired"], 1);
+    assert_eq!(shots.len(), 1);
+    assert!(!npc_game.scans.is_empty(), "expected NPC kite_drill to run directional_scan");
+
+    // 2. Pilot kite_drill: target pilot only appears once preflight_pilot runs directional_scan.
+    let spawn_pilot_on_scan: Change = |game| {
+        if !game.scans.is_empty() && game.npcs.is_empty() {
+            game.npcs.push(Npc::player("p-scanned", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0])));
+        }
+    };
+    let mut pilot_game = range(&[]);
+    pilot_game.later = (1..200).map(|i| (f64::from(i) * 0.5, spawn_pilot_on_scan)).collect();
+    let opts = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+    let (out, _) = drill(&mut pilot_game, json!({"pilot": 42001, "max_shots": 1}), opts).await;
+    assert_eq!(out.unwrap()["shots_fired"], 1);
+    assert!(!pilot_game.scans.is_empty(), "expected pilot preflight to run directional_scan");
+
+    // 3. hunt_players: flying solo target only appears after directional_scan.
+    let spawn_hunt_on_scan: Change = |game| {
+        if !game.scans.is_empty() && game.npcs.is_empty() {
+            let mut npc = Npc::player("p-hunt", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]));
+            npc.velocity = [40.0, 0.0, 0.0];
+            game.npcs.push(npc);
+        }
+    };
+    let mut hunt_game = range(&[]);
+    hunt_game.later = (1..200).map(|i| (f64::from(i) * 0.5, spawn_hunt_on_scan)).collect();
+    let mut hunt_overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+    hunt_overlay.pilot_hours.insert("42001".into(), 30.0);
+    let mut hunt_opts = RunOptions::by(hunt_overlay);
+    hunt_opts.limits.self_character_id = Some(OUR_PILOT);
+    let hunt_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "hunt_players": true,
+        "watch_s": 30.0,
+        "max_shots": 1
+    }))
+    .unwrap();
+    let out = hunt_game
+        .share(async |mut link| execute_step(&mut link, &hunt_step, 0.0, &hunt_opts).await)
+        .await
+        .unwrap();
+    assert_eq!(out["shots_fired"], 1, "expected hunt_players to scan and shoot: {out}");
+    assert!(!hunt_game.scans.is_empty(), "expected hunt_players to run directional_scan");
+
+    // 4. Ship without Directional Scanner completes cleanly without failing on scan.
+    let mut no_scan_game = range(&[]);
+    no_scan_game.scans_refused = Some("no scanner");
+    let (out, _) = drill(&mut no_scan_game, json!({"max_shots": 1, "watch_s": 10.0}), RunOptions::default()).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains(NO_TARGET));
 }

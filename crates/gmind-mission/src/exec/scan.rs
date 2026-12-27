@@ -29,9 +29,9 @@ use tokio::time::Instant;
 const SCANNER: &str = "Directional Scanner";
 const SENSOR: &str = "Gravity Sensor";
 /// Maximum `directional_scan` half-angle accepted by Ghost Protocol (degrees).
-const CONE_ANGLE_DEG: f64 = 45.0;
+pub(crate) const CONE_ANGLE_DEG: f64 = 45.0;
 /// Longest wait for one directional scan to finish.
-const SCAN_LONGEST: Duration = Duration::from_secs(10);
+pub(crate) const SCAN_LONGEST: Duration = Duration::from_secs(10);
 /// Minimum interval between `list_ships` captures during an `object_added` burst so asteroid belts
 /// or wreck fields emitting dozens of `object_added` events do not saturate the 20 req/s wire limit.
 const BURST_CAPTURE_INTERVAL: Duration = Duration::from_millis(350);
@@ -218,6 +218,194 @@ fn build_report(
         "interrupted": interrupted,
         "ships": ships,
     })
+}
+
+/// Finds an online Directional Scanner module when an online Gravity Sensor is also fitted.
+pub(crate) fn online_scanner_id(modules: &Value) -> Option<Value> {
+    let module_list = modules["modules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let has_sensor = module_list.iter().any(|m| {
+        m["online"] != false
+            && m["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(SENSOR))
+    });
+    if !has_sensor {
+        return None;
+    }
+    module_list
+        .iter()
+        .find(|m| {
+            m["online"] != false
+                && m["type_name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(SCANNER))
+        })
+        .map(|m| m["module_id"].clone())
+}
+
+/// Outcome of scanning a single directional-scan cone for a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConeScanOutcome {
+    /// A matching target appeared in `list_ships`.
+    Found,
+    /// The cone completed (or timed out within `max_wait`) without matching.
+    Clear,
+    /// No online Directional Scanner + Gravity Sensor fitted, or the game refused the scan.
+    Unavailable,
+}
+
+/// Scans one cone (`cone_idx` in `0..10`) from `all_around_directions()`, bounded by `max_wait`.
+/// Propagates safety aborts from `ctx.watch` as `Err`.
+pub(crate) async fn scan_one_cone<F>(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    cone_idx: usize,
+    max_wait: Duration,
+    why: &str,
+    mut matches_ships: F,
+) -> Result<ConeScanOutcome>
+where
+    F: FnMut(&Value) -> bool,
+{
+    let dirs = all_around_directions();
+    let Some(&[x, y, z]) = dirs.get(cone_idx) else {
+        return Ok(ConeScanOutcome::Clear);
+    };
+    let Ok(modules) = client.call("list_modules", json!({})).await else {
+        return Ok(ConeScanOutcome::Unavailable);
+    };
+    let Some(scanner) = online_scanner_id(&modules) else {
+        return Ok(ConeScanOutcome::Unavailable);
+    };
+
+    let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
+    let mut retries = 0usize;
+    let overall_end = Instant::now() + max_wait;
+    loop {
+        wait_for_flight_unsuppressed(client, ctx.options).await;
+        let _ = client.wait_event(&[], Duration::ZERO).await;
+        let cone = json!({
+            "module_id": scanner,
+            "angle": CONE_ANGLE_DEG,
+            "x": x,
+            "y": y,
+            "z": z,
+        });
+        if let Err(err) = client.call("directional_scan", cone).await {
+            ctx.options.log_decision(
+                "drill_scan",
+                json!({
+                    "why": why,
+                    "cone": cone_idx + 1,
+                    "found": false,
+                    "refused": format!("{err:#}"),
+                }),
+            );
+            return Ok(ConeScanOutcome::Unavailable);
+        }
+
+        let longest = up_to(SCAN_LONGEST, ctx.options.poll_interval).min(overall_end.saturating_duration_since(Instant::now()));
+        let ends = Instant::now() + longest;
+        let mut last_burst_check: Option<Instant> = None;
+        let mut found_during_cone = false;
+        let outcome = loop {
+            let remaining = ends.saturating_duration_since(Instant::now());
+            let event = ctx
+                .watch(
+                    client,
+                    &["scan_finished", "object_added"],
+                    remaining,
+                    "scanning for target",
+                )
+                .await?
+                .unwrap_or_default();
+            if event["event"] == "object_added" {
+                let now = Instant::now();
+                if last_burst_check
+                    .is_none_or(|at| now.saturating_duration_since(at) >= BURST_CAPTURE_INTERVAL)
+                {
+                    last_burst_check = Some(now);
+                    if let Ok(ships) = client.call("list_ships", json!({})).await
+                        && matches_ships(&ships)
+                    {
+                        found_during_cone = true;
+                        break event;
+                    }
+                }
+                if now >= ends {
+                    if let Ok(ships) = client.call("list_ships", json!({})).await
+                        && matches_ships(&ships)
+                    {
+                        found_during_cone = true;
+                    }
+                    break event;
+                }
+                continue;
+            }
+            if let Ok(ships) = client.call("list_ships", json!({})).await
+                && matches_ships(&ships)
+            {
+                found_during_cone = true;
+            }
+            break event;
+        };
+
+        if found_during_cone {
+            ctx.options.log_decision(
+                "drill_scan",
+                json!({"why": why, "cone": cone_idx + 1, "found": true}),
+            );
+            return Ok(ConeScanOutcome::Found);
+        }
+
+        let is_energy = outcome["payload"]["outcome"] == "failed"
+            && outcome["payload"]["reason"] == "NOT_ENOUGH_ENERGY";
+        if is_energy {
+            let left = overall_end.saturating_duration_since(Instant::now());
+            if retries < MAX_ENERGY_RETRIES && !left.is_zero() {
+                retries += 1;
+                let wait = up_to(ENERGY_RETRY_WAIT, ctx.options.poll_interval).min(left);
+                ctx.watch(client, &[], wait, "recharging for next scan").await?;
+                continue;
+            }
+            return Ok(ConeScanOutcome::Clear);
+        }
+        if check_scan(client, &outcome).is_err() {
+            ctx.options.log_decision(
+                "drill_scan",
+                json!({"why": why, "cone": cone_idx + 1, "found": false, "refused": true}),
+            );
+            return Ok(ConeScanOutcome::Unavailable);
+        }
+        return Ok(ConeScanOutcome::Clear);
+    }
+}
+
+/// Sweeps overlapping 45-degree directional scan cones covering the full 3D sphere, stopping
+/// early on the first cone where `matches_ships` sees a target in `list_ships`.
+pub(crate) async fn scan_until_target<F>(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    why: &str,
+    mut matches_ships: F,
+) -> Result<bool>
+where
+    F: FnMut(&Value) -> bool,
+{
+    let dirs = all_around_directions();
+    let mut cones_scanned = 0usize;
+    for cone_idx in 0..dirs.len() {
+        match scan_one_cone(client, ctx, cone_idx, SCAN_LONGEST, why, &mut matches_ships).await? {
+            ConeScanOutcome::Found => return Ok(true),
+            ConeScanOutcome::Unavailable => return Ok(false),
+            ConeScanOutcome::Clear => cones_scanned += 1,
+        }
+    }
+    ctx.options.log_decision(
+        "drill_scan",
+        json!({"why": why, "cones_scanned": cones_scanned, "found": false}),
+    );
+    Ok(false)
 }
 
 /// Executes `Step::ScanAround`: verifies scanner + gravity sensor, sweeps 10 overlapping 45-degree

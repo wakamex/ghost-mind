@@ -68,6 +68,8 @@ const HUNT_MOTION_SAMPLE: Duration = Duration::from_secs(3);
 const HUNT_MIN_SPEED_MPS: f64 = 5.0;
 /// Minimum 3D displacement (m) across `HUNT_MOTION_SAMPLE` to count as really flying.
 const HUNT_MIN_MOVED_M: f64 = 15.0;
+/// Minimum seconds between self-scans when a drill or hunt watches an empty grid.
+const DRILL_RESCAN_MIN: Duration = Duration::from_secs(30);
 
 /// Checks whether the ship is in an avoided/Creche system or beside a Creche structure.
 async fn in_or_beside_creche(
@@ -234,6 +236,9 @@ async fn pick_hunt_target(
     let deadline = Instant::now() + params.watch;
     let mut motion_track: Option<(String, u64, Vec3, Instant)> = None;
     let mut creche_checked_system: Option<u64> = None;
+    let mut scan_cone: usize = 0;
+    let mut scan_unavailable = false;
+    let mut last_scan_sweep: Option<Instant> = None;
 
     loop {
         let snap = ctx.look(client, "checking hunt area").await?;
@@ -396,6 +401,55 @@ async fn pick_hunt_target(
             }
         } else {
             motion_track = None;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if scan_cone >= 10 && last_scan_sweep.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
+                scan_cone = 0;
+            }
+            if !scan_unavailable && scan_cone < 10 && remaining >= Duration::from_secs(2) {
+                let known_balls: std::collections::HashSet<String> = ships["ships"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| ball_id_text(&s["ball_id"]))
+                    .collect();
+                let own_id = own_ball_id.clone();
+                let outcome = crate::exec::scan::scan_one_cone(
+                    client,
+                    ctx,
+                    scan_cone,
+                    remaining,
+                    "hunt_players",
+                    |listed| {
+                        listed["ships"].as_array().into_iter().flatten().any(|s| {
+                            if s["npc"] == true {
+                                return false;
+                            }
+                            let Some(bid) = ball_id_text(&s["ball_id"]) else {
+                                return false;
+                            };
+                            if own_id.as_deref() == Some(bid.as_str()) || known_balls.contains(&bid) {
+                                return false;
+                            }
+                            character_id(&s["pilot_id"]).is_none_or(|pid| pid != me_id)
+                        })
+                    },
+                )
+                .await?;
+                match outcome {
+                    crate::exec::scan::ConeScanOutcome::Found => {
+                        scan_cone = 0;
+                        continue;
+                    }
+                    crate::exec::scan::ConeScanOutcome::Unavailable => scan_unavailable = true,
+                    crate::exec::scan::ConeScanOutcome::Clear => {
+                        scan_cone += 1;
+                        if scan_cone >= 10 {
+                            last_scan_sweep = Some(Instant::now());
+                        }
+                        continue;
+                    }
+                }
+            }
         }
 
         let now = Instant::now();
@@ -464,7 +518,14 @@ pub(super) async fn preflight_pilot(
         warnings.push(format!("could not list tribe members: {err:#}"));
     }
 
-    let ships = client.call("list_ships", json!({})).await?;
+    let mut ships = client.call("list_ships", json!({})).await?;
+    if !ships["ships"].as_array().into_iter().flatten().any(|ship| is_pilot_id(ship, pilot_id)) {
+        let _ = crate::exec::scan::scan_until_target(client, ctx, "pilot_preflight", |listed| {
+            listed["ships"].as_array().into_iter().flatten().any(|ship| is_pilot_id(ship, pilot_id))
+        })
+        .await?;
+        ships = client.call("list_ships", json!({})).await?;
+    }
     let ship = ships["ships"].as_array().into_iter().flatten().find(|ship| is_pilot_id(ship, pilot_id));
     let Some(ship) = ship else {
         bail!("kite_drill with pilot refused: pilot {pilot_id} is not in list_ships");
@@ -820,6 +881,18 @@ pub(super) struct Drill<'a> {
     pub(super) left: Vec<(Kill, String)>,
     /// When the drill last had a target in reach, began or moved up, from which it watches for another.
     pub(super) watch_from: Instant,
+    /// Next directional-scan cone index (`0..10`) for self-scanning when no target is listed.
+    pub(super) scan_cone: usize,
+    /// Online Directional Scanner module id when resolved, or `None` before resolution.
+    pub(super) scanner_id: Option<Value>,
+    /// When the current non-blocking directional scan cone was issued, if one is running.
+    pub(super) scan_in_flight: Option<Instant>,
+    /// Earliest time the next scan cone may be issued after a `NOT_ENOUGH_ENERGY` pause.
+    pub(super) scan_retry_at: Option<Instant>,
+    /// Set if no online scanner/sensor is fitted or the game refused scanning during this drill.
+    pub(super) scan_unavailable: bool,
+    /// When the drill last completed a 10-cone sweep while no target was listed.
+    pub(super) last_scan: Option<Instant>,
     /// Whether the ship can still back off.
     pub(super) leaps: bool,
     pub(super) leap_pulses: usize,
@@ -1076,6 +1149,12 @@ pub async fn execute_kite_drill(
         guards: Vec::new(),
         left: Vec::new(),
         watch_from: Instant::now(),
+        scan_cone: 0,
+        scanner_id: None,
+        scan_in_flight: None,
+        scan_retry_at: None,
+        scan_unavailable: false,
+        last_scan: None,
         leaps: true,
         leap_pulses: 0,
         crossed: None,
@@ -1376,8 +1455,95 @@ impl Drill<'_> {
                     self.move_up(client, from_m, point, ctx).await?;
                     continue;
                 }
+                let remaining = self.params.watch.saturating_sub(self.watch_from.elapsed());
+                if self.scan_cone >= 10 && self.last_scan.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
+                    self.scan_cone = 0;
+                }
+                if self.raiders.is_empty()
+                    && self.params.spar.is_none()
+                    && self.params.ship.is_none()
+                    && !self.scan_unavailable
+                    && self.scan_cone < 10
+                    && remaining >= Duration::from_secs(2)
+                {
+                    if let Some(started) = self.scan_in_flight {
+                        if started.elapsed() >= crate::exec::scan::SCAN_LONGEST {
+                            self.scan_in_flight = None;
+                            self.scan_cone += 1;
+                            if self.scan_cone >= 10 {
+                                self.last_scan = Some(Instant::now());
+                            }
+                        }
+                    } else if self.scan_retry_at.is_none_or(|at| Instant::now() >= at) {
+                        self.scan_retry_at = None;
+                        if self.scanner_id.is_none() {
+                            match client.call("list_modules", json!({})).await {
+                                Ok(modules) => {
+                                    if let Some(id) = crate::exec::scan::online_scanner_id(&modules) {
+                                        self.scanner_id = Some(id);
+                                    } else {
+                                        self.scan_unavailable = true;
+                                    }
+                                }
+                                Err(_) => self.scan_unavailable = true,
+                            }
+                        }
+                        if let Some(scanner) = self.scanner_id.clone() {
+                            let _ = client.wait_event(&[], Duration::ZERO).await;
+                            let dirs = crate::exec::scan::all_around_directions();
+                            let [x, y, z] = dirs[self.scan_cone];
+                            let cone = json!({
+                                "module_id": scanner,
+                                "angle": crate::exec::scan::CONE_ANGLE_DEG,
+                                "x": x,
+                                "y": y,
+                                "z": z,
+                            });
+                            match client.call("directional_scan", cone).await {
+                                Ok(_) => {
+                                    self.scan_in_flight = Some(Instant::now());
+                                    ctx.options.log_decision(
+                                        "drill_scan",
+                                        json!({"why": "kite_drill", "cone": self.scan_cone + 1}),
+                                    );
+                                }
+                                Err(err) if format!("{err:#}").to_ascii_lowercase().contains("busy") => {
+                                    self.scan_in_flight = Some(Instant::now());
+                                }
+                                Err(err) => {
+                                    self.scan_unavailable = true;
+                                    ctx.options.log_decision(
+                                        "drill_scan",
+                                        json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": format!("{err:#}")}),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 if self.watch_from.elapsed() < self.params.watch {
-                    wait_out(client, LOOK).await;
+                    if self.scan_in_flight.is_some() {
+                        if let Ok(Some(ev)) = client.wait_event(&["scan_finished"], LOOK).await
+                            && ev["event"] == "scan_finished"
+                        {
+                            self.scan_in_flight = None;
+                            let is_energy = ev["payload"]["outcome"] == "failed"
+                                && ev["payload"]["reason"] == "NOT_ENOUGH_ENERGY";
+                            if is_energy {
+                                self.scan_retry_at =
+                                    Some(Instant::now() + up_to(Duration::from_secs(4), ctx.options.poll_interval));
+                            } else if crate::exec::harvest::check_scan(client, &ev).is_err() {
+                                self.scan_unavailable = true;
+                            } else {
+                                self.scan_cone += 1;
+                                if self.scan_cone >= 10 {
+                                    self.last_scan = Some(Instant::now());
+                                }
+                            }
+                        }
+                    } else {
+                        wait_out(client, LOOK).await;
+                    }
                     continue;
                 }
                 let reach_km = self.params.max_range_m / 1000.0;
@@ -1872,6 +2038,9 @@ impl Drill<'_> {
         self.target = same.or(targets.first()).cloned();
         if self.target.is_some() {
             self.watch_from = Instant::now();
+            self.scan_cone = 0;
+            self.scan_in_flight = None;
+            self.last_scan = None;
         }
         self.eyes.watch(self.target.as_ref());
         self.eyes.watch_friends(&self.friends, asked);
