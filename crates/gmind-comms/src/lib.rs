@@ -563,6 +563,8 @@ struct Way {
     ours: Vec<RelayUrl>,
     /// Where each of them looks for messages. Empty when no relay has ever told us of that.
     theirs: Vec<Vec<RelayUrl>>,
+    /// Timestamp (`created_at`) of each recipient's newest known kind 10050 inbox relay list.
+    list_created_at: Vec<Option<u64>>,
     /// Which relays do not tell now, and why.
     silent: BTreeMap<RelayUrl, String>,
 }
@@ -571,10 +573,11 @@ async fn way_to(cfg: &CommsConfig, keys: &Keys, receivers: &[PublicKey]) -> Resu
     let ours = parse_relays(&cfg.relays)?;
     let mut relays = Relays::reach(keys, &ours).await?;
     let (lists, silent) = missed::relay_lists(cfg, &relays, receivers).await?;
+    let list_created_at: Vec<Option<u64>> = lists.iter().map(|list| list.as_ref().map(|ev| ev.created_at.as_secs())).collect();
     let listed = lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default());
     let theirs: Vec<Vec<RelayUrl>> = listed.collect();
     relays.add(theirs.iter().flatten()).await?;
-    Ok(Way { relays, ours, theirs, silent })
+    Ok(Way { relays, ours, theirs, list_created_at, silent })
 }
 
 /// What a relay has stored for this filter, and whether it said that this was all: the library itself does not tell an
@@ -863,13 +866,21 @@ fn record(
 ) -> Result<Vec<InboxRecord>> {
     rumors.sort_by_key(|rumor| rumor.created_at);
     let (our_alias, now_s) = (cfg.name.as_deref().unwrap_or("self"), now_unix_secs());
-    SeenRumors::update(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS, |seen| {
+    let (added, incoming_senders) = SeenRumors::update(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS, |seen| {
         let mut added = Vec::new();
+        let mut incoming_senders = Vec::new();
         for rumor in &rumors {
             match ingest_unwrapped_rumor(our_pubkey, our_alias, rumor, &people.roster, seen, now_s)? {
-                IngestOutcome::VerifiedIncoming(mut rec) | IngestOutcome::SelfCopy(mut rec) => {
+                IngestOutcome::VerifiedIncoming(mut rec) => {
                     room::compare(&mut rec, &people.roster, our_alias, our_pubkey);
-                    rec.by_chain = rec.direction == MessageDirection::In && people.knows_by_chain(&rec.npub);
+                    rec.by_chain = people.knows_by_chain(&rec.npub);
+                    append_inbox_record(inbox_path, &rec)?;
+                    incoming_senders.push((rumor.pubkey, rec.created_at, rec.thread.clone()));
+                    added.push(rec);
+                }
+                IngestOutcome::SelfCopy(mut rec) => {
+                    room::compare(&mut rec, &people.roster, our_alias, our_pubkey);
+                    rec.by_chain = false;
                     append_inbox_record(inbox_path, &rec)?;
                     added.push(rec);
                 }
@@ -879,8 +890,12 @@ fn record(
         for (relay, time) in synced {
             seen.note_synced(relay, time);
         }
-        Ok(added)
-    })
+        Ok((added, incoming_senders))
+    })?;
+    for (sender, created_at, thread) in incoming_senders {
+        let _ = missed::note_incoming(cfg, &sender, created_at, thread.as_deref(), now_s);
+    }
+    Ok(added)
 }
 
 /// The roster in this file. Without one there is nobody on it.
@@ -1032,7 +1047,7 @@ pub async fn send_message(
 pub async fn send_again(config_path: &Path, roster_path: &Path) -> Result<Vec<SendReport>> {
     let writer = Writer::load(config_path, roster_path).await?;
     let (mut sent, mut lost) = (Vec::new(), Vec::new());
-    for Missed { rumor, by } in missed::missed(&writer.cfg)? {
+    for Missed { rumor, by, .. } in missed::missed(&writer.cfg)? {
         let alias = |pk| find_active_peer_for_pubkey(&writer.people.roster, pk).map(|peer| peer.alias.clone());
         let targets: Vec<_> = by.iter().filter_map(|pk| Some((alias(pk)?, *pk))).collect();
         if targets.is_empty() {
@@ -1112,7 +1127,13 @@ impl Writer {
             rl.check_and_record(&pk.to_hex(), self.cfg.max_sends_per_min_per_recipient, now_s)
                 .with_context(|| format!("send rate limit reached for \"{alias}\""))?;
         }
-        missed::note(&self.cfg, &rumor, &[], targets.iter().map(|(_, pk)| *pk).collect())?;
+        missed::note(
+            &self.cfg,
+            &rumor,
+            &[],
+            targets.iter().map(|(_, pk)| *pk).collect(),
+            BTreeMap::new(),
+        )?;
         self.hand_over(rumor, targets, rl).await.map_err(|why| {
             anyhow!("{why:#}. `gmind comms send --again` sends it again to those who have missed it, and to nobody else")
         })
@@ -1144,37 +1165,65 @@ impl Writer {
             Err(err) => return Err(err),
         };
         let cfg = &live_cfg;
-        let Way { relays, ours, theirs, silent } = way;
+        let Way { relays, ours, theirs, list_created_at, silent } = way;
         let silent = match silent.is_empty() {
             true => String::new(),
             false => format!("; {} did not tell", with_reasons(&silent)),
         };
 
-        let (listed, unlisted): (Vec<_>, Vec<_>) =
-            targets.iter().zip(&theirs).partition(|(_, theirs)| !theirs.is_empty());
-        let mut lost: Vec<String> = unlisted.into_iter().map(|((alias, _), _)| format!(
+        let (listed, unlisted): (Vec<_>, Vec<_>) = targets
+            .iter()
+            .zip(&theirs)
+            .zip(&list_created_at)
+            .partition(|((_, theirs), _)| !theirs.is_empty());
+        let mut lost: Vec<String> = unlisted.into_iter().map(|(((alias, _), _), _)| format!(
             "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. \
              They publish it with `gmind comms relays --publish`, on a relay that you use too"
         )).collect();
         let (began, pace) = (tokio::time::Instant::now(), Duration::from_millis(cfg.fanout_pace_ms));
-        let copies = listed.iter().zip(0..).map(async |(((alias, pk), theirs), before)| {
+        let copies = listed.iter().zip(0..).map(async |((((alias, pk), theirs), _), before)| {
             tokio::time::sleep_until(began + pace * before).await;
             let wrap = wrap_rumor_for_recipient(keys, pk, rumor.clone()).await?;
             relays.publish(alias, &wrap, ours.iter().chain(*theirs)).await
         });
         let deliveries: Vec<Delivery> = stream::iter(copies).buffered(COPIES_AT_ONCE).try_collect().await?;
-        let (mut reached, mut got) = (Vec::new(), Vec::new());
-        for (((alias, pk), theirs), delivery) in listed.iter().zip(&deliveries) {
+        let now_s = now_unix_secs();
+        let (mut reached, mut got, mut via_ours) = (Vec::new(), Vec::new(), BTreeMap::new());
+        for ((((alias, pk), theirs), list_ts), delivery) in listed.iter().zip(&deliveries) {
+            let ours_reliable: Vec<RelayUrl> = ours
+                .iter()
+                .filter(|relay| delivery.taken_by.contains(*relay) && !is_known_lossy_relay(relay.as_str()))
+                .cloned()
+                .collect();
             if delivery_confirmed_on_reliable_relay(theirs, delivery) {
                 reached.push(alias.as_str());
                 got.push(*pk);
-            } else if theirs.iter().any(|relay| delivery.taken_by.contains(relay)) {
-                lost.push(format!("{delivery} (only relay(s) known to lose NIP-17 messages took it)"));
+            } else if let Some(list_ts) = **list_ts
+                && !ours_reliable.is_empty()
+                && {
+                    let fallback = missed::confirmed_fallback_relays(cfg, pk, list_ts, now_s);
+                    !fallback.is_empty() && fallback.iter().all(|relay| ours_reliable.contains(relay))
+                }
+            {
+                reached.push(alias.as_str());
+                got.push(*pk);
             } else {
-                lost.push(delivery.to_string());
+                if let Some(list_ts) = **list_ts
+                    && !ours_reliable.is_empty()
+                {
+                    via_ours.insert(
+                        *pk,
+                        missed::ViaOurs { relays: ours_reliable, list_created_at: list_ts },
+                    );
+                }
+                if theirs.iter().any(|relay| delivery.taken_by.contains(relay)) {
+                    lost.push(format!("{delivery} (only relay(s) known to lose NIP-17 messages took it)"));
+                } else {
+                    lost.push(delivery.to_string());
+                }
             }
         }
-        missed::note(cfg, &rumor, &got, Vec::new())?;
+        missed::note(cfg, &rumor, &got, Vec::new(), via_ours)?;
         if reached.is_empty() {
             relays.client.disconnect().await;
             bail!("the message does not reach {}", lost.join("; nor "));
@@ -2647,5 +2696,57 @@ pub(crate) mod tests {
             failed: BTreeMap::new(),
         };
         assert!(delivery_confirmed_on_reliable_relay(&theirs, &with_reliable));
+    }
+
+    #[tokio::test]
+    async fn peer_with_dead_published_list_confirmed_via_ours_stops_false_missed_alarms() {
+        let dir = tempfile::tempdir().unwrap();
+        let (our_relay, our_url) = relay(LocalRelayBuilder::default).await;
+        let (_second_relay, second_url) = relay(LocalRelayBuilder::default).await;
+        let dead_url = nowhere();
+        let alice = Member::new(dir.path(), "alice", &[&our_url, &second_url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&our_url]).await;
+        alice.knows(&[("bob", &bob)]);
+        bob.knows(&[("alice", &alice)]);
+
+        // Alice publishes our_url + second_url; Bob's published kind 10050 points only to a dead relay,
+        // while Bob's client actually reads only our_url.
+        alice.publishes(&[], &[]).await;
+        let stale_list = EventBuilder::new(Kind::InboxRelays, "")
+            .tag(Tag::parse(["relay", &dead_url]).unwrap())
+            .custom_created_at(Timestamp::from(now_unix_secs() - 600))
+            .finalize(&bob.keys())
+            .unwrap();
+        our_relay.add_event(stale_list).await.unwrap();
+
+        // Exchange 1: Bob has not proved reachability on our relays yet, so send reports missed.
+        assert!(alice.send(Some("bob"), "first check").await.is_err());
+        assert_eq!(bob.syncs().await, 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bob.send(Some("alice"), "got first").await.unwrap();
+        assert_eq!(alice.syncs().await, 1);
+        // One non-threaded reply does not confirm fallback yet.
+        assert_eq!(missed::missed(&CommsConfig::load(&alice.config).unwrap()).unwrap().len(), 1);
+
+        // Exchange 2: second send + reply confirms {our_url, second_url} for Bob's stale list and prunes missed.json.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(alice.send(Some("bob"), "second check").await.is_err());
+        assert_eq!(bob.syncs().await, 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bob.send(Some("alice"), "got second").await.unwrap();
+        assert_eq!(alice.syncs().await, 1);
+        assert!(missed::missed(&CommsConfig::load(&alice.config).unwrap()).unwrap().is_empty());
+
+        // Subsequent sends accepted by the full confirmed set succeed cleanly with zero false missed entries.
+        let report = alice.send(Some("bob"), "third check").await.unwrap();
+        assert_eq!(report.recipients, ["bob"]);
+        assert_eq!(bob.syncs().await, 1);
+        assert!(send_again(&alice.config, &alice.roster).await.unwrap().is_empty());
+
+        // If our_url (the relay Bob actually reads) goes down and only second_url accepts, send MUST fail
+        // because confirming {our_url, second_url} does not prove Bob reads second_url alone.
+        our_relay.shutdown();
+        assert!(alice.send(Some("bob"), "only second up").await.is_err());
+        assert_eq!(missed::missed(&CommsConfig::load(&alice.config).unwrap()).unwrap().len(), 1);
     }
 }
