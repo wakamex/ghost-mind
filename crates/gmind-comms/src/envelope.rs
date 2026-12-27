@@ -391,8 +391,8 @@ pub async fn dispatch_comms_hook(
         })
         .collect();
 
-    let mut child = tokio::process::Command::new(&prog)
-        .args(&args)
+    let mut cmd = tokio::process::Command::new(&prog);
+    cmd.args(&args)
         .env("GMIND_COMMS_RECORD_PATH", &tmp_path)
         .env("GMIND_COMMS_ALIAS", &record.alias)
         .env("GMIND_COMMS_SENDER_KIND", record.sender_kind.as_str())
@@ -402,7 +402,12 @@ pub async fn dispatch_comms_hook(
         .env("GMIND_COMMS_BY_CHAIN", if record.by_chain { "1" } else { "" })
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(gmind_mission::ghost_world::WINDOWS_CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning comms hook \"{prog}\""))?;
 

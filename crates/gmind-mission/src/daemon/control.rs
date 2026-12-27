@@ -343,11 +343,13 @@ impl PluginHook {
             "ts_ms": now_ms(),
             "payload": payload,
         }))?;
-        let mut child = Command::new(&self.command[0])
-            .args(&self.command[1..])
+        let mut cmd = Command::new(&self.command[0]);
+        cmd.args(&self.command[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        ghost_world::hide_console_window(&mut cmd);
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning plugin hook {}", self.command[0]))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -562,11 +564,19 @@ pub fn spawn_detached_command(cmd_spec: &str, event_name: &str, payload: &Value)
         "ts_ms": now_ms(),
         "payload": payload,
     }))?;
-    let mut child = Command::new(&parts[0])
-        .args(&parts[1..])
+    let mut cmd = Command::new(&parts[0]);
+    cmd.args(&parts[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(
+            ghost_world::WINDOWS_CREATE_NO_WINDOW | ghost_world::WINDOWS_CREATE_NEW_PROCESS_GROUP,
+        );
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning external command {}", parts[0]))?;
     if let Some(mut stdin) = child.stdin.take() {

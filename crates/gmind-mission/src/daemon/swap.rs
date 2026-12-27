@@ -60,8 +60,10 @@ pub fn verify_staged_binary(
     if !staged_exe.exists() {
         anyhow::bail!("staged binary does not exist: {}", staged_exe.display());
     }
-    let ver_out = Command::new(staged_exe)
-        .arg("--version")
+    let mut ver_cmd = Command::new(staged_exe);
+    ver_cmd.arg("--version");
+    ghost_world::hide_console_window(&mut ver_cmd);
+    let ver_out = ver_cmd
         .output()
         .with_context(|| format!("running {} --version", staged_exe.display()))?;
     if !ver_out.status.success() {
@@ -96,6 +98,7 @@ pub fn verify_staged_binary(
             "--log",
         ]);
         cmd.arg(&tmp_log);
+        ghost_world::hide_console_window(&mut cmd);
         let shadow_out = cmd
             .output()
             .with_context(|| format!("running pre-swap shadow check with {}", staged_exe.display()))?;
@@ -106,9 +109,12 @@ pub fn verify_staged_binary(
                 String::from_utf8_lossy(&shadow_out.stderr).trim()
             );
         }
-        let replay_out = Command::new(staged_exe)
+        let mut replay_cmd = Command::new(staged_exe);
+        replay_cmd
             .args(["replay", "--wire", "--zero-diff", "--logs"])
-            .arg(&tmp_log)
+            .arg(&tmp_log);
+        ghost_world::hide_console_window(&mut replay_cmd);
+        let replay_out = replay_cmd
             .output()
             .with_context(|| format!("running pre-swap wire replay with {}", staged_exe.display()))?;
         let _ = std::fs::remove_file(&tmp_log);
@@ -271,8 +277,9 @@ pub(super) fn see_off(opts: &SwapOptions, pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Spawns `exe` detached from the parent session/console on Windows (`DETACHED_PROCESS |
-/// CREATE_NEW_PROCESS_GROUP`) and Unix (`setsid`) so it survives parent exit cleanly.
+/// Spawns `exe` detached from the parent session/console on Windows (`CREATE_NO_WINDOW |
+/// CREATE_NEW_PROCESS_GROUP`) and Unix (`setsid`) so it survives parent exit cleanly without
+/// flashing a visible console window or stealing focus on Windows.
 pub(crate) fn spawn_detached_process(
     exe: &Path,
     args: &[String],
@@ -286,8 +293,12 @@ pub(crate) fn spawn_detached_process(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200)
-        cmd.creation_flags(0x0000_0208);
+        // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200).
+        // CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive; CREATE_NO_WINDOW gives the
+        // detached child a hidden console so neither it nor its own children steal foreground focus.
+        cmd.creation_flags(
+            ghost_world::WINDOWS_CREATE_NO_WINDOW | ghost_world::WINDOWS_CREATE_NEW_PROCESS_GROUP,
+        );
     }
     #[cfg(unix)]
     {

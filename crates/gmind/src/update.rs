@@ -281,11 +281,10 @@ pub fn extract_binary_from_archive(archive_path: &Path, out_dir: &Path) -> Resul
         );
     }
     if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
-        let status = Command::new("tar")
-            .arg("-xzf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(out_dir)
+        let mut tar = Command::new("tar");
+        tar.arg("-xzf").arg(archive_path).arg("-C").arg(out_dir);
+        gmind_mission::ghost_world::hide_console_window(&mut tar);
+        let status = tar
             .status()
             .context("running `tar` to extract release archive")?;
         if !status.success() {
@@ -324,19 +323,21 @@ pub fn extract_binary_from_archive(archive_path: &Path, out_dir: &Path) -> Resul
 }
 
 fn curl_get_text(url: &str) -> Result<String> {
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "15",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: gmind-updater",
-            url,
-        ])
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "15",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: gmind-updater",
+        url,
+    ]);
+    gmind_mission::ghost_world::hide_console_window(&mut cmd);
+    let out = cmd
         .output()
         .context("invoking `curl` (ensure curl is installed on PATH)")?;
     if !out.status.success() {
@@ -349,19 +350,21 @@ fn curl_get_text(url: &str) -> Result<String> {
 }
 
 fn curl_download_file(url: &str, dest: &Path) -> Result<()> {
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "60",
-            "-H",
-            "User-Agent: gmind-updater",
-            "-o",
-        ])
-        .arg(dest)
-        .arg(url)
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "60",
+        "-H",
+        "User-Agent: gmind-updater",
+        "-o",
+    ])
+    .arg(dest)
+    .arg(url);
+    gmind_mission::ghost_world::hide_console_window(&mut cmd);
+    let out = cmd
         .output()
         .context("invoking `curl` to download release asset")?;
     if !out.status.success() {
@@ -420,6 +423,7 @@ fn curl_get_text_conditional(url: &str, etag: Option<&str>) -> Result<Option<(St
     cmd.arg("-D")
         .arg(&hdr_tmp)
         .args(["-w", "\n%{http_code}", "--", url]);
+    gmind_mission::ghost_world::hide_console_window(&mut cmd);
     let out = cmd
         .output()
         .context("invoking `curl` (ensure curl is installed on PATH)")?;

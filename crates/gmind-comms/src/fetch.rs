@@ -161,6 +161,10 @@ pub async fn fetch_once(
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(gmind_mission::ghost_world::WINDOWS_CREATE_NO_WINDOW);
+    }
 
     let mut child = cmd.spawn().context("starting `curl` for overlay [[fetch]]")?;
     if let Some(mut stdin) = child.stdin.take() {

@@ -154,12 +154,17 @@ impl WaypointDetourHook {
         let timeout = self.timeout;
         Box::pin(async move {
             let run = async {
-                let mut child = tokio::process::Command::new(&command[0])
-                    .args(&command[1..])
+                let mut cmd = tokio::process::Command::new(&command[0]);
+                cmd.args(&command[1..])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
-                    .kill_on_drop(true)
+                    .kill_on_drop(true);
+                #[cfg(windows)]
+                {
+                    cmd.creation_flags(ghost_world::WINDOWS_CREATE_NO_WINDOW);
+                }
+                let mut child = cmd
                     .spawn()
                     .with_context(|| format!("spawning detour hook {}", command[0]))?;
                 if let Some(mut stdin) = child.stdin.take() {

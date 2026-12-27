@@ -47,13 +47,19 @@ impl<'a> Chain<'a> {
     /// Asks the node by the program `curl`, as `gmind update` asks GitHub.
     async fn ask(&self, query: String, variables: Value) -> Result<Value> {
         let ask = async {
-            let mut curl = tokio::process::Command::new("curl")
+            let mut curl_cmd = tokio::process::Command::new("curl");
+            curl_cmd
                 .args(["--silent", "--show-error", "--fail", "--max-time", ANSWERS_WITHIN_S])
                 .args(["--header", "content-type: application/json", "--data-binary", "@-", "--url", self.node])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                curl_cmd.creation_flags(gmind_mission::ghost_world::WINDOWS_CREATE_NO_WINDOW);
+            }
+            let mut curl = curl_cmd
                 .spawn()
                 .context("starting `curl`, which has to be installed")?;
             let question = json!({"query": query, "variables": variables}).to_string();

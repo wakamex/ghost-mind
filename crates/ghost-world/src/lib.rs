@@ -52,8 +52,30 @@ pub use shapes::{Hull, HullClass, Vec3, add, cross, dot, norm, normalize, scale,
 pub use thermal::{MAX_SAFE_LEAP_INTERNAL_K, SHADOW_TEMP_K, SHIP_CRITICAL_TEMP_K};
 pub use wire::{AbilitiesSummary, FittedModulesSummary, parse_abilities, parse_fitted_modules};
 
-/// Atomically replaces `path` with `bytes` via a unique sibling temp file and rename.
-/// Retries briefly on Windows sharing violations when another reader transiently holds `path` open.
+/// Win32 `CREATE_NO_WINDOW` creation flag (`0x08000000`) preventing console-subsystem child
+/// processes (such as `curl.exe`, `tar.exe`, or hooks) spawned from a console-less or detached
+/// daemon on Windows from allocating a visible console window and stealing foreground focus.
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Win32 `CREATE_NEW_PROCESS_GROUP` creation flag (`0x00000200`).
+pub const WINDOWS_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// Configures `cmd` so background console-subsystem child processes on Windows do not flash a
+/// console window or steal focus. No-op on non-Windows platforms.
+pub fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Writes `bytes` to a sibling temp file and renames it over `path`, retrying transient Windows
+/// `PermissionDenied` sharing errors when a concurrent reader holds the old file open.
 pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
