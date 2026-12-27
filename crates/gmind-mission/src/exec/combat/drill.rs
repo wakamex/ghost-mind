@@ -427,6 +427,48 @@ async fn pick_hunt_target(
 /// Default retreat hull fraction when no duel policy supplies moves.
 const DEFAULT_PILOT_RETREAT_HP_FRAC: f64 = 0.40;
 
+/// Maximum number of move-up legs a `pilot` drill will fly to close on a moving out-of-range target.
+const MAX_PILOT_MOVE_UPS: u8 = 3;
+
+/// Preferred standoff distance (m) when closing on a `pilot` target outside `max_range_m`.
+/// Uses the `moves` strategy's `keep` / `close to` distance when specified and inside `max_range_m`,
+/// otherwise stops inside `max_range_m` with room for `MOVE_UP_GAP_M`.
+fn pilot_standoff_m(
+    moves: Option<&ghost_world::strategy::Strategy>,
+    min_range_m: Option<f64>,
+    max_m: f64,
+) -> f64 {
+    use ghost_world::strategy::{Base, Go, Length};
+    let cap = (max_m - 2.0 * MOVE_UP_GAP_M).max(3_000.0).min(max_m);
+    let resolve = |len: Length| match len.from {
+        Base::Zero => Some(len.plus),
+        Base::MyReach => Some(max_m + len.plus),
+        Base::TheirReach => None,
+    };
+    let extract = |go: Go| match go {
+        Go::Keep(len) | Go::Close(len) => resolve(len),
+        _ => None,
+    };
+    if let Some(strategy) = moves {
+        let preferred = strategy
+            .rules
+            .iter()
+            .filter(|r| r.when.is_empty())
+            .find_map(|r| extract(r.order.go))
+            .or_else(|| strategy.rules.iter().find_map(|r| extract(r.order.go)));
+        if let Some(dist) = preferred
+            && dist.is_finite()
+            && dist > 0.0
+        {
+            return dist.clamp(3_000.0, cap);
+        }
+    }
+    match min_range_m {
+        Some(min_m) => cap.max((min_m + max_m) / 2.0).min(max_m),
+        None => (max_m * 0.6).clamp(3_000.0, cap),
+    }
+}
+
 /// Default maneuver lines for an ordered player attack when no duel table supplies flyable moves
 /// and the mission did not specify `moves`: retreat at 40% hull and circle inside weapon reach.
 fn default_pilot_attack_moves(max_range_m: f64) -> Vec<String> {
@@ -910,6 +952,8 @@ pub(super) struct Drill<'a> {
     pub(super) ship_at_rest: bool,
     /// Why the named ship in view was refused, if it was.
     pub(super) ship_refused: Option<String>,
+    /// How many move-up legs this `pilot` drill has flown to close on an out-of-range target.
+    pub(super) pilot_move_ups: u8,
     /// Fallback distance and cross-speed stats from looks when flying a named ship without `moves`.
     pub(super) ship_flight: ShipFlight,
 }
@@ -1164,6 +1208,7 @@ pub async fn execute_kite_drill(
         has_helm,
         ship_at_rest: false,
         ship_refused: None,
+        pilot_move_ups: 0,
         ship_flight: ShipFlight::default(),
     };
     if let Some(ref id) = drill.pilot_ship {
@@ -2330,7 +2375,186 @@ impl Drill<'_> {
     /// away from any company that it might shoot near or be shot by: no other ship but a friend's may be within the
     /// drill's reach of there, nor within `abort_other_m`. Where it finds no such place, the log says why. Returns how
     /// far away the target is, and the point.
-    pub(super) async fn plan_move_up(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Option<(f64, Vec3)> {
+    /// Plans a move-up approach for a `pilot` drill whose target is listed outside `max_range_m`,
+    /// closing from any listed distance to the drill's firing standoff while preserving avoid-zone,
+    /// slug-blocker, `abort_other_m`, `group_fire` (other players), and `Raid` (NPC) safety checks.
+    async fn plan_pilot_move_up(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Option<(f64, Vec3)> {
+        if self.pilot_move_ups >= MAX_PILOT_MOVE_UPS {
+            return None;
+        }
+        let max_m = self.params.max_range_m;
+        let target = self
+            .raiders
+            .iter()
+            .find(|ship| {
+                !within(ship, max_m)
+                    && ship["distance"].as_f64().is_some_and(f64::is_finite)
+                    && self.is_wanted(ship)
+            })?
+            .clone();
+        if self.params.moves.is_none() && self.params.min_range_m.is_none() {
+            self.pilot_move_ups = MAX_PILOT_MOVE_UPS;
+            let why = "pilot drill needs moves or min_range_m to move up to an out-of-range target";
+            ctx.options.log_decision("drill_cannot_move_up", json!({"why": why, "targets": 1}));
+            return None;
+        }
+        let ship = client.call("get_ship_state", json!({})).await.ok()?;
+        let (here, system) = (parse_vec3(&ship["position"])?, ship["solar_system_id"].as_u64().unwrap_or(0));
+        let Some(there) = place_in_view(client, &target, here).await else {
+            self.pilot_move_ups = MAX_PILOT_MOVE_UPS;
+            ctx.options.log_decision(
+                "drill_cannot_move_up",
+                json!({"why": "where the target pilot stands is not known"}),
+            );
+            return None;
+        };
+        let (Some(way), from_m) = (normalize(sub(here, there)), norm(sub(there, here))) else {
+            return None;
+        };
+        if from_m <= max_m {
+            return None;
+        }
+        if self.params.hunt_players && from_m > self.params.move_up_m.max(max_m) {
+            return None;
+        }
+        let back_m = pilot_standoff_m(self.params.moves.as_ref(), self.params.min_range_m, max_m);
+        let final_point = add(there, scale(way, back_m));
+        let full_leg_m = norm(sub(final_point, here));
+        let max_leg_m = crate::exec::nav::TRAVEL_MAX_M - 10_000.0;
+        let (point, is_final_leg) = if full_leg_m > crate::exec::nav::TRAVEL_MAX_M {
+            let step_dir = normalize(sub(final_point, here))?;
+            (add(here, scale(step_dir, max_leg_m)), false)
+        } else {
+            (final_point, true)
+        };
+        let leg_m = norm(sub(point, here));
+        let label = |ship: &Value| ship_type_label(ship).unwrap_or("another ship").to_owned();
+
+        let mut refusal: Option<String> = None;
+        if let Err(why) = ctx.options.check_destination(system, point) {
+            refusal = Some(format!("{why:#}"));
+        } else if is_final_leg
+            && let Some(zone) = ctx.options.overlay.slug_blocker(system, point, there, now_ms())
+        {
+            refusal = Some(format!("\"{}\", which stops slugs, stands in the line from there", zone.name));
+        } else if let Some(near_m) = self.params.abort_other_m {
+            for other in self.others.iter().filter(|other| within(other, leg_m + near_m)) {
+                let Some(at) = place_in_view(client, other, here).await else {
+                    refusal = Some(format!("where {} stands is not known", label(other)));
+                    break;
+                };
+                let off_m = norm(sub(at, point));
+                if off_m <= near_m {
+                    refusal = Some(format!(
+                        "{} stands {:.1} km from where it would shoot from",
+                        label(other),
+                        off_m / 1000.0
+                    ));
+                    break;
+                }
+            }
+        }
+        if refusal.is_none()
+            && let Some(snap) = self.snapshot.clone()
+        {
+            let target_id = ball_id_text(&target["ball_id"]);
+            let clearance_m = ctx.limits.player_clearance_m.max(0.0);
+            let mut other_players: Vec<NearbyShipSummary> = snap
+                .all_players
+                .iter()
+                .filter(|p| {
+                    !p.friend
+                        && !p.empty_hull
+                        && target_id.as_deref() != Some(p.ball_id.as_str())
+                })
+                .cloned()
+                .collect();
+            for p in &mut other_players {
+                if p.position.is_none()
+                    && p.distance_m <= leg_m + max_m.max(clearance_m).max(50_000.0)
+                    && let Some(raw) = self
+                        .others
+                        .iter()
+                        .find(|o| ball_id_text(&o["ball_id"]).as_deref() == Some(p.ball_id.as_str()))
+                {
+                    p.position = place_in_view(client, raw, here).await;
+                }
+            }
+            if !other_players.is_empty() {
+                if let Some(danger) = &snap.danger {
+                    let company = crate::group_fire::Company::new(
+                        here,
+                        other_players,
+                        ctx.limits.arms.clone(),
+                        danger,
+                    );
+                    let at_point = company.danger_up_to(point);
+                    if at_point.must_leave() {
+                        refusal = Some(format!("other players near approach point: {}", at_point.reason()));
+                    }
+                } else {
+                    for p in &other_players {
+                        match p.position {
+                            Some(at) => {
+                                let off_m = norm(sub(at, point));
+                                if off_m <= clearance_m {
+                                    refusal = Some(format!(
+                                        "other player {} stands {:.1} km from approach point (clearance {:.1} km)",
+                                        p.label(),
+                                        off_m / 1000.0,
+                                        clearance_m / 1000.0
+                                    ));
+                                    break;
+                                }
+                            }
+                            None if !p.distance_m.is_finite() || p.distance_m <= leg_m + clearance_m => {
+                                refusal = Some(format!(
+                                    "where other player {} stands is not known while group_fire has no Leap model",
+                                    p.label()
+                                ));
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            if refusal.is_none() && !snap.npcs.is_empty() {
+                let (raid, _, _) = crate::exec::nav::listed_raiders_at(client, &snap, here, point, ctx).await;
+                if raid.is_to_be_avoided() {
+                    refusal = Some(format!("raiders near approach point: {}", raid.reason()));
+                }
+            }
+        }
+
+        if let Some(why) = refusal {
+            self.pilot_move_ups = MAX_PILOT_MOVE_UPS;
+            ctx.options.log_decision(
+                "drill_cannot_move_up",
+                json!({"targets": [{"target_ball_id": target["ball_id"], "from_m": from_m.round(), "why": why}]}),
+            );
+            return None;
+        }
+        ctx.options.log_decision(
+            "drill_moves_up",
+            json!({
+                "target_ball_id": target["ball_id"],
+                "pilot": self.params.pilot,
+                "from_m": from_m.round(),
+                "standoff_m": back_m.round(),
+            }),
+        );
+        Some((from_m, point))
+    }
+
+    pub(super) async fn plan_move_up(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Option<(f64, Vec3)> {
+        if self.params.pilot.is_some() {
+            return self.plan_pilot_move_up(client, ctx).await;
+        }
         // A drill moves up no farther than `move_up_m`, by default twice its reach, so that it stays near where the
         // mission brought the ship.
         let (max_m, move_up_m) = (self.params.max_range_m, self.params.move_up_m);
@@ -2422,6 +2646,9 @@ impl Drill<'_> {
         ctx.lookout = None;
         if flown?["multihop"]["stopped_short"] == true {
             self.tried_moving_up.clear();
+        }
+        if self.params.pilot.is_some() {
+            self.pilot_move_ups = self.pilot_move_ups.saturating_add(1);
         }
         self.moved_up_from_m = Some(from_m);
         self.watch_from = Instant::now();

@@ -3464,6 +3464,7 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         has_helm: false,
         ship_at_rest: false,
         ship_refused: None,
+        pilot_move_ups: 0,
         ship_flight: ShipFlight::default(),
     }
 }
@@ -3986,4 +3987,83 @@ async fn target_shield_feed_holds_opening_fire_on_raised_shield_and_allows_lower
     g5.time_s += 0.35;
     let fired = shoot_back(&mut g5, &json!(RAILGUN_ID), "p-back", None, 200.0, &fb_opts).await.unwrap();
     assert_eq!(fired["fired"], true, "expected shoot_back to fire once shield lowered: {fired}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pilot_drill_with_moves_closes_from_beyond_max_range_and_respects_other_threats() {
+    let mut opts = RunOptions::by(LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() });
+    opts.limits.self_character_id = Some(OUR_PILOT);
+
+    // 1. Target pilot listed at 55 km (beyond default 45 km max_range_m) with moves (so min_range_m is None):
+    // drill moves up to the moves standoff distance and fires without needing max_range_m or move_up_m edits.
+    let mut g1 = by_rules(range(&[]));
+    g1.npcs.push(Npc::player("p-far", "FarTarget", 42001, add(SHIP, [0.0, 55_000.0, 0.0])));
+    let fields = json!({
+        "pilot": 42001,
+        "max_range_m": 45_000.0,
+        "max_shots": 1,
+        "moves": ["when hull < 40%: leave", "otherwise: keep 20 km, circle"],
+    });
+    let (out, shots, log) = drill_and_log(&mut g1, fields.clone(), opts.clone()).await;
+    let out = out.unwrap_or_else(|e| panic!("far pilot drill should close and fire: {e:#}"));
+    assert_eq!(out["shots_fired"], 1, "expected 1 shot after closing from 55 km: {out}");
+    assert_eq!(shots.len(), 1);
+    let moved_up = decisions(&log, "drill_moves_up");
+    assert!(!moved_up.is_empty(), "expected drill_moves_up decision when closing from 55 km");
+    assert!(moved_up[0]["from_m"].as_f64().unwrap_or(0.0) >= 50_000.0, "{moved_up:?}");
+    assert!((moved_up[0]["standoff_m"].as_f64().unwrap_or(0.0) - 20_000.0).abs() < 1_000.0, "{moved_up:?}");
+
+    // 2. Same target at 55 km, but surrounded by a dangerous pack of non-target players near the approach point:
+    // safety check on others around refuses to move up into them.
+    let mut g2 = by_rules(range(&[]));
+    g2.npcs.push(Npc::player("p-far", "FarTarget", 42001, add(SHIP, [0.0, 55_000.0, 0.0])));
+    for i in 0..4 {
+        g2.npcs.push(Npc::player(
+            Box::leak(format!("guard-{i}").into_boxed_str()),
+            Box::leak(format!("Guard{i}").into_boxed_str()),
+            50_000 + i as u64,
+            add(SHIP, [1_000.0 * i as f64, 35_000.0, 0.0]),
+        ));
+    }
+    let fields_safe = json!({
+        "pilot": 42001,
+        "max_range_m": 45_000.0,
+        "max_shots": 1,
+        "watch_s": 0.5,
+        "moves": ["when hull < 40%: leave", "otherwise: keep 20 km, circle"],
+    });
+    let (out2, shots2, log2) = drill_and_log(&mut g2, fields_safe.clone(), opts.clone()).await;
+    assert!(out2.is_err() || out2.as_ref().is_ok_and(|v| v["shots_fired"] == 0), "must not fire into trap: {out2:?}");
+    assert!(shots2.is_empty());
+    assert!(
+        !decisions(&log2, "drill_cannot_move_up").is_empty(),
+        "expected drill_cannot_move_up when dangerous non-target players guard the approach point"
+    );
+
+    // 3. When snap.danger is None (keep_distance = true), still enforce player_clearance_m against
+    // non-target players near the approach point instead of skipping the check.
+    let mut g3 = by_rules(range(&[]));
+    g3.npcs.push(Npc::player("p-far", "FarTarget", 42001, add(SHIP, [0.0, 55_000.0, 0.0])));
+    g3.npcs.push(Npc::player("guard-0", "Guard0", 50_000, add(SHIP, [0.0, 35_000.0, 0.0])));
+    let mut keep_dist_opts = opts.clone();
+    keep_dist_opts.limits.keep_distance = true;
+    keep_dist_opts.limits.player_clearance_m = 25_000.0;
+    let (out3, shots3, log3) = drill_and_log(&mut g3, fields_safe, keep_dist_opts).await;
+    assert!(out3.is_err() || out3.as_ref().is_ok_and(|v| v["shots_fired"] == 0), "must refuse without Leap model: {out3:?}");
+    assert!(shots3.is_empty());
+    assert!(
+        !decisions(&log3, "drill_cannot_move_up").is_empty(),
+        "expected drill_cannot_move_up when keep_distance leaves snap.danger None and a player guards approach point"
+    );
+
+    // 4. Target listed beyond TRAVEL_MAX_M (2,000 km) steps in <= TRAVEL_MAX_M legs instead of crashing fly_point.
+    let mut g4 = by_rules(range(&[]));
+    g4.sun_k = 100.0;
+    g4.sunny_k = 100.0;
+    g4.npcs.push(Npc::player("p-very-far", "VeryFarTarget", 42001, add(SHIP, [0.0, 2_200_000.0, 0.0])));
+    let (out4, shots4, log4) = drill_and_log(&mut g4, fields, opts).await;
+    let out4 = out4.unwrap_or_else(|e| panic!("pilot drill beyond TRAVEL_MAX_M should close in legs without crashing: {e:#}"));
+    assert_eq!(out4["shots_fired"], 1, "expected 1 shot after multi-leg close-in: {out4}");
+    assert_eq!(shots4.len(), 1);
+    assert!(decisions(&log4, "drill_moves_up").len() >= 2, "expected >= 2 move-up legs for 2,200 km");
 }
