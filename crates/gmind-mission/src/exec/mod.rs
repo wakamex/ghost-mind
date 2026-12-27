@@ -132,6 +132,8 @@ pub struct ExecContext<'a> {
     pub(crate) raiders_at: Option<(Instant, HashMap<String, Vec3>)>,
     /// True while an unarmed drill owns the step, so `look` never switches any gun on.
     pub(crate) unarmed: bool,
+    /// True while an armed combat drill owns the step, so `look` keeps guns armed.
+    pub(crate) drills: bool,
 }
 
 impl<'a> ExecContext<'a> {
@@ -152,6 +154,7 @@ impl<'a> ExecContext<'a> {
             seen: None,
             raiders_at: None,
             unarmed: false,
+            drills: false,
         }
     }
 
@@ -181,7 +184,7 @@ impl<'a> ExecContext<'a> {
         verify_snapshot(client, &snap, self.baseline_hull_damage, &self.limits, options, &format!("aborted while {doing}")).await?;
         look_after(client, &snap, options).await;
         if !self.unarmed {
-            power_gun(client, &snap, options).await;
+            power_gun(client, &snap, options, self.drills).await;
         }
         Ok(snap)
     }

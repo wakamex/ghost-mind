@@ -1,16 +1,18 @@
 //! Switches the guns on while a feral, a player we could fight, or a player who could attack is in view, or while a
-//! mission still has a drill to fly, and off again once none of those has been in view for [`CALM`]. A pilot may keep
-//! guns off for their power: a Railgun draws 2.61 MW, and the game takes a second or two from the order until it is
-//! online.
+//! mission still has a drill to fly, and off again once none of those has been present for [`CALM`] / [`REST`]. A
+//! pilot keeps guns off for their fuel burn: a Railgun draws 2.61 MW (two burn ~16 kg/min of fuel on top of idle),
+//! and the game takes only a second or two from the order until it is online.
 //!
 //! Every gun of the kind that fights comes on by `module_id`, as long as it holds charges and the generator can feed it
 //! as well as everything else that is online, because a module that draws more than the generator has left trips the
-//! main breaker, and then the Leap is down too. The calm switches off only the guns that were switched on here. A gun
-//! draws its power also while the ship rests, though, and the generator burns fuel for it, so once the daemon's ship has
-//! rested for [`REST`], every gun goes off, whoever switched it on.
+//! main breaker, and then the Leap is down too. Once no feral, fightable/threatening player, escape, or drill has been
+//! active for [`REST`] (at rest or while transiting in calm space), every online gun goes off, whoever switched it on.
+//! Behind a raised Displacement Shield, guns are not armed and any online gun goes off without waiting [`REST`]; while
+//! gate-cloaked, module switches are skipped because the game refuses them until uncloaked.
 
 use crate::daemon::now_ms;
 use crate::duel::{WhenAttacked, evaluate_duel_gate};
+use crate::resolve::ResolvedModule;
 use crate::raid::is_peaceful;
 use crate::runner::RunOptions;
 use crate::safety::SafetySnapshot;
@@ -21,13 +23,16 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// How long no player may have been able to attack the ship before the guns go off again. A player at the edge of reach
-/// comes and goes from one look to the next, and every switch keeps a gun from firing for a second or two.
+/// How long no player, feral, or drill may have needed guns before the guns go off again. A contact at the edge of
+/// reach comes and goes from one look to the next, and every switch keeps a gun from firing for a second or two.
 const CALM: Duration = Duration::from_secs(30);
 /// How long after a look at the guns, or an order to them, the next one may come.
 const RECHECK: Duration = Duration::from_secs(10);
-/// How long the daemon's ship rests before its guns go off, and how often it looks for a gun that is on again after that.
-pub(crate) const REST: Duration = Duration::from_secs(5 * 60);
+/// How long the ship stays calm (at rest or transiting with no escape, aggressor, threat, feral, or drill) before
+/// every online gun goes off, whoever switched it on.
+pub(crate) const REST: Duration = Duration::from_secs(30);
+/// How often idle or shielded ticks recheck `list_modules` once zero online weapons have been observed.
+const IDLE_RECHECK: Duration = Duration::from_secs(60);
 
 /// What the ship has done with its guns for a fight that may come. The runs of one daemon share it.
 #[derive(Debug, Default)]
@@ -41,12 +46,21 @@ struct GunState {
     switched_on: Vec<Value>,
     /// When a gun was last switched here, and whether on.
     switched: Option<(Instant, bool)>,
-    /// When a player could last attack the ship.
+    /// When a player, feral, or drill last needed guns online.
     threat: Option<Instant>,
     /// When the guns were last looked at or switched, and whether that was to switch them on.
     checked: Option<(Instant, bool)>,
-    /// Since when the daemon's ship has rested, or its guns were last looked at for its rest.
+    /// Since when the ship has been calm with no escape, aggressor, threat, feral, or drill.
     rests_since: Option<Instant>,
+    /// Since when the ship has been shielded with a drill queued, so a 1-tick shield-drop handoff does not flap while
+    /// a held shield still disarms after [`REST`].
+    shielded_drill_since: Option<Instant>,
+    /// When `list_modules` last confirmed that zero weapons were online, so calm/shielded ticks recheck only every
+    /// [`IDLE_RECHECK`] instead of every [`RECHECK`].
+    confirmed_off_at: Option<Instant>,
+    /// Set when a mission step's `power_gun` tried to switch guns on and every call failed (for example because the
+    /// step lacked `ship` scope), so the daemon bypasses `RECHECK` on its next tick.
+    retry_on_in_daemon: bool,
 }
 
 impl GunPower {
@@ -61,7 +75,24 @@ impl GunPower {
         state.switched_on.retain(|id| !module_ids.contains(id));
         if online {
             state.switched_on.extend_from_slice(module_ids);
+            state.confirmed_off_at = None;
+            state.retry_on_in_daemon = false;
+        } else if let Some((_, was_on)) = &mut state.checked {
+            *was_on = false;
         }
+    }
+
+    /// Notes that an explicit `set_module_online` step brought a module online, resetting idle confirmation and giving
+    /// a full [`REST`] window before calm offlining checks again.
+    pub(crate) fn note_manual_online(&self) {
+        let mut state = self.state();
+        state.confirmed_off_at = None;
+        state.rests_since = None;
+    }
+
+    /// Notes that a step's `power_gun` failed to switch any gun online so the daemon retries without waiting [`RECHECK`].
+    fn note_step_on_failed(&self) {
+        self.state().retry_on_in_daemon = true;
     }
 
     /// Forgets what was done with the guns of a ship that the pilot has left.
@@ -83,10 +114,10 @@ pub(crate) struct GunSwitch {
     pub why: String,
 }
 
-/// What the daemon's ship does that its guns are for.
+/// What the ship does that its guns are for.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Duty {
-    /// It stands still, with no escape and nobody who attacks it.
+    /// No escape is active and nobody attacks the ship, so calm time counts toward switching idle guns off.
     pub rests: bool,
     /// A mission flies a drill still.
     pub drills: bool,
@@ -94,13 +125,22 @@ pub(crate) struct Duty {
     pub no_gun_on: bool,
     /// Player character number of the active pilot drill's target, excluded from gun power threats before its checks pass.
     pub skip_pilot: Option<u64>,
+    /// The ship's Displacement Shield is raised (weapons cannot fight while shielded, and lowering the shield takes up
+    /// to 11 s whereas bringing guns online takes 1 to 2 s).
+    pub shielded: bool,
+    /// The ship is under post-gate-jump cloak (the game refuses module switches while cloaked).
+    pub cloaked: bool,
+    /// True when called from the daemon's own `watch_gun` loop (full authority, outside `GuardedClient`).
+    pub from_daemon: bool,
 }
 
 /// What a look at the guns is for.
 enum Plan {
+    /// Every online gun, because the Displacement Shield is raised.
+    Shielded,
     /// The guns that were switched on here, once no feral, fightable/threatening player, or drill has been active for [`CALM`].
     Calm(Vec<Value>),
-    /// Every gun that is on, since the ship has rested for [`REST`].
+    /// Every gun that is on, since the ship has been calm for [`REST`].
     Rest,
     /// The guns of the kind that fights, with the reason they are needed now.
     On(String),
@@ -221,11 +261,11 @@ fn fightable_player(snap: &SafetySnapshot, options: &RunOptions, skip_pilot: Opt
 }
 
 /// The switch that the guns need now: on while a feral, a player we could fight, or a player who could attack is in
-/// view, or the daemon's mission flies a drill, as far as they are loaded and the generator can feed them; off once
-/// none of those has been present for [`CALM`], if switched on here; and for the daemon's ship, by its `duty`, every
-/// gun off once it has rested for [`REST`] with none in view. `None` when they need none, or cannot be switched on.
-/// It looks at the guns, or switches them off, once every [`RECHECK`] at most, except that switching them on after a
-/// calm or rest check runs at once.
+/// view, or a mission flies a drill, as far as they are loaded and the generator can feed them; off once none of those
+/// has been present for [`CALM`] / [`REST`], whoever switched them on; off immediately while the Displacement Shield
+/// is raised (and never armed behind it); and `None` while gate-cloaked or when no change is needed.
+/// It looks at the guns, or switches them off, once every [`RECHECK`] at most (and every [`IDLE_RECHECK`] once zero
+/// online weapons have been confirmed), except that switching them on after a calm, rest, or shielded check runs at once.
 pub(crate) async fn gun_switch(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
@@ -234,6 +274,9 @@ pub(crate) async fn gun_switch(
 ) -> Option<GunSwitch> {
     let now = Instant::now();
     let duty = duty.unwrap_or_default();
+    if duty.cloaked {
+        return None;
+    }
     let seen_threat = threat(snap, duty.skip_pilot);
     let who = seen_threat
         .filter(|_| !duty.no_gun_on && options.when_attacked() != WhenAttacked::Leave)
@@ -244,35 +287,62 @@ pub(crate) async fn gun_switch(
     let arm_for = who.or(seen_fightable).or(seen_feral);
     let plan = {
         let mut state = options.gun_power.state();
-        if arm_for.is_some() {
-            state.threat = Some(now);
+        if !(duty.shielded && drills) {
+            state.shielded_drill_since = None;
         }
-        if !duty.rests || drills || seen_threat.is_some() || arm_for.is_some() {
-            state.rests_since = None;
-        }
-        let rests_since = *state.rests_since.get_or_insert(now);
-        let is_calm = state.threat.is_none_or(|at| now - at >= CALM);
-        let plan = if let Some(why) = arm_for {
-            if state.checked.is_some_and(|(at, was_on)| was_on && now - at < RECHECK) {
-                return None;
+        let plan = if duty.shielded {
+            if drills {
+                let since = *state.shielded_drill_since.get_or_insert(now);
+                if now - since < REST {
+                    return None;
+                }
             }
-            Plan::On(why)
-        } else if drills {
-            if state.checked.is_some_and(|(at, was_on)| was_on && now - at < RECHECK) {
-                return None;
-            }
-            Plan::On("a mission flies a drill".to_owned())
-        } else {
             if state.checked.is_some_and(|(at, _)| now - at < RECHECK) {
                 return None;
             }
-            if is_calm && !state.switched_on.is_empty() {
-                Plan::Calm(state.switched_on.clone())
-            } else if duty.rests && now - rests_since >= REST {
-                state.rests_since = Some(now);
-                Plan::Rest
-            } else {
+            if state.switched_on.is_empty()
+                && state.confirmed_off_at.is_some_and(|at| now - at < IDLE_RECHECK)
+            {
                 return None;
+            }
+            Plan::Shielded
+        } else {
+            if arm_for.is_some() || drills {
+                state.threat = Some(now);
+                state.confirmed_off_at = None;
+            }
+            if !duty.rests || drills || arm_for.is_some() {
+                state.rests_since = None;
+            }
+            let rests_since = *state.rests_since.get_or_insert(now);
+            let is_calm = state.threat.is_none_or(|at| now - at >= CALM);
+            let bypass_recheck = duty.from_daemon && state.retry_on_in_daemon;
+            if let Some(why) = arm_for {
+                if !bypass_recheck && state.checked.is_some_and(|(at, was_on)| was_on && now - at < RECHECK) {
+                    return None;
+                }
+                state.retry_on_in_daemon = false;
+                Plan::On(why)
+            } else if drills {
+                if !bypass_recheck && state.checked.is_some_and(|(at, was_on)| was_on && now - at < RECHECK) {
+                    return None;
+                }
+                state.retry_on_in_daemon = false;
+                Plan::On("a mission flies a drill".to_owned())
+            } else {
+                if state.checked.is_some_and(|(at, _)| now - at < RECHECK) {
+                    return None;
+                }
+                if is_calm && !state.switched_on.is_empty() {
+                    Plan::Calm(state.switched_on.clone())
+                } else if duty.rests && now - rests_since >= REST {
+                    if state.confirmed_off_at.is_some_and(|at| now - at < IDLE_RECHECK) {
+                        return None;
+                    }
+                    Plan::Rest
+                } else {
+                    return None;
+                }
             }
         };
         state.checked = Some((now, matches!(plan, Plan::On(_))));
@@ -284,32 +354,44 @@ pub(crate) async fn gun_switch(
             online: false,
             why: "no feral or fightable player has been in view, and no mission flies a drill".into(),
         }),
-        Plan::Rest => {
+        Plan::Shielded | Plan::Rest => {
             let modules = client.call("list_modules", json!({})).await.ok()?;
             let on = weapons(&modules).into_iter().filter(|gun| gun["online"] == true);
             let module_ids: Vec<Value> = on.map(|gun| gun["module_id"].clone()).collect();
-            let why = format!("the ship has rested for {} min with nobody who could attack it", REST.as_secs() / 60);
-            (!module_ids.is_empty()).then_some(GunSwitch { module_ids, online: false, why })
+            if module_ids.is_empty() {
+                let mut state = options.gun_power.state();
+                state.switched_on.clear();
+                state.confirmed_off_at = Some(Instant::now());
+                return None;
+            }
+            let why = match plan {
+                Plan::Shielded => "the Displacement Shield is raised".to_owned(),
+                Plan::Rest => format!(
+                    "the ship has been calm for {} s with no feral, fightable player, or drill",
+                    REST.as_secs()
+                ),
+                _ => unreachable!(),
+            };
+            Some(GunSwitch { module_ids, online: false, why })
         }
         Plan::On(why) => switch_on(client, why).await,
     }
 }
 
-/// Switches on every offline gun of the kind that reaches farthest, by `module_id`, as many as hold charges and the
-/// generator can feed without tripping the main breaker.
-async fn switch_on(client: &mut impl GhostClient, why: String) -> Option<GunSwitch> {
-    let asks = [("list_modules", json!({})), ("get_vitals", json!({}))];
-    let mut replies = client.call_batch(&asks).await.ok()?.into_iter();
-    let (modules, vitals) = (replies.next()?.ok()?, replies.next()?.ok()?);
-    let fitted = weapons(&modules);
-    let kind = |gun: &Value| gun["type_name"].as_str().or_else(|| gun["name"].as_str()).map(str::to_owned);
-    let fights = kind(fitted.first()?);
-    let guns = fitted.iter().filter(|gun| kind(gun) == fights && gun["online"] != true);
+/// Picks which offline guns among `candidates` hold charges and fit inside the generator's remaining powergrid
+/// without tripping the main breaker, logging `gun_stays_off` for the first held gun.
+fn pick_fed_guns<'a>(
+    client: &mut impl GhostClient,
+    modules: &Value,
+    vitals: &Value,
+    candidates: impl IntoIterator<Item = &'a Value>,
+    why: &str,
+) -> Vec<Value> {
     let online = modules["modules"].as_array().into_iter().flatten().filter(|module| module["online"] == true);
     let draws = online.filter_map(|module| module["power_draw"].as_f64()).fold(0.0, |sum, draw| sum + draw);
     let mut used = vitals["power_load"].as_f64().map_or(draws, |load| load.max(draws));
     let (mut fed, mut held) = (Vec::new(), None);
-    for gun in guns {
+    for gun in candidates {
         let is_loaded = gun["charge"]["quantity"].as_f64().is_some_and(|charges| charges > 0.0);
         let held_why = match (gun["power_draw"].as_f64(), vitals["power_output"].as_f64()) {
             _ if !is_loaded => Some("it holds no charges".to_owned()),
@@ -331,12 +413,88 @@ async fn switch_on(client: &mut impl GhostClient, why: String) -> Option<GunSwit
         let payload = json!({"module_id": module_id, "reason": format!("{why}, but the gun stays off: {held_why}")});
         client.log_change("gun_stays_off", &held_why, payload);
     }
+    fed
+}
+
+/// Switches on every offline gun of the kind that reaches farthest, by `module_id`, as many as hold charges and the
+/// generator can feed without tripping the main breaker.
+async fn switch_on(client: &mut impl GhostClient, why: String) -> Option<GunSwitch> {
+    let asks = [("list_modules", json!({})), ("get_vitals", json!({}))];
+    let mut replies = client.call_batch(&asks).await.ok()?.into_iter();
+    let (modules, vitals) = (replies.next()?.ok()?, replies.next()?.ok()?);
+    let fitted = weapons(&modules);
+    let kind = |gun: &Value| gun["type_name"].as_str().or_else(|| gun["name"].as_str()).map(str::to_owned);
+    let fights = kind(fitted.first()?);
+    let guns = fitted.iter().copied().filter(|gun| kind(gun) == fights && gun["online"] != true);
+    let fed = pick_fed_guns(client, &modules, &vitals, guns, &why);
     (!fed.is_empty()).then_some(GunSwitch { module_ids: fed, online: true, why })
 }
 
+/// Brings online every loaded, generator-safe offline weapon in `wanted` (for example after a `pilot` or
+/// `hunt_players` drill passes preflight when all fitted guns were switched offline at rest). Returns the module IDs
+/// that accepted the online order.
+pub(crate) async fn arm_drill_weapons(
+    client: &mut impl GhostClient,
+    wanted: &[ResolvedModule],
+    options: &RunOptions,
+    why: &str,
+) -> Vec<Value> {
+    let asks = [("list_modules", json!({})), ("get_vitals", json!({}))];
+    let Ok(replies) = client.call_batch(&asks).await else { return Vec::new() };
+    let mut replies = replies.into_iter();
+    let (Some(Ok(modules)), Some(Ok(vitals))) = (replies.next(), replies.next()) else {
+        return Vec::new();
+    };
+    let wanted_ids: Vec<&Value> = wanted.iter().map(|m| &m.module_id).collect();
+    let candidates: Vec<&Value> = modules["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["online"] != true && wanted_ids.contains(&&m["module_id"]))
+        .collect();
+    let fed = pick_fed_guns(client, &modules, &vitals, candidates, why);
+    let mut switched = Vec::new();
+    for module_id in &fed {
+        let order = json!({"module_id": module_id, "online": true});
+        if client.call("set_module_online", order).await.is_ok() {
+            switched.push(module_id.clone());
+        }
+    }
+    if !switched.is_empty() {
+        options.gun_power.note(&switched, true);
+        options.log_decision(
+            "gun_power",
+            json!({"online": true, "reason": why, "guns": switched.len(), "module_ids": switched}),
+        );
+    }
+    switched
+}
+
 /// Switches the gun as [`gun_switch`] says, for a step that has the ship.
-pub(crate) async fn power_gun(client: &mut impl GhostClient, snap: &SafetySnapshot, options: &RunOptions) {
-    let Some(switch) = gun_switch(client, snap, options, None).await else { return };
+pub(crate) async fn power_gun(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    options: &RunOptions,
+    drills: bool,
+) {
+    let cloaked = options.signals.as_ref().is_some_and(|signals| signals.is_cloaked());
+    let shielded = if snap.cannot_move() {
+        client
+            .call("list_abilities", json!({}))
+            .await
+            .ok()
+            .is_some_and(|abilities| crate::exec::shield::is_up(&abilities))
+    } else {
+        false
+    };
+    let duty = Duty {
+        rests: snap.aggressors.is_empty(),
+        drills,
+        shielded,
+        cloaked,
+        ..Duty::default()
+    };
+    let Some(switch) = gun_switch(client, snap, options, Some(duty)).await else { return };
     let mut switched = Vec::new();
     for module_id in &switch.module_ids {
         let order = json!({"module_id": module_id, "online": switch.online});
@@ -350,6 +508,8 @@ pub(crate) async fn power_gun(client: &mut impl GhostClient, snap: &SafetySnapsh
             "gun_power",
             json!({"online": switch.online, "reason": switch.why, "guns": switched.len(), "module_ids": switched}),
         );
+    } else if switch.online {
+        options.gun_power.note_step_on_failed();
     }
 }
 
@@ -686,5 +846,220 @@ mod tests {
         reach_game.players = vec![("TargetPilot", [500_000.0, 0.0, 589_900.0], [0.0; 3])];
         tokio::time::advance(CALM).await;
         assert!(apply_switch(&mut reach_game, &fight_opts, resting).await.is_some_and(|s| !s.online));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shielded_ship_disarms_immediately_suppresses_arming_and_rearms_when_lowered() {
+        use crate::exec::gun_game::Gun;
+        use crate::exec::leap_game::{RAILGUN_ID, SECOND_RAILGUN_ID};
+
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, loaded: 20, ..Gun::default() });
+        game.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let overlay = Arc::new(LocalOverlay { when_attacked: WhenAttacked::Fight, ..LocalOverlay::default() });
+        let options = RunOptions { overlay, signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let shielded = Duty { rests: true, shielded: true, from_daemon: true, ..Duty::default() };
+
+        // 1. Both online Railguns go off immediately (no 30 s wait) behind a raised shield, even with a feral in view.
+        let off = apply_switch(&mut game, &options, shielded).await.expect("shielded ship disarms immediately");
+        assert!(!off.online);
+        assert_eq!(off.module_ids, vec![json!(RAILGUN_ID), json!(SECOND_RAILGUN_ID)]);
+        assert_eq!(off.why, "the Displacement Shield is raised");
+
+        // 2. After RECHECK, one list_modules confirms 0 online guns; subsequent shielded ticks skip list_modules until IDLE_RECHECK.
+        tokio::time::advance(RECHECK).await;
+        let before_confirm = game.calls.get("list_modules").copied().unwrap_or(0);
+        assert_eq!(apply_switch(&mut game, &options, shielded).await, None);
+        let after_confirm = game.calls.get("list_modules").copied().unwrap_or(0);
+        assert_eq!(after_confirm, before_confirm + 1, "expected single confirmation list_modules");
+
+        tokio::time::advance(IDLE_RECHECK - Duration::from_secs(5)).await;
+        assert_eq!(apply_switch(&mut game, &options, shielded).await, None);
+        assert_eq!(
+            game.calls.get("list_modules").copied().unwrap_or(0),
+            after_confirm,
+            "confirmed-off shielded ticks must not poll list_modules before IDLE_RECHECK"
+        );
+
+        // 3. The moment the shield drops, both Railguns re-arm immediately without waiting RECHECK.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let unshielded = Duty { rests: true, shielded: false, from_daemon: true, ..Duty::default() };
+        let on = apply_switch(&mut game, &options, unshielded).await.expect("unshielded ship re-arms at once");
+        assert!(on.online);
+        assert_eq!(on.module_ids, vec![json!(RAILGUN_ID), json!(SECOND_RAILGUN_ID)]);
+
+        // 4. Shielded with a queued drill suppresses arming without immediately flapping, and still disarms after REST.
+        tokio::time::advance(RECHECK).await;
+        let shielded_drill = Duty { rests: true, drills: true, shielded: true, from_daemon: true, ..Duty::default() };
+        assert_eq!(apply_switch(&mut game, &options, shielded_drill).await, None);
+        tokio::time::advance(REST).await;
+        let off_later = apply_switch(&mut game, &options, shielded_drill)
+            .await
+            .expect("held shield with queued drill still disarms after REST");
+        assert!(!off_later.online);
+        assert_eq!(off_later.why, "the Displacement Shield is raised");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cloaked_ship_skips_gun_switches_until_uncloaked() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        game.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+
+        // While cloaked, arming is skipped and no module RPC is issued.
+        let cloaked = Duty { rests: true, cloaked: true, from_daemon: true, ..Duty::default() };
+        assert_eq!(apply_switch(&mut game, &options, cloaked).await, None);
+        assert_eq!(game.calls.get("set_module_online"), None);
+
+        // Once uncloaked, arming runs immediately.
+        let uncloaked = Duty { rests: true, cloaked: false, from_daemon: true, ..Duty::default() };
+        let on = apply_switch(&mut game, &options, uncloaked).await.expect("uncloaked ship arms immediately");
+        assert!(on.online);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn step_watch_disarms_preexisting_online_guns_after_rest_unless_drilling_and_daemon_retries_blocked_arm() {
+        use crate::exec::gun_game::Gun;
+        use crate::exec::leap_game::{RAILGUN_ID, SECOND_RAILGUN_ID};
+        use crate::exec::gate::GuardedClient;
+
+        // 1. Pre-existing online Railguns go off after REST (30 s) during a calm non-drill step watch.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, loaded: 20, ..Gun::default() });
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let mut ctx = ExecContext::new(game.hull_damage(), &options);
+        ctx.watch(&mut game, &[], Duration::from_secs(45), "transiting").await.unwrap();
+        for gun in [&game.gun, &game.second_gun] {
+            let offline_s = gun.as_ref().unwrap().offline_s;
+            assert!((29.0..40.0).contains(&offline_s), "pre-existing gun did not go off after REST: {offline_s:.1} s");
+        }
+
+        // 2. With ctx.drills = true, guns stay online across a 45 s watch.
+        let mut drill_game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        drill_game.fit_railgun("fire_weapon");
+        drill_game.gun.as_mut().unwrap().online_s = 0.0;
+        let drill_opts = RunOptions { signals: Some(Arc::clone(&drill_game.signals)), ..RunOptions::default() };
+        let mut drill_ctx = ExecContext::new(drill_game.hull_damage(), &drill_opts);
+        drill_ctx.drills = true;
+        drill_ctx.watch(&mut drill_game, &[], Duration::from_secs(45), "drilling").await.unwrap();
+        assert!(drill_game.gun.as_ref().unwrap().offline_s.is_infinite(), "drilling step must not disarm guns");
+
+        // 3. If a non-ship-scoped step fails to switch guns on via GuardedClient, daemon watch_gun retries on the next tick.
+        let mut scoped_game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        scoped_game.fit_railgun("fire_weapon");
+        scoped_game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        scoped_game.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let scoped_opts = RunOptions {
+            signals: Some(Arc::clone(&scoped_game.signals)),
+            allowed_scopes: vec!["observe".into()],
+            ..RunOptions::default()
+        };
+        let snap = crate::safety::read_safety_snapshot(&mut scoped_game, &scoped_opts.limits).await.unwrap();
+        {
+            let mut guarded = GuardedClient::new(&mut scoped_game, &scoped_opts, false);
+            power_gun(&mut guarded, &snap, &scoped_opts, false).await;
+        }
+        assert!(scoped_game.gun.as_ref().unwrap().online_s.is_infinite(), "GuardedClient without ship must block online=true");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let daemon_duty = Duty { rests: true, from_daemon: true, ..Duty::default() };
+        let on = apply_switch(&mut scoped_game, &scoped_opts, daemon_duty)
+            .await
+            .expect("daemon must bypass RECHECK after step arm was scope-blocked");
+        assert!(on.online);
+        assert_eq!(on.module_ids, vec![json!(RAILGUN_ID)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arm_drill_weapons_brings_all_generator_safe_guns_online_and_tracks_them() {
+        use crate::exec::gun_game::Gun;
+        use crate::exec::leap_game::{RAILGUN_ID, SECOND_RAILGUN_ID};
+        use crate::resolve::ResolvedModule;
+
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: f64::INFINITY, loaded: 20, ..Gun::default() });
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let wanted = vec![
+            ResolvedModule { module_id: json!(RAILGUN_ID), type_name: "Railgun".into(), group_name: "Railgun".into(), online: false },
+            ResolvedModule { module_id: json!(SECOND_RAILGUN_ID), type_name: "Railgun".into(), group_name: "Railgun".into(), online: false },
+        ];
+
+        // With 3.0 MW generator, only 1 Railgun comes on.
+        game.generator_mw = 3.0;
+        let partial = arm_drill_weapons(&mut game, &wanted, &options, "pilot drill passed checks").await;
+        assert_eq!(partial, vec![json!(RAILGUN_ID)]);
+
+        // With 20.0 MW generator, the remaining Railgun comes on too and both are tracked in gun_power.
+        game.generator_mw = 20.0;
+        let second = arm_drill_weapons(&mut game, &wanted[1..], &options, "pilot drill passed checks").await;
+        assert_eq!(second, vec![json!(SECOND_RAILGUN_ID)]);
+        assert_eq!(options.gun_power.state().switched_on, vec![json!(RAILGUN_ID), json!(SECOND_RAILGUN_ID)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_after_and_step_behind_shield_keep_rearm_immediate_and_never_arm_shielded() {
+        use crate::exec::leap_game::{RAILGUN_ID, Shield};
+
+        // 1. After a drill armed guns (setting checked.was_on = true) and offline_after switched them off via
+        //    gun_power.note(..., false), a threat 1 s later re-arms immediately without waiting RECHECK (10 s).
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        let overlay = Arc::new(LocalOverlay { when_attacked: WhenAttacked::Fight, ..LocalOverlay::default() });
+        let options = RunOptions { overlay, signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+
+        let drilling = Duty { rests: true, drills: true, from_daemon: true, ..Duty::default() };
+        let on = apply_switch(&mut game, &options, drilling).await.expect("drill arms gun");
+        assert!(on.online);
+        // Simulate offline_after at the end of the drill 1 s later.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        game.call("set_module_online", json!({"module_id": RAILGUN_ID, "online": false})).await.unwrap();
+        options.gun_power.note(&[json!(RAILGUN_ID)], false);
+
+        // 1 s after offline_after, a Raider arrives: must re-arm at once (not wait 8 s for RECHECK).
+        tokio::time::advance(Duration::from_secs(1)).await;
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        let resting = Duty { rests: true, from_daemon: true, ..Duty::default() };
+        let rearmed = apply_switch(&mut game, &options, resting)
+            .await
+            .expect("threat right after offline_after must re-arm immediately");
+        assert!(rearmed.online);
+        assert_eq!(rearmed.module_ids, vec![json!(RAILGUN_ID)]);
+
+        // 2. power_gun behind a raised Displacement Shield (snap.cannot_move() == true) does NOT arm weapons
+        //    when a feral is in view, and disarms an already-online weapon immediately.
+        let mut shielded_game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        shielded_game.fit_railgun("fire_weapon");
+        shielded_game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        shielded_game.shield = Some(Shield::up());
+        shielded_game.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let shielded_opts = RunOptions { signals: Some(Arc::clone(&shielded_game.signals)), ..RunOptions::default() };
+        let snap = crate::safety::read_safety_snapshot(&mut shielded_game, &shielded_opts.limits).await.unwrap();
+        assert!(snap.cannot_move(), "shielded ship must report cannot_move");
+        power_gun(&mut shielded_game, &snap, &shielded_opts, false).await;
+        assert!(
+            shielded_game.gun.as_ref().unwrap().online_s.is_infinite(),
+            "power_gun must not arm weapons behind a raised Displacement Shield"
+        );
+
+        let mut shielded_on = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        shielded_on.fit_railgun("fire_weapon");
+        shielded_on.gun.as_mut().unwrap().online_s = 0.0;
+        shielded_on.shield = Some(Shield::up());
+        shielded_on.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let shielded_on_opts = RunOptions { signals: Some(Arc::clone(&shielded_on.signals)), ..RunOptions::default() };
+        let snap_on = crate::safety::read_safety_snapshot(&mut shielded_on, &shielded_on_opts.limits).await.unwrap();
+        power_gun(&mut shielded_on, &snap_on, &shielded_on_opts, false).await;
+        assert!(
+            shielded_on.gun.as_ref().unwrap().offline_s.is_finite(),
+            "power_gun must disarm online weapons behind a raised Displacement Shield"
+        );
     }
 }

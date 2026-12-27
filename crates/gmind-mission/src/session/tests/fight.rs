@@ -655,7 +655,7 @@ async fn the_gun_goes_off_again_a_while_after_no_player_could_attack() {
 
 #[tokio::test(start_paused = true)]
 async fn every_gun_goes_off_once_the_ship_has_rested_and_those_come_on_again_together_for_a_player() {
-    // Two Railguns that the pilot has left on, while the ship rests with nobody near it, until Raider comes at 330 s.
+    // Two Railguns that the pilot has left on, while the ship rests with nobody near it, until Raider comes at 60 s.
     let mut game = gun_off(f64::INFINITY);
     game.gun.as_mut().unwrap().online_s = 0.0;
     game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, loaded: 20, ..Gun::default() });
@@ -663,20 +663,20 @@ async fn every_gun_goes_off_once_the_ship_has_rested_and_those_come_on_again_tog
     let comes: Change = |game| {
         for gun in [&game.gun, &game.second_gun] {
             let offline_s = gun.as_ref().unwrap().offline_s;
-            assert!((300.0..312.0).contains(&offline_s), "offline after {offline_s:.1} s");
+            assert!((30.0..42.0).contains(&offline_s), "offline after {offline_s:.1} s");
         }
         game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
     };
-    game.later = vec![(330.0, comes)];
-    let log = watch_fight(&mut game, "guns_rest", 3_600, 345).await;
+    game.later = vec![(60.0, comes)];
+    let log = watch_fight(&mut game, "guns_rest", 3_600, 75).await;
     let switches = named(&log, "gun_power");
     let told: Vec<_> = switches.iter().map(|switch| (&switch["online"], &switch["guns"], switch["reason"].as_str().unwrap())).collect();
-    let rested = "the ship has rested for 5 min with nobody who could attack it";
+    let rested = "the ship has been calm for 30 s with no feral, fightable player, or drill";
     let comes = r#""Raider" 22.0 km away could attack the ship"#;
     assert_eq!(told, [(&json!(false), &json!(2), rested), (&json!(true), &json!(2), comes)], "{switches:?}");
     for gun in [&game.gun, &game.second_gun] {
         let gun = gun.as_ref().unwrap();
-        assert!((330.0..334.0).contains(&gun.online_s) && gun.offline_s.is_infinite(), "online after {:.1} s", gun.online_s);
+        assert!((60.0..64.0).contains(&gun.online_s) && gun.offline_s.is_infinite(), "online after {:.1} s", gun.online_s);
     }
 }
 
@@ -839,4 +839,48 @@ async fn mission_fight_settings_apply_while_flying_and_revert_on_end_failure_and
     assert_eq!(reloaded.goals[0].max_death_chance, None, "max_death_chance must never persist to daemon_state.json");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shield_up_disarms_online_guns_immediately_and_moving_ship_still_disarms_after_calm() {
+    use crate::exec::leap_game::Shield;
+
+    // 1. With Displacement Shield up and both Railguns online at start, the daemon switches both off right away
+    //    (well before the 30 s calm timer) without lowering the shield.
+    let mut game = gun_off(f64::INFINITY);
+    game.gun.as_mut().unwrap().online_s = 0.0;
+    game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, loaded: 20, ..Gun::default() });
+    game.shield = Some(Shield::up());
+    game.players.clear();
+    let dir = temp_dir("guns_shielded");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+    let (_, log) = watch_game_with(&mut game, "guns_shielded", 15, None, Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let switches = named(&log, "gun_power");
+    assert_eq!(switches.len(), 1, "{switches:?}");
+    assert_eq!(switches[0]["online"], json!(false));
+    assert_eq!(switches[0]["guns"], json!(2));
+    assert_eq!(switches[0]["reason"], json!("the Displacement Shield is raised"));
+    assert!(game.is_shielded(), "turning guns off must not lower the Displacement Shield");
+    for gun in [&game.gun, &game.second_gun] {
+        let offline_s = gun.as_ref().unwrap().offline_s;
+        assert!(offline_s < 5.0, "expected immediate disarm behind shield, got {offline_s:.1} s");
+    }
+
+    // 2. A ship moving in calm space (above parked speed) still switches pre-existing online guns off after 30 s.
+    let mut moving = gun_off(f64::INFINITY);
+    moving.gun.as_mut().unwrap().online_s = 0.0;
+    moving.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, loaded: 20, ..Gun::default() });
+    moving.players.clear();
+    moving.velocity = [200.0, 0.0, 0.0];
+    let log = watch_fight(&mut moving, "guns_moving_calm", 3_600, 45).await;
+    let switches = named(&log, "gun_power");
+    assert_eq!(switches.len(), 1, "{switches:?}");
+    assert_eq!(switches[0]["online"], json!(false));
+    assert_eq!(switches[0]["guns"], json!(2));
+    for gun in [&moving.gun, &moving.second_gun] {
+        let offline_s = gun.as_ref().unwrap().offline_s;
+        assert!((30.0..42.0).contains(&offline_s), "moving calm ship did not disarm at 30 s: {offline_s:.1} s");
+    }
 }

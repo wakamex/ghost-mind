@@ -114,6 +114,11 @@ pub(crate) async fn execute_set_module_online(
         }
         Err(err) => return Err(err),
     };
+    if online {
+        ctx.options.gun_power.note_manual_online();
+    } else {
+        ctx.options.gun_power.note(std::slice::from_ref(&resolved.module_id), false);
+    }
     Ok(json!({"module": resolved.type_name, "online": online, "result": result}))
 }
 

@@ -826,6 +826,9 @@ pub(super) struct Drill<'a> {
     pub(super) weapon: String,
     /// The other guns of the name, which join the drill once the game shows them online.
     pub(super) idle: Vec<ResolvedModule>,
+    /// True when an armed non-spar drill started with every fitted gun of its name offline, so all loaded,
+    /// generator-safe guns are brought online once a shootable target is confirmed in view.
+    pub(super) arm_all_offline: bool,
     pub(super) capacitor_mj: f64,
     /// What the drill saw of the ship at its last look.
     pub(super) snapshot: Option<SafetySnapshot>,
@@ -1061,6 +1064,7 @@ pub async fn execute_kite_drill(
         }
     };
     ctx.unarmed = params.unarmed;
+    ctx.drills = !params.unarmed && params.ship.is_none();
     if params.moves.is_none() && !opens.is_empty() {
         params.moves = Some(helm::drill_strategy(&opens)?);
         // As for a drill with moves of its own, which keeps its distance by them and fires at any speed.
@@ -1077,26 +1081,28 @@ pub async fn execute_kite_drill(
         anyhow::ensure!(params.kills_wanted.is_empty(), "kite_drill with ship cannot set kills_wanted");
         anyhow::ensure!(params.target_ball_id.is_none(), "kite_drill cannot set both ship and target_ball_id");
     }
-    let (weapons, idle) = if params.ship.is_some() {
+    let (weapons, idle, arm_all_offline) = if params.ship.is_some() {
         let virtual_gun = ResolvedModule {
             module_id: Value::Null,
             type_name: "unarmed".into(),
             group_name: String::new(),
             online: false,
         };
-        (vec![Weapon::new(virtual_gun)], Vec::new())
+        (vec![Weapon::new(virtual_gun)], Vec::new(), false)
     } else {
         let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
-        // Every gun of the name that is online, or else the first, which the drill switches on. The others join it once
-        // they come online, as one does that a mission switched on just before. A spar fires one.
+        // Every gun of the name that is online, or else the first, which the drill switches on (and once a target is
+        // confirmed in reach, every loaded, generator-safe fitted gun if all of them started offline). Any other gun
+        // joins once it comes online, as one does that a mission switched on just before. A spar fires one.
         let (mut online, mut idle): (Vec<_>, Vec<_>) = fitted.into_iter().partition(|module| module.online);
+        let arm_all_offline = online.is_empty() && !idle.is_empty() && !params.unarmed && params.spar.is_none();
         if online.is_empty() && !idle.is_empty() {
             online.push(idle.remove(0));
         }
         if params.spar.is_some() {
             (online, idle) = (online.into_iter().take(1).collect(), Vec::new());
         }
-        (online.into_iter().map(Weapon::new).collect(), idle)
+        (online.into_iter().map(Weapon::new).collect(), idle, arm_all_offline)
     };
     if params.ship.is_some()
         && ctx.limits.self_character_id.is_none()
@@ -1138,6 +1144,7 @@ pub async fn execute_kite_drill(
         weapon: weapons[0].module.type_name.clone(),
         weapons,
         idle,
+        arm_all_offline,
         capacitor_mj: 0.0,
         snapshot: None,
         spar_ship: None,
@@ -1257,8 +1264,18 @@ pub async fn execute_kite_drill(
         ctx.options.progress.set(&so_far);
     }
     if params.offline_after && !params.unarmed {
+        let mut offlined = Vec::new();
         for weapon in &drill.weapons {
-            let _ = client.call("set_module_online", json!({"module_id": weapon.module.module_id, "online": false})).await;
+            if client
+                .call("set_module_online", json!({"module_id": weapon.module.module_id, "online": false}))
+                .await
+                .is_ok()
+            {
+                offlined.push(weapon.module.module_id.clone());
+            }
+        }
+        if !offlined.is_empty() {
+            ctx.options.gun_power.note(&offlined, false);
         }
     }
     let mut summary = json!({
@@ -1662,6 +1679,27 @@ impl Drill<'_> {
                     continue;
                 }
             }
+            if self.arm_all_offline {
+                self.arm_all_offline = false;
+                let wanted: Vec<ResolvedModule> = self
+                    .weapons
+                    .iter()
+                    .map(|w| w.module.clone())
+                    .chain(self.idle.iter().cloned())
+                    .collect();
+                let why = if self.params.pilot.is_some() {
+                    "pilot drill passed checks"
+                } else {
+                    "a drill starts with guns offline"
+                };
+                let armed = crate::exec::gun_power::arm_drill_weapons(client, &wanted, ctx.options, why).await;
+                if !armed.is_empty() {
+                    let (joined, rest): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut self.idle).into_iter().partition(|m| armed.contains(&m.module_id));
+                    self.idle = rest;
+                    self.weapons.extend(joined.into_iter().map(Weapon::new));
+                }
+            }
             if self.params.moves.is_some() {
                 // No slug leaves during a Leap, and right after one the game may show the ship faster than it moves.
                 match self.eyes.hold_leaps().await {
@@ -1879,7 +1917,10 @@ impl Drill<'_> {
                 // The gun goes offline some time after a drill before this one switched it off.
                 if why.as_deref() == Some("offline") && !*switching {
                     let on = json!({"module_id": weapon.module.module_id, "online": true});
-                    *switching = client.call("set_module_online", on).await.is_ok();
+                    if client.call("set_module_online", on).await.is_ok() {
+                        *switching = true;
+                        ctx.options.gun_power.note(std::slice::from_ref(&weapon.module.module_id), true);
+                    }
                 }
             }
             if self.weapons.iter().all(|weapon| weapon.spent) {

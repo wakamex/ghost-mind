@@ -412,6 +412,16 @@ async fn a_drill_whose_second_gun_alone_is_online_fires_that_one_and_leaves_the_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_drill_whose_guns_are_all_offline_arms_and_fires_all_generator_safe_guns() {
+    let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
+    game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+    game.second_gun.as_mut().unwrap().online_s = f64::INFINITY;
+    let (out, _) = drill(&mut game, json!({"max_shots": 6}), RunOptions::default()).await;
+    assert_eq!(out.unwrap()["guns"], 2);
+    assert!(!fired_s(&game.gun).is_empty() && !fired_s(&game.second_gun).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_drill_fires_on_with_the_guns_that_still_hold_charges_once_one_has_none_left() {
     let mut game = two_guns(&[[14_000.0, 3_000.0, 0.0]]);
     (game.second_gun.as_mut().unwrap().loaded, game.second_gun.as_mut().unwrap().spare) = (1, 0);
@@ -3257,6 +3267,7 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         weapon: "Railgun".into(),
         weapons: vec![Weapon::new(weapon)],
         idle: Vec::new(),
+        arm_all_offline: false,
         capacitor_mj: 250.0,
         snapshot: None,
         spar_ship: None,

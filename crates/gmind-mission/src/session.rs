@@ -2244,8 +2244,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             Some(Step::KiteDrill { pilot: Some(pid), .. }) => (!self.escape.active, Some(*pid)),
             _ => (false, None),
         };
-        let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && !self.escape.active && snap.aggressors.is_empty();
-        let duty = Duty { rests, drills, no_gun_on, skip_pilot };
+        let rests = !self.escape.active && snap.aggressors.is_empty();
+        let shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
+        let cloaked = self.signals.is_cloaked();
+        let duty = Duty { rests, drills, no_gun_on, skip_pilot, shielded, cloaked, from_daemon: true };
         let gun_options = self.effective_options(snap.solar_system_id);
         let Some(switch) = gun_switch(self.client, snap, &gun_options, Some(duty)).await else { return };
         let command = ShipCommand::SwitchGun { module_ids: switch.module_ids, online: switch.online };
