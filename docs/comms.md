@@ -196,8 +196,13 @@ Messages use Nostr's standards for private messages: [NIP-17](https://github.com
 - Your relay list is public, so anyone can see that your key uses these relays. If you run `gmind comms profile --name NAME`, that name is also public on those relays.
 - There is no forward secrecy: whoever steals a secret key can read all messages to it that they can still get. Make a new key with `gmind comms init --force-new-key --publish-relays`, and have your tribe revoke the old one and add the new one.
 
-`init` starts with three public relays: `wss://nos.lol`, `wss://relay.primal.net` and `wss://offchain.pub`. To use others, including one your tribe runs:
+`init` starts with three public relays: `wss://relay.primal.net`, `wss://relay.ditto.pub` and `wss://nostr.data.haus`, with automatic local relay maintenance enabled (`auto_relays = true`). Because public relays come and go, gmind periodically verifies its managed relays from your own network using throwaway keys by writing and reading back kind 10050, kind 1059 and kind 30078 events (catching relays that report acceptance but drop messages afterwards), swaps out failing relays from its built-in candidate pool, republishes your kind 10050 relay list, and copies any existing kind 0 profile onto the new relays. Unmodified configs still carrying the older starter defaults heal automatically on upgrade, while hand-chosen relay lists stay untouched. When sending to a recipient whose list includes a relay known to drop NIP-17 messages (`wss://relay.damus.io`, `wss://relay.nostr.net`, `wss://relay.snort.social`), gmind still sends a copy there but does not count it as confirmed delivery.
+
+To inspect or trigger a check now, or to manage your relays manually (for example a relay your tribe runs):
 
 ```bash
-gmind comms relays --add wss://relay.example.org --remove wss://nos.lol --publish
+gmind comms relays --check
+gmind comms relays --add wss://relay.example.org --remove wss://nostr.data.haus --publish
+gmind comms relays --auto      # opt back into automatic relay maintenance
+gmind comms relays --no-auto   # keep your relay list strictly manual
 ```

@@ -1053,6 +1053,17 @@ fn comms_and_roster_peer_cli_work_offline() {
     assert!(relays_out.status.success());
     let relays_json: serde_json::Value = serde_json::from_slice(&relays_out.stdout).unwrap();
     assert_eq!(relays_json["relays"].as_array().unwrap().len(), 2);
+    assert_eq!(relays_json["auto_relays"], false);
+
+    let no_auto_out = Command::new(gmind_bin())
+        .args(["comms", "relays", "--config"])
+        .arg(&cfg_path)
+        .args(["--no-auto", "--json"])
+        .output()
+        .unwrap();
+    assert!(no_auto_out.status.success());
+    let no_auto_json: serde_json::Value = serde_json::from_slice(&no_auto_out.stdout).unwrap();
+    assert_eq!(no_auto_json["auto_relays"], false);
 
     let peer_add = Command::new(gmind_bin())
         .args(["roster", "peer-add", "--roster"])

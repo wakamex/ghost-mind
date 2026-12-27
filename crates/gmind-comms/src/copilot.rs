@@ -209,12 +209,15 @@ impl Cockpit {
 
     /// Takes orders and target shield readings while anybody may give them and the relays stay the same.
     async fn listen(&self, tell: &impl Fn(&str, Value, &str)) -> Result<()> {
+        let mut relay_job: Option<tokio::task::JoinHandle<Result<crate::RelayMaintenanceReport>>> = None;
+        self.spawn_relay_maintenance_if_due(&mut relay_job, false);
         let cfg = CommsConfig::load(&self.config)?;
         let keys = load_nostr_keys(&cfg.key_path)?;
         let ears = connect_client(&keys, &cfg.relays).await?;
         let mut heard = ears.notifications();
         ears.subscribe(sealed_for(keys.public_key(), &[ORDER, SHIELDS])).await?;
         let mut next_look = Instant::now() + LOOK_EVERY;
+        let mut next_relay_check = Instant::now() + Duration::from_secs(60);
         let mut last_shields_ms = self
             .shields_out
             .as_deref()
@@ -237,6 +240,17 @@ impl Cockpit {
             }
             if Instant::now() >= next_look {
                 self.look(tell).await;
+                self.poll_relay_maintenance(&mut relay_job, tell).await;
+                if Instant::now() >= next_relay_check {
+                    let connected = ears
+                        .relays()
+                        .await
+                        .values()
+                        .filter(|r| r.status() == nostr_sdk::prelude::RelayStatus::Connected)
+                        .count();
+                    self.spawn_relay_maintenance_if_due(&mut relay_job, connected < 2);
+                    next_relay_check = Instant::now() + Duration::from_secs(60);
+                }
                 let is_same = CommsConfig::load(&self.config).is_ok_and(|now| now.relays == cfg.relays);
                 if self.crew().is_empty() || !is_same {
                     break;
@@ -244,8 +258,60 @@ impl Cockpit {
                 next_look = Instant::now() + LOOK_EVERY;
             }
         }
+        if let Some(job) = relay_job {
+            job.abort();
+        }
         ears.shutdown().await;
         Ok(())
+    }
+
+    fn spawn_relay_maintenance_if_due(
+        &self,
+        slot: &mut Option<tokio::task::JoinHandle<Result<crate::RelayMaintenanceReport>>>,
+        degraded_hint: bool,
+    ) {
+        if slot.is_some() {
+            return;
+        }
+        let Ok(cfg) = CommsConfig::load(&self.config) else {
+            return;
+        };
+        if !crate::relay_health::is_maintenance_due(&cfg, degraded_hint) {
+            return;
+        }
+        let path = self.config.clone();
+        *slot = Some(tokio::spawn(async move {
+            crate::relay_health::maintain_relays(&path, false, degraded_hint).await
+        }));
+    }
+
+    async fn poll_relay_maintenance(
+        &self,
+        slot: &mut Option<tokio::task::JoinHandle<Result<crate::RelayMaintenanceReport>>>,
+        tell: &impl Fn(&str, Value, &str),
+    ) {
+        if !slot.as_ref().is_some_and(|h| h.is_finished()) {
+            return;
+        }
+        let Some(handle) = slot.take() else {
+            return;
+        };
+        match handle.await {
+            Ok(Ok(rep)) if rep.changed => {
+                let words = format!(
+                    "updated managed comms relays to {} (removed: {}) and republished kind 10050",
+                    rep.relays.join(", "),
+                    rep.removed.join(", ")
+                );
+                tell("comms_relays_updated", json!(rep), &words);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let words = format!("automatic comms relay check failed: {err:#}");
+                tell("comms_relays_check_error", json!({"error": format!("{err:#}")}), &words);
+            }
+            Err(_) => {}
+        }
     }
 
     /// Validates and atomically writes a `ghost.shields.v1` snapshot pushed by an authorized co-pilot.

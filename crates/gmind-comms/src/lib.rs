@@ -22,16 +22,22 @@ mod hello;
 mod missed;
 pub mod offers;
 pub mod public;
+pub mod relay_health;
 pub mod room;
 pub mod ship;
 pub mod tribe;
 
 pub use claim::{Claim, ClaimedKey, Proof};
 pub use config::{
-    COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_MAX_SEEN_RUMORS,
+    CANDIDATE_RELAYS, COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_MAX_SEEN_RUMORS,
     DEFAULT_SEND_RATE_LIMIT_PER_MIN, DEFAULT_STARTER_RELAYS, DEFAULT_WAKE_RATE_LIMIT_PER_MIN,
-    MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS, Share, WakeDecision, WakeMode, WakePolicy,
-    default_comms_config_path, default_gmind_config_dir, now_unix_secs,
+    KNOWN_LOSSY_RELAYS, LEGACY_STARTER_RELAYS, MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS,
+    Share, WakeDecision, WakeMode, WakePolicy, default_comms_config_path, default_gmind_config_dir,
+    is_known_lossy_relay, is_legacy_starter_relays, normalize_relay_key, now_unix_secs,
+};
+pub use relay_health::{
+    DEGRADED_CHECK_EVERY_S, HEALTHY_CHECK_EVERY_S, RelayMaintenanceReport, RelayProbe, TARGET_AUTO_RELAYS,
+    is_maintenance_due, maintain_relays, probe_relay,
 };
 pub use copilot::{
     Answer, Cockpit, Order, ShieldSender, order_ship, send_shields, stream_shields_stdin, watch_shields_file,
@@ -277,6 +283,7 @@ pub async fn init_comms(
         }
         if !relays.is_empty() {
             former = std::mem::replace(&mut existing.relays, relays);
+            existing.auto_relays = Some(false);
         }
         existing
     } else {
@@ -315,14 +322,15 @@ pub async fn init_comms(
     })
 }
 
-/// Updates explicit relay URLs in `comms.toml` and optionally publishes a NIP-17 kind 10050
-/// DM inbox relay list, also to the relays that it removes.
+/// Updates explicit relay URLs and optional `auto_relays` setting in `comms.toml`, and optionally
+/// publishes a NIP-17 kind 10050 DM inbox relay list, also to the relays that it removes.
 pub async fn update_relays(
     config_path: &Path,
     add: &[String],
     remove: &[String],
     publish: bool,
-) -> Result<(Vec<String>, bool)> {
+    auto_relays: Option<bool>,
+) -> Result<(Vec<String>, bool, bool)> {
     let mut cfg = CommsConfig::load(config_path)?;
     for r in remove {
         let want = r.trim();
@@ -334,6 +342,12 @@ pub async fn update_relays(
             cfg.relays.push(clean);
         }
     }
+    if let Some(flag) = auto_relays {
+        cfg.auto_relays = Some(flag);
+    } else if !add.is_empty() || !remove.is_empty() {
+        // Explicit manual edits opt out of automatic relay swapping unless `--auto` is also set.
+        cfg.auto_relays = Some(false);
+    }
     cfg.save(config_path)?;
     let mut published = false;
     if publish {
@@ -344,7 +358,8 @@ pub async fn update_relays(
         publish_dm_relay_list(&keys, &cfg.relays, remove).await?;
         published = true;
     }
-    Ok((cfg.relays, published))
+    let auto_active = cfg.uses_auto_relays();
+    Ok((cfg.relays, published, auto_active))
 }
 
 /// Validates and trims a public Nostr profile name.
@@ -1030,19 +1045,55 @@ pub async fn send_again(config_path: &Path, roster_path: &Path) -> Result<Vec<Se
 
 /// We, as those who write to people we know.
 struct Writer {
+    config_path: PathBuf,
     cfg: CommsConfig,
     keys: Keys,
     people: People,
 }
 
+/// Best-effort automatic relay maintenance before a comms operation when `cfg.uses_auto_relays()`
+/// and maintenance is due (zero probe overhead in the healthy steady state).
+async fn auto_maintain_if_due(config_path: &Path, degraded_hint: bool) -> bool {
+    let Ok(cfg) = CommsConfig::load(config_path) else {
+        return false;
+    };
+    if !is_maintenance_due(&cfg, degraded_hint) {
+        return false;
+    }
+    match maintain_relays(config_path, false, degraded_hint).await {
+        Ok(rep) if rep.changed => {
+            eprintln!(
+                "gmind comms: updated managed relays to {} (added: {}, removed: {}) and republished kind 10050.",
+                rep.relays.join(", "),
+                if rep.added.is_empty() { "none".into() } else { rep.added.join(", ") },
+                if rep.removed.is_empty() { "none".into() } else { rep.removed.join(", ") },
+            );
+            true
+        }
+        Ok(_) => false,
+        Err(err) => {
+            eprintln!("gmind comms: automatic relay check failed: {err:#}");
+            false
+        }
+    }
+}
+
 impl Writer {
     async fn load(config_path: &Path, roster_path: &Path) -> Result<Self> {
-        let cfg = CommsConfig::load(config_path)?;
+        let mut cfg = CommsConfig::load(config_path)?;
+        if cfg.uses_auto_relays() && is_legacy_starter_relays(&cfg.relays) && auto_maintain_if_due(config_path, true).await {
+            cfg = CommsConfig::load(config_path)?;
+        }
         if cfg.relays.is_empty() {
             bail!("no relays configured in {}", config_path.display());
         }
         tribe::look_before_sending(&cfg).await;
-        Ok(Self { keys: load_nostr_keys(&cfg.key_path)?, people: tribe::people(&cfg, roster_path)?, cfg })
+        Ok(Self {
+            config_path: config_path.to_path_buf(),
+            keys: load_nostr_keys(&cfg.key_path)?,
+            people: tribe::people(&cfg, roster_path)?,
+            cfg,
+        })
     }
 
     /// Sends a message to these people. Whoever does not get it counts as having missed it, also when the command is cut
@@ -1067,9 +1118,27 @@ impl Writer {
         targets: Vec<(String, PublicKey)>,
         rl: PerKeyRateLimiter,
     ) -> Result<SendReport> {
-        let Self { cfg, keys, people } = self;
+        let Self { config_path, cfg, keys, people } = self;
         let receivers: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
-        let Way { relays, ours, theirs, silent } = way_to(cfg, keys, &receivers).await?;
+        let mut live_cfg = cfg.clone();
+        let way = match way_to(&live_cfg, keys, &receivers).await {
+            Ok(way)
+                if way.ours.iter().filter(|r| !way.relays.down.contains_key(*r)).count() < 2
+                    && auto_maintain_if_due(config_path, true).await =>
+            {
+                way.relays.client.disconnect().await;
+                live_cfg = CommsConfig::load(config_path)?;
+                way_to(&live_cfg, keys, &receivers).await?
+            }
+            Ok(way) => way,
+            Err(err) if auto_maintain_if_due(config_path, true).await => {
+                live_cfg = CommsConfig::load(config_path)?;
+                way_to(&live_cfg, keys, &receivers).await.or(Err(err))?
+            }
+            Err(err) => return Err(err),
+        };
+        let cfg = &live_cfg;
+        let Way { relays, ours, theirs, silent } = way;
         let silent = match silent.is_empty() {
             true => String::new(),
             false => format!("; {} did not tell", with_reasons(&silent)),
@@ -1090,9 +1159,11 @@ impl Writer {
         let deliveries: Vec<Delivery> = stream::iter(copies).buffered(COPIES_AT_ONCE).try_collect().await?;
         let (mut reached, mut got) = (Vec::new(), Vec::new());
         for (((alias, pk), theirs), delivery) in listed.iter().zip(&deliveries) {
-            if theirs.iter().any(|relay| delivery.taken_by.contains(relay)) {
+            if delivery_confirmed_on_reliable_relay(theirs, delivery) {
                 reached.push(alias.as_str());
                 got.push(*pk);
+            } else if theirs.iter().any(|relay| delivery.taken_by.contains(relay)) {
+                lost.push(format!("{delivery} (only relay(s) known to lose NIP-17 messages took it)"));
             } else {
                 lost.push(delivery.to_string());
             }
@@ -1131,16 +1202,38 @@ impl Writer {
     }
 }
 
+/// Whether `delivery` was accepted by at least one relay in `theirs` that is not in [`KNOWN_LOSSY_RELAYS`].
+fn delivery_confirmed_on_reliable_relay(theirs: &[RelayUrl], delivery: &Delivery) -> bool {
+    theirs
+        .iter()
+        .any(|relay| delivery.taken_by.contains(relay) && !is_known_lossy_relay(relay.as_str()))
+}
+
 /// Performs a one-shot relay sync fetching the kind 1059 gift wraps addressed to our npub that each relay
 /// got since it last told everything, verifying against `roster.toml` and appending new records to
 /// `inbox.ndjson`. Fails when no relay can be reached.
 pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncReport> {
-    let cfg = CommsConfig::load(config_path)?;
+    let mut cfg = CommsConfig::load(config_path)?;
+    if cfg.uses_auto_relays() && is_legacy_starter_relays(&cfg.relays) && auto_maintain_if_due(config_path, true).await {
+        cfg = CommsConfig::load(config_path)?;
+    }
     if cfg.relays.is_empty() {
         bail!("no relays configured in {}", config_path.display());
     }
     let keys = load_nostr_keys(&cfg.key_path)?;
-    let relays = Relays::reach(&keys, &parse_relays(&cfg.relays)?).await?;
+    let relays = match Relays::reach(&keys, &parse_relays(&cfg.relays)?).await {
+        Ok(relays) if relays.client.relays().await.len() < 2 && auto_maintain_if_due(config_path, true).await => {
+            relays.client.disconnect().await;
+            cfg = CommsConfig::load(config_path)?;
+            Relays::reach(&keys, &parse_relays(&cfg.relays)?).await?
+        }
+        Ok(relays) => relays,
+        Err(err) if auto_maintain_if_due(config_path, true).await => {
+            cfg = CommsConfig::load(config_path)?;
+            Relays::reach(&keys, &parse_relays(&cfg.relays)?).await.or(Err(err))?
+        }
+        Err(err) => return Err(err),
+    };
     // First who is in our tribe, because the messages of whoever is new count as well.
     let tribe = hello::sync(&cfg, roster_path, &keys, &relays).await;
     let people = tribe::people(&cfg, roster_path)?;
@@ -1230,6 +1323,7 @@ pub async fn read_inbox(
 /// verified message to `inbox.ndjson`, and invokes `--hook` only when the local receiver-side
 /// `[wake]` policy in `comms.toml` permits it.
 pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
+    let _ = auto_maintain_if_due(&opts.config_path, false).await;
     let initial_cfg = CommsConfig::load(&opts.config_path)?;
     if initial_cfg.relays.is_empty() {
         bail!("no relays configured in {}", opts.config_path.display());
@@ -1241,22 +1335,7 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
         .clone()
         .unwrap_or_else(|| initial_cfg.inbox_path.clone());
     let mut wake_rl = PerKeyRateLimiter::default();
-
-    let client = connect_client(&keys, &initial_cfg.relays).await?;
-    let mut notifications = client.notifications();
     let started_s = now_unix_secs();
-    let since = Timestamp::from(started_s.saturating_sub(NIP59_LOOKBACK_SECS));
-    let filter = Filter::new()
-        .kind(Kind::GiftWrap)
-        .pubkey(our_pk)
-        .since(since);
-    let live = client
-        .subscribe(filter)
-        .await
-        .context("subscribing to kind 1059 gift wraps")?
-        .value;
-    let reports = ship::reports_for(our_pk).identifiers(hello::TOPICS);
-    let reports = client.subscribe(reports).await.context("subscribing to reports")?.value;
     let mut ships = ship::ShipLogs::beside(&initial_cfg.inbox_path);
     // Read anew each time, so that a peer who is revoked is out without a restart.
     let on_the_roster = || load_roster(&opts.roster_path).unwrap_or_default();
@@ -1271,105 +1350,179 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
             None => std::future::pending().await,
         }
     });
-    // The relays that have told of everything from before the start.
-    let mut caught_up: BTreeSet<RelayUrl> = BTreeSet::new();
+    let mut relay_job: Option<tokio::task::JoinHandle<bool>> = None;
 
-    loop {
-        let next = tokio::select! {
-            Some(next) = notifications.next() => Some(next),
-            () = somebody_new.notified() => None,
-            () = &mut tribe => break,
-            () = &mut over => break,
-            else => break,
+    'reconnect: loop {
+        let active_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| initial_cfg.clone());
+        let active_relays = if active_cfg.relays.is_empty() {
+            initial_cfg.relays.clone()
+        } else {
+            active_cfg.relays.clone()
         };
+        let client = connect_client(&keys, &active_relays).await?;
+        let mut notifications = client.notifications();
+        let since = Timestamp::from(now_unix_secs().saturating_sub(NIP59_LOOKBACK_SECS));
+        let filter = Filter::new()
+            .kind(Kind::GiftWrap)
+            .pubkey(our_pk)
+            .since(since);
+        let live = client
+            .subscribe(filter)
+            .await
+            .context("subscribing to kind 1059 gift wraps")?
+            .value;
+        let reports = ship::reports_for(our_pk).identifiers(hello::TOPICS);
+        let reports = client.subscribe(reports).await.context("subscribing to reports")?.value;
+        // The relays that have told of everything from before this connection.
+        let mut caught_up: BTreeSet<RelayUrl> = BTreeSet::new();
+        let mut relay_tick = tokio::time::interval(Duration::from_secs(60));
+        relay_tick.tick().await;
 
-        let (relay_url, rumors, synced) = match next {
-            // What they wrote before we knew them was dropped, so the relays have to tell of it again.
-            None => {
-                let seen = SeenRumors::load(&initial_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
-                let told = ask_for_untold(&keys, &parse_relays(&initial_cfg.relays)?, &seen).await;
-                let (rumors, synced) = told.map(|told| (told.rumors, told.synced)).unwrap_or_default();
-                (None, rumors, synced)
-            }
-            // From here on the relay sends every message as it comes in. What it got before, while we were away or the
-            // connection was broken, it has to be asked for. A long answer on this connection would push other
-            // messages out of `notifications`.
-            Some(ClientNotification::Message { relay_url, message })
-                if matches!(&*message, RelayMessage::EndOfStoredEvents(id) if **id == live) =>
-            {
-                let seen = SeenRumors::load(&initial_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
-                let told = ask_for_untold(&keys, std::slice::from_ref(&relay_url), &seen).await;
-                let why = match &told {
-                    Ok(told) => told.not_synced.get(&relay_url).cloned(),
-                    Err(why) => Some(format!("{why:#}")),
-                };
-                if let Some(why) = why {
-                    eprintln!("gmind comms watch: {relay_url} did not tell all it has ({why}). It is asked for the rest \
-                               after the next connection.");
+        loop {
+            let next = tokio::select! {
+                Some(next) = notifications.next() => Some(Some(next)),
+                () = somebody_new.notified() => Some(None),
+                _ = relay_tick.tick() => None,
+                () = &mut tribe => {
+                    client.disconnect().await;
+                    break 'reconnect;
                 }
-                let (rumors, synced) = told.map(|told| (told.rumors, told.synced)).unwrap_or_default();
-                (Some(relay_url), rumors, synced)
-            }
-            Some(ClientNotification::Event { relay_url, subscription_id, event }) if subscription_id == live => {
-                match unwrap_gift_wrap_offline(&keys, &event) {
-                    Ok(rumor) => (Some(relay_url), vec![rumor], Vec::new()),
-                    Err(_) => continue,
+                () = &mut over => {
+                    client.disconnect().await;
+                    break 'reconnect;
                 }
-            }
-            Some(ClientNotification::Event { subscription_id, event, .. }) if subscription_id == reports => {
-                if hello::is_note(&event) {
-                    let _ = notes.send(*event);
-                } else if let Some((owner, report)) = ship::open(&keys, &on_the_roster(), &event)
-                    && let Err(err) = ships.take(&owner.alias, &report)
+                else => {
+                    client.disconnect().await;
+                    break 'reconnect;
+                }
+            };
+
+            let Some(next) = next else {
+                if relay_job.as_ref().is_some_and(|h| h.is_finished())
+                    && let Some(h) = relay_job.take()
                 {
-                    eprintln!("gmind comms watch: the report of {}'s ship was not written down: {err:#}", owner.alias);
+                    let _ = h.await;
+                }
+                if relay_job.is_none() {
+                    let connected = client
+                        .relays()
+                        .await
+                        .values()
+                        .filter(|r| r.status() == RelayStatus::Connected)
+                        .count();
+                    let degraded = connected < 2;
+                    if CommsConfig::load(&opts.config_path)
+                        .is_ok_and(|c| is_maintenance_due(&c, degraded))
+                    {
+                        let cfg_path = opts.config_path.clone();
+                        relay_job = Some(tokio::spawn(async move {
+                            auto_maintain_if_due(&cfg_path, degraded).await
+                        }));
+                    }
+                }
+                if let Ok(now_cfg) = CommsConfig::load(&opts.config_path)
+                    && !now_cfg.relays.is_empty()
+                    && now_cfg.relays != active_relays
+                {
+                    client.disconnect().await;
+                    continue 'reconnect;
                 }
                 continue;
-            }
-            Some(ClientNotification::Shutdown) => break,
-            Some(_) => continue,
-        };
+            };
 
-        // Live-reload roster and comms.toml so peer revocations and wake-policy edits take
-        // effect immediately without restarting the watcher.
-        let live_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| initial_cfg.clone());
-        let live_people = tribe::people(&live_cfg, &opts.roster_path).unwrap_or_default();
-        let told_all = !synced.is_empty();
-        let is_live = relay_url.as_ref().is_some_and(|relay| caught_up.contains(relay));
-        for rec in record(&live_cfg, &inbox_path, &live_people, &our_pk, rumors, synced)? {
-            let now_s = now_unix_secs();
-            let is_new = opts.wake_on_backfill || is_live || rec.created_at >= started_s;
-            // Self-copies NEVER invoke --hook.
-            if rec.direction == MessageDirection::In
-                && is_new
-                && let Some(ref hook_cmd) = opts.hook_cmd
-                && matches!(
-                    live_cfg.wake.evaluate(
-                        &rec.alias,
-                        rec.sender_kind,
-                        &rec.untrusted_body,
-                        live_cfg.name.as_deref(),
-                        now_s
-                    ),
-                    WakeDecision::Wake { .. }
-                )
-                && wake_rl
-                    .check_and_record(&rec.npub, live_cfg.wake.max_wakes_per_min_per_sender, now_s)
-                    .is_ok()
-                && let Err(err) = dispatch_comms_hook(hook_cmd, &rec, opts.hook_timeout).await
-            {
-                eprintln!(
-                    "gmind comms watch: hook failed for {} ({}): {err}",
-                    rec.alias, rec.rumor_id
-                );
+            let (relay_url, rumors, synced) = match next {
+                // What they wrote before we knew them was dropped, so the relays have to tell of it again.
+                None => {
+                    let seen = SeenRumors::load(&active_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
+                    let told = ask_for_untold(&keys, &parse_relays(&active_relays)?, &seen).await;
+                    let (rumors, synced) = told.map(|told| (told.rumors, told.synced)).unwrap_or_default();
+                    (None, rumors, synced)
+                }
+                // From here on the relay sends every message as it comes in. What it got before, while we were away or the
+                // connection was broken, it has to be asked for. A long answer on this connection would push other
+                // messages out of `notifications`.
+                Some(ClientNotification::Message { relay_url, message })
+                    if matches!(&*message, RelayMessage::EndOfStoredEvents(id) if **id == live) =>
+                {
+                    let seen = SeenRumors::load(&active_cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
+                    let told = ask_for_untold(&keys, std::slice::from_ref(&relay_url), &seen).await;
+                    let why = match &told {
+                        Ok(told) => told.not_synced.get(&relay_url).cloned(),
+                        Err(why) => Some(format!("{why:#}")),
+                    };
+                    if let Some(why) = why {
+                        eprintln!("gmind comms watch: {relay_url} did not tell all it has ({why}). It is asked for the rest \
+                                   after the next connection.");
+                    }
+                    let (rumors, synced) = told.map(|told| (told.rumors, told.synced)).unwrap_or_default();
+                    (Some(relay_url), rumors, synced)
+                }
+                Some(ClientNotification::Event { relay_url, subscription_id, event }) if subscription_id == live => {
+                    match unwrap_gift_wrap_offline(&keys, &event) {
+                        Ok(rumor) => (Some(relay_url), vec![rumor], Vec::new()),
+                        Err(_) => continue,
+                    }
+                }
+                Some(ClientNotification::Event { subscription_id, event, .. }) if subscription_id == reports => {
+                    if hello::is_note(&event) {
+                        let _ = notes.send(*event);
+                    } else if let Some((owner, report)) = ship::open(&keys, &on_the_roster(), &event)
+                        && let Err(err) = ships.take(&owner.alias, &report)
+                    {
+                        eprintln!("gmind comms watch: the report of {}'s ship was not written down: {err:#}", owner.alias);
+                    }
+                    continue;
+                }
+                Some(ClientNotification::Shutdown) => {
+                    client.disconnect().await;
+                    break 'reconnect;
+                }
+                Some(_) => continue,
+            };
+
+            // Live-reload roster and comms.toml so peer revocations and wake-policy edits take
+            // effect immediately without restarting the watcher.
+            let live_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| active_cfg.clone());
+            let live_people = tribe::people(&live_cfg, &opts.roster_path).unwrap_or_default();
+            let told_all = !synced.is_empty();
+            let is_live = relay_url.as_ref().is_some_and(|relay| caught_up.contains(relay));
+            for rec in record(&live_cfg, &inbox_path, &live_people, &our_pk, rumors, synced)? {
+                let now_s = now_unix_secs();
+                let is_new = opts.wake_on_backfill || is_live || rec.created_at >= started_s;
+                // Self-copies NEVER invoke --hook.
+                if rec.direction == MessageDirection::In
+                    && is_new
+                    && let Some(ref hook_cmd) = opts.hook_cmd
+                    && matches!(
+                        live_cfg.wake.evaluate(
+                            &rec.alias,
+                            rec.sender_kind,
+                            &rec.untrusted_body,
+                            live_cfg.name.as_deref(),
+                            now_s
+                        ),
+                        WakeDecision::Wake { .. }
+                    )
+                    && wake_rl
+                        .check_and_record(&rec.npub, live_cfg.wake.max_wakes_per_min_per_sender, now_s)
+                        .is_ok()
+                    && let Err(err) = dispatch_comms_hook(hook_cmd, &rec, opts.hook_timeout).await
+                {
+                    eprintln!(
+                        "gmind comms watch: hook failed for {} ({}): {err}",
+                        rec.alias, rec.rumor_id
+                    );
+                }
             }
-        }
-        if told_all {
-            caught_up.extend(relay_url);
+            if told_all {
+                caught_up.extend(relay_url);
+            }
         }
     }
 
-    client.disconnect().await;
+    if let Some(h) = relay_job {
+        h.abort();
+    }
     Ok(())
 }
 
@@ -1704,7 +1857,7 @@ pub(crate) mod tests {
         /// Publishes its relays after these changes.
         pub async fn publishes(&self, add: &[&str], remove: &[&str]) {
             let [add, remove] = [add, remove].map(|relays| relays.iter().map(ToString::to_string).collect::<Vec<_>>());
-            update_relays(&self.config, &add, &remove, true).await.unwrap();
+            update_relays(&self.config, &add, &remove, true, None).await.unwrap();
         }
 
         pub fn keys(&self) -> Keys {
@@ -2185,7 +2338,7 @@ pub(crate) mod tests {
         lost.knows(&[("bob", bob)]);
         let err = lost.send(Some("bob"), "anyone there?").await.unwrap_err().to_string();
         assert!(err.starts_with("no relay can be reached: ") && err.contains("`gmind comms send --again`"), "{err}");
-        update_relays(&lost.config, std::slice::from_ref(&up), &[], false).await.unwrap();
+        update_relays(&lost.config, std::slice::from_ref(&up), &[], false, None).await.unwrap();
         assert_eq!(send_again(&lost.config, &lost.roster).await.unwrap()[0].recipients, ["bob"]);
     }
 
@@ -2466,5 +2619,27 @@ pub(crate) mod tests {
         // Fails when no relays are configured.
         let err = publish_profile_to_relays(&keys, &[], "alice-3").await.unwrap_err().to_string();
         assert!(err.contains("no relays configured"), "{err}");
+    }
+
+    #[test]
+    fn lossy_relays_alone_do_not_confirm_delivery() {
+        let damus = RelayUrl::parse("wss://relay.damus.io").unwrap();
+        let snort = RelayUrl::parse("wss://relay.snort.social").unwrap();
+        let primal = RelayUrl::parse("wss://relay.primal.net").unwrap();
+        let theirs = vec![damus.clone(), snort.clone(), primal.clone()];
+
+        let only_lossy = Delivery {
+            recipient: "bob".into(),
+            taken_by: BTreeSet::from([damus.clone(), snort.clone()]),
+            failed: BTreeMap::from([(primal.clone(), "timeout".into())]),
+        };
+        assert!(!delivery_confirmed_on_reliable_relay(&theirs, &only_lossy));
+
+        let with_reliable = Delivery {
+            recipient: "bob".into(),
+            taken_by: BTreeSet::from([damus, primal]),
+            failed: BTreeMap::new(),
+        };
+        assert!(delivery_confirmed_on_reliable_relay(&theirs, &with_reliable));
     }
 }

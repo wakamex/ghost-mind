@@ -169,21 +169,48 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             add,
             remove,
             publish,
+            check,
+            auto,
+            no_auto,
             json: as_json,
         } => {
             let cfg_path = match config {
                 Some(p) => p,
                 None => gmind_comms::default_comms_config_path()?,
             };
-            let (relays, published) =
-                gmind_comms::update_relays(&cfg_path, &add, &remove, publish).await?;
+            let auto_opt = if auto {
+                Some(true)
+            } else if no_auto {
+                Some(false)
+            } else {
+                None
+            };
+            let run_check = check || auto;
+            let (mut relays, mut published, auto_active) =
+                gmind_comms::update_relays(&cfg_path, &add, &remove, publish && !run_check, auto_opt).await?;
+            let maintenance = if run_check {
+                let rep = gmind_comms::maintain_relays(&cfg_path, true, false).await?;
+                relays = rep.relays.clone();
+                published |= rep.published_relay_list;
+                if publish && !published {
+                    let (final_relays, did_publish, _) =
+                        gmind_comms::update_relays(&cfg_path, &[], &remove, true, auto_opt).await?;
+                    relays = final_relays;
+                    published = did_publish;
+                }
+                Some(rep)
+            } else {
+                None
+            };
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "config_path": cfg_path.display().to_string(),
                         "relays": relays,
+                        "auto_relays": auto_active,
                         "published_relay_list": published,
+                        "maintenance": maintenance,
                     }))?
                 );
                 return Ok(());
@@ -192,9 +219,31 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             for r in &relays {
                 println!("  - {r}");
             }
+            println!("Auto-relays:  {}", if auto_active { "on" } else { "off (manual)" });
+            if let Some(ref rep) = maintenance {
+                for probe in &rep.probes {
+                    if probe.ok {
+                        let ms = probe.latency_ms.map_or(String::new(), |m| format!(" ({m} ms)"));
+                        println!("  check {}{ms}: ok", probe.url);
+                    } else {
+                        let why = probe.error.as_deref().unwrap_or("failed");
+                        println!("  check {}: FAIL ({why})", probe.url);
+                    }
+                }
+                if rep.changed {
+                    println!(
+                        "Updated relays (added: {}, removed: {}).",
+                        if rep.added.is_empty() { "none".into() } else { rep.added.join(", ") },
+                        if rep.removed.is_empty() { "none".into() } else { rep.removed.join(", ") },
+                    );
+                }
+                if let Some(ref note) = rep.note {
+                    println!("{note}");
+                }
+            }
             if published {
                 println!("Published NIP-17 kind 10050 DM inbox relay list.");
-            } else {
+            } else if maintenance.is_none() || !add.is_empty() || !remove.is_empty() {
                 println!("{RELAYS_NOT_PUBLISHED}");
             }
             Ok(())

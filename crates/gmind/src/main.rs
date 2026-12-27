@@ -779,6 +779,16 @@ enum CommsCommand {
         /// messages to the relays on it.
         #[arg(long)]
         publish: bool,
+        /// Probe configured relays with a real round-trip check; when auto-relays is on, replace failing relays and
+        /// republish kind 10050 automatically.
+        #[arg(long)]
+        check: bool,
+        /// Enable automatic local relay health maintenance (and check/heal now).
+        #[arg(long, conflicts_with = "no_auto")]
+        auto: bool,
+        /// Disable automatic relay maintenance and keep your configured relays strictly manual.
+        #[arg(long = "no-auto", conflicts_with = "auto")]
+        no_auto: bool,
         /// Output JSON.
         #[arg(long)]
         json: bool,
