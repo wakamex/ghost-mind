@@ -31,11 +31,24 @@ pub(super) struct Sight {
     /// Whether a Leap drove the target at the newest look, and how fast it went over the newest looks, by
     /// [`Track::target_leaps`].
     pub(super) target_leap: Option<(bool, f64)>,
+    /// Recent speed of the target (m/s) over the newest looks spanning at least [`LEAP_SEEN_OVER_S`].
+    pub(super) recent_speed_mps: Option<f64>,
 }
 impl Sight {
     /// How the target moves, where its course is known.
     pub(super) fn target_velocity(&self) -> Option<Vec3> {
         self.course.map(|course| course.velocity)
+    }
+
+    /// Observed speed of the target (m/s), combining the fitted course speed and the short-window
+    /// (`>= 0.4 s`) displacement speed so sudden Leaps or weaves register within half a second.
+    pub(super) fn target_speed_mps(&self) -> Option<f64> {
+        match (self.course.map(|course| norm(course.velocity)), self.recent_speed_mps) {
+            (Some(course), Some(recent)) => Some(course.max(recent)),
+            (Some(course), None) => Some(course),
+            (None, Some(recent)) => Some(recent),
+            (None, None) => None,
+        }
     }
 }
 /// Where the ship has seen another, to know how that one moves, how far off its course was a while later, and how the ship
@@ -200,7 +213,16 @@ impl Track {
             coast_tau_s: self.coast_tau_s.unwrap_or(COAST_TAU_S),
             leaping: shows_leap(state),
             target_leap: self.target_leaps(),
+            recent_speed_mps: self.recent_speed_mps(),
         })
+    }
+
+    /// Recent speed of the target (m/s) over the newest looks spanning at least [`LEAP_SEEN_OVER_S`].
+    pub(super) fn recent_speed_mps(&self) -> Option<f64> {
+        let newest = self.seen.last()?;
+        let prev = self.seen.iter().rev().find(|was| newest.tick_s - was.tick_s >= LEAP_SEEN_OVER_S)?;
+        let dt = newest.tick_s - prev.tick_s;
+        (dt > 0.0).then(|| norm(sub(newest.target, prev.target)) / dt)
     }
 
     /// Whether a Leap drove the other ship at the newest look, and how fast it went over the newest looks of
@@ -285,6 +307,8 @@ pub(super) struct Eyes {
     pub(super) leaps: Cell<bool>,
     pub(super) leap_ended: Cell<Option<Instant>>,
     pub(super) target_velocity: Cell<Vec3>,
+    pub(super) target_speed_mps: Cell<Option<f64>>,
+    pub(super) misses: Cell<u32>,
     pub(super) moved: RefCell<Vec<Value>>,
     /// The target from which a line of the helm's strategy says to leave, the line, and how far away the target was.
     pub(super) breaks_off: RefCell<Option<(Value, String, f64)>>,
@@ -313,9 +337,18 @@ impl Eyes {
         let ball_id = target.map(|target| target["ball_id"].clone());
         if *self.target.borrow() != ball_id {
             self.target_velocity.set([0.0; 3]);
+            self.target_speed_mps.set(None);
+            self.misses.set(0);
             self.track.borrow_mut().clear();
         }
         *self.target.borrow_mut() = ball_id;
+        self.helm_wake.notify_one();
+    }
+
+    /// Updates the current consecutive-miss count for the watched target and wakes the helm so a
+    /// `when misses >= N: leave` rule can break off at once.
+    pub(super) fn set_misses(&self, misses: u32) {
+        self.misses.set(misses);
         self.helm_wake.notify_one();
     }
 
@@ -418,10 +451,11 @@ impl Eyes {
                         let friends = if moves { self.friends.borrow().at(asked) } else { Vec::new() };
                         let look = input.as_ref().and_then(|input| helm::Look::read(asked, &state, &way, input, friends));
                         let mut track = self.track.borrow_mut();
-                        if let Some(sight) = track.saw(&ball_id, asked, Some(&state), Some(&way), input.as_ref())
-                            && let Some(velocity) = sight.target_velocity()
-                        {
-                            self.target_velocity.set(velocity);
+                        if let Some(sight) = track.saw(&ball_id, asked, Some(&state), Some(&way), input.as_ref()) {
+                            if let Some(velocity) = sight.target_velocity() {
+                                self.target_velocity.set(velocity);
+                            }
+                            self.target_speed_mps.set(sight.target_speed_mps());
                         }
                         track.checks.clear();
                         drop(track);
@@ -459,7 +493,12 @@ impl Eyes {
         let leapt = helm.leaps();
         match look {
             Some((ball_id, look)) if watched.as_ref() == Some(&ball_id) => {
-                (helm.fires, helm.target_velocity) = (self.fires(), self.target_velocity.get());
+                (helm.fires, helm.target_velocity, helm.target_speed_mps, helm.misses) = (
+                    self.fires(),
+                    self.target_velocity.get(),
+                    self.target_speed_mps.get(),
+                    self.misses.get(),
+                );
                 let orders = helm.steer(&ball_id, &look, ESCAPE_LEAP_MIN_CAP_MJ, self.sightings.as_deref());
                 if let Some(line) = helm.leaving().map(str::to_owned) {
                     // The drill ends at its next turn, and the escape flies the ship from then on.
@@ -474,6 +513,20 @@ impl Eyes {
                     helm.give(link, orders).await;
                 }
             }
+            _ if watched.as_ref().is_some_and(|id| {
+                helm.leaving().is_none() && self.misses.get() != helm.misses && helm.tracks_target(id)
+            }) =>
+            {
+                let ball_id = watched.expect("checked Some above");
+                if let Some((line, distance_m)) =
+                    helm.check_leave_now(&ball_id, self.target_speed_mps.get(), self.misses.get())
+                {
+                    *self.breaks_off.borrow_mut() = Some((ball_id, line, distance_m));
+                    self.broke.notify_waiters();
+                    self.steers.set(false);
+                    helm.let_go(link).await;
+                }
+            }
             _ if watched.is_none() && helm.holds() => helm.let_go(link).await,
             _ if leapt && (self.fires() || helm.is_blind()) => helm.drop_leap(link).await,
             _ => {
@@ -481,6 +534,9 @@ impl Eyes {
                 tokio::pin!(wake);
                 wake.as_mut().enable();
                 if self.for_helm.borrow().is_some()
+                    || watched.as_ref().is_some_and(|id| {
+                        helm.leaving().is_none() && self.misses.get() != helm.misses && helm.tracks_target(id)
+                    })
                     || (self.target.borrow().is_none() || !self.steers.get()) && helm.holds()
                     || leapt && (self.fires() || helm.is_blind())
                 {

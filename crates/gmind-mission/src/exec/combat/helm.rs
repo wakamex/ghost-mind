@@ -294,6 +294,9 @@ pub(crate) struct Helm {
     /// The way round for a ship that does not yet go round, and how the target moves by the drill's track.
     side: Option<Vec3>,
     pub(crate) target_velocity: Vec3,
+    pub(crate) target_speed_mps: Option<f64>,
+    pub(crate) misses: u32,
+    last_distance_m: Option<f64>,
     /// Whether the drill fires now, for which no Leap may be on.
     pub(crate) fires: bool,
     flown: Option<Flown>,
@@ -342,6 +345,9 @@ impl Helm {
             battery: 1.0,
             side: None,
             target_velocity: [0.0; 3],
+            target_speed_mps: None,
+            misses: 0,
+            last_distance_m: None,
             fires: false,
             flown: None,
             records: Vec::new(),
@@ -357,6 +363,53 @@ impl Helm {
     /// The line of the strategy that said to leave, once one did.
     pub(crate) fn leaving(&self) -> Option<&str> {
         self.leaves.as_deref()
+    }
+
+    /// Whether the helm is currently tracking `ball_id` and has a recent distance reading for it.
+    pub(crate) fn tracks_target(&self, ball_id: &Value) -> bool {
+        self.last_distance_m.is_some() && self.steer.as_ref().is_some_and(|(id, _)| id == ball_id)
+    }
+
+    fn strategy_look(&self, distance_m: f64, at: Instant) -> strategy::Look {
+        let began = self.flown.as_ref().map_or(at, |flown| flown.began);
+        strategy::Look {
+            distance_m,
+            my_reach_m: self.reach_m,
+            hull: self.hull,
+            battery: self.battery,
+            time_s: at.saturating_duration_since(began).as_secs_f64(),
+            target_speed_mps: self.target_speed_mps.unwrap_or(f64::NAN),
+            misses: self.misses,
+            // A drill's moves ask for nothing else.
+            their_reach_m: f64::NAN,
+            their_hull: f64::NAN,
+            since_hit_s: f64::INFINITY,
+            ready: false,
+            reloading: false,
+            can_cast: false,
+            safe_to_cast: false,
+        }
+    }
+
+    /// Immediately updates target speed and consecutive misses for `ball_id` and checks whether a
+    /// `leave` rule now holds (used between 4 Hz looks when a resolved shot bumps `misses`).
+    pub(crate) fn check_leave_now(
+        &mut self,
+        ball_id: &Value,
+        target_speed_mps: Option<f64>,
+        misses: u32,
+    ) -> Option<(String, f64)> {
+        self.target_speed_mps = target_speed_mps;
+        self.misses = misses;
+        if self.leaves.is_some() || !self.tracks_target(ball_id) {
+            return None;
+        }
+        let distance_m = self.last_distance_m?;
+        let seen = self.strategy_look(distance_m, Instant::now());
+        let rule = self.strategy.rule(&seen).filter(|rule| self.strategy.rules[*rule].order.go == Go::Leave)?;
+        let line = self.strategy.rules[rule].to_string();
+        self.leaves = Some(line.clone());
+        Some((line, distance_m))
     }
 
     /// Whether the helm holds the keys, a Leap or the flight mode, which it has to let go of before anything else flies the
@@ -417,22 +470,8 @@ impl Helm {
                 rule_looks: vec![0; self.strategy.rules.len() + 1],
             });
         }
-        let began = self.flown.as_ref().map_or(look.asked, |flown| flown.began);
-        let seen = strategy::Look {
-            distance_m,
-            my_reach_m: self.reach_m,
-            hull: self.hull,
-            battery: self.battery,
-            time_s: (look.asked - began).as_secs_f64(),
-            // A drill's moves ask for nothing else.
-            their_reach_m: f64::NAN,
-            their_hull: f64::NAN,
-            since_hit_s: f64::INFINITY,
-            ready: false,
-            reloading: false,
-            can_cast: false,
-            safe_to_cast: false,
-        };
+        self.last_distance_m = Some(distance_m);
+        let seen = self.strategy_look(distance_m, look.asked);
         // A line that leaves counts from the look at which it holds, as a target that Leaps comes 2 km nearer in a second.
         let holds = self.strategy.rule(&seen);
         if let Some(rule) = holds.filter(|rule| self.strategy.rules[*rule].order.go == Go::Leave) {

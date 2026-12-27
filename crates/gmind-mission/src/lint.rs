@@ -1120,7 +1120,13 @@ mod tests {
             "when battery > 20%: hold, jump 0.25 s every 1 s",
             "otherwise: open to 20 km",
         ]));
-        let leaves = moves(&["when distance < 13 km: leave", "when distance > 16 km: close to 16 km", "otherwise: hold"]);
+        let leaves = moves(&[
+            "when target speed > 500 m/s: leave",
+            "when misses >= 2: leave",
+            "when distance < 13 km: leave",
+            "when distance > 16 km: close to 16 km",
+            "otherwise: hold",
+        ]);
         let mut cases = vec![
             (circle.clone(), 0),
             (rule.clone(), 0),

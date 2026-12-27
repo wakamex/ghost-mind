@@ -3319,11 +3319,12 @@ async fn wait_for_tick(
                 options.log_decision("fight_slug", slug);
             }
             if let Some((helm, orders_link)) = helm.as_mut() {
-                in_reach = seen.as_ref().map_or(in_reach, |(_, look, _)| norm(look.to_target) <= helm.reach_m());
+                in_reach = seen.as_ref().map_or(in_reach, |(_, look, ..)| norm(look.to_target) <= helm.reach_m());
                 helm.fires = in_reach && track.holds_leaps(tick_ends, HOLDS_BEFORE_TICK);
                 match seen {
-                    Some((ball_id, look, velocity)) => {
+                    Some((ball_id, look, velocity, speed_mps)) => {
                         helm.target_velocity = velocity;
+                        helm.target_speed_mps = speed_mps;
                         let orders = helm.steer(
                             &ball_id,
                             &look,

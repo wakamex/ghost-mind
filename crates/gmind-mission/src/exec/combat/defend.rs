@@ -144,7 +144,7 @@ impl FightTrack {
     /// Looks at the ship that fight-back watches on `link`, a connection of its own, so that its course comes from more
     /// looks than the daemon's one each tick. Where a helm steers by the looks, `with_nose`, it also asks where the nose
     /// points, and returns the ship looked at, what the look tells the helm, and how the ship moves by its course.
-    pub(crate) async fn look(&self, link: &mut impl GhostClient, with_nose: bool) -> Option<(Value, helm::Look, Vec3)> {
+    pub(crate) async fn look(&self, link: &mut impl GhostClient, with_nose: bool) -> Option<(Value, helm::Look, Vec3, Option<f64>)> {
         let ball_id = self.watched()?;
         let asked = Instant::now();
         let others = {
@@ -165,8 +165,9 @@ impl FightTrack {
         let look = input.as_ref().and_then(|input| helm::Look::read(asked, &state, &way, input, friends));
         let mut track = self.track.lock().expect("nothing panics while holding it");
         let sight = track.saw(&ball_id, asked, Some(&state), Some(&way), input.as_ref());
-        let velocity = sight.and_then(|sight| sight.target_velocity()).unwrap_or([0.0; 3]);
-        Some((ball_id, look?, velocity))
+        let velocity = sight.as_ref().and_then(|sight| sight.target_velocity()).unwrap_or([0.0; 3]);
+        let speed_mps = sight.as_ref().and_then(|sight| sight.target_speed_mps());
+        Some((ball_id, look?, velocity, speed_mps))
     }
 
     /// Looks at the ship `target` right before an order to fire, and in the same tick at each of the players' ships

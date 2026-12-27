@@ -90,6 +90,8 @@ impl GameHunter {
             battery: 1.0,
             time_s: game.time_s,
             since_hit_s: f64::INFINITY,
+            target_speed_mps: norm(game.velocity),
+            misses: 0,
             ready: game.time_s >= self.ready_s,
             reloading: false,
             can_cast: false,

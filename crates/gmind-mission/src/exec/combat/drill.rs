@@ -890,6 +890,8 @@ pub(super) struct Drill<'a> {
     pub(super) shots: usize,
     pub(super) hits: usize,
     pub(super) misses: usize,
+    /// Consecutive resolved misses fired at the current target (resets to 0 on hit or target change).
+    pub(super) miss_streak: Option<(Value, u32)>,
     pub(super) kills: u32,
     /// The targets that it destroyed, by ball id.
     pub(super) killed: Vec<Value>,
@@ -1151,6 +1153,7 @@ pub async fn execute_kite_drill(
         shots: 0,
         hits: 0,
         misses: 0,
+        miss_streak: None,
         kills: 0,
         killed: Vec::new(),
         last_hits: Vec::new(),
@@ -3338,9 +3341,29 @@ impl Drill<'_> {
         if hit {
             (self.unmet, self.rounds, self.round_way) = (None, 0, None);
             self.doubted.take_if(|doubted| doubted == ball_id);
-        } else if known && !self.params.unarmed && miss_m.is_some_and(|miss_m| miss_m <= MET_M) {
-            let unmet = self.unmet.take().filter(|(id, _)| id == ball_id).map_or(1, |(_, unmet)| unmet + 1);
-            self.unmet = Some((ball_id.clone(), unmet));
+            if self.miss_streak.as_ref().is_some_and(|(id, _)| id == ball_id) {
+                self.miss_streak = None;
+            }
+            if self.eyes.target.borrow().as_ref() == Some(ball_id) {
+                self.eyes.set_misses(0);
+            }
+        } else if known && !self.params.unarmed {
+            let streak = self
+                .miss_streak
+                .take()
+                .filter(|(id, _)| id == ball_id)
+                .map_or(1, |(_, n)| n.saturating_add(1));
+            self.miss_streak = Some((ball_id.clone(), streak));
+            if self.eyes.target.borrow().as_ref() == Some(ball_id) {
+                self.eyes.set_misses(streak);
+                if self.params.moves.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if miss_m.is_some_and(|miss_m| miss_m <= MET_M) {
+                let unmet = self.unmet.take().filter(|(id, _)| id == ball_id).map_or(1, |(_, unmet)| unmet + 1);
+                self.unmet = Some((ball_id.clone(), unmet));
+            }
         }
         if kill {
             self.count_kill(&shot.target, meets_at);

@@ -10,7 +10,7 @@
 //! shows itself by hitting. A line is `when CONDITION and CONDITION: ORDER` or `otherwise: ORDER`.
 //!
 //! - Conditions: `ready`, `reloading`, `can cast`, `safe to cast`, `hit within 5 s`, `not ...`, and `distance`, `hull`, `their
-//!   hull`, `battery` or `time` compared with `<` or `>`.
+//!   hull`, `battery`, `time`, `target speed` or `misses` compared with `<`, `<=`, `>` or `>=`.
 //! - Orders: `hold`, `close to X`, `open to X`, `keep X`, `cast to X` and `leave`, where X is a distance such as `10 km`, `my
 //!   reach` or `their reach + 3 km`.
 //! - After a comma, how to dodge: `weave 30 degrees every 4 s`, `strafe every 4 s`, `jump 0.5 s every 5 s` (a short Leap
@@ -82,12 +82,16 @@ pub enum Reading {
     TheirHull,
     Battery,
     Time,
+    TargetSpeed,
+    Misses,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Than {
     Less,
+    LessOrEqual,
     More,
+    MoreOrEqual,
 }
 
 /// A number, or a distance from the end of a ship's reach. In m, s or a share of 1.
@@ -163,6 +167,10 @@ pub struct Look {
     pub battery: f64,
     pub time_s: f64,
     pub since_hit_s: f64,
+    /// Target speed (m/s), or `f64::NAN` while not yet observed.
+    pub target_speed_mps: f64,
+    /// Consecutive resolved slugs fired at the current target without a hit.
+    pub misses: u32,
     pub ready: bool,
     pub reloading: bool,
     pub can_cast: bool,
@@ -214,10 +222,18 @@ impl Test {
                     Reading::TheirHull => s.their_hull,
                     Reading::Battery => s.battery,
                     Reading::Time => s.time_s,
+                    Reading::TargetSpeed => s.target_speed_mps,
+                    Reading::Misses => f64::from(s.misses),
                 };
+                let bound = limit.of(s);
+                if !value.is_finite() || !bound.is_finite() {
+                    return false;
+                }
                 match than {
-                    Than::Less => value < limit.of(s),
-                    Than::More => value > limit.of(s),
+                    Than::Less => value < bound,
+                    Than::LessOrEqual => value <= bound,
+                    Than::More => value > bound,
+                    Than::MoreOrEqual => value >= bound,
                 }
             }
         };
@@ -337,7 +353,7 @@ fn parse_test(text: &str) -> Result<Test> {
         _ if text.starts_with("hit within ") => Ask::HitWithin(parse_length(&text[11..])?.plus),
         _ => {
             let at = text.find(['<', '>']).with_context(|| {
-                format!("unknown condition {text:?}: use ready, reloading, can cast, safe to cast, hit within 5 s, or compare distance, hull, their hull, battery or time with < or >")
+                format!("unknown condition {text:?}: use ready, reloading, can cast, safe to cast, hit within 5 s, or compare distance, hull, their hull, battery, time, target speed or misses with <, <=, > or >=")
             })?;
             let reading = match text[..at].trim() {
                 "distance" => Reading::Distance,
@@ -345,10 +361,24 @@ fn parse_test(text: &str) -> Result<Test> {
                 "their hull" => Reading::TheirHull,
                 "battery" => Reading::Battery,
                 "time" => Reading::Time,
-                other => bail!("cannot compare {other:?}: use distance, hull, their hull, battery or time"),
+                "target speed" | "their speed" => Reading::TargetSpeed,
+                "misses" | "consecutive misses" => Reading::Misses,
+                other => bail!("cannot compare {other:?}: use distance, hull, their hull, battery, time, target speed or misses"),
             };
-            let than = if text[at..].starts_with('<') { Than::Less } else { Than::More };
-            Ask::Is(reading, than, parse_length(&text[at + 1..])?)
+            let (than, rhs) = if let Some(rest) = text[at..].strip_prefix("<=") {
+                (Than::LessOrEqual, rest)
+            } else if let Some(rest) = text[at..].strip_prefix(">=") {
+                (Than::MoreOrEqual, rest)
+            } else if let Some(rest) = text[at..].strip_prefix('<') {
+                (Than::Less, rest)
+            } else {
+                (Than::More, &text[at + 1..])
+            };
+            let limit = parse_length(rhs)?;
+            if reading != Reading::Distance && limit.from != Base::Zero {
+                bail!("only distance can be compared to reach: {text:?}");
+            }
+            Ask::Is(reading, than, limit)
         }
     };
     Ok(Test { not: false, ask })
@@ -373,10 +403,10 @@ fn parse_number(text: &str) -> Result<f64> {
     let digits = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
     let number: f64 = text[..digits].parse().with_context(|| format!("{text:?} is not a number"))?;
     Ok(match text[digits..].trim() {
-        "km" => number * 1_000.0,
+        "km" | "km/s" | "kps" => number * 1_000.0,
         "%" | "percent" => number / 100.0,
-        "" | "m" | "s" | "seconds" | "degrees" => number,
-        unit => bail!("unknown unit {unit:?}: use km, m, s, degrees or %"),
+        "" | "m" | "m/s" | "mps" | "s" | "seconds" | "degrees" => number,
+        unit => bail!("unknown unit {unit:?}: use km, m, s, m/s, km/s, degrees or %"),
     })
 }
 
@@ -457,7 +487,12 @@ impl fmt::Display for Test {
             Ask::SafeToCast => f.write_str("safe to cast"),
             Ask::HitWithin(seconds) => write!(f, "hit within {seconds} s"),
             Ask::Is(reading, than, limit) => {
-                let than = if than == Than::Less { '<' } else { '>' };
+                let than = match than {
+                    Than::Less => "<",
+                    Than::LessOrEqual => "<=",
+                    Than::More => ">",
+                    Than::MoreOrEqual => ">=",
+                };
                 let percent = (limit.plus * 100.0).round();
                 match reading {
                     Reading::Distance => write!(f, "distance {than} {limit}"),
@@ -465,6 +500,8 @@ impl fmt::Display for Test {
                     Reading::TheirHull => write!(f, "their hull {than} {percent}%"),
                     Reading::Battery => write!(f, "battery {than} {percent}%"),
                     Reading::Time => write!(f, "time {than} {} s", limit.plus),
+                    Reading::TargetSpeed => write!(f, "target speed {than} {} m/s", limit.plus),
+                    Reading::Misses => write!(f, "misses {than} {}", limit.plus),
                 }
             }
         }
@@ -543,7 +580,11 @@ impl Rule {
         for test in &self.when {
             match test.ask {
                 Ask::Is(_, _, limit) if theirs(limit) => bail!("their reach is not known: {self}"),
-                Ask::Is(Reading::Distance | Reading::Hull | Reading::Battery | Reading::Time, ..) => {}
+                Ask::Is(
+                    Reading::Distance | Reading::Hull | Reading::Battery | Reading::Time | Reading::TargetSpeed,
+                    ..,
+                ) => {}
+                Ask::Is(Reading::Misses, ..) if may_leave => {}
                 _ => bail!("the ship cannot tell whether {test}: {self}"),
             }
         }
@@ -593,8 +634,13 @@ mod tests {
             let leaves = line.ends_with(": leave");
             assert_eq!(Strategy::parse_ours_leaving("moves", line).is_ok(), leaves, "{line}");
         }
-        let drill = "when distance < 13 km: leave\nwhen distance > 16 km: close to 16 km\notherwise: hold";
-        assert_eq!(Strategy::parse_ours_leaving("moves", drill).unwrap().rules[0].order.go, Go::Leave);
+        let drill = "when target speed > 500 m/s: leave\nwhen misses >= 2: leave\nwhen distance < 13 km: leave\nwhen distance > 16 km: close to 16 km\notherwise: hold";
+        let parsed = Strategy::parse_ours_leaving("moves", drill).unwrap();
+        assert_eq!(parsed.rules[0].order.go, Go::Leave);
+        assert_eq!(parsed.rules[1].order.go, Go::Leave);
+        assert_eq!(Strategy::parse_ours_leaving("moves", &parsed.to_string()).unwrap(), parsed);
+        assert!(Strategy::parse_ours("moves", "when target speed > 0.5 km/s: open to 30 km\notherwise: hold").is_ok());
+        assert!(Strategy::parse_ours("moves", "when misses >= 2: open to 30 km\notherwise: hold").is_err());
     }
 
     #[test]
@@ -619,16 +665,31 @@ mod tests {
 
     #[test]
     fn the_first_rule_that_holds_gives_the_order() {
-        let s = Strategy::parse("t", "when reloading and distance < their reach + 3 km: open to 60 km\nwhen hull < 40%: leave\notherwise: hold").unwrap();
+        let s = Strategy::parse("t", "when reloading and distance < their reach + 3 km: open to 60 km\nwhen target speed > 500 m/s: leave\nwhen misses >= 2: leave\nwhen hull < 40%: leave\notherwise: hold").unwrap();
         let mut look = Look {
             distance_m: 37_000.0, my_reach_m: 45_000.0, their_reach_m: 35_000.0, hull: 1.0, their_hull: 1.0, battery: 1.0, time_s: 0.0,
-            since_hit_s: 99.0, ready: false, reloading: true, can_cast: false, safe_to_cast: false,
+            since_hit_s: 99.0, target_speed_mps: f64::NAN, misses: 0, ready: false, reloading: true, can_cast: false, safe_to_cast: false,
         };
         assert_eq!(s.rules[s.rule(&look).unwrap()].order.go, Go::Open(Length::metres(60_000.0)));
         look.distance_m = 38_500.0;
+        // Unknown target speed (NaN) never triggers target speed > 500 m/s.
         assert_eq!(s.rules[s.rule(&look).unwrap()].order.go, Go::Hold);
+        look.target_speed_mps = 600.0;
+        assert_eq!(s.rules[s.rule(&look).unwrap()].order.go, Go::Leave);
+        look.target_speed_mps = 100.0;
+        look.misses = 1;
+        assert_eq!(s.rules[s.rule(&look).unwrap()].order.go, Go::Hold);
+        look.misses = 2;
+        assert_eq!(s.rules[s.rule(&look).unwrap()].order.go, Go::Leave);
+        look.misses = 0;
         look.hull = 0.3;
         assert_eq!(s.rules[s.rule(&look).unwrap()].order.go, Go::Leave);
+        // Unknown target speed also does not trigger under `not`.
+        let negated = Strategy::parse("neg", "when not target speed < 100 m/s: leave\notherwise: hold").unwrap();
+        look.target_speed_mps = f64::NAN;
+        assert_eq!(negated.rules[negated.rule(&look).unwrap()].order.go, Go::Hold);
+        look.target_speed_mps = 200.0;
+        assert_eq!(negated.rules[negated.rule(&look).unwrap()].order.go, Go::Leave);
     }
 
     #[test]

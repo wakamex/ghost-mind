@@ -118,7 +118,7 @@ fn decisions<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
 async fn the_lead_meets_a_target_that_goes_round_where_its_circle_takes_it() {
     let course = Course { at_s: 0.0, place: [0.0, 14_000.0, 0.0], velocity: [400.0, 0.0, 0.0], turns: [0.0, 0.0, 0.1] };
     let (at, ship, bearing) = (Instant::now(), [0.0; 3], Default::default());
-    let sight = Sight { at, ship, ship_velocity: [0.0; 3], ship_nose: None, engine_mps: 0.0, target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S, leaping: false, target_leap: None };
+    let sight = Sight { at, ship, ship_velocity: [0.0; 3], ship_nose: None, engine_mps: 0.0, target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S, leaping: false, target_leap: None, recent_speed_mps: None };
     let aim = aim_after(&sight, 8_000.0, 0.05).unwrap();
     let closest_m = (500..40_000)
         .map(|step| f64::from(step) * 1e-4)
@@ -898,6 +898,102 @@ async fn a_drill_whose_moves_say_to_leave_ends_at_the_first_look_at_which_that_h
         // The daemon gets the ship away from the target that the progress names.
         assert_eq!(progress.value()["breaks_off_from"], "npc-1", "{moves}");
         assert!(game.assisted && (game.pitch, game.yaw) == (0.0, 0.0) && !game.leaping(), "{moves}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_breaks_off_on_target_speed_or_consecutive_misses_in_moves() {
+    // 1. Target speed > 500 m/s: a sitting target stays and gets shot; a fast or fast-weaving target breaks off immediately.
+    let speed_moves = json!(["when target speed > 500 m/s: leave", "otherwise: hold"]);
+    {
+        let mut sitting = by_rules(range(&[[0.0, 0.0, 20_000.0]]));
+        sitting.order_s = 0.005;
+        let (out, shots, log) =
+            drill_and_log(&mut sitting, json!({"max_shots": 2, "max_range_m": 42_000.0, "moves": &speed_moves}), RunOptions::default())
+                .await;
+        let out = out.unwrap();
+        assert_eq!(out["shots_fired"], 2, "sitting target must be shot: {out}");
+        assert!(decisions(&log, "drill_break_off").is_empty(), "sitting target must not break off: {log:?}");
+        assert_eq!(shots.len(), 2);
+    }
+    for (case, velocity, swing) in [
+        ("leaping", [900.0, 0.0, 0.0], [0.0; 3]),
+        ("fast_weave", [0.0; 3], [1_200.0, 0.0, 0.0]),
+    ] {
+        let mut game = by_rules(range(&[[0.0, 0.0, 20_000.0]]));
+        game.order_s = 0.005;
+        game.npcs[0].velocity = velocity;
+        game.npcs[0].swing = swing;
+        let options = RunOptions::default();
+        let progress = Arc::clone(&options.progress);
+        let (out, _, log) =
+            drill_and_log(&mut game, json!({"max_shots": 10, "max_range_m": 42_000.0, "moves": &speed_moves}), options).await;
+        let out = out.unwrap();
+        let ended = out["ended"].as_str().unwrap_or("");
+        assert_eq!(
+            ended,
+            format!("{BROKE_OFF} from npc-1 by its moves: when target speed > 500 m/s: leave"),
+            "{case}: {out}"
+        );
+        let broke = decisions(&log, "drill_break_off");
+        assert_eq!(broke.len(), 1, "{case}: {broke:?}");
+        assert_eq!(progress.value()["breaks_off_from"], "npc-1", "{case}");
+    }
+
+    // 2. Consecutive misses >= 2: at 14 km (flight + miss-grace < 4 s reload), a target whose weave makes slugs miss
+    // breaks off right after the 2nd resolved miss without firing a 3rd slug, and logs drill_break_off with breaks_off_from set.
+    let miss_moves = json!(["when misses >= 2: leave", "otherwise: hold"]);
+    {
+        let mut game = by_rules(range(&[[0.0, 0.0, 14_000.0]]));
+        game.order_s = 0.005;
+        game.npcs[0].hull = 5_000.0;
+        game.npcs[0].swing = [300.0, 0.0, 0.0];
+        let options = RunOptions::default();
+        let progress = Arc::clone(&options.progress);
+        let (out, _, log) =
+            drill_and_log(&mut game, json!({"max_shots": 10, "max_range_m": 42_000.0, "moves": &miss_moves}), options).await;
+        let out = out.unwrap();
+        let ended = out["ended"].as_str().unwrap_or("");
+        assert_eq!(
+            ended,
+            format!("{BROKE_OFF} from npc-1 by its moves: when misses >= 2: leave"),
+            "expected break-off after 2 consecutive misses: {out}"
+        );
+        assert_eq!(out["misses"], 2, "must break off right after 2nd miss: {out}");
+        assert_eq!(out["shots_fired"], 2, "must not fire a 3rd slug after 2nd miss resolves: {out}");
+        assert_eq!(progress.value()["breaks_off_from"], "npc-1");
+        assert_eq!(decisions(&log, "drill_break_off").len(), 1);
+    }
+
+    // 3. A hit resets the consecutive-miss streak in Helm/Eyes (1 miss -> hit -> 1 miss does not trigger >= 2).
+    {
+        let strat = helm::drill_strategy(&["when misses >= 2: leave".to_owned(), "otherwise: hold".to_owned()]).unwrap();
+        let flyer = ghost_world::flight::Flyer {
+            leap_mps: 7_000.0,
+            engine_mps: 78.0,
+            tau_s: 4.6,
+            drag_aside: 1.5,
+            turns_rad_s: 1.6,
+            turn_lag_s: 2.3,
+        };
+        let mut h = helm::Helm::new(strat, 45_000.0, json!(99), flyer);
+        let look = helm::Look {
+            asked: Instant::now(),
+            ship_ball_id: Some("self-1".to_owned()),
+            ship: [0.0; 3],
+            velocity: [0.0; 3],
+            nose: [1.0, 0.0, 0.0],
+            to_target: [20_000.0, 0.0, 0.0],
+            friends: Vec::new(),
+            shows_leap: false,
+            assisted: false,
+        };
+        h.steer(&json!("npc-1"), &look, 5.0, None);
+        assert!(h.check_leave_now(&json!("npc-1"), Some(0.0), 1).is_none());
+        assert!(h.check_leave_now(&json!("npc-1"), Some(0.0), 0).is_none());
+        assert!(h.check_leave_now(&json!("npc-1"), Some(0.0), 1).is_none());
+        let left = h.check_leave_now(&json!("npc-1"), Some(0.0), 2).expect("2 consecutive misses must leave");
+        assert_eq!(left.0, "when misses >= 2: leave");
     }
 }
 
@@ -2064,7 +2160,7 @@ async fn a_drill_that_alternates_its_launch_time_fires_only_where_its_slug_would
         let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
         let (at, bearing, coast_tau_s) = (Instant::now(), Default::default(), COAST_TAU_S);
         let course = Some(Course { at_s: 0.0, place: target, velocity: [0.0; 3], turns: [0.0; 3] });
-        let sight = Sight { at, ship, ship_velocity, ship_nose: Some(game.nose), engine_mps: 0.0, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s, leaping: false, target_leap: None };
+        let sight = Sight { at, ship, ship_velocity, ship_nose: Some(game.nose), engine_mps: 0.0, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s, leaping: false, target_leap: None, recent_speed_mps: None };
         let way = way_after(&sight, aim_after(&sight, 8_000.0, 0.05).unwrap().to, 8_000.0, 1.5);
         let out = add(way.from, scale(normalize(way.velocity).unwrap(), 8_000.0));
         game.players[0].1 = if game.time_s < 8.0 { out } else { add(SHIP, [0.0, -40_000.0, 0.0]) };
@@ -3157,6 +3253,7 @@ async fn aim_after_converges_accurately_on_fast_turning_target_at_long_range() {
         coast_tau_s: 4.6,
         leaping: false,
         target_leap: None,
+        recent_speed_mps: None,
     };
     for delay_s in [0.0, LAUNCH_S, 0.075, 0.5] {
         let aim = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, delay_s).expect("converged intercept");
@@ -3356,6 +3453,7 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         shots: 0,
         hits: 0,
         misses: 0,
+        miss_streak: None,
         kills: 0,
         killed: Vec::new(),
         last_hits: Vec::new(),
@@ -3397,6 +3495,7 @@ async fn judge_skips_list_ships_on_miss_and_explicit_kill_and_calls_it_on_unrepo
             coast_tau_s: COAST_TAU_S,
             leaping: false,
             target_leap: None,
+            recent_speed_mps: None,
         },
         aim: [0.0, 1.0, 0.0],
         flight_s: 1.75,
@@ -3509,6 +3608,7 @@ async fn coasted_matches_flyer_asymmetric_drag_and_smooth_sublight_cruise() {
         coast_tau_s: flyer.tau_s,
         leaping: false,
         target_leap: None,
+        recent_speed_mps: None,
     };
 
     // 1. Pure sideways post-Leap coast at 1,200 m/s across the nose over 0.25 s.
@@ -3673,6 +3773,7 @@ async fn check_aim_and_line_rejects_unreachable_and_blocked_shots_and_pick_look_
         coast_tau_s: COAST_TAU_S,
         leaping: false,
         target_leap: None,
+        recent_speed_mps: None,
     };
     let err = check_aim_and_line(&far_sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S, &options).err().unwrap();
     assert!(err.contains("beyond the reach"), "{err}");
