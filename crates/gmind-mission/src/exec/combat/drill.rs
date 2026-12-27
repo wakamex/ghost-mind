@@ -1238,7 +1238,7 @@ pub async fn execute_kite_drill(
             && drill.held_for_shield.is_none()
             && !params.unarmed
             && ctx.limits.max_death_chance < 1.0
-            && ctx.options.overlay.when_attacked == crate::duel::WhenAttacked::Leave
+            && ctx.options.when_attacked() == crate::duel::WhenAttacked::Leave
             && let Some(ref ship_id) = drill.pilot_ship
         {
             let alive = match client.call("list_ships", json!({})).await {

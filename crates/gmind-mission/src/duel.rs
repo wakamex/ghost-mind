@@ -177,9 +177,10 @@ impl LensDistribution {
     }
 }
 
-/// What the ship does when a player locks or hits it, as `when_attacked` in `overlay.toml` says. It fires only at a
-/// player whom the game has named in a hit on it, or with `Fight` also at a stranger who locks it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What the ship does when a player locks or hits it, as `when_attacked` in `overlay.toml` (or on a
+/// mission while it flies) says. It fires only at a player whom the game has named in a hit on it,
+/// or with `Fight` also at a stranger who locks it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum WhenAttacked {
     /// It gets away.
@@ -191,6 +192,25 @@ pub enum WhenAttacked {
     /// It fights back whatever the odds, until its gun cannot fire. Where leaving would be safer, that costs the
     /// difference between the two.
     Fight,
+}
+
+impl WhenAttacked {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Leave => "leave",
+            Self::Defend => "defend",
+            Self::Fight => "fight",
+        }
+    }
+
+    pub fn parse_label(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "leave" => Ok(Self::Leave),
+            "defend" => Ok(Self::Defend),
+            "fight" => Ok(Self::Fight),
+            other => bail!("unknown when_attacked \"{other}\"; expected leave, defend, or fight"),
+        }
+    }
 }
 
 /// Likelihood parameters and population prior for Bayesian in-fight Cutting Laser lens updates.

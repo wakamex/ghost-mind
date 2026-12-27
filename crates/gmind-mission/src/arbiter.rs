@@ -466,6 +466,14 @@ pub struct ActiveGoal {
     /// `GuardedClient` boundary while the mission executes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_scopes: Vec<String>,
+    /// Mission-scoped `when_attacked` override active only while this mission flies (never persisted
+    /// to `daemon_state.json`, so restarts never carry stale fight settings).
+    #[serde(skip)]
+    pub when_attacked: Option<WhenAttacked>,
+    /// Mission-scoped `max_death_chance` override active only while this mission flies (never
+    /// persisted to `daemon_state.json`, so restarts never carry stale risk limits).
+    #[serde(skip)]
+    pub max_death_chance: Option<f64>,
     pub goal: GoalKind,
 }
 
@@ -1077,7 +1085,7 @@ impl EscapeMode {
             );
             let thermal_safe_for_duel =
                 world.ws.internal_k < world.snap.overheat_at_k - 60.0 && !strain_contact;
-            let fights_back = options.overlay.when_attacked != WhenAttacked::Leave;
+            let fights_back = options.when_attacked() != WhenAttacked::Leave;
             let has_never = options.overlay.never_attack.as_ref().is_some_and(|ids| !ids.is_empty());
             let blocked_target = |ball_id: &str| {
                 let mut ships = world.snap.all_players.iter().chain(&world.snap.aggressors);
@@ -1670,6 +1678,8 @@ pub fn mission_to_active_goal(
         requires: Requirements::default(),
         parked_ok,
         allowed_scopes: Vec::new(),
+        when_attacked: None,
+        max_death_chance: None,
         goal,
     })
 }
@@ -1677,7 +1687,9 @@ pub fn mission_to_active_goal(
 /// The goal of a mission that a stack lists.
 pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal> {
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps)?;
+    let has_fight_opts = sm.mission.when_attacked.is_some() || sm.mission.max_death_chance.is_some();
     Some(ActiveGoal {
+        background: goal.background && !has_fight_opts,
         requires: sm.mission.requires.clone(),
         allowed_scopes: sm
             .mission
@@ -1685,6 +1697,8 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
             .as_ref()
             .map(|a| a.scopes.clone())
             .unwrap_or_default(),
+        when_attacked: sm.mission.when_attacked,
+        max_death_chance: sm.mission.max_death_chance,
         ..goal
     })
 }
@@ -2219,6 +2233,11 @@ impl StackWatch {
                 state.completed_missions.insert(key);
             } else if let Some(goal) = state.goals.iter_mut().find(|goal| goal.id == sm.id) {
                 goal.priority = goal_priority(sm.priority);
+                goal.when_attacked = sm.mission.when_attacked;
+                goal.max_death_chance = sm.mission.max_death_chance;
+                if goal.when_attacked.is_some() || goal.max_death_chance.is_some() {
+                    goal.background = false;
+                }
             } else {
                 state.goals.extend(stacked_goal(&sm, sha));
                 note("added", &sm.id, Some(sm.priority), format!("{} step(s)", sm.mission.steps.len()));
@@ -2230,36 +2249,52 @@ impl StackWatch {
         }
         changes
     }
-    /// Inspects the highest-priority pending first step from an un-loaded stack file without
-    /// altering `state.goals`.
-    fn peek_first_step(
-        &self,
-        state: &ArbiterState,
-        solar_system_id: u64,
-        options: &RunOptions,
-    ) -> Option<Step> {
+    /// Computes the effective goal list if `stack.toml` has changed since the last `reload()`
+    /// without mutating `state.goals`. Returns `None` when `stack.toml` is unchanged or absent.
+    pub(crate) fn peek_goals(&self, state: &ArbiterState, options: &RunOptions) -> Option<Vec<ActiveGoal>> {
         let path = self.path.as_ref()?;
         let raw = std::fs::read_to_string(path).ok()?;
         if self.taken_up.as_ref() == Some(&raw) {
             return None;
         }
         let loaded = load_stacked_missions_from_file(path).ok()?;
+        let listed: HashMap<String, String> = loaded
+            .iter()
+            .filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?)))
+            .collect();
         let vet = self.vet.unwrap_or(|sm, _| sm.mission.check_allow());
+        let refused: HashSet<String> = loaded
+            .iter()
+            .filter(|sm| vet(sm, options).is_err())
+            .map(|sm| sm.id.clone())
+            .collect();
         let mut goals = state.goals.clone();
+        goals.retain(|goal| {
+            if goal.id == "bingo-home" {
+                return true;
+            }
+            let sha = listed.get(&goal.id);
+            sha.is_some() && sha == goal.mission_sha256.as_ref() && !refused.contains(&goal.id)
+        });
         for sm in loaded {
-            let Ok(sha) = mission_sha256(&sm.mission) else { continue };
+            let Some(sha) = listed.get(&sm.id) else { continue };
             let key = format!("{}:{sha}", sm.id);
-            if state.completed_missions.contains(&key) || vet(&sm, options).is_err() {
+            if state.completed_missions.contains(&key) || refused.contains(&sm.id) {
                 continue;
             }
             if let Some(goal) = goals.iter_mut().find(|goal| goal.id == sm.id) {
                 goal.priority = goal_priority(sm.priority);
+                goal.when_attacked = sm.mission.when_attacked;
+                goal.max_death_chance = sm.mission.max_death_chance;
+                if goal.when_attacked.is_some() || goal.max_death_chance.is_some() {
+                    goal.background = false;
+                }
             } else {
-                goals.extend(stacked_goal(&sm, &sha));
+                goals.extend(stacked_goal(&sm, sha));
             }
         }
         goals.sort_by_key(|goal| goal.priority);
-        first_step(&goals, solar_system_id).cloned()
+        Some(goals)
     }
 
     /// The pilot target of the highest-priority mission waiting in the stack file when the file has not yet been taken up
@@ -2271,20 +2306,8 @@ impl StackWatch {
         solar_system_id: u64,
         options: &RunOptions,
     ) -> Option<(u64, bool)> {
-        self.peek_first_step(state, solar_system_id, options)
-            .and_then(|step| pilot_target_for(&step, options))
-    }
-
-    /// Optional `group_fire` death-chance limit of the highest-priority mission waiting in the
-    /// stack file before it is taken up into `state.goals`.
-    pub(crate) fn peek_max_death_chance(
-        &self,
-        state: &ArbiterState,
-        solar_system_id: u64,
-        options: &RunOptions,
-    ) -> Option<f64> {
-        self.peek_first_step(state, solar_system_id, options)
-            .and_then(|step| step.max_death_chance())
+        let goals = self.peek_goals(state, options)?;
+        first_step(&goals, solar_system_id).and_then(|step| pilot_target_for(step, options))
     }
 }
 
@@ -2603,6 +2626,8 @@ pub(crate) mod tests {
             requires: Requirements::default(),
             parked_ok: BTreeMap::from([(0, 12)]),
             allowed_scopes: Vec::new(),
+            when_attacked: None,
+            max_death_chance: None,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

@@ -1118,13 +1118,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .peek_pilot_target(&self.state, system, &self.options)
                 .or_else(|| first_step(&self.state.goals, system).and_then(|step| pilot_target_for(step, &self.options)));
         }
-        if !self.escape.active
-            && let Some(limit) = self
-                .stack
-                .peek_max_death_chance(&self.state, system, &self.options)
-                .or_else(|| first_step(&self.state.goals, system).and_then(Step::max_death_chance))
-        {
-            limits.max_death_chance = limit;
+        if !is_left {
+            let eff_when_attacked = self.active_when_attacked(system);
+            if (!self.escape.active || eff_when_attacked != WhenAttacked::Leave)
+                && let Some(limit) = self.active_max_death_chance_override(system)
+            {
+                limits.max_death_chance = limit;
+            }
         }
         limits.breaks_off_from = self.state.breaks_off_from.clone();
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
@@ -1608,8 +1608,53 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    /// Effective `when_attacked` rule for this tick: active foreground mission override when present
+    /// (and not broken off to flee or under an emergency park hold), else `overlay.when_attacked`.
+    fn active_when_attacked_override(&self, solar_system_id: u64) -> Option<WhenAttacked> {
+        if self.state.breaks_off_from.is_some() || self.is_asked(park_requested).is_some() {
+            return None;
+        }
+        match self.stack.peek_goals(&self.state, &self.options) {
+            Some(goals) => want_ship(&goals, solar_system_id).next().and_then(|g| g.when_attacked),
+            None => want_ship(&self.state.goals, solar_system_id).next().and_then(|g| g.when_attacked),
+        }
+    }
+
+    fn active_when_attacked(&self, solar_system_id: u64) -> WhenAttacked {
+        self.active_when_attacked_override(solar_system_id)
+            .unwrap_or(self.options.overlay.when_attacked)
+    }
+
+    /// Effective `max_death_chance` override for this tick: active step override if set, else
+    /// active foreground mission override (`None` = use `overlay` / compiled default).
+    fn active_max_death_chance_override(&self, solar_system_id: u64) -> Option<f64> {
+        if self.state.breaks_off_from.is_some() || self.is_asked(park_requested).is_some() {
+            return None;
+        }
+        let from_goals = |goals: &[ActiveGoal]| {
+            let first = want_ship(goals, solar_system_id).next()?;
+            first_step(std::slice::from_ref(first), solar_system_id)
+                .and_then(Step::max_death_chance)
+                .or(first.max_death_chance)
+        };
+        match self.stack.peek_goals(&self.state, &self.options) {
+            Some(goals) => from_goals(&goals),
+            None => from_goals(&self.state.goals),
+        }
+    }
+
+    /// Clone of `self.options` with the active foreground mission's temporary fight settings applied.
+    fn effective_options(&self, solar_system_id: u64) -> RunOptions {
+        let mut options = self.options.clone();
+        options.when_attacked_override = self.active_when_attacked_override(solar_system_id);
+        if let Some(limit) = self.active_max_death_chance_override(solar_system_id) {
+            options.limits.max_death_chance = limit;
+        }
+        options
+    }
+
     fn assess_duel(&mut self, snap: &SafetySnapshot, ws: &WorldState) -> Option<DuelAssessment> {
-        let rule = self.options.overlay.when_attacked;
+        let rule = self.active_when_attacked(snap.solar_system_id);
         if rule == WhenAttacked::Leave || !snap.stronger.is_empty() {
             return None;
         }
@@ -1682,7 +1727,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.options.log_decision("heat_guard", json!({"action": action, "reason": reason}));
             }
         }
-        let options = self.options.clone();
+        let options = self.effective_options(world.snap.solar_system_id);
 
         // An escape begins by calling off a plotted cast.
         if self.escape.is_needed(world, tick.base_hull, &options.limits) {
@@ -2120,7 +2165,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         let rests = snap.speed < CRAFT_PARKED_SPEED_MPS && !self.escape.active && snap.aggressors.is_empty();
         let duty = Duty { rests, drills, no_gun_on, skip_pilot };
-        let Some(switch) = gun_switch(self.client, snap, &self.options, Some(duty)).await else { return };
+        let gun_options = self.effective_options(snap.solar_system_id);
+        let Some(switch) = gun_switch(self.client, snap, &gun_options, Some(duty)).await else { return };
         let command = ShipCommand::SwitchGun { module_ids: switch.module_ids, online: switch.online };
         // Of the safety, since an escape keeps every other order off the gun, and the ship has to be able to fight
         // back where it would leave otherwise.
@@ -2502,6 +2548,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.allowed_scopes = goal.map(|goal| goal.allowed_scopes.clone()).unwrap_or_default();
+        if win.priority == 0 {
+            options.when_attacked_override = self.active_when_attacked_override(tick.world.snap.solar_system_id);
+            if (!self.escape.active || options.when_attacked() != WhenAttacked::Leave)
+                && let Some(limit) = self.active_max_death_chance_override(tick.world.snap.solar_system_id)
+            {
+                options.limits.max_death_chance = limit;
+            }
+        } else if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
+            options.when_attacked_override = goal.and_then(|goal| goal.when_attacked);
+            if let Some(limit) = goal.and_then(|goal| goal.max_death_chance) {
+                options.limits.max_death_chance = limit;
+            }
+        }
         options.limits.flees_locks =
             self.escape.active || win.priority == 0 || goal.is_some_and(|goal| flees_locks(&goal.goal));
         options.limits.stands_raiders =

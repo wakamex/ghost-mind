@@ -2,8 +2,10 @@
 //! strict ASCII plain-text `.gmind` missions with top-of-file permission blocks, bounded
 //! parameters, requirements, canonical formatting, SHA-256 hashing, and plain-English explanation.
 
+use crate::duel::WhenAttacked;
 use crate::exec::dock::Keep;
 use crate::exec::jump::most_casts;
+use crate::group_fire::{MAX_DEATH_CHANCE, MAX_ORDER_DEATH_CHANCE};
 use crate::lint::{Diagnostic, Severity};
 use crate::overlay::LocalOverlay;
 use crate::step::{
@@ -217,6 +219,16 @@ pub struct Mission {
     pub params: BTreeMap<String, ParamSpec>,
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
+    /// Optional fight-back policy (`"leave"`, `"defend"`, or `"fight"`) that applies only while
+    /// this mission (or its steps) flies, overriding `overlay.toml`, and ends automatically with
+    /// the mission (including on failure or restart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_attacked: Option<WhenAttacked>,
+    /// Optional `group_fire` death-chance limit (`0.0..=1.0`) that applies only while this mission
+    /// (or its steps) flies, overriding `overlay.toml`, and ends automatically with the mission
+    /// (including on failure or restart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_death_chance: Option<f64>,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -232,8 +244,28 @@ impl Mission {
             allow: Some(PermissionBlock::of(&steps)),
             params: BTreeMap::new(),
             requires: Requirements::default(),
+            when_attacked: None,
+            max_death_chance: None,
             steps,
         }
+    }
+
+    /// Special rights required by this mission when shared via comms: the union of step rights,
+    /// plus `Fire` and `AttackPlayer` whenever mission-level fight settings widen combat posture
+    /// (`when_attacked != Leave` or `max_death_chance > MAX_DEATH_CHANCE`).
+    pub fn needed_rights(&self) -> Vec<Right> {
+        let mut rights = Right::needed_by(&self.steps);
+        let widens_fight = self.when_attacked.is_some_and(|w| w != WhenAttacked::Leave)
+            || self.max_death_chance.is_some_and(|v| v > MAX_DEATH_CHANCE);
+        if widens_fight {
+            for extra in [Right::Fire, Right::AttackPlayer] {
+                if !rights.contains(&extra) {
+                    rights.push(extra);
+                }
+            }
+            rights.sort_by_key(|r| Right::ALL.iter().position(|a| a == r).unwrap_or(usize::MAX));
+        }
+        rights
     }
 
     /// Refuses a mission whose steps need more than it declares, or that declares nothing.
@@ -301,6 +333,8 @@ pub fn parse_mission_with_params(
             allow: None,
             params: BTreeMap::new(),
             requires: Requirements::default(),
+            when_attacked: None,
+            max_death_chance: None,
             steps,
         });
     }
@@ -320,6 +354,10 @@ pub fn parse_mission_with_params(
             params: BTreeMap<String, ParamSpec>,
             #[serde(default)]
             requires: Requirements,
+            #[serde(default)]
+            when_attacked: Option<WhenAttacked>,
+            #[serde(default)]
+            max_death_chance: Option<f64>,
             steps: Vec<Value>,
         }
 
@@ -327,6 +365,14 @@ pub fn parse_mission_with_params(
             serde_json::from_str(input).context("parsing format: 1 JSON mission")?;
         if raw.format != 1 {
             bail!("unsupported mission format {}; expected 1", raw.format);
+        }
+        if let Some(limit) = raw.max_death_chance
+            && (!limit.is_finite() || !(0.0..=MAX_ORDER_DEATH_CHANCE).contains(&limit))
+        {
+            bail!(
+                "mission max_death_chance must be between 0.0 and {}, got {limit}",
+                MAX_ORDER_DEATH_CHANCE
+            );
         }
         validate_param_overrides(&raw.params, param_overrides)?;
         if !raw.params.is_empty() {
@@ -343,6 +389,8 @@ pub fn parse_mission_with_params(
             allow: raw.allow,
             params: raw.params,
             requires: raw.requires,
+            when_attacked: raw.when_attacked,
+            max_death_chance: raw.max_death_chance,
             steps,
         });
     }
@@ -459,6 +507,8 @@ fn parse_plain_text_mission(
     let mut saw_allow = false;
     let mut params: BTreeMap<String, ParamSpec> = BTreeMap::new();
     let mut requires = Requirements::default();
+    let mut when_attacked: Option<WhenAttacked> = None;
+    let mut max_death_chance: Option<f64> = None;
     let mut body_lines: Vec<(usize, String)> = Vec::new();
     let mut in_body = false;
 
@@ -483,6 +533,8 @@ fn parse_plain_text_mission(
                 &mut saw_allow,
                 &mut params,
                 &mut requires,
+                &mut when_attacked,
+                &mut max_death_chance,
             )?;
         } else {
             in_body = true;
@@ -509,6 +561,8 @@ fn parse_plain_text_mission(
         allow: if saw_allow { Some(allow) } else { None },
         params,
         requires,
+        when_attacked,
+        max_death_chance,
         steps,
     })
 }
@@ -517,7 +571,14 @@ fn is_header_directive(line: &str) -> bool {
     let first = line.split_whitespace().next().unwrap_or("");
     matches!(
         first,
-        "mission" | "description" | "format" | "allow" | "require" | "param"
+        "mission"
+            | "description"
+            | "format"
+            | "allow"
+            | "require"
+            | "param"
+            | "when_attacked"
+            | "max_death_chance"
     )
 }
 
@@ -532,6 +593,8 @@ fn parse_header_line(
     saw_allow: &mut bool,
     params: &mut BTreeMap<String, ParamSpec>,
     requires: &mut Requirements,
+    when_attacked: &mut Option<WhenAttacked>,
+    max_death_chance: &mut Option<f64>,
 ) -> Result<()> {
     let tokens = tokenize(line).with_context(|| format!("line {line_no}"))?;
     match tokens.first().map(String::as_str) {
@@ -615,6 +678,30 @@ fn parse_header_line(
         }
         Some("param") => {
             parse_param_directive(line, line_no, params)?;
+        }
+        Some("when_attacked") => {
+            if tokens.len() != 2 {
+                bail!("line {line_no}: expected `when_attacked leave|defend|fight`");
+            }
+            *when_attacked = Some(
+                WhenAttacked::parse_label(&tokens[1])
+                    .with_context(|| format!("line {line_no}"))?,
+            );
+        }
+        Some("max_death_chance") => {
+            if tokens.len() != 2 {
+                bail!("line {line_no}: expected `max_death_chance <0.0..=1.0>`");
+            }
+            let limit: f64 = tokens[1]
+                .parse()
+                .with_context(|| format!("line {line_no}: invalid max_death_chance"))?;
+            if !limit.is_finite() || !(0.0..=MAX_ORDER_DEATH_CHANCE).contains(&limit) {
+                bail!(
+                    "line {line_no}: mission max_death_chance must be between 0.0 and {}, got {limit}",
+                    MAX_ORDER_DEATH_CHANCE
+                );
+            }
+            *max_death_chance = Some(limit);
         }
         other => bail!("line {line_no}: unknown header directive {other:?}"),
     }
@@ -1806,6 +1893,12 @@ pub fn format_mission_text(mission: &Mission) -> Result<String> {
     if let Some(f) = mission.requires.min_fuel {
         lines.push(format!("require fuel >= {f}"));
     }
+    if let Some(rule) = mission.when_attacked {
+        lines.push(format!("when_attacked {}", rule.as_str()));
+    }
+    if let Some(limit) = mission.max_death_chance {
+        lines.push(format!("max_death_chance {limit}"));
+    }
     for (pname, spec) in &mission.params {
         let mut p = format!("param {pname}: {}", spec.kind.as_str());
         if let Some(ref def) = spec.default {
@@ -2518,6 +2611,16 @@ pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<Stri
             reqs.push(format!("fuel >= {f:.0}"));
         }
         out.push(format!("Requires: {}", reqs.join(", ")));
+    }
+    if mission.when_attacked.is_some() || mission.max_death_chance.is_some() {
+        let mut fight_opts = Vec::new();
+        if let Some(rule) = mission.when_attacked {
+            fight_opts.push(format!("when_attacked={}", rule.as_str()));
+        }
+        if let Some(limit) = mission.max_death_chance {
+            fight_opts.push(format!("max_death_chance={limit}"));
+        }
+        out.push(format!("Fight settings (while flying): {}", fight_opts.join(", ")));
     }
     out.push(format!("Effects: {}", effects(&mission.steps, overlay.fuel.effective_per_cast_kg())));
     out.push("Steps:".into());
@@ -3387,5 +3490,66 @@ kite_drill pilot=$pilot max_shots=6
             &stacked[0].mission.steps[0].step,
             Step::KiteDrill { pilot: Some(42001), max_shots: Some(6), .. }
         ));
+    }
+
+    #[test]
+    fn mission_fight_settings_parse_format_explain_validate_and_require_attack_rights() {
+        let plain = "\
+mission \"Hunt\"
+format 1
+allow scopes observe, nav
+allow actions wait
+when_attacked fight
+max_death_chance 1.0
+---
+wait 5
+";
+        let m = parse_mission_doc_str(plain).unwrap();
+        assert_eq!(m.when_attacked, Some(WhenAttacked::Fight));
+        assert_eq!(m.max_death_chance, Some(1.0));
+        let formatted = format_mission_text(&m).unwrap();
+        assert!(formatted.contains("when_attacked fight\n"), "{formatted}");
+        assert!(formatted.contains("max_death_chance 1\n"), "{formatted}");
+        let roundtrip = parse_mission_doc_str(&formatted).unwrap();
+        assert_eq!(roundtrip.when_attacked, Some(WhenAttacked::Fight));
+        assert_eq!(roundtrip.max_death_chance, Some(1.0));
+
+        let explained = explain_mission(&m, &LocalOverlay::default()).unwrap();
+        assert!(explained.contains("when_attacked=fight"), "{explained}");
+        assert!(explained.contains("max_death_chance=1"), "{explained}");
+
+        // Widening combat posture requires Fire + AttackPlayer when shared.
+        assert_eq!(m.needed_rights(), vec![Right::Fire, Right::AttackPlayer]);
+
+        // JSON format: 1 parsing + tighter/leave settings do not require AttackPlayer.
+        let json_leave = serde_json::json!({
+            "format": 1,
+            "name": "Safe Transit",
+            "allow": { "scopes": ["observe"], "actions": ["wait"] },
+            "when_attacked": "leave",
+            "max_death_chance": 0.05,
+            "steps": [{ "do": "wait", "seconds": 2 }]
+        })
+        .to_string();
+        let safe = parse_mission_doc_str(&json_leave).unwrap();
+        assert_eq!(safe.when_attacked, Some(WhenAttacked::Leave));
+        assert_eq!(safe.max_death_chance, Some(0.05));
+        assert!(safe.needed_rights().is_empty());
+
+        // Out-of-range max_death_chance is rejected in both JSON and plain text.
+        let bad_json = serde_json::json!({
+            "format": 1,
+            "allow": { "scopes": ["observe"], "actions": ["wait"] },
+            "max_death_chance": 1.2,
+            "steps": [{ "do": "wait", "seconds": 1 }]
+        })
+        .to_string();
+        assert!(parse_mission_doc_str(&bad_json).unwrap_err().to_string().contains("max_death_chance"));
+        assert!(
+            parse_mission_doc_str("format 1\nmax_death_chance 1.5\n---\nwait 1\n")
+                .unwrap_err()
+                .to_string()
+                .contains("max_death_chance")
+        );
     }
 }

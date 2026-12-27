@@ -152,6 +152,10 @@ pub struct StackedMissionSummary {
     pub allowed_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_attacked: Option<crate::duel::WhenAttacked>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_death_chance: Option<f64>,
     pub step_count: usize,
 }
 
@@ -541,6 +545,8 @@ pub(crate) fn merge_mission_stack(
                 .map(|allow| allow.scopes.clone())
                 .unwrap_or_default(),
             requires: sm.mission.requires.clone(),
+            when_attacked: sm.mission.when_attacked,
+            max_death_chance: sm.mission.max_death_chance,
             step_count: sm.mission.steps.len(),
         });
     }

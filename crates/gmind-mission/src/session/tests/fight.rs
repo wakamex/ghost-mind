@@ -738,3 +738,105 @@ async fn the_daemon_leaves_a_gun_that_reaches_it_from_beyond_25_km() {
     assert!(left > 40_000.0, "stopped {left:.0} m from it: {:?}", named(&log, "contact"));
     assert_eq!(game.engaged.len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn mission_fight_settings_apply_while_flying_and_revert_on_end_failure_and_restart() {
+    // 1. Active hunt mission overrides overlay `when_attacked = "leave"` and default `max_death_chance` (0.10):
+    //    even with a high-danger bystander ("Gunner" at 28 km) and Raider attacking during a `wait` step,
+    //    the ship stays and fights back instead of leaving.
+    const KNOWN: &str = r#"{
+        "pilots": {"Gunner": {"Long Gun": 2}},
+        "weapons": {"Long Gun": {"range_m": 40000, "damage_by_s": [600, 600, 1200]}}
+    }"#;
+    let dir = temp_dir("mission_fight_active");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "when_attacked = \"leave\"\n").unwrap();
+    std::fs::write(dir.join(crate::overlay::WEAPONS_FILE), KNOWN).unwrap();
+    let hunt_json = json!({
+        "format": 1,
+        "name": "Hunt With Overrides",
+        "when_attacked": "fight",
+        "max_death_chance": 1.0,
+        "allow": {"scopes": ["observe"], "actions": ["wait"]},
+        "steps": [{"do": "wait", "seconds": 30}]
+    })
+    .to_string();
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.players.push(("Gunner", [500_000.0, 28_000.0, 0.0], [0.0; 3]));
+    game.later = vec![(2.0, RAIDER_HITS)];
+    let (_, log) = watch_game_with(&mut game, "hunt_on", 20, Some(&hunt_json), Some(overlay_path.clone())).await;
+    assert!(
+        !game.gun.as_ref().unwrap().shots.is_empty(),
+        "mission when_attacked=fight + max_death_chance=1.0 must fight back despite overlay=leave and Gunner: {:?}",
+        named(&log, "duel_gate")
+    );
+    assert!(norm(sub(game.position, game.players[0].1)) < 25_000.0, "must hold station while hunt flies");
+
+    // 2. Once the mission ends (short 1 s wait completes at t=1 s), Raider hits at t=5 s -> ship is back
+    //    on overlay `when_attacked = "leave"` and leaves without firing a shot.
+    let short_json = json!({
+        "format": 1,
+        "name": "Short Hunt",
+        "when_attacked": "fight",
+        "max_death_chance": 1.0,
+        "allow": {"scopes": ["observe"], "actions": ["wait"]},
+        "steps": [{"do": "wait", "seconds": 1}]
+    })
+    .to_string();
+    let mut game_after = attacked("fire_weapon", [0.0; 3]);
+    game_after.later = vec![(5.0, RAIDER_HITS)];
+    let (_, log_after) = watch_game_with(&mut game_after, "hunt_done", 25, Some(&short_json), Some(overlay_path.clone())).await;
+    assert!(
+        game_after.gun.as_ref().unwrap().shots.is_empty(),
+        "after mission completes, overlay when_attacked=leave must apply: {:?}",
+        named(&log_after, "duel_gate")
+    );
+    assert!(
+        norm(sub(game_after.position, game_after.players[0].1)) > 25_000.0,
+        "after mission completes, ship must leave when hit"
+    );
+
+    // 3. On fatal failure (unmet requirement / fatal step error), the goal is dropped and settings revert immediately.
+    let fail_json = json!({
+        "format": 1,
+        "name": "Failing Hunt",
+        "when_attacked": "fight",
+        "max_death_chance": 1.0,
+        "allow": {"scopes": ["observe", "ship"], "actions": ["uninstall"]},
+        "steps": [{"do": "uninstall", "type": "Nonexistent Module XYZ"}]
+    })
+    .to_string();
+    let mut game_fail = attacked("fire_weapon", [0.0; 3]);
+    game_fail.later = vec![(6.0, RAIDER_HITS)];
+    let (_, log_fail) = watch_game_with(&mut game_fail, "hunt_fail", 25, Some(&fail_json), Some(overlay_path.clone())).await;
+    assert!(
+        game_fail.gun.as_ref().unwrap().shots.is_empty(),
+        "after mission fails, overlay when_attacked=leave must apply: {:?}",
+        named(&log_fail, "goal_failed")
+    );
+    assert!(
+        norm(sub(game_fail.position, game_fail.players[0].1)) > 25_000.0,
+        "after mission fails, ship must leave when hit"
+    );
+
+    // 4. On restart, daemon_state.json never persists mission fight overrides, so even if a prior goal
+    //    lingered in daemon_state.json while stack.toml is empty, tick 1 starts on overlay defaults.
+    let restart_state = dir.join("daemon_state.json");
+    let mut saved = crate::arbiter::ArbiterState { file: Some(restart_state.clone()), ..Default::default() };
+    let mut goal = crate::arbiter::mission_to_active_goal(
+        "crashed-hunt",
+        1,
+        "deadbeef",
+        &[crate::step::MissionStep::new(crate::step::Step::Wait { seconds: 60.0 })],
+    )
+    .unwrap();
+    goal.when_attacked = Some(crate::duel::WhenAttacked::Fight);
+    goal.max_death_chance = Some(1.0);
+    saved.goals.push(goal);
+    saved.save().unwrap();
+    let reloaded = crate::arbiter::ArbiterState::load(&restart_state).unwrap();
+    assert_eq!(reloaded.goals[0].when_attacked, None, "when_attacked must never persist to daemon_state.json");
+    assert_eq!(reloaded.goals[0].max_death_chance, None, "max_death_chance must never persist to daemon_state.json");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

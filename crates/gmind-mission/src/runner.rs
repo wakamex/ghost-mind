@@ -118,6 +118,9 @@ pub struct RunOptions {
     /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
     /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
     pub allowed_scopes: Vec<String>,
+    /// Optional fight-back policy override scoped to the currently active mission (`None` = use
+    /// `overlay.when_attacked`). Never persisted; reverts automatically when the mission ends.
+    pub when_attacked_override: Option<crate::duel::WhenAttacked>,
     /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
     pub exempt_from_bingo: bool,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
@@ -177,6 +180,7 @@ impl Default for RunOptions {
             stack_cache: Arc::default(),
             active_goal_id: None,
             allowed_scopes: Vec::new(),
+            when_attacked_override: None,
             exempt_from_bingo: false,
             is_fleeing: false,
             casts_anyway: false,
@@ -206,6 +210,11 @@ impl RunOptions {
     #[cfg(test)]
     pub(crate) fn out_of(avoid_zones: Vec<AvoidZone>) -> Self {
         Self::by(LocalOverlay { avoid_zones, ..LocalOverlay::default() })
+    }
+
+    /// Effective `when_attacked` rule: active mission override when present, else `overlay.when_attacked`.
+    pub fn when_attacked(&self) -> crate::duel::WhenAttacked {
+        self.when_attacked_override.unwrap_or(self.overlay.when_attacked)
     }
 
     /// Writes a decision into the log, if there is one.
@@ -292,7 +301,7 @@ pub async fn run_missions(
 ) -> Result<RunReport> {
     vet(missions, false, options)?;
     let (missions, steps, _) = merge_mission_stack(missions)?;
-    let preflight = look_before(client, &steps, options).await?;
+    let preflight = look_before(client, &missions, &steps, options).await?;
     let mut stack = stack_file.map_or_else(StackWatch::default, |path| StackWatch::new(path.to_owned()));
     stack.vet = Some(|joins, options| vet(slice::from_ref(joins), false, options));
     fly_or_preview(client, preflight, missions, &steps, stack, options).await
@@ -342,14 +351,18 @@ pub(crate) fn check_steps(steps: &[MissionStep], options: &RunOptions) -> Result
 /// Looks at the ship before it flies these `steps`, and refuses a flight that would begin in danger.
 pub(crate) async fn look_before(
     client: &mut impl GhostClient,
+    missions: &[StackedMissionSummary],
     steps: &[MergedStep],
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
-    let first = steps.first().map(|first| &first.step);
+    let first_merged = steps.first();
+    let first = first_merged.map(|first| &first.step);
+    let first_mission = first_merged.and_then(|m| missions.iter().find(|s| s.id == m.mission_id));
     let indoors = first.is_some_and(Step::is_indoors);
     let pilot_target = first.and_then(|step| crate::arbiter::pilot_target_for(step, options));
     let max_death_chance = first
         .and_then(Step::max_death_chance)
+        .or_else(|| first_mission.and_then(|m| m.max_death_chance))
         .unwrap_or(options.limits.max_death_chance);
     let limits = SafetyLimits { indoors, pilot_target, max_death_chance, ..options.limits.clone() };
     let preflight = read_safety_snapshot(client, &limits).await?;
@@ -388,9 +401,13 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
     let own = steps.iter().filter(|merged| merged.mission_id == mission.id);
     let own: Vec<_> = own.map(|merged| MissionStep::new(merged.step.clone())).collect();
     let goal = mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &own)?;
+    let has_fight_opts = mission.when_attacked.is_some() || mission.max_death_chance.is_some();
     Some(ActiveGoal {
+        background: goal.background && !has_fight_opts,
         requires: mission.requires.clone(),
         allowed_scopes: mission.allowed_scopes.clone(),
+        when_attacked: mission.when_attacked,
+        max_death_chance: mission.max_death_chance,
         ..goal
     })
 }

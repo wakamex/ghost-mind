@@ -91,7 +91,7 @@ impl fmt::Display for Answer {
 fn rights_for(text: &str) -> Result<Vec<Right>> {
     let mission = parse_mission_doc_str(text)?;
     lint_mission(&mission, LintOptions { strict: true }).refuse_errors()?;
-    Ok(Right::needed_by(&mission.steps))
+    Ok(mission.needed_rights())
 }
 
 /// Gives an order to the ship of somebody who lets us fly it, and returns what came of it.
@@ -374,7 +374,7 @@ fn may_stay(stack: &Path, entry: &StackFileEntry, crew: &[Viewer]) -> bool {
     let is_theirs = |viewer: &&Viewer| pubkey_to_npub(&viewer.key).is_ok_and(|theirs| theirs == npub);
     let Some(pilot) = crew.iter().find(is_theirs) else { return false };
     let mission = parse_mission_doc_file(&entry.file(stack), &entry.params);
-    mission.is_ok_and(|mission| Right::needed_by(&mission.steps).into_iter().all(|right| pilot.has(right)))
+    mission.is_ok_and(|mission| mission.needed_rights().into_iter().all(|right| pilot.has(right)))
 }
 
 /// The npub of the co-pilot whose mission is in this file.
@@ -644,6 +644,34 @@ mod tests {
             ("none", mission("none", json!([jump, {"do": "loot_nearby"}])), &[], Some(": leave-system, jettison")),
             ("a shield", mission("a shield", json!([shield])), &[Right::Jettison], Some("has not granted: shield")),
             ("a shield with leave", mission("a shield with leave", json!([shield])), &[Right::Shield], None),
+            (
+                "fight settings need attack-player",
+                serde_json::json!({
+                    "format": 1,
+                    "name": "Hunt Transit",
+                    "allow": {"scopes": ["observe"], "actions": ["wait"]},
+                    "when_attacked": "fight",
+                    "max_death_chance": 1.0,
+                    "steps": [{"do": "wait", "seconds": 1}]
+                })
+                .to_string(),
+                &[Right::Fire],
+                Some("has not granted: attack-player"),
+            ),
+            (
+                "fight settings allowed with fire and attack-player",
+                serde_json::json!({
+                    "format": 1,
+                    "name": "fight settings allowed with fire and attack-player",
+                    "allow": {"scopes": ["observe"], "actions": ["wait"]},
+                    "when_attacked": "fight",
+                    "max_death_chance": 1.0,
+                    "steps": [{"do": "wait", "seconds": 1}]
+                })
+                .to_string(),
+                &[Right::Fire, Right::AttackPlayer],
+                None,
+            ),
             ("undeclared", undeclared, &Right::ALL, Some("allow")),
             ("raw", mission("raw", json!([{"do": "call", "command": "stop"}])), &Right::ALL, Some("raw")),
             ("path", mission("path", json!([{"do": "backtrack", "log_path": "x"}])), &Right::ALL, Some("log_path")),

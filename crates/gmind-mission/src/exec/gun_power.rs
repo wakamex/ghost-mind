@@ -154,7 +154,7 @@ fn feral(snap: &SafetySnapshot, options: &RunOptions) -> Option<String> {
 /// opening/defend gate), excluding spar partners, `skip_pilot`, `never_attack`, `avoid_pilots`, and ships we leave on
 /// sight.
 fn fightable_player(snap: &SafetySnapshot, options: &RunOptions, skip_pilot: Option<u64>) -> Option<String> {
-    let rule = options.overlay.when_attacked;
+    let rule = options.when_attacked();
     let policy = options.limits.duel_policy.as_deref();
     let never_attack = options.overlay.never_attack.as_deref().unwrap_or(&[]);
     let now = now_ms();
@@ -236,7 +236,7 @@ pub(crate) async fn gun_switch(
     let duty = duty.unwrap_or_default();
     let seen_threat = threat(snap, duty.skip_pilot);
     let who = seen_threat
-        .filter(|_| !duty.no_gun_on && options.overlay.when_attacked != WhenAttacked::Leave)
+        .filter(|_| !duty.no_gun_on && options.when_attacked() != WhenAttacked::Leave)
         .map(|(name, distance_m)| format!("\"{name}\" {:.1} km away could attack the ship", distance_m / 1_000.0));
     let seen_fightable = (!duty.no_gun_on).then(|| fightable_player(snap, options, duty.skip_pilot)).flatten();
     let seen_feral = (!duty.no_gun_on).then(|| feral(snap, options)).flatten();

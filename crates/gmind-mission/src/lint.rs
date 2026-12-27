@@ -127,6 +127,19 @@ impl LintReport {
 pub fn lint_mission(mission: &Mission, options: LintOptions) -> LintReport {
     let mut report = lint_steps(mission.steps.clone(), options);
     report.diagnostics.extend(check_mission_permissions(mission));
+    if let Some(limit) = mission.max_death_chance
+        && (!limit.is_finite() || !(0.0..=crate::group_fire::MAX_ORDER_DEATH_CHANCE).contains(&limit))
+    {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            step: None,
+            code: "invalid_max_death_chance".into(),
+            message: format!(
+                "mission max_death_chance must be between 0.0 and {}, got {limit}",
+                crate::group_fire::MAX_ORDER_DEATH_CHANCE
+            ),
+        });
+    }
     report
 }
 
