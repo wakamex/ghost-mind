@@ -27,6 +27,7 @@ use crate::step::ModuleTarget;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{ESCAPE_LEAP_MIN_CAP_MJ, parse_cast_quote};
+use ghost_world::flight::DRAG_ASIDE;
 use ghost_world::lead::flown_s;
 use ghost_world::safety_filter::{BEAM_STATIC_CLEARANCE_M, BEAM_STOP_REACTION_S, point_to_segment_distance};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
@@ -569,6 +570,10 @@ struct Sight {
     at: Instant,
     ship: Vec3,
     ship_velocity: Vec3,
+    /// Where the ship's nose points, when `get_flight_input` was read with the look.
+    ship_nose: Option<Vec3>,
+    /// Commanded sublight engine speed along the nose (m/s), 0 when coasting or leaping.
+    engine_mps: f64,
     /// Where the target is, by its course where that is known.
     target: Vec3,
     /// How the target moves and turns by the looks of the last few seconds. `None` while they are too few to tell,
@@ -935,6 +940,10 @@ pub async fn execute_kite_drill(
     };
     let has_helm = helm.is_some();
     eyes.steers.set(has_helm && params.ship.is_none());
+    let tau_s = match &helm {
+        Some((h, _)) => h.tau_s(),
+        None => coast_tau_s(client).await,
+    };
     let mut drill = Drill {
         params,
         allowed_types: if params.pilot.is_some() || params.spar.is_some() {
@@ -959,7 +968,7 @@ pub async fn execute_kite_drill(
         ahead: BTreeMap::new(),
         slow_since: None,
         target: None,
-        track: Track { coast_tau_s: helm.as_ref().map(|(h, _)| h.tau_s()), ..Track::default() },
+        track: Track { coast_tau_s: Some(tau_s), ..Track::default() },
         friends: Vec::new(),
         others: Vec::new(),
         passers: Passers::default(),
@@ -1788,7 +1797,7 @@ impl Drill<'_> {
         self.take_in();
         let way = way.pop().and_then(Result::ok);
         match (sighted, self.target.as_ref().map(|target| target["ball_id"].clone())) {
-            (Some(was), Some(ball_id)) if was == ball_id => _ = self.saw(&ball_id, asked, Some(state), way),
+            (Some(was), Some(ball_id)) if was == ball_id => _ = self.saw(&ball_id, asked, Some(state), way, None),
             _ => _ = self.sight(client).await,
         }
         Ok(())
@@ -2212,10 +2221,11 @@ impl Drill<'_> {
         self.take_in();
         let players = self.players();
         let asked = Instant::now();
-        let ([state, way], found) = Track::ask_with(client, &ball_id, &players).await;
+        let with_nose = self.ship_mps > 1.0 || self.has_helm;
+        let ([state, way, input], found) = Track::ask_with(client, &ball_id, with_nose, &players).await;
         self.eyes.friends.borrow_mut().saw_all(&players, asked, state.as_ref(), &found);
         self.passers.saw_all(&players, asked, state.as_ref(), found);
-        self.saw(&ball_id, asked, state, way)
+        self.saw(&ball_id, asked, state, way, input.as_ref())
     }
 
     /// Whether a slug along `ways` keeps clear of where each player's ship will be as it flies past, by their courses, or
@@ -2263,7 +2273,7 @@ impl Drill<'_> {
         looks.sort_by_key(|look| look.1);
         let target = self.target.as_ref().map(|target| target["ball_id"].clone());
         for (ball_id, asked, state, way) in looks.into_iter().filter(|look| target.as_ref() == Some(&look.0)) {
-            self.saw(&ball_id, asked, Some(state), Some(way));
+            self.saw(&ball_id, asked, Some(state), Some(way), None);
         }
         let mut looks = std::mem::take(&mut *self.eyes.players_seen.borrow_mut());
         looks.sort_by_key(|look| look.1);
@@ -2274,9 +2284,16 @@ impl Drill<'_> {
 
     /// Takes in what the game told of the ship's state and the direction to the target `ball_id` for a question asked at
     /// `asked`, and how far off its course put the target where the looks now tell.
-    fn saw(&mut self, ball_id: &Value, asked: Instant, state: Option<Value>, way: Option<Value>) -> Option<Sight> {
+    fn saw(
+        &mut self,
+        ball_id: &Value,
+        asked: Instant,
+        state: Option<Value>,
+        way: Option<Value>,
+        input: Option<&Value>,
+    ) -> Option<Sight> {
         self.sighted = self.sighted.max(Some(asked));
-        let sight = self.track.saw(ball_id, asked, state, way);
+        let sight = self.track.saw(ball_id, asked, state, way, input);
         let checked = std::mem::take(&mut self.track.checks);
         if let Some(target) = self.target.as_ref().filter(|_| !checked.is_empty()) {
             let kind = ship_type_label(target).unwrap_or("target").to_owned();
@@ -2348,7 +2365,8 @@ impl Drill<'_> {
         let pulse = self.params.min_range_m.filter(|_| self.leaps).and_then(|min_m| {
             let max_m = self.params.max_range_m.max(min_m + 2_000.0);
             let (ship, ship_velocity, target, velocity) = (sight.ship, sight.ship_velocity, sight.target, sight.target_velocity());
-            plan_leap_pulse(ship, ship_velocity, target, velocity.unwrap_or_default(), min_m, max_m, COAST_TAU_S)
+            let tau_s = self.track.coast_tau_s.unwrap_or(COAST_TAU_S);
+            plan_leap_pulse(ship, ship_velocity, target, velocity.unwrap_or_default(), min_m, max_m, tau_s)
         });
         let Some(pulse) = pulse else {
             return false;
@@ -3062,19 +3080,20 @@ impl Track {
 
     /// Asks the game for the ship's state and the direction to `ball_id` in one batch, so that both are of one tick.
     async fn ask(client: &mut impl GhostClient, ball_id: &Value) -> [Option<Value>; 2] {
-        let ([state, way], _) = Self::ask_with(client, ball_id, &[]).await;
+        let ([state, way, _], _) = Self::ask_more(client, ball_id, false, &[]).await;
         [state, way]
     }
 
-    /// The ship's state and the direction to `ball_id` in one batch with the directions to each of `others`, so that all
-    /// are of one tick. Each of those is `None` where the look fails.
+    /// The ship's state, the direction to `ball_id`, and optionally the flight input (nose and throttle, when
+    /// `with_nose` is true) in one batch with the directions to each of `others`, so that all are of one tick. Each of
+    /// those is `None` where the look fails.
     async fn ask_with(
         client: &mut impl GhostClient,
         ball_id: &Value,
+        with_nose: bool,
         others: &[Value],
-    ) -> ([Option<Value>; 2], Vec<Option<Value>>) {
-        let ([state, way, _], found) = Self::ask_more(client, ball_id, false, others).await;
-        ([state, way], found)
+    ) -> ([Option<Value>; 3], Vec<Option<Value>>) {
+        Self::ask_more(client, ball_id, with_nose, others).await
     }
 
     /// The same, and where `with_nose`, the flight input with where the nose points.
@@ -3095,9 +3114,17 @@ impl Track {
         (look, others.iter().map(|_| next()).collect())
     }
 
-    /// Takes in what the game told of the ship's state and the direction to `ball_id` for a question asked at `asked`.
-    /// `None` also for a look asked before the newest, which tells nothing new.
-    fn saw(&mut self, ball_id: &Value, asked: Instant, state: Option<Value>, way: Option<Value>) -> Option<Sight> {
+    /// Takes in what the game told of the ship's state, the direction to `ball_id`, and optionally the flight input
+    /// (nose and throttle) for a question asked at `asked`. `None` also for a look asked before the newest, which tells
+    /// nothing new.
+    fn saw(
+        &mut self,
+        ball_id: &Value,
+        asked: Instant,
+        state: Option<Value>,
+        way: Option<Value>,
+        input: Option<&Value>,
+    ) -> Option<Sight> {
         if self.ball_id != *ball_id {
             (self.ball_id, self.seen, self.forecasts) = (ball_id.clone(), Vec::new(), Vec::new());
         }
@@ -3114,6 +3141,17 @@ impl Track {
             return None;
         };
         let ship_velocity = parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]);
+        let ship_nose = input.and_then(|input| parse_vec3(&input["forward"]));
+        let engine_mps = state["max_speed"]
+            .as_f64()
+            .filter(|&max_mps| max_mps.is_finite() && max_mps > 0.0 && max_mps <= 500.0)
+            .zip(
+                input
+                    .and_then(|input| input["throttle"].as_f64())
+                    .or_else(|| state["speed_fraction"].as_f64())
+                    .filter(|&t| t.is_finite() && (0.0..=1.0).contains(&t)),
+            )
+            .map_or(0.0, |(max_mps, throttle)| max_mps * throttle);
         // The game shows the places of its last tick, which the ship's own way since the last look times where it coasts
         // fast enough to tell, and else the clock.
         let tau_s = self.coast_tau_s.unwrap_or(COAST_TAU_S);
@@ -3133,6 +3171,8 @@ impl Track {
             at: asked,
             ship,
             ship_velocity,
+            ship_nose,
+            engine_mps,
             target: course.map_or(target, |course| course.place),
             course,
             bearing: ["ahead", "right", "up"].map(|axis| way[axis].clone()),
@@ -3451,7 +3491,7 @@ impl Passers {
             self.0.len() - 1
         });
         let (track, radius_m) = &mut self.0[index];
-        if let Some(sight) = track.saw(ball_id, asked, Some(state.clone()), Some(way)) {
+        if let Some(sight) = track.saw(ball_id, asked, Some(state.clone()), Some(way), None) {
             *radius_m = sight.target_radius_m;
         }
         track.checks.clear();
@@ -3618,9 +3658,9 @@ impl FightTrack {
             true => self.friends.lock().expect("nothing panics while holding it").at(asked),
             false => Vec::new(),
         };
-        let look = input.and_then(|input| helm::Look::read(asked, &state, &way, &input, friends));
+        let look = input.as_ref().and_then(|input| helm::Look::read(asked, &state, &way, input, friends));
         let mut track = self.track.lock().expect("nothing panics while holding it");
-        let sight = track.saw(&ball_id, asked, Some(state), Some(way));
+        let sight = track.saw(&ball_id, asked, Some(state), Some(way), input.as_ref());
         let velocity = sight.and_then(|sight| sight.target_velocity()).unwrap_or([0.0; 3]);
         Some((ball_id, look?, velocity))
     }
@@ -3630,7 +3670,14 @@ impl FightTrack {
     /// be read, or the looks do not tell the target's course.
     async fn sight_with(&self, client: &mut impl GhostClient, target: &str, players: &[Value]) -> Option<Sight> {
         let (ball_id, asked) = (json!(target), Instant::now());
-        let ([state, way], found) = Track::ask_with(client, &ball_id, players).await;
+        let with_nose = self
+            .track
+            .lock()
+            .expect("nothing panics while holding it")
+            .seen
+            .last()
+            .is_some_and(|seen| norm(seen.ship_velocity) > 1.0);
+        let ([state, way, input], found) = Track::ask_with(client, &ball_id, with_nose, players).await;
         self.friends.lock().expect("nothing panics while holding it").saw_all(players, asked, state.as_ref(), &found);
         self.players.lock().expect("nothing panics while holding it").0 = players.to_vec();
         let mut passers = self.passers.lock().expect("nothing panics while holding it");
@@ -3638,7 +3685,7 @@ impl FightTrack {
         passers.saw_all(players, asked, state.as_ref(), found);
         drop(passers);
         let mut track = self.track.lock().expect("nothing panics while holding it");
-        track.saw(&ball_id, asked, state, way).filter(|_| track.knows_course())
+        track.saw(&ball_id, asked, state, way, input.as_ref()).filter(|_| track.knows_course())
     }
 
     /// The players' ships to look at with the watched ship this time: on every second look, one of those within a slug's
@@ -3727,12 +3774,21 @@ pub(crate) async fn shoot_back(
     *options.fight_track.moves.lock().expect("nothing panics while holding it") = moves;
     let asked = Instant::now();
     let [state, way] = Track::ask(client, &json!(target)).await;
-    let (sight, checks) = {
+    let (mut sight, checks, need_tau) = {
         let mut track = kept();
-        let sight = track.saw(&json!(target), asked, state, way).filter(|_| track.knows_course());
+        let sight = track.saw(&json!(target), asked, state, way, None).filter(|_| track.knows_course());
         let checks = std::mem::take(&mut track.checks);
-        (sight, checks)
+        let moving = sight.as_ref().is_some_and(|s| norm(s.ship_velocity) > 1.0);
+        let need_tau = track.coast_tau_s.is_none() && (sight.is_none() || moving || moves_on);
+        (sight, checks, need_tau)
     };
+    if need_tau {
+        let tau_s = coast_tau_s(client).await;
+        kept().coast_tau_s = Some(tau_s);
+        if let Some(sight) = sight.as_mut() {
+            sight.coast_tau_s = tau_s;
+        }
+    }
     for off_m in checks {
         options.log_decision("fight_track", json!({"target_ball_id": target, "ahead_s": AHEAD_S, "off_m": off_m}));
     }
@@ -4032,22 +4088,39 @@ fn way_after_at(from: Vec3, ship_velocity: Vec3, to: Vec3, slug_speed_mps: f64, 
     SlugWay { from, velocity, leaves_in_s: delay_s, flight_s: SLUG_REACH_M / slug_speed_mps }
 }
 
-/// Where the ship of `sight` is `after_s` after the look and how it moves then. It slows down from the look on, also
-/// before the order: in the game the looks by which the drill fired came 0.2 to 0.5 s before it, and a ship that came out
-/// of a Leap at 1.3 km/s had lost some 80 m/s by then.
+/// Where the ship of `sight` is `after_s` after the look and how it moves then. When the ship's nose is known, models
+/// nose-aligned drag (`tau_s`) toward the commanded sublight drive and stronger cross-nose drag (`DRAG_ASIDE = 1.5`)
+/// without any sublight cutoff discontinuity; otherwise falls back to isotropic [`predict_coasting_launch`].
 fn coasted(sight: &Sight, after_s: f64) -> (Vec3, Vec3) {
-    let Sight { ship, ship_velocity, coast_tau_s, .. } = *sight;
-    let (muzzle, velocity, _) = predict_coasting_launch(ship, ship_velocity, ship, [0.0; 3], coast_tau_s, after_s);
+    let Sight { ship, ship_velocity, ship_nose, engine_mps, coast_tau_s, .. } = *sight;
+    let tau = coast_tau_s.clamp(2.0, 15.0);
+    if let Some(nose) = ship_nose.and_then(normalize) {
+        let dt = after_s.max(0.0);
+        let goes_ahead = scale(nose, engine_mps);
+        let v_ahead = scale(nose, dot(ship_velocity, nose));
+        let v_aside = sub(ship_velocity, v_ahead);
+        let extra = sub(v_ahead, goes_ahead);
+        let keeps = (-dt / tau).exp();
+        let keeps_aside = (-dt * DRAG_ASIDE / tau).exp();
+        let coasts = tau * (1.0 - keeps);
+        let coasts_aside = (tau / DRAG_ASIDE) * (1.0 - keeps_aside);
+        let muzzle = add(ship, add(scale(goes_ahead, dt), add(scale(extra, coasts), scale(v_aside, coasts_aside))));
+        let velocity = add(goes_ahead, add(scale(extra, keeps), scale(v_aside, keeps_aside)));
+        return (muzzle, velocity);
+    }
+    let (muzzle, velocity, _) = predict_coasting_launch(ship, ship_velocity, ship, [0.0; 3], tau, after_s);
     (muzzle, velocity)
 }
 
 /// The seconds between two looks of the ship at itself by its own way, where it was fast enough to tell and coasted from
-/// one to the other: its speed fell as a coast takes it in that time, within [`SETTLED`]. Just after a Leap, the game
-/// shows the ship hundreds of m/s too fast for a moment.
+/// one to the other: its speed fell within the band from pure cross-nose drag (`DRAG_ASIDE`) to nose-aligned drag,
+/// within [`SETTLED`]. Just after a Leap, the game shows the ship hundreds of m/s too fast for a moment.
 fn coasted_s(was: (Vec3, Vec3), now: (Vec3, Vec3), tau_s: f64) -> Option<f64> {
     let flown_s = flown_s(was, now).filter(|flown_s| *flown_s > 0.0)?;
     let slows = norm(now.1) / norm(was.1).max(1.0);
-    ((slows - (-flown_s / tau_s).exp()).abs() <= SETTLED).then_some(flown_s)
+    let min_slows = (-flown_s * DRAG_ASIDE / tau_s).exp() - SETTLED;
+    let max_slows = (-flown_s / tau_s).exp() + SETTLED;
+    (slows >= min_slows && slows <= max_slows).then_some(flown_s)
 }
 
 impl Sight {
@@ -4120,9 +4193,9 @@ async fn follow_lead(
         }
         let players: Vec<Value> = near_players(clear_of).cloned().collect();
         let asked = Instant::now();
-        let ([state, way], found) = Track::ask_with(client, ball_id, &players).await;
+        let ([state, way, input], found) = Track::ask_with(client, ball_id, true, &players).await;
         passers.saw_all(&players, asked, state.as_ref(), found);
-        let Some(sight) = track.saw(ball_id, asked, state, way) else {
+        let Some(sight) = track.saw(ball_id, asked, state, way, input.as_ref()) else {
             break "the target was out of sight".into();
         };
         // From the time that the look tells of until the slug leaves.
@@ -4337,7 +4410,7 @@ mod tests {
     async fn the_lead_meets_a_target_that_goes_round_where_its_circle_takes_it() {
         let course = Course { at_s: 0.0, place: [0.0, 14_000.0, 0.0], velocity: [400.0, 0.0, 0.0], turns: [0.0, 0.0, 0.1] };
         let (at, ship, bearing) = (Instant::now(), [0.0; 3], Default::default());
-        let sight = Sight { at, ship, ship_velocity: [0.0; 3], target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S, leaping: false, target_leap: None };
+        let sight = Sight { at, ship, ship_velocity: [0.0; 3], ship_nose: None, engine_mps: 0.0, target: course.place, course: Some(course), bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s: COAST_TAU_S, leaping: false, target_leap: None };
         let aim = aim_after(&sight, 8_000.0, 0.05).unwrap();
         let closest_m = (500..40_000)
             .map(|step| f64::from(step) * 1e-4)
@@ -5259,10 +5332,9 @@ mod tests {
         game.gun.as_mut().unwrap().walls = vec![(add(SHIP, [0.0, 14_000.0, 0.0]), 800.0)];
         let (out, _, log) = drill_and_log(&mut game, json!({"max_shots": 40}), RunOptions::default()).await;
         let out = out.unwrap();
-        // Two slugs from where the ship stood, and three from each of three places round, after which it goes round no
-        // more. The first of those three leaves while the ship still coasts from its Leap, and passes farther from the
-        // target than a slug that is sure to meet it.
-        assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(11), &json!(0)), "{out}");
+        // Two slugs from where the ship stood and two from each of three places round, after which it goes round no
+        // more: smooth coasting drag puts even the first post-Leap slug on target within MET_M.
+        assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(8), &json!(0)), "{out}");
         assert_eq!(out["ended"], "line blocked by what no look shows: 2 slugs that should have met the target hit nothing");
         let blocked = decisions(&log, "drill_line_blocked");
         let beside = blocked.iter().filter(|left| left["by"].as_str().unwrap().starts_with("what kept 2 slugs from the"));
@@ -6274,7 +6346,7 @@ mod tests {
             let (ship, ship_velocity, target) = (game.position, game.velocity, game.npcs[0].from);
             let (at, bearing, coast_tau_s) = (Instant::now(), Default::default(), COAST_TAU_S);
             let course = Some(Course { at_s: 0.0, place: target, velocity: [0.0; 3], turns: [0.0; 3] });
-            let sight = Sight { at, ship, ship_velocity, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s, leaping: false, target_leap: None };
+            let sight = Sight { at, ship, ship_velocity, ship_nose: Some(game.nose), engine_mps: 0.0, target, course, bearing, target_radius_m: 0.0, solar_system_id: None, coast_tau_s, leaping: false, target_leap: None };
             let way = way_after(&sight, aim_after(&sight, 8_000.0, 0.05).unwrap().to, 8_000.0, 1.5);
             let out = add(way.from, scale(normalize(way.velocity).unwrap(), 8_000.0));
             game.players[0].1 = if game.time_s < 8.0 { out } else { add(SHIP, [0.0, -40_000.0, 0.0]) };
@@ -6915,6 +6987,8 @@ mod tests {
             at: Instant::now(),
             ship: [0.0; 3],
             ship_velocity: [0.0, -1_200.0, 400.0],
+            ship_nose: None,
+            engine_mps: 0.0,
             target: course.place,
             course: Some(course),
             bearing: [json!(1.0), json!(0.0), json!(0.0)],
@@ -7137,6 +7211,8 @@ mod tests {
                 at: shot_at,
                 ship: SHIP,
                 ship_velocity: [0.0; 3],
+                ship_nose: None,
+                engine_mps: 0.0,
                 target: add(SHIP, [0.0, 14_000.0, 0.0]),
                 course: None,
                 bearing: [json!(1.0), json!(0.0), json!(0.0)],
@@ -7228,5 +7304,118 @@ mod tests {
             }
             assert!(pending.is_empty());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coasted_matches_flyer_asymmetric_drag_and_smooth_sublight_cruise() {
+        use ghost_world::flight::{Flyer, Held, Moving};
+
+        let flyer = Flyer {
+            leap_mps: 7_000.0,
+            engine_mps: 78.0,
+            tau_s: 4.6,
+            drag_aside: DRAG_ASIDE,
+            turns_rad_s: 1.6,
+            turn_lag_s: 2.3,
+        };
+        let nose = normalize([1.0, 0.0, 0.0]).unwrap();
+        let make_sight = |ship_velocity: Vec3, engine_mps: f64| Sight {
+            at: Instant::now(),
+            ship: [1_000.0, 2_000.0, 3_000.0],
+            ship_velocity,
+            ship_nose: Some(nose),
+            engine_mps,
+            target: [20_000.0, 0.0, 0.0],
+            course: None,
+            bearing: [json!(1.0), json!(0.0), json!(0.0)],
+            target_radius_m: 10.0,
+            solar_system_id: Some(1),
+            coast_tau_s: flyer.tau_s,
+            leaping: false,
+            target_leap: None,
+        };
+
+        // 1. Pure sideways post-Leap coast at 1,200 m/s across the nose over 0.25 s.
+        let sideways = make_sight([0.0, 1_200.0, 0.0], 0.0);
+        let (pos, vel) = coasted(&sideways, 0.25);
+        let expected = flyer.flies(
+            &Moving { at: sideways.ship, velocity: sideways.ship_velocity, nose, turns: [0.0; 2] },
+            &Held::default(),
+            0.25,
+        );
+        assert!(norm(sub(pos, expected.at)) < 0.05, "sideways pos diff {:.3} m", norm(sub(pos, expected.at)));
+        assert!(norm(sub(vel, expected.velocity)) < 0.05, "sideways vel diff {:.3} m/s", norm(sub(vel, expected.velocity)));
+        // Confirm asymmetric drag decays significantly faster than isotropic drag (30+ m/s faster at 1,200 m/s over 0.25 s).
+        let iso_vel_y = 1_200.0 * (-0.25_f64 / flyer.tau_s).exp();
+        assert!(iso_vel_y - vel[1] > 25.0, "expected > 25 m/s cross-nose drag difference, got {:.2}", iso_vel_y - vel[1]);
+
+        // 2. Oblique post-Leap coast with engines on (throttle = 1.0, 78 m/s).
+        let oblique = make_sight([800.0, -900.0, 300.0], flyer.engine_mps);
+        let (pos, vel) = coasted(&oblique, 0.30);
+        let expected = flyer.flies(
+            &Moving { at: oblique.ship, velocity: oblique.ship_velocity, nose, turns: [0.0; 2] },
+            &Held { engines: true, ..Held::default() },
+            0.30,
+        );
+        assert!(norm(sub(pos, expected.at)) < 0.05, "oblique pos diff {:.3} m", norm(sub(pos, expected.at)));
+        assert!(norm(sub(vel, expected.velocity)) < 0.05, "oblique vel diff {:.3} m/s", norm(sub(vel, expected.velocity)));
+
+        // 3. Steady sublight cruise at 78 m/s along nose stays constant, and crossing 90 m/s has no jump discontinuity.
+        let cruise = make_sight([78.0, 0.0, 0.0], 78.0);
+        let (pos, vel) = coasted(&cruise, 0.5);
+        assert!(norm(sub(vel, [78.0, 0.0, 0.0])) < 1e-9, "{vel:?}");
+        assert!(norm(sub(pos, [1_039.0, 2_000.0, 3_000.0])) < 1e-9, "{pos:?}");
+        let (_, v_below) = coasted(&make_sight([89.9, 0.0, 0.0], 0.0), 0.25);
+        let (_, v_above) = coasted(&make_sight([90.1, 0.0, 0.0], 0.0), 0.25);
+        assert!((v_above[0] - v_below[0]).abs() < 0.3, "discontinuity across 90 m/s: {v_below:?} vs {v_above:?}");
+    }
+
+    #[test]
+    fn coasted_s_accepts_sideways_post_leap_coast_and_rejects_pushes_on() {
+        let tau = 4.6;
+        let dt = 0.4;
+        // Pure sideways coast: velocity decays by exp(-dt * DRAG_ASIDE / tau).
+        let v0 = [0.0, 1_200.0, 0.0];
+        let k = (-dt * DRAG_ASIDE / tau).exp();
+        let v1 = scale(v0, k);
+        let p0 = [0.0; 3];
+        let p1 = scale(v0, (tau / DRAG_ASIDE) * (1.0 - k));
+        let measured = coasted_s((p0, v0), (p1, v1), tau);
+        assert!(measured.is_some_and(|s| (s - dt).abs() < 0.05), "expected sideways coast accepted, got {measured:?}");
+
+        // Post-Leap pushes-on glitch: speed grows instead of decaying -> must still be rejected.
+        let v_fast = [0.0, 1_350.0, 0.0];
+        assert!(coasted_s((p0, v0), (p1, v_fast), tau).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shoot_back_populates_real_hull_tau_s_and_sight_reads_nose_and_engine_mps() {
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        game.gun.as_mut().unwrap().online_s = 0.0;
+        game.inertia_times = 1.5;
+        let expected_tau = game.mass_kg * 2.1 * game.inertia_times * 1e-6;
+        assert!((expected_tau - COAST_TAU_S).abs() > 1.0);
+        game.nose = [0.0, 1.0, 0.0];
+        game.velocity = [0.0, 50.0, 0.0];
+        game.throttle = 1.0;
+        game.cruise_mps = 78.0;
+        game.npcs = vec![Npc::player("p-1", "Raider", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        let options = RunOptions::default();
+        let _ = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
+        let tau = options.fight_track.track.lock().unwrap().coast_tau_s.expect("coast_tau_s populated");
+        assert!((tau - expected_tau).abs() < 0.05, "expected hull tau_s ~{expected_tau:.3} s, got {tau:.3}");
+
+        // Drill::sight fetches nose and sublight engine_mps in the same batch when moving.
+        let eyes = Eyes::default();
+        let wanted = BTreeMap::new();
+        let params = test_drill_params(&wanted);
+        let mut drill = test_drill(&params, &eyes);
+        drill.ship_mps = 50.0;
+        drill.track.coast_tau_s = Some(tau);
+        drill.target = Some(json!({"ball_id": "p-1", "type_name": "Raider"}));
+        let sight = drill.sight(&mut game).await.expect("sight");
+        assert_eq!(sight.ship_nose, Some([0.0, 1.0, 0.0]));
+        assert!((sight.engine_mps - 78.0).abs() < 0.1, "expected 78 m/s engine drive, got {}", sight.engine_mps);
+        assert!((sight.coast_tau_s - expected_tau).abs() < 0.05);
     }
 }
