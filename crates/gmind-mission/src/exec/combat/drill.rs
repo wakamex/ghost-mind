@@ -2194,9 +2194,12 @@ impl Drill<'_> {
         ctx: &mut ExecContext<'_>,
     ) -> Result<Result<(), String>> {
         let to_m = norm(sub(kill.at, here));
-        let lootable = lootable_within(client, to_m + LEFT_WITHIN_M).await?;
+        let lootable = lootable_within(client, to_m + LEFT_WITHIN_M, false).await?;
         let mut left: Option<(String, &Value, Vec3)> = None;
         for (id, object) in matching_loot_targets(&lootable, None) {
+            if object["group_name"] == "Cargo Container" {
+                continue;
+            }
             // The game tells how far away the surface of each is.
             if object["distance"].as_f64().is_none_or(|m| m < to_m - 2.0 * LEFT_WITHIN_M) {
                 continue;

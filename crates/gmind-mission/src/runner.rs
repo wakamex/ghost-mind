@@ -20,7 +20,7 @@ use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::nav::{WaypointDetourHook, check_place, ensure_arrived, fly_into_shade, fly_point};
-use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in};
+use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
 use crate::exec::shell::use_item;
@@ -581,7 +581,12 @@ async fn execute_step_inner(
             keep,
         } => {
             let min_room_m3 = room.unwrap_or(0.0);
-            let lootable = lootable_within(client, radius.unwrap_or(30_000.0)).await?;
+            let lootable = lootable_within(
+                client,
+                radius.unwrap_or(30_000.0),
+                wants_cargo_container(object_type.as_deref()),
+            )
+            .await?;
             let targets = matching_loot_targets(&lootable, object_type.as_deref());
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;

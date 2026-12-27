@@ -167,34 +167,114 @@ async fn next_piece(client: &mut impl GhostClient, mut loose: Vec<Loose>) -> Res
     Ok(biggest.map(|i| loose.swap_remove(i)))
 }
 
-/// What the ship could loot within `radius_m`: the objects around it but the celestials, which inside a structure
-/// fill the list with scenery, and what dead raiders left (group `Wreck`), which the game counts among them.
-pub(crate) async fn lootable_within(client: &mut impl GhostClient, radius_m: f64) -> Result<Vec<Value>> {
+/// What the ship could loot within `radius_m`: non-celestial containers from `list_nearby`, plus
+/// category-2 `Wreck` and `Cargo Container` objects from `list_overview(lootable_only: true)`.
+/// When `include_own_cans` is false (untyped `loot_nearby` or `kite_drill` kill looting), cans
+/// thrown out by this ship itself (`list_nearby(mine: true)`) are excluded; when `include_own_cans`
+/// is true (explicit `type: "Cargo Container"`), our own cans are included too (with a short-range
+/// unfiltered `list_nearby` fallback if `list_overview` has not listed a freshly jettisoned can yet).
+pub(crate) async fn lootable_within(
+    client: &mut impl GhostClient,
+    radius_m: f64,
+    include_own_cans: bool,
+) -> Result<Vec<Value>> {
     let nearby = client.call("list_nearby", json!({"distance": radius_m, "skip_category_ids": [2]})).await?;
     let mut objects = nearby["objects"].as_array().cloned().unwrap_or_default();
-    let left = json!({"lootable_only": true, "query": "Wreck", "limit": 100});
-    let left = client.call("list_overview", left).await.unwrap_or_default();
-    for object in left["objects"].as_array().into_iter().flatten() {
-        let within = object["distance"].as_f64().is_some_and(|m| m <= radius_m);
-        if object["group_name"] == "Wreck" && within && objects.iter().all(|o| o["ball_id"] != object["ball_id"]) {
+    let overview = client
+        .call("list_overview", json!({"lootable_only": true, "limit": 100}))
+        .await
+        .unwrap_or_default();
+    let overview_objs = overview["objects"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let is_can = |o: &Value| o["group_name"] == "Cargo Container";
+    let push_unique = |objects: &mut Vec<Value>, object: &Value| {
+        let want_id = parse_id_string(&object["ball_id"]);
+        let exists = objects.iter().any(|o| match (&want_id, parse_id_string(&o["ball_id"])) {
+            (Some(a), Some(b)) => a == &b,
+            _ => o["ball_id"] == object["ball_id"],
+        });
+        if !exists {
             objects.push(object.clone());
+        }
+    };
+
+    let own_cans: Option<Vec<Value>> = if include_own_cans || overview_objs.iter().any(is_can) {
+        client
+            .call("list_nearby", json!({"distance": radius_m, "mine": true}))
+            .await
+            .ok()
+            .and_then(|res| res["objects"].as_array().cloned())
+    } else {
+        None
+    };
+    let is_own_can = |obj: &Value| {
+        let Some(id) = parse_id_string(&obj["ball_id"]) else {
+            return false;
+        };
+        own_cans.as_ref().is_none_or(|ours| {
+            ours.iter().any(|o| parse_id_string(&o["ball_id"]).as_deref() == Some(id.as_str()))
+        })
+    };
+
+    let mut overview_had_can = false;
+    for object in overview_objs {
+        let within = object["distance"].as_f64().is_some_and(|m| m <= radius_m);
+        if !within {
+            continue;
+        }
+        if is_can(object) {
+            overview_had_can = true;
+        }
+        if object["group_name"] == "Wreck" || (is_can(object) && (include_own_cans || !is_own_can(object))) {
+            push_unique(&mut objects, object);
+        }
+    }
+
+    if include_own_cans {
+        for object in own_cans.into_iter().flatten() {
+            let within = object["distance"].as_f64().is_some_and(|m| m <= radius_m);
+            if is_can(&object) && within {
+                push_unique(&mut objects, &object);
+            }
+        }
+        if !overview_had_can {
+            let all = client
+                .call("list_nearby", json!({"distance": radius_m.min(5_000.0)}))
+                .await
+                .unwrap_or_default();
+            for object in all["objects"].as_array().into_iter().flatten() {
+                let within = object["distance"].as_f64().is_some_and(|m| m <= radius_m);
+                if is_can(object) && within {
+                    push_unique(&mut objects, object);
+                }
+            }
         }
     }
     Ok(objects)
+}
+
+/// Whether `object_type` explicitly asks for a jettisoned cargo container ("can").
+pub(crate) fn wants_cargo_container(object_type: Option<&str>) -> bool {
+    object_type.is_some_and(|want| want.eq_ignore_ascii_case("Cargo Container"))
 }
 
 /// The objects among `objects` that a loot opens, with their ids, the nearest first: containers, caches, lockers, tanks
 /// and what dead raiders leave, of `object_type` when it is given. The game marks those that somebody has emptied.
 pub(crate) fn matching_loot_targets<'a>(objects: &'a [Value], object_type: Option<&str>) -> Vec<(String, &'a Value)> {
     let opens = |object: &Value| {
-        matches!(object["group_name"].as_str(), Some("Spawn Container" | "Wreck"))
-            || object["type_name"].as_str().is_some_and(|name| {
-                ["Container", "Cache", "Locker", "Tank"].iter().any(|word| name.contains(word))
-            })
+        matches!(
+            object["group_name"].as_str(),
+            Some("Spawn Container" | "Wreck" | "Cargo Container")
+        ) || object["type_name"].as_str().is_some_and(|name| {
+            ["Container", "Cache", "Locker", "Tank"].iter().any(|word| name.contains(word))
+        })
     };
     let wanted = |object: &Value| {
         let kind = object["type_name"].as_str();
-        object_type.is_none_or(|want| kind.is_some_and(|kind| kind.eq_ignore_ascii_case(want)))
+        let group = object["group_name"].as_str();
+        object_type.is_none_or(|want| {
+            kind.is_some_and(|kind| kind.eq_ignore_ascii_case(want))
+                || group.is_some_and(|group| group.eq_ignore_ascii_case(want))
+        })
     };
     let mut found: Vec<&Value> =
         objects.iter().filter(|object| wanted(object) && opens(object) && object["emptied"] != true).collect();
@@ -419,5 +499,64 @@ mod tests {
         assert_eq!(what, (&json!("kill"), &json!("Spilled Cargo"), &json!("Wreck")));
         let at = parse_vec3(&looted[0]["at"]).unwrap();
         assert!(norm(sub(at, left)) < 1.0, "{at:?}");
+    }
+
+    #[tokio::test]
+    async fn lootable_within_finds_partner_and_own_cargo_containers() {
+        // Partner's jettisoned fuel can 80 m away (category 2, only in list_overview) plus our own can.
+        let mut client = MockClient::new();
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_overview",
+            json!({"objects": [
+                {"ball_id": "ally-can", "group_name": "Cargo Container", "type_name": "Cargo Container", "distance": 80.0, "lootable": true},
+                {"ball_id": "our-can", "group_name": "Cargo Container", "type_name": "Cargo Container", "distance": 120.0, "lootable": true}
+            ]}),
+        );
+        // First list_nearby (skip_category_ids: [2]) -> empty; second list_nearby (mine: true) -> our-can.
+        client.push_reply("list_nearby", json!({"objects": []}));
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "our-can", "group_name": "Cargo Container", "distance": 120.0}]}),
+        );
+        let untyped = lootable_within(&mut client, 5_000.0, false).await.unwrap();
+        let ids: Vec<String> = matching_loot_targets(&untyped, None).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["ally-can"], "untyped loot_nearby must see ally can and skip own thrown-out can");
+
+        // Explicit Cargo Container finds both partner can and our own can.
+        client.push_reply("list_nearby", json!({"objects": []}));
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "our-can", "group_name": "Cargo Container", "distance": 120.0}]}),
+        );
+        let explicit = lootable_within(&mut client, 5_000.0, wants_cargo_container(Some("Cargo Container"))).await.unwrap();
+        let ids: Vec<String> = matching_loot_targets(&explicit, Some("Cargo Container"))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec!["ally-can", "our-can"], "explicit Cargo Container must include own can too");
+
+        // Fallback when list_overview omits a freshly jettisoned partner can even while our own can is present,
+        // and deduplication across string vs integer ball_id encodings.
+        let mut fallback_client = MockClient::new();
+        fallback_client.set_default("list_overview", json!({"objects": []}));
+        fallback_client.push_reply("list_nearby", json!({"objects": []})); // skip_category_ids: [2]
+        fallback_client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": 9001, "group_name": "Cargo Container", "type_name": "Cargo Container", "distance": 120.0}]}),
+        ); // mine: true
+        fallback_client.push_reply(
+            "list_nearby",
+            json!({"objects": [
+                {"ball_id": "9001", "group_name": "Cargo Container", "type_name": "Cargo Container", "distance": 120.0},
+                {"ball_id": "fresh-can", "group_name": "Cargo Container", "type_name": "Cargo Container", "distance": 80.0}
+            ]}),
+        );
+        let fallback = lootable_within(&mut fallback_client, 5_000.0, true).await.unwrap();
+        let ids: Vec<String> = matching_loot_targets(&fallback, Some("Cargo Container"))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec!["fresh-can", "9001"]);
     }
 }

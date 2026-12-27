@@ -1,7 +1,7 @@
 //! What a dry run tells of each step, without an order to the ship.
 
 use crate::exec::jump::{Gate, casts_to_gate};
-use crate::exec::pickup::{lootable_within, matching_loot_targets};
+use crate::exec::pickup::{lootable_within, matching_loot_targets, wants_cargo_container};
 use crate::exec::shade;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, resolve_mining_module, resolve_module, resolve_stargate,
@@ -150,7 +150,12 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             radius,
             ..
         } => {
-            let lootable = lootable_within(client, radius.unwrap_or(30_000.0)).await?;
+            let lootable = lootable_within(
+                client,
+                radius.unwrap_or(30_000.0),
+                wants_cargo_container(object_type.as_deref()),
+            )
+            .await?;
             let found = matching_loot_targets(&lootable, object_type.as_deref());
             let found: Vec<String> = found.into_iter().map(|(ball_id, _)| ball_id).collect();
             json!({"action": "loot_nearby", "type": object_type, "matched": found.len(), "targets": found})
