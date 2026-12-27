@@ -255,6 +255,14 @@ struct AutoUpdateWatch {
     swap_spawned_at: Option<Instant>,
 }
 
+impl Drop for AutoUpdateWatch {
+    fn drop(&mut self) {
+        if let Some(old) = self.staged.take() {
+            let _ = std::fs::remove_dir_all(&old.cleanup_dir);
+        }
+    }
+}
+
 /// What the log has already, because it is told of changes only.
 struct Logged {
     mode: &'static str,
@@ -674,8 +682,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.is_asked(park_requested).is_some() {
             return Some("park hold requested".into());
         }
-        if self.logged.mode != "Rest" {
-            return Some(format!("mode is {}", self.logged.mode));
+        let mode = self.current_mode(&tick.world);
+        if mode != "Rest" {
+            return Some(format!("mode is {mode}"));
+        }
+        if !tick.orders.is_empty() {
+            return Some("orders queued on this tick".into());
         }
         if self.ship.leap.is_some() {
             return Some("Leap under way".into());
@@ -830,6 +842,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
 
+        // Wait while a previously spawned swap helper is still finishing its handoff.
+        if self
+            .auto_update
+            .swap_spawned_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
+        {
+            return;
+        }
+
         // Launch a non-blocking update check when due and nothing is staged or in flight.
         if self.auto_update.staged.is_none() && self.auto_update.in_flight.is_none() {
             let interval = Duration::from_secs(cfg.interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S));
@@ -840,15 +861,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
 
-        // A verified binary is staged: wait for a verified safe rest moment, then hand off to a
-        // detached swap helper running our current known-good executable.
+        // Drop a stale staged handle whose file was already removed.
         if self
             .auto_update
-            .swap_spawned_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
+            .staged
+            .as_ref()
+            .is_some_and(|staged| !staged.staged_exe.exists())
         {
+            self.auto_update.staged = None;
+            self.auto_update.swap_spawned_at = None;
             return;
         }
+
+        // A verified binary is staged: wait for a verified safe rest moment, then hand off to a
+        // detached swap helper running our current known-good executable.
         if let Some(busy) = self.auto_swap_busy_reason(tick) {
             if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
                 self.auto_update.last_wait_reason = Some(busy.clone());
@@ -869,7 +895,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.status.launch_args.is_empty() {
             return;
         }
-        let staged = self.auto_update.staged.as_ref().expect("staged checked above").clone();
+        let staged = self.auto_update.staged.take().expect("staged checked above");
         self.write_status();
         let exe = PathBuf::from(exe_str);
         let args = vec![
@@ -913,6 +939,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             Err(err) => {
                 let msg = format!("{err:#}");
+                self.auto_update.staged = Some(staged);
                 self.auto_update.swap_spawned_at = Some(Instant::now());
                 self.options.log_decision("auto_update_swap_error", json!({"error": msg}));
             }
@@ -2298,15 +2325,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
-    fn log_mode(&mut self, world: &ArbiterWorld) {
+    fn current_mode(&self, world: &ArbiterWorld) -> &'static str {
         let system = Some(world.snap.solar_system_id);
-        let mode = if self.escape.active {
+        if self.escape.active {
             "Escape"
         } else if self.state.goals.iter().any(|goal| goal.rests_until(system).is_none()) {
             "Mission"
         } else {
             "Rest"
-        };
+        }
+    }
+
+    fn log_mode(&mut self, world: &ArbiterWorld) {
+        let mode = self.current_mode(world);
         if mode != self.logged.mode {
             self.options.log_decision("mode", json!({"from": self.logged.mode, "to": mode}));
             self.logged.mode = mode;

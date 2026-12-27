@@ -67,7 +67,7 @@ impl ReconnectState {
 /// Default check interval (seconds) for opt-in rolling automatic updates (`gmind update --edge --auto`).
 pub const DEFAULT_AUTO_UPDATE_INTERVAL_S: u64 = 120;
 /// Minimum allowed check interval (seconds) for automatic updates.
-pub const MIN_AUTO_UPDATE_INTERVAL_S: u64 = 30;
+pub const MIN_AUTO_UPDATE_INTERVAL_S: u64 = 60;
 /// Default GitHub repository for automatic updates.
 const DEFAULT_AUTO_UPDATE_REPO: &str = "wakamex/ghost-mind";
 

@@ -355,7 +355,7 @@ enum Command {
         /// Disable automatic rolling self-updates previously enabled with `--auto`.
         #[arg(long = "auto-off", conflicts_with = "auto")]
         auto_off: bool,
-        /// Check interval in seconds when `--auto` is enabled (default 120 s, minimum 30 s).
+        /// Check interval in seconds when `--auto` is enabled (default 120 s, minimum 60 s).
         #[arg(long = "auto-interval-s", default_value_t = DEFAULT_AUTO_UPDATE_INTERVAL_S)]
         auto_interval_s: u64,
         /// Check whether an update is available without downloading or replacing anything.

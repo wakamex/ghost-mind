@@ -16,10 +16,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 /// Canonical GitHub repository hosting `gmind` releases and edge builds.
 pub const DEFAULT_RELEASE_REPO: &str = "wakamex/ghost-mind";
@@ -372,8 +373,93 @@ fn curl_download_file(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Checks whether a newer `gmind` binary is available on the selected channel (`Stable` or `Edge`).
-pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateCheck> {
+/// Cached ETags per GitHub releases API URL so repeated polling returns HTTP 304 without
+/// consuming GitHub's unauthenticated 60 req/hr per-IP rate limit.
+fn releases_etag_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn extract_etag_header(headers: &str) -> Option<String> {
+    headers.lines().rev().find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("etag")
+            .then(|| val.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// Conditional HTTP GET via `curl` sending `If-None-Match` when an ETag is cached.
+/// Returns `Ok(None)` on HTTP 304 Not Modified (zero GitHub API quota cost).
+fn curl_get_text_conditional(url: &str, etag: Option<&str>) -> Result<Option<(String, Option<String>)>> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let hdr_tmp = std::env::temp_dir().join(format!(
+        "gmind_update_hdr_{}_{}.txt",
+        std::process::id(),
+        now_ms
+    ));
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-L",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "15",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: gmind-updater",
+    ]);
+    if let Some(tag) = etag.map(str::trim).filter(|t| !t.is_empty()) {
+        cmd.args(["-H", &format!("If-None-Match: {tag}")]);
+    }
+    cmd.arg("-D")
+        .arg(&hdr_tmp)
+        .args(["-w", "\n%{http_code}", "--", url]);
+    let out = cmd
+        .output()
+        .context("invoking `curl` (ensure curl is installed on PATH)")?;
+    let headers = std::fs::read_to_string(&hdr_tmp).unwrap_or_default();
+    let _ = std::fs::remove_file(&hdr_tmp);
+    if !out.status.success() {
+        bail!(
+            "HTTP fetch failed for {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = out.stdout;
+    let split = stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .context("missing HTTP status marker from curl")?;
+    let body = &stdout[..split];
+    let code: u16 = std::str::from_utf8(&stdout[split + 1..])
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .context("parsing HTTP status from curl")?;
+    match code {
+        304 => Ok(None),
+        200 => Ok(Some((
+            String::from_utf8_lossy(body).into_owned(),
+            extract_etag_header(&headers),
+        ))),
+        other => bail!(
+            "HTTP {other} for {url}: {}",
+            String::from_utf8_lossy(body).trim().chars().take(200).collect::<String>()
+        ),
+    }
+}
+
+fn check_for_update_conditional(
+    repo: &str,
+    channel: UpdateChannel,
+    use_etag: bool,
+) -> Result<Option<UpdateCheck>> {
     let target = release_target_for_current_host().to_owned();
     let current_version = gmind_mission::BUILD_VERSION.to_owned();
     let current_sha = gmind_mission::GIT_SHA.to_owned();
@@ -382,7 +468,28 @@ pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateChec
         UpdateChannel::Stable => "releases/latest",
         UpdateChannel::Edge => "releases?per_page=50",
     };
-    let raw = curl_get_text(&format!("https://api.github.com/repos/{repo}/{newest}"))?;
+    let url = format!("https://api.github.com/repos/{repo}/{newest}");
+    let raw = if use_etag {
+        let cached = releases_etag_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&url)
+            .cloned();
+        match curl_get_text_conditional(&url, cached.as_deref())? {
+            None => return Ok(None),
+            Some((text, new_etag)) => {
+                if let Some(etag) = new_etag {
+                    releases_etag_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(url, etag);
+                }
+                text
+            }
+        }
+    } else {
+        curl_get_text(&url)?
+    };
     let answer: Value = serde_json::from_str(&raw).context("parsing GitHub release JSON")?;
     let release = match channel {
         UpdateChannel::Stable => &answer,
@@ -394,7 +501,7 @@ pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateChec
         Some(sha) => current_sha.trim_end_matches("-dirty") != sha,
         None => stable_tag_is_newer(&tag, &current_version),
     };
-    Ok(UpdateCheck {
+    Ok(Some(UpdateCheck {
         channel,
         repo: repo.to_owned(),
         target,
@@ -406,7 +513,13 @@ pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateChec
         asset_name,
         download_url,
         sums_url,
-    })
+    }))
+}
+
+/// Checks whether a newer `gmind` binary is available on the selected channel (`Stable` or `Edge`).
+pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateCheck> {
+    check_for_update_conditional(repo, channel, false)?
+        .context("unexpected 304 Not Modified without If-None-Match")
 }
 
 /// Downloads, SHA-256 verifies, extracts, and installs (or swaps into a running daemon) the
@@ -493,7 +606,9 @@ pub fn fetch_staged_auto_update(cfg: &AutoUpdateConfig) -> Result<Option<StagedA
     } else {
         UpdateChannel::Edge
     };
-    let check = check_for_update(&cfg.repo, channel)?;
+    let Some(check) = check_for_update_conditional(&cfg.repo, channel, true)? else {
+        return Ok(None);
+    };
     let id = check
         .available_sha
         .clone()

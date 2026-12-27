@@ -84,6 +84,15 @@ fn main() {
         run_stub_daemon(&status_file, &control_file);
         return;
     }
+    // Respect `cargo test --workspace <filter>` positional filters so unrelated filtered runs skip this binary.
+    let filters: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    if !filters.is_empty() && !filters.iter().any(|f| "real_swap".contains(f)) {
+        return;
+    }
 
     let tmp_root = std::env::temp_dir().join(format!(
         "gmind_real_swap_{}_{}",

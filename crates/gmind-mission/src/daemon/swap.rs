@@ -356,7 +356,9 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         ) {
             Ok(ver) => ver,
             Err(err) => {
-                if let Some(ref id) = opts.skip_on_fail {
+                if staged.exists()
+                    && let Some(ref id) = opts.skip_on_fail
+                {
                     let _ = record_skipped_update(&opts.status_file, id, &format!("{err:#}"));
                 }
                 return Err(err);
