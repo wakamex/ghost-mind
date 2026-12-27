@@ -2973,7 +2973,7 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 String::new()
             };
             format!(
-                "Pick and attack one qualifying flying solo player ship ({hours_clause}not on never_attack, outside Creches) with kite_drill (attack_player)"
+                "Pick and attack one qualifying flying solo player ship ({hours_clause}not on never_attack) with kite_drill (attack_player)"
             )
         }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),

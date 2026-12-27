@@ -60,8 +60,6 @@ pub(super) fn wrong_pilot(
 
 /// Default minimum hours played required for `kite_drill` with `hunt_players = true` (0 = off).
 pub(crate) const DEFAULT_HUNT_MIN_HOURS: f64 = 0.0;
-/// Radius (m) within which nearby Creche structures disqualify autonomous `hunt_players`.
-const HUNT_CRECHE_SEARCH_M: f64 = 300_000.0;
 /// Time window (s) over which a candidate ship must move in 3D to count as really flying.
 const HUNT_MOTION_SAMPLE: Duration = Duration::from_secs(3);
 /// Minimum average 3D speed (m/s) across `HUNT_MOTION_SAMPLE` to count as really flying.
@@ -70,55 +68,6 @@ const HUNT_MIN_SPEED_MPS: f64 = 5.0;
 const HUNT_MIN_MOVED_M: f64 = 15.0;
 /// Minimum seconds between self-scans when a drill or hunt watches an empty grid.
 const DRILL_RESCAN_MIN: Duration = Duration::from_secs(30);
-
-/// Checks whether the ship is in an avoided/Creche system or beside a Creche structure.
-async fn in_or_beside_creche(
-    client: &mut impl GhostClient,
-    solar_system_id: u64,
-    overlay: &crate::overlay::LocalOverlay,
-    extra_creche_systems: &[u64],
-) -> Option<String> {
-    if overlay.creche_systems.contains(&solar_system_id) || extra_creche_systems.contains(&solar_system_id) {
-        return Some(format!("system {solar_system_id} is a Creche system"));
-    }
-    if overlay.avoid_systems.contains(&solar_system_id) {
-        return Some(format!("system {solar_system_id} is in avoid_systems"));
-    }
-    let nearby = match client.call("list_nearby", json!({"distance": HUNT_CRECHE_SEARCH_M})).await {
-        Ok(nearby) => nearby,
-        Err(_) => return Some("could not check nearby Creche structures".to_owned()),
-    };
-    for obj in nearby["objects"].as_array().into_iter().flatten() {
-        let name = obj["name"].as_str().unwrap_or("");
-        let type_name = obj["type_name"].as_str().unwrap_or("");
-        let group_name = obj["group_name"].as_str().unwrap_or("");
-        let name_lc = name.to_ascii_lowercase();
-        let type_lc = type_name.to_ascii_lowercase();
-        let group_lc = group_name.to_ascii_lowercase();
-        let is_creche = name_lc.contains("creche")
-            || type_lc.contains("creche")
-            || group_lc.contains("creche")
-            || name_lc.contains("keeper's assembly")
-            || type_lc.contains("keeper's assembly")
-            || group_lc.contains("keeper's assembly")
-            || overlay.creches.keys().any(|k| {
-                k.eq_ignore_ascii_case(name)
-                    || k.eq_ignore_ascii_case(type_name)
-                    || k.eq_ignore_ascii_case(group_name)
-            });
-        if is_creche {
-            let label = if !type_name.is_empty() {
-                type_name
-            } else if !name.is_empty() {
-                name
-            } else {
-                group_name
-            };
-            return Some(format!("near Creche structure \"{label}\""));
-        }
-    }
-    None
-}
 
 async fn sample_world_position(client: &mut impl GhostClient, ball_id: &str) -> Option<(Vec3, Instant)> {
     let asks = [("get_ship_state", json!({})), ("get_direction", json!({"ball_id": ball_id}))];
@@ -170,11 +119,11 @@ enum HuntPick {
 
 /// Autonomously selects one qualifying player ship in view by the standing hunt rule:
 /// optional `min_hours` played (default 0 = off; unknown hours skipped only when `min_hours > 0`),
-/// not on `never_attack` (union of overlay and
-/// per-order `hunt.never_attack`), not a friend or tribe member, not in/beside a Creche,
-/// alone (the only non-friend piloted player ship in view), really flying (moving >= 5 m/s /
-/// 15 m over 3 s in 3D), and passing the duel policy gate when a policy is loaded. Returns
-/// `HuntPick::None` with explicit reasons whenever no target qualifies within `params.watch`.
+/// not on `never_attack` (union of overlay and per-order `hunt.never_attack`), not a friend or
+/// tribe member, not in `overlay.avoid_systems`, alone (the only non-friend piloted player ship
+/// in view), really flying (moving >= 5 m/s / 15 m over 3 s in 3D), and passing the duel policy
+/// gate when a policy is loaded. Returns `HuntPick::None` with explicit reasons whenever no
+/// target qualifies within `params.watch`.
 async fn pick_hunt_target(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
@@ -231,25 +180,19 @@ async fn pick_hunt_target(
         return Ok(finish_none(ctx.options, skips));
     }
 
-    let extra_creche = params.hunt.map_or(&[][..], |h| h.creche_systems.as_slice());
     let min_hours = params.min_hours.unwrap_or(DEFAULT_HUNT_MIN_HOURS);
     let deadline = Instant::now() + params.watch;
     let mut motion_track: Option<(String, u64, Vec3, Instant)> = None;
-    let mut creche_checked_system: Option<u64> = None;
     let mut scan_cone: usize = 0;
     let mut scan_unavailable = false;
     let mut last_scan_sweep: Option<Instant> = None;
 
     loop {
         let snap = ctx.look(client, "checking hunt area").await?;
-        if creche_checked_system != Some(snap.solar_system_id) {
-            if let Some(why) =
-                in_or_beside_creche(client, snap.solar_system_id, &ctx.options.overlay, extra_creche).await
-            {
-                record_skip(ctx.options, json!({"reason": &why}), why);
-                return Ok(finish_none(ctx.options, skips));
-            }
-            creche_checked_system = Some(snap.solar_system_id);
+        if ctx.options.overlay.avoid_systems.contains(&snap.solar_system_id) {
+            let why = format!("system {} is in avoid_systems", snap.solar_system_id);
+            record_skip(ctx.options, json!({"reason": &why}), why);
+            return Ok(finish_none(ctx.options, skips));
         }
         let hull_frac = if snap.hull_hp > 0.0 {
             ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)

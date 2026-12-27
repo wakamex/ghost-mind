@@ -141,8 +141,9 @@ pub struct HuntRoster {
     /// `overlay.toml` (`[pilot_hours]` / `pilot_profiles.hours_played`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pilot_hours: BTreeMap<String, f64>,
-    /// Extra solar system IDs treated as Creche systems alongside `overlay.toml`
-    /// (`creche_systems` and `avoid_systems`).
+    /// Legacy field kept for backward compatibility with existing order files; ignored by
+    /// `hunt_players` (use `overlay.toml` `avoid_systems` to exclude whole systems, and
+    /// `never_attack` or `min_hours` to protect specific or new pilots).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub creche_systems: Vec<u64>,
     /// Extra character IDs that must never be attacked, unioned with `overlay.toml`
@@ -659,16 +660,17 @@ pub enum Step {
         pilot: Option<u64>,
         /// Autonomously pick and attack one qualifying player ship in view by the standing hunt
         /// rule: optional `min_hours` played (default 0 = off), not on `never_attack`, not a friend
-        /// or tribe member, not in/beside a Creche, alone, really flying (moving in 3D), and
-        /// passing the duel policy gate when a policy is loaded. Counts as `attack_player`.
+        /// or tribe member, not in `overlay.avoid_systems`, alone, really flying (moving in 3D),
+        /// and passing the duel policy gate when a policy is loaded. Counts as `attack_player`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hunt_players: Option<bool>,
         /// Optional minimum hours played required for `hunt_players` (default 0 = off; unknown
         /// hours are skipped only when set above 0).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_hours: Option<f64>,
-        /// Optional per-order hunt roster (`pilot_hours`, `creche_systems`, `never_attack`)
-        /// merged with `overlay.toml` so shared `hunt_players` orders need no local setup.
+        /// Optional per-order hunt roster (`pilot_hours`, `never_attack`; legacy `creche_systems`
+        /// accepted and ignored) merged with `overlay.toml` so shared `hunt_players` orders need no
+        /// local setup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hunt: Option<Box<HuntRoster>>,
         /// Optional `group_fire` death-chance limit for this drill (0.0 to 1.0; default 0.10; 1.0 turns off leaving).

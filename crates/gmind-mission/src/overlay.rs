@@ -266,8 +266,9 @@ pub struct LocalOverlay {
     pub pilot_hours: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_systems: Vec<u64>,
-    /// Solar system IDs known to contain Creches, excluded from autonomous `hunt_players` picks
-    /// in addition to live nearby Creche structure checks.
+    /// Legacy field kept for backward compatibility with existing `overlay.toml` files; ignored
+    /// by `hunt_players` (use `avoid_systems` to exclude whole systems, and `never_attack` or
+    /// `min_hours` to protect specific or new pilots).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub creche_systems: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

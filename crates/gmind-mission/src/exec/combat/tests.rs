@@ -2419,10 +2419,10 @@ kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
         npc
     };
     let flying_target = |id: &'static str, name: &'static str, pid: u64| flying_target_at(id, name, pid, 14_000.0);
-    let make_opts = |hours: Option<f64>, never: Option<Vec<u64>>, policy: Option<Arc<crate::duel::DuelPolicy>>, creche_sys: Vec<u64>| {
+    let make_opts = |hours: Option<f64>, never: Option<Vec<u64>>, policy: Option<Arc<crate::duel::DuelPolicy>>, avoid_sys: Vec<u64>| {
         let mut overlay = LocalOverlay {
             never_attack: never,
-            creche_systems: creche_sys,
+            avoid_systems: avoid_sys,
             ..LocalOverlay::default()
         };
         if let Some(h) = hours {
@@ -2436,13 +2436,13 @@ kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
     let good_policy = pilot_policy("TargetPilot", 0.0, 3_600);
     let bad_policy = pilot_policy("TargetPilot", 0.50, 3_600);
 
-    // 2. Skip cases: < 20 h, unknown hours, missing never_attack, on never_attack, Creche system, not alone, parked, out of reach, bad odds.
+    // 2. Skip cases: < 20 h, unknown hours, missing never_attack, on never_attack, avoid_systems, not alone, parked, out of reach, bad odds.
     let skip_cases: Vec<(&str, Vec<Npc>, RunOptions)> = vec![
         ("under_20h", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(19.5), Some(vec![]), None, vec![])),
         ("unknown_hours", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(None, Some(vec![]), None, vec![])),
         ("missing_never_attack", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(40.0), None, None, vec![])),
         ("never_attack", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(40.0), Some(vec![42001]), None, vec![])),
-        ("creche_system", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(40.0), Some(vec![]), None, vec![30_000_001])),
+        ("avoid_system", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(40.0), Some(vec![]), None, vec![30_000_001])),
         (
             "not_alone",
             vec![
@@ -2516,24 +2516,49 @@ kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
         assert_eq!(out["shots_fired"], 0, "owner never_attack must still protect: {out}");
         assert!(out["why"].as_str().unwrap_or("").contains("never_attack"), "{out}");
 
-        // Order-carried creche_systems blocks hunting in that system even with an empty local overlay.
+        // Legacy creche_systems in both overlay.toml and hunt.creche_systems are accepted for
+        // backward compatibility and ignored (no system-wide or nearby-Creche exclusion), while
+        // baby protection (never_attack, min_hours, parked) still applies in that system.
         let creche_order: crate::step::Step = serde_json::from_value(json!({
             "do": "kite_drill",
             "hunt_players": true,
+            "min_hours": 20.0,
             "watch_s": 5.0,
             "max_shots": 1,
             "hunt": {
-                "pilot_hours": {"42001": 35.0},
+                "pilot_hours": {"42001": 35.0, "42002": 1.0},
                 "creche_systems": [30_000_001],
-                "never_attack": []
+                "never_attack": [42003]
             }
         }))
         .unwrap();
+        let creche_overlay = LocalOverlay {
+            creche_systems: vec![30_000_001],
+            ..LocalOverlay::default()
+        };
+        let creche_opts = RunOptions::by(creche_overlay);
+
+        // Veteran in a Creche system: engages without running a nearby-Creche list_nearby gate.
         let mut game = range(&[]);
         game.npcs = vec![flying_target("p-1", "TargetPilot", 42001)];
-        let out = game.share(async |mut link| execute_step(&mut link, &creche_order, 0.0, &empty_opts).await).await.unwrap();
-        assert_eq!(out["shots_fired"], 0, "order creche_systems must block: {out}");
-        assert!(out["why"].as_str().unwrap_or("").contains("Creche"), "{out}");
+        let out = game.share(async |mut link| execute_step(&mut link, &creche_order, 0.0, &creche_opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 1, "creche_systems must not exclude a qualifying veteran: {out}");
+        assert!(
+            !game.calls.contains_key("list_nearby"),
+            "hunt_players must not block on nearby Creche structures: {:?}",
+            game.calls
+        );
+
+        // New player (< min_hours) and protected pilot (never_attack) remain protected in that same Creche system.
+        let mut game = range(&[]);
+        game.npcs = vec![flying_target("p-new", "NewPilot", 42002)];
+        let out = game.share(async |mut link| execute_step(&mut link, &creche_order, 0.0, &creche_opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 0, "new player under min_hours must stay protected in Creche system: {out}");
+
+        let mut game = range(&[]);
+        game.npcs = vec![flying_target("p-prot", "ProtectedPilot", 42003)];
+        let out = game.share(async |mut link| execute_step(&mut link, &creche_order, 0.0, &creche_opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 0, "never_attack pilot must stay protected in Creche system: {out}");
     }
 
     // 2b. Damaged ship (hull_frac <= 0.40) without a duel policy must skip rather than arming and retreating.
