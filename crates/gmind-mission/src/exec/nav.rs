@@ -9,7 +9,7 @@ use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, evaluate_step_safety, pending_signal, verify_snapshot};
 use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
-use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around};
+use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around, shut_off};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
 use crate::exec::shell::{inoculate, look_after};
@@ -467,7 +467,7 @@ const PASS_BESIDE_M: f64 = 1_100.0;
 /// ship that is up to 4 km too far or not far enough along the line can still jump from there.
 const PASS_GATE_M: f64 = 2_000.0;
 /// From how far on the ship takes such a Leap. From nearer, even the shortest one can run past the body.
-const PASS_FROM_M: f64 = 4_000.0;
+pub(crate) const PASS_FROM_M: f64 = 4_000.0;
 /// What a Leap takes of the ship's charge.
 const LEAP_MJ_PER_S: f64 = 2.0;
 /// What braking takes at most: the first Leap goes on for up to 0.7 s longer, and the one back takes as long.
@@ -484,6 +484,9 @@ struct Pass<'a> {
     reach_m: f64,
     /// Whether the game has seen the way to be free up to there, so that it takes no detour hook to know that.
     is_free: bool,
+    /// How long the ship would take to what it can go to instead. When something keeps the way to the body shut and the
+    /// rest of it should take longer than this, the ship turns away.
+    other_s: f64,
 }
 
 /// A Leap that passes beside a body.
@@ -568,15 +571,17 @@ pub(crate) async fn fly_point(
 
 /// Travel to within `gap_m` of something small in open space, such as a wreck, where the ship may still coast at some
 /// 600 m/s, but comes to rest within that distance. A Leap goes beside it when the detour hook knows the way to be clear,
-/// and otherwise ends short of it as usual.
+/// and otherwise ends short of it as usual. Fails with [`NoWay`] when the way stays shut and should take longer than
+/// `other_s`, in which the ship would get to something else.
 pub(crate) async fn travel_into_reach(
     client: &mut impl GhostClient,
     destination: Vec3,
     ball_id: Option<&str>,
     gap_m: f64,
+    other_s: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { ball_id, beside_m: PASS_BESIDE_M, reach_m: gap_m, is_free: false };
+    let pass = Pass { ball_id, beside_m: PASS_BESIDE_M, reach_m: gap_m, is_free: false, other_s };
     travel(client, &spot(destination), gap_m, Some(pass), None, ctx).await
 }
 
@@ -589,7 +594,8 @@ pub(crate) async fn travel_to_gate(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let pass = Pass { ball_id: Some(ball_id), beside_m: PASS_GATE_M, reach_m: gap_m, is_free: false };
+    let ball_id = Some(ball_id);
+    let pass = Pass { ball_id, beside_m: PASS_GATE_M, reach_m: gap_m, is_free: false, other_s: f64::INFINITY };
     travel(client, ball, gap_m, Some(pass), None, ctx).await
 }
 
@@ -861,7 +867,8 @@ fn end_of_best(
 
 /// Flies to near `place`, to which the way is free.
 async fn leap_near(client: &mut impl GhostClient, place: Vec3, ctx: &mut ExecContext<'_>) -> Result<()> {
-    let pass = Pass { ball_id: None, beside_m: 0.0, reach_m: ASIDE_GAP_M, is_free: true };
+    let pass =
+        Pass { ball_id: None, beside_m: 0.0, reach_m: ASIDE_GAP_M, is_free: true, other_s: f64::INFINITY };
     travel(client, &spot(place), ASIDE_GAP_M, Some(pass), None, ctx).await?;
     Ok(())
 }
@@ -894,6 +901,9 @@ async fn travel(
     let mut passed = false;
     let mut leg_from_m = 0.0;
     let mut leg_since = tokio::time::Instant::now();
+    // What stood in the way of the last leg, and from when and how far the ship has been flying aside of such things.
+    let mut met: Option<String> = None;
+    let mut aside: Option<(tokio::time::Instant, f64)> = None;
 
     loop {
         let snap = ctx.read(client).await?;
@@ -932,8 +942,22 @@ async fn travel(
                 let flown_m = ship["max_speed"].as_f64().unwrap_or(0.0) * leg_since.elapsed().as_secs_f64();
                 flown_m > 2.0 * leg_from_m
             };
+            // The rest of the way at the pace so far. When a sidestep makes no net progress toward the target
+            // (`from_m <= dist`), `rest_s` is infinite so the ship turns away immediately if the line is still shut.
+            let rest_s = aside.map_or(0.0, |(since, from_m)| {
+                since.elapsed().as_secs_f64() * dist / (from_m - dist).max(0.0)
+            });
+            let takes_too_long = match pass {
+                Some(Pass { ball_id: Some(body), other_s, .. }) if rest_s > other_s => {
+                    let just_looted = ctx.looted_last.as_ref().map(|(id, _)| id.as_str());
+                    !shut_off(client, vec![body.to_owned()], just_looted).await.is_empty()
+                }
+                _ => false,
+            };
+            // How the guided flight ended does not tell why a Leap had to end elsewhere.
+            let end = met.take().map(|what| format!("{what} is in the way")).or(end);
             let end = end.unwrap_or_else(|| "still under way".into());
-            if hops >= max_hops || wanders || end.starts_with("blocked") {
+            if hops >= max_hops || wanders || takes_too_long || end.starts_with("blocked") {
                 let _ = client.call("stop", json!({})).await;
                 let why = format!("travel ended {:.1} km short after {hops} legs: {end}", dist / 1_000.0);
                 return Err(NoWay(why).into());
@@ -1059,6 +1083,10 @@ async fn travel(
             leap.release(client).await;
             leaps_used += usize::from(leap.engaged());
             passed |= leap.passes();
+            met = leap.met.take();
+            if leap.flies_aside {
+                aside.get_or_insert((leg_since, leg_from_m));
+            }
         }
         flown?;
     }
@@ -2053,7 +2081,7 @@ mod tests {
         let detour_hook = Some(WaypointDetourHook::parse_spec(&format!("echo {reply}")).unwrap());
         let opts = RunOptions { detour_hook, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let done = travel_into_reach(&mut game, wreck, Some("wreck-1"), 2_400.0, &mut ctx).await.unwrap();
+        let done = travel_into_reach(&mut game, wreck, Some("wreck-1"), 2_400.0, f64::INFINITY, &mut ctx).await.unwrap();
         assert!(done["remaining_m"].as_f64().unwrap() <= 2_450.0, "{distance_m} m: {done}");
         game
     }
@@ -2071,7 +2099,7 @@ mod tests {
                 game.wrecks = vec![("wreck-1", "Spawn Container", wreck)];
                 let options = RunOptions::default();
                 let mut ctx = ExecContext::new(0.0, &options);
-                let went = travel_into_reach(&mut game, wreck, Some("wreck-1"), 2_400.0, &mut ctx).await;
+                let went = travel_into_reach(&mut game, wreck, Some("wreck-1"), 2_400.0, f64::INFINITY, &mut ctx).await;
                 let case = format!("{radius} m, nose {off_deg} degrees off: {:.1} s, {went:?}", game.time_s);
                 assert!(went.is_ok() && game.time_s < most_s, "{case}");
             }
@@ -2233,7 +2261,8 @@ mod tests {
         let detour_hook = Some(WaypointDetourHook::parse_spec(r#"echo {"kind":"shut"}"#).unwrap());
         let opts = RunOptions { detour_hook, ..RunOptions::default() };
         let mut game = LeapGame::new(start, place, 30.0);
-        let went = travel_into_reach(&mut game, place, None, 2_400.0, &mut ExecContext::new(0.0, &opts)).await;
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let went = travel_into_reach(&mut game, place, None, 2_400.0, f64::INFINITY, &mut ctx).await;
         assert!(went.unwrap_err().is::<NoWay>());
         assert_eq!((game.flown_from.len(), game.engaged.len()), (0, 0));
     }

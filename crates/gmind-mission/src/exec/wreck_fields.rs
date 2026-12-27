@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 /// where it has landed. A leg to the next place with wrecks: so much for each, and so much for each metre.
 const CAST_S: f64 = 62.0;
 const LEG_S: f64 = 24.0;
-const LEG_S_PER_M: f64 = 0.17e-3;
-const LOOT_S: f64 = 6.0;
+pub(crate) const LEG_S_PER_M: f64 = 0.17e-3;
+/// How much longer such a leg takes when something stands in its way: the mean of 125 flights.
+pub(crate) const SHUT_S: f64 = 40.0;
+pub(crate) const LOOT_S: f64 = 6.0;
 const SCAN_S: f64 = 7.3;
 /// A field with fewer known places probably has more, as all that were seen often do. So the ship looks for wrecks on
 /// all sides of it too, with scans aimed this far from the landing.
@@ -125,7 +127,7 @@ pub(crate) fn wrecks_per_min(there: Vec3, far_m: f64, wrecks: &[Vec3], cast_over
 }
 
 /// How long the ship takes to a place `far_m` away.
-fn leg_s(far_m: f64, cast_over_m: f64) -> f64 {
+pub(crate) fn leg_s(far_m: f64, cast_over_m: f64) -> f64 {
     if far_m > cast_over_m {
         CAST_S
     } else if far_m > DEFAULT_LOOT_STANDOFF_M {

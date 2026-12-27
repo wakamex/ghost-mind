@@ -818,6 +818,8 @@ pub(crate) struct LeapGame {
     /// to come.
     pub others: Vec<(&'static str, Vec3, f64)>,
     pub news: Vec<(f64, &'static str)>,
+    /// More rocks that stand in the ship's way: centre and radius. The game lists none of them.
+    pub rubble: Vec<(Vec3, f64)>,
     /// When the ship is locked and hit, and the damage. The game tells the daemon's `signals` of that
     /// and of each landing.
     pub hits: Vec<(f64, f64)>,
@@ -971,7 +973,9 @@ impl LeapGame {
     /// A ship at rest at `position`, its nose `off_deg` degrees away from `target`.
     pub fn new(position: Vec3, target: Vec3, off_deg: f64) -> Self {
         let line = normalize(sub(target, position)).unwrap();
-        let side = normalize(cross(line, [0.0, 1.0, 0.0])).unwrap();
+        let side = normalize(cross(line, [0.0, 1.0, 0.0]))
+            .or_else(|| normalize(cross(line, [0.0, 0.0, 1.0])))
+            .unwrap();
         let off = off_deg.to_radians();
         let mut mock = MockClient::new();
         mock.set_default(
@@ -1140,6 +1144,7 @@ impl LeapGame {
             followed_after_s: VecDeque::new(),
             others: Vec::new(),
             news: Vec::new(),
+            rubble: Vec::new(),
             hits: Vec::new(),
             signals: EventSignals::new(),
             repair_unit: None,
@@ -1469,6 +1474,11 @@ impl LeapGame {
         let size_ls: f64 = size.trim_end_matches(" LS").replace(',', "").parse().unwrap();
         let is_inside = here != BEYOND && norm(point) < 2.5 * size_ls * 299_792_458.0;
         if is_inside { here } else { BEYOND }
+    }
+
+    /// What the ship can run into.
+    fn hulls(&self) -> impl Iterator<Item = &(Vec3, f64)> {
+        self.rock.iter().chain(&self.gate).chain(&self.rubble)
     }
 
     /// Whether something is in the line of a cast to a point, or to SYS-B.
@@ -1842,7 +1852,7 @@ impl LeapGame {
                 }
             }
             if !self.goes_around || self.leaping() || norm(self.velocity) > 2.0 * self.cruise_mps {
-                for (centre, radius) in self.rock.iter().chain(&self.gate) {
+                for (centre, radius) in self.hulls() {
                     let from_centre = norm(sub(self.position, *centre));
                     assert!(
                         from_centre > *radius,
@@ -2434,10 +2444,15 @@ impl LeapGame {
                     let direction = normalize(sum).unwrap();
                     ((0..3).filter_map(name).collect::<Vec<_>>().join("-"), direction)
                 });
-                let toward = args["ball_id"].as_str().and_then(|id| Some((id, self.ball(id)?)));
+                let ball_id = args["ball_id"].as_str();
+                let toward = ball_id.and_then(|id| Some((id, self.ball(id)?)));
+                if let (Some(id), None) = (ball_id, toward) {
+                    return Some(Err(no_object(id)));
+                }
                 let wrecks = self.wrecks.iter().map(|wreck| (wreck.0, (wreck.2, HULL_M)));
+                let rubble = self.rubble.iter().map(|&hull| ("rubble", hull));
                 let (rock, gate) = (self.rock.map(|rock| ("rock-1", rock)), self.gate.map(|gate| ("7001", gate)));
-                let hulls: Vec<_> = wrecks.chain(rock).chain(gate).collect();
+                let hulls: Vec<_> = wrecks.chain(rock).chain(gate).chain(rubble).collect();
                 // What a beam touches from the start blinds the whole look.
                 let from_m = |(centre, radius): &(Vec3, f64)| norm(sub(*centre, self.position)) - radius;
                 let is_blind = hulls.iter().any(|(_, hull)| from_m(hull) < width_m);

@@ -17,9 +17,10 @@ use crate::runner::RunOptions;
 use crate::telemetry::LogSink;
 use anyhow::{Context, Result, anyhow};
 use ghost_world::leap::{LeapShipParams, leap_hold_left_s};
-use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
+use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -140,6 +141,34 @@ pub(crate) async fn look_around(client: &mut impl GhostClient, distance_m: f64) 
     Ok(Around { free: free.into_iter().map(|(way, _)| way).collect(), blocked })
 }
 
+/// The most looks that go into one batch.
+pub(crate) const LOOKS_AT_ONCE: usize = 8;
+
+/// Which of these objects, up to `LOOKS_AT_ONCE`, the ship cannot fly straight to, as far as the game looks and tells.
+/// An object blocked only by `ignore` (such as a wreck just looted that is about to vanish) is not counted as shut off.
+pub(crate) async fn shut_off(
+    client: &mut impl GhostClient,
+    ids: Vec<String>,
+    ignore: Option<&str>,
+) -> HashSet<String> {
+    if ids.is_empty() {
+        return HashSet::new();
+    }
+    let look = |id: &String| ("look_around", json!({"reach": LONGEST_LOOK_M, "width": LANE_M, "ball_id": id}));
+    let looks: Vec<_> = ids.iter().map(look).collect();
+    let told = client.call_batch(&looks).await.unwrap_or_default();
+    let is_shut = |around: Result<Value>| {
+        let around = around.unwrap_or_default();
+        let mut looks = around["looks"].as_array().into_iter().flatten();
+        looks.any(|look| {
+            look["name"] == "toward"
+                && look["clear"] == false
+                && ignore.is_none_or(|skip| parse_id_string(&look["ball_id"]).as_deref() != Some(skip))
+        })
+    };
+    ids.into_iter().zip(told).filter_map(|(id, around)| is_shut(around).then_some(id)).collect()
+}
+
 /// How far along its `way` a ship at `from` comes into `reach`, when that way also ends in there. It is infinite when the
 /// way ends outside, and not above zero when the ship is there already.
 fn way_into(reach: &Sphere, from: Vec3, way: Vec3) -> f64 {
@@ -206,6 +235,9 @@ pub(crate) struct LeapLeg {
     leap_mps: Option<f64>,
     /// Set from when the ship lets go of its first Leap to brake with another.
     brake: Option<Brake>,
+    /// What stood in the way when the leg had to end elsewhere, and whether it flies aside of that.
+    pub(crate) met: Option<String>,
+    pub(crate) flies_aside: bool,
     /// The way was seen to be free up to this far from `target`, or beyond it when this is negative.
     unseen_m: f64,
     /// How far beyond `target` the next thing stands that a ship could run into while it turns round to brake.
@@ -257,6 +289,8 @@ impl LeapLeg {
             rests: None,
             leap_mps: None,
             brake: None,
+            met: None,
+            flies_aside: false,
             unseen_m: 0.0,
             behind_m: f64::INFINITY,
             tau_s,
@@ -337,8 +371,11 @@ impl LeapLeg {
     /// the next one goes on, so the ship need not come to rest first.
     fn ends_elsewhere(&mut self, reason: &str, left_m: f64, met: &Value) {
         (self.reach, self.spare_s) = (None, RELEASE_SPARE_S);
+        let (what, after_m) = (&met["type_name"], met["distance"].as_f64().map(f64::round));
+        // The game has no name for some of what it draws.
+        let name = what.as_str().filter(|name| !name.is_empty()).unwrap_or("something");
+        self.met = after_m.map(|_| name.to_owned());
         if let Some(ref sink) = self.log {
-            let (what, after_m) = (&met["type_name"], met["distance"].as_f64().map(f64::round));
             let why = json!({"reason": reason, "left_m": left_m.round(), "met": what, "met_after_m": after_m});
             sink.write("decision", "leap_ends_elsewhere", why);
         }
@@ -460,7 +497,7 @@ impl LeapLeg {
                         self.target = add(from, scale(aside, aside_m));
                         let left_m = norm(sub(to_target, scale(aside, aside_m)));
                         self.ends_elsewhere("flies aside of what is in the way", left_m, met);
-                        self.swings_in = false;
+                        (self.flies_aside, self.swings_in) = (true, false);
                     }
                     self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
                     self.order_turn(client, false).await?;
@@ -791,6 +828,23 @@ mod tests {
     use crate::exec::leap_game::{LEAP_ID, LeapGame};
     use crate::runner::RunOptions;
     use crate::safety::{SafetyLimits, build_live_world_state, read_safety_snapshot};
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_is_shut_off_when_something_else_stands_before_it() {
+        let here = [500_000.0, 0.0, 0.0];
+        let ahead = |km: f64| add(here, [0.0, 1_000.0 * km, 0.0]);
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.wrecks = vec![
+            ("behind", "Spawn Container", ahead(20.0)),
+            ("before", "Spawn Container", ahead(5.0)),
+            ("away", "Spawn Container", ahead(-20.0)),
+            ("too far", "Spawn Container", add(here, [0.0, 0.0, 80_000.0])),
+        ];
+        game.rubble = vec![(ahead(10.0), 500.0)];
+        let ask = ["behind", "before", "away", "too far", "unknown"].map(str::to_owned).to_vec();
+        assert_eq!(shut_off(&mut game, ask, None).await, HashSet::from(["behind".to_owned()]));
+        assert!(shut_off(&mut game, Vec::new(), None).await.is_empty());
+    }
 
     /// Flies one leg to `target` past a rock at `centre`, which the model does not let a Leap touch, with the
     /// nose turned `off_deg` away from the target. Returns the game and whether the Leap engaged.
