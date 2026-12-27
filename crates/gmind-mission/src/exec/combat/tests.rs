@@ -4067,3 +4067,85 @@ async fn pilot_drill_with_moves_closes_from_beyond_max_range_and_respects_other_
     assert_eq!(shots4.len(), 1);
     assert!(decisions(&log4, "drill_moves_up").len() >= 2, "expected >= 2 move-up legs for 2,200 km");
 }
+
+#[tokio::test(start_paused = true)]
+async fn kite_drill_caps_firing_at_weapon_slug_reach_and_logs_summary_on_early_exits() {
+    // 1. Early preflight/setup error (missing weapon) still logs drill_summary with reason.
+    let mut g2 = range(&[]);
+    g2.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+    let dir2 = tempfile::tempdir().unwrap();
+    let log_path2 = dir2.path().join("watch.ndjson");
+    let sink2 = LogSink::spawn(&log_path2, "gmind-test").unwrap();
+    let mut opts2 = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+    opts2.log = Some(sink2.clone());
+    let step2: crate::step::Step =
+        serde_json::from_value(json!({"do": "kite_drill", "pilot": 42001, "weapon": "Plasma Lance", "max_shots": 1}))
+            .unwrap();
+    let res2 = g2.share(async |mut link| execute_step(&mut link, &step2, 0.0, &opts2).await).await;
+    sink2.flush();
+    assert!(res2.is_err(), "expected missing weapon error");
+    let log2: Vec<Value> = std::fs::read_to_string(&log_path2)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let summaries2 = decisions(&log2, "drill_summary");
+    assert_eq!(summaries2.len(), 1, "early error must still log drill_summary: {summaries2:?}");
+    assert_eq!(summaries2[0]["shots_fired"], 0);
+    assert!(
+        summaries2[0]["ended"].as_str().unwrap_or("").contains("weapon not fitted"),
+        "{}",
+        summaries2[0]
+    );
+
+    // 2. hunt_players with no valid target logs drill_summary with skip reason.
+    let mut g3 = range(&[]);
+    let dir3 = tempfile::tempdir().unwrap();
+    let log_path3 = dir3.path().join("watch.ndjson");
+    let sink3 = LogSink::spawn(&log_path3, "gmind-test").unwrap();
+    let mut opts3 = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+    opts3.log = Some(sink3.clone());
+    let step3: crate::step::Step =
+        serde_json::from_value(json!({"do": "kite_drill", "hunt_players": true, "max_shots": 1})).unwrap();
+    let res3 = g3.share(async |mut link| execute_step(&mut link, &step3, 0.0, &opts3).await).await;
+    sink3.flush();
+    assert!(res3.is_ok(), "{res3:?}");
+    let log3: Vec<Value> = std::fs::read_to_string(&log_path3)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let summaries3 = decisions(&log3, "drill_summary");
+    assert_eq!(summaries3.len(), 1, "hunt_players none must log drill_summary: {summaries3:?}");
+    assert_eq!(summaries3[0]["shots_fired"], 0);
+
+    // 3. Even when max_range_m is set to 200 km (beyond Railgun 45 km slug reach), the drill never fires
+    //    past 45 km: it moves up inside slug reach first and fires from there.
+    let mut g4 = by_rules(range(&[]));
+    g4.npcs.push(Npc::player("p-wide", "WideRangeTarget", 42001, add(SHIP, [0.0, 55_000.0, 0.0])));
+    let mut opts4 = RunOptions::by(LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() });
+    opts4.limits.self_character_id = Some(OUR_PILOT);
+    let (out4, shots4, log4) = drill_and_log(
+        &mut g4,
+        json!({
+            "pilot": 42001,
+            "max_range_m": 200_000.0,
+            "max_shots": 1,
+            "moves": ["when distance > 17 km: close to 16 km", "otherwise: hold"],
+        }),
+        opts4,
+    )
+    .await;
+    let out4 = out4.unwrap_or_else(|e| panic!("wide max_range_m drill should move up inside slug reach and fire: {e:#}"));
+    assert_eq!(out4["shots_fired"], 1, "{out4}");
+    assert_eq!(shots4.len(), 1);
+    assert!(
+        shots4[0]["range_m"].as_f64().unwrap_or(999_999.0) <= 45_000.0,
+        "must never fire Railgun beyond 45 km slug reach: {}",
+        shots4[0]
+    );
+    assert!(
+        !decisions(&log4, "drill_moves_up").is_empty(),
+        "expected drill_moves_up before firing when target is 55 km away despite max_range_m=200 km"
+    );
+}

@@ -36,7 +36,8 @@ fn is_mining_beam_name(name: &str) -> bool {
         || lower.contains("crude matter extractor")
 }
 
-fn combat_weapon_range_m(name: &str) -> Option<f64> {
+/// Maximum effective firing reach (m) for known combat weapon families (`Railgun`, `Stuttergun`, `Needle`).
+pub fn combat_weapon_range_m(name: &str) -> Option<f64> {
     let lower = name.to_ascii_lowercase();
     if lower.contains("railgun") {
         Some(45_000.0)

@@ -66,7 +66,7 @@ pub(crate) const SHIELDS: &str = "shields";
 const STATE: [&str; 6] =
     ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 55] = [
+const NEWS: [&str; 63] = [
     "arbiter",
     "attacked_by",
     "auto_update_staged",
@@ -82,8 +82,16 @@ const NEWS: [&str; 55] = [
     "crafted",
     "death_screen",
     "dock_changed",
+    "drill_break_off",
+    "drill_cannot_go_round",
+    "drill_cannot_move_up",
+    "drill_line_blocked",
+    "drill_moves_up",
+    "drill_opens",
     "drill_shield_clear",
     "drill_shield_hold",
+    "drill_shot",
+    "drill_summary",
     "fetch_error",
     "fetch_ok",
     "fight_or_leave",
@@ -978,6 +986,20 @@ mod tests {
         assert!(records.is_sorted_by_key(|record| record.at));
         assert_eq!(records.iter().filter(|record| record.name == "get_vitals").count(), 1);
         assert_eq!(ship.report("list_cargo"), None);
+        // Drill summaries and reasons are forwarded in ship news logs.
+        for name in [
+            "drill_opens",
+            "drill_shot",
+            "drill_summary",
+            "drill_break_off",
+            "drill_line_blocked",
+            "drill_cannot_go_round",
+            "drill_moves_up",
+            "drill_cannot_move_up",
+        ] {
+            let line = record(500, "decision", name, "ok");
+            assert!(Record::of(&line).is_some(), "{name} must be forwarded in NEWS");
+        }
     }
 
     #[test]

@@ -1027,6 +1027,49 @@ pub async fn execute_kite_drill(
     params: &KiteDrillParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let mut logged_summary = false;
+    let res = execute_kite_drill_inner(client, params, ctx, &mut logged_summary).await;
+    if !logged_summary && let Some(ref sink) = ctx.options.log {
+        let ended = match &res {
+            Ok(val) => val["why"]
+                .as_str()
+                .or_else(|| val["ended"].as_str())
+                .unwrap_or("ended")
+                .to_owned(),
+            Err(err) => format!("{err:#}"),
+        };
+        let weapon_label = match &params.weapon {
+            ModuleTarget::ByName(name) => name.clone(),
+            ModuleTarget::ByType(by) => by.type_name.clone(),
+            ModuleTarget::ById(id) => id.to_string(),
+        };
+        let mut summary = json!({
+            "weapon": weapon_label,
+            "guns": 0,
+            "shots_fired": 0,
+            "hits": 0,
+            "misses": 0,
+            "kills": 0,
+            "damage": 0.0,
+            "ended": ended,
+        });
+        if params.hunt_players {
+            summary["hunt_players"] = json!(true);
+        }
+        if let Some(pilot_id) = params.pilot {
+            summary["pilot"] = json!(pilot_id);
+        }
+        sink.write("decision", "drill_summary", summary);
+    }
+    res
+}
+
+async fn execute_kite_drill_inner(
+    client: &mut impl GhostClient,
+    params: &KiteDrillParams<'_>,
+    ctx: &mut ExecContext<'_>,
+    logged_summary: &mut bool,
+) -> Result<Value> {
     let mut params = params.clone();
     let (initial_pilot_ship, opens) = if params.hunt_players && params.pilot.is_none() {
         match pick_hunt_target(client, &params, ctx).await? {
@@ -1059,7 +1102,6 @@ pub async fn execute_kite_drill(
         // As for a drill with moves of its own, which keeps its distance by them and fires at any speed.
         (params.max_ship_mps, params.min_range_m, params.cross_mps) = (f64::INFINITY, None, None);
     }
-    let params = &params;
     let frail = ["Frail Mycena".to_owned()];
     if let Some(name) = params.ship {
         anyhow::ensure!(!name.trim().is_empty(), "kite_drill ship must not be empty");
@@ -1093,6 +1135,19 @@ pub async fn execute_kite_drill(
         }
         (online.into_iter().map(Weapon::new).collect(), idle, arm_all_offline)
     };
+    if !params.unarmed
+        && params.ship.is_none()
+        && let Some(reach_m) = ghost_world::wire::combat_weapon_range_m(&weapons[0].module.type_name)
+    {
+        if params.max_range_m > reach_m {
+            params.move_up_m = params.move_up_m.max(params.max_range_m);
+            params.max_range_m = reach_m;
+        }
+        if let Some(min_m) = params.min_range_m.as_mut() {
+            *min_m = min_m.min((reach_m - 2_000.0).max(0.0));
+        }
+    }
+    let params = &params;
     if params.ship.is_some()
         && ctx.limits.self_character_id.is_none()
         && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
@@ -1315,6 +1370,7 @@ pub async fn execute_kite_drill(
     }
     if let Some(ref sink) = ctx.options.log {
         sink.write("decision", "drill_summary", summary.clone());
+        *logged_summary = true;
     }
     let why = ended?;
     if drill.shots == 0 && drill.held_for_shield.is_some() {
@@ -3338,6 +3394,12 @@ impl Drill<'_> {
     ) -> Option<Shot> {
         let (module_id, slugs, launch_s) = (self.weapons[gun].module.module_id.clone(), self.weapons[gun].slugs, self.launch_s());
         let Aim { to: aim, lead_s: flight_s, .. } = aim_after(&sight, self.params.slug_speed_mps, launch_s)?;
+        if !self.params.unarmed
+            && let Some(reach_m) = ghost_world::wire::combat_weapon_range_m(&self.weapons[gun].module.type_name)
+            && (flight_s - launch_s).max(0.0) * self.params.slug_speed_mps > reach_m
+        {
+            return None;
+        }
         let look_age_s = sight.at.elapsed().as_secs_f64();
         let order = weapon_aim_order(&module_id, aim);
         if self.eyes.breaks_off.borrow().is_some() {
