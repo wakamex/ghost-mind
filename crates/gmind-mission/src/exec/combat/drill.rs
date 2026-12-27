@@ -743,9 +743,10 @@ pub(super) struct Shot {
     /// Whether the aim was to follow the target's lead until the slug left, and how it did where the drill turned it.
     pub(super) follow_lead: bool,
     pub(super) follows: Option<Value>,
-    /// Which of the drill's guns fired it, and after how many of the drill's Leaps.
+    /// Which of the drill's guns fired it, after how many of the drill's Leaps, and from which firing spot.
     pub(super) gun: usize,
     pub(super) leaps: usize,
+    pub(super) spot: usize,
     /// How long after the order the drill took it that the slug would leave, which it aimed by.
     pub(super) launch_s: f64,
     /// How old the look by which the drill aimed it was when it gave the order.
@@ -861,6 +862,15 @@ pub(super) struct Drill<'a> {
     pub(super) round_way: Option<Vec3>,
     /// The target of the last slugs that should have met it and brought no hit, and how many in a row.
     pub(super) unmet: Option<(Value, usize)>,
+    /// Monotonic firing-spot generation incremented whenever the ship relocates, so stale in-flight slugs
+    /// from an earlier spot cannot corrupt the new spot's probe or unmet state.
+    pub(super) spot: usize,
+    /// Whether at least one slug has hit a target since the drill started or moved to this spot.
+    pub(super) spot_proved: bool,
+    /// Whether an unseen blocker has stopped on-target slugs since a slug last hit.
+    pub(super) unmet_blocked: bool,
+    /// How many targets at this spot have been blocked by unmet on-target slugs without a hit.
+    pub(super) spot_unmet_blocks: usize,
     /// The targets to which a cast quote checked the line since the drill last went round, and the one of them to which
     /// the quote saw something in the way or could not be had: the drill fires one slug at a time at that one until one
     /// hits, and leaves it after the first that should have met it and brought no hit.
@@ -922,9 +932,9 @@ pub(super) struct Drill<'a> {
     /// The times of the game's messages of hits that the drill has put down to its shots, which take them in the order
     /// that they come.
     pub(super) claimed: Vec<f64>,
-    /// The targets of the slugs on their way, one for each, and the targets in reach that those should destroy, which the
-    /// drill leaves to them.
-    pub(super) on_way: Vec<Value>,
+    /// The targets (and firing-spot generations) of the slugs on their way, one for each, and the targets in reach
+    /// that those should destroy, which the drill leaves to them.
+    pub(super) on_way: Vec<(Value, usize)>,
     pub(super) doomed: Vec<Value>,
     /// The most damage that destroyed a target of each kind, as the drill saw.
     pub(super) destroyed_by: BTreeMap<String, f64>,
@@ -1214,6 +1224,10 @@ async fn execute_kite_drill_inner(
         rounds: 0,
         round_way: None,
         unmet: None,
+        spot: 0,
+        spot_proved: false,
+        unmet_blocked: false,
+        spot_unmet_blocks: 0,
         quoted: Vec::new(),
         doubted: None,
         stacked: stacked_ids(ctx.options),
@@ -1527,8 +1541,7 @@ impl Drill<'_> {
             if self.params.ship.is_none() && self.leap_out(client, ctx).await? {
                 continue;
             }
-            let is_doubted = |ball_id: &Value| self.doubted.as_ref() == Some(ball_id);
-            if let Some((ball_id, unmet)) = self.unmet.take_if(|(ball_id, unmet)| *unmet >= UNMET || is_doubted(ball_id)) {
+            if let Some((ball_id, unmet)) = self.take_unmet_reached() {
                 let what = format!("what no look shows: {} that should have met the target hit nothing", slugs(unmet));
                 self.doubted = None;
                 self.block_beside(client, ball_id, unmet, what, ctx).await;
@@ -1944,7 +1957,7 @@ impl Drill<'_> {
             for fired in pending.extract_if(.., |fired| fired.outcome.is_some() && (done || cycles[fired.gun] != Some(fired.at))) {
                 fired.log(ctx.options.log.as_ref());
             }
-            if done || self.eyes.breaks_off.borrow().is_some() {
+            if done || self.eyes.breaks_off.borrow().is_some() || self.unmet_reached() {
                 return Ok(None);
             }
             // A gun is due as soon after its last shot as it could fire after an earlier one, and the drill looks quickly
@@ -1987,12 +2000,22 @@ impl Drill<'_> {
             } else if self.target.is_none() && !self.doomed.is_empty() {
                 Some("waiting for the slugs on their way".into())
             } else {
-                // A spar, and a drill at a target to which the line is in doubt, fire a slug only once they know what the
-                // last did.
+                // A spar, a cast-quote-doubted line, and an unproved NPC spot wait for probe slugs to resolve before
+                // pouring extra volleys into an unseen blocker.
                 let target = self.target.as_ref().map(|target| &target["ball_id"]);
-                let one_by_one = self.params.spar.is_some() || self.doubted.is_some() && self.doubted.as_ref() == target;
-                let has_aim = (known || !one_by_one) && self.has_looked_enough();
-                (!has_aim).then(|| "without an aim".into())
+                let spar_wait = self.params.spar.is_some() && !known;
+                let probe_wait = target.is_some_and(|ball_id| self.probe_waits(ball_id));
+                if probe_wait {
+                    patience = Patience::new(READY_LOOKS, pause);
+                }
+                let has_aim = !spar_wait && !probe_wait && self.has_looked_enough();
+                (!has_aim).then(|| {
+                    if probe_wait {
+                        "waiting for probe slugs to resolve".into()
+                    } else {
+                        "without an aim".into()
+                    }
+                })
             };
             // Without a target, the drill waits for the ship to slow down until the game lists the ships around, which
             // takes some 12 s after a Leap at 2 km/s, and only then for an aim.
@@ -2323,8 +2346,91 @@ impl Drill<'_> {
         }
     }
 
+    /// Advances the firing-spot generation after the ship relocates, clearing per-spot probe state so
+    /// stale in-flight slugs from an earlier spot cannot prove or block the new spot.
+    pub(super) fn new_spot(&mut self) {
+        self.spot = self.spot.saturating_add(1);
+        self.spot_proved = false;
+        self.spot_unmet_blocks = 0;
+        self.unmet = None;
+    }
+
+    /// Threshold of consecutive on-target unmet slugs that marks `ball_id` as blocked by an unseen obstacle.
+    pub(super) fn unmet_threshold(&self, ball_id: &Value) -> usize {
+        if self.doubted.as_ref() == Some(ball_id) || self.unmet_blocked {
+            1
+        } else {
+            UNMET
+        }
+    }
+
+    /// Whether `self.unmet` has already reached the unseen-blocker threshold for its target.
+    pub(super) fn unmet_reached(&self) -> bool {
+        self.unmet
+            .as_ref()
+            .is_some_and(|(ball_id, unmet)| *unmet >= self.unmet_threshold(ball_id))
+    }
+
+    /// Takes `self.unmet` when it has reached the unseen-blocker threshold for its target.
+    pub(super) fn take_unmet_reached(&mut self) -> Option<(Value, usize)> {
+        let reached = self.unmet_reached();
+        if reached { self.unmet.take() } else { None }
+    }
+
+    /// Maximum number of unresolved on-target shots allowed before waiting for hit confirmation.
+    /// Spars and cast-quote-doubted lines always probe one slug at a time; pilot, named-ship, and
+    /// unarmed drills otherwise keep unrestricted multi-gun cadence; armed NPC drills cap unresolved
+    /// shots at `1` once an unseen blocker has stopped slugs, leave proved spots unrestricted, and
+    /// cap unproved spots at `UNMET`.
+    pub(super) fn probe_limit(&self, ball_id: &Value) -> Option<usize> {
+        if self.params.spar.is_some() {
+            return Some(1);
+        }
+        if !self.params.unarmed && self.doubted.as_ref() == Some(ball_id) {
+            return Some(1);
+        }
+        if self.params.pilot.is_some() || self.params.ship.is_some() || self.params.unarmed {
+            return None;
+        }
+        if self.unmet_blocked {
+            return Some(1);
+        }
+        if self.spot_proved {
+            return None;
+        }
+        Some(UNMET)
+    }
+
+    /// Count of still-in-flight slugs from the current firing spot (excluding targets already blocked)
+    /// that count against the probe cap on `ball_id`.
+    pub(super) fn in_flight_for_probe(&self, ball_id: &Value) -> usize {
+        self.on_way
+            .iter()
+            .filter(|(id, spot)| {
+                *spot == self.spot
+                    && !self.blocked.iter().any(|(b, _)| b == id)
+                    && (!self.spot_proved || id == ball_id)
+            })
+            .count()
+    }
+
+    /// Count of unmet plus still-in-flight slugs relevant to the probe cap on `ball_id`.
+    pub(super) fn unproved_for(&self, ball_id: &Value) -> usize {
+        let unmet = self.unmet.as_ref().filter(|(id, _)| id == ball_id).map_or(0, |(_, n)| *n);
+        unmet + self.in_flight_for_probe(ball_id)
+    }
+
+    /// Whether firing at `ball_id` must wait for in-flight probe slugs to resolve.
+    pub(super) fn probe_waits(&self, ball_id: &Value) -> bool {
+        self.in_flight_for_probe(ball_id) > 0
+            && self
+                .probe_limit(ball_id)
+                .is_some_and(|limit| self.unproved_for(ball_id) >= limit)
+    }
+
     /// Leaves the target `ball_id`, which `unmet` slugs that should have met it missed for `what`, until the drill moves
-    /// round, and with it the other targets in reach that stand within [`BESIDE_M`] of it.
+    /// round, and with it the other targets in reach that stand within [`BESIDE_M`] of it (or all remaining in-reach
+    /// targets from this spot once two separate targets here or a post-round probe are blocked without a hit).
     pub(super) async fn block_beside(
         &mut self,
         client: &mut impl GhostClient,
@@ -2333,20 +2439,34 @@ impl Drill<'_> {
         what: String,
         ctx: &ExecContext<'_>,
     ) {
+        let was_unmet_blocked = self.unmet_blocked;
+        self.unmet_blocked = true;
+        self.spot_unmet_blocks = self.spot_unmet_blocks.saturating_add(1);
+        let block_all_here = self.spot_unmet_blocks >= 2 || (self.rounds > 0 && was_unmet_blocked);
         let reach_m = self.params.max_range_m;
         let is_left = |ship: &Value| self.blocked.iter().any(|(id, _)| ship["ball_id"] == *id);
         let others: Vec<Value> =
             self.raiders.iter().filter(|ship| ship["ball_id"] != ball_id && within(ship, reach_m) && !is_left(ship)).cloned().collect();
         let missed = self.raiders.iter().find(|ship| ship["ball_id"] == ball_id).cloned();
         self.block(ball_id, what, ctx);
-        let Some(missed) = missed.filter(|_| !others.is_empty()) else {
+        if others.is_empty() {
+            return;
+        }
+        let kind = missed.as_ref().and_then(ship_type_label).unwrap_or("target").to_owned();
+        if block_all_here {
+            let reason = format!("what kept {} from the {kind} and other targets from this spot", slugs(unmet));
+            for ship in others {
+                self.block(ship["ball_id"].clone(), reason.clone(), ctx);
+            }
+            return;
+        }
+        let Some(missed) = missed else {
             return;
         };
         // Only how far they stand from each other counts, so their places are taken from the ship.
         let Some(at) = place_in_view(client, &missed, [0.0; 3]).await else {
             return;
         };
-        let kind = ship_type_label(&missed).unwrap_or("target");
         for ship in others {
             let Some(apart_m) = place_in_view(client, &ship, [0.0; 3]).await.map(|place| norm(sub(place, at))) else {
                 continue;
@@ -2383,6 +2503,7 @@ impl Drill<'_> {
                 (self.rounds, self.round_way) = (round, Some(way));
                 self.blocked.clear();
                 self.quoted.clear();
+                self.new_spot();
                 Ok(self.leap_to(client, point, ctx).await)
             }
             Err(why) => {
@@ -2707,6 +2828,7 @@ impl Drill<'_> {
             self.pilot_move_ups = self.pilot_move_ups.saturating_add(1);
         }
         self.moved_up_from_m = Some(from_m);
+        self.new_spot();
         self.watch_from = Instant::now();
         Ok(())
     }
@@ -2734,7 +2856,10 @@ impl Drill<'_> {
             None => self.loot_kill(client, &kill, here, ctx).await?.map_err(|why| (why, None)),
         };
         match tried {
-            Ok(()) => self.looted += 1,
+            Ok(()) => {
+                self.looted += 1;
+                self.new_spot();
+            }
             Err((why, guard)) => {
                 let what = json!({"ball_id": kill.ball_id, "type_name": kill.type_name});
                 ctx.options.log_decision("kill_not_looted", json!({"kill": what, "why": why}));
@@ -3105,6 +3230,9 @@ impl Drill<'_> {
             let mut leg = LeapLeg::toward(client, module, point, 500.0, ctx.options).await;
             self.leaps = leg.fly(client, true).await;
             self.leap_pulses += usize::from(self.leaps);
+            if self.leaps {
+                self.new_spot();
+            }
         }
         self.leaps
     }
@@ -3305,12 +3433,14 @@ impl Drill<'_> {
         let one_by_one = self.params.spar.is_some()
             || self.params.cross_mps.is_some()
             || self.doubted.as_ref() == Some(&target["ball_id"]);
+        let probe_cap = self.probe_limit(&target["ball_id"]);
         let mut count_fired = 0;
         for gun in ready {
             if self.shots + self.on_way.len() >= self.params.max_shots.max(1)
                 || self.capacitor_mj < SHOT_MIN_CAP_MJ
                 || self.eyes.breaks_off.borrow().is_some()
                 || (count_fired > 0 && self.is_doomed(&target))
+                || probe_cap.is_some_and(|limit| self.unproved_for(&target["ball_id"]) >= limit)
             {
                 break;
             }
@@ -3433,10 +3563,11 @@ impl Drill<'_> {
             .await;
             (aim, flight_s, follows) = (followed.aim, followed.lead_s.unwrap_or(flight_s), Some(followed.record));
         }
-        let (target, told, ready_s, outcome, slug, leaps) = (target.clone(), None, None, None, None, self.leap_pulses);
+        let (target, told, ready_s, outcome, slug, leaps, spot) =
+            (target.clone(), None, None, None, None, self.leap_pulses, self.spot);
         Some(Shot {
             at, at_ms, target, sight, aim, flight_s, seen: None, after, slugs, told, ready_s, outcome, slug, follow_lead: turns,
-            follows, gun, leaps, launch_s, look_age_s, mixed_with: Vec::new(),
+            follows, gun, leaps, spot, launch_s, look_age_s, mixed_with: Vec::new(),
         })
     }
 
@@ -3525,7 +3656,7 @@ impl Drill<'_> {
     /// tougher than those, and only what is known of it counts.
     pub(super) fn is_doomed(&self, ship: &Value) -> bool {
         let ball_id = &ship["ball_id"];
-        let on_way = self.on_way.iter().filter(|id| *id == ball_id).count();
+        let on_way = self.on_way.iter().filter(|(id, _)| id == ball_id).count();
         let Some(kind) = ship_type_label(ship).filter(|_| on_way > 0) else {
             return false;
         };
@@ -3627,9 +3758,13 @@ impl Drill<'_> {
         let line = normalize(slug_velocity);
         let across = |way: Vec3| line.map_or(norm(way), |line| norm(sub(way, scale(line, dot(way, line)))));
         let miss_m = seen.map(|at| across(sub(at, muzzle)));
+        let same_spot = shot.spot == self.spot;
         if hit {
-            (self.unmet, self.rounds, self.round_way) = (None, 0, None);
-            self.doubted.take_if(|doubted| doubted == ball_id);
+            if same_spot {
+                (self.unmet, self.rounds, self.round_way) = (None, 0, None);
+                (self.spot_proved, self.unmet_blocked, self.spot_unmet_blocks) = (true, false, 0);
+                self.doubted.take_if(|doubted| doubted == ball_id);
+            }
             if self.miss_streak.as_ref().is_some_and(|(id, _)| id == ball_id) {
                 self.miss_streak = None;
             }
@@ -3649,7 +3784,10 @@ impl Drill<'_> {
                     tokio::task::yield_now().await;
                 }
             }
-            if miss_m.is_some_and(|miss_m| miss_m <= MET_M) {
+            if same_spot
+                && miss_m.is_some_and(|miss_m| miss_m <= MET_M)
+                && !self.blocked.iter().any(|(id, _)| id == ball_id)
+            {
                 let unmet = self.unmet.take().filter(|(id, _)| id == ball_id).map_or(1, |(_, unmet)| unmet + 1);
                 self.unmet = Some((ball_id.clone(), unmet));
             }
@@ -3754,6 +3892,10 @@ pub(super) fn slugs(n: usize) -> String {
     if n == 1 { "a slug".into() } else { format!("{n} slugs") }
 }
 
-pub(super) fn on_way(pending: &[Shot]) -> Vec<Value> {
-    pending.iter().filter(|shot| shot.outcome.is_none()).map(|shot| shot.target["ball_id"].clone()).collect()
+pub(super) fn on_way(pending: &[Shot]) -> Vec<(Value, usize)> {
+    pending
+        .iter()
+        .filter(|shot| shot.outcome.is_none())
+        .map(|shot| (shot.target["ball_id"].clone(), shot.spot))
+        .collect()
 }

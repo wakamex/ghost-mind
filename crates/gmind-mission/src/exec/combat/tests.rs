@@ -1146,12 +1146,13 @@ async fn a_drill_leaves_the_targets_beside_one_that_its_slugs_could_not_meet_and
     game.gun.as_mut().unwrap().walls = vec![(add(SHIP, [0.0, 14_000.0, 0.0]), 800.0)];
     let (out, _, log) = drill_and_log(&mut game, json!({"max_shots": 40}), RunOptions::default()).await;
     let out = out.unwrap();
-    // Two slugs from where the ship stood and two from each of three places round, after which it goes round no
-    // more: smooth coasting drag puts even the first post-Leap slug on target within MET_M.
-    assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(8), &json!(0)), "{out}");
-    assert_eq!(out["ended"], "line blocked by what no look shows: 2 slugs that should have met the target hit nothing");
+    // Two slugs from where the ship stood to confirm the unseen wall, then one probe slug from each of three places
+    // round, after which it goes round no more: smooth coasting drag puts even the first post-Leap slug on target
+    // within MET_M.
+    assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(5), &json!(0)), "{out}");
+    assert_eq!(out["ended"], "line blocked by what no look shows: a slug that should have met the target hit nothing");
     let blocked = decisions(&log, "drill_line_blocked");
-    let beside = blocked.iter().filter(|left| left["by"].as_str().unwrap().starts_with("what kept 2 slugs from the"));
+    let beside = blocked.iter().filter(|left| left["by"].as_str().unwrap().starts_with("what kept "));
     assert_eq!((blocked.len(), beside.count()), (4 * 5, 4 * 4), "{blocked:?}");
     assert_eq!(decisions(&log, "drill_goes_round").len(), 3);
     let refused = decisions(&log, "drill_cannot_go_round");
@@ -3415,6 +3416,10 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         rounds: 0,
         round_way: None,
         unmet: None,
+        spot: 0,
+        spot_proved: false,
+        unmet_blocked: false,
+        spot_unmet_blocks: 0,
         quoted: Vec::new(),
         doubted: None,
         stacked: Vec::new(),
@@ -3511,6 +3516,7 @@ async fn judge_skips_list_ships_on_miss_and_explicit_kill_and_calls_it_on_unrepo
         follows: None,
         gun: 0,
         leaps: 0,
+        spot: 0,
         launch_s: LAUNCH_S,
         look_age_s: 0.0,
         mixed_with: Vec::new(),
@@ -4147,5 +4153,194 @@ async fn kite_drill_caps_firing_at_weapon_slug_reach_and_logs_summary_on_early_e
     assert!(
         !decisions(&log4, "drill_moves_up").is_empty(),
         "expected drill_moves_up before firing when target is 55 km away despite max_range_m=200 km"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_guns_stop_wasting_slugs_on_an_unseen_enclosing_sphere_and_resume_when_a_round_clears() {
+    // Case 1: Two Railguns firing from ~37 km at three stationary targets spread > 15 km apart inside an unseen
+    // enclosing bounding sphere (radius 44.8 km centered at [0, 56 km, 0]; ship is at [0, 0, 0] outside the sphere).
+    // Even though both guns cycle faster than flight_s + TOLD_WITHIN_S, the unproved-spot cap holds Spot 0 Target 1
+    // to 2 slugs, probes Spot 0 Target 2 (> 15 km away) with 1 slug, blocks Target 3 from that spot without firing,
+    // and then probes each of the 3 go_round angles with 1 slug apiece (6 slugs total instead of 11+).
+    let mut game = two_guns(&[
+        [0.0, 36_000.0, 0.0],
+        [18_000.0, 36_000.0, 0.0],
+        [-18_000.0, 36_000.0, 0.0],
+    ]);
+    for npc in &mut game.npcs {
+        npc.seen_s = Some(-10.0);
+    }
+    let sphere_center = add(SHIP, [0.0, 56_000.0, 0.0]);
+    for gun in [&mut game.gun, &mut game.second_gun] {
+        let g = gun.as_mut().unwrap();
+        g.loaded = 20;
+        g.cycle_s = 4.5;
+        g.walls = vec![(sphere_center, 44_800.0)];
+    }
+    let (out, _, log) = drill_and_log(&mut game, json!({"max_shots": 40, "max_range_m": 43_000.0}), RunOptions::default()).await;
+    let out = out.unwrap();
+    assert_eq!((&out["shots_fired"], &out["hits"]), (&json!(6), &json!(0)), "{out}");
+    assert_eq!(decisions(&log, "drill_goes_round").len(), 3);
+    assert!(
+        out["ended"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("line blocked by what no look shows:")),
+        "{out}"
+    );
+
+    // Case 2: A smaller unseen wall only blocks the initial line from Spot 0; after go_round #1 clears it, the single
+    // probe slug hits, clears the unseen-blocker latch, and both guns resume full multi-gun firing to kill the target.
+    let mut clear_game = two_guns(&[[0.0, 20_000.0, 0.0]]);
+    clear_game.npcs[0].hull = 2_000.0;
+    let wall_center = add(SHIP, [0.0, 10_000.0, 0.0]);
+    for gun in [&mut clear_game.gun, &mut clear_game.second_gun] {
+        let g = gun.as_mut().unwrap();
+        g.loaded = 20;
+        g.cycle_s = 4.5;
+        g.walls = vec![(wall_center, 1_500.0)];
+    }
+    let (out2, shots2, log2) =
+        drill_and_log(&mut clear_game, json!({"max_kills": 1, "max_shots": 20}), RunOptions::default()).await;
+    let out2 = out2.unwrap();
+    assert_eq!(out2["ended"], "enough targets destroyed", "{out2}");
+    assert_eq!(decisions(&log2, "drill_goes_round").len(), 1);
+    let missed: Vec<_> = shots2.iter().filter(|s| s["hit"] == false).collect();
+    assert_eq!(missed.len(), 2, "only the 2 initial probe slugs at Spot 0 should miss: {shots2:?}");
+    let hit_guns: std::collections::HashSet<_> = shots2
+        .iter()
+        .filter(|s| s["hit"] == true)
+        .map(|s| s["module_id"].to_string())
+        .collect();
+    assert_eq!(hit_guns.len(), 2, "both guns must resume firing once the post-round probe hits: {shots2:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_in_flight_slugs_do_not_corrupt_spot_blocks_and_proved_spot_probes_after_block() {
+    // 1. Proved spot (kills Target A on +X in 2 shots, leaving cap for 4 shots), then two guns fire >= 3 slugs
+    //    into blocked Target B on +Y at 40 km before Shots 1 and 2 time out as unmet, while Target C on +Z
+    //    (> 15 km from B) has a clear line. Stale Shots 3+ toward B resolving after block_beside(B) must neither
+    //    duplicate drill_line_blocked(B) nor bump spot_unmet_blocks to wipe out open Target C.
+    let mut g1 = two_guns(&[
+        [12_000.0, 0.0, 0.0],   // npc-1: Target A (clear on +X, proves Spot 0 without putting its wreck on +Y)
+        [0.0, 40_000.0, 0.0],   // npc-2: Target B (behind unseen wall at 40 km)
+        [0.0, 0.0, 41_000.0],   // npc-3: Target C (clear, > 15 km from B)
+    ]);
+    g1.npcs[0].kind = "Caird";
+    for npc in &mut g1.npcs {
+        npc.seen_s = Some(-10.0);
+        npc.hull = 300.0;
+    }
+    for gun in [&mut g1.gun, &mut g1.second_gun] {
+        let g = gun.as_mut().unwrap();
+        g.loaded = 20;
+        g.cycle_s = 3.5;
+        g.walls = vec![(add(SHIP, [0.0, 24_000.0, 0.0]), 1_500.0)];
+    }
+    let (out1, shots1, log1) = drill_and_log(
+        &mut g1,
+        json!({"types": ["Caird", "Frail Mycena"], "max_kills": 2, "max_shots": 30, "max_range_m": 43_000.0}),
+        RunOptions::default(),
+    )
+    .await;
+    let out1 = out1.unwrap();
+    assert_eq!(out1["ended"], "enough targets destroyed", "{out1}");
+    assert_eq!(out1["kills"], 2, "{out1}");
+    let shots_b: Vec<_> = shots1.iter().filter(|s| s["target_ball_id"] == "npc-2").collect();
+    assert!(shots_b.len() >= 3, "expected >= 3 in-flight shots on proved spot before B blocks: {shots_b:?}");
+    let blocked_b: Vec<_> = decisions(&log1, "drill_line_blocked")
+        .into_iter()
+        .filter(|d| d["target_ball_id"] == "npc-2")
+        .collect();
+    assert_eq!(blocked_b.len(), 1, "stale slugs must not duplicate drill_line_blocked(npc-2): {blocked_b:?}");
+    let blocked_c: Vec<_> = decisions(&log1, "drill_line_blocked")
+        .into_iter()
+        .filter(|d| d["target_ball_id"] == "npc-3")
+        .collect();
+    assert!(blocked_c.is_empty(), "open Target C must not be falsely blocked by stale B slugs: {blocked_c:?}");
+    assert!(
+        shots1.iter().any(|s| s["target_ball_id"] == "npc-3" && s["hit"] == true),
+        "Target C must be engaged and hit: {shots1:?}"
+    );
+
+    // 2. Proved spot (kills Target A on +X), then Target B blocks (setting unmet_blocked = true while spot_proved
+    //    is still true), and Target C (> 15 km away) is ALSO behind an unseen wall. Probing Target C must
+    //    fire only 1 slug (probe_limit checks unmet_blocked before spot_proved), NOT an unrestricted volley.
+    let mut g2 = two_guns(&[
+        [12_000.0, 0.0, 0.0],   // npc-1: Target A (clear on +X, proves Spot 0)
+        [0.0, 40_000.0, 0.0],   // npc-2: Target B (behind unseen wall #1)
+        [0.0, 0.0, 41_000.0],   // npc-3: Target C (behind unseen wall #2, > 15 km from B)
+    ]);
+    g2.npcs[0].kind = "Caird";
+    for npc in &mut g2.npcs {
+        npc.seen_s = Some(-10.0);
+        npc.hull = 300.0;
+    }
+    for gun in [&mut g2.gun, &mut g2.second_gun] {
+        let g = gun.as_mut().unwrap();
+        g.loaded = 20;
+        g.cycle_s = 3.5;
+        g.walls = vec![
+            (add(SHIP, [0.0, 24_000.0, 0.0]), 1_500.0),
+            (add(SHIP, [0.0, 0.0, 24_000.0]), 1_500.0),
+        ];
+    }
+    let (out2, shots2, log2) = drill_and_log(
+        &mut g2,
+        json!({"types": ["Caird", "Frail Mycena"], "max_kills": 3, "max_shots": 30, "max_range_m": 43_000.0}),
+        RunOptions::default(),
+    )
+    .await;
+    let out2 = out2.unwrap();
+    // Before go_round, Target C should take only 1 probe slug (not a multi-slug volley) before blocking.
+    let first_round_ms = decisions(&log2, "drill_goes_round")
+        .first()
+        .and_then(|d| d["ts_ms"].as_u64());
+    let c_before_round: Vec<_> = shots2
+        .iter()
+        .filter(|s| {
+            s["target_ball_id"] == "npc-3"
+                && s["hit"] == false
+                && first_round_ms.is_none_or(|t| s["fired_ms"].as_u64().unwrap_or(u64::MAX) <= t)
+        })
+        .collect();
+    assert_eq!(
+        c_before_round.len(),
+        1,
+        "proved spot after blocked B must probe C with exactly 1 slug: {c_before_round:?} ({out2})"
+    );
+
+    // 3. Stale Spot-0 in-flight slug resolving after go_round must not burn Spot 1 before Spot 1 fires.
+    let mut g3 = two_guns(&[
+        [12_000.0, 0.0, 0.0],   // npc-1: Target A (clear on +X, proves Spot 0)
+        [0.0, 40_000.0, 0.0],   // npc-2: Target B (behind small wall from Spot 0, clear after 1 go_round)
+    ]);
+    g3.npcs[0].kind = "Caird";
+    for npc in &mut g3.npcs {
+        npc.seen_s = Some(-10.0);
+        npc.hull = 300.0;
+    }
+    for gun in [&mut g3.gun, &mut g3.second_gun] {
+        let g = gun.as_mut().unwrap();
+        g.loaded = 20;
+        g.cycle_s = 3.5;
+        g.walls = vec![(add(SHIP, [0.0, 20_000.0, 0.0]), 1_500.0)];
+    }
+    let (out3, shots3, log3) = drill_and_log(
+        &mut g3,
+        json!({"types": ["Caird", "Frail Mycena"], "max_kills": 2, "max_shots": 30, "max_range_m": 43_000.0}),
+        RunOptions::default(),
+    )
+    .await;
+    let out3 = out3.unwrap();
+    assert_eq!(out3["ended"], "enough targets destroyed", "{out3}");
+    assert!(
+        shots3.iter().filter(|s| s["target_ball_id"] == "npc-2" && s["hit"] == false).count() >= 3,
+        "expected >= 3 stale Spot-0 misses on B before go_round: {shots3:?}"
+    );
+    assert_eq!(
+        decisions(&log3, "drill_goes_round").len(),
+        1,
+        "stale Spot-0 slugs must not burn Spot 1 into a second go_round"
     );
 }
