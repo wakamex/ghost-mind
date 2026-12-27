@@ -154,6 +154,10 @@ pub struct LocalOverlay {
     /// ship as soon as it sees it: 0.1 by default, and at 1 it leaves none for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leave_on_sight_above: Option<f64>,
+    /// Maximum `group_fire` death chance tolerated before leaving (0.0 to 1.0): 0.1 by default, and at 1.0 it turns
+    /// off the `group_fire` leave (and `stronger` on-sight leave) for hunts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_death_chance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shell_injuries: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +312,11 @@ impl LocalOverlay {
             && (0.0..=1.0).contains(&chance)
         {
             base.leave_on_sight_above = chance;
+        }
+        if let Some(chance) = self.max_death_chance
+            && (0.0..=1.0).contains(&chance)
+        {
+            base.max_death_chance = chance;
         }
         if let Some(shell) = self.max_shell_injuries
             && shell.is_finite()
@@ -622,6 +631,7 @@ pub fn starter_overlay_toml() -> &'static str {
      # min_cast_clearance_m = 2500.0\n\
      # min_weapon_reach_m = 100000.0\n\
      # leave_on_sight_above = 0.1\n\
+     # max_death_chance = 0.1\n\
      # max_shell_injuries = 30.0\n\
      # min_overheat_margin_k = 50.0\n\
      \n\

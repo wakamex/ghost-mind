@@ -2230,15 +2230,14 @@ impl StackWatch {
         }
         changes
     }
-    /// The pilot target of the highest-priority mission waiting in the stack file when the file has not yet been taken up
-    /// into `state.goals`. Used before a tick's first live look so a newly queued pilot drill's target is known without
-    /// altering tick-1 `state.goals` for other missions.
-    pub(crate) fn peek_pilot_target(
+    /// Inspects the highest-priority pending first step from an un-loaded stack file without
+    /// altering `state.goals`.
+    fn peek_first_step(
         &self,
         state: &ArbiterState,
         solar_system_id: u64,
         options: &RunOptions,
-    ) -> Option<(u64, bool)> {
+    ) -> Option<Step> {
         let path = self.path.as_ref()?;
         let raw = std::fs::read_to_string(path).ok()?;
         if self.taken_up.as_ref() == Some(&raw) {
@@ -2260,7 +2259,32 @@ impl StackWatch {
             }
         }
         goals.sort_by_key(|goal| goal.priority);
-        first_step(&goals, solar_system_id).and_then(|step| pilot_target_for(step, options))
+        first_step(&goals, solar_system_id).cloned()
+    }
+
+    /// The pilot target of the highest-priority mission waiting in the stack file when the file has not yet been taken up
+    /// into `state.goals`. Used before a tick's first live look so a newly queued pilot drill's target is known without
+    /// altering tick-1 `state.goals` for other missions.
+    pub(crate) fn peek_pilot_target(
+        &self,
+        state: &ArbiterState,
+        solar_system_id: u64,
+        options: &RunOptions,
+    ) -> Option<(u64, bool)> {
+        self.peek_first_step(state, solar_system_id, options)
+            .and_then(|step| pilot_target_for(&step, options))
+    }
+
+    /// Optional `group_fire` death-chance limit of the highest-priority mission waiting in the
+    /// stack file before it is taken up into `state.goals`.
+    pub(crate) fn peek_max_death_chance(
+        &self,
+        state: &ArbiterState,
+        solar_system_id: u64,
+        options: &RunOptions,
+    ) -> Option<f64> {
+        self.peek_first_step(state, solar_system_id, options)
+            .and_then(|step| step.max_death_chance())
     }
 }
 

@@ -794,6 +794,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .peek_pilot_target(&self.state, system, &self.options)
                 .or_else(|| first_step(&self.state.goals, system).and_then(|step| pilot_target_for(step, &self.options)));
         }
+        if !self.escape.active
+            && let Some(limit) = self
+                .stack
+                .peek_max_death_chance(&self.state, system, &self.options)
+                .or_else(|| first_step(&self.state.goals, system).and_then(Step::max_death_chance))
+        {
+            limits.max_death_chance = limit;
+        }
         limits.breaks_off_from = self.state.breaks_off_from.clone();
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
             Err(err) if is_system_loading(&err) => {

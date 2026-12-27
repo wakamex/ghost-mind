@@ -348,7 +348,10 @@ pub(crate) async fn look_before(
     let first = steps.first().map(|first| &first.step);
     let indoors = first.is_some_and(Step::is_indoors);
     let pilot_target = first.and_then(|step| crate::arbiter::pilot_target_for(step, options));
-    let limits = SafetyLimits { indoors, pilot_target, ..options.limits.clone() };
+    let max_death_chance = first
+        .and_then(Step::max_death_chance)
+        .unwrap_or(options.limits.max_death_chance);
+    let limits = SafetyLimits { indoors, pilot_target, max_death_chance, ..options.limits.clone() };
     let preflight = read_safety_snapshot(client, &limits).await?;
     match evaluate_preflight(&preflight, &limits) {
         SafetyVerdict::Safe => {
@@ -896,9 +899,18 @@ async fn execute_step_inner(
             hunt_players,
             min_hours,
             hunt,
+            max_death_chance,
             spar,
         } => {
             use crate::exec::combat;
+            if let Some(limit) = *max_death_chance
+                && (!limit.is_finite() || !(0.0..=crate::group_fire::MAX_ORDER_DEATH_CHANCE).contains(&limit))
+            {
+                bail!(
+                    "kite_drill max_death_chance must be between 0.0 and {}, got {limit}",
+                    crate::group_fire::MAX_ORDER_DEATH_CHANCE
+                );
+            }
             if *hunt_players == Some(true) {
                 if pilot.is_some() || spar.is_some() || *unarmed == Some(true) || ship.is_some() || target_ball_id.is_some() {
                     bail!("kite_drill with hunt_players cannot also set pilot, spar, unarmed, ship, or target_ball_id");
@@ -973,7 +985,7 @@ async fn execute_step_inner(
                 unarmed: *unarmed == Some(true),
                 max_ship_mps: max_ship_mps.unwrap_or(if moves.is_some() { f64::INFINITY } else { combat::CRUISE_MPS }),
                 cross_mps: *cross_mps,
-                moves: moves.as_deref().map(combat::helm::drill_strategy).transpose()?,
+                moves: moves.as_deref().map(|lines| combat::helm::drill_strategy(lines)).transpose()?,
                 offline_after: *offline_after,
                 pilot: *pilot,
                 hunt_players: *hunt_players == Some(true),
@@ -988,6 +1000,9 @@ async fn execute_step_inner(
                 }),
             };
             ctx.limits.flees_locks |= params.break_on_lock && params.ship.is_none();
+            if let Some(limit) = *max_death_chance {
+                ctx.limits.max_death_chance = limit;
+            }
             on_heap(|| combat::execute_kite_drill(client, &params, &mut ctx)).await?
         }
         Step::Weave { spar, consent_s, watch_s, weave_deg, slug_speed_mps } => {

@@ -533,6 +533,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 hunt_players,
                 min_hours,
                 hunt,
+                max_death_chance,
                 spar,
                 moves,
                 min_range_m,
@@ -545,6 +546,19 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 unarmed,
                 ..
             } => {
+                if let Some(limit) = *max_death_chance
+                    && (!limit.is_finite() || !(0.0..=crate::group_fire::MAX_ORDER_DEATH_CHANCE).contains(&limit))
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "kite_drill_risk".into(),
+                        message: format!(
+                            "kite_drill max_death_chance must be between 0.0 and {}, got {limit}",
+                            crate::group_fire::MAX_ORDER_DEATH_CHANCE
+                        ),
+                    });
+                }
                 if *hunt_players == Some(true) {
                     if pilot.is_some() || spar.is_some() || *unarmed == Some(true) || ship.is_some() || target_ball_id.is_some() {
                         diagnostics.push(Diagnostic {

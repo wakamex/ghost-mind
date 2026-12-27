@@ -58,8 +58,8 @@ pub(super) fn wrong_pilot(
     Some(format!("kite_drill with pilot refused: pilot {pilot_id} {why}"))
 }
 
-/// Default minimum hours played required for `kite_drill` with `hunt_players = true`.
-pub(crate) const DEFAULT_HUNT_MIN_HOURS: f64 = 20.0;
+/// Default minimum hours played required for `kite_drill` with `hunt_players = true` (0 = off).
+pub(crate) const DEFAULT_HUNT_MIN_HOURS: f64 = 0.0;
 /// Radius (m) within which nearby Creche structures disqualify autonomous `hunt_players`.
 const HUNT_CRECHE_SEARCH_M: f64 = 300_000.0;
 /// Time window (s) over which a candidate ship must move in 3D to count as really flying.
@@ -167,7 +167,8 @@ enum HuntPick {
 }
 
 /// Autonomously selects one qualifying player ship in view by the standing hunt rule:
-/// at least `min_hours` played (default 20 h), not on `never_attack` (union of overlay and
+/// optional `min_hours` played (default 0 = off; unknown hours skipped only when `min_hours > 0`),
+/// not on `never_attack` (union of overlay and
 /// per-order `hunt.never_attack`), not a friend or tribe member, not in/beside a Creche,
 /// alone (the only non-friend piloted player ship in view), really flying (moving >= 5 m/s /
 /// 15 m over 3 s in 3D), and passing the duel policy gate when a policy is loaded. Returns
@@ -1130,6 +1131,8 @@ pub async fn execute_kite_drill(
         }
         if so_far.get("breaks_off_from").is_none()
             && !params.unarmed
+            && ctx.limits.max_death_chance < 1.0
+            && ctx.options.overlay.when_attacked == crate::duel::WhenAttacked::Leave
             && let Some(ref ship_id) = drill.pilot_ship
         {
             let alive = match client.call("list_ships", json!({})).await {

@@ -115,6 +115,9 @@ pub struct SafetyLimits {
     /// The player whom the next `kite_drill` step is about to engage (character number and whether unarmed), resolved for
     /// this look only so a lock or overlay avoidance on that target does not stop the mission before the drill runs.
     pub pilot_target: Option<(u64, bool)>,
+    /// Maximum `group_fire` death chance tolerated before escaping (default `MAX_DEATH_CHANCE`, 0.10;
+    /// raised up to `MAX_ORDER_DEATH_CHANCE`, 1.0, by `overlay.toml` or a `kite_drill` with `max_death_chance`).
+    pub max_death_chance: f64,
 }
 
 impl SafetyLimits {
@@ -161,6 +164,7 @@ impl Default for SafetyLimits {
             spars_with: None,
             breaks_off_from: None,
             pilot_target: None,
+            max_death_chance: crate::group_fire::MAX_DEATH_CHANCE,
         }
     }
 }
@@ -2181,7 +2185,8 @@ pub(crate) fn stronger_in_view(snapshot: &SafetySnapshot, limits: &SafetyLimits)
 fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposure> {
     let leap_out_mps = snapshot.leap_out_mps.filter(|_| !limits.keep_distance)?;
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
-    let danger = Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps);
+    let danger = Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps)
+        .with_max_death_chance(limits.max_death_chance);
     Some(Exposure { held_s: group_fire::hold_left_s(snapshot.since_landing_s), ..danger })
 }
 
@@ -2253,6 +2258,11 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
     }
     if let (Some(record), Value::Object(numbers)) = (record.as_object_mut(), numbers) {
         record.extend(numbers);
+    }
+    if let Some(danger) = &snapshot.danger
+        && (danger.max_death_chance - group_fire::MAX_DEATH_CHANCE).abs() > 1e-9
+    {
+        record["max_death_chance"] = json!(danger.max_death_chance);
     }
     client.log_change("group_fire", &key, record);
     if let Some(raid) = &snapshot.raid {

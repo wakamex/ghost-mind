@@ -574,7 +574,7 @@ pub enum Step {
         /// looks each line held for, and how far the ship moved from where it began. Unset, the drill fires from where it
         /// is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        moves: Option<Vec<String>>,
+        moves: Option<Box<Vec<String>>>,
         /// Distance under which the drill leaps back from its target, in place of `min_range_m`. When another ship of
         /// the game that could hit the ship comes this close, the drill leaps up to its reach away to where those in
         /// view could do the least, and shoots on. When that Leap does not engage, the drill breaks off, so that the
@@ -614,18 +614,23 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pilot: Option<u64>,
         /// Autonomously pick and attack one qualifying player ship in view by the standing hunt
-        /// rule: at least `min_hours` played (default 20 h), not on `never_attack`, not a friend
+        /// rule: optional `min_hours` played (default 0 = off), not on `never_attack`, not a friend
         /// or tribe member, not in/beside a Creche, alone, really flying (moving in 3D), and
         /// passing the duel policy gate when a policy is loaded. Counts as `attack_player`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hunt_players: Option<bool>,
-        /// Minimum hours played required for `hunt_players` (default 20.0; set 0 to disable).
+        /// Optional minimum hours played required for `hunt_players` (default 0 = off; unknown
+        /// hours are skipped only when set above 0).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_hours: Option<f64>,
         /// Optional per-order hunt roster (`pilot_hours`, `creche_systems`, `never_attack`)
         /// merged with `overlay.toml` so shared `hunt_players` orders need no local setup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hunt: Option<Box<HuntRoster>>,
+        /// Optional `group_fire` death-chance limit for this drill (0.0 to 1.0; default 0.10; 1.0 turns off leaving).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 0, "maximum" = 1.0))]
+        max_death_chance: Option<f64>,
         /// A spar in place of NPC ships: the drill asks `spar.with` for one and fires at the ship of `spar.pilot` alone,
         /// each slug only on that peer's consent to it, which names this ship, the slug and their own ship, and holds
         /// until a time of their choosing. It ends for good after `max_shots` or `spar.max_hits`, when what they told
@@ -917,6 +922,18 @@ impl Step {
     /// What somebody who flies the ship for its owner needs for this step besides leave to fly.
     pub(crate) fn rights(&self) -> &'static [Right] {
         self.spec().rights
+    }
+
+    /// Optional `group_fire` death-chance ceiling carried by this step (0.0..=1.0).
+    pub(crate) fn max_death_chance(&self) -> Option<f64> {
+        match self {
+            Step::KiteDrill { max_death_chance: Some(v), .. }
+                if v.is_finite() && (0.0..=crate::group_fire::MAX_ORDER_DEATH_CHANCE).contains(v) =>
+            {
+                Some(*v)
+            }
+            _ => None,
+        }
     }
 
     /// How far the targets of a `kite_drill` may be: its `max_range_m`, or 43 km. `None` for a named ship.
@@ -1366,7 +1383,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, hunt?, spar?",
+        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, hunt?, max_death_chance?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number or picked by the standing hunt rule, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

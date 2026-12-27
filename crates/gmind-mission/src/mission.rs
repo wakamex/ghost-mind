@@ -1310,6 +1310,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut pilot = None;
             let mut hunt_players = None;
             let mut min_hours = None;
+            let mut max_death_chance = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("weapon=") {
                     weapon = Some(Box::new(ModuleTarget::ByName(v.to_owned())));
@@ -1397,6 +1398,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     hunt_players = Some(v.parse().context("invalid hunt_players boolean")?);
                 } else if let Some(v) = tok.strip_prefix("min_hours=") {
                     min_hours = Some(v.parse().context("invalid min_hours")?);
+                } else if let Some(v) = tok.strip_prefix("max_death_chance=") {
+                    max_death_chance = Some(v.parse().context("invalid max_death_chance")?);
                 } else {
                     return Err(refused_token("kite_drill", tok));
                 }
@@ -1434,6 +1437,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 hunt_players,
                 min_hours,
                 hunt: None,
+                max_death_chance,
                 spar: None,
             };
             step.validate_kite_drill_ship()?;
@@ -2133,6 +2137,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             hunt_players,
             min_hours,
             hunt,
+            max_death_chance,
             spar,
         } => {
             if target_ball_id.is_some() {
@@ -2238,6 +2243,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = min_hours {
                 s.push_str(&format!(" min_hours={v}"));
+            }
+            if let Some(v) = max_death_chance {
+                s.push_str(&format!(" max_death_chance={v}"));
             }
             Ok(s)
         }
@@ -2709,9 +2717,14 @@ pub(crate) fn describe_step(step: &Step) -> String {
             format!("Attack player pilot {id} with kite_drill (attack_player)")
         }
         Step::KiteDrill { hunt_players: Some(true), min_hours, .. } => {
-            let min_h = min_hours.unwrap_or(20.0);
+            let min_h = min_hours.unwrap_or(0.0);
+            let hours_clause = if min_h > 0.0 {
+                format!(">= {min_h:.0} h played, ")
+            } else {
+                String::new()
+            };
             format!(
-                "Pick and attack one qualifying flying solo player ship (>= {min_h:.0} h played, not on never_attack, outside Creches) with kite_drill (attack_player)"
+                "Pick and attack one qualifying flying solo player ship ({hours_clause}not on never_attack, outside Creches) with kite_drill (attack_player)"
             )
         }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),

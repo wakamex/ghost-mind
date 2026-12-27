@@ -2562,6 +2562,181 @@ kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
         let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await).await.unwrap();
         assert_eq!(out["shots_fired"], 1, "{case}: expected shot fired: {out}");
     }
+
+    // 4. Default min_hours is 0 (off): omitting min_hours fires on a flying pilot even with unknown hours.
+    {
+        let no_hour_step: crate::step::Step = serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "watch_s": 5.0,
+            "max_shots": 1
+        }))
+        .unwrap();
+        let mut game = range(&[]);
+        game.npcs = vec![flying_target("p-1", "TargetPilot", 42001)];
+        let opts = make_opts(None, Some(vec![]), None, vec![]);
+        let out = game.share(async |mut link| execute_step(&mut link, &no_hour_step, 0.0, &opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 1, "default min_hours=0 must not skip unknown hours: {out}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kite_drill_max_death_chance_raises_group_fire_limit_up_to_one_and_rejects_above() {
+    use crate::lint::{LintOptions, Severity, lint_mission};
+    use crate::mission::{format_mission_text, parse_mission_doc_str};
+
+    // 1. Plain-text round-trip and lint validation (accepts <= 1.0, rejects > 1.0 and < 0.0).
+    let src = "\
+mission \"Risk Drill\"
+format 1
+allow scopes observe, nav, ship, combat
+allow actions kite_drill
+---
+kite_drill max_death_chance=1 max_shots=1
+";
+    let doc = parse_mission_doc_str(src).unwrap();
+    let report = lint_mission(&doc, LintOptions { strict: true });
+    assert!(report.diagnostics.iter().all(|d| d.severity != Severity::Error), "{:?}", report.diagnostics);
+    let reparsed = parse_mission_doc_str(&format_mission_text(&doc).unwrap()).unwrap();
+    assert_eq!(doc.steps, reparsed.steps);
+
+    let bad_doc = parse_mission_doc_str(
+        "mission \"Too Risky\"\nformat 1\nallow scopes observe, nav, ship, combat\nallow actions kite_drill\n---\nkite_drill max_death_chance=1.1 max_shots=1\n",
+    )
+    .unwrap();
+    let bad_lint = lint_mission(&bad_doc, LintOptions { strict: false });
+    assert!(
+        bad_lint.diagnostics.iter().any(|d| d.severity == Severity::Error && d.code == "kite_drill_risk"),
+        "{:?}",
+        bad_lint.diagnostics
+    );
+
+    // 2. Overlay and step max_death_chance = 1.0 turn off group_fire and stronger leaves; > 1.0 refused.
+    let ov: LocalOverlay = toml::from_str("max_death_chance = 1.0\n").unwrap();
+    assert_eq!(ov.tighten_limits(SafetyLimits::default()).max_death_chance, 1.0);
+    let bad_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "max_death_chance": 1.1,
+        "max_shots": 1
+    }))
+    .unwrap();
+    let mut dummy = range(&[]);
+    let err = execute_step(&mut dummy, &bad_step, 0.0, &RunOptions::default()).await.unwrap_err();
+    assert!(err.to_string().contains("max_death_chance"), "{err:#}");
+
+    let mut arms = crate::group_fire::Arms::default();
+    let probe_dist_m = [8_000.0, 6_000.0, 4_000.0, 2_000.0]
+        .into_iter()
+        .find(|&d| {
+            let bystander = crate::safety::NearbyShipSummary {
+                ball_id: "p-bystander".into(),
+                name: "Bystander".into(),
+                type_name: "Maul".into(),
+                distance_m: d,
+                npc: false,
+                ..Default::default()
+            };
+            let exp = crate::group_fire::Exposure::new(&[bystander], &arms, 1_500.0, 4_000.0);
+            exp.death_chance > 0.10
+        })
+        .unwrap_or_else(|| {
+            arms = serde_json::from_str(
+                r#"{"Cutting Laser": {"reach_m": 12000, "shots": 1, "damage": 400, "every_s": 1.0, "ramp": 1.0}}"#,
+            )
+            .unwrap_or_default();
+            6_000.0
+        });
+    let bystander = crate::safety::NearbyShipSummary {
+        ball_id: "p-bystander".into(),
+        name: "Bystander".into(),
+        type_name: "Maul".into(),
+        distance_m: probe_dist_m,
+        npc: false,
+        ..Default::default()
+    };
+    let default_exp = crate::group_fire::Exposure::new(std::slice::from_ref(&bystander), &arms, 1_500.0, 4_000.0);
+    let disabled_exp = default_exp.clone().with_max_death_chance(1.0);
+    assert!(default_exp.must_leave(), "default 0.10 limit must leave");
+    assert!(!disabled_exp.must_leave(), "max_death_chance=1.0 must disable group_fire leave");
+
+    // Stronger::among is also silenced when max_death_chance = 1.0.
+    let stronger_policy = Arc::new(
+        crate::duel::DuelPolicy::from_json_str(
+            &json!({
+                "schema": "ghost.duel_policy.v1",
+                "valid_until_utc": format!("unix:{}", (now_ms() / 1_000) + 3_600),
+                "ships": {"Assembly": {"pilot": "Bystander", "loss_as_flown": 0.50}}
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+    let mut stronger_limits = SafetyLimits {
+        duel_policy: Some(stronger_policy),
+        ..SafetyLimits::default()
+    };
+    let mut named_bystander = bystander.clone();
+    named_bystander.ship_name = "Assembly".into();
+    assert!(!crate::group_fire::Stronger::among(&[named_bystander.clone()], &stronger_limits).is_empty());
+    stronger_limits.max_death_chance = 1.0;
+    assert!(crate::group_fire::Stronger::among(&[named_bystander], &stronger_limits).is_empty());
+
+    // 3. End-to-end kite_drill with bystander: default limit aborts, max_death_chance=1.0 fires.
+    let mut base_opts = RunOptions::default();
+    base_opts.limits.arms = Arc::new(arms);
+    let make_bystander = || Npc::player("p-bystander", "Bystander", 42099, add(SHIP, [0.0, -probe_dist_m, 0.0]));
+
+    let default_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "max_shots": 1
+    }))
+    .unwrap();
+    let mut game_default = range(&[[0.0, 14_000.0, 0.0]]);
+    game_default.ship.hull_damage = 600.0;
+    game_default.npcs.push(make_bystander());
+    let err = game_default
+        .share(async |mut link| execute_step(&mut link, &default_step, 600.0, &base_opts).await)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("aborted"), "default 0.10 limit should abort: {err:#}");
+
+    let raised_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "max_death_chance": 1.0,
+        "max_shots": 1
+    }))
+    .unwrap();
+    let mut game_raised = range(&[[0.0, 14_000.0, 0.0]]);
+    game_raised.ship.hull_damage = 600.0;
+    game_raised.npcs.push(make_bystander());
+    let out = game_raised
+        .share(async |mut link| execute_step(&mut link, &raised_step, 600.0, &base_opts).await)
+        .await
+        .unwrap();
+    assert_eq!(out["shots_fired"], 1, "max_death_chance=1.0 must let the drill fire: {out}");
+
+    // 4. Pilot drill ending normally (max_shots) with max_death_chance=1.0 or when_attacked=fight
+    // must NOT synthesize breaks_off_from (which otherwise triggers a fake Hit escape).
+    for (case, step_mdc, when_attacked) in [
+        ("max_death_chance_one", Some(1.0), crate::duel::WhenAttacked::Leave),
+        ("when_attacked_fight", None, crate::duel::WhenAttacked::Fight),
+    ] {
+        let mut game = range(&[]);
+        game.npcs = vec![Npc::player("p-target", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        let mut opts = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+        Arc::make_mut(&mut opts.overlay).when_attacked = when_attacked;
+        let mut fields = json!({"pilot": 42001, "max_shots": 1});
+        if let Some(mdc) = step_mdc {
+            fields["max_death_chance"] = json!(mdc);
+        }
+        let (out, _) = drill(&mut game, fields, opts.clone()).await;
+        assert_eq!(out.unwrap()["shots_fired"], 1, "{case}");
+        assert!(
+            opts.progress.value().get("breaks_off_from").is_none(),
+            "{case}: must not synthesize fake breaks_off_from Hit escape: {}",
+            opts.progress.value()
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

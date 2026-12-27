@@ -48,8 +48,12 @@ impl Stronger {
     /// nearest first.
     pub(crate) fn among(players: &[NearbyShipSummary], limits: &SafetyLimits) -> Vec<Self> {
         let Some(policy) = &limits.duel_policy else { return Vec::new() };
+        let ceiling = limits.leave_on_sight_above.max(limits.max_death_chance);
+        if ceiling >= 1.0 {
+            return Vec::new();
+        }
         let odds = |ship: &NearbyShipSummary| {
-            let loss = policy.loss_to(&ship.ship_name, &ship.name).filter(|loss| *loss > limits.leave_on_sight_above)?;
+            let loss = policy.loss_to(&ship.ship_name, &ship.name).filter(|loss| *loss > ceiling)?;
             Some(Self { ball_id: ship.ball_id.clone(), name: ship.label().into(), distance_m: ship.distance_m, loss })
         };
         let mut stronger: Vec<_> = players.iter().filter(|ship| !ship.friend).filter_map(odds).collect();
@@ -81,6 +85,8 @@ const ATTACKER_START_S: f64 = 0.5;
 const LANDING_HOLD_S: f64 = 7.1;
 /// The ship leaves once its chance of dying, if they all attack, is above this.
 pub(crate) const MAX_DEATH_CHANCE: f64 = 0.10;
+/// Highest `group_fire` death-chance limit a mission, order, or overlay may set (1.0 turns off leaving).
+pub(crate) const MAX_ORDER_DEATH_CHANCE: f64 = 1.0;
 /// Step of the damage distribution in hull points. Damage is rounded up to it.
 const BIN_HP: f64 = 5.0;
 
@@ -430,6 +436,13 @@ pub struct Exposure {
     /// Seconds until then.
     pub seconds_to_safety: f64,
     pub death_chance: f64,
+    /// Death-chance ceiling above which `must_leave()` triggers (defaults to `MAX_DEATH_CHANCE`).
+    #[serde(skip, default = "default_max_death_chance")]
+    pub max_death_chance: f64,
+}
+
+fn default_max_death_chance() -> f64 {
+    MAX_DEATH_CHANCE
 }
 
 impl Exposure {
@@ -469,7 +482,16 @@ impl Exposure {
             damage_at_escape: shots.iter().fold(0.0, |sum, shot| sum + arms.usual_damage(shot)),
             seconds_to_safety: shots.iter().map(|shot| shot.until_s).fold(0.0, f64::max),
             death_chance,
+            max_death_chance: MAX_DEATH_CHANCE,
         }
+    }
+
+    /// Applies an explicit `group_fire` death-chance ceiling (clamped to `0.0..=MAX_ORDER_DEATH_CHANCE`).
+    pub fn with_max_death_chance(mut self, max_death_chance: f64) -> Self {
+        if max_death_chance.is_finite() {
+            self.max_death_chance = max_death_chance.clamp(0.0, MAX_ORDER_DEATH_CHANCE);
+        }
+        self
     }
 
     /// The players to leave behind, nearest first: those who have the ship in reach now, or else all who
@@ -485,7 +507,7 @@ impl Exposure {
     }
 
     pub fn must_leave(&self) -> bool {
-        self.death_chance > MAX_DEATH_CHANCE
+        self.max_death_chance < 1.0 && self.death_chance > self.max_death_chance
     }
 
     /// Who could hit the ship, in words.
@@ -538,19 +560,21 @@ pub struct Company {
     arms: Arc<Arms>,
     hull_left: f64,
     leap_out_mps: f64,
+    max_death_chance: f64,
 }
 
 impl Company {
     /// `danger` is the danger at `here`, where the ship is. A player without a position counts as being as
     /// near to any other place as they can be.
     pub fn new(here: Vec3, players: Vec<NearbyShipSummary>, arms: Arc<Arms>, danger: &Exposure) -> Self {
-        let Exposure { hull_left, leap_out_mps, .. } = *danger;
-        Self { here, players, arms, hull_left, leap_out_mps }
+        let Exposure { hull_left, leap_out_mps, max_death_chance, .. } = *danger;
+        Self { here, players, arms, hull_left, leap_out_mps, max_death_chance }
     }
 
     /// The danger to the ship at `place` while everyone else stays where they are.
     pub fn danger_at(&self, place: Vec3) -> Exposure {
         Exposure::new(&self.seen_from(place), &self.arms, self.hull_left, self.leap_out_mps)
+            .with_max_death_chance(self.max_death_chance)
     }
 
     /// The danger at `place`, or where the ship would first have to leave on the straight way there.
@@ -586,7 +610,9 @@ impl Company {
         });
         let mut around: Vec<(f64, Vec3)> = around.collect();
         around.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let safe = around.iter().take_while(|(chance, _)| *chance <= MAX_DEATH_CHANCE);
+        let safe = around
+            .iter()
+            .take_while(|(chance, _)| self.max_death_chance >= 1.0 || *chance <= self.max_death_chance);
         let place = safe.map(|(_, place)| *place).find(|place| is_safe(*place));
         place.ok_or_else(|| {
             let danger = self.danger_at(around[0].1);
