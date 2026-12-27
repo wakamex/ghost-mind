@@ -148,20 +148,24 @@ impl ParamSpec {
                 Ok(val.to_string())
             }
             ParamType::Integer => {
-                let val: i64 = trimmed.parse().with_context(|| {
-                    format!("parameter `{name}` expects an integer, got \"{raw}\"")
-                })?;
+                let (val_f64, canonical) = if let Ok(val) = trimmed.parse::<i64>() {
+                    (val as f64, val.to_string())
+                } else if let Ok(val) = trimmed.parse::<u64>() {
+                    (val as f64, val.to_string())
+                } else {
+                    bail!("parameter `{name}` expects an integer, got \"{raw}\"");
+                };
                 if let Some(min) = self.min
-                    && (val as f64) < min
+                    && val_f64 < min
                 {
-                    bail!("parameter `{name}` value {val} is below minimum {min}");
+                    bail!("parameter `{name}` value {canonical} is below minimum {min}");
                 }
                 if let Some(max) = self.max
-                    && (val as f64) > max
+                    && val_f64 > max
                 {
-                    bail!("parameter `{name}` value {val} exceeds maximum {max}");
+                    bail!("parameter `{name}` value {canonical} exceeds maximum {max}");
                 }
-                Ok(val.to_string())
+                Ok(canonical)
             }
             ParamType::Bool => match trimmed {
                 "true" | "false" => Ok(trimmed.to_owned()),
@@ -301,18 +305,46 @@ pub fn parse_mission_with_params(
         });
     }
     if trimmed.starts_with('{') {
-        let mut mission: Mission =
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawJsonMission {
+            #[serde(default = "default_format")]
+            format: u32,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            allow: Option<PermissionBlock>,
+            #[serde(default)]
+            params: BTreeMap<String, ParamSpec>,
+            #[serde(default)]
+            requires: Requirements,
+            steps: Vec<Value>,
+        }
+
+        let mut raw: RawJsonMission =
             serde_json::from_str(input).context("parsing format: 1 JSON mission")?;
-        if mission.format != 1 {
-            bail!("unsupported mission format {}; expected 1", mission.format);
+        if raw.format != 1 {
+            bail!("unsupported mission format {}; expected 1", raw.format);
         }
-        validate_param_overrides(&mission.params, param_overrides)?;
-        if !param_overrides.is_empty() {
-            // Re-serialize steps JSON string and substitute any exact `"$name"` strings.
-            let bound = resolve_params(&mission.params, param_overrides)?;
-            mission.steps = substitute_json_steps(&mission.steps, &bound)?;
+        validate_param_overrides(&raw.params, param_overrides)?;
+        if !raw.params.is_empty() {
+            let bound = resolve_params(&raw.params, param_overrides)?;
+            for step in &mut raw.steps {
+                replace_value_placeholders(step, &raw.params, &bound);
+            }
         }
-        return Ok(mission);
+        let steps = parse_mission_values(&raw.steps)?;
+        return Ok(Mission {
+            format: raw.format,
+            name: raw.name,
+            description: raw.description,
+            allow: raw.allow,
+            params: raw.params,
+            requires: raw.requires,
+            steps,
+        });
     }
     let (body, _sig) = crate::signature::split_signed_mission_text(input)?;
     parse_plain_text_mission(body, param_overrides)
@@ -363,43 +395,53 @@ fn resolve_params(
     Ok(out)
 }
 
-fn substitute_json_steps(
-    steps: &[MissionStep],
+fn replace_value_placeholders(
+    val: &mut Value,
+    declared: &BTreeMap<String, ParamSpec>,
     bound: &BTreeMap<String, String>,
-) -> Result<Vec<MissionStep>> {
-    let mut raw = serde_json::to_value(steps)?;
-    replace_value_placeholders(&mut raw, bound);
-    let arr = raw.as_array().context("expected steps array")?;
-    parse_mission_values(arr)
-}
-
-fn replace_value_placeholders(val: &mut Value, bound: &BTreeMap<String, String>) {
+) {
     match val {
         Value::String(s) => {
             if let Some(name) = s.strip_prefix('$')
+                && let Some(spec) = declared.get(name)
                 && let Some(rep) = bound.get(name)
             {
-                if let Ok(n) = rep.parse::<f64>()
-                    && let Some(num) = serde_json::Number::from_f64(n)
-                {
-                    *val = Value::Number(num);
-                } else if rep == "true" {
-                    *val = Value::Bool(true);
-                } else if rep == "false" {
-                    *val = Value::Bool(false);
-                } else {
-                    *s = rep.clone();
+                match spec.kind {
+                    ParamType::Integer => {
+                        if let Ok(n) = rep.parse::<u64>() {
+                            *val = Value::Number(serde_json::Number::from(n));
+                        } else if let Ok(n) = rep.parse::<i64>() {
+                            *val = Value::Number(serde_json::Number::from(n));
+                        }
+                    }
+                    ParamType::Number | ParamType::Seconds => {
+                        if let Ok(n) = rep.parse::<f64>()
+                            && let Some(num) = serde_json::Number::from_f64(n)
+                        {
+                            *val = Value::Number(num);
+                        }
+                    }
+                    ParamType::Bool => {
+                        if rep == "true" {
+                            *val = Value::Bool(true);
+                        } else if rep == "false" {
+                            *val = Value::Bool(false);
+                        }
+                    }
+                    ParamType::String => {
+                        *s = rep.clone();
+                    }
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                replace_value_placeholders(item, bound);
+                replace_value_placeholders(item, declared, bound);
             }
         }
         Value::Object(map) => {
             for v in map.values_mut() {
-                replace_value_placeholders(v, bound);
+                replace_value_placeholders(v, declared, bound);
             }
         }
         _ => {}
@@ -1265,6 +1307,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut max_range_m = None;
             let mut move_up_m = None;
             let mut watch_s = None;
+            let mut pilot = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("weapon=") {
                     weapon = Some(ModuleTarget::ByName(v.to_owned()));
@@ -1344,6 +1387,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     move_up_m = Some(v.parse().context("invalid move_up_m")?);
                 } else if let Some(v) = tok.strip_prefix("watch_s=") {
                     watch_s = Some(v.parse().context("invalid watch_s")?);
+                } else if let Some(v) = tok.strip_prefix("pilot=") {
+                    pilot = Some(v.parse().context("invalid pilot")?);
                 } else {
                     return Err(refused_token("kite_drill", tok));
                 }
@@ -1377,7 +1422,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 max_range_m,
                 move_up_m,
                 watch_s,
-                pilot: None,
+                pilot,
                 spar: None,
             };
             step.validate_kite_drill_ship()?;
@@ -3117,5 +3162,82 @@ go_home system_id=30000001 system="SYS-HOME" point=10000,20000,-30000 refuel=fal
         assert!(explained.contains("elevated action: attack_player"), "{explained}");
         assert!(explained.contains("attacks one player's ship") && !explained.contains("fires at raiders"), "{explained}");
         assert!(format_mission_text(&mission).is_err());
+    }
+
+    #[test]
+    fn parameterized_pilot_works_in_both_plain_text_and_json_missions_and_stacks() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("pilot".into(), "42001".into());
+
+        // 1. Plain-text `.gmind` mission with `kite_drill pilot=$pilot`.
+        let text = "\
+mission \"Hunt Pilot\"
+format 1
+param pilot: integer
+allow scopes observe, nav, ship, combat
+allow actions attack_player
+---
+kite_drill pilot=$pilot max_shots=6
+";
+        let err = parse_mission_doc_str(text).unwrap_err().to_string();
+        assert!(err.contains("missing required parameter `pilot`"), "{err}");
+        let from_text = parse_mission_with_params(text, &overrides).unwrap();
+        from_text.check_allow().unwrap();
+        assert!(
+            matches!(&from_text.steps[0].step, Step::KiteDrill { pilot: Some(42001), max_shots: Some(6), .. }),
+            "{:?}",
+            from_text.steps[0].step
+        );
+
+        // 2. Format 1 JSON mission with `"pilot": "$pilot"` substituted before deserializing u64.
+        let json_src = serde_json::json!({
+            "format": 1,
+            "name": "Hunt Pilot JSON",
+            "allow": { "scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"] },
+            "params": { "pilot": { "type": "integer" } },
+            "steps": [{ "do": "kite_drill", "pilot": "$pilot", "max_shots": 6 }]
+        })
+        .to_string();
+        let err = parse_mission_doc_str(&json_src).unwrap_err().to_string();
+        assert!(err.contains("missing required parameter `pilot`"), "{err}");
+        let from_json = parse_mission_with_params(&json_src, &overrides).unwrap();
+        from_json.check_allow().unwrap();
+        assert!(
+            matches!(&from_json.steps[0].step, Step::KiteDrill { pilot: Some(42001), max_shots: Some(6), .. }),
+            "{:?}",
+            from_json.steps[0].step
+        );
+
+        // 3. JSON default parameter applies even when no --param override is passed.
+        let json_default = serde_json::json!({
+            "format": 1,
+            "name": "Hunt Default",
+            "allow": { "scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"] },
+            "params": { "pilot": { "type": "integer", "default": "777" } },
+            "steps": [{ "do": "kite_drill", "pilot": "$pilot" }]
+        })
+        .to_string();
+        let with_default = parse_mission_doc_str(&json_default).unwrap();
+        assert!(matches!(&with_default.steps[0].step, Step::KiteDrill { pilot: Some(777), .. }));
+
+        // 4. Stack entry persists `params` and loads the bound pilot cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let mission_path = tmp.path().join("hunt.json");
+        let stack_path = tmp.path().join("stack.toml");
+        std::fs::write(&mission_path, &json_src).unwrap();
+        let new = crate::stack::NewMission {
+            path: mission_path.clone(),
+            id: Some("hunt-42001".into()),
+            priority: Some(1),
+            params: overrides,
+            renews_file: false,
+        };
+        crate::stack::add_to_stack(&stack_path, &crate::stack::SavedWork::default(), new).unwrap();
+        let stacked = crate::stack::load_stacked_missions_from_file(&stack_path).unwrap();
+        assert_eq!(stacked.len(), 1);
+        assert!(matches!(
+            &stacked[0].mission.steps[0].step,
+            Step::KiteDrill { pilot: Some(42001), max_shots: Some(6), .. }
+        ));
     }
 }
