@@ -1232,7 +1232,7 @@ pub async fn execute_kite_drill(
             map.remove("spars_with");
         }
         if so_far.get("breaks_off_from").is_none()
-            && drill.shots > 0
+            && drill.held_for_shield.is_none()
             && !params.unarmed
             && ctx.limits.max_death_chance < 1.0
             && ctx.options.overlay.when_attacked == crate::duel::WhenAttacked::Leave
