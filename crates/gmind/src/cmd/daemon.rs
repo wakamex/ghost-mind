@@ -1,0 +1,513 @@
+use crate::*;
+
+pub(crate) fn cmd_daemon_stop(control: Option<&Path>, reason: &str) -> Result<()> {
+    let path = match control {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_dir()?.join("daemon.control.json"),
+    };
+    write_stop_request(&path, reason)?;
+    println!("Wrote daemon stop request to {}", path.display());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_daemon_swap(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    control: Option<&Path>,
+    status: Option<&Path>,
+    reason: &str,
+    wait: bool,
+    replace: Option<PathBuf>,
+    target: Option<PathBuf>,
+    verify: bool,
+    verify_duration_s: u64,
+    timeout_s: u64,
+    no_relaunch: bool,
+    as_json: bool,
+) -> Result<()> {
+    let control_file = match control {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_dir()?.join("daemon.control.json"),
+    };
+    let status_file = match status {
+        Some(p) => p.to_path_buf(),
+        None => match control {
+            Some(c) => c.with_file_name("daemon.status.json"),
+            None => default_daemon_dir()?.join("daemon.status.json"),
+        },
+    };
+    let report = execute_daemon_swap(&SwapOptions {
+        control_file: control_file.clone(),
+        status_file,
+        reason: reason.to_owned(),
+        wait,
+        replace_with: replace,
+        target_exe: target,
+        verify,
+        verify_duration_s,
+        program: program.to_owned(),
+        character: character.map(str::to_owned),
+        pid,
+        timeout: std::time::Duration::from_secs(timeout_s),
+        no_relaunch,
+    })?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.replaced {
+        println!(
+            "Swapped {} ({} -> {}, backup={}, verified={}, relaunched={}, new_pid={})",
+            report
+                .target_exe
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "gmind".into()),
+            report.old_version.as_deref().unwrap_or("-"),
+            report.new_version.as_deref().unwrap_or("-"),
+            report
+                .backup_exe
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".into()),
+            report.verified,
+            report.relaunched,
+            report
+                .new_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into()),
+        );
+    } else if report.waited_ready {
+        println!(
+            "Daemon pid={} reached ready_for_swap and exited cleanly",
+            report
+                .old_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into())
+        );
+    } else {
+        println!("Wrote daemon binary-swap request to {}", control_file.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_daemon_park(control: Option<&Path>, reason: &str, clear: bool) -> Result<()> {
+    let path = match control {
+        Some(p) => p.to_path_buf(),
+        None => default_daemon_dir()?.join("daemon.control.json"),
+    };
+    if clear {
+        clear_control_file(&path);
+        println!("Cleared daemon park hold at {}", path.display());
+    } else {
+        write_park_request(&path, reason)?;
+        println!("Wrote emergency park-in-shade request to {}", path.display());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_update(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    edge: bool,
+    check_only: bool,
+    force: bool,
+    out_path: Option<&Path>,
+    target: Option<PathBuf>,
+    control: Option<&Path>,
+    status: Option<&Path>,
+    verify: bool,
+    no_relaunch: bool,
+    repo: &str,
+    as_json: bool,
+) -> Result<()> {
+    let channel = if edge {
+        UpdateChannel::Edge
+    } else {
+        UpdateChannel::Stable
+    };
+    let swap_opts = if out_path.is_none() && !check_only {
+        let control_file = match control {
+            Some(p) => p.to_path_buf(),
+            None => default_daemon_dir()?.join("daemon.control.json"),
+        };
+        let status_file = match status {
+            Some(p) => p.to_path_buf(),
+            None => match control {
+                Some(c) => c.with_file_name("daemon.status.json"),
+                None => default_daemon_dir()?.join("daemon.status.json"),
+            },
+        };
+        Some(SwapOptions {
+            control_file,
+            status_file,
+            reason: format!(
+                "update via gmind update{}",
+                if edge { " --edge" } else { "" }
+            ),
+            wait: true,
+            replace_with: None,
+            target_exe: target,
+            verify,
+            verify_duration_s: 4,
+            program: program.to_owned(),
+            character: character.map(str::to_owned),
+            pid,
+            timeout: std::time::Duration::from_secs(60),
+            no_relaunch,
+        })
+    } else {
+        None
+    };
+
+    let res = run_update(repo, channel, check_only, force, out_path, swap_opts)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else if check_only {
+        println!(
+            "channel={:?} current={} available={} update_available={}",
+            res.check.channel,
+            res.check.current_version,
+            res.check.available_version,
+            res.check.update_available
+        );
+    } else if let Some(ref dest) = res.installed_to {
+        println!(
+            "Updated {} -> {} at {} (sha256={})",
+            res.check.current_version,
+            res.check.available_version,
+            dest.display(),
+            res.verified_sha256.as_deref().unwrap_or("-")
+        );
+    } else {
+        println!(
+            "Already up to date (current={}, available={}; pass --force to reinstall)",
+            res.check.current_version, res.check.available_version
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn daemon_status_file(given: Option<PathBuf>) -> Result<PathBuf> {
+    given.map_or_else(|| Ok(default_daemon_dir()?.join("daemon.status.json")), Ok)
+}
+
+pub(crate) fn cmd_daemon_status(
+    status: Option<&Path>,
+    log: Option<&Path>,
+    max_stale_s: Option<u64>,
+    as_json: bool,
+) -> Result<()> {
+    let path = daemon_status_file(status.map(Path::to_path_buf))?;
+    if let Some(stale_s) = max_stale_s {
+        let health = check_daemon_health(&path, log, stale_s);
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&health)?);
+        } else {
+            println!(
+                "Daemon health={} ({})",
+                if health.healthy { "OK" } else { "STALE" },
+                health.reason
+            );
+        }
+        if !health.healthy {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    match read_daemon_status(&path)? {
+        Some(st) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "Daemon pid={} version={} state={} ticks={} reconnects={} escapes={} stack_runs={} last={}",
+                    st.pid,
+                    st.version.as_deref().unwrap_or("-"),
+                    st.state,
+                    st.ticks,
+                    st.reconnects,
+                    st.guard_escapes,
+                    st.stack_runs,
+                    st.last_event.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        None => {
+            if as_json {
+                println!("null");
+            } else {
+                println!("No daemon status file at {}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cmd_daemon_shadow(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    log_path: &Path,
+    atlas: Option<PathBuf>,
+    overlay_path: Option<PathBuf>,
+    duration_s: Option<u64>,
+    control: Option<PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    let resolved_overlay_path = overlay_path.or_else(|| default_overlay_path().ok());
+    let overlay = match resolved_overlay_path.as_deref() {
+        Some(p) if p.exists() => load_overlay_from(p)?,
+        _ => load_default_overlay()?,
+    };
+    let sink = LogSink::spawn(log_path, "gmind-shadow")?;
+    let signals = EventSignals::new();
+
+    // Pipe 1: dedicated read-only subscribed event stream (no writer lease).
+    let (inst1, event_client) = connect_authenticated(program, character, pid)
+        .await
+        .context("connecting shadow Pipe 1 (events)")?;
+    let (subscribed, messages) = event_client
+        .into_events(None)
+        .await
+        .context("subscribing shadow Pipe 1 to game events")?;
+    let event_task = signals.listen(messages, Some(sink.clone()));
+
+    // Pipe 2: dedicated read-only staggered 1 Hz poller (no writer lease).
+    let (_inst2, poll_client) = connect_authenticated(program, character, pid)
+        .await
+        .context("connecting shadow Pipe 2 (polls)")?;
+    let mut logged = LoggingClient::new(poll_client, sink.clone());
+
+    let cfg = ShadowConfig {
+        atlas_path: atlas.or_else(|| default_atlas_path().ok()),
+        overlay_path: resolved_overlay_path,
+        tick_interval: std::time::Duration::from_secs(1),
+        max_ticks: 0,
+        max_duration: duration_s.map(std::time::Duration::from_secs),
+        control_file: control,
+        character_id: inst1.character_id,
+        character_name: inst1.character_name,
+        subscribed_events: subscribed,
+    };
+
+    let report = run_shadow_session(&mut logged, &sink, signals, &cfg, &overlay).await;
+    event_task.abort();
+    sink.flush();
+    let rep = report?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "Shadow session complete: ticks={}, events={}, psf_snapshots={}, contacts={}, log={}",
+            rep.ticks,
+            rep.events_received,
+            rep.psf_snapshots_emitted,
+            rep.contacts_seen,
+            log_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Hands what the daemon logs to those to whom the owner shows the ship, and puts on its stack what those of them order
+/// who may fly it, whoever that is at the time.
+#[cfg(feature = "comms")]
+async fn serve_shares(cfg: &DaemonConfig, log: Option<(&Path, &LogSink)>) -> Result<()> {
+    let (config, roster) = comms_files(None, None)?;
+    let cockpit = gmind_comms::Cockpit {
+        config: config.clone(),
+        roster: roster.clone(),
+        stack: cfg.stack_file.clone(),
+        status: cfg.status_file.clone(),
+        missions: default_missions_dir()?,
+        is_seen: log.is_some(),
+    };
+    let sink = log.map(|(_, sink)| sink.clone());
+    let tell = move |name: &str, record: Value, words: &str| {
+        eprintln!("{words}");
+        if let Some(sink) = &sink {
+            sink.write("decision", name, record);
+        }
+    };
+    // Nothing that has lapsed while no daemon ran may fly now.
+    cockpit.take_off_lapsed(&tell).await?;
+    let Some((log, sink)) = log else { return Ok(()) };
+    tokio::spawn(cockpit.take_orders(tell));
+
+    let sink = sink.clone();
+    let tell = move |who: &str, failed: Option<&str>| {
+        sink.write("decision", "ship_shown", json!({"to": who, "error": failed}));
+        match failed {
+            None => eprintln!("the daemon shows the ship to {who}"),
+            Some(why) => eprintln!("the daemon cannot show the ship to {who}: {why}"),
+        }
+    };
+    tokio::spawn(gmind_comms::show_ship(config, roster, log.to_owned(), gmind_comms::REPORT_EVERY, tell));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cmd_daemon_run(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    stack: PathBuf,
+    control: Option<PathBuf>,
+    status: Option<PathBuf>,
+    atlas: Option<PathBuf>,
+    overlay_path: Option<PathBuf>,
+    duel_policy_path: Option<PathBuf>,
+    hook_specs: &[String],
+    detour_hook_spec: Option<&str>,
+    detour_hook_timeout_ms: u64,
+    sightings: &[PathBuf],
+    render_off: bool,
+    deadman_timeout_s: u64,
+    fallback_cmd: Option<&str>,
+    on_client_exit: Option<&str>,
+    client_exit_after_s: u64,
+    stop_only: bool,
+    no_auto_resume: bool,
+    log_path: Option<&Path>,
+) -> Result<()> {
+    let mut cfg = DaemonConfig::with_defaults(stack)?;
+    if let Some(c) = control {
+        cfg.control_file = c;
+    }
+    if let Some(s) = status {
+        cfg.status_file = s;
+    }
+    if let Some(a) = atlas {
+        cfg.atlas_path = Some(a);
+    }
+    if let Some(o) = overlay_path {
+        cfg.overlay_path = Some(o);
+    }
+    if let Some(dp) = duel_policy_path {
+        cfg.duel_policy_path = Some(dp);
+    }
+    cfg.render_off = render_off;
+    for spec in hook_specs {
+        cfg.hooks.push(PluginHook::parse_spec(spec)?);
+    }
+    if let Some(spec) = detour_hook_spec {
+        cfg.detour_hook = Some(
+            WaypointDetourHook::parse_spec(spec)?
+                .with_timeout(std::time::Duration::from_millis(detour_hook_timeout_ms)),
+        );
+    }
+
+    let overlay = match cfg.overlay_path.as_deref() {
+        Some(p) if p.exists() => load_overlay_from(p)?,
+        _ => load_default_overlay()?,
+    };
+    overlay.fuel.load_home_mission()?;
+    let sink = log_path
+        .map(|p| LogSink::spawn(p, "gmind-daemon"))
+        .transpose()?;
+    #[cfg(feature = "comms")]
+    serve_shares(&cfg, log_path.zip(sink.as_ref())).await?;
+
+    // Clear any stale one-shot binary-swap request left behind from a prior daemon instance so
+    // a freshly started daemon never exits immediately on tick 1 (preserving `Park` holds).
+    if gmind_mission::swap_requested(&cfg.control_file).is_some() {
+        clear_control_file(&cfg.control_file);
+    }
+
+    let sightings = Sightings::of(sightings);
+    let connect = async || connect_authenticated(program, character, pid).await;
+    let mut reconnect = ReconnectState::default();
+    loop {
+        if let Some(reason) = stop_requested(&cfg.control_file) {
+            clear_control_file(&cfg.control_file);
+            println!("Daemon stopped cleanly: {reason}");
+            return Ok(());
+        }
+
+        let started = std::time::Instant::now();
+        let dead_man = DeadMan {
+            after: (deadman_timeout_s > 0).then(|| std::time::Duration::from_secs(deadman_timeout_s)),
+            hooks: cfg.hooks.clone(),
+            fallback_cmd: fallback_cmd.map(str::to_owned),
+        };
+        // The session claims the lease only while something is under way.
+        let opened = match connect().await {
+            Ok(connected) => Connections::open(connected, DAEMON_CONTROLLER_ID, false, sink.clone(), dead_man).await,
+            Err(refused) => Err(refused),
+        };
+        let is_connected = opened.is_ok();
+        let ended = match opened {
+            Ok(mut flown) => {
+                reconnect.note_connected();
+                let mut options = RunOptions {
+                    auto_escape: !stop_only,
+                    auto_resume: !no_auto_resume,
+                    log: sink.clone(),
+                    detour_hook: cfg.detour_hook.clone(),
+                    messenger: messenger(),
+                    instance_id: flown.instance_id.clone(),
+                    ..RunOptions::by(overlay.clone())
+                };
+                options.limits.self_character_id = flown.character_id;
+                options.limits.sightings = sightings.clone();
+                let (signals, heartbeat) = (Arc::clone(&flown.signals), Arc::clone(&flown.heartbeat));
+                let session = run_arbiter_daemon_session(
+                    &mut flown.client,
+                    &cfg,
+                    &options,
+                    reconnect.reconnects,
+                    signals,
+                    heartbeat,
+                );
+                let ended = session.await;
+                if let Some(sink) = &sink {
+                    sink.flush();
+                }
+                flown.close().await;
+                ended
+            }
+            Err(err) => Err(err),
+        };
+        let err = match ended {
+            Ok(rep) => {
+                println!(
+                    "Daemon exited cleanly (ticks={}, escapes={}, stack_runs={})",
+                    rep.ticks, rep.guard_escapes, rep.stack_runs
+                );
+                return Ok(());
+            }
+            Err(err) => err,
+        };
+        let wait = reconnect.record_disconnect(started.elapsed());
+        if is_connected {
+            let payload = json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()});
+            for hook in &cfg.hooks {
+                let _ = hook.invoke("reconnect", &payload);
+            }
+            eprintln!("daemon connection lost ({err:#}); reconnecting within {} s", wait.as_secs());
+        } else {
+            eprintln!("daemon waiting for game client ({err:#}); retrying within {} s", wait.as_secs());
+        }
+        if let Some(cmd) = on_client_exit
+            && reconnect.should_trigger_client_exit(
+                now_unix_ms(),
+                std::time::Duration::from_secs(client_exit_after_s),
+                std::time::Duration::from_secs(DEFAULT_CLIENT_EXIT_COOLDOWN_S),
+            )
+        {
+            let payload = json!({"error": format!("{err:#}"), "disconnected_after_s": client_exit_after_s});
+            for hook in &cfg.hooks {
+                let _ = hook.invoke("client_exit", &payload);
+            }
+            if let Err(spawn_err) = spawn_detached_command(cmd, "client_exit", &payload) {
+                eprintln!("daemon --on-client-exit failed: {spawn_err:#}");
+            }
+        }
+        wait_for_client(wait).await;
+    }
+}

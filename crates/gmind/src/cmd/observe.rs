@@ -1,0 +1,600 @@
+use crate::*;
+
+pub(crate) fn cmd_instances(show_all: bool, as_json: bool) -> Result<()> {
+    let dir = registry_dir()?;
+    let scanned = scan_registry()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    let visible: Vec<_> = scanned
+        .iter()
+        .filter(|e| show_all || e.status == InstanceStatus::Live)
+        .collect();
+    let skipped = scanned.len().saturating_sub(visible.len());
+
+    if as_json {
+        let rows: Vec<Value> = visible
+            .iter()
+            .map(|entry| {
+                let inst = &entry.instance;
+                let status = match entry.status {
+                    InstanceStatus::Live => "live".to_owned(),
+                    InstanceStatus::DeadProcess => "dead_process".to_owned(),
+                    InstanceStatus::StaleHeartbeat { age_s } => {
+                        format!("stale_heartbeat ({age_s:.1}s)")
+                    }
+                };
+                json!({
+                    "instance_id": inst.instance_id,
+                    "pid": inst.pid,
+                    "status": status,
+                    "character_name": inst.character_name,
+                    "character_id": inst.character_id,
+                    "solar_system_id": inst.solar_system_id,
+                    "ship_item_id": inst.ship_item_id,
+                    "endpoint": inst.endpoint.to_string(),
+                    "heartbeat_age_s": inst.heartbeat.map(|hb| ((now - hb).max(0.0) * 10.0).round() / 10.0),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "registry_dir": dir.display().to_string(),
+                "instances": rows,
+                "skipped_stale_or_dead": skipped,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("Registry: {}", dir.display());
+    if visible.is_empty() {
+        println!("No running EVE Frontier clients found.");
+        if skipped > 0 {
+            println!(
+                "({skipped} stale or dead registry entry/entries hidden; pass --all to inspect.)"
+            );
+        }
+        println!("Start the game and enable Settings -> GHOST PROTOCOL -> Allow external programs.");
+        return Ok(());
+    }
+    for entry in &visible {
+        let inst = &entry.instance;
+        let character = inst.character_name.as_deref().unwrap_or("<no character>");
+        let age = inst
+            .heartbeat
+            .map(|hb| format!("{:.1}s ago", (now - hb).max(0.0)))
+            .unwrap_or_else(|| "unknown".into());
+        let state = match entry.status {
+            InstanceStatus::Live => "live".to_owned(),
+            InstanceStatus::DeadProcess => "DEAD PID".to_owned(),
+            InstanceStatus::StaleHeartbeat { age_s } => format!("STALE ({age_s:.0}s)"),
+        };
+        println!(
+            "- [{state}] {character} (pid {}, heartbeat {age}, endpoint {})",
+            inst.pid, inst.endpoint
+        );
+    }
+    if skipped > 0 {
+        println!("({skipped} stale or dead entry/entries skipped; pass --all to inspect.)");
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_doctor(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    probe_live: bool,
+    as_json: bool,
+) -> Result<()> {
+    let mut checks: Vec<Value> = Vec::new();
+    let mut probe_report: Option<gmind_mission::LiveWireProbeReport> = None;
+    let mut record_check = |name: &str, status: &str, detail: String| {
+        if !as_json {
+            println!("[{status:<4}] {name}: {detail}");
+        }
+        checks.push(json!({"check": name, "status": status, "detail": detail}));
+    };
+
+    record_check("version", "PASS", gmind_mission::BUILD_VERSION.to_owned());
+
+    record_check(
+        "platform",
+        "PASS",
+        format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+    );
+
+    let root = match app_root() {
+        Ok(p) => {
+            let exists = p.exists();
+            record_check(
+                "app_root",
+                if exists { "PASS" } else { "WARN" },
+                format!(
+                    "{} ({})",
+                    p.display(),
+                    if exists { "exists" } else { "not created yet by EVE Frontier" }
+                ),
+            );
+            Some(p)
+        }
+        Err(err) => {
+            record_check("app_root", "FAIL", format!("{err:#}"));
+            None
+        }
+    };
+
+    let reg_dir = root.as_ref().map(|r| r.join("registry"));
+    let mut live_instances: Vec<Instance> = Vec::new();
+    if let Some(ref dir) = reg_dir {
+        if !dir.exists() {
+            record_check(
+                "registry",
+                "WARN",
+                format!(
+                    "{} missing; start EVE Frontier and enable Settings -> GHOST PROTOCOL -> Allow external programs",
+                    dir.display()
+                ),
+            );
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::symlink_metadata(dir) {
+                    if meta.file_type().is_symlink() {
+                        record_check(
+                            "registry_perms",
+                            "FAIL",
+                            format!("{} is a symlink (game refuses symlinked registry dirs)", dir.display()),
+                        );
+                    } else {
+                        let mode = meta.permissions().mode() & 0o777;
+                        if (mode & 0o077) != 0 {
+                            record_check(
+                                "registry_perms",
+                                "WARN",
+                                format!("{} mode is {mode:04o} (expected 0700)", dir.display()),
+                            );
+                        } else {
+                            record_check(
+                                "registry_perms",
+                                "PASS",
+                                format!("{} mode {mode:04o}", dir.display()),
+                            );
+                        }
+                    }
+                }
+            }
+
+            match scan_registry() {
+                Ok(entries) => {
+                    let mut stale_or_dead = 0usize;
+                    for e in entries {
+                        if e.status == InstanceStatus::Live {
+                            live_instances.push(e.instance);
+                        } else {
+                            stale_or_dead += 1;
+                        }
+                    }
+                    if live_instances.is_empty() {
+                        record_check(
+                            "instances",
+                            "WARN",
+                            format!(
+                                "0 live game clients ({stale_or_dead} stale/dead entry/entries); run `gmind instances --all`"
+                            ),
+                        );
+                    } else {
+                        record_check(
+                            "instances",
+                            "PASS",
+                            format!(
+                                "{} live game client(s), {stale_or_dead} stale/dead",
+                                live_instances.len()
+                            ),
+                        );
+                    }
+                }
+                Err(err) => record_check("instances", "FAIL", format!("{err:#}")),
+            }
+        }
+    }
+
+    if let Ok(tdir) = default_token_dir() {
+        record_check(
+            "token_dir",
+            "PASS",
+            format!(
+                "{} ({})",
+                tdir.display(),
+                if tdir.exists() { "exists" } else { "will be created on `gmind pair`" }
+            ),
+        );
+    }
+
+    if let Ok(selected) = select_instance(&live_instances, character, pid) {
+        if let Endpoint::UnixSocket(ref sock) = selected.endpoint {
+            if sock.exists() {
+                record_check("endpoint", "PASS", format!("socket {} exists", sock.display()));
+            } else {
+                record_check(
+                    "endpoint",
+                    "FAIL",
+                    format!("socket {} is missing on disk", sock.display()),
+                );
+            }
+        } else {
+            record_check("endpoint", "PASS", format!("pipe {}", selected.endpoint));
+        }
+
+        match Client::connect(selected).await {
+            Ok(mut client) => {
+                record_check("handshake", "PASS", "protocol 1 handshake succeeded".into());
+                match client.ping().await {
+                    Ok(pong) => record_check("ping", "PASS", format!("reply: {pong}")),
+                    Err(err) => record_check("ping", "FAIL", format!("{err:#}")),
+                }
+                let want_char = character.or(selected.character_name.as_deref());
+                match load_token(program, want_char) {
+                    Ok(token_rec) => {
+                        record_check(
+                            "token",
+                            "PASS",
+                            format!(
+                                "loaded token for \"{}\" / \"{}\" (scopes: {})",
+                                token_rec.program,
+                                token_rec.character,
+                                token_rec.scopes.join(", ")
+                            ),
+                        );
+                        client.login_record(&token_rec);
+                        match client.call("get_temperature", json!({})).await {
+                            Ok(temp) => {
+                                record_check(
+                                    "auth_read",
+                                    "PASS",
+                                    format!(
+                                        "authenticated get_temperature ok (external {:.1} K)",
+                                        temp["external"].as_f64().unwrap_or(0.0)
+                                    ),
+                                );
+                                if probe_live {
+                                    let rep = probe_live_wire_schema(&mut client).await;
+                                    for c in &rep.checks {
+                                        record_check(
+                                            &format!("wire/{}", c.endpoint),
+                                            &c.status,
+                                            c.detail.clone(),
+                                        );
+                                    }
+                                    probe_report = Some(rep);
+                                }
+                            }
+                            Err(err) => record_check(
+                                "auth_read",
+                                "FAIL",
+                                format!("authenticated call failed: {err:#} (re-run `gmind pair`)"),
+                            ),
+                        }
+                    }
+                    Err(err) => record_check("token", "WARN", format!("{err:#}")),
+                }
+            }
+            Err(err) => record_check("handshake", "FAIL", format!("{err:#}")),
+        }
+    }
+
+    if as_json {
+        let mut payload = json!({"checks": checks});
+        if let Some(ref rep) = probe_report {
+            payload["wire_probe"] = serde_json::to_value(rep)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    }
+    if probe_live {
+        match probe_report {
+            Some(ref rep) if !rep.ok => {
+                bail!(
+                    "live wire-schema probe detected {} failure(s) and {} warning(s)",
+                    rep.fail_count,
+                    rep.warn_count
+                );
+            }
+            None => {
+                bail!("--probe-live requested but no authenticated live game client was reachable");
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_events(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    filter: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) -> Result<()> {
+    let (_inst, client) = connect_authenticated(program, character, pid).await?;
+    let wanted = filter.map(|raw| {
+        raw.split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    });
+    let (accepted, mut rx) = client.into_events(wanted).await?;
+    if !as_json {
+        eprintln!(
+            "Subscribed to {} event stream(s): {}",
+            accepted.len(),
+            if accepted.is_empty() {
+                "<default>".to_owned()
+            } else {
+                accepted.join(", ")
+            }
+        );
+    }
+    let mut seen = 0usize;
+    while let Some(event) = rx.recv().await {
+        if as_json {
+            println!("{event}");
+        } else {
+            let name = event["params"]["event"]
+                .as_str()
+                .or_else(|| event["method"].as_str())
+                .unwrap_or("event");
+            println!("{name}: {}", event["params"]);
+        }
+        seen += 1;
+        if limit > 0 && seen >= limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_steps(executable_only: bool, schema: bool, as_json: bool) -> Result<()> {
+    if schema {
+        println!("{}", serde_json::to_string_pretty(&mission_json_schema())?);
+        return Ok(());
+    }
+    let rows: Vec<_> = STEP_DOCS
+        .iter()
+        .filter(|d| !executable_only || d.executable)
+        .collect();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    for row in rows {
+        let mode = if row.executable { "run+lint" } else { "lint    " };
+        println!("{:<18} [{}]  fields: {}", row.kind, mode, row.fields);
+        println!("                           {}", row.summary);
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_pair(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    scopes_arg: Option<&str>,
+) -> Result<()> {
+    let list = instances()?;
+    let inst = select_instance(&list, character, pid)?;
+    let target_character = character
+        .map(str::to_owned)
+        .or_else(|| inst.character_name.clone())
+        .context("no character is currently in session in that game client; log into a character first")?;
+
+    let owned_scopes: Vec<String> = match scopes_arg {
+        Some(raw) => raw
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let scope_refs: Vec<&str> = owned_scopes.iter().map(String::as_str).collect();
+
+    println!(
+        "Requesting pairing for program \"{program}\" on character \"{target_character}\" with scopes [{}]...",
+        scope_refs.join(", ")
+    );
+    println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
+
+    let mut client = Client::connect(inst).await?;
+    let record = client
+        .pair(program, &target_character, &scope_refs)
+        .await
+        .context("pairing failed")?;
+    let saved_path = save_token(&record)?;
+
+    println!(
+        "Paired \"{}\" with character \"{}\" (scopes: {}).",
+        record.program,
+        record.character,
+        record.scopes.join(", ")
+    );
+    println!("Token saved privately to {}", saved_path.display());
+    Ok(())
+}
+
+pub(crate) async fn cmd_status(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    as_json: bool,
+) -> Result<()> {
+    let (inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let limits = load_default_overlay()?.tighten_limits(SafetyLimits {
+        self_character_id: inst.character_id,
+        ..SafetyLimits::default()
+    });
+    let snap = read_safety_snapshot(&mut client, &limits).await?;
+    let modules = client
+        .call("list_modules", json!({}))
+        .await
+        .unwrap_or_else(|_| json!({"modules": []}));
+    let verdict = evaluate_preflight(&snap, &limits);
+    let shown_to = shown_to();
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "character": inst.character_name,
+                "snapshot": snap,
+                "preflight_safe": verdict.is_safe(),
+                "preflight_reasons": verdict.reasons(),
+                "warnings": snap.warnings(),
+                "modules": modules["modules"],
+                "shown_to": shown_to,
+            }))?
+        );
+        return Ok(());
+    }
+
+    let shade_label = if snap.is_shaded(limits.sunlit_k) {
+        "shaded"
+    } else {
+        "sunlit"
+    };
+    println!(
+        "Character: {}",
+        inst.character_name.as_deref().unwrap_or("<unknown>")
+    );
+    println!(
+        "Ship: {} ({}), in_space={}, speed={:.1} m/s",
+        snap.ship_name, snap.ship_type, snap.in_space, snap.speed
+    );
+    println!(
+        "Temperature: external {:.1} K ({shade_label}), internal {:.1} K / overheat {:.1} K",
+        snap.external_k, snap.internal_k, snap.overheat_at_k
+    );
+    println!(
+        "Shell: {:.1} / {:.1} injuries",
+        snap.shell_points, snap.shell_points_cap
+    );
+    println!(
+        "Vitals: hull {:.0} (damage {:.0}), capacitor {:.1}/{:.1} MJ, fuel {}",
+        snap.hull_hp,
+        snap.hull_damage,
+        snap.capacitor,
+        snap.capacitor_capacity,
+        snap.fuel.map_or("unknown".into(), |kg| format!("{kg:.1}"))
+    );
+    println!(
+        "Threats: {} player(s) within {:.0} km, {} aggressor(s)",
+        snap.nearby_players.len(),
+        limits.player_clearance_m / 1000.0,
+        snap.aggressors.len()
+    );
+    for (what, ships) in [("Friends", &snap.friends), ("NPC ships", &snap.npcs)] {
+        if !ships.is_empty() {
+            let ships = ships.iter().map(|ship| format!("{} at {:.1} km", ship.label(), ship.distance_m / 1000.0));
+            println!("{what}: {}", ships.collect::<Vec<_>>().join(", "));
+        }
+    }
+    if let Some(danger) = &snap.danger
+        && !danger.attackers.is_empty()
+    {
+        println!("Risk: {}", danger.reason());
+    }
+
+    if let Some(arr) = modules["modules"].as_array()
+        && !arr.is_empty()
+    {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|m| {
+                let ty = m["type_name"].as_str()?;
+                let state = if m["online"].as_bool().unwrap_or(false) {
+                    "online"
+                } else {
+                    "offline"
+                };
+                Some(format!("{ty} ({state})"))
+            })
+            .collect();
+        println!("Modules: {}", names.join(", "));
+    }
+
+    if !shown_to.is_empty() {
+        println!("Shown to: {}", shown_to.join(", "));
+    }
+    for warning in snap.warnings() {
+        println!("Warning: {warning}.");
+    }
+    match verdict {
+        SafetyVerdict::Safe => println!("Preflight: SAFE"),
+        SafetyVerdict::Refuse(reasons) => {
+            println!("Preflight: REFUSED ({})", reasons.join("; "));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_catalog(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    filter: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let catalog = client.catalog().await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&catalog)?);
+        return Ok(());
+    }
+    let needle = filter.map(|f| f.to_ascii_lowercase());
+    let mut count = 0usize;
+    for cmd in catalog["commands"].as_array().into_iter().flatten() {
+        let name = cmd["name"].as_str().unwrap_or("");
+        let scope = cmd["scope"].as_str().unwrap_or("");
+        if let Some(ref f) = needle
+            && !name.to_ascii_lowercase().contains(f)
+            && !scope.to_ascii_lowercase().contains(f)
+        {
+            continue;
+        }
+        println!("{name:<28} [{scope}]");
+        count += 1;
+    }
+    println!("{count} command(s) listed.");
+    Ok(())
+}
+
+pub(crate) async fn cmd_call(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    command: &str,
+    arguments_raw: &str,
+    claim: bool,
+) -> Result<()> {
+    let arguments: Value =
+        serde_json::from_str(arguments_raw).context("parsing command arguments as JSON")?;
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    if claim {
+        client.claim("gmind-cli", 60).await?;
+    }
+    let outcome = if goes_beside_flight(command) {
+        client.call_beside_flight(command, arguments).await
+    } else {
+        client.call(command, arguments).await
+    };
+    if claim {
+        let _ = client.release().await;
+    }
+    let result = outcome?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
