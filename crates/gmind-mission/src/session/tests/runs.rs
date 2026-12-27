@@ -1053,3 +1053,101 @@ async fn slug_floor_reports_cannot_print_on_emergency_printer_missing_inputs_and
     assert_eq!(low.len(), 1, "{low:?}");
     assert_eq!(low[0]["state"], json!("not_parked"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn waiting_at_home_prints_fuel_until_tank_is_full_and_slugs_go_first_where_they_compete() {
+    // 1. Emergency Printer only (no keep_ready_kg), parked at home_point with 900 / 1,498.4 kg fuel and low slugs:
+    //    cannot print slugs on Emergency Printer, so prints r73 + r300 and loads the tank until full (>= 98%).
+    let (dir, (mut game, _)) = (temp_dir("home_fuel_emergency"), game_at_rest());
+    let hp = game.position;
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            "[fuel]\nhome_system_id = 30000001\nhome_point = [{}, {}, {}]\n[slugs]\nmin_slugs = 50\n",
+            hp[0], hp[1], hp[2]
+        ),
+    )
+    .unwrap();
+    game.fuel_kg = 900.0;
+    game.tank_kg = 1498.4;
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = true;
+        p.stock = Some(FuelStock {
+            railgun_slugs: 10.0,
+            organics_kg: 1_000.0,
+            water_kg: 1_500.0,
+            ..FuelStock::default()
+        });
+    }
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 180, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let p = game.printer.borrow();
+        assert_eq!(p.recipes, vec![73, 300], "expected r73 then r300: {:?}", p.recipes);
+        assert_eq!(p.runs, vec![1, 4], "expected 4 runs of r300 to fill 598.4 kg: {:?}", p.runs);
+    }
+    assert!(game.fuel_kg >= 1498.4 * 0.98, "tank must be filled to full at home: {}", game.fuel_kg);
+    assert_eq!(named(&log, "slugs_low").len(), 1, "Emergency Printer ship still reports slugs_low");
+
+    // 2. Full Printer at home with both slugs below floor and tank below full: slugs print FIRST,
+    //    then r300 prints to fill the tank once slugs are at or above floor.
+    let (dir, (mut game, _)) = (temp_dir("home_fuel_after_slugs"), game_at_rest());
+    let hp = game.position;
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            "[fuel]\nhome_system_id = 30000001\nhome_point = [{}, {}, {}]\n[slugs]\nmin_slugs = 50\n",
+            hp[0], hp[1], hp[2]
+        ),
+    )
+    .unwrap();
+    game.fuel_kg = 1_100.0;
+    game.tank_kg = 1498.4;
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = false;
+        p.stock = Some(FuelStock {
+            railgun_slugs: 10.0,
+            round_charge_kg: 11_305.0,
+            plates: 1_050.0,
+            projectiles: 54.0,
+            organics_kg: 1_000.0,
+            oxidiser: 100.0,
+            ..FuelStock::default()
+        });
+    }
+    let (_, _) = Box::pin(watch_session(&mut game, &dir, 180, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let p = game.printer.borrow();
+        assert_eq!(p.recipes, vec![287, 300], "slugs must run before home fuel fill: {:?}", p.recipes);
+        assert_eq!(p.runs, vec![1, 2], "runs={:?}", p.runs);
+        assert_eq!(p.stock.as_ref().unwrap().railgun_slugs, 60.0);
+    }
+    assert!(game.fuel_kg >= 1498.4 * 0.98, "tank must fill after slugs finish: {}", game.fuel_kg);
+
+    // 3. Parked away from home_point without keep_ready_kg: does not print fuel above preemptive trigger.
+    let (dir, (mut game, _)) = (temp_dir("away_no_home_fill"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(
+        &overlay,
+        "[fuel]\nhome_system_id = 30000001\nhome_point = [0.0, 0.0, 0.0]\nreturn_casts_in_home = 1\n",
+    )
+    .unwrap();
+    game.fuel_kg = 900.0;
+    game.tank_kg = 1498.4;
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = true;
+        p.stock = Some(FuelStock { organics_kg: 1_000.0, oxidiser: 100.0, ..FuelStock::default() });
+    }
+    let (_, _) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(game.printer.borrow().started.is_empty(), "away from home without keep_ready_kg must not print");
+}

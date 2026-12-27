@@ -5,15 +5,15 @@
 //! does both beside the step, and has [Debris refined](crate::refine) while the step only waits.
 
 use crate::arbiter::{
-    ActiveGoal, ArbiterState, ArbiterWorld, FUEL_PRINTER, GoalFailure, GoalKind, GoalTick, IndustryJobState,
-    IndustrySlot, Outcome, ShipCommand, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step, find_slot,
-    log_order, parse_industry_slots, retire,
+    ActiveGoal, ArbiterState, ArbiterWorld, GoalFailure, GoalKind, GoalTick, IndustryJobState, IndustrySlot, Outcome,
+    ShipCommand, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step, log_order, parse_industry_slots,
+    retire,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::exec::dock::{free_room_m3, room_needed_m3};
 use crate::exec::pace::Refusals;
 use crate::fuel::compute_fuel_headroom;
-use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing};
+use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printer_module_id, fuel_printing};
 use crate::refine::{REFINING, REFUSED_FOR, refining};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot};
@@ -202,8 +202,8 @@ impl MachineWork<'_> {
             *slots = now;
             book_jobs_gone(state, slots, options);
             (world.industry, world.now_ms) = (slots.clone(), now_ms());
-            if wants_fuel && let Some(own) = find_slot(slots, FUEL_PRINTER) {
-                for slot in world.industry.values_mut().filter(|slot| slot.module_id == own.module_id) {
+            if wants_fuel && let Some(own_id) = fuel_printer_module_id(state, slots) {
+                for slot in world.industry.values_mut().filter(|slot| &slot.module_id == own_id) {
                     slot.state = IndustryJobState::Running;
                 }
             }
@@ -233,7 +233,7 @@ impl MachineWork<'_> {
                     casts,
                     policy.effective_escape_reserve_kg(),
                 );
-                if let Some(order) = fuel_printing(state, slots, fuel_kg, &hold, &headroom, policy, recipes, true) {
+                if let Some(order) = fuel_printing(state, slots, fuel_kg, &hold, &headroom, policy, recipes, true, None, false) {
                     if !matches!(order.command, ShipCommand::CollectCraft { .. }) {
                         refusals.forget_room(FUEL_PRINT);
                     }

@@ -185,7 +185,9 @@ fn own_booked_slug_recipe(
     machine_key: &str,
     slot: &IndustrySlot,
 ) -> Option<u64> {
-    if mission_owns_slot(state, slots, slot) {
+    if mission_owns_slot(state, slots, slot)
+        || state.active_job_owners.get(machine_key).is_some_and(|owner| owner != SLUG_PRINT)
+    {
         return None;
     }
     let booked = state.active_jobs.get(machine_key).copied().filter(|id| is_slug_recipe(*id))?;

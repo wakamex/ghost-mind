@@ -786,6 +786,7 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
             capacitor: 250.0,
             capacitor_capacity: 257.0,
             fuel: Some(500.0),
+            fuel_capacity: Some(1500.0),
             fuel_missing_tank: false,
             danger: None,
             stronger: vec![],

@@ -76,7 +76,8 @@ fn is_salvage(slot: &IndustrySlot) -> bool {
 }
 
 fn is_own(state: &ArbiterState, machine_key: &str, slot: &IndustrySlot) -> bool {
-    let is_put_in = state.active_jobs.get(machine_key) == slot.recipe_id.as_ref();
+    let is_put_in = state.active_jobs.get(machine_key) == slot.recipe_id.as_ref()
+        && state.active_job_owners.get(machine_key).is_none_or(|owner| owner == REFINING);
     is_salvage(slot) && slot.state != IndustryJobState::Idle && is_put_in
 }
 

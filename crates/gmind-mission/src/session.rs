@@ -55,7 +55,8 @@ use crate::exec::wreck_clock::chance_of_exchange;
 use crate::exec::wreck_fields::wreck_table_beside;
 use crate::friends::Partner;
 use crate::fuel::{
-    BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, MIN_LOADABLE_FUEL_STACK_KG, compute_fuel_headroom,
+    BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, MIN_LOADABLE_FUEL_STACK_KG, TANK_FULL_FRAC,
+    compute_fuel_headroom,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
 use crate::slug_print::{
@@ -575,8 +576,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 return Ok(report);
             }
             let is_parking = Box::pin(self.park(&mut tick)).await;
-            self.watch_fuel(&mut tick);
-            self.watch_slugs(&mut tick);
+            let slug_print_active = self.watch_slugs(&mut tick);
+            self.watch_fuel(&mut tick, slug_print_active);
             self.watch_debris(&mut tick);
             self.watch_drop(&mut tick);
             self.watch_shell(&mut tick);
@@ -1264,6 +1265,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .is_some_and(|keep_kg| headroom.as_ref().is_some_and(|fuel| fuel.print_up_to(keep_kg).is_some()));
         let own_fuel = prints_fuel && is_own_print(&self.state, &self.ship.machines);
         let wants_fuel = urgent_fuel;
+        let home_tank_target = self.home_tank_target_kg(&snap, ws.docked);
+        let home_fuel = prints_fuel
+            && home_tank_target
+                .is_some_and(|cap| headroom.as_ref().is_some_and(|fuel| fuel.print_up_to(cap).is_some()));
         let slugs_below = self.daemon.is_some()
             && self.options.overlay.slugs.effective_min_slugs().is_some_and(|floor| {
                 self.polls
@@ -1272,9 +1277,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     .is_some_and(|(m, c)| count_slugs_aboard(Some(m), c).total < floor)
             });
         let own_slugs = self.daemon.is_some() && is_own_slug_print(&self.state, &self.ship.machines);
-        self.look_at_machines(urgent_fuel || stock_fuel || own_fuel || slugs_below || own_slugs, snap.solar_system_id)
-            .await;
-        if (urgent_fuel || stock_fuel || slugs_below)
+        self.look_at_machines(
+            urgent_fuel || stock_fuel || home_fuel || own_fuel || slugs_below || own_slugs,
+            snap.solar_system_id,
+        )
+        .await;
+        if (urgent_fuel || stock_fuel || home_fuel || slugs_below)
             && !self.is_order_out()
             && let Some(cargo) = self.polls.cached_cargo()
         {
@@ -2098,15 +2106,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
         tick.orders.retain(|order| refusals.allow(&order.goal_id, waits_for(&order.goal_id), free_m3));
     }
 
+    /// Fuel tank fill target (98% of capacity, kg) to print toward while waiting parked at
+    /// `[fuel].home_point`, or `None` when not waiting at home or the tank is already full (`>= 98%`).
+    fn home_tank_target_kg(&self, snap: &SafetySnapshot, docked: bool) -> Option<f64> {
+        if self.daemon.is_none()
+            || self.escape.active
+            || docked
+            || self.signals.is_cloaked()
+            || !self.rests(snap.solar_system_id)
+            || snap.speed >= CRAFT_PARKED_SPEED_MPS
+            || !self.options.overlay.fuel.is_at_home_point(snap.solar_system_id, snap.position)
+        {
+            return None;
+        }
+        let fuel_kg = snap.fuel?;
+        let cap_kg = snap.fuel_capacity.filter(|cap| cap.is_finite() && *cap > 0.0)?;
+        let full_target = cap_kg * TANK_FULL_FRAC;
+        (fuel_kg < full_target && cap_kg - fuel_kg >= MIN_LOADABLE_FUEL_STACK_KG).then_some(full_target)
+    }
+
     /// Watches the fuel outside of an escape: brings back the ship's power, refuels from the hold, tells when it gets
-    /// short, and prints more in the background before it does. `gmind run` leaves that to its mission.
-    fn watch_fuel(&mut self, tick: &mut Tick) {
+    /// short, and prints more in the background before it does (and until the tank is full while waiting at home,
+    /// yielding non-urgent prints to active slug prints). `gmind run` leaves that to its mission.
+    fn watch_fuel(&mut self, tick: &mut Tick, slug_print_active: bool) {
         let is_watched = self.daemon.is_some() && !self.escape.active;
         let Some(fuel_kg) = tick.world.snap.fuel.filter(|_| is_watched) else { return };
-        self.refuel(fuel_kg, tick);
+        let home_tank_target = self.home_tank_target_kg(&tick.world.snap, tick.world.ws.docked);
+        self.refuel(fuel_kg, home_tank_target, tick);
         if let Some(headroom) = tick.headroom.clone() {
             self.log_headroom(&headroom);
-            if let Some(cargo) = self.polls.cached_cargo()
+            if !tick.world.ws.docked
+                && !self.signals.is_cloaked()
+                && let Some(cargo) = self.polls.cached_cargo()
                 && let Some(order) = fuel_printing(
                     &self.state,
                     &tick.world.industry,
@@ -2116,6 +2147,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     &self.options.overlay.fuel,
                     &self.ship.recipes,
                     false,
+                    home_tank_target,
+                    slug_print_active,
                 )
             {
                 tick.orders.push(order);
@@ -2126,19 +2159,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Watches the Railgun Slug floor (`[slugs].min_slugs`) outside escapes: notifies `slugs_low`
     /// when loaded plus spare slugs drop below the floor (including when no full `Printer` is
     /// fitted or inputs are missing) and prints more automatically while parked with an online
-    /// full `Printer`.
-    fn watch_slugs(&mut self, tick: &mut Tick) {
+    /// full `Printer`. Returns `true` when slug printing is active or queued so non-urgent fuel
+    /// prints yield where they compete.
+    fn watch_slugs(&mut self, tick: &mut Tick) -> bool {
         if self.daemon.is_none() || self.escape.active {
-            return;
+            return false;
         }
+        let own_active = is_own_slug_print(&self.state, &tick.world.industry);
         let Some(min_slugs) = self.options.overlay.slugs.effective_min_slugs() else {
-            return;
+            return own_active;
         };
         let (Some(modules), Some(cargo)) = (self.polls.cached_modules(), self.polls.cached_cargo()) else {
-            return;
+            return own_active;
         };
         if self.ship.machines_tick == 0 {
-            return;
+            return own_active;
         }
         let count = count_slugs_aboard(Some(modules), cargo);
         if count.total >= min_slugs {
@@ -2149,7 +2184,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             {
                 tick.orders.push(order);
             }
-            return;
+            return own_active;
         }
         let system = tick.world.snap.solar_system_id;
         let parked = self.rests(system)
@@ -2167,6 +2202,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             &self.ship.recipes,
             parked,
         );
+        let yields_fuel = own_active || (decision.can_print && decision.state == "printing");
         if let Some(order) = decision.order
             && !tick.world.ws.docked
             && !self.signals.is_cloaked()
@@ -2194,12 +2230,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.tell_hooks("slugs_low", &payload);
             self.options.say(&decision.reason);
         }
+        yields_fuel
     }
 
-    fn refuel(&mut self, fuel_kg: f64, tick: &mut Tick) {
-        let rest_top_up = self.options.overlay.fuel.effective_keep_ready_kg().is_some()
+    fn refuel(&mut self, fuel_kg: f64, home_tank_target: Option<f64>, tick: &mut Tick) {
+        let rest_top_up = (self.options.overlay.fuel.effective_keep_ready_kg().is_some()
             && self.rests(tick.world.snap.solar_system_id)
-            && tick.world.snap.fuel_missing_tank;
+            && tick.world.snap.fuel_missing_tank)
+            || home_tank_target.is_some();
         let cargo_kg = self.polls.cached_cargo_fuel_kg().filter(|&kg| {
             (kg > 0.0 && fuel_kg < FUEL_GUARD_LOW_KG) || (rest_top_up && kg >= MIN_LOADABLE_FUEL_STACK_KG)
         });
@@ -2209,6 +2247,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         } else if let Some(cargo_kg) = cargo_kg {
             let why = if fuel_kg < FUEL_GUARD_LOW_KG {
                 format!("auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)")
+            } else if let Some(cap_kg) = home_tank_target {
+                format!("auto-refuel bays at home until full ({fuel_kg:.0}/{cap_kg:.0} kg in tanks, {cargo_kg:.0} kg in cargo)")
             } else {
                 format!("auto-refuel bays at rest (missing a tank; {fuel_kg:.0} kg in tanks, {cargo_kg:.0} kg in cargo)")
             };

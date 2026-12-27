@@ -34,6 +34,9 @@ pub const OXIDISER_OUTPUT_UNITS_PER_RUN: f64 = 100.0;
 /// Background cap on runs per `r73` job so pre-emptive prints stay bounded.
 pub const OXIDISER_MAX_RUNS_PER_JOB: u32 = 5;
 
+/// Tank fill fraction at or above which the fuel bays count as full (matches `exec::dock::fuel_bays_full`).
+pub(crate) const TANK_FULL_FRAC: f64 = 0.98;
+
 /// Smallest fuel stack (kg) worth passing to `refuel`. The game loads whole kilograms from the stack
 /// it is given, so each load can leave a remainder that never goes in on its own.
 pub const MIN_LOADABLE_FUEL_STACK_KG: f64 = 1.0;
@@ -138,6 +141,24 @@ pub(crate) fn tank_fuel_kg(vitals: &Value) -> Option<f64> {
     let online = tanks.iter().filter(|tank| tank["online"] != false);
     let held_kg = online.filter_map(|tank| tank["fuel"].as_f64()).sum();
     (!tanks.is_empty()).then_some(held_kg)
+}
+
+/// Total capacity (kg) of online fuel tanks, by `get_vitals`.
+pub(crate) fn tank_fuel_capacity_kg(vitals: &Value) -> Option<f64> {
+    if let Some(tanks) = vitals["fuel_tanks"].as_array() {
+        let cap: f64 = tanks
+            .iter()
+            .filter(|tank| tank["online"] != false)
+            .filter_map(|tank| tank["capacity"].as_f64().filter(|cap| cap.is_finite() && *cap > 0.0))
+            .sum();
+        if cap > 0.0 {
+            return Some(cap);
+        }
+    }
+    vitals["fuel_capacity"]
+        .as_f64()
+        .or_else(|| vitals["fuel_max"].as_f64())
+        .filter(|cap| cap.is_finite() && *cap > 0.0)
 }
 
 /// Whether the online fuel tanks are short by at least one whole tank's capacity, by `get_vitals`.

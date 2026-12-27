@@ -1538,6 +1538,11 @@ pub struct ArbiterState {
     pub completed_missions: BTreeSet<String>,
     #[serde(default)]
     pub active_jobs: BTreeMap<String, u64>,
+    /// Goal ID that booked each entry in `active_jobs` (`P1:fuel_print`, `P1:slug_print`,
+    /// `P1:refine`, or a mission goal ID), so background printers never collect jobs left behind
+    /// by another owner or a removed mission.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_job_owners: BTreeMap<String, String>,
     /// Most recently used escape coordinates (persisted across restarts/swaps so cold-space and
     /// `AwayThenShade` escapes do not repeat predictable destinations).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1573,6 +1578,7 @@ impl Default for ArbiterState {
             goals: Vec::new(),
             completed_missions: BTreeSet::new(),
             active_jobs: BTreeMap::new(),
+            active_job_owners: BTreeMap::new(),
             recent_escape_points: Vec::new(),
             next_rounds: BTreeMap::new(),
             wreck_clock: None,
@@ -2381,6 +2387,7 @@ pub(crate) fn book_craft(
     let (module, now_is, now_recipe, what, told) = match &order.command {
         ShipCommand::StartCraft { machine_key, recipe_id, runs, .. } => {
             state.active_jobs.insert(machine_key.clone(), *recipe_id);
+            state.active_job_owners.insert(machine_key.clone(), goal_id.clone());
             if goal_id == crate::refine::REFINING {
                 state.pending_refine_drop = active_drop_for_refine(state, options);
             }
@@ -2394,6 +2401,7 @@ pub(crate) fn book_craft(
         }
         ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
             state.active_jobs.remove(machine_key);
+            state.active_job_owners.remove(machine_key);
             if goal_id == crate::refine::REFINING {
                 let mut drop = active_drop_for_refine(state, options);
                 drop.add(&state.pending_refine_drop);
@@ -2452,6 +2460,7 @@ pub(crate) fn book_jobs_gone(
             && find_slot(slots, machine_key).is_some_and(|slot| slot.state == IndustryJobState::Idle)
         {
             state.active_jobs.remove(machine_key);
+            state.active_job_owners.remove(machine_key);
             let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "was_gone": true});
             options.log_decision("crafted", told);
             count_batch(craft);
@@ -2460,6 +2469,7 @@ pub(crate) fn book_jobs_gone(
     state.active_jobs.retain(|key, _| {
         find_slot(slots, key).is_none_or(|slot| slot.state != IndustryJobState::Idle)
     });
+    state.active_job_owners.retain(|key, _| state.active_jobs.contains_key(key));
 }
 
 /// How far the step that a goal is at had come when it was last interrupted.
@@ -3749,6 +3759,7 @@ pub(crate) mod tests {
             capacitor: 200.0,
             capacitor_capacity: 250.0,
             fuel: Some(400.0),
+            fuel_capacity: Some(1500.0),
             fuel_missing_tank: false,
             danger: None,
             stronger: Vec::new(),
@@ -3991,6 +4002,7 @@ pub(crate) mod tests {
             capacitor: 200.0,
             capacitor_capacity: 257.0,
             fuel: Some(400.0),
+            fuel_capacity: Some(1500.0),
             fuel_missing_tank: false,
             danger: None,
             stronger: Vec::new(),

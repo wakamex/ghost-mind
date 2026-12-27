@@ -35,8 +35,12 @@ pub(crate) fn is_fuel_recipe(recipe_id: u64) -> bool {
     matches!(recipe_id, RECIPE_FIELD_FUEL_ID | RECIPE_OXIDISER_ID)
 }
 
-fn slot_machine_key(slot: &IndustrySlot) -> String {
-    format!("type:{}", slot.type_name.to_ascii_lowercase())
+fn is_emergency_printer(slot: &IndustrySlot) -> bool {
+    slot.type_name.eq_ignore_ascii_case("Emergency Printer")
+}
+
+fn is_full_printer(slot: &IndustrySlot) -> bool {
+    slot.type_name.eq_ignore_ascii_case("Printer")
 }
 
 fn module_cache_key(module_id: &Value) -> String {
@@ -74,25 +78,102 @@ pub(crate) fn mission_owns_slot(state: &ArbiterState, slots: &HashMap<String, In
     })
 }
 
-/// Returns the daemon's own booked fuel recipe on `slot`, requiring the live job's recipe ID to
-/// match `state.active_jobs` and ensuring no mission `CraftOrder` owns the active batch on `slot`.
+/// Returns the daemon's own booked fuel recipe and booking key on `slot` (`id:<module_id>`
+/// first, or legacy `FUEL_PRINTER` for an `Emergency Printer`), requiring the live job's recipe ID
+/// to match `state.active_jobs` and ensuring no mission `CraftOrder` owns the active batch on `slot`.
 fn own_booked_recipe(
     state: &ArbiterState,
     slots: &HashMap<String, IndustrySlot>,
-    machine_key: &str,
+    id_key: &str,
     slot: &IndustrySlot,
-) -> Option<u64> {
+) -> Option<(String, u64)> {
     if mission_owns_slot(state, slots, slot) {
         return None;
     }
-    let booked = state.active_jobs.get(machine_key).copied().filter(|id| is_fuel_recipe(*id))?;
-    (slot.recipe_id == Some(booked)).then_some(booked)
+    let is_owner = |key: &str| state.active_job_owners.get(key).is_none_or(|owner| owner == FUEL_PRINT);
+    let booked = state
+        .active_jobs
+        .get(id_key)
+        .copied()
+        .filter(|id| is_fuel_recipe(*id) && is_owner(id_key))
+        .map(|id| (id_key.to_owned(), id))
+        .or_else(|| {
+            is_emergency_printer(slot)
+                .then(|| {
+                    state
+                        .active_jobs
+                        .get(FUEL_PRINTER)
+                        .copied()
+                        .filter(|id| is_fuel_recipe(*id) && is_owner(FUEL_PRINTER))
+                        .map(|id| (FUEL_PRINTER.to_owned(), id))
+                })
+                .flatten()
+        })?;
+    (slot.recipe_id == Some(booked.1)).then_some(booked)
 }
 
-/// Whether a fuel print started by the daemon is still running or ready in the Emergency Printer.
+/// Picks the online printer for `r300` / `r73` fuel prints by scanning distinct `"id:*"` slots in
+/// deterministic key order:
+/// 1. Any online Emergency Printer or full Printer holding our own `Ready` fuel job.
+/// 2. Any online Emergency Printer or full Printer holding our own `Running` fuel job.
+/// 3. An online `Idle` Emergency Printer, then an online `Idle` full Printer.
+/// 4. Otherwise the first online Emergency Printer or full Printer.
+///
+/// New jobs are booked under `"id:<module_id>"` so multi-printer hulls and `find_slot` substring
+/// lookups never collide.
+fn fuel_printer_slot<'a>(
+    state: &ArbiterState,
+    slots: &'a HashMap<String, IndustrySlot>,
+) -> Option<(String, &'a IndustrySlot)> {
+    let mut candidates: Vec<(&str, &IndustrySlot)> = slots
+        .iter()
+        .filter(|(key, slot)| {
+            key.starts_with("id:") && slot.online && (is_emergency_printer(slot) || is_full_printer(slot))
+        })
+        .map(|(key, slot)| (key.as_str(), slot))
+        .collect();
+    candidates.sort_by_key(|(key, _)| *key);
+
+    if let Some((key, slot)) = candidates
+        .iter()
+        .copied()
+        .find(|(key, slot)| slot.state == IndustryJobState::Ready && own_booked_recipe(state, slots, key, slot).is_some())
+    {
+        return Some((key.to_owned(), slot));
+    }
+    if let Some((key, slot)) = candidates
+        .iter()
+        .copied()
+        .find(|(key, slot)| slot.state == IndustryJobState::Running && own_booked_recipe(state, slots, key, slot).is_some())
+    {
+        return Some((key.to_owned(), slot));
+    }
+    if let Some((key, slot)) = candidates
+        .iter()
+        .copied()
+        .find(|(_, slot)| is_emergency_printer(slot) && slot.state == IndustryJobState::Idle)
+        .or_else(|| candidates.iter().copied().find(|(_, slot)| is_full_printer(slot) && slot.state == IndustryJobState::Idle))
+        .or_else(|| candidates.iter().copied().find(|(_, slot)| is_emergency_printer(slot)))
+        .or_else(|| candidates.iter().copied().find(|(_, slot)| is_full_printer(slot)))
+    {
+        return Some((key.to_owned(), slot));
+    }
+    None
+}
+
+/// Module ID of the selected fuel printer (whether idle or holding our own active fuel job), so
+/// `MachineWork::beside` can reserve it ahead of mission crafts when fuel printing is urgent.
+pub(crate) fn fuel_printer_module_id<'a>(
+    state: &ArbiterState,
+    slots: &'a HashMap<String, IndustrySlot>,
+) -> Option<&'a Value> {
+    fuel_printer_slot(state, slots).map(|(_, slot)| &slot.module_id)
+}
+
+/// Whether a fuel print started by the daemon is still running or ready in a fuel printer.
 pub(crate) fn is_own_print(state: &ArbiterState, slots: &HashMap<String, IndustrySlot>) -> bool {
-    let Some(slot) = find_slot(slots, FUEL_PRINTER) else { return false };
-    slot.state != IndustryJobState::Idle && own_booked_recipe(state, slots, &slot_machine_key(slot), slot).is_some()
+    let Some((machine_key, slot)) = fuel_printer_slot(state, slots) else { return false };
+    slot.state != IndustryJobState::Idle && own_booked_recipe(state, slots, &machine_key, slot).is_some()
 }
 
 /// Lists all unstarted `CraftOrder` runs across active goals whose inputs must stay in the hold.
@@ -253,11 +334,21 @@ pub(crate) fn cargo_without_mission_inputs(
     Some(trimmed)
 }
 
-/// Proposes the next Emergency Printer collect or start order for fuel synthesis.
+fn has_salts(cargo: &Value) -> bool {
+    cargo["items"].as_array().into_iter().flatten().any(|item| {
+        (item["type_id"].as_u64() == Some(97999)
+            || item["type_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("Salts")))
+            && item["quantity"].as_f64().is_some_and(|qty| qty.is_finite() && qty > 0.0)
+    })
+}
+
+/// Proposes the next fuel-printer collect or start order for fuel synthesis.
 ///
 /// Below `headroom.preemptive_trigger_kg`, orders keep priority `1` (ahead of mission crafts).
-/// Above that trigger, when `[fuel].keep_ready_kg` is positive, stock top-up orders use priority
-/// `u8::MAX` so mission crafts go first, and respect reserved mission inputs.
+/// Above that trigger, stock top-up orders (`[fuel].keep_ready_kg` or filling the tank while
+/// waiting at `[fuel].home_point`) use priority `u8::MAX` so mission crafts go first, yield when
+/// `defer_non_urgent` is true (for example while a Railgun Slug print is active), and respect
+/// reserved mission inputs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fuel_printing(
     state: &ArbiterState,
@@ -268,29 +359,40 @@ pub(crate) fn fuel_printing(
     policy: &FuelPolicy,
     recipes: &RecipeCache,
     beside_step: bool,
+    home_tank_target_kg: Option<f64>,
+    defer_non_urgent: bool,
 ) -> Option<CommandProposal> {
     if !policy.effective_auto_print() {
         return None;
     }
-    let slot = find_slot(slots, FUEL_PRINTER)?;
-    let machine_key = slot_machine_key(slot);
+    let (machine_key, slot) = fuel_printer_slot(state, slots)?;
     let urgent = headroom.below_preemptive_threshold;
     let priority = if urgent { 1 } else { u8::MAX };
 
     match slot.state {
         IndustryJobState::Ready => {
-            let recipe_id = own_booked_recipe(state, slots, &machine_key, slot)?;
+            let (booked_key, recipe_id) = own_booked_recipe(state, slots, &machine_key, slot)?;
             let why = format!("collect pre-emptive fuel print (recipe {recipe_id})");
             Some(CommandProposal {
                 priority,
                 goal_id: FUEL_PRINT.into(),
                 resource: slot.resource(),
-                command: ShipCommand::CollectCraft { machine_key, recipe_id, fit: false },
+                command: ShipCommand::CollectCraft { machine_key: booked_key, recipe_id, fit: false },
                 reason: why,
             })
         }
         IndustryJobState::Idle => {
-            let target_kg = match policy.effective_keep_ready_kg() {
+            if !urgent && defer_non_urgent {
+                return None;
+            }
+            let home_target = (!beside_step).then_some(home_tank_target_kg).flatten();
+            let stock_target = match (policy.effective_keep_ready_kg(), home_target) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let target_kg = match stock_target {
                 Some(keep_kg) => headroom.preemptive_trigger_kg.max(keep_kg),
                 None if beside_step => return None,
                 None => headroom.preemptive_trigger_kg,
@@ -316,15 +418,28 @@ pub(crate) fn fuel_printing(
                 return None;
             };
             let (recipe_id, runs) = (action.recipe_id(), action.runs());
-            let why = format!(
-                "pre-emptive fuel print r{recipe_id} x{runs} (ready {:.0} kg < target {:.0} kg)",
-                headroom.ready_fuel_kg, target_kg
-            );
+            let keep = if recipe_id == RECIPE_OXIDISER_ID && has_salts(cargo) {
+                vec!["Salts".to_owned()]
+            } else {
+                Vec::new()
+            };
+            let why = if !urgent && home_target.is_some_and(|cap| cap >= policy.effective_keep_ready_kg().unwrap_or(0.0))
+            {
+                format!(
+                    "at-home tank fill print r{recipe_id} x{runs} (ready {:.0} kg < tank {:.0} kg)",
+                    headroom.ready_fuel_kg, target_kg
+                )
+            } else {
+                format!(
+                    "pre-emptive fuel print r{recipe_id} x{runs} (ready {:.0} kg < target {:.0} kg)",
+                    headroom.ready_fuel_kg, target_kg
+                )
+            };
             Some(CommandProposal {
                 priority,
                 goal_id: FUEL_PRINT.into(),
                 resource: slot.resource(),
-                command: ShipCommand::StartCraft { machine_key, recipe_id, runs, keep: Vec::new() },
+                command: ShipCommand::StartCraft { machine_key, recipe_id, runs, keep },
                 reason: why,
             })
         }
@@ -371,26 +486,29 @@ mod tests {
             {"type_name": "Water", "quantity": 1200.0},
         ]});
         let hr_ox = compute_fuel_headroom(500.0, Some(&cargo_ox), 170.0, 1, 200.0);
-        let order = fuel_printing(&state, &slots, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, true).unwrap();
+        let order = fuel_printing(&state, &slots, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, true, None, false).unwrap();
         assert_eq!(order.priority, u8::MAX);
         assert!(matches!(order.command, ShipCommand::StartCraft { recipe_id: 73, runs: 1, .. }));
 
         // Without keep_ready_kg (or with keep_ready_kg = 0.0), beside a step does nothing above trigger.
         for disabled in [None, Some(0.0)] {
-            assert!(fuel_printing(&state, &slots, 500.0, &cargo_ox, &hr_ox, &policy_with(disabled), &recipes, true).is_none());
+            assert!(
+                fuel_printing(&state, &slots, 500.0, &cargo_ox, &hr_ox, &policy_with(disabled), &recipes, true, None, false)
+                    .is_none()
+            );
         }
 
         // Ready job in the Emergency Printer is collected only when booked as our own fuel recipe with matching live id.
         let ready_300 = printer(json!({"recipe_id": 300, "state": "ready"}));
-        assert!(fuel_printing(&state, &ready_300, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false).is_none());
+        assert!(fuel_printing(&state, &ready_300, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false, None, false).is_none());
         let mut own = ArbiterState::default();
         own.active_jobs.insert(FUEL_PRINTER.into(), 300);
-        let collect = fuel_printing(&own, &ready_300, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false).unwrap();
+        let collect = fuel_printing(&own, &ready_300, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false, None, false).unwrap();
         assert!(matches!(collect.command, ShipCommand::CollectCraft { recipe_id: 300, .. }));
 
         // Ready job with missing recipe_id or different recipe_id is never collected.
         for foreign in [json!({"state": "ready"}), json!({"recipe_id": 77, "state": "ready"})] {
-            assert!(fuel_printing(&own, &printer(foreign), 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false).is_none());
+            assert!(fuel_printing(&own, &printer(foreign), 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false, None, false).is_none());
         }
 
         // A user mission's own r300 batch on the Emergency Printer is never stolen by P1:fuel_print.
@@ -405,7 +523,7 @@ mod tests {
             other => panic!("unexpected goal kind: {other:?}"),
         }
         own.goals.push(mission_goal);
-        assert!(fuel_printing(&own, &ready_300, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false).is_none());
+        assert!(fuel_printing(&own, &ready_300, 500.0, &cargo_ox, &hr_ox, &policy, &recipes, false, None, false).is_none());
 
         // book_jobs_gone clears stale daemon active_jobs once the slot returns to Idle.
         let mut stale = ArbiterState::default();
@@ -435,7 +553,7 @@ mod tests {
 
         // Before recipe is cached, stock print waits conservatively.
         let mut recipes = RecipeCache::new();
-        assert!(fuel_printing(&state, &slots, 500.0, &cargo, &hr, &policy, &recipes, false).is_none());
+        assert!(fuel_printing(&state, &slots, 500.0, &cargo, &hr, &policy, &recipes, false, None, false).is_none());
 
         let mats = cargo_material_set(&cargo);
         recipes.insert(
@@ -458,7 +576,7 @@ mod tests {
             ),
         );
         // Each combustible keeps 300 kg reserved, leaving 100 kg of each -> max single-material r300 job is 1 run.
-        let fuel_order = fuel_printing(&state, &slots, 500.0, &cargo, &hr, &policy, &recipes, false).unwrap();
+        let fuel_order = fuel_printing(&state, &slots, 500.0, &cargo, &hr, &policy, &recipes, false, None, false).unwrap();
         assert_eq!(fuel_order.priority, u8::MAX);
         assert!(matches!(fuel_order.command, ShipCommand::StartCraft { recipe_id: 300, runs: 1, .. }), "{fuel_order:?}");
 
@@ -498,7 +616,7 @@ mod tests {
             {"type_name": "Organics", "quantity": 300.0},
         ]});
         let hr = compute_fuel_headroom(500.0, Some(&after), 170.0, 1, 200.0);
-        assert!(fuel_printing(&state, &slots, 500.0, &after, &hr, &policy, &cache, false).is_none());
+        assert!(fuel_printing(&state, &slots, 500.0, &after, &hr, &policy, &cache, false, None, false).is_none());
 
         // Refreshing picks up live stacks showing Organics -> all 300 kg reserved -> 0 surplus runs for stock print.
         client.push_reply(
@@ -507,6 +625,101 @@ mod tests {
         );
         ensure_mission_recipes(&mut client, &state, &slots, &after, &mut cache).await;
         assert_eq!(client.history().len(), 2);
-        assert!(fuel_printing(&state, &slots, 500.0, &after, &hr, &policy, &cache, false).is_none());
+        assert!(fuel_printing(&state, &slots, 500.0, &after, &hr, &policy, &cache, false, None, false).is_none());
+    }
+
+    #[test]
+    fn home_tank_fill_prints_without_keep_ready_kg_and_yields_to_slugs_when_not_urgent() {
+        let slots = printer(Value::Null);
+        let state = ArbiterState::default();
+        let policy = FuelPolicy::default(); // keep_ready_kg = None, auto_print_fuel = default true
+        let recipes = RecipeCache::new();
+        let cargo = json!({"items": [
+            {"type_name": "Organics", "quantity": 1000.0},
+            {"type_name": "Oxidiser", "quantity": 100.0},
+        ]});
+        // At home (0 return casts -> trigger 200 kg), 900 kg in 1,498.4 kg tank: not urgent.
+        let hr = compute_fuel_headroom(900.0, Some(&cargo), 170.0, 0, 200.0);
+        assert!(!hr.below_preemptive_threshold);
+
+        // Without home_tank_target_kg, nothing starts.
+        assert!(fuel_printing(&state, &slots, 900.0, &cargo, &hr, &policy, &recipes, false, None, false).is_none());
+
+        // With home_tank_target_kg = 1,498.4 kg, starts r300 x 4 at priority u8::MAX.
+        let order = fuel_printing(&state, &slots, 900.0, &cargo, &hr, &policy, &recipes, false, Some(1498.4), false)
+            .expect("waiting at home prints fuel up to tank capacity");
+        assert_eq!(order.priority, u8::MAX);
+        assert!(matches!(order.command, ShipCommand::StartCraft { recipe_id: 300, runs: 4, .. }), "{order:?}");
+
+        // When defer_non_urgent is true (slug prints competing), non-urgent home tank fill yields.
+        assert!(fuel_printing(&state, &slots, 900.0, &cargo, &hr, &policy, &recipes, false, Some(1498.4), true).is_none());
+
+        // Urgent fuel (< trigger 200 kg) still prints even when defer_non_urgent is true.
+        let urgent_hr = compute_fuel_headroom(150.0, Some(&cargo), 170.0, 0, 200.0);
+        assert!(urgent_hr.below_preemptive_threshold);
+        let urgent_order =
+            fuel_printing(&state, &slots, 150.0, &cargo, &urgent_hr, &policy, &recipes, false, Some(1498.4), true)
+                .expect("urgent fuel must not yield to slug prints");
+        assert_eq!(urgent_order.priority, 1);
+
+        // Full Printer fallback books under id:<module_id> when no Emergency Printer is fitted,
+        // and picks an online full Printer even when a later full Printer in the list is offline.
+        let two_full = parse_industry_slots(&json!({
+            "modules": [
+                {"module_id": 44, "name": "Printer", "online": true, "job": null},
+                {"module_id": 45, "name": "Printer", "online": false, "job": null}
+            ]
+        }));
+        let full_order =
+            fuel_printing(&state, &two_full, 900.0, &cargo, &hr, &policy, &recipes, false, Some(1498.4), false)
+                .expect("online full Printer must be chosen even when another full Printer is offline");
+        assert!(matches!(
+            full_order.command,
+            ShipCommand::StartCraft { ref machine_key, recipe_id: 300, runs: 4, .. } if machine_key == "id:44"
+        ));
+
+        // If an Emergency Printer comes back online while our fuel job is Ready in the full Printer,
+        // fuel_printing still collects the ready full-Printer job instead of stranding it.
+        let mut own_full = ArbiterState::default();
+        own_full.active_jobs.insert("id:44".into(), 300);
+        let ready_full_with_ep = parse_industry_slots(&json!({
+            "modules": [
+                {"module_id": 88, "name": "Emergency Printer", "online": true, "job": null},
+                {"module_id": 44, "name": "Printer", "online": true, "job": {"recipe_id": 300, "state": "ready"}}
+            ]
+        }));
+        assert!(is_own_print(&own_full, &ready_full_with_ep));
+        let collect = fuel_printing(&own_full, &ready_full_with_ep, 900.0, &cargo, &hr, &policy, &recipes, false, Some(1498.4), true)
+            .expect("ready own fuel job in full Printer must be collected even after Emergency Printer comes online");
+        assert!(matches!(
+            collect.command,
+            ShipCommand::CollectCraft { ref machine_key, recipe_id: 300, fit: false } if machine_key == "id:44"
+        ));
+
+        // Removing the full Printer while an Emergency Printer holds a foreign r300 Ready job must
+        // not substring-collide with the id:44 booking or steal the Emergency Printer's job.
+        let ep_only_foreign = printer(json!({"recipe_id": 300, "state": "ready"}));
+        assert!(!is_own_print(&own_full, &ep_only_foreign));
+        assert!(
+            fuel_printing(&own_full, &ep_only_foreign, 900.0, &cargo, &hr, &policy, &recipes, false, Some(1498.4), false)
+                .is_none()
+        );
+        // A job booked by a removed mission or by P1:slug_print (even on r300 or r73) must never
+        // be collected by P1:fuel_print.
+        let mut mission_orphan = ArbiterState::default();
+        mission_orphan.active_jobs.insert("id:44".into(), 300);
+        mission_orphan.active_job_owners.insert("id:44".into(), "prints".into());
+        assert!(!is_own_print(&mission_orphan, &ready_full_with_ep));
+        let ready_full_only = parse_industry_slots(&json!({
+            "modules": [{"module_id": 44, "name": "Printer", "online": true, "job": {"recipe_id": 300, "state": "ready"}}]
+        }));
+        assert!(
+            fuel_printing(&mission_orphan, &ready_full_only, 900.0, &cargo, &hr, &policy, &recipes, false, Some(1498.4), false)
+                .is_none()
+        );
+
+        // Once id:44 is seen Idle, book_jobs_gone clears the id:44 booking cleanly.
+        book_jobs_gone(&mut own_full, &two_full, &RunOptions::default());
+        assert!(!own_full.active_jobs.contains_key("id:44"));
     }
 }
