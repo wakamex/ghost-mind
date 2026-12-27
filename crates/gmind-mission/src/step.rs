@@ -325,6 +325,10 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refuel: Option<bool>,
     },
+    ScanAround {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scanner_id: Option<u64>,
+    },
     Backtrack {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distance: Option<f64>,
@@ -764,6 +768,7 @@ impl Step {
             }
             Step::ScoutSystem { refuel: Some(true), .. } => base("scout_system", OBS_SHIP, HullMotion),
             Step::ScoutSystem { .. } => base("scout_system", OBS, HullMotion),
+            Step::ScanAround { .. } => base("scan_around", OBS_SHIP, HullMotion),
             Step::Backtrack { .. } => base("backtrack", OBS_NAV, HullMotion),
             Step::CrecheExit {} => StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) },
             Step::Recharge { .. } => StepSpec { background: true, ..base("recharge", OBS, HullMotion) },
@@ -1274,6 +1279,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Survey system map, cast targets, sites, overview, and ships with optional refuel",
     },
     StepDoc {
+        kind: "scan_around",
+        executable: true,
+        fields: "scanner_id?",
+        summary: "Sweep 10 overlapping 45-degree directional scans covering the full sphere at a stop and record every player ship seen with name, owner, distance, and direction",
+    },
+    StepDoc {
         kind: "backtrack",
         executable: true,
         fields: "distance?, log_path?",
@@ -1582,6 +1593,7 @@ mod tests {
                 {"do": "uninstall", "type": "Thruster"}, {"do": "set_module_online", "module": "Thruster"},
                 {"do": "rename_ship", "name": "Wren"}, {"do": "craft", "module": "Printer", "recipe_id": 1},
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
+                {"do": "scan_around"},
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
                 {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
                 {"do": "kite_drill", "unarmed": true, "ship": "Bench"},
@@ -1698,6 +1710,7 @@ mod tests {
             {"do": "static_cast", "target": {"type": "Static Caster"}},
             {"do": "jump", "gate_to": "SYS-B"},
             {"do": "scout_system"},
+            {"do": "scan_around"},
             {"do": "backtrack"},
             {"do": "creche_exit"},
             {"do": "recharge", "to": 100.0},

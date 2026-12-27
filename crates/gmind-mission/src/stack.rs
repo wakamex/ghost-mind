@@ -442,7 +442,11 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         }
         Step::Wait { .. } | Step::RenameShip { .. } => {}
         Step::Shield { .. } => claims.push(ResourceClaim::Hull),
-        Step::Cast { .. } | Step::LaidCast { .. } | Step::StaticCast { .. } | Step::Harvest { .. } => {
+        Step::Cast { .. }
+        | Step::LaidCast { .. }
+        | Step::StaticCast { .. }
+        | Step::Harvest { .. }
+        | Step::ScanAround { .. } => {
             claims.push(ResourceClaim::Hull);
             claims.push(ResourceClaim::Capacitor);
         }

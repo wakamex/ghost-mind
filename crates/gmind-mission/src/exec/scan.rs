@@ -1,0 +1,814 @@
+//! All-around directional scan executor (`Step::ScanAround`).
+//!
+//! Sweeps 10 overlapping 45-degree half-angle cones from the ship's current stop to cover the full
+//! 3D sphere (every direction lies within 42.4 degrees of at least one cone). Because far player
+//! ships discovered by a scan may stay listed for only 1 to 10 seconds, the executor holds
+//! `NeedsAnswers`, watches `object_added` and `scan_finished`, and immediately calls `list_ships`
+//! plus batched `get_direction` to capture every player ship's name, owner, distance, and unit
+//! direction before it drops out of view.
+
+use crate::daemon::NeedsAnswers;
+use crate::exec::ExecContext;
+use crate::exec::flight::wait_for_flight_unsuppressed;
+use crate::exec::harvest::check_scan;
+use crate::exec::pace::up_to;
+use crate::mission::Requirements;
+use crate::plan::{UNMET, what_is_lacking};
+use crate::resolve::parse_vec3;
+use crate::safety::{character_id, is_empty_hull, list_ships};
+use anyhow::{Result, bail};
+use ghost_world::shapes::{Vec3, parse_id_string};
+use gmind_client::{GhostClient, MAX_BATCH_CALLS};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::f64::consts::FRAC_1_SQRT_2;
+use std::time::Duration;
+use tokio::time::Instant;
+
+const SCANNER: &str = "Directional Scanner";
+const SENSOR: &str = "Gravity Sensor";
+/// Maximum `directional_scan` half-angle accepted by Ghost Protocol (degrees).
+const CONE_ANGLE_DEG: f64 = 45.0;
+/// Longest wait for one directional scan to finish.
+const SCAN_LONGEST: Duration = Duration::from_secs(10);
+/// Minimum interval between `list_ships` captures during an `object_added` burst so asteroid belts
+/// or wreck fields emitting dozens of `object_added` events do not saturate the 20 req/s wire limit.
+const BURST_CAPTURE_INTERVAL: Duration = Duration::from_millis(350);
+/// Wait before retrying a cone that failed with `NOT_ENOUGH_ENERGY`.
+const ENERGY_RETRY_WAIT: Duration = Duration::from_secs(4);
+/// Maximum retries per cone on `NOT_ENOUGH_ENERGY`.
+const MAX_ENERGY_RETRIES: usize = 2;
+
+/// One player ship captured during `Step::ScanAround`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScannedShip {
+    pub ball_id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pilot_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pilot_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<u64>,
+    pub empty_hull: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f64; 3]>,
+}
+
+/// Ten unit aim vectors (north/south poles plus two 4-point rings at +/-25 degrees latitude offset
+/// by 45 degrees in azimuth) covering the entire 3D sphere within 42.4 degrees (< 45.0 degrees).
+pub(crate) fn all_around_directions() -> [Vec3; 10] {
+    let lat = 25.0_f64.to_radians();
+    let (s, c) = lat.sin_cos();
+    let d = c * FRAC_1_SQRT_2;
+    [
+        [0.0, 0.0, 1.0],
+        [c, 0.0, s],
+        [0.0, c, s],
+        [-c, 0.0, s],
+        [0.0, -c, s],
+        [d, d, -s],
+        [-d, d, -s],
+        [-d, -d, -s],
+        [d, -d, -s],
+        [0.0, 0.0, -1.0],
+    ]
+}
+
+fn non_empty_str(val: &Value) -> Option<String> {
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Reads `list_ships` (with `recall`) and immediately batches `get_direction` for every non-NPC
+/// ship currently listed that still lacks a unit direction vector.
+async fn capture_player_ships(
+    client: &mut impl GhostClient,
+    seen: &mut BTreeMap<String, ScannedShip>,
+    known_npcs: &mut HashSet<String>,
+) {
+    let Ok(ships) = list_ships(client).await else {
+        return;
+    };
+    let mut need_dir: Vec<String> = Vec::new();
+    for entry in ships["ships"].as_array().into_iter().flatten() {
+        let Some(ball_id) = parse_id_string(&entry["ball_id"]) else {
+            continue;
+        };
+        if entry["npc"] == true {
+            known_npcs.insert(ball_id.clone());
+            seen.remove(&ball_id);
+            continue;
+        }
+        if known_npcs.contains(&ball_id) {
+            continue;
+        }
+        let name = non_empty_str(&entry["name"]);
+        let type_name = non_empty_str(&entry["type_name"]);
+        let pilot_name = non_empty_str(&entry["pilot_name"]);
+        let pilot_id = character_id(&entry["pilot_id"]);
+        let owner_name = non_empty_str(&entry["owner_name"]);
+        let owner_id = character_id(&entry["owner_id"]);
+        let empty_hull = is_empty_hull(entry);
+        let distance_m = entry["distance"].as_f64().filter(|d| d.is_finite());
+
+        let record = seen.entry(ball_id.clone()).or_insert_with(|| ScannedShip {
+            ball_id: ball_id.clone(),
+            name: String::new(),
+            type_name: None,
+            pilot_name: None,
+            pilot_id: None,
+            owner_name: None,
+            owner_id: None,
+            empty_hull,
+            distance_m,
+            direction: None,
+        });
+        if let Some(n) = name {
+            record.name = n;
+        }
+        if let Some(t) = type_name {
+            record.type_name = Some(t);
+        }
+        if let Some(p) = pilot_name {
+            record.pilot_name = Some(p);
+        }
+        if let Some(id) = pilot_id {
+            record.pilot_id = Some(id);
+        }
+        if let Some(o) = owner_name {
+            record.owner_name = Some(o);
+        }
+        if let Some(id) = owner_id {
+            record.owner_id = Some(id);
+        }
+        if empty_hull {
+            record.empty_hull = true;
+        } else if record.pilot_id.is_some() || record.pilot_name.is_some() {
+            record.empty_hull = false;
+        }
+        if let Some(d) = distance_m {
+            record.distance_m = Some(d);
+        }
+        if record.direction.is_none() {
+            need_dir.push(ball_id);
+        }
+    }
+
+    for chunk in need_dir.chunks(MAX_BATCH_CALLS) {
+        let batch: Vec<(&str, Value)> = chunk
+            .iter()
+            .map(|id| ("get_direction", json!({"ball_id": id})))
+            .collect();
+        let Ok(replies) = client.call_batch(&batch).await else {
+            break;
+        };
+        for (id, reply) in chunk.iter().zip(replies) {
+            let Ok(reply) = reply else {
+                continue;
+            };
+            let Some(record) = seen.get_mut(id) else {
+                continue;
+            };
+            if let Some(dir) = parse_vec3(&reply["direction"]) {
+                record.direction = Some(dir);
+            }
+            if let Some(dist) = reply["centre_distance"]
+                .as_f64()
+                .or_else(|| reply["distance"].as_f64())
+                .filter(|d| d.is_finite())
+            {
+                record.distance_m = Some(dist);
+            }
+        }
+    }
+}
+
+fn build_report(
+    solar_system_id: Option<u64>,
+    position: Option<Vec3>,
+    cones: usize,
+    scans_completed: usize,
+    scans_failed: usize,
+    interrupted: bool,
+    seen: &BTreeMap<String, ScannedShip>,
+) -> Value {
+    let mut ships: Vec<&ScannedShip> = seen.values().collect();
+    ships.sort_by(|a, b| {
+        a.distance_m
+            .unwrap_or(f64::INFINITY)
+            .total_cmp(&b.distance_m.unwrap_or(f64::INFINITY))
+            .then_with(|| a.ball_id.cmp(&b.ball_id))
+    });
+    json!({
+        "solar_system_id": solar_system_id,
+        "position": position,
+        "cones": cones,
+        "scans_completed": scans_completed,
+        "scans_failed": scans_failed,
+        "interrupted": interrupted,
+        "ships": ships,
+    })
+}
+
+/// Executes `Step::ScanAround`: verifies scanner + gravity sensor, sweeps 10 overlapping 45-degree
+/// cones covering the full 3D sphere, and keeps every player ship seen with name, owner, distance,
+/// and unit direction.
+pub async fn execute_scan_around(
+    client: &mut impl GhostClient,
+    scanner_id: Option<u64>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let modules = client.call("list_modules", json!({})).await?;
+    let requires = Requirements {
+        modules: vec![SCANNER.to_owned(), SENSOR.to_owned()],
+        ..Requirements::default()
+    };
+    if let Some(what) = what_is_lacking(&requires, &modules, &Value::Null, 0.0) {
+        bail!("{UNMET}: {what}, without which scan_around cannot scan");
+    }
+    let module_list = modules["modules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let has_online = |wanted: &str| {
+        module_list.iter().any(|m| {
+            m["online"] != false
+                && m["type_name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+        })
+    };
+    if !has_online(SENSOR) {
+        bail!("{UNMET}: module \"{SENSOR}\" is offline, without which scan_around cannot scan");
+    }
+    let scanner = match scanner_id {
+        Some(id) => Value::from(id),
+        None => module_list
+            .iter()
+            .find(|m| {
+                m["online"] != false
+                    && m["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(SCANNER))
+            })
+            .map(|m| m["module_id"].clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{UNMET}: module \"{SCANNER}\" is offline, without which scan_around cannot scan"
+                )
+            })?,
+    };
+
+    let ship = client.call("get_ship_state", json!({})).await.ok();
+    let solar_system_id = ship.as_ref().and_then(|s| s["solar_system_id"].as_u64());
+    let position = ship.as_ref().and_then(|s| parse_vec3(&s["position"]));
+
+    let mut seen: BTreeMap<String, ScannedShip> = BTreeMap::new();
+    let mut known_npcs: HashSet<String> = HashSet::new();
+    capture_player_ships(client, &mut seen, &mut known_npcs).await;
+
+    let dirs = all_around_directions();
+    let mut scans_completed = 0usize;
+    let mut scans_failed = 0usize;
+
+    // Hold NeedsAnswers so background machine orders never delay looks during the 1 to 10 s window.
+    let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
+
+    for [x, y, z] in dirs {
+        let mut retries = 0usize;
+        loop {
+            wait_for_flight_unsuppressed(client, ctx.options).await;
+            let _ = client.wait_event(&[], Duration::ZERO).await;
+            let cone = json!({
+                "module_id": scanner,
+                "angle": CONE_ANGLE_DEG,
+                "x": x,
+                "y": y,
+                "z": z,
+            });
+            if let Err(err) = client.call("directional_scan", cone).await {
+                let partial = build_report(
+                    solar_system_id,
+                    position,
+                    dirs.len(),
+                    scans_completed,
+                    scans_failed,
+                    true,
+                    &seen,
+                );
+                ctx.options.log_decision("scan_around", partial);
+                return Err(err);
+            }
+
+            let longest = up_to(SCAN_LONGEST, ctx.options.poll_interval);
+            let ends = Instant::now() + longest;
+            let mut last_burst_capture: Option<Instant> = None;
+            let outcome = loop {
+                let remaining = ends.saturating_duration_since(Instant::now());
+                let event = match ctx
+                    .watch(
+                        client,
+                        &["scan_finished", "object_added"],
+                        remaining,
+                        "scanning all around",
+                    )
+                    .await
+                {
+                    Ok(ev) => ev.unwrap_or_default(),
+                    Err(err) => {
+                        let partial = build_report(
+                            solar_system_id,
+                            position,
+                            dirs.len(),
+                            scans_completed,
+                            scans_failed,
+                            true,
+                            &seen,
+                        );
+                        ctx.options.log_decision("scan_around", partial);
+                        return Err(err);
+                    }
+                };
+                if event["event"] == "object_added" {
+                    let now = Instant::now();
+                    if last_burst_capture.is_none_or(|at| now.saturating_duration_since(at) >= BURST_CAPTURE_INTERVAL) {
+                        capture_player_ships(client, &mut seen, &mut known_npcs).await;
+                        last_burst_capture = Some(now);
+                    }
+                    continue;
+                }
+                capture_player_ships(client, &mut seen, &mut known_npcs).await;
+                break event;
+            };
+
+            let is_energy = outcome["payload"]["outcome"] == "failed"
+                && outcome["payload"]["reason"] == "NOT_ENOUGH_ENERGY";
+            if is_energy {
+                if retries < MAX_ENERGY_RETRIES {
+                    retries += 1;
+                    let wait = up_to(ENERGY_RETRY_WAIT, ctx.options.poll_interval);
+                    if let Err(err) = ctx
+                        .watch(client, &[], wait, "recharging for next scan")
+                        .await
+                    {
+                        let partial = build_report(
+                            solar_system_id,
+                            position,
+                            dirs.len(),
+                            scans_completed,
+                            scans_failed,
+                            true,
+                            &seen,
+                        );
+                        ctx.options.log_decision("scan_around", partial);
+                        return Err(err);
+                    }
+                    continue;
+                }
+                scans_failed += 1;
+                break;
+            }
+
+            if let Err(err) = check_scan(client, &outcome) {
+                let partial = build_report(
+                    solar_system_id,
+                    position,
+                    dirs.len(),
+                    scans_completed,
+                    scans_failed,
+                    true,
+                    &seen,
+                );
+                ctx.options.log_decision("scan_around", partial);
+                return Err(err);
+            }
+            if outcome["event"] == "scan_finished" {
+                scans_completed += 1;
+            } else {
+                scans_failed += 1;
+            }
+            break;
+        }
+    }
+
+    let report = build_report(
+        solar_system_id,
+        position,
+        dirs.len(),
+        scans_completed,
+        scans_failed,
+        false,
+        &seen,
+    );
+    ctx.options.log_decision("scan_around", report.clone());
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::leap_game::{LeapGame, SCANNER_ID};
+    use crate::runner::{RunOptions, run_mission};
+    use crate::step::parse_mission_str;
+    use ghost_world::shapes::{dot, norm};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    #[test]
+    fn all_around_directions_cover_full_sphere_within_45_deg() {
+        let dirs = all_around_directions();
+        assert_eq!(dirs.len(), 10);
+        for d in &dirs {
+            assert!((norm(*d) - 1.0).abs() < 1e-9, "not unit length: {d:?}");
+        }
+        let n = 20_000usize;
+        let phi = (1.0 + 5.0_f64.sqrt()) / 2.0;
+        let mut worst_cos = 1.0_f64;
+        for i in 0..n {
+            let z = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let theta = std::f64::consts::TAU * i as f64 / phi;
+            let p = [r * theta.cos(), r * theta.sin(), z];
+            let best = dirs.iter().map(|d| dot(p, *d)).fold(-1.0_f64, f64::max);
+            worst_cos = worst_cos.min(best);
+        }
+        let worst_deg = worst_cos.clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(worst_deg < 43.0, "worst uncovered angle {worst_deg:.2} deg exceeds 43 deg");
+    }
+
+    /// Minimal client simulating a far player ship that only appears briefly on `object_added`
+    /// during cone #4 and drops back out of `list_ships` before `scan_finished`.
+    struct ScanMock {
+        scans: Vec<[f64; 3]>,
+        pending_events: VecDeque<Value>,
+        transient_visible: bool,
+        energy_fail_once: bool,
+        burst_count_on_cone_1: usize,
+        timeout_cone_1: bool,
+        list_ships_calls: usize,
+        refuse_reason: Option<(&'static str, &'static str)>,
+        modules: Vec<Value>,
+    }
+
+    impl ScanMock {
+        fn new() -> Self {
+            Self {
+                scans: Vec::new(),
+                pending_events: VecDeque::new(),
+                transient_visible: false,
+                energy_fail_once: false,
+                burst_count_on_cone_1: 0,
+                timeout_cone_1: false,
+                list_ships_calls: 0,
+                refuse_reason: None,
+                modules: vec![
+                    json!({"module_id": SCANNER_ID, "type_name": "Directional Scanner", "online": true}),
+                    json!({"module_id": 106, "type_name": "Gravity Sensor", "online": true}),
+                ],
+            }
+        }
+    }
+
+    impl GhostClient for ScanMock {
+        type Beside = gmind_client::MockClient;
+
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            match command {
+                "list_modules" => Ok(json!({"modules": self.modules})),
+                "get_ship_state" => Ok(json!({
+                    "in_space": true,
+                    "solar_system_id": 30000001,
+                    "position": [0.0, 0.0, 0.0],
+                    "speed": 0.0,
+                    "velocity": [0.0, 0.0, 0.0],
+                    "hull_damage": 0.0,
+                    "hull_hp": 2100.0,
+                })),
+                "get_vitals" => Ok(json!({
+                    "in_space": true,
+                    "capacitor": 500.0,
+                    "max_capacitor": 600.0,
+                    "hull_damage": 0.0,
+                    "hull_hp": 2100.0,
+                })),
+                "get_temperature" => Ok(json!({"external_k": 20.0, "internal_k": 290.0, "overheat_at": 600.0})),
+                "get_shell_status" => Ok(json!({"injuries": 0.0, "strain": 0.0, "corruption": 0.0})),
+                "list_ships" => {
+                    self.list_ships_calls += 1;
+                    let mut ships = vec![
+                        json!({
+                            "ball_id": "2001",
+                            "name": "Manned Hull",
+                            "type_name": "Skiff",
+                            "npc": false,
+                            "pilot_name": "Alice",
+                            "pilot_id": 1001,
+                            "owner_name": "Alice",
+                            "owner_id": 1001,
+                            "distance": 180000.0,
+                        }),
+                        json!({
+                            "ball_id": "2002",
+                            "name": "Parked Mule",
+                            "type_name": "Barge",
+                            "npc": false,
+                            "pilot_id": null,
+                            "owner_name": "Bob",
+                            "owner_id": 1002,
+                            "distance": 420000.0,
+                        }),
+                        json!({
+                            "ball_id": "3001",
+                            "name": "Frail Mycena",
+                            "type_name": "Frail Mycena",
+                            "npc": true,
+                            "distance": 90000.0,
+                        }),
+                    ];
+                    if self.transient_visible {
+                        ships.push(json!({
+                            "ball_id": "2003",
+                            "name": "Far Scout",
+                            "type_name": "Needle",
+                            "npc": false,
+                            "pilot_name": "Cara",
+                            "pilot_id": 1003,
+                            "owner_name": "Cara",
+                            "owner_id": 1003,
+                            "distance": 1250000.0,
+                        }));
+                    }
+                    Ok(json!({"ships": ships}))
+                }
+                "get_direction" => match arguments["ball_id"].as_str() {
+                    Some("2001") => Ok(json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 180000.0})),
+                    Some("2002") => Ok(json!({"direction": [0.0, 1.0, 0.0], "centre_distance": 420000.0})),
+                    Some("2003") if self.transient_visible => {
+                        Ok(json!({"direction": [0.0, 0.0, -1.0], "centre_distance": 1250000.0}))
+                    }
+                    _ => bail!("No object"),
+                },
+                "directional_scan" => {
+                    assert_eq!(arguments["module_id"], json!(SCANNER_ID));
+                    assert_eq!(arguments["angle"], json!(45.0));
+                    let aim = [
+                        arguments["x"].as_f64().unwrap(),
+                        arguments["y"].as_f64().unwrap(),
+                        arguments["z"].as_f64().unwrap(),
+                    ];
+                    self.scans.push(aim);
+                    if let Some((reason, _)) = self.refuse_reason {
+                        self.pending_events.push_back(json!({
+                            "event": "scan_finished",
+                            "payload": {"outcome": "failed", "reason": reason},
+                        }));
+                    } else if self.energy_fail_once && self.scans.len() == 2 {
+                        self.energy_fail_once = false;
+                        self.pending_events.push_back(json!({
+                            "event": "scan_finished",
+                            "payload": {"outcome": "failed", "reason": "NOT_ENOUGH_ENERGY"},
+                        }));
+                    } else if self.timeout_cone_1 && self.scans.len() == 1 {
+                        // Emit nothing so the cone times out without scan_finished.
+                    } else {
+                        if self.scans.len() == 1 {
+                            for _ in 0..self.burst_count_on_cone_1 {
+                                self.pending_events.push_back(json!({"event": "object_added"}));
+                            }
+                        }
+                        if self.scans.len() == 4 {
+                            self.pending_events.push_back(json!({"event": "object_added"}));
+                        }
+                        self.pending_events.push_back(json!({
+                            "event": "scan_finished",
+                            "payload": {"outcome": "finished"},
+                        }));
+                    }
+                    Ok(json!({"issued": true}))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn beside(&self) -> Result<Self::Beside> {
+            bail!("not needed in ScanMock")
+        }
+
+        fn holds_lease(&self) -> bool {
+            true
+        }
+
+        async fn try_claim(&mut self, _: &str, _: u32) -> Result<Value> {
+            Ok(json!({"granted": true}))
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            if !names.is_empty()
+                && let Some(ev) = self.pending_events.pop_front()
+            {
+                self.transient_visible = ev["event"] == "object_added";
+                return Ok(Some(ev));
+            }
+            if !timeout.is_zero() {
+                tokio::time::sleep(timeout).await;
+            }
+            Ok(None)
+        }
+
+        fn recent_events(&self, name: &str, _: Duration) -> Option<Vec<Value>> {
+            if name == "game_message"
+                && let Some((_, text)) = self.refuse_reason
+            {
+                return Some(vec![json!({"payload": {"kind": "notify", "text": text}})]);
+            }
+            Some(Vec::new())
+        }
+
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            None
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
+            None
+        }
+
+        fn set_harmless(&self, _: HashSet<String>) {}
+
+        fn is_in_front(&self) -> Option<bool> {
+            None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_around_captures_transient_far_player_ships_with_name_owner_distance_and_direction() {
+        let mut mock = ScanMock::new();
+        mock.energy_fail_once = true;
+        let opts = RunOptions {
+            allowed_scopes: vec!["observe".into(), "ship".into()],
+            ..RunOptions::default()
+        };
+        let steps = parse_mission_str(r#"[{"do": "scan_around"}]"#).unwrap();
+        let report = run_mission(&mut mock, &steps, &opts).await.unwrap();
+        let out = &report.steps[0].detail;
+
+        // 10 cones + 1 retry after NOT_ENOUGH_ENERGY.
+        assert_eq!(mock.scans.len(), 11);
+        assert_eq!(out["cones"], 10);
+        assert_eq!(out["scans_completed"], 10);
+        assert_eq!(out["scans_failed"], 0);
+        assert_eq!(out["interrupted"], false);
+
+        let ships = out["ships"].as_array().unwrap();
+        // NPC 3001 excluded; manned 2001, empty player hull 2002, and transient far ship 2003 kept.
+        assert_eq!(ships.len(), 3, "{ships:?}");
+        assert_eq!(ships[0]["ball_id"], "2001");
+        assert_eq!(ships[0]["name"], "Manned Hull");
+        assert_eq!(ships[0]["owner_name"], "Alice");
+        assert_eq!(ships[0]["distance_m"], 180000.0);
+        assert_eq!(ships[0]["direction"], json!([1.0, 0.0, 0.0]));
+
+        assert_eq!(ships[1]["ball_id"], "2002");
+        assert_eq!(ships[1]["name"], "Parked Mule");
+        assert_eq!(ships[1]["owner_name"], "Bob");
+        assert_eq!(ships[1]["empty_hull"], true);
+        assert_eq!(ships[1]["direction"], json!([0.0, 1.0, 0.0]));
+
+        assert_eq!(ships[2]["ball_id"], "2003");
+        assert_eq!(ships[2]["name"], "Far Scout");
+        assert_eq!(ships[2]["pilot_name"], "Cara");
+        assert_eq!(ships[2]["owner_name"], "Cara");
+        assert_eq!(ships[2]["distance_m"], 1250000.0);
+        assert_eq!(ships[2]["direction"], json!([0.0, 0.0, -1.0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_around_requires_scanner_and_sensor_and_fails_on_shield_refusal() {
+        let mut missing_sensor = ScanMock::new();
+        missing_sensor.modules.retain(|m| m["type_name"] != "Gravity Sensor");
+        let opts = RunOptions::default();
+        let steps = parse_mission_str(r#"[{"do": "scan_around"}]"#).unwrap();
+        let err = run_mission(&mut missing_sensor, &steps, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("Gravity Sensor"), "{err:#}");
+        assert!(missing_sensor.scans.is_empty());
+
+        let mut shielded = ScanMock::new();
+        shielded.refuse_reason = Some(("REFUSED", "Not possible while the Mass Displacement Shield is active."));
+        let err = run_mission(&mut shielded, &steps, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("Mass Displacement Shield"), "{err:#}");
+
+        // Works through LeapGame with real scanner module and signal hooks.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let opts = RunOptions {
+            signals: Some(Arc::clone(&game.signals)),
+            allowed_scopes: vec!["observe".into(), "ship".into()],
+            ..RunOptions::default()
+        };
+        let report = run_mission(&mut game, &steps, &opts).await.unwrap();
+        assert_eq!(game.scans.len(), 10);
+        assert_eq!(report.steps[0].detail["scans_completed"], 10);
+
+        // Plain-text parsing, formatting, and strict lint on numeric scanner_id.
+        let doc = crate::mission::parse_mission_doc_str(
+            "mission \"Scan\"\nformat 1\nallow scopes observe, ship\nallow actions scan_around\n---\nscan_around\n",
+        )
+        .unwrap();
+        let formatted = crate::mission::format_mission_text(&doc).unwrap();
+        assert!(formatted.contains("\nscan_around\n"), "{formatted}");
+        let strict = crate::lint::lint_steps(
+            parse_mission_str(r#"[{"do": "scan_around", "scanner_id": 105}]"#).unwrap(),
+            crate::lint::LintOptions { strict: true },
+        );
+        assert!(strict.has_errors(), "strict lint must reject numeric scanner_id");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_around_throttles_object_added_bursts_counts_timeouts_and_rejects_offline_modules() {
+        let steps = parse_mission_str(r#"[{"do": "scan_around"}]"#).unwrap();
+        let opts = RunOptions {
+            allowed_scopes: vec!["observe".into(), "ship".into()],
+            ..RunOptions::default()
+        };
+
+        // 1. A burst of 20 immediate object_added events on cone 1 is throttled to 1 burst capture
+        // instead of 20 back-to-back list_ships calls.
+        let mut burst = ScanMock::new();
+        burst.burst_count_on_cone_1 = 20;
+        let report = run_mission(&mut burst, &steps, &opts).await.unwrap();
+        assert_eq!(report.steps[0].detail["scans_completed"], 10);
+        // Preflight + initial capture + 10 cones (each scan_finished + at most 2 burst captures).
+        assert!(
+            burst.list_ships_calls < 20,
+            "expected burst throttling to keep list_ships calls bounded, got {}",
+            burst.list_ships_calls
+        );
+
+        // 2. A timed-out cone (no scan_finished event) increments scans_failed, not scans_completed.
+        let mut timed_out = ScanMock::new();
+        timed_out.timeout_cone_1 = true;
+        let report = run_mission(&mut timed_out, &steps, &opts).await.unwrap();
+        assert_eq!(report.steps[0].detail["scans_completed"], 9);
+        assert_eq!(report.steps[0].detail["scans_failed"], 1);
+
+        // 3. Offline Gravity Sensor or offline Directional Scanner fails cleanly before scanning.
+        let mut offline_sensor = ScanMock::new();
+        offline_sensor.modules[1]["online"] = json!(false);
+        let err = run_mission(&mut offline_sensor, &steps, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("Gravity Sensor") && err.to_string().contains("offline"), "{err:#}");
+        assert!(offline_sensor.scans.is_empty());
+
+        let mut offline_scanner = ScanMock::new();
+        offline_scanner.modules[0]["online"] = json!(false);
+        let err = run_mission(&mut offline_scanner, &steps, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("Directional Scanner") && err.to_string().contains("offline"), "{err:#}");
+        assert!(offline_scanner.scans.is_empty());
+
+        // 4. Unknown distance_m is omitted from JSON rather than serializing as null, and sorts last.
+        let mut seen = BTreeMap::new();
+        seen.insert(
+            "a".to_owned(),
+            ScannedShip {
+                ball_id: "a".to_owned(),
+                name: "UnknownDist".to_owned(),
+                type_name: None,
+                pilot_name: None,
+                pilot_id: None,
+                owner_name: None,
+                owner_id: None,
+                empty_hull: false,
+                distance_m: None,
+                direction: None,
+            },
+        );
+        seen.insert(
+            "b".to_owned(),
+            ScannedShip {
+                ball_id: "b".to_owned(),
+                name: "Near".to_owned(),
+                type_name: None,
+                pilot_name: None,
+                pilot_id: None,
+                owner_name: None,
+                owner_id: None,
+                empty_hull: false,
+                distance_m: Some(50_000.0),
+                direction: None,
+            },
+        );
+        let rep = build_report(None, None, 10, 10, 0, false, &seen);
+        let ships = rep["ships"].as_array().unwrap();
+        assert_eq!(ships[0]["ball_id"], "b");
+        assert_eq!(ships[1]["ball_id"], "a");
+        assert!(ships[1].get("distance_m").is_none());
+    }
+}

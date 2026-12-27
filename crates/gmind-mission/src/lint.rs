@@ -49,7 +49,14 @@ impl fmt::Display for Diagnostic {
 /// The kind of a step that works with what is around the ship where it starts, as a mission writes it for one place.
 fn works_where_it_is(step: &Step) -> Option<&'static str> {
     let finds = matches!(step, Step::Travel { target: Some(Target::ByType(_) | Target::ByCategory(_)), point: None, .. });
-    let works = matches!(step, Step::KiteDrill { .. } | Step::LootNearby { .. } | Step::TakeNearby { .. } | Step::Harvest { .. });
+    let works = matches!(
+        step,
+        Step::KiteDrill { .. }
+            | Step::LootNearby { .. }
+            | Step::TakeNearby { .. }
+            | Step::Harvest { .. }
+            | Step::ScanAround { .. }
+    );
     (finds || works).then(|| step.kind())
 }
 
@@ -429,6 +436,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         step: Some(idx),
                         code: "non_portable_id".into(),
                         message: "extract uses a hardcoded cast_target_id".into(),
+                    });
+                }
+            }
+            Step::ScanAround { scanner_id } => {
+                if scanner_id.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "scan_around uses a numeric scanner_id; without it the step finds the scanner itself".into(),
                     });
                 }
             }

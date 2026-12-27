@@ -319,6 +319,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         } => {
             json!({"action": "scout_system", "expect_system": expect_system, "refuel": refuel})
         }
+        Step::ScanAround { scanner_id } => {
+            json!({"action": "scan_around", "scanner_id": scanner_id})
+        }
         Step::Backtrack { distance, log_path } => {
             json!({"action": "backtrack", "distance": distance, "log_path": log_path})
         }

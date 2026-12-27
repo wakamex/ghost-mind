@@ -1163,6 +1163,17 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 refuel,
             })
         }
+        "scan_around" => {
+            let mut scanner_id = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("scanner_id=") {
+                    scanner_id = Some(v.parse().context("invalid scanner_id")?);
+                } else {
+                    bail!("unknown scan_around token \"{tok}\"");
+                }
+            }
+            Ok(Step::ScanAround { scanner_id })
+        }
         "backtrack" => {
             let mut distance = None;
             for tok in &tokens[1..] {
@@ -1964,6 +1975,13 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(r) = refuel {
                 s.push_str(&format!(" refuel={r}"));
+            }
+            Ok(s)
+        }
+        Step::ScanAround { scanner_id } => {
+            let mut s = "scan_around".to_owned();
+            if let Some(id) = scanner_id {
+                s.push_str(&format!(" scanner_id={id}"));
             }
             Ok(s)
         }

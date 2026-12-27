@@ -37,6 +37,7 @@ pub(crate) mod pace;
 pub(crate) mod pickup;
 pub(crate) mod repair;
 pub(crate) mod route;
+pub mod scan;
 pub(crate) mod shade;
 pub(crate) mod shell;
 pub(crate) mod shield;
