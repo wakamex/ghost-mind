@@ -1380,3 +1380,161 @@ async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
     let (_, st) = run_case(2.7, locking, false, vec![7777]).await;
     assert_ne!(st.state, "ready_for_swap", "locking player must block auto-swap even if never_attack: {st:?}");
 }
+
+#[tokio::test]
+async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cleanly() {
+    use crate::daemon::{AutoUpdateConfig, AutoUpdateFetcher, StagedAutoUpdate, save_auto_update};
+    use crate::telemetry::LogSink;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let make_rest_client = || {
+        let mut client = MockClient::new();
+        client.set_default("claim_lease", json!({"lease_id": "l1", "ttl_s": 60}));
+        client.set_default("renew_lease", json!({"ok": true}));
+        client.set_default("release_lease", json!({"ok": true}));
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 500.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+        client
+    };
+
+    // Case 1: Fetch stays in flight across ticks 1..6 at a clean rest moment in shade.
+    // Previously panicked on tick 2 at `staged.take().expect("staged checked above")`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("daemon.status.json");
+        save_auto_update(
+            &status,
+            &AutoUpdateConfig {
+                enabled: true,
+                no_relaunch: true,
+                ..AutoUpdateConfig::default()
+            },
+        )
+        .unwrap();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let fetcher = AutoUpdateFetcher::new(move |_| {
+            let (lock, cv) = &*gate_bg;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+            Ok(None)
+        });
+        let mut client = make_rest_client();
+        let cfg = DaemonConfig {
+            stack_file: dir.path().join("missing.toml"),
+            control_file: dir.path().join("daemon.control.json"),
+            status_file: status,
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: Some(fetcher),
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::from_millis(10),
+            max_ticks: 6,
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::by(LocalOverlay::default()) };
+        let rep = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.ticks, 6);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    // Case 2: Fetch completes after a short delay returning a staged binary at rest in shade ->
+    // logs `auto_update_staged` and reaches the swap handoff (`auto_update_swapping`) cleanly.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("daemon.status.json");
+        let log_file = dir.path().join("watch.ndjson");
+        save_auto_update(
+            &status,
+            &AutoUpdateConfig {
+                enabled: true,
+                no_relaunch: true,
+                ..AutoUpdateConfig::default()
+            },
+        )
+        .unwrap();
+        let stage_dir = dir.path().join("stage_v9");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let staged_exe = stage_dir.join("gmind_fake");
+        std::fs::write(&staged_exe, b"fake").unwrap();
+        let stage_dir_bg = stage_dir.clone();
+        let staged_exe_bg = staged_exe.clone();
+        let fetcher = AutoUpdateFetcher::new(move |_| {
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(Some(StagedAutoUpdate {
+                id: "testsha".into(),
+                version: "edge-testsha".into(),
+                staged_exe: staged_exe_bg.clone(),
+                cleanup_dir: stage_dir_bg.clone(),
+            }))
+        });
+        let mut client = make_rest_client();
+        let sink = LogSink::spawn(&log_file, "test").unwrap();
+        let cfg = DaemonConfig {
+            stack_file: dir.path().join("missing.toml"),
+            control_file: dir.path().join("daemon.control.json"),
+            status_file: status,
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: Some(fetcher),
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::from_millis(15),
+            max_ticks: 8,
+        };
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::by(LocalOverlay::default())
+        };
+        let rep = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        sink.flush();
+        assert_eq!(rep.ticks, 8);
+        let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(log_text.contains("\"auto_update_staged\""), "expected auto_update_staged in log: {log_text}");
+        assert!(
+            log_text.contains("\"auto_update_swapping\"") || log_text.contains("\"auto_update_swap_error\""),
+            "expected swap handoff attempt in log: {log_text}"
+        );
+    }
+}

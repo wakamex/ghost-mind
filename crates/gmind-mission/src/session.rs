@@ -794,8 +794,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         // Collect any finished off-thread update check.
-        if self.auto_update.in_flight.as_ref().is_some_and(|h| h.is_finished()) {
-            let handle = self.auto_update.in_flight.take().expect("checked above");
+        if self.auto_update.in_flight.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = self.auto_update.in_flight.take()
+        {
             self.auto_update.last_check = Some(Instant::now());
             match handle.await {
                 Ok(Ok(Some(staged))) => {
@@ -836,11 +837,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
 
         // Drop a staged update if it was added to skipped (e.g. after a failed swap attempt).
-        if let Some(ref staged) = self.auto_update.staged
-            && cfg.skipped.iter().any(|s| s == &staged.id)
+        if self
+            .auto_update
+            .staged
+            .as_ref()
+            .is_some_and(|staged| cfg.skipped.iter().any(|s| s == &staged.id))
         {
-            let old = self.auto_update.staged.take().expect("checked above");
-            let _ = std::fs::remove_dir_all(&old.cleanup_dir);
+            if let Some(old) = self.auto_update.staged.take() {
+                let _ = std::fs::remove_dir_all(&old.cleanup_dir);
+            }
             self.auto_update.swap_spawned_at = None;
             return;
         }
@@ -854,12 +859,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
 
-        // Launch a non-blocking update check when due and nothing is staged or in flight.
-        if self.auto_update.staged.is_none() && self.auto_update.in_flight.is_none() {
-            let interval = Duration::from_secs(cfg.interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S));
-            if self.auto_update.last_check.is_none_or(|at| at.elapsed() >= interval) {
-                let cfg_clone = cfg.clone();
-                self.auto_update.in_flight = Some(tokio::task::spawn_blocking(move || fetcher.fetch(&cfg_clone)));
+        // Launch a non-blocking update check when due and nothing is staged or in flight;
+        // always return while nothing is staged yet (including while a check is still in flight).
+        if self.auto_update.staged.is_none() {
+            if self.auto_update.in_flight.is_none() {
+                let interval = Duration::from_secs(cfg.interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S));
+                if self.auto_update.last_check.is_none_or(|at| at.elapsed() >= interval) {
+                    let cfg_clone = cfg.clone();
+                    self.auto_update.in_flight = Some(tokio::task::spawn_blocking(move || fetcher.fetch(&cfg_clone)));
+                }
             }
             return;
         }
@@ -898,7 +906,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !cfg.no_relaunch && self.status.launch_args.is_empty() {
             return;
         }
-        let staged = self.auto_update.staged.take().expect("staged checked above");
+        let Some(staged) = self.auto_update.staged.take() else { return };
         self.write_status();
         let exe = PathBuf::from(exe_str);
         let mut args = vec![
