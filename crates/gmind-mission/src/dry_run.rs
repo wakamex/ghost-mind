@@ -221,9 +221,13 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::InstallExterior {
             module_type,
             facing,
-        } => json!({"action": "install_exterior_module", "type": module_type, "facing": facing}),
-        Step::Uninstall { module_type } => {
-            json!({"action": "uninstall_module", "type": module_type})
+            spot,
+        } => json!({"action": "install_exterior_module", "type": module_type, "facing": facing, "spot": spot}),
+        Step::Uninstall {
+            module_type,
+            module_id,
+        } => {
+            json!({"action": "uninstall_module", "type": module_type, "module_id": module_id})
         }
         Step::Cast {
             gate_to,

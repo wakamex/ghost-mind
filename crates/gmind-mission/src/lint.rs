@@ -292,6 +292,38 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::InstallExterior { spot: Some(spot), .. } => {
+                if let Some(rot) = spot.rotation
+                    && !(0..=3).contains(&rot)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_spot_rotation".into(),
+                        message: format!("install_exterior spot rotation must be in 0..=3, got {rot}"),
+                    });
+                }
+            }
+            Step::Uninstall {
+                module_type,
+                module_id,
+            } => {
+                if module_type.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "uninstall_missing_target".into(),
+                        message: "uninstall step type must not be empty".into(),
+                    });
+                } else if module_type.is_none() && module_id.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "uninstall_missing_target".into(),
+                        message: "uninstall step requires type or module_id".into(),
+                    });
+                }
+            }
             Step::SetModuleOnline { module, .. } => {
                 if module.is_hardcoded_id() {
                     diagnostics.push(Diagnostic {

@@ -6,7 +6,7 @@
 use crate::exec::ExecContext;
 use crate::exec::pace::{Patience, Trend};
 use crate::resolve::{find_cargo_item, resolve_module};
-use crate::step::ModuleTarget;
+use crate::step::{ExteriorSpot, ModuleTarget};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -127,14 +127,53 @@ pub(crate) async fn execute_install_exterior(
     client: &mut impl GhostClient,
     module_type: &str,
     facing: Option<&str>,
+    want_spot: Option<&ExteriorSpot>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let item_id = in_the_hold(client, module_type).await?;
     wait_for_power(client, &item_id, ctx).await?;
-    let (spot, result) = fit_outside(client, &item_id, facing)
+    let (spot, result) = fit_outside(client, &item_id, facing, want_spot)
         .await?
-        .with_context(|| format!("no exterior fit spot available for \"{module_type}\""))?;
+        .with_context(|| match want_spot {
+            Some(want) => format!(
+                "requested exterior fit spot (section_id={}, level={}, x={}, y={}, rotation={:?}) is not among the game's listed fit spots for \"{module_type}\"",
+                want.section_id, want.level, want.x, want.y, want.rotation
+            ),
+            None => format!("no exterior fit spot available for \"{module_type}\""),
+        })?;
     Ok(json!({"type": module_type, "spot": spot, "result": result}))
+}
+
+/// Executes `Step::Uninstall`.
+pub(crate) async fn execute_uninstall(
+    client: &mut impl GhostClient,
+    module_type: Option<&str>,
+    module_id: Option<u64>,
+) -> Result<Value> {
+    if let Some(want) = module_type
+        && want.trim().is_empty()
+    {
+        bail!("uninstall step type must not be empty");
+    }
+    let module_type = module_type.map(str::trim);
+    let resolved = match (module_id, module_type) {
+        (Some(id), want_type) => {
+            let resolved = resolve_module(client, &ModuleTarget::ById(id)).await?;
+            if let Some(want) = want_type
+                && !resolved.type_name.eq_ignore_ascii_case(want)
+                && !resolved.group_name.eq_ignore_ascii_case(want)
+            {
+                bail!("fitted module {id} is \"{}\", not \"{want}\"", resolved.type_name);
+            }
+            resolved
+        }
+        (None, Some(want)) => resolve_module(client, &ModuleTarget::ByName(want.to_owned())).await?,
+        (None, None) => bail!("uninstall step requires type or module_id"),
+    };
+    let result = client
+        .call("uninstall_module", json!({"module_id": resolved.module_id}))
+        .await?;
+    Ok(json!({"type": resolved.type_name, "module_id": resolved.module_id, "result": result}))
 }
 
 async fn in_the_hold(client: &mut impl GhostClient, module_type: &str) -> Result<Value> {
@@ -160,48 +199,76 @@ pub(crate) async fn fit_inside(client: &mut impl GhostClient, item_id: &Value) -
     client.call("install_module", order).await.map(Some)
 }
 
-/// Fits an item of the hold onto the outside of the ship, as near to a module that is online as it goes,
-/// and on a side that faces `facing` when one is given. Returns the place and the game's reply, or `None`
-/// when there is no such place.
+/// Fits an item of the hold onto the outside of the ship, at `want_spot` when one is given (must
+/// match one of the spots returned by `list_exterior_spots`), or else as near to a module that is
+/// online as it goes, and on a side that faces `facing` when one is given. Returns the place and
+/// the game's reply, or `None` when there is no such place.
 pub(crate) async fn fit_outside(
     client: &mut impl GhostClient,
     item_id: &Value,
     facing: Option<&str>,
+    want_spot: Option<&ExteriorSpot>,
 ) -> Result<Option<(Value, Value)>> {
     check_power(client, item_id).await?;
     let place = |at: &Value| {
         Some((at["section_id"].as_u64()?, at["level"].as_i64()?, at["x"].as_i64()?, at["y"].as_i64()?))
     };
-    let fitted = modules(client).await.unwrap_or_default();
+    let fitted = if want_spot.is_none() { modules(client).await.unwrap_or_default() } else { Vec::new() };
     let online = fitted.iter().filter(|m| m["online"] == true);
     let online: Vec<_> = online.filter_map(|m| place(&m["placement"])).collect();
 
+    let spot_rotation = |spot: &Value| spot["quarter_turns"].as_i64().or_else(|| spot["rotation"].as_i64());
+    let matches_want = |spot: &Value, want: &ExteriorSpot| {
+        place(spot) == Some((want.section_id, want.level, want.x, want.y))
+            && want.rotation.is_none_or(|rot| spot_rotation(spot) == Some(rot))
+    };
+
     let mut spots: Vec<Value> = Vec::new();
-    for offset in (0..600).step_by(60) {
+    let mut matched: Option<Value> = None;
+    let mut offset: usize = 0;
+    while offset < 6_000 {
         let order = json!({"item_id": item_id, "offset": offset});
         let page = client.call("list_exterior_spots", order).await?;
         let listed = page["spots"].as_array().cloned().unwrap_or_default();
-        let last = listed.len() < 60;
-        spots.extend(listed.into_iter().filter(|s| facing.is_none_or(|f| s["facing"] == f)));
-        if last {
+        let count = listed.len();
+        let truncated = page["truncated"].as_bool();
+        let filtered = listed.into_iter().filter(|s| facing.is_none_or(|f| s["facing"] == f));
+        if let Some(want) = want_spot {
+            if let Some(found) = filtered.into_iter().find(|spot| matches_want(spot, want)) {
+                matched = Some(found);
+                break;
+            }
+        } else {
+            spots.extend(filtered);
+        }
+        if count == 0 || truncated == Some(false) || (truncated.is_none() && count < 60) {
             break;
         }
+        offset = offset.saturating_add(count);
     }
-    let way_to_power = |spot: &Value| {
-        let (section, level, x, y) = place(spot)?;
-        let near = online.iter().filter(|at| at.0 == section);
-        near.map(|at| (at.1 - level).abs() * 100 + (at.2 - x).abs() + (at.3 - y).abs()).min()
+    let chosen = match want_spot {
+        Some(_) => matched,
+        None => {
+            let way_to_power = |spot: &Value| {
+                let (section, level, x, y) = place(spot)?;
+                let near = online.iter().filter(|at| at.0 == section);
+                near.map(|at| (at.1 - level).abs() * 100 + (at.2 - x).abs() + (at.3 - y).abs()).min()
+            };
+            spots.into_iter().min_by_key(|spot| way_to_power(spot).unwrap_or(i64::MAX))
+        }
     };
-    let nearest = spots.into_iter().min_by_key(|spot| way_to_power(spot).unwrap_or(i64::MAX));
-    let Some(spot) = nearest else {
+    let Some(spot) = chosen else {
         return Ok(None);
     };
+    let quarter_turns = spot_rotation(&spot)
+        .map(Value::from)
+        .unwrap_or_else(|| spot["quarter_turns"].clone());
     let order = json!({
         "item_id": item_id,
         "section_id": spot["section_id"],
         "facing": spot["facing"],
         "level": spot["level"],
-        "quarter_turns": spot["quarter_turns"],
+        "quarter_turns": quarter_turns,
         "x": spot["x"],
         "y": spot["y"],
     });
@@ -302,7 +369,7 @@ mod tests {
                 let mut game = ship(false, generator);
                 let item = find_cargo_item(&mut game, "Railgun").await.unwrap().unwrap();
                 if is_outside {
-                    assert_eq!(fit_outside(&mut game, &item, None).await.is_ok(), fits);
+                    assert_eq!(fit_outside(&mut game, &item, None, None).await.is_ok(), fits);
                 } else {
                     fit_collected(&mut game, &json!({"items": [{"type_name": "Railgun"}]})).await;
                 }
@@ -320,5 +387,117 @@ mod tests {
         client.set_default("list_modules", json!({"modules": []}));
         let err = missing_power(&mut client, &json!(1)).await.unwrap_err().to_string();
         assert!(err.starts_with("no MW in "), "{err}");
+    }
+
+    #[tokio::test]
+    async fn install_exterior_exact_spot_and_uninstall_by_module_id_pass_strict_lint() {
+        use crate::lint::{LintOptions, Severity, lint_mission};
+        use crate::mission::parse_mission_doc_str;
+
+        let raw = r#"{
+            "format": 1,
+            "name": "pair-swap",
+            "allow": { "scopes": ["observe", "ship"] },
+            "steps": [
+                { "do": "uninstall", "module_id": 42, "type": "Railgun" },
+                { "do": "uninstall", "module_id": 43 },
+                {
+                    "do": "install_exterior",
+                    "type": "Railgun",
+                    "spot": { "section_id": 2, "level": 1, "x": 6, "y": 5, "rotation": 2 }
+                }
+            ]
+        }"#;
+        let doc = parse_mission_doc_str(raw).unwrap();
+        let report = lint_mission(&doc, LintOptions { strict: true });
+        assert!(
+            report.diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "strict lint failed: {:?}",
+            report.diagnostics
+        );
+
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 42, "type_name": "Railgun", "group_name": "Weapon", "online": false, "power_draw": 0.0},
+                {"module_id": 43, "type_name": "Leap Twin Booster", "group_name": "Booster", "online": false, "power_draw": 0.0}
+            ]}),
+        );
+        client.set_default("uninstall_module", json!({"ok": true}));
+        client.set_default("list_cargo", json!({"items": [{"item_id": 99, "type_name": "Railgun", "quantity": 1}]}));
+        client.set_default("show_info", json!({"title": "Railgun", "attributes": [{"name": "Powergrid Usage", "value": "2.0 MW"}]}));
+        client.set_default("get_vitals", json!({"power_output": 10.0}));
+        client.set_default(
+            "list_exterior_spots",
+            json!({"spots": [
+                {"section_id": 2, "facing": "port", "level": 1, "quarter_turns": 0, "x": 6, "y": 5},
+                {"section_id": 2, "facing": "port", "level": 1, "quarter_turns": 2, "x": 6, "y": 5}
+            ]}),
+        );
+        client.set_default("install_exterior_module", json!({"ok": true}));
+
+        // Uninstall by module_id succeeds and rejects a mismatched type.
+        let out = execute_uninstall(&mut client, Some("Railgun"), Some(42)).await.unwrap();
+        assert_eq!(out["module_id"], 42);
+        let mismatch = execute_uninstall(&mut client, Some("Railgun"), Some(43)).await.unwrap_err();
+        assert!(mismatch.to_string().contains("not \"Railgun\""), "{mismatch}");
+
+        // InstallExterior with exact listed spot stops paging on page 0 even when truncated=true,
+        // and picks quarter_turns=2.
+        client.set_default(
+            "list_exterior_spots",
+            json!({
+                "truncated": true,
+                "spots": [
+                    {"section_id": 2, "facing": "port", "level": 1, "quarter_turns": 0, "x": 6, "y": 5},
+                    {"section_id": 2, "facing": "port", "level": 1, "quarter_turns": 2, "x": 6, "y": 5}
+                ]
+            }),
+        );
+        let list_calls_before = client.history().iter().filter(|c| c.command == "list_exterior_spots").count();
+        let want = ExteriorSpot { section_id: 2, level: 1, x: 6, y: 5, rotation: Some(2) };
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let fitted = execute_install_exterior(&mut client, "Railgun", None, Some(&want), &mut ctx).await.unwrap();
+        assert_eq!(fitted["spot"]["quarter_turns"], 2);
+        let list_calls_after = client.history().iter().filter(|c| c.command == "list_exterior_spots").count();
+        assert_eq!(list_calls_after - list_calls_before, 1, "should stop paging as soon as want_spot matches");
+        let install_call = client.history().iter().rfind(|c| c.command == "install_exterior_module").unwrap();
+        assert_eq!(install_call.arguments["quarter_turns"], 2);
+        assert_eq!(install_call.arguments["section_id"], 2);
+
+        // Rotation fallback: a spot carrying `rotation` instead of `quarter_turns` forwards it as `quarter_turns`.
+        client.set_default(
+            "list_exterior_spots",
+            json!({
+                "truncated": false,
+                "spots": [
+                    {"section_id": 2, "facing": "port", "level": 1, "rotation": 3, "x": 7, "y": 5}
+                ]
+            }),
+        );
+        let rot_want = ExteriorSpot { section_id: 2, level: 1, x: 7, y: 5, rotation: Some(3) };
+        execute_install_exterior(&mut client, "Railgun", None, Some(&rot_want), &mut ctx).await.unwrap();
+        let install_call = client.history().iter().rfind(|c| c.command == "install_exterior_module").unwrap();
+        assert_eq!(install_call.arguments["quarter_turns"], 3);
+
+        // Unlisted spot is refused without calling install_exterior_module.
+        let calls_before = client.history().iter().filter(|c| c.command == "install_exterior_module").count();
+        let unlisted = ExteriorSpot { section_id: 2, level: 1, x: 9, y: 9, rotation: Some(0) };
+        let err = execute_install_exterior(&mut client, "Railgun", None, Some(&unlisted), &mut ctx).await.unwrap_err();
+        assert!(err.to_string().contains("not among the game's listed fit spots"), "{err}");
+        let calls_after = client.history().iter().filter(|c| c.command == "install_exterior_module").count();
+        assert_eq!(calls_after, calls_before);
+
+        // Empty uninstall type is refused by both lint and execution.
+        let empty_doc = parse_mission_doc_str(
+            r#"{"format": 1, "name": "bad", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "uninstall", "type": ""}]}"#,
+        )
+        .unwrap();
+        let empty_report = lint_mission(&empty_doc, LintOptions { strict: true });
+        assert!(empty_report.diagnostics.iter().any(|d| d.code == "uninstall_missing_target"));
+        let empty_err = execute_uninstall(&mut client, Some("  "), None).await.unwrap_err();
+        assert!(empty_err.to_string().contains("must not be empty"), "{empty_err}");
     }
 }

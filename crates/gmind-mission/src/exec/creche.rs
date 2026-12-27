@@ -429,7 +429,7 @@ async fn fit_booster(
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     let before = modules(client).await?;
-    if fit_outside(client, item, Some(side)).await?.is_none() {
+    if fit_outside(client, item, Some(side), None).await?.is_none() {
         return Ok(false);
     }
     // One from a stack gets an id of its own.

@@ -11,6 +11,7 @@ use crate::exec::craft::is_no_active_job_error;
 use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, see_emptied, undock};
 use crate::exec::fit::{
     execute_install, execute_install_exterior, execute_rename_ship, execute_set_module_online,
+    execute_uninstall,
 };
 use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded};
 use crate::exec::gun_power::GunPower;
@@ -36,7 +37,7 @@ use crate::overlay::AvoidZone;
 use crate::overlay::{LocalOverlay, avoided};
 use crate::plan::check_all_requirements;
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, resolve_module, resolve_target,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, resolve_target,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_preflight, read_safety_snapshot,
@@ -680,20 +681,16 @@ async fn execute_step_inner(
         Step::InstallExterior {
             module_type,
             facing,
+            spot,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| execute_install_exterior(client, module_type, facing.as_deref(), &mut ctx)).await?
+            on_heap(|| execute_install_exterior(client, module_type, facing.as_deref(), spot.as_ref(), &mut ctx)).await?
         }
-        Step::Uninstall { module_type } => {
-            let resolved = resolve_module(
-                client,
-                &crate::step::ModuleTarget::ByName(module_type.clone()),
-            )
-            .await?;
-            let result = client
-                .call("uninstall_module", json!({"module_id": resolved.module_id}))
-                .await?;
-            json!({"type": module_type, "result": result})
+        Step::Uninstall {
+            module_type,
+            module_id,
+        } => {
+            on_heap(|| execute_uninstall(client, module_type.as_deref(), *module_id)).await?
         }
         Step::Cast {
             gate_to,

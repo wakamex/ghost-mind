@@ -876,15 +876,25 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             Ok(Step::InstallExterior {
                 module_type: tokens[1].clone(),
                 facing,
+                spot: None,
             })
         }
         "uninstall" => {
             if tokens.len() != 2 {
-                bail!("uninstall requires one module type");
+                bail!("uninstall requires one module type or module_id=ID");
             }
-            Ok(Step::Uninstall {
-                module_type: tokens[1].clone(),
-            })
+            if let Some(id) = tokens[1].strip_prefix("module_id=") {
+                let id: u64 = id.parse().context("uninstall module_id must be an integer")?;
+                Ok(Step::Uninstall {
+                    module_type: None,
+                    module_id: Some(id),
+                })
+            } else {
+                Ok(Step::Uninstall {
+                    module_type: Some(tokens[1].clone()),
+                    module_id: None,
+                })
+            }
         }
         "online" | "offline" => {
             if tokens.len() != 2 {
@@ -1797,11 +1807,25 @@ fn format_plain_step(step: &Step) -> Result<String> {
         Step::InstallExterior {
             module_type,
             facing,
-        } => match facing {
-            Some(f) => Ok(format!("install_exterior \"{module_type}\" facing={f}")),
-            None => Ok(format!("install_exterior \"{module_type}\"")),
+            spot,
+        } => {
+            if spot.is_some() {
+                bail!("cannot format install_exterior with an exact spot into portable plain text");
+            }
+            match facing {
+                Some(f) => Ok(format!("install_exterior \"{module_type}\" facing={f}")),
+                None => Ok(format!("install_exterior \"{module_type}\"")),
+            }
+        }
+        Step::Uninstall {
+            module_type,
+            module_id,
+        } => match (module_id, module_type) {
+            (Some(id), None) => Ok(format!("uninstall module_id={id}")),
+            (None, Some(t)) => Ok(format!("uninstall \"{t}\"")),
+            (Some(id), Some(_)) => bail!("cannot format uninstall with both type and module_id {id} into plain text"),
+            (None, None) => bail!("uninstall requires type or module_id"),
         },
-        Step::Uninstall { module_type } => Ok(format!("uninstall \"{module_type}\"")),
         Step::SetModuleOnline { module, online } => {
             let verb = if *online { "online" } else { "offline" };
             let name = match module {
@@ -2483,11 +2507,26 @@ pub(crate) fn describe_step(step: &Step) -> String {
         Step::InstallExterior {
             module_type,
             facing,
-        } => format!(
-            "Install exterior module \"{module_type}\" (facing {:?})",
-            facing
-        ),
-        Step::Uninstall { module_type } => format!("Uninstall fitted module \"{module_type}\""),
+            spot,
+        } => match spot {
+            Some(s) => format!(
+                "Install exterior module \"{module_type}\" at section {} level {} ({}, {}) rotation {:?}",
+                s.section_id, s.level, s.x, s.y, s.rotation
+            ),
+            None => format!(
+                "Install exterior module \"{module_type}\" (facing {:?})",
+                facing
+            ),
+        },
+        Step::Uninstall {
+            module_type,
+            module_id,
+        } => match (module_id, module_type) {
+            (Some(id), Some(t)) => format!("Uninstall fitted module \"{t}\" (module_id {id})"),
+            (Some(id), None) => format!("Uninstall fitted module_id {id}"),
+            (None, Some(t)) => format!("Uninstall fitted module \"{t}\""),
+            (None, None) => "Uninstall fitted module".into(),
+        },
         Step::SetModuleOnline { module, online } => format!(
             "Set {} {}",
             module.describe(),

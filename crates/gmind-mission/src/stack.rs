@@ -426,9 +426,15 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
             claims.push(ResourceClaim::Material(format!("fuel:{label}")));
         }
         Step::Install { module_type }
-        | Step::InstallExterior { module_type, .. }
-        | Step::Uninstall { module_type } => {
+        | Step::InstallExterior { module_type, .. } => {
             claims.push(ResourceClaim::Material(format!("module:{}", module_type.to_ascii_lowercase())));
+        }
+        Step::Uninstall { module_type, module_id } => {
+            if let Some(module_type) = module_type {
+                claims.push(ResourceClaim::Material(format!("module:{}", module_type.to_ascii_lowercase())));
+            } else if let Some(id) = module_id {
+                claims.push(ResourceClaim::Material(format!("module_id:{id}")));
+            }
         }
         Step::SetModuleOnline { module, .. } => {
             claims.push(ResourceClaim::Machine(module.describe().to_ascii_lowercase()));

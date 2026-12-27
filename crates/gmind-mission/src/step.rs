@@ -88,7 +88,19 @@ pub struct CategoryTarget {
     pub max_distance: Option<f64>,
 }
 
-/// A fitted ship module resolved by type name (for example `"Emergency Printer"` or `"Leap"`),
+/// Exact exterior placement chosen from the game's `list_exterior_spots` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExteriorSpot {
+    pub section_id: u64,
+    pub level: i64,
+    pub x: i64,
+    pub y: i64,
+    #[serde(default, alias = "quarter_turns", skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i64>,
+}
+
+/// Target matching a fitted ship module resolved by type name (for example `"Emergency Printer"` or `"Leap"`),
 /// or by legacy numeric `module_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -254,10 +266,14 @@ pub enum Step {
         module_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         facing: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<ExteriorSpot>,
     },
     Uninstall {
-        #[serde(rename = "type")]
-        module_type: String,
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        module_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module_id: Option<u64>,
     },
     SetModuleOnline {
         module: ModuleTarget,
@@ -1203,14 +1219,14 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "install_exterior",
         executable: true,
-        fields: "type, facing?",
-        summary: "Fit an exterior module from cargo by type name on an optional hull facing",
+        fields: "type, facing?, spot?",
+        summary: "Fit an exterior module from cargo by type name on an optional hull facing or exact listed fit spot",
     },
     StepDoc {
         kind: "uninstall",
         executable: true,
-        fields: "type",
-        summary: "Uninstall a fitted module back to cargo by type name",
+        fields: "type?, module_id?",
+        summary: "Uninstall a fitted module back to cargo by type name or module_id",
     },
     StepDoc {
         kind: "set_module_online",
