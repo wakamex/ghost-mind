@@ -184,7 +184,7 @@ async fn a_drill_hits_a_moving_target_from_where_it_is_and_logs_each_shot() {
     // The game tells of a hit 0.2 s after it.
     let hits = gun.told.iter().filter(|(_, text)| text.ends_with("Railgun - Hits"));
     let hit_s: Vec<f64> = hits.map(|(at_s, _)| at_s - 0.2).collect();
-    // Two looks tell the target's course, and the slug leaves 0.075 s after the order.
+    // Two looks tell the target's course, and the slug leaves 0.035 s after the order.
     let listed_s = game.npcs[0].seen_s.unwrap() + NPCS_LISTED_S;
     assert!(gun.shots[0].0 < listed_s + 3.0, "first shot after {} s", gun.shots[0].0);
     for (n, (shot, (at_s, aim, _))) in shots.iter().zip(&gun.shots).enumerate() {
@@ -780,7 +780,7 @@ async fn a_drill_moves_round_one_feral_and_hits_it_while_no_leap_is_on() {
     let side = json!(["otherwise: keep 10 km, jump 0.25 s every 1 s"]);
     let closes = json!(["when distance > 4.5 km: close to 3 km, weave 20 degrees every 3 s", "otherwise: hold, jump 0.25 s every 1 s"]);
     for (moves, distances_m) in [(circle, 2_500.0..7_500.0), (side, 9_000.0..14_000.0), (closes, 4_000.0..8_000.0)] {
-        // A slug leaves 0.075 s after the order is sent, as in the game, where the test game answers the order first.
+        // A slug leaves 0.035 s after the order is sent, as in the game, where the test game answers the order first.
         let mut game = by_rules(range(&[[0.0, 0.0, 10_000.0]]));
         game.order_s = 0.005;
         let (out, shots, log) = drill_and_log(&mut game, json!({"max_shots": 4, "moves": moves}), RunOptions::default()).await;
@@ -1941,7 +1941,7 @@ async fn a_drill_that_follows_the_lead_turns_its_aim_until_the_slug_has_left_and
     assert!(follows["refused"].as_u64().unwrap() >= 3, "{follows}");
     assert!(follows["refusal"].as_str().unwrap().contains("refused"), "{follows}");
     assert!(game.gun.unwrap().aims.is_empty());
-    // A slug that leaves 0.075 s after the order, as the Railgun's does, leaves before the first new aim, and the shot
+    // A slug that leaves 0.035 s after the order, as the Railgun's does, leaves before the first new aim, and the shot
     // says that it went along the aim of the order.
     let (game, shot) = across(json!({"follow_lead": true}), |_| ()).await;
     let gun = game.gun.unwrap();
@@ -2021,7 +2021,7 @@ async fn a_fast_drill_holds_its_fire_for_a_ship_on_the_way_of_its_slug_and_not_f
 
 #[tokio::test(start_paused = true)]
 async fn a_drill_aims_for_a_slug_that_leaves_as_long_after_the_order_as_launch_s_says() {
-    // The gun's slug leaves 0.075 s after the order, as the Railgun's does, and the game answers at once. Aimed by
+    // The gun's slug leaves 0.035 s after the order, as the Railgun's does, and the game answers at once. Aimed by
     // 0.5 s, it passes some 450 m from the target, as the ship flies at 1 km/s.
     for (launch_s, hits) in [(None, true), (Some(0.5), false)] {
         let fields = launch_s.map_or_else(|| json!({}), |launch_s| json!({"launch_s": launch_s}));
@@ -3123,13 +3123,15 @@ async fn aim_after_converges_accurately_on_fast_turning_target_at_long_range() {
         leaping: false,
         target_leap: None,
     };
-    let aim = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, LAUNCH_S).expect("converged intercept");
-    let flight_s = aim.lead_s - LAUNCH_S;
-    let (muzzle, ship_vel) = coasted(&sight, LAUNCH_S);
-    let slug_at = add(muzzle, scale(add(scale(aim.to, DEFAULT_SLUG_SPEED_MPS), ship_vel), flight_s));
-    let target_at = course.place_after(LAUNCH_S + flight_s);
-    let miss_m = norm(sub(slug_at, target_at));
-    assert!(miss_m < 0.2, "expected < 0.2 m miss on fast curved intercept, got {miss_m:.2} m");
+    for delay_s in [0.0, LAUNCH_S, 0.075, 0.5] {
+        let aim = aim_after(&sight, DEFAULT_SLUG_SPEED_MPS, delay_s).expect("converged intercept");
+        let flight_s = aim.lead_s - delay_s;
+        let (muzzle, ship_vel) = coasted(&sight, delay_s);
+        let slug_at = add(muzzle, scale(add(scale(aim.to, DEFAULT_SLUG_SPEED_MPS), ship_vel), flight_s));
+        let target_at = course.place_after(delay_s + flight_s);
+        let miss_m = norm(sub(slug_at, target_at));
+        assert!(miss_m < 0.2, "expected < 0.2 m miss at delay {delay_s} s, got {miss_m:.2} m");
+    }
 }
 
 #[tokio::test(start_paused = true)]

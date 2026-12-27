@@ -206,14 +206,46 @@ pub(super) fn aim_after(sight: &Sight, slug_speed_mps: f64, delay_s: f64) -> Opt
         let (to, flight_s) = compute_railgun_lead(muzzle, ship_velocity, target, course.velocity, slug_speed_mps)?;
         return Some(Aim { to, lead_s: delay_s + flight_s, way: way_after_at(muzzle, ship_velocity, to, slug_speed_mps, delay_s) });
     }
-    // Solve `|course.place_after(after_s + t) - (muzzle + ship_velocity * t)| - slug_speed_mps * t = 0` by Newton's method.
-    let mut flight_s = compute_railgun_lead(muzzle, ship_velocity, target, course.velocity_after(after_s), slug_speed_mps)
-        .map_or_else(|| norm(sub(target, muzzle)) / slug_speed_mps, |(_, t)| t);
-    for _ in 0..16 {
+    // Solve `f(t) = |course.place_after(after_s + t) - (muzzle + ship_velocity * t)| - slug_speed_mps * t = 0` for the
+    // earliest positive intercept using a coarse bracket scan followed by safeguarded Newton-bisection. Pure Newton can
+    // enter a 2-cycle on the `t >= 0` clamp or fail if `|rel_vel| > slug_speed_mps` temporarily during a turn.
+    let eval = |flight_s: f64| {
         let rel = sub(course.place_after(after_s + flight_s), add(muzzle, scale(ship_velocity, flight_s)));
-        let dist_m = norm(rel);
-        let err_m = dist_m - slug_speed_mps * flight_s;
+        (rel, norm(rel) - slug_speed_mps * flight_s)
+    };
+    let (rel0, err0) = eval(0.0);
+    if err0.abs() < 0.05 {
+        let to = normalize(rel0)?;
+        return Some(Aim { to, lead_s: delay_s, way: way_after_at(muzzle, ship_velocity, to, slug_speed_mps, delay_s) });
+    }
+    let step_s = (0.25 / norm(course.turns).max(0.25)).clamp(0.05, 0.5);
+    let (mut lo, mut err_lo, mut hi, mut err_hi) = (0.0, err0, 0.0, err0);
+    let mut bracketed = false;
+    let mut scan_s = step_s;
+    while scan_s <= 100.0 {
+        let (rel, err_m) = eval(scan_s);
         if err_m.abs() < 0.05 {
+            let to = normalize(rel)?;
+            return Some(Aim {
+                to,
+                lead_s: delay_s + scan_s,
+                way: way_after_at(muzzle, ship_velocity, to, slug_speed_mps, delay_s),
+            });
+        }
+        if err_m <= 0.0 {
+            (hi, err_hi, bracketed) = (scan_s, err_m, true);
+            break;
+        }
+        (lo, err_lo) = (scan_s, err_m);
+        scan_s += if scan_s > 12.0 { step_s * 4.0 } else { step_s };
+    }
+    if !bracketed {
+        return None;
+    }
+    let mut flight_s = lo + (hi - lo) * (err_lo / (err_lo - err_hi));
+    for _ in 0..32 {
+        let (rel, err_m) = eval(flight_s);
+        if err_m.abs() < 0.05 || (hi - lo) < 1e-9 {
             let to = normalize(rel)?;
             return Some(Aim {
                 to,
@@ -221,17 +253,19 @@ pub(super) fn aim_after(sight: &Sight, slug_speed_mps: f64, delay_s: f64) -> Opt
                 way: way_after_at(muzzle, ship_velocity, to, slug_speed_mps, delay_s),
             });
         }
+        if err_m > 0.0 {
+            lo = flight_s;
+        } else {
+            hi = flight_s;
+        }
         let dir = normalize(rel)?;
         let rel_vel = sub(course.velocity_after(after_s + flight_s), ship_velocity);
         let slope = dot(dir, rel_vel) - slug_speed_mps;
-        if slope >= -1e-3 {
-            return None;
-        }
-        let next_s = (flight_s - err_m / slope).max(0.0);
-        if !next_s.is_finite() || next_s > 100.0 {
-            return None;
-        }
-        flight_s = next_s;
+        let newton = if slope < -1e-3 { Some(flight_s - err_m / slope) } else { None };
+        flight_s = match newton {
+            Some(next_s) if next_s.is_finite() && next_s > lo && next_s < hi => next_s,
+            _ => 0.5 * (lo + hi),
+        };
     }
     None
 }
@@ -313,7 +347,7 @@ pub(super) struct Followed {
 /// Turns the aim of the gun that has `fired` along the lead of the target `ball_id`, from a new look every
 /// [`AIM_EVERY`], until the gun shows its cooldown: a single-shot weapon takes a new aim for the rest of its cycle. The
 /// slug leaves along the last aim that the game took before the drill takes it to have left, which for the Railgun is
-/// before the first new aim, as its slug leaves some 75 ms after the order and its cooldown shows long after. Each new
+/// before the first new aim, as its slug leaves some 35 ms after the order and its cooldown shows long after. Each new
 /// aim has to keep the slug's way as clear of the player ships `clear_of` as the shot's own had to, by the looks at them
 /// in `passers` and those that come with each new look at the target, and the first that does not ends the turning.
 pub(super) async fn follow_lead(

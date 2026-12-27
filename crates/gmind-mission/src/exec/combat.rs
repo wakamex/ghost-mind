@@ -67,9 +67,9 @@ use track::*;
 use helm::{FriendTracks, Helm, shows_leap};
 
 const BALLISTICS_EPSILON: f64 = 1e-9;
-/// How long after an order to fire a Railgun's slug leaves the gun, by default: 17 of our slugs left 76 ms after it on
-/// average, from 9 ms before its time to 127 ms after it.
-pub(crate) const LAUNCH_S: f64 = 0.075;
+/// How long after an order to fire a Railgun's slug leaves the gun, by default: 18 high-speed live shots showed
+/// 37 ms median launch position advance (35 ms minimizes both along-track launch offset and counterfactual miss).
+pub(crate) const LAUNCH_S: f64 = 0.035;
 /// How often a drill that follows the lead turns its aim between an order to fire and the slug's leaving: the cadence of
 /// the simulated duels in which that won more of them.
 const AIM_EVERY: Duration = Duration::from_millis(100);
