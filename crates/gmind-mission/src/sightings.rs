@@ -88,8 +88,13 @@ struct Told {
 #[derive(Debug, Clone)]
 struct SightedSlug {
     shooter: String,
+    module: Option<String>,
+    /// Server-clock launch timestamp (for deduplication and `slug_ended` matching).
     fired_ms: f64,
-    arrives_ms: f64,
+    /// PC-wall-clock launch and arrival timestamps (keeping flight duration purely in server time
+    /// while removing any PC-vs-server clock skew).
+    fired_pc_ms: f64,
+    arrives_pc_ms: f64,
     start: Vec3,
     velocity: Vec3,
     tolerance_m: f64,
@@ -121,11 +126,18 @@ where
 
 #[derive(Deserialize)]
 struct Line {
+    #[serde(alias = "ts_ms")]
     at_ms: f64,
+    #[serde(default)]
+    sim_ms: Option<f64>,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(deserialize_with = "de_id_string")]
     ship: String,
     #[serde(default)]
     ours: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_id_string")]
+    module: Option<String>,
     #[serde(rename = "type")]
     type_id: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_id_string")]
@@ -154,6 +166,8 @@ struct Shot {
     fired_ms: Option<f64>,
     #[serde(default)]
     arrives_ms: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_id_string")]
+    module: Option<String>,
     #[serde(default, alias = "start")]
     from: Option<Vec3>,
     #[serde(default, alias = "end")]
@@ -202,13 +216,36 @@ impl Told {
                     .unwrap_or(at_ms);
                 sighted.shot_ms = sighted.shot_ms.max(Some(fired));
             }
+            if parsed.name.as_deref() == Some("slug_ended") {
+                let ended_fired = parsed
+                    .fired_ms
+                    .or_else(|| parsed.shot.as_ref().and_then(|x| x.fired_ms))
+                    .or_else(|| parsed.shot_at_us.as_ref().and_then(|x| x.fired_ms));
+                let ended_mod = parsed
+                    .module
+                    .as_deref()
+                    .or_else(|| parsed.shot.as_ref().and_then(|x| x.module.as_deref()));
+                self.slugs.retain(|s| {
+                    if s.shooter != shooter {
+                        return true;
+                    }
+                    let same_fired = ended_fired.is_none_or(|f| (s.fired_ms - f).abs() < 1.0);
+                    let same_mod = ended_mod.is_none() || s.module.as_deref() == ended_mod;
+                    !(same_fired && same_mod)
+                });
+                continue;
+            }
             if parsed.ours != Some(true)
+                && (parsed.name.is_none() || parsed.name.as_deref() == Some("slug_fired"))
                 && let Some(slug) = extract_slug(&shooter, &parsed)
             {
-                let dup = self
-                    .slugs
-                    .iter()
-                    .any(|s| s.shooter == slug.shooter && (s.fired_ms - slug.fired_ms).abs() < 1.0);
+                let dup = self.slugs.iter().any(|s| {
+                    s.shooter == slug.shooter
+                        && s.module == slug.module
+                        && (s.fired_ms - slug.fired_ms).abs() < 1.0
+                        && norm(sub(s.start, slug.start)) < 5.0
+                        && norm(sub(s.velocity, slug.velocity)) < 5.0
+                });
                 if !dup {
                     self.slugs.push(slug);
                     if self.slugs.len() > MAX_SIGHTED_SLUGS {
@@ -262,10 +299,25 @@ fn extract_slug(shooter: &str, line: &Line) -> Option<SightedSlug> {
         .or(line.tolerance_m)
         .filter(|t| t.is_finite() && *t > 0.0)
         .unwrap_or(DEFAULT_SLUG_TOLERANCE_M);
+    let module = s_us
+        .and_then(|x| x.module.clone())
+        .or_else(|| s.and_then(|x| x.module.clone()))
+        .or_else(|| line.module.clone());
+    // Convert server-clock fired_ms/arrives_ms onto the PC wall clock while keeping flight duration
+    // purely in server time so PC-vs-server clock skew never shifts or expires active projectiles.
+    let flight_ms = arrives_ms - fired_ms;
+    let (fired_pc_ms, arrives_pc_ms) = if let Some(sim_ms) = line.sim_ms.filter(|v| v.is_finite()) {
+        let offset_ms = line.at_ms - sim_ms;
+        (fired_ms + offset_ms, arrives_ms + offset_ms)
+    } else {
+        (line.at_ms, line.at_ms + flight_ms)
+    };
     Some(SightedSlug {
         shooter: shooter.to_owned(),
+        module,
         fired_ms,
-        arrives_ms,
+        fired_pc_ms,
+        arrives_pc_ms,
         start,
         velocity,
         tolerance_m,
@@ -279,8 +331,8 @@ impl Sightings {
         (!files.is_empty()).then(|| Arc::new(Self(Mutex::new(Told { files, ships: HashMap::new(), slugs: Vec::new() }))))
     }
 
-    /// Active incoming enemy projectiles projected into `ship_pos`'s frame at `at_ms`.
-    /// Projectiles past `arrives_ms` or fired by `self_ball_id` are omitted.
+    /// Active incoming enemy projectiles projected into `ship_pos`'s frame at PC wall-clock `at_ms`.
+    /// Projectiles past arrival or fired by `self_ball_id` are omitted.
     pub(crate) fn incoming_slugs(
         &self,
         ship_pos: Vec3,
@@ -289,17 +341,17 @@ impl Sightings {
     ) -> Vec<IncomingSlug> {
         let mut told = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         told.read_on();
-        told.slugs.retain(|s| s.arrives_ms + SLUG_EXPIRE_GRACE_MS >= at_ms);
+        told.slugs.retain(|s| s.arrives_pc_ms + SLUG_EXPIRE_GRACE_MS >= at_ms);
         let mut out = Vec::new();
         for slug in &told.slugs {
             if self_ball_id.is_some_and(|me| me == slug.shooter) {
                 continue;
             }
-            let left_s = (slug.arrives_ms - at_ms) / 1_000.0;
+            let left_s = (slug.arrives_pc_ms - at_ms) / 1_000.0;
             if !left_s.is_finite() || left_s <= 0.0 {
                 continue;
             }
-            let elapsed_s = ((at_ms - slug.fired_ms) / 1_000.0).max(0.0);
+            let elapsed_s = ((at_ms - slug.fired_pc_ms) / 1_000.0).max(0.0);
             let slug_pos = add(slug.start, scale(slug.velocity, elapsed_s));
             out.push(IncomingSlug {
                 to_slug: sub(slug_pos, ship_pos),
@@ -520,5 +572,53 @@ mod tests {
         assert_eq!(mid.len(), 1);
         let expired = sightings.incoming_slugs([50_000.0, 0.0, 0.0], t0 + 5_600.0, Some(OURS));
         assert!(expired.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incoming_slugs_keep_multi_gun_salvos_handle_clock_skew_and_prune_slug_ended() {
+        let observer = Observer::new("salvo_skew");
+        let sightings = Sightings::of(std::slice::from_ref(&observer.0)).unwrap();
+        let pc_t0 = now_ms() as f64;
+        // Server clock is 2,000 ms behind PC clock.
+        let srv_t0 = pc_t0 - 2_000.0;
+
+        // Two guns fired in the exact same tick (different muzzle start / velocity) from the same shooter,
+        // plus one exact duplicate from a second observer.
+        observer.tells(&format!(
+            r#"{{"at_ms": {pc_t0}, "ship": "{SHIP}", "shot": {{"fired_ms": {srv_t0}, "arrives_ms": {}, "from": [0.0, 0.0, 0.0], "to": [40000.0, 0.0, 0.0], "tolerance_m": 86.5}}}}"#,
+            srv_t0 + 4_000.0
+        ));
+        observer.tells(&format!(
+            r#"{{"at_ms": {pc_t0}, "ship": "{SHIP}", "shot": {{"fired_ms": {srv_t0}, "arrives_ms": {}, "from": [0.0, 20.0, 0.0], "to": [40000.0, 40.0, 0.0], "tolerance_m": 86.5}}}}"#,
+            srv_t0 + 4_000.0
+        ));
+        observer.tells(&format!(
+            r#"{{"at_ms": {pc_t0}, "ship": "{SHIP}", "shot": {{"fired_ms": {srv_t0}, "arrives_ms": {}, "from": [0.0, 0.0, 0.0], "to": [40000.0, 0.0, 0.0], "tolerance_m": 86.5}}}}"#,
+            srv_t0 + 4_000.0
+        ));
+
+        // Flat effect-log line using ts_ms + sim_ms + module + name="slug_fired" (100 ms after server launch).
+        observer.tells(&format!(
+            r#"{{"ts_ms": {}, "sim_ms": {}, "name": "slug_fired", "ship": "{SHIP}", "ours": false, "module": "9001", "fired_ms": {srv_t0}, "arrives_ms": {}, "start": [0.0, 100.0, 0.0], "velocity": [10000.0, 0.0, 0.0], "tolerance_m": 86.5}}"#,
+            pc_t0 + 100.0,
+            srv_t0 + 100.0,
+            srv_t0 + 4_000.0
+        ));
+
+        // 1 s later on PC clock: all 3 distinct slugs are active (duplicate dropped), with ~3 s left despite 2 s clock skew!
+        let active = sightings.incoming_slugs([40_000.0, 0.0, 0.0], pc_t0 + 1_000.0, Some(OURS));
+        assert_eq!(active.len(), 3, "multi-gun salvo + effect slug must all survive dedup: {active:?}");
+        assert!((active[0].left_s - 3.0).abs() < 0.05, "skewed sightings line must keep 3 s left: {:?}", active[0]);
+        assert!((active[2].left_s - 3.0).abs() < 0.05, "sim_ms-anchored effect line must keep 3 s left: {:?}", active[2]);
+
+        // Emit slug_ended for module 9001 -> must prune module 9001 and keep the other two.
+        observer.tells(&format!(
+            r#"{{"ts_ms": {}, "sim_ms": {}, "name": "slug_ended", "ship": "{SHIP}", "ours": false, "module": "9001", "fired_ms": {srv_t0}, "arrives_ms": {}, "start": [0.0, 100.0, 0.0], "velocity": [10000.0, 0.0, 0.0]}}"#,
+            pc_t0 + 1_100.0,
+            srv_t0 + 1_100.0,
+            srv_t0 + 4_000.0
+        ));
+        let after_end = sightings.incoming_slugs([40_000.0, 0.0, 0.0], pc_t0 + 1_200.0, Some(OURS));
+        assert_eq!(after_end.len(), 2, "slug_ended must prune resolved slug and never re-add it: {after_end:?}");
     }
 }

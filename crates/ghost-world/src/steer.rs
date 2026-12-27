@@ -173,8 +173,24 @@ impl Steer {
             return None;
         }
         let tau_s = self.ship.tau_s;
-        let coast = |t: f64| if tau_s > 1e-6 { tau_s * (1.0 - (-t / tau_s).exp()) } else { t };
-        let mut urgent: Option<(f64, Vec3, Vec3)> = None;
+        let eval_cpa = |slug: &IncomingSlug, t: f64| {
+            let (coast_s, decay) = if tau_s > 1e-6 {
+                let e = (-t / tau_s).exp();
+                (tau_s * (1.0 - e), e)
+            } else {
+                (t, 1.0)
+            };
+            let my_pos = scale(look.velocity, coast_s);
+            let slug_pos = add(slug.to_slug, scale(slug.velocity, t));
+            let r = sub(my_pos, slug_pos);
+            let v_me = scale(look.velocity, decay);
+            let dr = sub(v_me, slug.velocity);
+            let ddr = if tau_s > 1e-6 { scale(v_me, -1.0 / tau_s) } else { [0.0; 3] };
+            let f = dot(r, dr);
+            let df = dot(dr, dr) + dot(r, ddr);
+            (r, f, df)
+        };
+        let mut urgent: Option<(f64, Vec3, Vec3, f64)> = None;
         for slug in look.incoming {
             if !slug.left_s.is_finite() || slug.left_s <= 0.0 {
                 continue;
@@ -187,36 +203,59 @@ impl Steer {
                 continue;
             }
             let along = scale(slug.velocity, 1.0 / speed);
-            let mut t_cpa = -dot(slug.to_slug, along) / speed;
-            if !t_cpa.is_finite() || t_cpa <= 0.0 {
+            let (_, f0, _) = eval_cpa(slug, 0.0);
+            if !f0.is_finite() || f0 >= 0.0 {
+                // Distance is already non-decreasing at t = 0 (slug receding / passed).
                 continue;
             }
-            // Refine t_cpa against our drag-adjusted coasting position so ships moving along the
-            // slug axis still compute exact closest approach.
-            for _ in 0..2 {
-                let my_pos = scale(look.velocity, coast(t_cpa.clamp(0.0, slug.left_s)));
-                t_cpa = dot(sub(my_pos, slug.to_slug), along) / speed;
-            }
-            if !t_cpa.is_finite() || t_cpa <= 0.0 || t_cpa > slug.left_s {
+            let (r_end, f_end, _) = eval_cpa(slug, slug.left_s);
+            let (t_cpa, miss_vec) = if !f_end.is_finite() {
                 continue;
-            }
-            let my_at_cpa = scale(look.velocity, coast(t_cpa));
-            let slug_at_cpa = add(slug.to_slug, scale(slug.velocity, t_cpa));
-            let miss_vec = sub(my_at_cpa, slug_at_cpa);
+            } else if f_end <= 0.0 {
+                // Still closing at arrival time: check endpoint separation directly.
+                (slug.left_s, r_end)
+            } else {
+                // Root bracketed in (0, slug.left_s): solve dot(r(t), r'(t)) = 0 with safeguarded Newton.
+                let (mut lo, mut hi) = (0.0_f64, slug.left_s);
+                let v_rel0 = sub(look.velocity, slug.velocity);
+                let mut t = (dot(slug.to_slug, v_rel0) / dot(v_rel0, v_rel0).max(1.0)).clamp(lo, hi);
+                for _ in 0..8 {
+                    let (_, f, df) = eval_cpa(slug, t);
+                    if f < 0.0 {
+                        lo = t;
+                    } else {
+                        hi = t;
+                    }
+                    if f.abs() < 1e-6 || (hi - lo) < 1e-6 {
+                        break;
+                    }
+                    let next = if df.is_finite() && df > 1e-6 { t - f / df } else { 0.5 * (lo + hi) };
+                    t = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+                }
+                (t, eval_cpa(slug, t).0)
+            };
             let miss_m = norm(miss_vec);
             let tol_m = if slug.tolerance_m.is_finite() && slug.tolerance_m > 0.0 { slug.tolerance_m } else { 0.0 };
-            if miss_m <= tol_m + SLUG_EVADE_MARGIN_M && urgent.is_none_or(|(best_t, _, _)| t_cpa < best_t) {
-                urgent = Some((t_cpa, along, miss_vec));
+            if miss_m <= tol_m + SLUG_EVADE_MARGIN_M && urgent.is_none_or(|(best_t, _, _, _)| t_cpa < best_t) {
+                urgent = Some((t_cpa, along, miss_vec, tol_m));
             }
         }
-        let (_, along, miss_vec) = urgent?;
+        let (_, along, miss_vec, tol_m) = urgent?;
         let perp_of = |v: Vec3| sub(v, scale(along, dot(v, along)));
         let miss_perp = perp_of(miss_vec);
         let nose_perp = perp_of(look.nose);
-        let evade_dir = if norm(miss_perp) > SLUG_EVADE_OFFSET_M {
+        let nose_dir = normalize(nose_perp);
+        // If already Leap-aligned perpendicular to the slug and still within the hit radius, keep the
+        // ready perpendicular nose instead of flipping 180 deg and stalling the Leap.
+        let evade_dir = if let Some(nd) = nose_dir
+            && dot(look.nose, nd) > SLUG_EVADE_NOSE_COS
+            && norm(miss_perp) < tol_m
+        {
+            Some(nd)
+        } else if norm(miss_perp) > SLUG_EVADE_OFFSET_M {
             normalize(miss_perp)
         } else if norm(nose_perp) > 0.05 {
-            normalize(nose_perp)
+            nose_dir
         } else {
             normalize(perp_of(look.side))
                 .or_else(|| normalize(cross(along, [0.0, 0.0, 1.0])))
@@ -284,8 +323,10 @@ impl Steer {
             let engines = leap || !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends);
             return SteerOrder { heading: Some(heading), turns: [0.0; 3], leap, engines, strafe: [0.0; 3], goes_at: false, evading: false };
         }
+        let jumps = may_leap && order.dodge.is_some_and(|dodge| matches!(dodge.how, How::Jump(_)));
         if !wants.leap
-            && !matches!(order.go, Go::Leave | Go::Cast(_))
+            && !jumps
+            && !matches!(order.go, Go::Leave | Go::Cast(_) | Go::Hold)
             && let Some((space_dir, strength)) = friend_spacing_tangent(look.to_target, look.friends, look.side, self.dodges.way)
         {
             if !wants.engines {
@@ -299,7 +340,6 @@ impl Steer {
         }
         let blocked_leap = leap_blocked(self.ship, look.velocity, look.nose, leap_hold, look.friends);
         let leap = wants.leap && !blocked_leap && wants.heading.is_some_and(|heading| dot(heading, look.nose) > within.cos());
-        let jumps = may_leap && order.dodge.is_some_and(|dodge| matches!(dodge.how, How::Jump(_)));
         let want_engines = wants.engines || jumps || leap;
         let engines = leap || (want_engines && !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends));
         SteerOrder { leap, engines, ..wants }
@@ -863,13 +903,58 @@ pub(crate) mod tests {
         let already_clearing = SteerLook { velocity: [0.0, 500.0, 0.0], ..turned };
         assert!(!steer.order(1.0, &ord, &already_clearing).evading);
 
-        // 6. Ship moving straight away along the slug line (-X at 2 km/s) still detects CPA threat.
-        let running_away = SteerLook {
-            velocity: [-2_000.0, 0.0, 0.0],
-            incoming: &[IncomingSlug { left_s: 4.5, ..direct }],
+        // 6. Ship moving straight away at Leap speed (-5 km/s, tau_s = 4.6) vs dead-center slug at
+        // [20 km, 0, 0] moving [-10 km/s, 0, 0] (left_s = 4.5): Newton CPA must detect the 0 m hit.
+        let leap_away = SteerLook {
+            velocity: [-5_000.0, 0.0, 0.0],
+            incoming: &[IncomingSlug {
+                to_slug: [20_000.0, 0.0, 0.0],
+                velocity: [-10_000.0, 0.0, 0.0],
+                left_s: 4.5,
+                tolerance_m: 86.5,
+            }],
             ..turned
         };
-        assert!(steer.order(1.25, &ord, &running_away).evading);
+        let leap_evade = steer.order(1.25, &ord, &leap_away);
+        assert!(leap_evade.evading && leap_evade.leap, "Leap-speed Newton CPA must catch hit: {leap_evade:?}");
+
+        // 7. Nose already Leap-ready perpendicular (+Y) with small -30 m (< tol_m = 86.5 m) lateral
+        // miss offset: must keep +Y and Leap immediately instead of flipping 180 deg to -Y.
+        let slight_offset = SteerLook {
+            nose: [0.0, 1.0, 0.0],
+            incoming: &[IncomingSlug {
+                to_slug: [30_000.0, 30.0, 0.0],
+                ..direct
+            }],
+            ..on_line
+        };
+        let keep_nose = steer.order(1.5, &ord, &slight_offset);
+        assert!(keep_nose.evading && keep_nose.leap, "must Leap immediately without 180-deg flip: {keep_nose:?}");
+        assert!(keep_nose.heading.unwrap()[1] > 0.99, "{keep_nose:?}");
+    }
+
+    #[test]
+    fn angular_spacing_preserves_jump_heading_between_beats_and_leaves_hold_stationary() {
+        let mut steer_alone = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 7);
+        let mut steer_friend = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 7);
+        let jump_ord = order("keep 10 km, jump 0.25 s every 1 s");
+        // Antipodal friend at 15 km inside 45 km slug reach.
+        let opp = Friend { to_friend: [15_000.0, 0.0, 0.0], velocity: [0.0; 3] };
+        let look_alone = SteerLook { to_target: [10_000.0, 0.0, 0.0], nose: [0.0, 1.0, 0.0], charge_mj: 20.0, ..LOOK };
+        let look_opp = SteerLook { friends: &[opp], ..look_alone };
+        // Between jump beats (e.g. step 2 = 0.5 s), How::Jump must keep its exact pre-aimed aside heading.
+        for step in 0..8 {
+            let t = LOOK_S * f64::from(step);
+            assert_eq!(
+                steer_alone.order(t, &jump_ord, &look_alone),
+                steer_friend.order(t, &jump_ord, &look_opp),
+                "How::Jump must not be overwritten by angular spacing at t={t}"
+            );
+        }
+        // Go::Hold stays stationary even with an antipodal friend in view.
+        let hold_ord = order("hold");
+        let hold_out = steer_friend.order(2.0, &hold_ord, &look_opp);
+        assert!(!hold_out.engines && !hold_out.leap && hold_out.heading.is_none(), "{hold_out:?}");
     }
 
     #[test]

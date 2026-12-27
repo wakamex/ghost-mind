@@ -458,7 +458,8 @@ impl Helm {
             .iter()
             .map(|&(pos, velocity)| Friend { to_friend: sub(add(pos, scale(velocity, COUNTS_AFTER_S)), then.at), velocity })
             .collect();
-        let eval_ms = now_ms() as f64 + COUNTS_AFTER_S * 1_000.0;
+        let asked_age_ms = look.asked.elapsed().as_secs_f64() * 1_000.0;
+        let eval_ms = now_ms() as f64 - asked_age_ms + COUNTS_AFTER_S * 1_000.0;
         let incoming = sightings
             .map(|s| s.incoming_slugs(then.at, eval_ms, look.ship_ball_id.as_deref()))
             .unwrap_or_default();
