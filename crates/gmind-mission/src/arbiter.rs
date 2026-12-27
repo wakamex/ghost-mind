@@ -229,6 +229,8 @@ pub struct IndustrySlot {
     pub recipe_id: Option<u64>,
     /// Whether it is a processor, which makes materials of ore and salvage, and online.
     pub is_refiner: bool,
+    /// Whether the module is online (`false` only when the game explicitly reports `"online": false`).
+    pub online: bool,
 }
 
 impl IndustrySlot {
@@ -2513,6 +2515,7 @@ pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot>
             state,
             recipe_id: m["job"]["recipe_id"].as_u64(),
             is_refiner: m["kind"] == "processor" && m["online"] == true,
+            online: m["online"] != false,
         };
         let type_key = format!("type:{}", type_name.to_ascii_lowercase());
         map.insert(type_key, slot.clone());
@@ -2996,6 +2999,7 @@ pub(crate) mod tests {
                 state: IndustryJobState::Idle,
                 recipe_id: None,
                 is_refiner: false,
+                online: true,
             },
         );
         let snap = crate::safety::snapshot_from_values(

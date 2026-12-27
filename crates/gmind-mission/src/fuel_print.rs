@@ -62,7 +62,7 @@ pub(crate) fn cargo_material_set(cargo: &Value) -> Vec<String> {
 }
 
 /// Whether any active mission `CraftOrder` currently has a running/ready batch on `slot`.
-fn mission_owns_slot(state: &ArbiterState, slots: &HashMap<String, IndustrySlot>, slot: &IndustrySlot) -> bool {
+pub(crate) fn mission_owns_slot(state: &ArbiterState, slots: &HashMap<String, IndustrySlot>, slot: &IndustrySlot) -> bool {
     state.goals.iter().any(|goal| {
         goal.steps().iter().skip(goal.steps_done()).any(|step| {
             matches!(

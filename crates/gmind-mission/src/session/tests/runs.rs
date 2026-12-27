@@ -822,7 +822,7 @@ async fn keep_ready_kg_prints_oxidiser_and_fuel_up_to_target_and_tops_up_missing
         let mut p = game.printer.borrow_mut();
         p.job_s = Some(5.0);
         p.is_for_emergencies = true;
-        p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 0.0, organics_kg: 1000.0, water_kg: 1200.0 });
+        p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 0.0, organics_kg: 1000.0, water_kg: 1200.0, ..FuelStock::default() });
     }
     let (_, _) = Box::pin(watch_session(&mut game, &dir, 260, Some(overlay))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -851,7 +851,7 @@ async fn keep_ready_kg_lets_mission_craft_go_first_and_preserves_its_inputs() {
         p.job_s = Some(5.0);
         p.is_for_emergencies = true;
         // 400 kg Organics aboard: mission needs 3 * 100 = 300 kg, leaving only 100 kg (1 run of r300) for stock.
-        p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 45.0, organics_kg: 400.0, water_kg: 0.0 });
+        p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 45.0, organics_kg: 400.0, water_kg: 0.0, ..FuelStock::default() });
     }
     game.mock.set_default(
         "list_recipes",
@@ -891,7 +891,7 @@ async fn keep_ready_kg_prints_fuel_beside_a_waiting_cast_step() {
             let mut p = game.printer.borrow_mut();
             p.job_s = Some(5.0);
             p.is_for_emergencies = true;
-            p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 45.0, organics_kg: 500.0, water_kg: 0.0 });
+            p.stock = Some(FuelStock { dfuel_kg: 0.0, oxidiser: 45.0, organics_kg: 500.0, water_kg: 0.0, ..FuelStock::default() });
         }
         let cast = json!([{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]).to_string();
         put_all_on_stack(&dir, &[("trip", cast)]);
@@ -905,4 +905,151 @@ async fn keep_ready_kg_prints_fuel_beside_a_waiting_cast_step() {
             assert!(p.started.is_empty(), "{tag}: should not print without keep_ready_kg, {p:?}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slug_floor_prints_full_chain_on_parked_full_printer_counting_loaded_plus_spare() {
+    // 1. Offline Railgun holds 8 loaded slugs + 16 spare in hold (= 24 < floor 50) with a full Printer and
+    //    full raw feedstocks: daemon prints r73 -> r71 -> r57 -> r69 -> r72 -> r287 while parked until >= 50.
+    let (dir, (mut game, _)) = (temp_dir("slug_floor_full_chain"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "[slugs]\nmin_slugs = 50\n").unwrap();
+    game.fuel_kg = 1_500.0;
+    game.fit_railgun("fire_weapon");
+    game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+    game.gun.as_mut().unwrap().loaded = 8;
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = false;
+        p.stock = Some(FuelStock {
+            railgun_slugs: 16.0,
+            nickel_iron_kg: 42_000.0,
+            silica_kg: 2_000.0,
+            organics_kg: 4_000.0,
+            water_kg: 15_000.0,
+            ..FuelStock::default()
+        });
+    }
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 600, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let p = game.printer.borrow();
+        let stock = p.stock.as_ref().unwrap();
+        assert_eq!(p.recipes, vec![73, 73, 73, 71, 57, 69, 72, 287], "recipes={:?}, runs={:?}", p.recipes, p.runs);
+        assert_eq!(p.runs, vec![5, 5, 1, 14, 1, 7, 27, 1], "runs={:?}", p.runs);
+        assert_eq!(stock.railgun_slugs, 66.0, "16 spare + 50 printed = 66 spare (+ 8 loaded = 74 total)");
+    }
+    let low = named(&log, "slugs_low");
+    assert_eq!(low.len(), 1, "slugs_low must notify once without spamming: {low:?}");
+    assert_eq!(low[0]["loaded_slugs"], json!(8));
+    assert_eq!(low[0]["spare_slugs"], json!(16));
+    assert_eq!(low[0]["total_slugs"], json!(24));
+    assert_eq!(low[0]["can_print"], json!(true));
+
+    // 2. When loaded (20) + spare (30) == 50 >= floor 50, neither slugs_low nor any print runs.
+    let (dir, (mut game, _)) = (temp_dir("slug_floor_met"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "[slugs]\nmin_slugs = 50\n").unwrap();
+    game.fuel_kg = 1_500.0;
+    game.fit_railgun("fire_weapon");
+    game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+    game.gun.as_mut().unwrap().loaded = 20;
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = false;
+        p.stock = Some(FuelStock { railgun_slugs: 30.0, ..FuelStock::default() });
+    }
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(game.printer.borrow().started.is_empty(), "must not print when loaded + spare >= floor");
+    assert!(named(&log, "slugs_low").is_empty(), "must not emit slugs_low when at floor");
+}
+
+#[tokio::test(start_paused = true)]
+async fn slug_floor_reports_cannot_print_on_emergency_printer_missing_inputs_and_waits_until_parked() {
+    // 1. Emergency Printer only: emits slugs_low once explaining full Printer is required, starts 0 jobs.
+    let (dir, (mut game, _)) = (temp_dir("slug_floor_emergency_only"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "[slugs]\nmin_slugs = 50\n").unwrap();
+    game.fuel_kg = 1_500.0;
+    game.fit_railgun("fire_weapon");
+    game.gun.as_mut().unwrap().loaded = 8;
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = true;
+        p.stock = Some(FuelStock {
+            railgun_slugs: 16.0,
+            nickel_iron_kg: 42_000.0,
+            silica_kg: 2_000.0,
+            organics_kg: 4_000.0,
+            water_kg: 15_000.0,
+            ..FuelStock::default()
+        });
+    }
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(game.printer.borrow().started.is_empty(), "must never touch Emergency Printer for slugs");
+    let low = named(&log, "slugs_low");
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert_eq!(low[0]["can_print"], json!(false));
+    assert_eq!(low[0]["state"], json!("no_full_printer"));
+    assert!(low[0]["reason"].as_str().unwrap().contains("only Emergency Printer fitted"), "{low:?}");
+
+    // 2. Full Printer but missing inputs for a full 50-slug batch: emits slugs_low naming missing inputs, starts 0 jobs.
+    let (dir, (mut game, _)) = (temp_dir("slug_floor_missing_inputs"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "[slugs]\nmin_slugs = 50\n").unwrap();
+    game.fuel_kg = 1_500.0;
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = false;
+        p.stock = Some(FuelStock {
+            railgun_slugs: 10.0,
+            nickel_iron_kg: 10_000.0,
+            silica_kg: 2_000.0,
+            organics_kg: 4_000.0,
+            water_kg: 15_000.0,
+            ..FuelStock::default()
+        });
+    }
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(game.printer.borrow().started.is_empty(), "must not burn partial raws when full batch is short");
+    let low = named(&log, "slugs_low");
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert_eq!(low[0]["can_print"], json!(false));
+    assert_eq!(low[0]["state"], json!("missing_inputs"));
+    assert!(!low[0]["missing"].as_array().unwrap().is_empty(), "{low:?}");
+
+    // 3. Moving ship (not parked) with full Printer and full inputs does not start slug prints while moving.
+    let (dir, (mut game, _)) = (temp_dir("slug_floor_not_parked"), game_at_rest());
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "[slugs]\nmin_slugs = 50\n").unwrap();
+    game.fuel_kg = 1_500.0;
+    game.velocity = [200.0, 0.0, 0.0];
+    let keep_moving: crate::exec::leap_game::Change = |g| g.velocity = [200.0, 0.0, 0.0];
+    game.later = (1..40).map(|s| (f64::from(s), keep_moving)).collect();
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(5.0);
+        p.is_for_emergencies = false;
+        p.stock = Some(FuelStock {
+            railgun_slugs: 10.0,
+            nickel_iron_kg: 42_000.0,
+            silica_kg: 2_000.0,
+            organics_kg: 4_000.0,
+            water_kg: 15_000.0,
+            ..FuelStock::default()
+        });
+    }
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(game.printer.borrow().started.is_empty(), "moving ship must wait until parked to start slug prints");
+    let low = named(&log, "slugs_low");
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert_eq!(low[0]["state"], json!("not_parked"));
 }

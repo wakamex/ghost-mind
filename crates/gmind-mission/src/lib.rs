@@ -15,6 +15,7 @@ pub mod exec;
 mod friends;
 pub mod fuel;
 mod fuel_print;
+pub mod slug_print;
 pub mod group_fire;
 pub mod guard;
 pub mod lint;
@@ -84,6 +85,11 @@ pub use fuel::{
     HOME_ARRIVAL_RADIUS_M, OXIDISER_ELECTROLYSIS_KG_PER_RUN, OXIDISER_MAX_RUNS_PER_JOB,
     OXIDISER_OUTPUT_UNITS_PER_RUN, PREEMPTIVE_PRINT_TRIGGER_FACTOR, PreemptivePrintAction,
     RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID, check_bingo_fuel_for_cast, compute_fuel_headroom,
+};
+pub use slug_print::{
+    RAILGUN_SLUG_NAME, RAILGUN_SLUG_TYPE_ID, RECIPE_PROJECTILE_ID, RECIPE_PROPELLANT_GRAIN_ID,
+    RECIPE_RAILGUN_SLUG_ID, RECIPE_ROUND_CHARGE_SLUG_ID, RECIPE_STRUCTURAL_PLATE_ID,
+    SLUGS_PER_R287_RUN, SlugCount, SlugPolicy, count_slugs_aboard,
 };
 pub use ghost_world;
 pub use guard::{

@@ -11,6 +11,7 @@ use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use crate::shields::ShieldFeed;
+use crate::slug_print::SlugPolicy;
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::point_to_segment_distance;
 use serde::{Deserialize, Serialize};
@@ -231,6 +232,9 @@ pub struct LocalOverlay {
     /// Optional bingo-fuel, home-return, and pre-emptive D-Fuel/Oxidiser printing policy (`[fuel]`).
     #[serde(default, skip_serializing_if = "is_default_fuel_policy")]
     pub fuel: FuelPolicy,
+    /// Optional Railgun Slug floor and automatic parked printing policy (`[slugs]`).
+    #[serde(default, skip_serializing_if = "is_default_slug_policy")]
+    pub slugs: SlugPolicy,
     /// How much of which goods stays aboard when the ship throws some out to make room (`[keep]`).
     #[serde(default, skip_serializing_if = "Keep::is_empty")]
     pub keep: Keep,
@@ -292,6 +296,10 @@ fn is_false(value: &bool) -> bool {
 
 fn is_default_fuel_policy(p: &FuelPolicy) -> bool {
     *p == FuelPolicy::default()
+}
+
+fn is_default_slug_policy(p: &SlugPolicy) -> bool {
+    *p == SlugPolicy::default()
 }
 
 /// Which of these zones a place lies in, in words. `None` when it is in none.
@@ -721,6 +729,12 @@ pub fn starter_overlay_toml() -> &'static str {
      # [fuel]\n\
      # reserve_kg = 2000.0\n\
      # keep_ready_kg = 3000.0\n\
+     \n\
+     # Railgun Slug floor (loaded plus spare). Below `min_slugs`, the daemon emits `slugs_low` and, while\n\
+     # parked with an online full Printer and full-batch inputs aboard, prints more automatically.\n\
+     # [slugs]\n\
+     # min_slugs = 50\n\
+     # keep = [\"Platinoids\", \"Tetrataenite\"]\n\
      \n\
      # [[pilot_profiles]]\n\
      # name = \"Example Pilot\"\n\

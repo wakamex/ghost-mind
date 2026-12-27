@@ -61,7 +61,7 @@ const COMBUSTIBLE_TYPES: &[(u64, &str)] = &[(96697, "Organics"), (96709, "Light 
 /// Materials every stack of which qualifies as `r73` Oxidiser input (`type_id`, `type_name`).
 /// Salts are left out: the game accepts some stacks and refuses others depending on the ore they
 /// were refined from, which `list_cargo` does not show.
-const ELECTROLYSIS_TYPES: &[(u64, &str)] = &[
+pub(crate) const ELECTROLYSIS_TYPES: &[(u64, &str)] = &[
     (96701, "Carbon Dioxide"),
     (96717, "Water"),
     (97997, "Magnetite"),

@@ -226,13 +226,20 @@ const JOB_TOLD_S: f64 = 0.3;
 /// How many stacks the game's server merges a second.
 pub(crate) const MERGES_PER_S: f64 = 20.0;
 
-/// Fuel inputs and output tracked in the simulated hold for multi-job Emergency Printer tests.
+/// Fuel and slug-chain inputs/outputs tracked in the simulated hold for multi-job Printer tests.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct FuelStock {
     pub dfuel_kg: f64,
     pub oxidiser: f64,
     pub organics_kg: f64,
     pub water_kg: f64,
+    pub nickel_iron_kg: f64,
+    pub silica_kg: f64,
+    pub propellant_grain: f64,
+    pub round_charge_kg: f64,
+    pub plates: f64,
+    pub projectiles: f64,
+    pub railgun_slugs: f64,
 }
 
 /// The printer of a ship, and the jobs it was given.
@@ -312,6 +319,43 @@ impl Printer {
                             return refused("NotEnoughMaterial");
                         }
                         stock.water_kg = (stock.water_kg - need_water).max(0.0);
+                    } else if recipe_id == crate::slug_print::RECIPE_PROPELLANT_GRAIN_ID {
+                        let (need_org, need_ox) = (r * 257.0, r * 77.0);
+                        if stock.organics_kg + 1e-6 < need_org || stock.oxidiser + 1e-6 < need_ox {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.organics_kg = (stock.organics_kg - need_org).max(0.0);
+                        stock.oxidiser = (stock.oxidiser - need_ox).max(0.0);
+                    } else if recipe_id == crate::slug_print::RECIPE_ROUND_CHARGE_SLUG_ID {
+                        let need_pg = r * 133.0;
+                        if stock.propellant_grain + 1e-6 < need_pg {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.propellant_grain = (stock.propellant_grain - need_pg).max(0.0);
+                    } else if recipe_id == crate::slug_print::RECIPE_STRUCTURAL_PLATE_ID {
+                        let (need_fe, need_si) = (r * 1_367.0, r * 151.0);
+                        if stock.nickel_iron_kg + 1e-6 < need_fe || stock.silica_kg + 1e-6 < need_si {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.nickel_iron_kg = (stock.nickel_iron_kg - need_fe).max(0.0);
+                        stock.silica_kg = (stock.silica_kg - need_si).max(0.0);
+                    } else if recipe_id == crate::slug_print::RECIPE_PROJECTILE_ID {
+                        let need_fe = r * 1_053.0;
+                        if stock.nickel_iron_kg + 1e-6 < need_fe {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.nickel_iron_kg = (stock.nickel_iron_kg - need_fe).max(0.0);
+                    } else if recipe_id == crate::slug_print::RECIPE_RAILGUN_SLUG_ID {
+                        let (need_rc, need_pl, need_pr) = (r * 11_167.0, r * 942.0, r * 53.0);
+                        if stock.round_charge_kg + 1e-6 < need_rc
+                            || stock.plates + 1e-6 < need_pl
+                            || stock.projectiles + 1e-6 < need_pr
+                        {
+                            return refused("NotEnoughMaterial");
+                        }
+                        stock.round_charge_kg = (stock.round_charge_kg - need_rc).max(0.0);
+                        stock.plates = (stock.plates - need_pl).max(0.0);
+                        stock.projectiles = (stock.projectiles - need_pr).max(0.0);
                     } else {
                         // Test mission recipe consuming 100 kg Organics per run.
                         let need_org = r * 100.0;
@@ -345,6 +389,15 @@ impl Printer {
                     && let Some(stock) = self.stock.as_mut()
                 {
                     stock.oxidiser += last_runs * OXIDISER_OUTPUT_UNITS_PER_RUN;
+                } else if let Some(stock) = self.stock.as_mut() {
+                    match recipe_id {
+                        crate::slug_print::RECIPE_PROPELLANT_GRAIN_ID => stock.propellant_grain += last_runs * 10.0,
+                        crate::slug_print::RECIPE_ROUND_CHARGE_SLUG_ID => stock.round_charge_kg += last_runs * 11_305.0,
+                        crate::slug_print::RECIPE_STRUCTURAL_PLATE_ID => stock.plates += last_runs * 150.0,
+                        crate::slug_print::RECIPE_PROJECTILE_ID => stock.projectiles += last_runs * 2.0,
+                        crate::slug_print::RECIPE_RAILGUN_SLUG_ID => stock.railgun_slugs += last_runs * 50.0,
+                        _ => {}
+                    }
                 }
                 self.collected.push(now_s);
                 if self.loses.is_some_and(|loses| loses(self.collected.len() - 1)) {
@@ -2334,6 +2387,27 @@ impl LeapGame {
                 }
                 if s.water_kg > 0.0 {
                     items.push(json!({"item_id": 5_006, "type_name": "Water", "type_id": 96717, "quantity": s.water_kg}));
+                }
+                if s.nickel_iron_kg > 0.0 {
+                    items.push(json!({"item_id": 5_007, "type_name": "Nickel-iron", "type_id": 96710, "quantity": s.nickel_iron_kg}));
+                }
+                if s.silica_kg > 0.0 {
+                    items.push(json!({"item_id": 5_008, "type_name": "Silica", "type_id": 96713, "quantity": s.silica_kg}));
+                }
+                if s.propellant_grain > 0.0 {
+                    items.push(json!({"item_id": 5_009, "type_name": "Propellant Grain", "type_id": 98217, "quantity": s.propellant_grain}));
+                }
+                if s.round_charge_kg > 0.0 {
+                    items.push(json!({"item_id": 5_010, "type_name": "Round Charge (Slug)", "type_id": 98202, "quantity": s.round_charge_kg}));
+                }
+                if s.plates > 0.0 {
+                    items.push(json!({"item_id": 5_011, "type_name": "Structural Plate", "type_id": 98214, "quantity": s.plates}));
+                }
+                if s.projectiles > 0.0 {
+                    items.push(json!({"item_id": 5_012, "type_name": "Projectile", "type_id": 98218, "quantity": s.projectiles}));
+                }
+                if s.railgun_slugs > 0.0 {
+                    items.push(json!({"item_id": 5_013, "type_name": "Railgun Slug", "type_id": 98687, "quantity": s.railgun_slugs}));
                 }
                 json!({"items": items})
             }

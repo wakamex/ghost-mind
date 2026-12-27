@@ -58,6 +58,9 @@ use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, MIN_LOADABLE_FUEL_STACK_KG, compute_fuel_headroom,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
+use crate::slug_print::{
+    SLUG_PRINT, collect_own_slug_job, count_slugs_aboard, is_own_slug_print, slug_printing,
+};
 use crate::guard::{close_armed_attacker_needs_leap_first, should_cast_out_of_heat};
 use crate::machines::{MachineWork, needs_only_a_machine};
 use crate::mission::{Requirements, mission_sha256};
@@ -301,6 +304,7 @@ struct Aboard {
     /// Cached mission craft recipes so stock fuel printing preserves their inputs.
     recipes: RecipeCache,
     fuel: FuelWatch,
+    slugs: SlugWatch,
     /// Timestamps of recent `P1:drop` jettisons (for the 5-in-5-min game rate limit).
     thrown: Vec<Instant>,
     /// When a gun was last switched for a fight that may come or for the ship's rest, and whether on, as of the last look
@@ -324,6 +328,12 @@ struct FuelWatch {
     was_below_bingo: Option<bool>,
     /// Whether it was below the reserve, and too low for the way home or a cast.
     was_low: [bool; 2],
+}
+
+/// Last reported low-slug condition so `slugs_low` notifies on entry and blocker changes without spamming.
+#[derive(Default)]
+struct SlugWatch {
+    last_status: Option<String>,
 }
 
 /// What a tick has seen, and the orders that come of it.
@@ -566,6 +576,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             let is_parking = Box::pin(self.park(&mut tick)).await;
             self.watch_fuel(&mut tick);
+            self.watch_slugs(&mut tick);
             self.watch_debris(&mut tick);
             self.watch_drop(&mut tick);
             self.watch_shell(&mut tick);
@@ -1029,8 +1040,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "when_attacked": overlay.when_attacked,
                         "shield_at_rest": overlay.shield_at_rest,
                         "shields_path": overlay.shields_path,
+                        "min_slugs": overlay.slugs.effective_min_slugs(),
                     });
                     self.options.log_decision("overlay_reloaded", what);
+                    if overlay.slugs != self.options.overlay.slugs {
+                        self.ship.slugs = SlugWatch::default();
+                    }
                     self.options.overlay = Arc::new(overlay);
                     self.apply_overlay();
                 }
@@ -1249,8 +1264,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .is_some_and(|keep_kg| headroom.as_ref().is_some_and(|fuel| fuel.print_up_to(keep_kg).is_some()));
         let own_fuel = prints_fuel && is_own_print(&self.state, &self.ship.machines);
         let wants_fuel = urgent_fuel;
-        self.look_at_machines(urgent_fuel || stock_fuel || own_fuel, snap.solar_system_id).await;
-        if (urgent_fuel || stock_fuel)
+        let slugs_below = self.daemon.is_some()
+            && self.options.overlay.slugs.effective_min_slugs().is_some_and(|floor| {
+                self.polls
+                    .cached_modules()
+                    .zip(self.polls.cached_cargo())
+                    .is_some_and(|(m, c)| count_slugs_aboard(Some(m), c).total < floor)
+            });
+        let own_slugs = self.daemon.is_some() && is_own_slug_print(&self.state, &self.ship.machines);
+        self.look_at_machines(urgent_fuel || stock_fuel || own_fuel || slugs_below || own_slugs, snap.solar_system_id)
+            .await;
+        if (urgent_fuel || stock_fuel || slugs_below)
             && !self.is_order_out()
             && let Some(cargo) = self.polls.cached_cargo()
         {
@@ -2062,7 +2086,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let refusals = &mut self.ship.refusals;
         let drop_pending = !self.state.drop_after_refine.is_empty();
         refusals.retain(|goal_id| {
-            matches!(goal_id, REFINING | FUEL_PRINT)
+            matches!(goal_id, REFINING | FUEL_PRINT | SLUG_PRINT)
                 || (goal_id == DROPPING && drop_pending)
                 || tick.orders.iter().any(|order| order.goal_id == goal_id)
         });
@@ -2080,7 +2104,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let is_watched = self.daemon.is_some() && !self.escape.active;
         let Some(fuel_kg) = tick.world.snap.fuel.filter(|_| is_watched) else { return };
         self.refuel(fuel_kg, tick);
-        if let Some(headroom) = tick.headroom.take() {
+        if let Some(headroom) = tick.headroom.clone() {
             self.log_headroom(&headroom);
             if let Some(cargo) = self.polls.cached_cargo()
                 && let Some(order) = fuel_printing(
@@ -2096,6 +2120,79 @@ impl<'a, G: GhostClient> Session<'a, G> {
             {
                 tick.orders.push(order);
             }
+        }
+    }
+
+    /// Watches the Railgun Slug floor (`[slugs].min_slugs`) outside escapes: notifies `slugs_low`
+    /// when loaded plus spare slugs drop below the floor (including when no full `Printer` is
+    /// fitted or inputs are missing) and prints more automatically while parked with an online
+    /// full `Printer`.
+    fn watch_slugs(&mut self, tick: &mut Tick) {
+        if self.daemon.is_none() || self.escape.active {
+            return;
+        }
+        let Some(min_slugs) = self.options.overlay.slugs.effective_min_slugs() else {
+            return;
+        };
+        let (Some(modules), Some(cargo)) = (self.polls.cached_modules(), self.polls.cached_cargo()) else {
+            return;
+        };
+        if self.ship.machines_tick == 0 {
+            return;
+        }
+        let count = count_slugs_aboard(Some(modules), cargo);
+        if count.total >= min_slugs {
+            self.ship.slugs.last_status = None;
+            if !tick.world.ws.docked
+                && !self.signals.is_cloaked()
+                && let Some(order) = collect_own_slug_job(&self.state, &tick.world.industry)
+            {
+                tick.orders.push(order);
+            }
+            return;
+        }
+        let system = tick.world.snap.solar_system_id;
+        let parked = self.rests(system)
+            && tick.world.snap.speed < CRAFT_PARKED_SPEED_MPS
+            && !tick.world.ws.docked
+            && !self.signals.is_cloaked();
+        let decision = slug_printing(
+            &self.state,
+            &tick.world.industry,
+            cargo,
+            count,
+            min_slugs,
+            &self.options.overlay.slugs,
+            tick.headroom.as_ref(),
+            &self.ship.recipes,
+            parked,
+        );
+        if let Some(order) = decision.order
+            && !tick.world.ws.docked
+            && !self.signals.is_cloaked()
+        {
+            tick.orders.push(order);
+        }
+        let alert_key = if decision.can_print && decision.state != "fuel_low_hold" {
+            "low_can_print"
+        } else {
+            decision.state
+        };
+        if self.ship.slugs.last_status.as_deref() != Some(alert_key) {
+            self.ship.slugs.last_status = Some(alert_key.to_owned());
+            let payload = json!({
+                "loaded_slugs": count.loaded,
+                "spare_slugs": count.spare,
+                "total_slugs": count.total,
+                "min_slugs": min_slugs,
+                "can_print": decision.can_print,
+                "state": decision.state,
+                "missing": decision.missing,
+                "reason": decision.reason,
+            });
+            self.options.log_decision("slugs_low", payload.clone());
+            self.tell_hooks("slugs_low", &payload);
+            self.options.say(&decision.reason);
         }
     }
 
@@ -2879,7 +2976,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if is_for_machine(win) {
             self.ship.machines_tick = 0;
         }
-        if matches!(win.goal_id.as_str(), REFINING | FUEL_PRINT) {
+        if matches!(win.goal_id.as_str(), REFINING | FUEL_PRINT | SLUG_PRINT) {
             self.options.log_decision("craft_refused", json!({"goal_id": win.goal_id, "error": error}));
         }
         // An aimed gun that cannot fire now will not before the escape ends.
