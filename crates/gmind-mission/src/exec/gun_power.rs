@@ -1,17 +1,19 @@
-//! Switches the guns on while a player could attack the ship, so that it can fight back as `when_attacked` in the
-//! overlay says, and off again once none could for a while. A pilot may keep a gun off for its power: a Railgun draws
-//! 2.61 MW, and the game takes a second or two from the order until it is online.
+//! Switches the guns on while a feral, a player we could fight, or a player who could attack is in view, or while a
+//! mission still has a drill to fly, and off again once none of those has been in view for [`CALM`]. A pilot may keep
+//! guns off for their power: a Railgun draws 2.61 MW, and the game takes a second or two from the order until it is
+//! online.
 //!
-//! Every gun of the kind that fights comes on, as long as it holds charges and the generator can feed it as well as
-//! everything else that is online, because a module that draws more than the generator has left trips the main breaker,
-//! and then the Leap is down too. The calm after a player switches off only the guns that were switched on here. A gun
+//! Every gun of the kind that fights comes on by `module_id`, as long as it holds charges and the generator can feed it
+//! as well as everything else that is online, because a module that draws more than the generator has left trips the
+//! main breaker, and then the Leap is down too. The calm switches off only the guns that were switched on here. A gun
 //! draws its power also while the ship rests, though, and the generator burns fuel for it, so once the daemon's ship has
-//! rested for [`REST`], every gun goes off, whoever switched it on. They come on again for a player who could attack, and
-//! for a mission that flies a drill.
+//! rested for [`REST`], every gun goes off, whoever switched it on.
 
-use crate::duel::WhenAttacked;
+use crate::daemon::now_ms;
+use crate::duel::{WhenAttacked, evaluate_duel_gate};
+use crate::raid::is_peaceful;
 use crate::runner::RunOptions;
-use crate::safety::SafetySnapshot;
+use crate::safety::{NearbyShipSummary, SafetySnapshot};
 use ghost_world::wire::weapons;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -96,12 +98,12 @@ pub(crate) struct Duty {
 
 /// What a look at the guns is for.
 enum Plan {
-    /// The guns that were switched on here, once no player could attack for [`CALM`] and no mission flies a drill.
+    /// The guns that were switched on here, once no feral, fightable/threatening player, or drill has been active for [`CALM`].
     Calm(Vec<Value>),
     /// Every gun that is on, since the ship has rested for [`REST`].
     Rest,
-    /// The guns of the kind that fights, for a player who could attack or else for a drill.
-    On(Option<(String, f64)>),
+    /// The guns of the kind that fights, with the reason they are needed now.
+    On(String),
 }
 
 fn is_skipped(snap: &SafetySnapshot, ball_id: &str, skip_pilot: Option<u64>) -> bool {
@@ -137,11 +139,91 @@ fn threat(snap: &SafetySnapshot, skip_pilot: Option<u64>) -> Option<(&str, f64)>
     aggressor.or_else(comes)
 }
 
-/// The switch that the guns need now: on while a player could attack the ship and the overlay says to fight back, or the
-/// daemon's mission flies a drill, as far as they are loaded and the generator can feed them; off once neither has been
-/// so for [`CALM`], if switched on here; and for the daemon's ship, by its `duty`, every gun off once it has rested for
-/// [`REST`] with nobody who could attack. `None` when they need none, or cannot be switched on. It looks at the guns, or
-/// switches them off, once every [`RECHECK`] at most, except that switching them on after a calm or rest check runs at once.
+/// The nearest non-peaceful feral (NPC ship) in view, without waiting for a lock or a shot.
+fn feral(snap: &SafetySnapshot) -> Option<(&NearbyShipSummary, String)> {
+    let npc = snap
+        .npcs
+        .iter()
+        .chain(snap.aggressors.iter().filter(|ship| ship.npc))
+        .find(|ship| !is_peaceful(ship))?;
+    let label = if !npc.type_name.trim().is_empty() { npc.type_name.as_str() } else { npc.label() };
+    Some((npc, format!("\"{label}\" {:.1} km away is in view", npc.distance_m / 1_000.0)))
+}
+
+/// The nearest non-friend player in view whom the ship could fight (by `when_attacked` or a passing duel-policy
+/// opening/defend gate), excluding spar partners, `skip_pilot`, `never_attack`, `avoid_pilots`, and ships we leave on
+/// sight.
+fn fightable_player(snap: &SafetySnapshot, options: &RunOptions, skip_pilot: Option<u64>) -> Option<String> {
+    let rule = options.overlay.when_attacked;
+    let policy = options.limits.duel_policy.as_deref();
+    let never_attack = options.overlay.never_attack.as_deref().unwrap_or(&[]);
+    let now = now_ms();
+    let hull_frac = if snap.hull_hp > 0.0 {
+        ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    for ship in &snap.all_players {
+        if ship.friend
+            || ship.empty_hull
+            || options.limits.is_partner(ship)
+            || is_skipped(snap, &ship.ball_id, skip_pilot)
+        {
+            continue;
+        }
+        if ship.pilot_id.is_some_and(|id| never_attack.contains(&id)) {
+            continue;
+        }
+        if !ship.name.is_empty()
+            && options
+                .limits
+                .avoid_pilots
+                .iter()
+                .any(|avoid| avoid.eq_ignore_ascii_case(&ship.name))
+        {
+            continue;
+        }
+        if snap.stronger.iter().any(|s| s.ball_id == ship.ball_id) {
+            continue;
+        }
+        let can_attack = policy.is_some_and(|pol| {
+            pol.attack(now, &ship.ship_name, &ship.name, ship.distance_m)
+                .is_ok_and(|(opening, _)| hull_frac > opening.retreat_hp_frac)
+        });
+        let can_fight = match rule {
+            WhenAttacked::Fight => true,
+            WhenAttacked::Defend => {
+                can_attack
+                    || policy.is_some_and(|pol| {
+                        evaluate_duel_gate(
+                            Some(pol),
+                            WhenAttacked::Defend,
+                            now,
+                            Some(&ship.name),
+                            None,
+                            &[],
+                            ship.distance_m,
+                            hull_frac,
+                        )
+                        .action
+                        .is_fight()
+                    })
+            }
+            WhenAttacked::Leave => can_attack,
+        };
+        if can_fight {
+            return Some(format!("\"{}\" {:.1} km away is a player we could fight", ship.label(), ship.distance_m / 1_000.0));
+        }
+    }
+    None
+}
+
+/// The switch that the guns need now: on while a feral, a player we could fight, or a player who could attack is in
+/// view, or the daemon's mission flies a drill, as far as they are loaded and the generator can feed them; off once
+/// none of those has been present for [`CALM`], if switched on here; and for the daemon's ship, by its `duty`, every
+/// gun off once it has rested for [`REST`] with none in view. `None` when they need none, or cannot be switched on.
+/// It looks at the guns, or switches them off, once every [`RECHECK`] at most, except that switching them on after a
+/// calm or rest check runs at once.
 pub(crate) async fn gun_switch(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
@@ -151,23 +233,33 @@ pub(crate) async fn gun_switch(
     let now = Instant::now();
     let duty = duty.unwrap_or_default();
     let seen_threat = threat(snap, duty.skip_pilot);
-    let who = seen_threat.filter(|_| !duty.no_gun_on && options.overlay.when_attacked != WhenAttacked::Leave);
+    let who = seen_threat
+        .filter(|_| !duty.no_gun_on && options.overlay.when_attacked != WhenAttacked::Leave)
+        .map(|(name, distance_m)| format!("\"{name}\" {:.1} km away could attack the ship", distance_m / 1_000.0));
+    let seen_fightable = (!duty.no_gun_on).then(|| fightable_player(snap, options, duty.skip_pilot)).flatten();
+    let seen_feral = (!duty.no_gun_on).then(|| feral(snap).map(|(_, why)| why)).flatten();
     let drills = duty.drills && !duty.no_gun_on;
+    let arm_for = who.or(seen_fightable).or(seen_feral);
     let plan = {
         let mut state = options.gun_power.state();
-        if who.is_some() {
+        if arm_for.is_some() {
             state.threat = Some(now);
         }
-        if !duty.rests || drills || seen_threat.is_some() {
+        if !duty.rests || drills || seen_threat.is_some() || arm_for.is_some() {
             state.rests_since = None;
         }
         let rests_since = *state.rests_since.get_or_insert(now);
         let is_calm = state.threat.is_none_or(|at| now - at >= CALM);
-        let plan = if who.is_some() || drills {
+        let plan = if let Some(why) = arm_for {
             if state.checked.is_some_and(|(at, was_on)| was_on && now - at < RECHECK) {
                 return None;
             }
-            Plan::On(who.map(|(name, distance_m)| (name.to_owned(), distance_m)))
+            Plan::On(why)
+        } else if drills {
+            if state.checked.is_some_and(|(at, was_on)| was_on && now - at < RECHECK) {
+                return None;
+            }
+            Plan::On("a mission flies a drill".to_owned())
         } else {
             if state.checked.is_some_and(|(at, _)| now - at < RECHECK) {
                 return None;
@@ -185,9 +277,11 @@ pub(crate) async fn gun_switch(
         plan
     };
     match plan {
-        Plan::Calm(module_ids) => {
-            Some(GunSwitch { module_ids, online: false, why: "no player could attack the ship, and no mission flies a drill".into() })
-        }
+        Plan::Calm(module_ids) => Some(GunSwitch {
+            module_ids,
+            online: false,
+            why: "no feral or fightable player has been in view, and no mission flies a drill".into(),
+        }),
         Plan::Rest => {
             let modules = client.call("list_modules", json!({})).await.ok()?;
             let on = weapons(&modules).into_iter().filter(|gun| gun["online"] == true);
@@ -195,13 +289,13 @@ pub(crate) async fn gun_switch(
             let why = format!("the ship has rested for {} min with nobody who could attack it", REST.as_secs() / 60);
             (!module_ids.is_empty()).then_some(GunSwitch { module_ids, online: false, why })
         }
-        Plan::On(who) => switch_on(client, who).await,
+        Plan::On(why) => switch_on(client, why).await,
     }
 }
 
-/// Switches on the guns of the kind that reaches farthest that are off, as many as the generator can feed, for a player
-/// `who` could attack, or else for a drill.
-async fn switch_on(client: &mut impl GhostClient, who: Option<(String, f64)>) -> Option<GunSwitch> {
+/// Switches on every offline gun of the kind that reaches farthest, by `module_id`, as many as hold charges and the
+/// generator can feed without tripping the main breaker.
+async fn switch_on(client: &mut impl GhostClient, why: String) -> Option<GunSwitch> {
     let asks = [("list_modules", json!({})), ("get_vitals", json!({}))];
     let mut replies = client.call_batch(&asks).await.ok()?.into_iter();
     let (modules, vitals) = (replies.next()?.ok()?, replies.next()?.ok()?);
@@ -215,7 +309,7 @@ async fn switch_on(client: &mut impl GhostClient, who: Option<(String, f64)>) ->
     let (mut fed, mut held) = (Vec::new(), None);
     for gun in guns {
         let is_loaded = gun["charge"]["quantity"].as_f64().is_some_and(|charges| charges > 0.0);
-        let why = match (gun["power_draw"].as_f64(), vitals["power_output"].as_f64()) {
+        let held_why = match (gun["power_draw"].as_f64(), vitals["power_output"].as_f64()) {
             _ if !is_loaded => Some("it holds no charges".to_owned()),
             (Some(needs), Some(output)) if used + needs <= output => {
                 used += needs;
@@ -226,18 +320,14 @@ async fn switch_on(client: &mut impl GhostClient, who: Option<(String, f64)>) ->
             }
             _ => Some("the game does not tell what it needs and what the generator gives".to_owned()),
         };
-        match why {
+        match held_why {
             None => fed.push(gun["module_id"].clone()),
-            Some(why) => drop(held.get_or_insert((gun["module_id"].clone(), why))),
+            Some(held_why) => drop(held.get_or_insert((gun["module_id"].clone(), held_why))),
         }
     }
-    let why = match &who {
-        Some((name, distance_m)) => format!("\"{name}\" {:.1} km away could attack the ship", distance_m / 1_000.0),
-        None => "a mission flies a drill".to_owned(),
-    };
-    if let Some((module_id, held)) = held {
-        let payload = json!({"module_id": module_id, "reason": format!("{why}, but the gun stays off: {held}")});
-        client.log_change("gun_stays_off", &held, payload);
+    if let Some((module_id, held_why)) = held {
+        let payload = json!({"module_id": module_id, "reason": format!("{why}, but the gun stays off: {held_why}")});
+        client.log_change("gun_stays_off", &held_why, payload);
     }
     (!fed.is_empty()).then_some(GunSwitch { module_ids: fed, online: true, why })
 }
@@ -254,7 +344,10 @@ pub(crate) async fn power_gun(client: &mut impl GhostClient, snap: &SafetySnapsh
     }
     if !switched.is_empty() {
         options.gun_power.note(&switched, switch.online);
-        options.log_decision("gun_power", json!({"online": switch.online, "reason": switch.why, "guns": switched.len()}));
+        options.log_decision(
+            "gun_power",
+            json!({"online": switch.online, "reason": switch.why, "guns": switched.len(), "module_ids": switched}),
+        );
     }
 }
 
@@ -348,5 +441,217 @@ mod tests {
             .await
             .expect("drill right after calm switches gun on");
         assert!(on.online);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_railguns_toggle_automatically_for_feral_or_fightable_player_and_respect_powergrid() {
+        use crate::duel::{DUEL_POLICY_SCHEMA, DuelPolicy};
+        use crate::exec::gun_game::Gun;
+        use crate::exec::leap_game::{RAILGUN_ID, SECOND_RAILGUN_ID};
+        use crate::safety::SafetyLimits;
+
+        // 1. Both Railguns start off at rest. A Frail Mycena in view (no lock, no shot) switches BOTH on by module_id,
+        // even under when_attacked = Leave, and both go off again after CALM once it leaves. Peaceful Silphids stay off.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: f64::INFINITY, loaded: 20, ..Gun::default() });
+        let options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        let resting = Duty { rests: true, ..Duty::default() };
+
+        // Peaceful Silphid alone does not switch guns on.
+        game.raiders = vec![("Silphid Drone", [500_000.0, 0.0, 20_000.0], [0.0; 3])];
+        assert_eq!(apply_switch(&mut game, &options, resting).await, None);
+
+        // Frail Mycena in view (no lock or shot) brings BOTH Railguns online by module_id.
+        game.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let on = apply_switch(&mut game, &options, resting).await.expect("feral in view arms both Railguns");
+        assert!(on.online);
+        assert_eq!(on.module_ids, vec![json!(RAILGUN_ID), json!(SECOND_RAILGUN_ID)]);
+        assert!(on.why.contains("Frail Mycena"), "{}", on.why);
+
+        // Once the feral is gone and CALM elapses, both go back offline by module_id.
+        game.raiders.clear();
+        tokio::time::advance(CALM).await;
+        let off = apply_switch(&mut game, &options, resting).await.expect("calm turns both Railguns off");
+        assert!(!off.online);
+        assert_eq!(off.module_ids, vec![json!(RAILGUN_ID), json!(SECOND_RAILGUN_ID)]);
+
+        // 2. Powergrid cap: with only 3.0 MW available, only one 2.61 MW Railgun comes on so the breaker does not trip.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        game.generator_mw = 3.0;
+        game.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let partial = apply_switch(&mut game, &options, resting).await.expect("one gun fits in 3.0 MW");
+        assert!(partial.online);
+        assert_eq!(partial.module_ids, vec![json!(RAILGUN_ID)]);
+
+        // 3. A distant fightable player (60 km, outside danger/nearby_players) arms both Railguns when duel_policy has
+        // a passing opening for them, and disarms after CALM once gone.
+        game.generator_mw = 20.0;
+        game.raiders.clear();
+        tokio::time::advance(CALM).await;
+        let _ = apply_switch(&mut game, &options, resting).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let policy_json = json!({
+            "schema": DUEL_POLICY_SCHEMA,
+            "valid_until_utc": "unix:9999999999",
+            "us_hull_hp": 2100.0,
+            "gate": {"min_p10_win": 0.90, "max_p90_lose": 0.05},
+            "strategies": {"rush": ["otherwise: keep 4 km, circle"]},
+            "openings": {
+                "RivalShip": {
+                    "pilot": "TargetPilot",
+                    "opens": [{"max_range_m": 100000.0, "ways": [{"way": "rush", "kills": [0.95, 0.96], "dies": [0.01, 0.02], "retreat_hp_frac": 0.5}]}]
+                }
+            },
+            "default_unknown": {"range_policy": []},
+            "pilots": {}
+        })
+        .to_string();
+        let policy = Arc::new(DuelPolicy::from_json_str(&policy_json).unwrap());
+        let opts_fight = RunOptions {
+            limits: SafetyLimits { duel_policy: Some(policy), ..SafetyLimits::default() },
+            signals: Some(Arc::clone(&game.signals)),
+            ..RunOptions::default()
+        };
+        game.players = vec![("TargetPilot", [500_000.0, 0.0, 60_000.0], [0.0; 3])];
+        game.called.push(("TargetPilot", "RivalShip"));
+        let on_player = apply_switch(&mut game, &opts_fight, resting)
+            .await
+            .expect("fightable player at 60 km arms both Railguns");
+        assert!(on_player.online);
+        assert_eq!(on_player.module_ids, vec![json!(RAILGUN_ID), json!(SECOND_RAILGUN_ID)]);
+        assert!(on_player.why.contains("could fight"), "{}", on_player.why);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fightable_player_exclusions_defend_gate_and_duty_guards_behave_as_configured() {
+        use crate::duel::{DUEL_POLICY_SCHEMA, DuelPolicy};
+        use crate::group_fire::Stronger;
+        use crate::safety::{NearbyShipSummary, SafetyLimits};
+
+        let policy_json = json!({
+            "schema": DUEL_POLICY_SCHEMA,
+            "valid_until_utc": "unix:9999999999",
+            "us_hull_hp": 2100.0,
+            "gate": {"min_p10_win": 0.90, "max_p90_lose": 0.05},
+            "strategies": {"rush": ["otherwise: keep 4 km, circle"]},
+            "openings": {
+                "RivalShip": {
+                    "pilot": "TargetPilot",
+                    "opens": [{"max_range_m": 100000.0, "ways": [{"way": "rush", "kills": [0.95, 0.96], "dies": [0.01, 0.02], "retreat_hp_frac": 0.5}]}]
+                }
+            },
+            "default_unknown": {"range_policy": []},
+            "pilots": {
+                "DefendFoe": {
+                    "win_p10": 0.95,
+                    "lose_p90": 0.02,
+                    "retreat_hp_frac": 0.4,
+                    "range_policy": [
+                        {"max_range_m": 40000.0, "action": "hold_fire", "lose_p90": 0.02, "leave_lose_p90": 0.15},
+                        {"max_range_m": 100000.0, "action": "leave", "lose_p90": 0.50, "leave_lose_p90": 0.01}
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let policy = Arc::new(DuelPolicy::from_json_str(&policy_json).unwrap());
+
+        let mut snap_game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let empty_snap_base = crate::safety::read_safety_snapshot(&mut snap_game, &SafetyLimits::default()).await.unwrap();
+        let base_ship = NearbyShipSummary {
+            ball_id: "b1".to_owned(),
+            name: "TargetPilot".to_owned(),
+            ship_name: "RivalShip".to_owned(),
+            pilot_id: Some(777),
+            type_name: "Ship".to_owned(),
+            distance_m: 60_000.0,
+            ..NearbyShipSummary::default()
+        };
+        let base_snap = SafetySnapshot {
+            hull_hp: 2100.0,
+            hull_damage: 0.0,
+            all_players: vec![base_ship.clone()],
+            ..empty_snap_base.clone()
+        };
+        let base_opts = |rule| RunOptions {
+            overlay: Arc::new(LocalOverlay { when_attacked: rule, ..LocalOverlay::default() }),
+            limits: SafetyLimits { duel_policy: Some(Arc::clone(&policy)), ..SafetyLimits::default() },
+            ..RunOptions::default()
+        };
+
+        // 1. Baseline opening passes, but hull_frac <= retreat_hp_frac (0.5) refuses to arm.
+        assert!(fightable_player(&base_snap, &base_opts(WhenAttacked::Leave), None).is_some());
+        let damaged = SafetySnapshot { hull_damage: 1100.0, ..base_snap.clone() };
+        assert!(fightable_player(&damaged, &base_opts(WhenAttacked::Leave), None).is_none());
+
+        // 2. Exclusions: friend, empty_hull, never_attack, stronger, spar partner, avoid_pilots.
+        let mut friend_snap = base_snap.clone();
+        friend_snap.all_players[0].friend = true;
+        assert!(fightable_player(&friend_snap, &base_opts(WhenAttacked::Fight), None).is_none());
+
+        let mut empty_snap = base_snap.clone();
+        empty_snap.all_players[0].empty_hull = true;
+        assert!(fightable_player(&empty_snap, &base_opts(WhenAttacked::Fight), None).is_none());
+
+        let mut never_opts = base_opts(WhenAttacked::Fight);
+        never_opts.overlay = Arc::new(LocalOverlay {
+            when_attacked: WhenAttacked::Fight,
+            never_attack: Some(vec![777]),
+            ..LocalOverlay::default()
+        });
+        assert!(fightable_player(&base_snap, &never_opts, None).is_none());
+
+        let mut stronger_snap = base_snap.clone();
+        stronger_snap.stronger.push(Stronger {
+            ball_id: "b1".to_owned(),
+            name: "TargetPilot".to_owned(),
+            distance_m: 60_000.0,
+            loss: 0.5,
+        });
+        assert!(fightable_player(&stronger_snap, &base_opts(WhenAttacked::Fight), None).is_none());
+
+        let mut partner_opts = base_opts(WhenAttacked::Fight);
+        partner_opts.limits.spars_with = Some("b1".to_owned());
+        assert!(fightable_player(&base_snap, &partner_opts, None).is_none());
+
+        let mut avoid_opts = base_opts(WhenAttacked::Fight);
+        avoid_opts.limits.avoid_pilots = vec!["targetpilot".to_owned()];
+        assert!(fightable_player(&base_snap, &avoid_opts, None).is_none());
+
+        // 3. WhenAttacked::Defend uses evaluate_duel_gate: passes at 30 km, fails at 80 km.
+        let defend_ship = NearbyShipSummary {
+            ball_id: "b2".to_owned(),
+            name: "DefendFoe".to_owned(),
+            ship_name: "OtherShip".to_owned(),
+            pilot_id: Some(888),
+            type_name: "Ship".to_owned(),
+            distance_m: 30_000.0,
+            ..NearbyShipSummary::default()
+        };
+        let near_defend = SafetySnapshot {
+            hull_hp: 2100.0,
+            all_players: vec![defend_ship.clone()],
+            ..empty_snap_base.clone()
+        };
+        let far_defend = SafetySnapshot {
+            hull_hp: 2100.0,
+            all_players: vec![NearbyShipSummary { distance_m: 80_000.0, ..defend_ship }],
+            ..empty_snap_base
+        };
+        assert!(fightable_player(&near_defend, &base_opts(WhenAttacked::Defend), None).is_some());
+        assert!(fightable_player(&far_defend, &base_opts(WhenAttacked::Defend), None).is_none());
+
+        // 4. duty.no_gun_on and duty.skip_pilot suppress feral and fightable_player arming.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        game.raiders = vec![("Frail Mycena", [500_000.0, 0.0, 35_000.0], [0.0; 3])];
+        let opts = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
+        assert_eq!(apply_switch(&mut game, &opts, Duty { no_gun_on: true, ..Duty::default() }).await, None);
+
+        // skip_pilot skips the targeted pilot in fightable_player.
+        assert!(fightable_player(&base_snap, &base_opts(WhenAttacked::Leave), Some(777)).is_none());
     }
 }

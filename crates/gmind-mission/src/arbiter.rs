@@ -1765,12 +1765,22 @@ pub(crate) async fn execute_arbiter_command(
         ShipCommand::SetShipPower { powered } => client.call("set_ship_power", json!({"on": powered})).await,
         ShipCommand::SwitchGun { module_ids, online } => {
             // The game rejects mutating calls inside a JSON-RPC batch; send each switch individually.
-            let mut answers = Vec::with_capacity(module_ids.len());
+            // Record partial successes so session.rs notes every gun that actually switched.
+            let mut switched = Vec::with_capacity(module_ids.len());
+            let mut last_err = None;
             for id in module_ids {
                 let order = json!({"module_id": id, "online": online});
-                answers.push(client.call("set_module_online", order).await?);
+                match client.call("set_module_online", order).await {
+                    Ok(_) => switched.push(id.clone()),
+                    Err(err) => last_err = Some(err),
+                }
             }
-            Ok(Value::Array(answers))
+            if switched.is_empty()
+                && let Some(err) = last_err
+            {
+                return Err(err);
+            }
+            Ok(json!({"switched": switched}))
         }
         ShipCommand::CastAbort => client.call("cast_abort", json!({})).await,
         ShipCommand::CancelDocking => client.call("cancel_docking", json!({})).await,

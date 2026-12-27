@@ -266,7 +266,7 @@ fn after(chances: &[f64], takes: &[(f64, f64)]) -> Vec<f64> {
 
 /// Whether a ship of the game leaves ours alone as long as no laser touches one of its kind. Silphids hovered beside
 /// ships for hours, and their Guard opened fire 30 s after a laser had hit one of them.
-fn is_peaceful(ship: &NearbyShipSummary) -> bool {
+pub(crate) fn is_peaceful(ship: &NearbyShipSummary) -> bool {
     ship.type_name.starts_with("Silphid") && !ship.attacking_me && !ship.targeting_me
 }
 

@@ -2179,8 +2179,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.ship.fitted.leap_id = None;
             }
             ShipCommand::SwitchGun { module_ids, online } => {
-                self.options.gun_power.note(module_ids, *online);
-                options.log_decision("gun_power", json!({"online": online, "reason": win.reason, "guns": module_ids.len()}));
+                let switched: Vec<Value> = found["switched"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| module_ids.clone());
+                self.options.gun_power.note(&switched, *online);
+                options.log_decision(
+                    "gun_power",
+                    json!({"online": online, "reason": win.reason, "guns": switched.len(), "module_ids": switched}),
+                );
             }
             ShipCommand::UseConsumable { type_name } if type_name.eq_ignore_ascii_case("Thermal Salve") => {
                 let what = json!({"goal_id": win.goal_id, "type": type_name, "reason": win.reason});
