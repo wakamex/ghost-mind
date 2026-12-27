@@ -1,0 +1,2103 @@
+use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_finds_the_shade_of_what_it_first_saw_at_the_speed_of_a_leap() {
+    for speed_mps in [500.0, 2_000.0, 6_000.0] {
+        let mut game = LeapGame::with_small_rock();
+        (game.velocity, game.reply_gap_s) = ([0.0, 0.0, speed_mps], 0.02);
+        // It comes to rest beside the rock, whose outline the game may tell.
+        game.position = [499_000.0, 0.0, 2_000.0 - 3.7 * speed_mps];
+        game.rock_hull = game.rock_hull.filter(|_| speed_mps > 1_000.0);
+        let (_, log) = watch_game(&mut game, "seen_fast", 120, None).await;
+        assert!(game.shaded(), "{speed_mps} m/s: {:?} {:?}", game.position, game.flown_from);
+        assert_eq!(named(&log, "no_shade").len(), 0, "{speed_mps} m/s");
+        // Not for every correction of the place.
+        let orders = named(&log, "arbiter");
+        assert!(orders.len() <= 3, "{speed_mps} m/s: {orders:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_into_a_small_shade_is_not_given_up_before_the_ship_stands() {
+    for start_m in 0..8 {
+        let mut game = LeapGame::with_small_rock();
+        game.arrives_mps = 27.0;
+        game.position[2] = 10.0 * f64::from(start_m);
+        let (_, log) = watch_game(&mut game, "small_shade", 90, None).await;
+        assert!(game.shaded(), "{start_m}: {:?}", game.position);
+        assert_eq!(named(&log, "no_shade").len(), 0, "{start_m}: {:?}", game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_goes_on_to_the_next_shade_when_it_finds_no_way_to_one() {
+    let mut game = LeapGame::with_small_rock();
+    // So near the ship goes there by sublight.
+    game.rock = Some(([500_000.0, 0.0, 500.0], 60.0));
+    game.wall = |from, to| (from[2] < 250.0) != (to[2] < 250.0);
+    game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+    let (_, log) = watch_game(&mut game, "blocked_shade", 200, None).await;
+    assert_eq!(named(&log, "no_shade").len(), 1, "{:?}", game.flown_from);
+    assert!(game.shaded(), "{:?} {:?}", game.position, game.flown_from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_ends_in_the_sun_only_when_there_is_no_shade_away_from_those_it_left() {
+    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
+    // The shade of a large rock reaches far beyond those beside it.
+    for (tag, radius_m, hits) in [
+        ("no_shade_at_all", 1.0, vec![]),
+        ("hit_without_shade", 1.0, vec![(1.0, 16.0)]),
+        ("shade_beside_them", 1_000.0, vec![]),
+    ] {
+        let mut game = LeapGame::new([501_100.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.rock, game.sunny_k) = (Some(([500_000.0, 0.0, 0.0], radius_m)), 300.0);
+        game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
+        game.hits = hits;
+        let (_, log) = watch_game(&mut game, tag, 150, None).await;
+        let modes = named(&log, "mode");
+        let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
+        assert_eq!(modes, ["Rest", "Escape", "Rest"], "{tag}: {:?}", game.flown_from);
+        assert_eq!(game.shaded(), radius_m > 1.0, "{tag}: {:?}", game.position);
+        assert!(norm(sub(game.position, [503_000.0, 0.0, 0.0])) > 25_000.0, "{tag}: {:?}", game.position);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_flies_straight_to_the_shade_of_the_outline_a_body_has() {
+    // The outline is beside the centre, or too thin for a ship, which then goes to the next body.
+    for (tag, outline) in [("beside", ([0.0, 300.0, 0.0], 60.0)), ("thin", ([0.0, 30.0, 0.0], 5.0))] {
+        let mut game = LeapGame::with_small_rock();
+        game.rock_hull = Some(outline);
+        game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+        let (_, log) = watch_game(&mut game, tag, 200, None).await;
+        assert!(game.shaded(), "{tag}: {:?}", game.position);
+        assert_eq!((game.engaged.len(), named(&log, "no_shade").len()), (1, 0), "{tag}: {:?}", game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_goes_on_from_a_place_that_is_in_the_sun_after_all() {
+    // Another rock, or a place where the ship once rested in the cold.
+    let (centre, cold) = ([500_000.0, 0.0, -6_000.0], [500_148.0, 0.0, -6_000.0]);
+    for (tag, id) in [("next_rock", "rock-2"), ("last_cold_place", "hidden")] {
+        let mut game = LeapGame::with_deceptive_rock();
+        game.others = vec![(id, centre, 60.0)];
+        let dir = temp_dir(tag);
+        if id == "hidden" {
+            let mut atlas = Atlas::default();
+            let shade = json!({"point": cold, "external_k": 2.7, "verified_ms": 1});
+            let shade = serde_json::from_value(shade).unwrap();
+            atlas.system_mut(game.system_id()).record_verified_shade(shade);
+            atlas.save(&dir.join("atlas.json")).unwrap();
+        }
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+        let tried = named(&log, "no_shade");
+        assert!(game.shaded(), "{tag}: {:?} {tried:?}", game.position);
+        assert_eq!(tried.len(), 1, "{tag}: {tried:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_shade_the_ship_knows_how_hot_the_sun_outside_is_even_after_a_restart() {
+    let dir = temp_dir("sunlight");
+    let mut game = LeapGame::with_small_rock();
+    for start in ["in the sun", "in shade"] {
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        let states = named(&log, "psf_snapshot");
+        let state = &states.last().unwrap()["state"];
+        assert_eq!(state["external_k"], 2.7, "started {start}");
+        let sunlit_k = state["sunlit_external_k"].as_f64().unwrap();
+        assert!((sunlit_k - game.sun_k).abs() < 1.0, "started {start}: {sunlit_k}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shade_goal_goes_on_from_a_place_that_is_in_the_sun_after_all() {
+    for (tag, mut game, tried) in [("small", LeapGame::with_small_rock(), 0), ("next", LeapGame::with_deceptive_rock(), 1)] {
+        game.sunny_k = 200.0;
+        if tried > 0 {
+            game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
+        }
+        let (_, log) = watch_game(&mut game, tag, 200, Some(r#"[{"do": "shade"}]"#)).await;
+        assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", named(&log, "arbiter"));
+        assert!(game.shaded(), "{tag}: {:?}", game.position);
+        assert_eq!(named(&log, "no_shade").len(), tried, "{tag}: {:?}", game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_found_no_shade_casts_away_when_the_next_one_is_far() {
+    // It has more injuries than a goal may cast with.
+    for (tag, next_m, casts) in [("near", 3_000.0, 0), ("far", -200_000.0, 1)] {
+        let mut game = LeapGame::with_deceptive_rock();
+        game.fit_cast_gear();
+        game.mock.set_default("get_shell_status", json!({"shell_points": 65.0, "shell_points_cap": 100.0}));
+        game.others = vec![("rock-2", [500_000.0, 0.0, next_m], 60.0)];
+        let (_, log) = watch_game(&mut game, tag, 150, None).await;
+        assert_eq!(named(&log, "no_shade").len(), 1, "{tag}");
+        assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
+        assert!(game.shaded(), "{tag}: {:?}", game.position);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
+    // The ship leaves the shade of one rock, and is in the sun when they are out of reach.
+    let (rock, other) = ([500_000.0, 0.0, 68_000.0], [500_000.0, 0.0, 0.0]);
+    let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
+    let goal = r#"[{"do": "travel", "point": [500000.0, 100000.0, 0.0]}]"#;
+    for (tag, mission, ends) in [
+        ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
+        ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
+        // This one has flown its round before they come, and the next is not due yet.
+        ("next_round", Some(ROUNDS), (vec!["Rest", "Mission", "Rest", "Rest", "Escape", "Rest"], true)),
+    ] {
+        let mut game = LeapGame::new([501_100.0, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.rock, game.others) = (Some((rock, 1_000.0)), vec![("rock-2", other, 1_000.0)]);
+        game.sunny_k = 300.0;
+        let dir = temp_dir(tag);
+        mission.inspect(|steps| put_on_stack(&dir, steps));
+        if tag == "next_round" {
+            Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+        }
+        game.players = vec![beside("First", 0.0), beside("Second", 500.0), beside("Third", 1_000.0)];
+        // It leaves in a direction of its own each time, and the longest way back into shade takes 130 s.
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 150, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let modes = named(&log, "mode");
+        let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
+        assert_eq!((modes, game.shaded()), ends, "{tag}: {:?} {:?}", game.position, game.flown_from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_of_a_ship_that_cannot_move_ends_when_the_fight_is_over() {
+    let mut game = LeapGame::new([501_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    (game.rock, game.sunny_k) = (Some(([500_000.0, 0.0, 1_500.0], 1_000.0)), 300.0);
+    (game.cruise_mps, game.leap_mps, game.hits) = (0.0, 0.0, vec![(5.0, 16.0)]);
+    let (_, log) = watch_game(&mut game, "held", 90, None).await;
+    let modes = named(&log, "mode");
+    let modes: Vec<_> = modes.iter().map(|mode| mode["to"].as_str().unwrap()).collect();
+    assert_eq!(modes, ["Rest", "Escape", "Rest"], "{:?} {:?}", game.position, game.flown_from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_atlas_forgets_a_shade_that_is_gone() {
+    let mut game = LeapGame::with_small_rock();
+    (game.rock, game.others) = (Some(([9e8, 0.0, 0.0], 60.0)), Vec::new());
+    let dir = temp_dir("shade_gone");
+    let path = dir.join("atlas.json");
+    let mut atlas = Atlas::default();
+    for z in [2_000.0, 1e8] {
+        let shade = json!({"point": [500_000.0, 0.0, z], "external_k": 2.7, "verified_ms": 1});
+        atlas.system_mut(game.system_id()).record_verified_shade(serde_json::from_value(shade).unwrap());
+    }
+    atlas.save(&path).unwrap();
+    Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let left = &Atlas::load(&path).unwrap().systems[&game.system_id()].shades;
+    assert_eq!(left.iter().map(|shade| shade.point[2]).collect::<Vec<_>>(), [1e8]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_atlas_keeps_no_shade_that_the_ship_only_flew_through() {
+    for (speed_mps, kept) in [(0.0, 1), (400.0, 0)] {
+        let mut game = LeapGame::new([510_000.0, 0.0, -400.0], [0.0; 3], 0.0);
+        (game.rock, game.velocity) = (Some(([500_000.0, 0.0, 0.0], 1_000.0)), [0.0, 0.0, speed_mps]);
+        (game.sunny_k, game.sun_k) = (200.0, 250.0);
+        let dir = temp_dir("flown_through");
+        Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let atlas = Atlas::load(&dir.join("atlas.json")).unwrap_or_default();
+        let shades = atlas.systems.values().map(|system| system.shades.len()).sum::<usize>();
+        assert_eq!(shades, kept, "{speed_mps} m/s: {:?}", game.position);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_escape_after_a_landing_starts_the_moment_the_game_gives_the_ship_back() {
+    for hold_s in [6.13, 17.41] {
+        let (mut game, _) = game_with_far_shade();
+        (game.landed_s, game.hold_s) = (0.0, hold_s);
+        watch_game(&mut game, "escape_after_landing", 26, None).await;
+        assert_eq!(game.too_early, 1, "the escape did not begin while the game had the ship");
+        let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
+        assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
+        // The nose is 102 degrees off the line to the shade, and comes to rest on it after 3 s.
+        assert!(engaged_s - flown_s < 3.7, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_cast_that_arrives_ends_the_contact_it_answered() {
+    // Hit by raiders the game does not list, a second time while the cast charges. The last hit
+    // finds the ship long after its landing.
+    let before = [(10.0, 16.1), (20.0, 49.2)];
+    for (tag, after, casts) in [("escape_cast", None, 1), ("escape_again", Some((120.0, 30.0)), 2)] {
+        let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_cast_gear();
+        // The client lost the server during an earlier cast.
+        game.phase = Some("formation");
+        game.hits = before.into_iter().chain(after).collect();
+        let (_, log) = watch_game(&mut game, tag, 240, None).await;
+        assert!(game.time_s > 200.0, "{tag}: watched for only {:.0} s", game.time_s);
+        let landed_s = game.landed_s - after.map_or(0.0, |hit| hit.0);
+        assert!((10.0..60.0).contains(&landed_s), "{tag}: landed {landed_s:.1} s after the hit");
+        assert_eq!(game.casts.len(), casts, "{tag}: {:?}", named(&log, "arbiter"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_with_nothing_to_get_away_with_goes_on_among_strangers() {
+    let place = |z: f64| [4.0e9, 0.0, z];
+    let route = json!([{"do": "travel", "point": place(2_000.0), "gap": 100.0}]).to_string();
+    for (tag, attackers, done) in [("strangers", vec![], 1), ("robber", vec!["Robber"], 0)] {
+        let mut game = LeapGame::new(place(0.0), place(2_000.0), 0.0);
+        game.strip();
+        game.players = vec![("Robber", place(1_000.0), [0.0; 3])];
+        game.attackers = attackers;
+        let (_, log) = watch_game(&mut game, tag, 60, Some(&route)).await;
+        assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {log:#?}");
+    }
+}
+
+/// Raiders who hit the ship less often from farther away are left by Leap before the cast, unless the ship would live
+/// through that as well. The cast begins as soon as the Leap is let go of. The list of ships does not tell of their first
+/// shot who fired it.
+#[tokio::test(start_paused = true)]
+async fn a_ship_leaps_away_from_raiders_before_it_casts_when_it_would_hardly_live_through_the_cast() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let place = add(HERE, [0.0, 2_000.0, 0.0]);
+    for (tag, raiders, hull_damage, leaps) in [
+        ("few", vec![("Shambler", place, [0.0; 3]); 2], 0.0, 0),
+        ("pack", vec![("Shambler", place, [0.0; 3]); 5], 0.0, 1),
+        // These would still be likely to destroy it from where the Leap is let go of, but by then it is fastest to cast.
+        ("far_guns", vec![("Wright", place, [0.0; 3]); 4], 600.0, 1),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        (game.raiders, game.ship.hull_damage) = (raiders, hull_damage);
+        game.hits = vec![(5.0, 41.0)];
+        let (_, log) = watch_game(&mut game, tag, 90, Some(r#"[{"do": "wait", "seconds": 60}]"#)).await;
+        assert_eq!((game.engaged.len(), game.casts.len()), (leaps, 1), "{tag}: {:?}", named(&log, "arbiter"));
+        let Some((released_s, at)) = game.released.first() else { continue };
+        let (flown, from_them) = (sub(*at, HERE), sub(HERE, place));
+        let ahead = dot(flown, from_them) / norm(flown) / norm(from_them);
+        assert!(norm(flown) > 20_000.0 && ahead > 0.7, "{tag}: {:.0} m away, {ahead:.2} straight", norm(flown));
+        let cast_s = game.set_out_s - released_s;
+        assert!((0.0..8.0).contains(&cast_s), "{tag}: cast {cast_s:.1} s after the release");
+    }
+}
+
+/// Raiders do not follow a ship. Where the sun hardly heats it, a cast that charges for a few seconds is enough, but
+/// right after a landing the game does not tell yet how strong the sun is.
+#[tokio::test(start_paused = true)]
+async fn a_ship_casts_only_a_short_way_from_raiders_where_it_may_stay_in_the_light() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let raider = |game: &mut LeapGame| game.raiders = vec![("Shambler", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3])];
+    let player = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", add(HERE, [0.0, 18_000.0, 0.0]), [0.0; 3])];
+        game.later = vec![(5.0, |game| game.tell_of_hit("9 from Stranger [TAG] - Cutting Laser - Hits"))];
+    };
+    // Who hits it, the light outside, whether something is ahead of it, and how straight ahead it casts if not far away.
+    type Case<'a> = (&'a str, &'a dyn Fn(&mut LeapGame), f64, bool, Option<f64>);
+    let cases: [Case; 5] = [
+        ("raider", &raider, 100.0, false, Some(1.0)),
+        ("raider_behind_a_rock", &raider, 100.0, true, Some(0.0)),
+        ("raider_in_a_hot_sun", &raider, 480.0, false, None),
+        ("raider_after_a_landing", &raider, 295.0, false, None),
+        ("player", &player, 100.0, false, None),
+    ];
+    for (tag, comes, sun_k, is_blocked, straight) in cases {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        // The only rock is too far away for its shade.
+        game.rock = Some((add(HERE, [0.0, 0.0, 1.0e9]), 500.0));
+        (game.sun_k, game.sunny_k) = (sun_k, sun_k.min(120.0));
+        game.hits = vec![(5.0, 41.0)];
+        comes(&mut game);
+        let nose = game.nose;
+        game.snag = is_blocked.then(|| (add(HERE, scale(nose, 3_000.0)), 1_000.0));
+        let (_, log) = watch_game(&mut game, tag, 90, Some(r#"[{"do": "wait", "seconds": 60}]"#)).await;
+        let leaps = usize::from(tag == "player");
+        assert_eq!((game.casts.len(), game.engaged.len()), (1, leaps), "{tag}: {:?}", named(&log, "arbiter"));
+        let way = sub(game.casts[0], HERE);
+        let Some(straight) = straight else {
+            assert!(norm(way) > 1.0e10, "{tag}: {:.0} km", norm(way) / 1_000.0);
+            continue;
+        };
+        assert!((norm(way) - 2_500_000.0).abs() < 1.0, "{tag}: {:.0} km", norm(way) / 1_000.0);
+        assert!((dot(way, nose) / norm(way) - straight).abs() < 1e-6, "{tag}: {way:?} for {nose:?}");
+        // It stays there.
+        assert!(norm(sub(game.position, game.casts[0])) < 1.0, "{tag}: {:?}", game.flown_from);
+    }
+}
+
+/// Raiders lock a ship again some seconds after its landing and shoot from thousands of kilometers away. Neither the list
+/// of ships nor the events tell that they hit nothing from there.
+#[tokio::test(start_paused = true)]
+async fn raiders_who_shoot_end_a_mission_only_when_they_hit_or_could_kill_the_ship() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    // The list of ships names an attacker only after its first shot.
+    let first_shot: Change = |game| game.tell_of_attack("Shambler");
+    let listed: Change = |game| game.attackers = vec!["Shambler"];
+    let pack: Change = |game| game.raiders = vec![("Shambler", add(game.position, [0.0, 5_000.0, 0.0]), [0.0; 3]); 12];
+    let hit: Change = |game| {
+        game.ship.hull_damage += 26.0;
+        game.tell_of_hit("26 from Some object - Hits");
+    };
+    // The game leaves out what some ships are, and so they could be players'.
+    let (told, untold) = (None, Some("Shambler"));
+    for (tag, details, many, km, shots, leaves) in [
+        ("far_shots", told, 8, 2_567.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
+        ("near_shots", told, 1, 30.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
+        ("near_hit", told, 1, 30.0, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], Some(8.0..10.0)),
+        ("pack_shots", told, 0, 0.0, vec![(5.0, pack), (5.0, listed), (5.0, first_shot)], Some(5.0..7.0)),
+        ("pack_first_shot", told, 0, 0.0, vec![(5.0, pack), (5.0, first_shot)], Some(5.0..7.0)),
+        ("untold_far_shots", untold, 1, 178.5, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
+        ("untold_far_hit", untold, 1, 178.5, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], Some(8.0..10.0)),
+        ("untold_near_shots", untold, 1, 90.0, vec![(5.0, listed), (5.0, first_shot)], Some(5.0..7.0)),
+        ("untold_near_first_shot", untold, 1, 90.0, vec![(5.0, first_shot)], Some(5.0..7.0)),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        game.raiders = vec![("Shambler", add(HERE, [0.0, km * 1_000.0, 0.0]), [0.0; 3]); many];
+        (game.later, game.untold) = (shots, details);
+        let flight = json!([{"do": "travel", "point": add(HERE, [3_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
+        let (_, log) = watch_game(&mut game, tag, 90, Some(&flight)).await;
+        let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
+        let (errors, failed) = (named(&log, "goal_error"), named(&log, "goal_failed"));
+        let done = named(&log, "mission_done").len();
+        let Some(due_s) = leaves else {
+            assert!(left_s.is_empty() && game.casts.is_empty(), "{tag}: left at {left_s:?}");
+            assert!(errors.is_empty() && done == 1, "{tag}: {errors:?}");
+            continue;
+        };
+        assert!(left_s.len() == 1 && due_s.contains(&left_s[0]), "{tag}: left at {left_s:?}, not in {due_s:?}");
+        // From those who do not go on attacking a Leap is enough.
+        let is_gone = game.casts.len() == 1 || game.attackers.is_empty() && !game.engaged.is_empty();
+        assert!(is_gone && done == 0, "{tag}: {failed:?} {:?}", named(&log, "arbiter"));
+    }
+}
+
+/// Until the next look the game's word of its first shot is all that gmind knows of a ship that has just come into view.
+#[tokio::test(start_paused = true)]
+async fn a_shot_by_a_ship_that_no_look_has_shown_yet_counts_by_what_the_next_one_tells_of_it() {
+    fn comes(game: &mut LeapGame, km: f64) {
+        game.raiders = vec![("Shambler", add(game.position, [0.0, km * 1_000.0, 0.0]), [0.0; 3])];
+        game.tell_of_attack("Shambler");
+    }
+    let (far, near): (Change, Change) = (|game| comes(game, 178.5), |game| comes(game, 90.0));
+    let wait = json!([{"do": "wait", "seconds": 15}]);
+    let flight = json!([{"do": "travel", "point": [597_000.0, 0.0, 0.0], "gap": 100}]);
+    for (what, steps) in [("waits", &wait), ("flies", &flight)] {
+        for (from, change, stays) in [("far", far, true), ("near", near, false)] {
+            for at_s in [2.0, 5.3, 8.1] {
+                let tag = format!("comes_{from}_{what}_{at_s}");
+                let mut game = LeapGame::new([600_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+                game.fit_cast_gear();
+                // Its shot could be a player's, since the game does not tell what the ship is.
+                (game.later, game.untold) = (vec![(at_s, change)], Some("Shambler"));
+                let (_, log) = watch_game(&mut game, &tag, 40, Some(&steps.to_string())).await;
+                let (left_s, errors) = (escapes(&log), named(&log, "goal_error"));
+                assert_eq!(left_s.is_empty() && errors.is_empty(), stays, "{tag}: left at {left_s:?}, {errors:?}");
+            }
+        }
+    }
+}
+
+/// A ship in a wide shadow with a gun, not fully charged, and a raider 14 km away that attacks it from 5 s on and hits it
+/// three times.
+pub(super) fn game_beside_a_raider() -> LeapGame {
+    let ship = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(ship, [0.0; 3], 0.0);
+    game.rock = Some(([410_000.0, 0.0, 0.0], 60_000.0));
+    (game.gun, game.capacitor_mj) = (Some(Gun::default()), 100.0);
+    game.npcs = vec![Npc::new("npc-1", "Frail Mycena", add(ship, [0.0, 14_000.0, 0.0]))];
+    (game.npcs[0].locks_s, game.hits) = (5.0, vec![(8.0, 40.0), (20.0, 40.0), (40.0, 40.0)]);
+    game
+}
+
+/// A ship at rest in that shadow, 2.4 km from an Armilla. That hits it every 4 s while it is near, and brings Corruption.
+fn game_beside_an_armilla() -> LeapGame {
+    let mut game = game_beside_a_raider();
+    (game.gun, game.npcs, game.hits, game.capacitor_mj) = (None, vec![], vec![], 250.0);
+    game.raiders = vec![("Armilla", add(game.position, [0.0, 2_400.0, 0.0]), [0.0; 3])];
+    (game.attackers, game.corruption) = (vec!["Armilla"], Some(Corruption::default()));
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_leaps_away_at_the_first_sign_of_corruption_and_stays_there_while_it_drains() {
+    let mut game = game_beside_an_armilla();
+    game.fit_cast_gear();
+    let begins = game.position;
+    let (_, log) = watch_game(&mut game, "corruption", 120, None).await;
+    let (flights, far_m) = ((game.engaged.len(), game.casts.len()), norm(sub(game.position, begins)));
+    assert_eq!((escapes(&log).len(), flights), (1, (1, 1)), "{:?}", named(&log, "arbiter"));
+    assert!(game.engaged[0].0 < 10.0 && far_m > 45_000.0, "off at {:.1} s, {far_m:.0} m away", game.engaged[0].0);
+    let shell = game.corruption.as_ref().unwrap();
+    assert_eq!((shell.risen, shell.points), (0.0, 0.0));
+
+    // Those who brought it go on attacking from where a cast has left them.
+    let mut game = game_beside_an_armilla();
+    game.raiders = vec![("Mycena", add(begins, [0.0, 2_505_000.0, 0.0]), [0.0; 3])];
+    (game.attackers, game.corruption.as_mut().unwrap().risen) = (vec!["Mycena"], 0.34);
+    let (_, log) = watch_game(&mut game, "corruption_drains", 40, None).await;
+    assert_eq!((escapes(&log).len(), game.flown_from.len()), (0, 0), "{:?}", named(&log, "arbiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_whose_ship_cannot_get_away_takes_one_inoculation_after_the_other() {
+    let mut game = game_beside_an_armilla();
+    game.cruise_mps = 0.0;
+    game.corruption.as_mut().unwrap().inoculations = 2;
+    watch_game(&mut game, "corruption_stays", 130, None).await;
+    // Corruption is full after 44 s, and each of them keeps it off until 32 s after its use.
+    let shell = game.corruption.as_ref().unwrap();
+    let used_s = &shell.inoculated_s;
+    assert!(used_s.len() == 2 && (44.0..46.5).contains(&used_s[0]), "{used_s:?}");
+    assert!((32.0..33.6).contains(&(used_s[1] - used_s[0])), "{used_s:?}");
+    assert!(shell.points <= 30.0, "{} points", shell.points);
+}
+
+/// A step looks after the pilot's shell by itself.
+#[tokio::test(start_paused = true)]
+async fn a_pilot_takes_an_inoculation_during_a_step_and_the_step_goes_on() {
+    let (far, loot) = (json!({"do": "travel", "point": [561_505.0, 0.0, 0.0]}), json!({"do": "loot_nearby"}));
+    for (tag, step, from_s) in [("in_flight", flight_for(40.0), 10.0), ("in_a_leap", far, 10.0), ("looting", loot, 3.0)] {
+        let (mut game, _) = game_at_rest();
+        game.wrecks = vec![("wreck", "Wreck", add(game.position, [0.0, 1_000.0, 0.0]))];
+        (game.hold_slow_s, game.holds_back) = (10.0, false);
+        game.later = vec![(from_s, |game| {
+            let takes_s = Some(game.time_s + 1.0);
+            game.corruption = Some(Corruption { risen: 0.3, takes_s, inoculations: 2, ..Corruption::default() });
+        })];
+        let (_, log) = watch_game(&mut game, tag, 60, Some(&json!([step]).to_string())).await;
+        let found = [named(&log, "inoculation").len(), named(&log, "mission_done").len(), escapes(&log).len()];
+        assert_eq!(found, [1, 1, 0], "{tag}: {:?}", named(&log, "goal_failed"));
+        let shell = game.corruption.as_ref().unwrap();
+        let is_soon = shell.inoculated_s[0] < from_s + 3.5;
+        assert!(is_soon && shell.points <= 10.0, "{tag}: {:?}, {} points", shell.inoculated_s, shell.points);
+    }
+}
+
+/// A mission's cast is committed 3 s after the start, and one that gets the ship away from raiders 9 s after it. Both charge
+/// for 14 s and form for 19 s.
+#[tokio::test(start_paused = true)]
+async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_still_stops_the_cast() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let to = [82e9, 0.0, 0.0];
+    let flight = json!([{"do": "cast", "point": to, "refuel": false}, {"do": "travel", "point": add(to, [0.0, 0.0, 4_100.0])}]);
+    let shoots: fn(&mut LeapGame) = |game| {
+        game.ship.hull_damage += 26.0;
+        game.tell_of_hit("26 from Stranger [TAG] - Cutting Laser - Hits");
+    };
+    let flees: fn(&mut LeapGame) = |game| {
+        game.raiders = vec![("Frail Mycena", add(HERE, [0.0, -20_000.0, 0.0]), [0.0; 3])];
+        game.hits = vec![(5.0, 41.0)];
+    };
+    for (tag, prepare, mission, hit_s, leaps) in [
+        ("cast_charges", (|_| ()) as fn(&mut LeapGame), &flight, 9.0, true),
+        ("cast_forms", |_| (), &flight, 20.0, false),
+        ("escape_charges", flees, &json!([{"do": "wait", "seconds": 60}]), 14.0, true),
+        ("escape_forms", flees, &json!([{"do": "wait", "seconds": 60}]), 28.0, false),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        prepare(&mut game);
+        game.later = vec![(7.0, |game| game.players = vec![("Stranger", add(HERE, [0.0, 8_000.0, 0.0]), [0.0; 3])]), (hit_s, shoots)];
+        watch_game(&mut game, tag, 90, Some(&mission.to_string())).await;
+        let off_s: Vec<f64> = game.engaged.iter().map(|leap| leap.0 - hit_s).collect();
+        assert_eq!((game.aborts, game.casts.len()), (usize::from(leaps), 1 + usize::from(leaps)), "{tag}");
+        assert!(off_s.len() == usize::from(leaps) && off_s.iter().all(|off_s| *off_s < 7.0), "{tag}: {off_s:?}");
+        assert!(game.unread_s < 2.5, "{tag}: {:.1} s without a look", game.unread_s);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_the_ship() {
+    // Through the shadow. The raider hits the ship twice while it charges up for the first Leap.
+    let fly = |x: f64| json!({"do": "travel", "point": [x, 0.0, 0.0], "gap": 100});
+    let (wait, drill) = (json!({"do": "wait", "seconds": 20}), json!({"do": "kite_drill", "max_shots": 2}));
+    let ends_with_a_lock = json!({"do": "kite_drill", "max_shots": 2, "break_on_lock": true});
+    let add_stranger = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+    };
+    let add_lock = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -90_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(8.0, |game| game.attackers = vec!["Stranger"])];
+    };
+    // The list of ships tells of no lock that is gone again.
+    let add_brief_lock = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -90_000.0, 0.0], [0.0; 3])];
+        let lock: Change =
+            |game| game.signals.ingest(&json!({"event": "locked_by", "payload": {"ball_id": "Stranger"}}), None);
+        game.later = vec![(6.0, lock)];
+    };
+    let add_far_lock = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(8.0, |game| game.attackers = vec!["Stranger"])];
+    };
+    // Hits that leave no mark on the hull. The game cannot always name who it was.
+    let add_laser_hit = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(6.0, |game| game.tell_of_hit("9 from Stranger [TAG] - Cutting Laser - Hits"))];
+    };
+    let add_unnamed_hit = |game: &mut LeapGame| {
+        game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])];
+        game.later = vec![(6.0, |game| game.tell_of_hit("9 from Some object - Grazes"))];
+    };
+    let unnamed_hit_alone = |game: &mut LeapGame| {
+        game.later = vec![(6.0, |game| game.tell_of_hit("9 from Some object - Grazes"))];
+    };
+    // They could kill the ship from up to 32 km away, but do not attack it.
+    let add_strong_raiders = |game: &mut LeapGame| {
+        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 6];
+    };
+    // These do, also once a Leap has brought it farther away.
+    let add_strong_attackers = |game: &mut LeapGame| {
+        game.raiders = vec![("Wright", [500_000.0, 10_000.0, 0.0], [0.0; 3]); 6];
+        (game.attackers, game.npcs, game.hits) = (vec!["Wright"], vec![], vec![]);
+    };
+    // It could not kill the ship, but its hits bring Corruption.
+    let add_armilla = |game: &mut LeapGame| {
+        game.raiders = vec![("Armilla", [500_000.0, 2_400.0, 0.0], [0.0; 3])];
+        game.corruption = Some(Corruption::default());
+    };
+    // From the middle of the drill until the flight after it the game lists the raider without details.
+    let lose_its_details = |game: &mut LeapGame| {
+        game.later = vec![(6.0, |game| game.untold = Some("npc-1")), (30.0, |game| game.untold = None)];
+    };
+    let alone = json!({"do": "kite_drill", "max_shots": 2, "abort_other_m": 60_000});
+    let as_it_is = |_: &mut LeapGame| {};
+    for (tag, first, beside, leaves) in [
+        ("raider", &drill, as_it_is as fn(&mut LeapGame), None),
+        ("raider_without_details", &alone, lose_its_details, None),
+        ("raider_and_player", &drill, add_stranger, None),
+        ("raider_and_player_who_locks", &drill, add_lock, Some(8.0..10.0)),
+        ("raider_and_player_who_locks_briefly", &drill, add_brief_lock, Some(6.0..8.0)),
+        ("raider_and_player_who_locks_from_afar", &drill, add_far_lock, None),
+        ("raider_and_player_who_hits", &drill, add_laser_hit, Some(6.0..8.0)),
+        ("raider_and_player_and_unnamed_hit", &drill, add_unnamed_hit, Some(6.0..8.0)),
+        ("unnamed_hit", &drill, unnamed_hit_alone, None),
+        ("strong_raiders", &drill, add_strong_raiders, Some(5.0..7.0)),
+        ("strong_attackers", &drill, add_strong_attackers, Some(0.0..2.0)),
+        ("armilla", &drill, add_armilla, Some(0.0..2.0)),
+        ("raider_who_ends_the_drill", &ends_with_a_lock, as_it_is, Some(5.0..7.0)),
+        // It has locked the ship since 5 s, and hits it at 8 s.
+        ("raider_without_drill", &wait, as_it_is, Some(8.0..10.0)),
+    ] {
+        let mut game = game_beside_a_raider();
+        beside(&mut game);
+        let mission = json!([first, fly(600_000.0), fly(503_000.0)]).to_string();
+        let ticks = if leaves.is_some() { 30 } else { 160 };
+        let (_, log) = watch_game(&mut game, tag, ticks, Some(&mission)).await;
+        let done = named(&log, "mission_done").len();
+        assert_eq!(done, usize::from(leaves.is_none()), "{tag}: {:?}", named(&log, "goal_failed"));
+        let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
+        let Some(due_s) = leaves else {
+            let (errors, summary) = (named(&log, "goal_error"), named(&log, "drill_summary"));
+            assert!(errors.is_empty() && summary[0]["shots_fired"] == 2, "{tag}: {errors:?} {summary:?}");
+            // The raider still attacks the ship when the mission is over, but hits it no more.
+            assert!(left_s.is_empty(), "{tag}: left at {left_s:?}");
+            continue;
+        };
+        assert!(left_s.len() == 1 && due_s.contains(&left_s[0]), "{tag}: left at {left_s:?}, not in {due_s:?}");
+        // It gets away from someone who attacks it, not only from who might.
+        let orders = named(&log, "arbiter");
+        let escape = orders.iter().find(|order| order["goal_id"] == "P0:safety").unwrap();
+        assert!(escape["reason"].as_str().unwrap().contains("Hit"), "{tag}: {escape}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hit_is_a_reason_to_leave_once_the_player_shows_up_who_may_have_fired_it() {
+    let mut game = game_beside_a_raider();
+    game.later = vec![
+        (55.0, |game| game.npcs.clear()),
+        (60.0, |game| game.tell_of_hit("9 from Stranger [TAG] - Cutting Laser - Hits")),
+        (70.0, |game| game.players = vec![("Stranger", [500_000.0, -200_000.0, 0.0], [0.0; 3])]),
+    ];
+    let mission = json!([{"do": "kite_drill", "max_shots": 2}, {"do": "wait", "seconds": 100}]).to_string();
+    let (_, log) = watch_game(&mut game, "shows_up_later", 80, Some(&mission)).await;
+    let left_s = escapes(&log)[0].start;
+    assert!((70.0..72.0).contains(&left_s), "left after {left_s} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_that_breaks_off_by_its_moves_leaps_away_from_its_target_before_it_casts_and_drops_the_rest_of_its_mission() {
+    // A feral 10 km away that neither locks the ship nor hits it, so that it could do little harm, and which the drill
+    // leaves by a line of its moves after 4 s.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 10_000.0, 0.0])) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!([drill, {"do": "wait", "seconds": 100}]).to_string();
+    let (_, log) = watch_game(&mut game, "breaks_off", 90, Some(&mission)).await;
+    let at_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+    let broke: Vec<f64> = log.iter().filter(|record| record["name"] == "drill_break_off").map(at_s).collect();
+    let [broke_s] = broke[..] else { panic!("{broke:?}") };
+    let escape = escapes(&log).first().cloned().expect("an escape");
+    assert!((broke_s..broke_s + 2.0).contains(&escape.start), "broke off at {broke_s:.1} s, escape from {:.1} s", escape.start);
+    // A Leap first, and a cast only once the feral is more than 13 km away.
+    let leapt_s = game.engaged.iter().map(|(at_s, _)| *at_s).find(|at_s| *at_s >= broke_s).expect("a Leap");
+    assert!(!game.casts.is_empty() && game.set_out_s > leapt_s, "Leap at {leapt_s:.1} s, cast at {:.1} s", game.set_out_s);
+    let dropped = named(&log, "goal_failed");
+    assert!(dropped.iter().any(|failed| failed["displaced_by_escape"] == true), "{dropped:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_break_off_survives_a_missing_look_and_starts_no_duel_when_the_target_returns() {
+    // 1. Before escape starts: target drops out of one list_ships look right after break-off, then returns.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let place = add(game.position, [0.0, 10_000.0, 0.0]);
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", place) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    // Drop npc-1 for one tick right after the drill breaks off at ~4 s, then put it back.
+    let drop_once: Change = |game| game.npcs.clear();
+    let restore: Change = |game| {
+        let place = add([500_000.0, 0.0, 0.0], [0.0, 10_000.0, 0.0]);
+        game.npcs = vec![Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", place) }];
+    };
+    game.later = vec![(4.3, drop_once), (5.5, restore)];
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!([drill, {"do": "wait", "seconds": 100}]).to_string();
+    let (_, log) = watch_game(&mut game, "breaks_off_blip", 90, Some(&mission)).await;
+    assert!(!escapes(&log).is_empty(), "blip cancelled escape: {:?}", named(&log, "mode"));
+    assert!(!game.casts.is_empty(), "did not cast away after target returned");
+    assert!(named(&log, "goal_failed").iter().any(|failed| failed["displaced_by_escape"] == true));
+
+    // 2. During an active escape: player target who already hit the ship drops out of one list_ships look and returns.
+    // Even with when_attacked = "defend" and a favourable duel policy, no duel or fire-back starts against it.
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.fit_cast_gear();
+    let drop_player: Change = |game| {
+        game.players.clear();
+        game.attackers.clear();
+    };
+    let return_player: Change = |game| {
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        game.attackers = vec!["Raider"];
+    };
+    game.later = vec![(0.0, RAIDER_HITS), (1.5, drop_player), (2.5, return_player)];
+    let dir = temp_dir("breaks_off_blip_duel");
+    let policy_path = dir.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("when_attacked = \"defend\"\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let state_file = dir.join("daemon_state.json");
+    let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some("Raider".into()), ..ArbiterState::default() };
+    saved.save().unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let during_escape: Vec<_> = named(&log, "duel_gate").into_iter().filter(|gate| !gate["attacker_ball_id"].is_null()).collect();
+    assert!(during_escape.is_empty(), "duel started against broken-off target: {during_escape:?}");
+    assert!(game.gun.as_ref().unwrap().shots.is_empty(), "fired back at broken-off target");
+    assert!(!game.casts.is_empty(), "did not escape from broken-off player");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_break_off_survives_a_daemon_restart_between_break_off_and_escape() {
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 10_000.0, 0.0])) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!([drill, {"do": "wait", "seconds": 100}]).to_string();
+    let dir = temp_dir("breaks_off_restart");
+    put_on_stack(&dir, &mission);
+    // Session 1 ends right after tick 1 books the break-off, before tick 2 observes and escapes.
+    let (state1, log1) = Box::pin(watch_session(&mut game, &dir, 1, None)).await.unwrap();
+    assert_eq!(named(&log1, "drill_break_off").len(), 1);
+    assert_eq!(state1.breaks_off_from.as_deref(), Some("npc-1"));
+    let persisted = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert_eq!(persisted.breaks_off_from.as_deref(), Some("npc-1"));
+
+    // Session 2 starts anew from the saved state and escapes immediately.
+    let (state2, log2) = Box::pin(watch_session(&mut game, &dir, 90, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!escapes(&log2).is_empty(), "restarted daemon did not escape: {:?}", named(&log2, "mode"));
+    assert!(!game.casts.is_empty(), "restarted daemon did not cast away");
+    assert!(named(&log2, "goal_failed").iter().any(|failed| failed["displaced_by_escape"] == true));
+    assert_eq!(state2.breaks_off_from, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_break_off_without_cast_gear_leaps_once_and_ends_when_the_fight_is_over() {
+    // Without cast gear, in a weak sun, target stays listed within 100 km after the Leap and neither locks nor hits.
+    for (tag, is_player) in [("feral", false), ("player", true)] {
+        let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        game.rock = Some(([4.0e9, 0.0, 9.0e9], 1_000.0));
+        (game.sun_k, game.sunny_k) = (40.0, 120.0);
+        let dir = temp_dir(&format!("breaks_off_no_cast_{tag}"));
+        let state_file = dir.join("daemon_state.json");
+        let target_pos = add(game.position, [0.0, 10_000.0, 0.0]);
+        let left_id = if is_player {
+            game.players = vec![("Wanderer", target_pos, [0.0; 3])];
+            "Wanderer"
+        } else {
+            game.npcs = vec![Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", target_pos) }];
+            "npc-1"
+        };
+        let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some(left_id.into()), ..ArbiterState::default() };
+        saved.save().unwrap();
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 140, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let modes: Vec<_> = named(&log, "mode").iter().map(|m| m["to"].clone()).collect();
+        assert_eq!(modes, [json!("Rest"), json!("Escape"), json!("Rest")], "{tag}: {modes:?}");
+        assert_eq!(game.engaged.len(), 1, "{tag}: kept leaping instead of resting after one Leap: {:?}", game.engaged);
+        assert_eq!(state.breaks_off_from, None, "{tag}");
+        // Target was still within 100 km after the 60 km Leap.
+        let dist_m = norm(sub(game.position, target_pos));
+        assert!(dist_m > 30_000.0 && dist_m < 95_000.0, "{tag}: ended {dist_m:.0} m from target");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_off_target_out_of_reach_keeps_nobody_from_anything_and_other_players_are_judged_as_ever() {
+    // 1. Target listed beyond 100 km (out of reach) clears the mark and triggers no escape.
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.players = vec![("Far", add(game.position, [0.0, 120_000.0, 0.0]), [0.0; 3])];
+    let dir = temp_dir("breaks_off_far");
+    let state_file = dir.join("daemon_state.json");
+    let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some("Far".into()), ..ArbiterState::default() };
+    saved.save().unwrap();
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(escapes(&log).is_empty(), "out-of-reach target started escape: {:?}", escapes(&log));
+    assert_eq!(state.breaks_off_from, None);
+
+    // 2. While a broken-off mark names one ship, another player who hits the ship is still judged by assess_duel as ever.
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.npcs = vec![Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 20_000.0, 0.0])) }];
+    let dir = temp_dir("breaks_off_other_player");
+    let policy_path = dir.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("when_attacked = \"defend\"\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let state_file = dir.join("daemon_state.json");
+    let mut saved = ArbiterState { file: Some(state_file), breaks_off_from: Some("npc-1".into()), ..ArbiterState::default() };
+    saved.save().unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 30, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let gates = named(&log, "duel_gate");
+    assert!(!gates.is_empty(), "other player was not judged by assess_duel");
+    assert_eq!((&gates[0]["attacker_name"], &gates[0]["gate_pass"]), (&json!("Raider"), &json!(true)), "{}", gates[0]);
+    assert!(!game.gun.as_ref().unwrap().shots.is_empty(), "did not fire back at other player");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drill_that_breaks_off_drops_a_mission_whose_last_step_repeats() {
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let feral = Npc { seen_s: Some(-10.0), ..Npc::new("npc-1", "Frail Mycena", add(game.position, [0.0, 10_000.0, 0.0])) };
+    (game.npcs, game.hits) = (vec![feral], vec![]);
+    game.wrecks = vec![("w-1", "Spawn Container", add(game.position, [0.0, 300.0, 0.0]))];
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let round = json!({"do": "wreck_round", "refuel": false, "repeat": true});
+    let mission = json!([drill, round]).to_string();
+    let dir = temp_dir("breaks_off_repeat");
+    put_on_stack(&dir, &mission);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 90, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!escapes(&log).is_empty(), "did not escape");
+    assert!(named(&log, "goal_failed").iter().any(|failed| failed["displaced_by_escape"] == true), "{:?}", named(&log, "goal_failed"));
+    assert!(state.goals.is_empty(), "repeating mission was not dropped: {:?}", state.goals);
+    assert!(named(&log, "round_done").is_empty(), "wreck_round ran after break-off");
+    assert!(game.looted.is_empty(), "wreck_round looted after break-off: {:?}", game.looted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_drill_after_break_off_has_the_escape_see_the_target_as_an_attacker() {
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 10_000.0, 0.0]));
+    // Starts locking us once the drill is under way; spars_with keeps the drill going until break-off, then escape takes over.
+    target.locks_s = 2.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
+        "steps": [drill, {"do": "wait", "seconds": 100}]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_break_off_policy");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("never_attack = []\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(&mut game, "pilot_break_off", 90, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    let at_s = |record: &Value| (record["ts_ms"].as_f64().unwrap() - log[0]["ts_ms"].as_f64().unwrap()) / 1e3;
+    let broke: Vec<f64> = log.iter().filter(|record| record["name"] == "drill_break_off").map(at_s).collect();
+    let [broke_s] = broke[..] else { panic!("{broke:?}") };
+    assert!(broke_s >= 4.0, "target lock ended drill before break-off: {broke_s:.1} s");
+    let escape = escapes(&log).first().cloned().expect("an escape after break-off");
+    assert!((broke_s..broke_s + 2.0).contains(&escape.start), "broke off at {broke_s:.1} s, escape from {:.1} s", escape.start);
+    let leapt_s = game.engaged.iter().map(|(at_s, _)| *at_s).find(|at_s| *at_s >= broke_s).expect("a Leap");
+    assert!(!game.casts.is_empty() && game.set_out_s > leapt_s, "Leap at {leapt_s:.1} s, cast at {:.1} s", game.set_out_s);
+    let dropped = named(&log, "goal_failed");
+    assert!(dropped.iter().any(|failed| failed["displaced_by_escape"] == true), "{dropped:?}");
+
+    // Another end (max_shots reached while the target is still alive in view and not locking us) also escapes.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1});
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
+        "steps": [drill, {"do": "wait", "seconds": 100}]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_other_end_policy");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("never_attack = []\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(&mut game, "pilot_other_end", 90, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    assert_eq!(game.gun.as_ref().unwrap().shots.len(), 1);
+    assert!(!escapes(&log).is_empty(), "expected escape after pilot drill ended with target still alive");
+    assert!(!game.casts.is_empty(), "expected escape cast after pilot drill ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_or_unarmed_drill_does_not_switch_guns_on_before_checks_pass() {
+    // Armed pilot drill whose preflight will refuse (no duel policy), with gun offline and target in view under defend:
+    // watch_gun must not switch the gun on before preflight_pilot runs.
+    for (case, drill, overlay_toml) in [
+        (
+            "armed_refused",
+            json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1}),
+            "when_attacked = \"defend\"\nnever_attack = []\n",
+        ),
+        (
+            "unarmed",
+            json!({"do": "kite_drill", "pilot": 42001, "unarmed": true, "max_shots": 1}),
+            "when_attacked = \"defend\"\n",
+        ),
+    ] {
+        let mut game = game_beside_a_raider();
+        game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+        (game.npcs, game.hits) = (vec![target], vec![]);
+        let mission = json!({
+            "format": 1,
+            "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
+            "steps": [drill]
+        })
+        .to_string();
+        let beside = temp_dir(&format!("pilot_gun_{case}"));
+        let overlay_path = beside.join("overlay.toml");
+        std::fs::write(&overlay_path, overlay_toml).unwrap();
+        let _ = watch_game_with(&mut game, &format!("gun_{case}"), 1, Some(&mission), Some(overlay_path)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        assert_eq!(game.calls.get("set_module_online"), None, "{case}: switched gun on");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
+    // Case 1: preflight refusal fails fatally on attempt 1 without retries.
+    let mut game = game_beside_a_raider();
+    let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
+        "steps": [{"do": "kite_drill", "pilot": 42001, "max_shots": 2}]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_fatal_refusal");
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, "never_attack = [42001]\n").unwrap();
+    let (_, log) = watch_game_with(&mut game, "fatal_refusal", 20, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    assert_eq!(named(&log, "goal_error").len(), 1, "refusal must not be retried: {:?}", named(&log, "goal_error"));
+
+    // Case 2: pilot changes ship before shot 1 fires (0 shots -> error with "changed ship"); must not retry on p-new.
+    let swap_early: Change = |game| {
+        if game.time_s >= 1.2 && game.npcs.iter().any(|n| n.id == "p-1") {
+            game.npcs.clear();
+            game.npcs.push(Npc::player("p-new", "Raider", 42001, add(game.position, [0.0, 15_000.0, 0.0])));
+        }
+    };
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+    let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    game.later = (1..200).map(|step| (f64::from(step) * 0.2, swap_early)).collect();
+    let beside = temp_dir("pilot_fatal_swap");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, format!("never_attack = []\nduel_policy_path = {policy_path:?}\n")).unwrap();
+    let (_, log) = watch_game_with(&mut game, "fatal_swap", 40, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    let errors = named(&log, "goal_error");
+    assert_eq!(errors.len(), 1, "ship change must not be retried: {errors:?}");
+    assert!(errors[0]["error"].as_str().unwrap().contains("changed ship"), "{errors:?}");
+    assert!(game.gun.as_ref().unwrap().shots.is_empty(), "must not fire at p-new on retry");
+    assert!(!escapes(&log).is_empty(), "must escape from p-new after ship change");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pilot_drill_target_that_already_locks_or_is_avoided_does_not_stop_the_mission_before_checks() {
+    let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1});
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
+        "steps": [drill.clone()]
+    })
+    .to_string();
+
+    // Case A (daemon): target locks us from t = 0 and is in avoid_pilots + hunter profile + keep_distance.
+    // The drill must start, fire its shot, and then escape after ending.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    target.locks_s = 0.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let beside = temp_dir("pilot_prelock_daemon");
+    let policy_path = beside.join("policy.json");
+    std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(
+        &overlay_path,
+        format!(
+            "never_attack = []\nmin_player_clearance_m = 50000\navoid_pilots = [\"Raider\"]\nduel_policy_path = {policy_path:?}\n[[pilot_profiles]]\nname = \"Raider\"\ntier = \"hunter\"\n"
+        ),
+    )
+    .unwrap();
+    let (_, log) = watch_game_with(&mut game, "prelock_daemon", 90, Some(&mission), Some(overlay_path.clone())).await;
+    assert_eq!(game.gun.as_ref().unwrap().shots.len(), 1, "drill should have fired despite initial lock/avoid: {log:?}");
+    assert!(!escapes(&log).is_empty(), "must still escape after drill ends");
+
+    // Case B (gmind run / look_before): target locks us at t = 0 and is avoided; run_mission starts the drill.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    target.locks_s = 0.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let overlay: crate::overlay::LocalOverlay = toml::from_str(&std::fs::read_to_string(&overlay_path).unwrap()).unwrap();
+    let mut options = RunOptions::by(overlay);
+    options.limits.duel_policy = Some(Arc::new(DuelPolicy::load(&policy_path).unwrap()));
+    options.limits.self_character_id = Some(crate::exec::leap_game::OUR_PILOT);
+    options.signals = Some(Arc::clone(&game.signals));
+    let step: Step = serde_json::from_value(drill.clone()).unwrap();
+    let report = game
+        .share(async |mut link| crate::runner::run_mission(&mut link, &[MissionStep::new(step)], &options).await)
+        .await;
+    assert!(report.is_ok(), "run_mission must not be refused by look_before: {report:?}");
+    assert_eq!(game.gun.as_ref().unwrap().shots.len(), 1);
+
+    // Case C: when another step comes before kite_drill, the target is NOT marked during that earlier step.
+    let mut game = game_beside_a_raider();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    target.locks_s = 0.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let wait_step: Step = serde_json::from_value(json!({"do": "wait", "seconds": 5})).unwrap();
+    let drill_step: Step = serde_json::from_value(drill).unwrap();
+    let err = game
+        .share(async |mut link| {
+            crate::runner::run_mission(&mut link, &[MissionStep::new(wait_step), MissionStep::new(drill_step)], &options).await
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("safety preflight"), "earlier step must still refuse lock: {err:#}");
+    let _ = std::fs::remove_dir_all(&beside);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaves_instead_of_firing_back_at_a_pilot_on_never_attack() {
+    let raider_id = crate::exec::leap_game::pilot_id("Raider");
+    for rule in ["defend", "fight"] {
+        let mut game = attacked("fire_weapon", [0.0; 3]);
+        game.fit_cast_gear();
+        let beside = temp_dir(&format!("never_attack_{rule}"));
+        let policy_path = beside.join("policy.json");
+        std::fs::write(&policy_path, fight_policy(0.05, 3_600)).unwrap();
+        let overlay_path = beside.join("overlay.toml");
+        std::fs::write(
+            &overlay_path,
+            format!("when_attacked = {rule:?}\nnever_attack = [{raider_id}]\nduel_policy_path = {policy_path:?}\n"),
+        )
+        .unwrap();
+        let (_, log) = watch_game_with(&mut game, &format!("na_{rule}"), 60, None, Some(overlay_path)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        assert!(game.gun.as_ref().unwrap().shots.is_empty(), "{rule}: fired at never_attack pilot");
+        assert!(!game.casts.is_empty() || norm(sub(game.position, game.players[0].1)) > 25_000.0, "{rule}: did not leave");
+        assert!(named(&log, "duel_gate").iter().all(|gate| gate["gate_pass"] == false), "{rule}: {:?}", named(&log, "duel_gate"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fight_ends_without_a_cast_when_nobody_hits_the_resting_ship_any_more() {
+    // Without cast gear, in the light of a weak sun. Two hits 30 s apart belong to one fight.
+    for (tag, more, escapes) in [("one_fight", None, 1), ("two_fights", Some((160.0, 16.0)), 2)] {
+        let mut game = LeapGame::new([4.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        game.rock = Some(([4.0e9, 0.0, 9.0e9], 1_000.0));
+        (game.sun_k, game.sunny_k) = (40.0, 120.0);
+        game.hits = [(10.0, 16.0), (40.0, 16.0)].into_iter().chain(more).collect();
+        let (_, log) = watch_game(&mut game, tag, 300, None).await;
+        let modes: Vec<_> = named(&log, "mode").iter().map(|m| m["to"].clone()).collect();
+        let expected = ["Rest"].into_iter().chain([["Escape", "Rest"]; 2].concat());
+        let expected: Vec<_> = expected.take(1 + 2 * escapes).collect();
+        assert_eq!(modes, expected, "{tag}");
+        // It stays where its Leap has taken it, out of reach of whoever hit it.
+        assert_eq!(game.engaged.len(), escapes, "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_lands_beside_a_group_is_off_the_moment_the_game_gives_it_back() {
+    let hold_s = 17.41;
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    (game.landed_s, game.hold_s) = (0.0, hold_s);
+    // Right before its nose.
+    let place = |km: f64| [500_000.0 - km * 1_000.0, 0.0, 0.0];
+    game.players = [("First", 3.0), ("Second", 4.0), ("Third", 5.0)]
+        .map(|(name, km)| (name, place(km), [0.0; 3]))
+        .into();
+    let (_, log) = watch_game(&mut game, "landing_beside_a_group", 26, None).await;
+    let verdict = &named(&log, "group_fire")[0];
+    assert_eq!(verdict["verdict"], "leave");
+    assert!(verdict["held_s"].as_f64().unwrap() > 6.0, "{verdict}");
+    let (flown_s, engaged_s) = (game.flown_from[0].0, game.engaged[0].0);
+    assert!(flown_s - hold_s < 0.7, "free at {hold_s} s, off at {flown_s:.2} s");
+    // The way out is drawn from 14 to 34 degrees off the line away from them. The Leap may start 60
+    // degrees off it, so the ship turns by up to 106 degrees first, which takes it 2.6 s.
+    assert!(engaged_s - flown_s < 3.1, "off at {flown_s:.2} s, Leap at {engaged_s:.2} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_the_sun_would_kill_stays_in_shade_beside_a_group_until_it_has_cooled_down_or_is_hit() {
+    for (tag, injuries, hits, in_shade, leaves_s) in [
+        ("few_injuries", 2.0, vec![], true, 0.0..1.5),
+        ("cools_down", 97.0, vec![], true, 10.0..12.0),
+        ("is_hit", 97.0, vec![(5.0, 26.0)], true, 5.0..6.5),
+        ("in_the_sun", 97.0, vec![], false, 0.0..1.5),
+    ] {
+        let (mut game, _) = if in_shade { game_at_rest() } else { (game_in_sunlight(77.7), [0.0; 3]) };
+        game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
+            .map(|(name, y)| (name, add(game.position, [0.0, y, 0.0]), [0.0; 3]))
+            .into();
+        game.hits = hits;
+        game.ship.internal_k = 300.0;
+        let shell = |heat| json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": [{"key": "heat", "grace": heat}]});
+        for _ in 0..10 {
+            game.mock.push_reply("get_shell_status", shell(0.95));
+        }
+        game.mock.set_default("get_shell_status", shell(0.0));
+        let (_, log) = watch_game(&mut game, tag, 30, None).await;
+        assert_eq!(named(&log, "group_fire")[0]["verdict"], "leave");
+        let flown_s = game.flown_from[0].0;
+        assert!(leaves_s.contains(&flown_s), "{tag}: off at {flown_s:.1} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_known_of_one_ship_does_not_hold_for_another_but_a_hit_on_it_counts() {
+    // The last case is that of a pilot who has died and wakes up in a new ship somewhere else.
+    for (hit, elsewhere) in [(false, false), (true, false), (false, true)] {
+        let mut game = LeapGame::with_two_ships().await;
+        game.boards_s = vec![2.5, 12.5];
+        if hit {
+            game.hits = vec![(16.0, 30.0)];
+        }
+        if elsewhere {
+            game.other_ship.as_mut().unwrap().solar_system_id += 1;
+        }
+        let tag = format!("two_ships_{hit}_{elsewhere}");
+        let (_, log) = watch_game(&mut game, &tag, 20, None).await;
+        assert_eq!((game.ship.item_id, game.boards_s.len()), (1, 0));
+        let modes = named(&log, "mode");
+        assert_eq!(modes.iter().any(|mode| mode["to"] == "Escape"), hit, "{modes:?}");
+        for never in ["repair", "gate_jump"] {
+            assert_eq!(named(&log, never), Vec::<Value>::new(), "{never}");
+        }
+        assert_eq!(named(&log, "fuel_headroom").len(), 3, "once for each ship boarded");
+        assert!(!game.calls.contains_key("refuel"), "both ships have fuel");
+        // The batch of reads that first shows the other ship can still ask for it.
+        assert!(game.strange_modules <= 1, "{} reads of a beam that is not there", game.strange_modules);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_in_the_creche_does_not_stop_the_way_out_though_the_ship_has_a_leap() {
+    for (step, begun) in [(r#"{"do": "creche_exit"}"#, true), (r#"{"do": "shade"}"#, false)] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let beside = |z: f64| [500_000.0, 0.0, z];
+        game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
+            .map(|(name, z)| (name, beside(z), [0.0; 3]))
+            .into();
+        let tag = format!("indoors_{begun}");
+        let (_, log) = watch_game(&mut game, &tag, 2, Some(&format!("[{step}]"))).await;
+        let modes: Vec<_> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+        assert_eq!(modes.contains(&json!("Escape")), !begun, "{step}: {modes:?}");
+        assert_eq!(game.calls.contains_key("set_ship_power"), begun, "{step}");
+        let verdicts = named(&log, "group_fire");
+        assert_eq!(verdicts.last().unwrap()["verdict"], if begun { "stranded" } else { "leave" });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hold_after_a_landing_is_no_reason_to_leave_a_single_stranger() {
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.landed_s = 0.0;
+    game.players = vec![("Stranger", [500_000.0, 3_000.0, 0.0], [0.0; 3])];
+    let (_, log) = watch_game(&mut game, "landing_beside_a_stranger", 12, None).await;
+    let verdicts = named(&log, "group_fire");
+    assert!(verdicts.iter().all(|verdict| verdict["verdict"] == "stay"), "{verdicts:?}");
+    assert!(verdicts[0]["held_s"].as_f64().unwrap() > 6.0, "{verdicts:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_writer_lease_is_held_just_while_the_ship_is_under_way() {
+    let (_, there) = game_at_rest();
+    let raw = json!([{"do": "call", "command": "fly_to", "arguments": {
+        "x": there[0], "y": there[1], "z": there[2], "distance": 100
+    }}]);
+    // The game would end the flight that a mission leaves behind together with the lease.
+    for (tag, steps) in [("leased", json!([{"do": "travel", "point": there, "gap": 100}])), ("leased_raw", raw)] {
+        let (mut game, _) = game_at_rest();
+        let log = watch_mission_at_10_s(&mut game, tag, steps).await;
+        assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+        let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{tag}: {:?}", game.leases) };
+        assert!((10.0..12.0).contains(&from_s), "{tag}: held from {from_s} s on");
+        assert!((30.0..45.0).contains(&until_s), "{tag}: held until {until_s} s");
+        let left_m = norm(sub(there, game.position));
+        assert!(left_m < 160.0, "{tag}: ended {left_m:.0} m short");
+    }
+    // It is still under way when the test ends.
+    let wait = json!({"do": "wait", "seconds": 600});
+    let (mut game, _) = game_at_rest();
+    watch_mission_at_10_s(&mut game, "leased_wait", json!([{"do": "travel", "point": there, "gap": 100}, wait])).await;
+    assert!(matches!(game.leases[..], [(_, true)]), "a mission on its way: {:?}", game.leases);
+    let (mut game, _) = game_at_rest();
+    run_low_on_fuel(&mut game);
+    watch_game(&mut game, "unleased_wait", 9, Some(&json!([wait]).to_string())).await;
+    let only_refuels = matches!(game.leases[..], [(_, true), (_, false)]);
+    assert!(only_refuels, "a mission that only waits keeps no one from acting: {:?}", game.leases);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_begins_when_another_program_gives_the_lease_back() {
+    let (mut game, there) = game_at_rest();
+    game.other_writer_s = (5.0, 20.0);
+    let log = watch_mission_at_10_s(&mut game, "lease_taken", json!([{"do": "travel", "point": there, "gap": 100}])).await;
+    let [(from_s, true), (_, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+    assert!((20.0..21.5).contains(&from_s), "held from {from_s} s on");
+    let told = named(&log, "lease");
+    assert!(told[0]["error"].as_str().unwrap().contains("held by \"other\""), "{told:?}");
+    assert_eq!(told[1..], [json!({"claimed": true, "error": ""})]);
+    assert_eq!((named(&log, "goal_error").len(), named(&log, "mission_done").len()), (0, 1));
+    assert_eq!(game.flown_from.len(), 1, "one flight, ordered when the ship was free: {:?}", game.flown_from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escape_flies_off_as_soon_as_another_program_gives_the_lease_back() {
+    let mut game = game_in_sunlight(77.7);
+    game.other_writer_s = (5.0, 16.0);
+    game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+    game.hits = vec![(12.0, 26.0)];
+    watch_game(&mut game, "escape_lease", 25, None).await;
+    let off_s = game.flown_from.first().map(|flight| flight.0);
+    assert!(off_s.is_some_and(|at| (16.0..17.5).contains(&at)), "{:?}, leases {:?}", game.flown_from, game.leases);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_act_in_between_neither_ends_nor_waits_for_the_flight_of_another() {
+    let (mut game, there) = game_at_rest();
+    game.mock.set_holds_lease(false);
+    // Someone flies by hand.
+    game.call("fly_to", json!({"x": there[0], "y": 0.0, "z": 0.0, "distance": 100})).await.unwrap();
+    run_low_on_fuel(&mut game);
+    watch_game(&mut game, "flown_by_hand", 9, None).await;
+    let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+    let left_m = norm(sub(there, game.position));
+    assert!(until_s < 10.0 && left_m > 500.0, "held from {from_s} s until {until_s} s, {left_m:.0} m left");
+    game.advance(30.0);
+    assert!(norm(sub(there, game.position)) < 160.0, "stopped at {:?}", game.position);
+}
+
+/// A ship at rest 5 m inside the edge of a shade, its nose toward the sunlight, which does not heat it too much. The
+/// game's window is not in front.
+fn game_at_the_edge_of_shade() -> LeapGame {
+    let (mut game, _) = game_at_rest();
+    (game.position, game.nose) = ([501_505.0, 320.0, 0.0], [0.0, 1.0, 0.0]);
+    (game.sun_k, game.sunny_k, game.in_front) = (350.0, 200.0, Some(false));
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_is_stopped_when_its_throttle_opens_and_nobody_flies_it() {
+    let opens: Change = |game| game.open_throttle(1.0);
+    let front: Change = |game| game.in_front = Some(true);
+    let away: Change = |game| game.in_front = Some(false);
+    let cases: [(&str, Changes, bool); 11] = [
+        ("full", vec![(5.0, opens)], true),
+        ("a_little", vec![(5.0, |game| game.open_throttle(0.0024))], true),
+        ("backwards", vec![(5.0, |game| game.open_throttle(-0.25))], true),
+        ("in_the_game", vec![(4.0, front), (5.0, opens)], false),
+        ("nothing_tells", vec![(4.0, |game| game.in_front = None), (5.0, opens)], false),
+        ("between_two_windows", vec![(4.0, |game| game.in_front = None), (5.0, opens), (8.0, away)], true),
+        // The pilot looks at another window while the ship flies on.
+        ("still_by_hand", vec![(4.0, front), (5.0, opens), (8.0, away)], false),
+        ("by_hand_before", vec![(4.0, front), (5.0, opens), (8.0, away), (12.0, |game| game.open_throttle(0.0)), (25.0, opens)], true),
+        ("a_leap", vec![(5.0, |game| game.engaged.push((game.time_s - 2.0, game.position)))], false),
+        ("cannot_move", vec![(4.0, |game| game.cruise_mps = 0.0), (5.0, opens)], false),
+        ("held_by_another", vec![(5.0, opens), (5.0, |game| game.other_writer_s = (5.0, 1e9))], false),
+    ];
+    for (case, changes, is_stopped) in cases {
+        let mut game = game_at_the_edge_of_shade();
+        game.later = changes;
+        let (_, log) = watch_game(&mut game, case, 30, None).await;
+        let own: Vec<_> = named(&log, "arbiter").iter().map(|order| order["goal_id"].clone()).collect();
+        assert_eq!((own.contains(&json!("P1:hold")), game.stops > 0), (is_stopped, is_stopped), "{case}: {own:?}");
+        assert!(is_stopped || own.is_empty(), "{case}: {own:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_can_open_the_throttle_with_a_raw_call() {
+    let mut game = game_at_the_edge_of_shade();
+    let call = |command: &str, arguments: Value| json!({"do": "call", "command": command, "arguments": arguments});
+    let steps = json!([call("set_throttle", json!({"fraction": 1.0})), {"do": "wait", "seconds": 20}, call("stop", json!({}))]);
+    let (_, log) = watch_game(&mut game, "raw_throttle", 60, Some(&steps.to_string())).await;
+    assert_eq!((game.stops, named(&log, "mission_done").len()), (1, 1), "{:?}", named(&log, "arbiter"));
+    assert!(game.position[1] > 1_000.0, "{:?}", game.position);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_that_another_program_orders_goes_on_until_something_ends_it() {
+    let order: Change = |game| {
+        game.reply("fly_to", &json!({"x": 501_505.0, "y": 2_300.0, "z": 0.0, "distance": 100})).unwrap().unwrap();
+    };
+    for (ended_s, ends_at_m) in [(1e9, 2_200.0), (15.0, 1_100.0)] {
+        let mut game = game_at_the_edge_of_shade();
+        game.later = vec![(5.0, order), (ended_s, |game| game.open_throttle(1.0))];
+        let (_, log) = watch_game(&mut game, "flown_by_another", 60, None).await;
+        assert!((game.position[1] - ends_at_m).abs() < 300.0, "ended at {:?}", game.position);
+        assert_eq!(game.stops > 0, ended_s < 1e9);
+        assert!(!named(&log, "arbiter").iter().any(|order| order["goal_id"] == "P1:park"), "it was flown out of its shade");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_loses_its_shade_goes_back_in_unless_someone_took_it_elsewhere() {
+    const WAIT: &str = r#"[{"do": "wait", "seconds": 600}]"#;
+    // Its Leap ends near enough, so nothing flies the ship any more when the step is over.
+    const ELSEWHERE: &str = r#"[
+        {"do": "wait", "seconds": 5}, {"do": "travel", "point": [501505, 60000, 0], "gap": 8000}, {"do": "wait", "seconds": 600}
+    ]"#;
+    let opens: Change = |game| game.open_throttle(1.0);
+    let cast_away: Change = |game| {
+        game.reply("cast_plot", &json!({"x": 501_505.0, "y": 9.0e9, "z": 0.0})).unwrap().unwrap();
+    };
+    let commit: Change = |game| {
+        game.reply("cast_commit", &json!({})).unwrap().unwrap();
+    };
+    // The game says 295 K for a while after a landing, also in the sun.
+    let landed: Change = |game| (game.position[1], game.sun_k) = (900.0, 295.0);
+    const HOLD: &str = "P1:hold";
+    const PARK: &str = "P1:park";
+    let cases: [(&str, Option<&str>, Changes, &[&str]); 8] = [
+        ("opens", None, vec![(5.0, opens)], &[HOLD, PARK]),
+        ("pushed", None, vec![(5.0, |game| game.position[1] = 400.0)], &[PARK]),
+        ("while_waiting", Some(WAIT), vec![(5.0, opens)], &[HOLD, PARK]),
+        ("by_hand", None, vec![(4.0, |game| game.in_front = Some(true)), (5.0, opens), (9.0, |game| game.open_throttle(0.0))], &[]),
+        ("cast", None, vec![(5.0, cast_away), (9.0, commit)], &[]),
+        ("a_mission", Some(ELSEWHERE), vec![], &[]),
+        ("passing", None, vec![(0.0, |game| game.velocity = [0.0, 60.0, 0.0])], &[]),
+        ("just_landed", None, vec![(0.0, landed), (10.0, |game| game.sun_k = 350.0)], &[]),
+    ];
+    for (case, mission, changes, orders) in cases {
+        let mut game = game_at_the_edge_of_shade();
+        game.fit_cast_gear();
+        game.later = changes;
+        let (state, log) = watch_game(&mut game, case, 90, mission).await;
+        let mut own: Vec<_> = named(&log, "arbiter").iter().map(|order| order["goal_id"].clone()).collect();
+        own.retain(|goal| goal != "flight");
+        own.dedup();
+        assert_eq!(own, orders, "{case}: at {:?}", game.position);
+        assert_eq!(game.shaded(), !orders.is_empty(), "{case}: at {:?}", game.position);
+        assert_eq!((norm(game.velocity) < 1.0, state.goals.len()), (true, usize::from(mission.is_some())), "{case}");
+    }
+    // `gmind run` flies in the same loop.
+    let mut game = game_at_the_edge_of_shade();
+    game.later = vec![(5.0, opens)];
+    run_mission(&mut game, &parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap(), &RunOptions::default()).await.unwrap();
+    assert_eq!((game.stops > 0, game.shaded()), (true, true), "at {:?}", game.position);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_a_pilot_has_cast_or_taken_through_a_gate_is_not_flown_into_shade() {
+    let jumped = json!({"from_solar_system_id": 30_000_001, "to_solar_system_id": 30_000_002});
+    let landed = json!({"outcome": "arrived", "solar_system_id": 30_000_001});
+    for (event, payload) in [("jumped", jumped), ("cast_arrived", landed)] {
+        let (dir, config) = in_folder(event);
+        let (mut game, _) = game_at_rest();
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        session.ship.rested_in_shade = true;
+        session.signals.ingest(&json!({"event": event, "payload": payload}), None);
+        session.observe().await.unwrap();
+        assert!(!session.ship.rested_in_shade, "{event}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_takes_a_ship_whose_throttle_is_open() {
+    let dir = temp_dir("open_before_a_mission");
+    let mut game = game_at_the_edge_of_shade();
+    let (stack, steps) = (dir.clone(), json!([{"do": "travel", "point": [501_505.0, 0.0, 0.0], "gap": 100}]).to_string());
+    game.then = Some((5.0, Box::new(move || put_on_stack(&stack, &steps))));
+    game.later = vec![(5.0, |game| game.open_throttle(1.0))];
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let orders: Vec<_> = named(&log, "arbiter").iter().map(|order| order["goal_id"].clone()).collect();
+    assert_eq!((orders, named(&log, "mission_done").len()), (vec![json!("flight")], 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_goes_on_when_the_shade_it_waited_in_is_gone() {
+    let mut game = game_at_the_edge_of_shade();
+    // What is left of the rock is too small to give any.
+    game.later = vec![(10.0, |game| game.rock = Some(([500_000.0, 0.0, 9_000.0], 5.0)))];
+    let there = [501_505.0, 3_300.0, 0.0];
+    let steps = json!([{"do": "wait", "seconds": 30}, {"do": "travel", "point": there, "gap": 100}]);
+    let (_, log) = watch_game(&mut game, "shade_gone_for_good", 200, Some(&steps.to_string())).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "arbiter"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_daemon_told_to_stop_before_it_starts_begins_nothing() {
+    let dir = temp_dir("stopped_first");
+    let (mut game, there) = game_at_rest();
+    put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+    let control = dir.join("daemon.control.json");
+    crate::daemon::write_stop_request(&control, "test").unwrap();
+    Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
+    assert!(game.flown_from.is_empty() && game.time_s < 1.0, "{:?} until {} s", game.flown_from, game.time_s);
+    assert!(!control.exists(), "the request would stop the next daemon too");
+    let status = crate::daemon::read_daemon_status(&dir.join("daemon.status.json")).unwrap().unwrap();
+    assert_eq!((status.state.as_str(), status.last_event.as_deref()), ("stopped", Some("stop: test")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_daemon_told_to_stop_stops_its_own_flight_and_no_other() {
+    type Ask = fn(&Path, &str) -> Result<()>;
+    let asks: [Ask; 2] = [crate::daemon::write_stop_request, crate::daemon::write_swap_request];
+    for (ask, own) in asks.into_iter().flat_map(|ask| [(ask, false), (ask, true)]) {
+        let dir = temp_dir("told_to_stop");
+        let (mut game, there) = game_at_rest();
+        if own {
+            put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+        } else {
+            game.mock.set_holds_lease(false);
+            game.call("fly_to", json!({"x": there[0], "y": 0.0, "z": 0.0, "distance": 100})).await.unwrap();
+        }
+        let control = dir.join("daemon.control.json");
+        game.then = Some((5.0, Box::new(move || ask(&control, "test").unwrap())));
+        Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+        assert!((5.0..8.0).contains(&game.time_s), "ended at {} s", game.time_s);
+        assert_eq!(game.stops > 0, own);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_cannot_move_gives_the_lease_back_in_danger() {
+    let mut game = game_in_sunlight(0.0);
+    run_low_on_fuel(&mut game);
+    game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+    game.hits = vec![(5.0, 26.0)];
+    let (_, log) = watch_game(&mut game, "sealed_refuel", 30, None).await;
+    assert_eq!(named(&log, "mode").last().unwrap()["to"], "Escape");
+    let [(_, true), (until_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+    assert!(until_s < 12.0, "held until {until_s} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_that_cannot_move_stays_behind_its_shield_and_leaves_the_lease_free() {
+    // Shot at in sunlight, where a ship that can move flies or casts off.
+    let shield: fn(&mut LeapGame) = |game| {
+        game.shield = Some(Shield::up());
+        game.fit_cast_gear();
+    };
+    for (cruise_mps, prepare, flies) in [(77.7, None, true), (0.0, None, false), (77.7, Some(shield), false)] {
+        let mut game = game_in_sunlight(cruise_mps);
+        prepare.iter().for_each(|prepare| prepare(&mut game));
+        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
+        let (_, log) = watch_game(&mut game, "sealed", 90, None).await;
+        let told: Vec<Value> = named(&log, "held_still").iter().map(|what| what["reason"].clone()).collect();
+        let ordered = game.flown_from.len() + game.refused_flights;
+        assert_eq!((ordered > 0, !game.leases.is_empty()), (flies, flies), "{told:?}");
+        let stays = json!(["the ship cannot move and stays where it is", ""]);
+        assert_eq!(json!(told), if flies { json!([]) } else { stays });
+        let modes: Vec<Value> = named(&log, "mode").iter().map(|mode| mode["to"].clone()).collect();
+        assert!(flies || modes == ["Rest", "Escape", "Rest"], "{modes:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_failure_in_the_sun_the_next_cast_waits_until_the_ship_is_in_shade() {
+    let dir = temp_dir("shade_first");
+    let (fails, casts) = (
+        r#"[{"do": "call", "command": "jump", "arguments": {}}]"#,
+        r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#,
+    );
+    put_all_on_stack(&dir, &[("fails", fails), ("casts", casts)]);
+    let mut game = game_in_sunlight(777.0);
+    game.gate = Some(([0.0; 3], 18_000.0));
+    game.fit_cast_gear();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(named(&log, "goal_failed")[0]["goal_id"], "fails", "{:?}", named(&log, "goal_failed"));
+    let orders = told(&log, "arbiter");
+    let last = |goal: &str| orders.iter().rfind(|order| order.0 == goal).map(|order| order.1).unwrap();
+    assert!(last("fails") < last("P1:park") && last("P1:park") + 5.0 < last("casts"), "{orders:?}");
+    assert_eq!(told(&log, "mission_done").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cast_waits_for_the_flight_of_a_more_urgent_mission() {
+    let dir = temp_dir("cast_later");
+    let (mut game, there) = game_at_rest();
+    let flies = json!([{"do": "travel", "point": there, "gap": 100.0}]).to_string();
+    let casts = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    put_all_on_stack(&dir, &[("flies", flies.as_str()), ("casts", casts)]);
+    game.fit_cast_gear();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let done: Vec<String> = told(&log, "mission_done").into_iter().map(|(goal, _)| goal).collect();
+    assert_eq!(done, ["flies", "casts"], "{:?}", named(&log, "goal_error"));
+    let orders: Vec<String> = told(&log, "arbiter").into_iter().map(|(goal, _)| goal).collect();
+    assert_eq!((orders, game.casts.len()), (vec!["flies".into(), "casts".into()], 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_escape_goes_by_the_overlay_as_it_is_now() {
+    // At 300 K the ship is 200 K short of overheating, and it has 60 km to the next shade.
+    let (dir, long_ago) = (temp_dir("overlay_now"), std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+    let path = dir.join("overlay.toml");
+    let write_first = || {
+        std::fs::write(&path, "avoid_pilots = []\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+    };
+    let write_margin = {
+        let path = path.clone();
+        move || std::fs::write(&path, "min_overheat_margin_k = 250.0\n").unwrap()
+    };
+    // It changes during a session, or between two: the second begins with what the first one was given.
+    for (between, earliest_s) in [(false, 10.0), (true, 0.0)] {
+        write_first();
+        let given = load_overlay_from(&path).unwrap();
+        let mut game = game_in_sunlight(77.7);
+        if between {
+            write_margin();
+        } else {
+            game.then = Some((earliest_s, Box::new(write_margin.clone())));
+        }
+        let _ = std::fs::remove_file(dir.join("watch.ndjson"));
+        let run = watch_session_from(&mut game, &dir, 30, Some(path.clone()), given);
+        let (_, log) = Box::pin(run).await.unwrap();
+        let begun: Vec<f64> = escapes(&log).iter().map(|escape| escape.start).collect();
+        assert!(matches!(begun[..], [at_s] if (earliest_s..earliest_s + 2.0).contains(&at_s)), "{between}: {begun:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A margin that it no longer asks for is given up.
+    let (dir, config) = in_folder("overlay_now");
+    let mut game = game_in_sunlight(77.7);
+    let wide = LocalOverlay { min_overheat_margin_k: Some(250.0), ..LocalOverlay::default() };
+    let mut session = begin(&mut game, &config, &wide).await;
+    let before_k = session.options.limits.overheat_margin_k;
+    session.options.overlay = Arc::default();
+    session.apply_overlay();
+    let usual_k = SafetyLimits::default().overheat_margin_k;
+    assert_eq!((before_k, session.options.limits.overheat_margin_k), (250.0, usual_k));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_failed_aboard_a_ship_that_cannot_move_holds_up_no_other() {
+    let dir = temp_dir("sealed_twice");
+    put_on_stack(&dir, r#"[{"do": "call", "command": "jump", "arguments": {}}]"#);
+    let mut game = game_in_sunlight(0.0);
+    game.gate = Some(([0.0; 3], 18_000.0));
+    let (stack, next) = (dir.join("stack.toml"), dir.join("next.json"));
+    std::fs::write(&next, declared(r#"[{"do": "call", "command": "stop"}]"#)).unwrap();
+    let path = next.display().to_string();
+    let entry = crate::stack::StackFileEntry { id: "next".into(), priority: 1, path, params: BTreeMap::new() };
+    let second = crate::stack::StackFile { format: 1, missions: vec![entry] };
+    game.then = Some((20.0, Box::new(move || crate::stack::save_stack_file(&stack, &second).unwrap())));
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+    assert_eq!((named(&log, "goal_failed").len(), named(&log, "mission_done").len()), (1, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_travel_to_a_point_in_shade_goes_there_from_other_shade() {
+    let point = [500_000.0, 1_500.0, 0.0];
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    let mission = r#"[{"do": "travel", "point": [500000.0, 1500.0, 0.0], "shade": true}]"#;
+    let (_, log) = watch_game(&mut game, "to_shade", 60, Some(mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+    let left_m = norm(sub(point, game.position));
+    assert!(left_m < 110.0, "{left_m:.0} m left");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_travel_to_the_shade_of_an_object_goes_there_from_other_shade() {
+    let mut game = LeapGame::new([508_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.rock = Some(([500_000.0, 0.0, 0.0], 1_000.0));
+    let mission = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#;
+    let (_, log) = watch_game(&mut game, "to_its_shade", 60, Some(mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+    let left_m = norm(sub([501_300.0, 0.0, 0.0], game.position));
+    assert!(left_m < 110.0, "{left_m:.0} m left");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
+    let among_players = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
+    let own = r#"[{"do": "wait", "seconds": 90}, {"do": "shade"}]"#;
+    let back_to_them = r#"[{"do": "travel", "point": [500000.0, 11000.0, 0.0]}]"#;
+    let hit = vec![(9.0, 26.0)];
+    for (mission, hits, ends) in [
+        (among_players, vec![], [1, 0, 0, 0]),
+        (among_players, hit.clone(), [0, 1, 0, 1]),
+        (own, vec![], [1, 0, 0, 0]),
+        (own, hit, [0, 1, 0, 1]),
+        // Without damage, while it turns to leave them. Whoever shot could come after it.
+        (own, vec![(7.5, 0.0)], [0, 1, 0, 1]),
+        (back_to_them, vec![], [0, 1, 0, 0]),
+    ] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        let coming = ([500_000.0, 3_000.0, 20_000.0], [0.0, 0.0, -500.0]);
+        game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+        game.fit_cast_gear();
+        game.hits = hits.clone();
+        let (state, log) = watch_game(&mut game, "a_group", 150, Some(mission)).await;
+        let ended = |name| named(&log, name).len();
+        let failed = named(&log, "goal_failed");
+        let seen = [ended("mission_done"), failed.len(), state.goals.len(), game.plots.len()];
+        assert_eq!(seen, ends, "[done, failed, under way, casts] of {mission}, hits {hits:?}: {failed:?}");
+        assert!(!game.engaged.is_empty(), "{mission} stayed beside them");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_goes_on_after_players_came_by_while_the_ship_turned() {
+    let goal = [500_000.0, 0.0, 300_000.0];
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], goal, 175.0);
+    // They come from there.
+    let coming = ([500_000.0, 3_000.0, 42_000.0], [0.0, 0.0, -2_000.0]);
+    game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
+    let fly = json!([{"do": "travel", "point": goal}]).to_string();
+    let (_, log) = watch_game(&mut game, "came_by_in_the_turn", 150, Some(&fly)).await;
+    let is_interrupted = !named(&log, "goal_error").is_empty() && !escapes(&log).is_empty();
+    assert!(is_interrupted, "{:?}", named(&log, "goal_error"));
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_failed"));
+    assert!(norm(sub(game.position, goal)) < 300.0, "at {:?}", game.position);
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
+    const INTO_SHADE: &str = r#"[{"do": "travel", "point": [501500.0, 0.0, 60000.0]}]"#;
+    const DOWN_THE_SHADE: &str = r#"[{"do": "travel", "point": [503005.0, 0.0, 0.0]}]"#;
+    const MINE: &str = r#"[{"do": "harvest", "kind": "Silicate", "stock": 1, "yields": {"Silicate Ore": 1.0}}]"#;
+    const BESIDE: Vec3 = [440_000.0, 10_000.0, 0.0];
+    const COMING: Vec3 = [465_000.0, 30_000.0, 0.0];
+    fn shell(game: &mut LeapGame, injuries: f64, heat: f64) {
+        let effects = json!([{"key": "heat", "grace": heat}]);
+        let shell = json!({"shell_points": injuries, "shell_points_cap": 100.0, "effects": effects});
+        game.mock.set_default("get_shell_status", shell);
+    }
+    fn mine(from: Vec3, velocity: Vec3, casts: bool) -> LeapGame {
+        let mut game = LeapGame::new([440_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 60.0);
+        (game.rock, game.sunny_k, game.sun_k) = (Some(([500_000.0, 0.0, 0.0], 500.0)), 200.0, 22.7);
+        // They could kill a ship with 2,100 hull points from some 32 km, and it gets away best by a cast at once.
+        game.raiders = vec![("Wright", from, velocity); 8];
+        if casts {
+            game.fit_cast_gear();
+        }
+        game
+    }
+    type Case = (&'static str, &'static str, fn() -> LeapGame, Vec<(f64, Change)>, [usize; 5]);
+    let cases: [Case; 7] = [
+        // The sun gets too hot, at first without telling the injuries that it leads to.
+        ("margin", INTO_SHADE, || game_in_sunlight(777.0), vec![(8.0, |game| game.sunny_k = 470.0)], [1, 1, 1, 0, 0]),
+        (
+            "heat",
+            INTO_SHADE,
+            || game_in_sunlight(777.0),
+            vec![
+                (8.0, |game| (game.sunny_k, _) = (470.0, shell(game, 2.0, 0.92))),
+                (40.0, |game| shell(game, 2.0, 0.0)),
+            ],
+            [1, 1, 1, 0, 0],
+        ),
+        // Nothing that the ship could get away from.
+        ("injuries", DOWN_THE_SHADE, || game_at_rest().0, vec![(8.0, |game| shell(game, 65.0, 0.0))], [5, 0, 0, 1, 0]),
+        ("raiders", MINE, || mine(BESIDE, [0.0; 3], true), vec![], [1, 1, 0, 1, 1]),
+        ("raiders_come", MINE, || mine(COMING, [0.0, -3_000.0, 0.0], true), vec![], [1, 1, 0, 1, 1]),
+        ("raiders_no_gear", MINE, || mine(BESIDE, [0.0; 3], false), vec![], [1, 1, 0, 1, 0]),
+        ("nobody", DOWN_THE_SHADE, || game_at_rest().0, vec![], [0, 0, 1, 0, 0]),
+    ];
+    for (tag, mission, begin, later, ends) in cases {
+        let mut game = begin();
+        game.later = later;
+        let (_, log) = watch_game(&mut game, tag, 120, Some(mission)).await;
+        let count = |name| named(&log, name).len();
+        let seen = [count("goal_error"), escapes(&log).len(), count("mission_done"), count("goal_failed"), game.casts.len()];
+        let why = (named(&log, "goal_error"), named(&log, "goal_failed"), named(&log, "arbiter"));
+        assert_eq!(seen, ends, "{tag}: [interrupted, escapes, done, failed, casts]: {why:#?}");
+        assert!(game.cuts_s.is_empty(), "{tag}");
+        assert!(game.stops >= ends[0], "{tag}: {} stops", game.stops);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cast_that_a_group_interrupts_half_way_goes_on_from_beside_them() {
+    // Too far for one cast, so that it goes in two legs.
+    let half_way = [127e9, 0.0, 0.0];
+    let mut game = LeapGame::new([172e9, 0.0, 0.0], [82e9, 0.0, 0.0], 40.0);
+    game.fit_cast_gear();
+    game.reach_m = 60e9;
+    game.players = [("First", 3e3), ("Second", 4e3), ("Third", 5e3)]
+        .map(|(name, y)| (name, add(half_way, [0.0, y, 0.0]), [0.0; 3]))
+        .into();
+    let cast = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    let (_, log) = watch_game(&mut game, "half_way", 200, Some(cast)).await;
+    let ends = ["goal_error", "goal_failed", "mission_done"].map(|name| named(&log, name));
+    assert_eq!(ends.each_ref().map(Vec::len), [1, 0, 1], "{ends:#?}");
+    // The second leg is broken off while it charges, and goes out once more from beside them.
+    let mut legs: Vec<f64> = game.casts.iter().map(|to| (norm(sub(*to, half_way)) / 1e9).round()).collect();
+    legs.dedup();
+    assert_eq!(legs, [0.0, 45.0], "Gm from half way");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_step_the_loop_looks_again_at_what_is_around_the_ship() {
+    let step = r#"{"do": "call", "command": "stop"}"#;
+    let mut looks = Vec::new();
+    for steps in [1, 4] {
+        let (mut game, _) = game_at_rest();
+        let mission = format!("[{}]", vec![step; steps].join(", "));
+        let (_, log) = watch_game(&mut game, "looks_again", 9, Some(&mission)).await;
+        assert_eq!(named(&log, "mission_done").len(), 1);
+        looks.push(["list_nearby", "list_cargo", "list_abilities", "get_dock_status"].map(|command| game.calls[command]));
+    }
+    // The last two it reads every five seconds as well.
+    assert_eq!([0, 1, 2, 3].map(|n| looks[1][n] - looks[0][n]), [3, 3, 3, 2], "{looks:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_recharges_where_it_is_also_in_the_sun() {
+    let mut game = LeapGame::with_small_rock();
+    (game.sunny_k, game.capacitor_mj) = (200.0, 100.0);
+    let mission = r#"[{"do": "undock"}, {"do": "recharge", "to": 200}]"#;
+    let (_, log) = watch_game(&mut game, "recharge", 90, Some(mission)).await;
+    assert_eq!((named(&log, "mission_done").len(), game.flown_from.len()), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_goal_goes_into_shade_beside_players() {
+    let rock = [520_000.0, 0.0, 0.0];
+    let beside_it = |name, y: f64| (name, [521_000.0, y, 0.0], [0.0; 3]);
+    for players in [vec![], vec![beside_it("First", 1_500.0), beside_it("Second", -1_500.0)]] {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], rock, 0.0);
+        (game.rock, game.sunny_k) = (Some((rock, 1_000.0)), 200.0);
+        let is_free = players.is_empty();
+        game.players = players;
+        let (_, log) = watch_game(&mut game, "shade", 60, Some(r#"[{"do": "shade"}]"#)).await;
+        let ends = ["mission_done", "goal_failed"].map(|name| named(&log, name).len());
+        assert_eq!((ends, game.flown_from.is_empty()), if is_free { ([1, 0], false) } else { ([0, 1], true) });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_drifting_by_does_not_end_a_step_the_leap_could_leave() {
+    let here = [500_000.0, 0.0, 0.0];
+    let mission = format!("[{}]", [r#"{"do": "call", "command": "stop", "parked_ok": 12}"#; 8].join(", "));
+    for (tag, leap_online, done) in [("drifter", true, 1), ("drifter_no_leap", false, 0)] {
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        game.players = vec![("Drifter", [500_000.0, 22_900.0, 0.0], [0.0, -14.2, 0.0])];
+        if !leap_online {
+            let offline = json!({"ship_powered": true, "modules": [
+                {"module_id": 102, "name": "Leap", "online": false, "abilities": [
+                    {"ability": "activate_effect", "usable": false, "reason": "offline"}
+                ]}
+            ]});
+            game.mock.set_default("list_abilities", offline);
+        }
+        let (_, log) = watch_game(&mut game, tag, 30, Some(&mission)).await;
+        assert_eq!(named(&log, "mission_done").len(), done, "{tag}: {:?}", named(&log, "contact"));
+        assert_eq!(game.position == here, leap_online, "{tag}: the ship left or stayed");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_says_so_goes_on_beside_parked_players_whom_the_overlay_would_leave() {
+    let joins: Change = |game| game.players.push(("Second", [501_505.0, 16_000.0, 0.0], [0.0; 3]));
+    for (parked_ok, is_joined, done) in
+        [(None, false, 0), (Some(1), false, 1), (Some(1), true, 0), (Some(2), true, 1)]
+    {
+        let dir = temp_dir("parked");
+        let overlay = dir.join("overlay.toml");
+        std::fs::write(&overlay, "parked_ok = false\n").unwrap();
+        let (mut game, _) = game_at_rest();
+        game.players = vec![("First", [501_505.0, 15_000.0, 0.0], [0.0; 3])];
+        if is_joined {
+            // In the middle of the flight, when only the step looks around.
+            game.later = vec![(20.0, joins)];
+        }
+        let mission = |parked_ok: Option<usize>| {
+            let mut flight = flight_for(20.0);
+            flight["parked_ok"] = json!(parked_ok);
+            json!([{"do": "wait", "seconds": 8, "parked_ok": 1}, flight]).to_string()
+        };
+        // What the next mission allows does not count for the one that flies.
+        let missions = [("flies", mission(parked_ok)), ("next", mission(Some(2)))];
+        put_all_on_stack(&dir, if parked_ok.is_none() { &missions } else { &missions[..1] });
+        // The daemon starts again before the flight.
+        Box::pin(watch_session(&mut game, &dir, 4, Some(overlay.clone()))).await.unwrap();
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let flown = named(&log, "mission_done").iter().filter(|mission| mission["goal_id"] == "flies").count();
+        assert_eq!(flown, done, "{parked_ok:?} {is_joined}: {:?}", named(&log, "goal_error"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaps_out_of_a_group_it_could_not_leave_in_time_and_logs_the_verdicts() {
+    let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+    game.players = vec![
+        ("First", [500_000.0, 3_000.0, 0.0], [0.0; 3]),
+        ("Second", [500_000.0, 4_000.0, 0.0], [0.0; 3]),
+        ("Third", [500_000.0, 5_000.0, 0.0], [0.0; 3]),
+    ];
+    let (_, log) = watch_game(&mut game, "group", 60, None).await;
+    assert_eq!(game.engaged.len(), 1);
+    let left = norm(sub(game.position, game.players[0].1));
+    assert!(left > 25_000.0, "stopped {left:.0} m from them");
+    let verdicts = named(&log, "group_fire");
+    let told: Vec<_> = verdicts
+        .iter()
+        .map(|v| (v["verdict"].as_str().unwrap(), v["attackers"].as_array().unwrap().len()))
+        .collect();
+    assert_eq!((told[0], told[told.len() - 1]), (("leave", 3), ("stay", 0)), "{told:?}");
+    assert!(verdicts[0]["death_chance"].as_f64().unwrap() > 0.5);
+    assert!(verdicts[0]["damage_at_escape"].as_f64().unwrap() > 2_100.0);
+    assert!(verdicts[0]["seconds_to_safety"].as_f64().unwrap() > 9.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaps_past_others_who_stand_on_its_way_out() {
+    // It picks a way of its own each time.
+    for _ in 0..5 {
+        let here = [500_000.0, 0.0, 0.0];
+        let beside = |names: [&'static str; 3], y: f64| names.map(|name| (name, add(here, [0.0, y, 0.0]), [0.0; 3]));
+        let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+        let groups = [beside(["First", "Second", "Third"], 3e3), beside(["Fourth", "Fifth", "Sixth"], -60e3)];
+        game.players = groups.concat();
+        watch_game(&mut game, "two_groups", 40, None).await;
+        let left_m = game.players.iter().map(|player| norm(sub(player.1, game.position)));
+        let left_m = left_m.fold(f64::INFINITY, f64::min);
+        assert_eq!(game.engaged.len(), 1, "{:?}", game.engaged);
+        assert!(left_m > 34_000.0, "stopped {left_m:.0} m from them");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_leaves_a_neighbour_once_the_weapons_file_shows_linked_lasers() {
+    const KNOWN: &str = r#"{"pilots": {"Neighbour": {"Cutting Laser": 4}}}"#;
+    for (tag, written, leaves) in [("weapons", KNOWN, true), ("half_a_file", &KNOWN[..20], false)] {
+        let beside = temp_dir("weapons_file");
+        std::fs::write(beside.join("overlay.toml"), "avoid_pilots = []\n").unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.players = vec![("Neighbour", [500_000.0, 3_000.0, 0.0], [0.0; 3])];
+        let weapons = beside.join(crate::overlay::WEAPONS_FILE);
+        game.then = Some((10.0, Box::new(move || std::fs::write(weapons, written).unwrap())));
+        let overlay_path = Some(beside.join("overlay.toml"));
+        let (_, log) = watch_game_with(&mut game, tag, 40, None, overlay_path).await;
+        let _ = std::fs::remove_dir_all(&beside);
+
+        let verdicts = named(&log, "group_fire");
+        let told = |i: usize| (&verdicts[i]["verdict"], &verdicts[i]["attackers"][0]["together"]);
+        assert_eq!(told(0), (&json!("stay"), &Value::Null), "{tag}");
+        if leaves {
+            assert_eq!(told(1), (&json!("leave"), &json!(4.0)));
+            assert_eq!(named(&log, "overlay_reloaded")[0]["known_weapons"], 1);
+            let left_s = game.engaged[0].0;
+            assert!((10.0..20.0).contains(&left_s), "left after {left_s:.1} s");
+        } else {
+            assert_eq!((verdicts.len(), game.engaged.len()), (1, 0));
+            assert_eq!(named(&log, "overlay_refused").len(), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_goes_on_beside_friends_until_one_of_them_hits_the_ship() {
+    let hits: Change = |game| {
+        game.ship.hull_damage += 41.0;
+        game.tell_of_hit("41 from Mate [TAG] - Cutting Laser - Hits");
+    };
+    for (tag, tribe, later, leaves_s) in [
+        ("friends", Some(vec!["Mate"]), None, None),
+        ("strangers", None, None, Some(10.0..20.0)),
+        ("a_mate_who_shoots", Some(vec!["Mate"]), Some((40.0, hits)), Some(40.0..50.0)),
+    ] {
+        let beside = temp_dir("friends_overlay");
+        let overlay = beside.join("overlay.toml");
+        std::fs::write(&overlay, "[[pilot_profiles]]\nname = \"Pal\"\ntier = \"friend\"\n").unwrap();
+        let (mut game, _) = game_at_rest();
+        game.tribe = tribe;
+        let come: Change = |game| {
+            let place = |name, y| (name, [501_505.0, y, 0.0], [0.0; 3]);
+            game.players = vec![place("Mate", 2_000.0), place("Pal", -3_000.0), place("Drifter", 9_000.0)];
+        };
+        game.later = std::iter::once((10.0, come)).chain(later).collect();
+        let mission = Some(r#"[{"do": "wait", "seconds": 60}]"#);
+        let (_, log) = watch_game_with(&mut game, tag, 90, mission, Some(overlay)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        let left_s = game.engaged.first().map(|(at_s, _)| *at_s);
+        let is_right = leaves_s.as_ref().map_or(left_s.is_none(), |due| left_s.is_some_and(|at_s| due.contains(&at_s)));
+        assert!(is_right, "{tag}: left after {left_s:?} s, not {leaves_s:?}");
+        assert_eq!(named(&log, "mission_done").len(), 1, "{tag}");
+    }
+}
+
+/// A hit by Partner, whose lock the game lists.
+const PARTNER_HITS: Change = |game| {
+    game.attackers = vec!["Partner"];
+    game.ship.hull_damage += 90.0;
+    game.tell_of_hit("90 from Partner [TAG] - Railgun - Hits");
+};
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_spars_goes_on_under_the_fire_of_its_partner_and_of_nobody_else() {
+    let stranger_hits: Change = |game| {
+        game.players.push(("Stranger", add(game.position, [0.0, 0.0, 9_000.0]), [0.0; 3]));
+        game.ship.hull_damage += 90.0;
+        game.tell_of_hit("90 from Stranger - Railgun - Hits");
+    };
+    for (tag, partner, other, leaves_s) in [
+        ("spars", Some("Partner"), None, None),
+        ("spars_with_nobody", None, None, Some(0.0..6.0)),
+        ("another_joins", Some("Partner"), Some((60.0, stranger_hits)), Some(60.0..66.0)),
+    ] {
+        let (dir, config) = in_folder(tag);
+        put_on_stack(&dir, &json!([flight_for(90.0)]).to_string());
+        let (mut game, _) = game_at_rest();
+        game.players = vec![("Partner", add(game.position, [0.0, 0.0, 9_000.0]), [0.0; 3])];
+        // The daemon begins in the middle of a step that has written its partner down, and under that one's fire.
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        session.observe().await.unwrap();
+        let goal_id = session.state.goals[0].id.clone();
+        *progress_of(&mut session.state.goals, &goal_id).unwrap() = json!({"spars_with": partner});
+        session.save();
+        PARTNER_HITS(&mut game);
+        let lets_go: Change = |game| game.attackers.clear();
+        let begun_s = game.time_s;
+        let changes = [(40.0, PARTNER_HITS), (80.0, lets_go)].into_iter().chain(other);
+        game.later = changes.map(|(at_s, change)| (begun_s + at_s, change)).collect();
+
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 200, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let left_s = game.engaged.first().map(|(at_s, _)| at_s - begun_s);
+        let is_right = leaves_s.as_ref().map_or(left_s.is_none(), |due| left_s.is_some_and(|at_s| due.contains(&at_s)));
+        assert!(is_right, "{tag}: left after {left_s:?} s, not {leaves_s:?}");
+        if leaves_s.is_none() {
+            assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", state.goals);
+            assert!(named(&log, "goal_error").is_empty(), "{tag}: {:?}", named(&log, "goal_error"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_partner_did_until_the_first_look_after_the_spar_is_no_attack_and_what_comes_then_is() {
+    // Whether the ship is attacked, whom the game lists as attackers, and whether a defence would fight Partner.
+    let look = async |session: &mut Session<'_, LeapGame>| {
+        let Tick { world, is_attacked, .. } = session.observe().await.unwrap().unwrap();
+        let is_struck = world.ws.threats.under_active_fire || world.ws.threats.hull_damage_rose;
+        (is_attacked || is_struck, world.snap.aggressors.len(), session.lens_tracker.was_hit_by("Partner"))
+    };
+    const CALM: (bool, usize, bool) = (false, 0, false);
+    // A round goes on under the fire of raiders, unless somebody else has hit the ship in the last minute.
+    for (tag, next) in [("after_a_spar", "[]"), ("round_after_a_spar", ROUNDS)] {
+        let (dir, config) = in_folder(tag);
+        put_on_stack(&dir, next);
+        let (mut game, _) = game_at_rest();
+        game.players = vec![("Partner", add(game.position, [0.0, 0.0, 9_000.0]), [0.0; 3])];
+        let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+        assert_eq!(look(&mut session).await, CALM, "{tag}");
+
+        // The step ends in its first run, so that no goal tells whom it was with.
+        let win = CommandProposal {
+            priority: 2,
+            goal_id: "spar".into(),
+            resource: ResourceSlot::HullMotion,
+            command: ShipCommand::Stop,
+            reason: String::new(),
+        };
+        let order = Order::new(win, RunOptions::default());
+        let world = session.observe().await.unwrap().unwrap().world;
+        PARTNER_HITS(session.client);
+        order.options.progress.set(&json!({"spars_with": "Partner"}));
+        session.book(&order, &world, Ok(Value::Null)).await;
+        assert_eq!(look(&mut session).await, CALM, "{tag}: the first look after the spar");
+        session.client.attackers.clear();
+        for _ in 0..2 {
+            assert_eq!(look(&mut session).await, CALM, "{tag}: what the partner did before");
+        }
+        PARTNER_HITS(session.client);
+        assert_eq!(look(&mut session).await, (true, 1, true), "{tag}: an attack after the spar");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_passenger_stays_beside_the_ship_that_takes_it_along_and_its_name_tells_when_it_is_there() {
+    const SIGNAL: &str = "READY TO GO";
+    let mission = format!(
+        r#"[{{"do": "travel", "target": {{"assembly": "Barge"}}, "gap": 30}}, {{"do": "rename_ship", "name": "{SIGNAL}"}},
+            {{"do": "wait", "seconds": 60}}, {{"do": "rename_ship", "name": "Old Name"}}]"#
+    );
+    let (mut game, _) = game_at_rest();
+    (game.tribe, game.called) = (Some(vec!["Mate"]), vec![("Mate", "Barge")]);
+    game.players = vec![("Mate", add(game.position, [2_000.0, 0.0, 0.0]), [0.0; 3])];
+    // The other one's cast takes both away into weak sunlight while this one waits.
+    game.later = vec![(80.0, |game| {
+        assert_eq!(game.names.last().map(|(_, name)| name.as_str()), Some(SIGNAL));
+        (game.position[2], game.players[0].1[2]) = (5.0e10, 5.0e10);
+        (game.landed_s, game.sun_k, game.sunny_k) = (game.time_s, 100.0, 120.0);
+    })];
+    let (_, log) = watch_game(&mut game, "passenger", 150, Some(&mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+    let gap_m = norm(sub(game.position, game.players[0].1));
+    assert!((20.0..60.0).contains(&gap_m), "{gap_m:.0} m away");
+    let [(there_s, signal), (over_s, old)] = game.names.as_slice() else { panic!("{:?}", game.names) };
+    assert_eq!((signal.as_str(), old.as_str()), (SIGNAL, "Old Name"));
+    assert!((60.0..64.0).contains(&(over_s - there_s)), "from {there_s:.0} to {over_s:.0} s");
+    assert_eq!((game.flown_from.len(), game.engaged.len(), game.casts.len()), (1, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_keeps_out_of_an_avoid_zone_the_overlay_names_while_the_daemon_runs() {
+    const DEN: &str = "[[avoid_zones]]\nname = \"Den\"\nposition = [900000.0, 0.0, 0.0]\nradius_m = 5000.0\n";
+    let here = [500_000.0, 0.0, 0.0];
+    for step in ["travel", "route", "cast"] {
+        for (written, goes) in [(DEN, false), ("avoid_pilots = []\n\n", true)] {
+            let beside = temp_dir("den");
+            let overlay = beside.join("overlay.toml");
+            std::fs::write(&overlay, "avoid_pilots = []\n").unwrap();
+            let mut game = LeapGame::new(here, [0.0; 3], 0.0);
+            let path = overlay.clone();
+            game.then = Some((2.0, Box::new(move || std::fs::write(path, written).unwrap())));
+            let mission = format!(
+                r#"[{{"do": "wait", "seconds": 4}}, {{"do": "{step}", "point": [900000.0, 0.0, 0.0]}}]"#
+            );
+            let (_, log) = watch_game_with(&mut game, step, 130, Some(&mission), Some(overlay)).await;
+            let _ = std::fs::remove_dir_all(&beside);
+            assert_eq!(named(&log, "overlay_reloaded").len(), 1, "{step}");
+            if goes {
+                assert_eq!(named(&log, "mission_done").len(), 1, "{step}: {:?}", named(&log, "goal_error"));
+            } else {
+                let why = named(&log, "goal_failed")[0]["error"].to_string();
+                assert!(why.contains("avoid zone"), "{step}: {why}");
+                assert_eq!(game.position, here, "{step}");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_counts_a_catch_by_our_own_locus_as_arrival_and_ends_a_mission_at_a_strange_one() {
+    let (here, home) = ([172.0e9, 0.0, 0.0], [82.0e9, 0.0, 0.0]);
+    let mission = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
+    for (tag, ours, ended) in [("our_locus", true, "mission_done"), ("trap", false, "goal_failed")] {
+        let mut game = LeapGame::new(here, home, 0.0);
+        game.locus = Some((home, ours));
+        let (_, log) = watch_game(&mut game, tag, 20, Some(mission)).await;
+        let ends = |name: &str| named(&log, name).len();
+        assert_eq!((ends("mission_done"), ends("goal_failed")), (usize::from(ours), usize::from(!ours)));
+        assert_eq!((ends("goal_error"), ends(ended)), (usize::from(!ours), 1), "{tag}");
+        assert_eq!((game.casts.len(), game.flown_from.len()), (1, 0), "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_casts_to_another_star_and_ends_the_mission_when_a_hull_stays_behind() {
+    for (tag, distance_m, fails, lays, end) in [
+        ("star", 15.0, None, 1, "mission_done"),
+        ("left_behind", 44.0, None, 1, "goal_failed"),
+        ("nowhere", 15.0, Some("nowhere"), 2, "goal_failed"),
+    ] {
+        let mut game = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.laid.torches, game.laid.hulls, game.laid.fails) = (6, vec![("Barge", distance_m)], fails);
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, r#"[{"do": "laid_cast", "system": "SYS-B", "along": ["Barge"]}]"#);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let count = |name: &str| named(&log, name).len();
+        assert_eq!((count("mission_done") + count("goal_failed"), count(end)), (1, 1), "{tag}");
+        let there = if fails.is_none() { 4 } else { 0 };
+        assert_eq!((game.laid.laid.len(), game.jump_stage()), (lays, there), "{tag}");
+        assert_eq!(atlas.shortest_gate_route(30_000_001, 30_000_002), None, "a cast is no gate");
+        assert_eq!(count("gate_jump"), 0);
+        let landed = named(&log, "cast_completed");
+        assert!(landed.iter().all(|cast| cast["dest_system_id"] == 30_000_002), "{landed:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemon_comes_home_from_beyond_a_systems_edge_though_a_cast_misses() {
+    for (tag, misses) in [("home", 0), ("home_at_last", 1)] {
+        let mut game = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
+        (game.laid.torches, game.laid.scatter_m, game.laid.misses) = (9, 9.9e9, misses);
+        let dir = temp_dir(tag);
+        put_on_stack(&dir, r#"[
+            {"do": "laid_cast", "point": [1.0e14, 0, 0]},
+            {"do": "laid_cast", "system": "30000002", "size_ls": 50000}
+        ]"#);
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+        let atlas = ghost_world::atlas::Atlas::load(&dir.join("atlas.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let errors = named(&log, "goal_error");
+        assert_eq!((named(&log, "mission_done").len(), errors.len()), (1, misses), "{tag}: {errors:?}");
+        assert_eq!((game.system_id(), game.laid.laid.len()), (30_000_002, 2 + misses), "{tag}");
+        assert_eq!(atlas.shortest_gate_route(30_000_001, 30_000_002), None, "a cast is no gate");
+        let between = game.laid.laid.windows(2).map(|lays| lays[1].0 - lays[0].0);
+        let slowest_s = between.fold(0.0, f64::max);
+        assert!(slowest_s < 42.0, "{tag}: {slowest_s:.1} s from one lay to the next");
+    }
+}
+

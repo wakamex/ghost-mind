@@ -1,0 +1,1272 @@
+use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn no_order_goes_by_a_look_from_before_the_lease_was_claimed_anew() {
+    let (dir, config) = in_folder("reclaimed");
+    let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+    let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+    assert!(session.observe().await.unwrap().is_some());
+    session.heartbeat.mark_reclaimed();
+    assert!(session.observe().await.unwrap().is_none());
+    assert!(session.observe().await.unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_modules_are_looked_up_again_when_the_ship_has_its_power_back() {
+    let (dir, config) = in_folder("power");
+    let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+    let mut session = begin(&mut game, &config, &LocalOverlay::default()).await;
+    // The game tells of the power every few ticks.
+    for (powered, looks) in [(true, 1), (false, 1), (true, 2), (true, 2)] {
+        session.client.mock.set_default("list_abilities", json!({"ship_powered": powered, "modules": []}));
+        for _ in 0..6 {
+            session.observe().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!((session.was_powered, session.client.calls["list_modules"]), (powered, looks));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ship_gets_the_name_that_the_overlay_wants() {
+    let (dir, config) = in_folder("name");
+    for (wanted, renames) in [(None, 0), (Some(" "), 0), (Some("Example"), 1)] {
+        let mut game = LeapGame::new([172.0e9, 0.0, 0.0], [0.0; 3], 0.0);
+        let overlay = LocalOverlay { preferred_ship_name: wanted.map(str::to_owned), ..LocalOverlay::default() };
+        for _ in 0..2 {
+            begin(&mut game, &config, &overlay).await;
+            assert_eq!(game.names.len(), renames, "{wanted:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_the_next_tick_ends_with_an_event_or_with_the_leap() {
+    let (signals, options) = (EventSignals::new(), RunOptions::default());
+    let mut client = MockClient::new();
+    client.set_default("get_ship_state", json!({"position": [1.0e6, 0.0, 0.0], "speed": 0.0}));
+    client.set_default("get_flight_input", json!({"forward": [-1.0, 0.0, 0.0]}));
+    let tick = Duration::from_secs(1);
+    let looks = |client: &MockClient| {
+        client.history().iter().filter(|call| call.command == "get_flight_input").count()
+    };
+
+    let started = Instant::now();
+    let leg = LeapLeg::toward(&mut client, json!(1), [0.0; 3], 0.0, &RunOptions::default()).await;
+    let leap = LeapUnderWay { goal_id: "flight".into(), leg, coasts: false, due: started + tick / 2 };
+    let leap = leap.look(&mut client, &options).await.ongoing;
+    assert_eq!(looks(&client), 0, "it looked before the look was due");
+
+    signals.ingest(&json!({"event": "came_to_rest", "payload": {}}), None);
+    let no_fight = || None::<(&FightTrack, &mut MockClient)>;
+    let no_helm = || None::<(&mut Helm, &mut MockClient)>;
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
+    assert!(leap.is_some() && started.elapsed().is_zero(), "the event did not end the wait");
+
+    // The game refuses the Leap at the first look.
+    client.push_error("activate_module", GameError::new(-32000, "client", "no capacitor"));
+    let leap = wait_for_tick(started + tick, leap, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
+    assert!(leap.is_none());
+    assert_eq!((looks(&client), started.elapsed()), (1, tick / 2), "the next tick is late");
+
+    let leap = wait_for_tick(started + tick, None, no_fight(), no_helm(), &signals, &mut client, &options).await.ongoing;
+    assert!(leap.is_none());
+    assert_eq!(started.elapsed(), tick);
+}
+
+#[tokio::test]
+async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently_and_preempts_on_pipe1_hit()
+{
+    let dir = temp_dir("concurrent");
+    let stack_path = dir.join("stack.toml");
+    let travel_path = dir.join("travel.json");
+    let craft_path = dir.join("craft.json");
+    let travel = r#"[{"do": "travel", "point": [50000.0, 0.0, 0.0], "gap": 50.0}]"#;
+    let craft = r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#;
+    std::fs::write(&travel_path, declared(travel)).unwrap();
+    std::fs::write(&craft_path, declared(craft)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![
+                crate::stack::StackFileEntry {
+                    id: "fg-travel".into(),
+                    priority: 2,
+                    path: travel_path.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+                crate::stack::StackFileEntry {
+                    id: "bg-craft".into(),
+                    priority: 1,
+                    path: craft_path.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default(
+        "get_shell_status",
+        json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+    );
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default(
+        "list_landmarks",
+        json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+    );
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+    );
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+    client.push_reply(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+    );
+    client.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
+    );
+    client.set_default("fly_to", json!({"ok": true}));
+    client.set_default("start_job", json!({"ok": true}));
+    client.set_default("collect_output", json!({"ok": true}));
+    client.set_default("stop", json!({"ok": true}));
+
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let signals = EventSignals::new();
+    let heartbeat = LeaseHeartbeat::new();
+    // Tick 1: both bg-craft (`start_job`) AND fg-travel (`fly_to`) fire on the SAME tick!
+    // Tick 2: simulate Pipe 1 `industry_job_ready` -> collects craft while continuing travel!
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        Arc::clone(&signals),
+        Arc::clone(&heartbeat),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.ticks, 2);
+    assert!(
+        client.history().iter().any(|c| c.command == "fly_to"),
+        "foreground travel must run"
+    );
+    assert!(
+        client.history().iter().any(|c| c.command == "start_job"),
+        "background craft must run concurrently on free Printer slot"
+    );
+
+    // Now inject a Pipe 1 manual Cutting Laser hit -> P0 Safety Shield preempts immediately!
+    signals.ingest(
+        &json!({"event": "game_message", "payload": {"kind": "combat", "text": "95 hits from RaiderLaser"}}),
+        None,
+    );
+    let cfg2 = DaemonConfig { max_ticks: 1, ..cfg };
+    let rep2 = run_arbiter_daemon_session(
+        &mut client,
+        &cfg2,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        signals,
+        heartbeat,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep2.guard_escapes, 1, "Pipe 1 combat hit must trigger P0 safety escape");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_swap_waits_for_safe_boundary_then_persists_state_and_exits() {
+    let dir = temp_dir("swap");
+    let ctrl_path = dir.join("daemon.control.json");
+    let status_path = dir.join("daemon.status.json");
+    let state_path = dir.join("daemon_state.json");
+    crate::daemon::write_swap_request(&ctrl_path, "upgrade to v0.2.0").unwrap();
+
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    // Tick 1: hot sunlit + hostile raider -> P0 escape active -> swap MUST WAIT!
+    // Tick 2: safe shaded + no threats -> chain closes -> swap saves state and exits cleanly!
+    client.push_reply(
+        "get_temperature",
+        json!({"external": 650.0, "internal": 460.0, "overheat_at": 500.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    client.push_reply(
+        "list_ships",
+        json!({"ships": [{"ball_id": "r-1", "npc": true, "name": "Raider", "distance": 5_000.0, "attacking_me": true}]}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+    );
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+    client.set_default("fly_to", json!({"ok": true}));
+    client.set_default("stop", json!({"ok": true}));
+
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: ctrl_path.clone(),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 10,
+    };
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(rep.stopped_cleanly);
+    assert!(rep.ticks >= 2, "swap must defer past tick 1 active escape");
+    assert!(
+        rep.stop_reason.as_deref().is_some_and(|r| r.starts_with("swap:")),
+        "{:?}",
+        rep.stop_reason
+    );
+    assert!(!ctrl_path.exists(), "swap control file must be cleared on handoff");
+    assert!(state_path.exists(), "daemon_state.json must be flushed before swap exit");
+    let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
+    assert_eq!(st.state, "ready_for_swap");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reloads_overlay() {
+    let dir = temp_dir("watch_parity");
+    let log_path = dir.join("watch.ndjson");
+    let overlay_path = dir.join("overlay.toml");
+    let stack_path = dir.join("stack.toml");
+    let craft_path = dir.join("craft.json");
+    std::fs::write(&overlay_path, "avoid_pilots = []\n").unwrap();
+    let craft = r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1, "keep": ["Platinoids"]}]"#;
+    std::fs::write(&craft_path, declared(craft)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "salves".into(),
+                priority: 2,
+                path: craft_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    raw.set_default("get_beam_state", json!({"firing": false}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default(
+        "list_modules",
+        json!({"modules": [{"module_id": 55, "type_name": "Cutting Laser"}]}),
+    );
+    let stacks = crate::exec::craft::tests::stock_up(&mut raw, 77);
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.push_reply(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+    );
+    raw.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
+    );
+    raw.set_default("start_job", json!({"ok": true}));
+    raw.set_default("collect_output", json!({"ok": true}));
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: Some(overlay_path),
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 32,
+    };
+    let signals = EventSignals::new();
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(logged);
+    drop(sink);
+
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"args\":{\"module_id\":55},\"kind\":\"poll\",\"name\":\"get_beam_state\""), "{body}");
+    let job = format!("\"args\":{{\"item_ids\":{stacks},\"module_id\":11,\"recipe_id\":77,\"runs\":1}},\"kind\":\"poll\",\"name\":\"start_job\"");
+    assert!(body.contains(&job), "{body}");
+    assert!(body.contains("\"args\":{\"module_id\":11},\"kind\":\"poll\",\"name\":\"collect_output\""), "{body}");
+    assert!(body.contains("\"name\":\"list_overview\""), "{body}");
+    assert!(body.contains("\"from\":\"Rest\",\"to\":\"Mission\""), "{body}");
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"craft_started\""), "{body}");
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"crafted\""), "{body}");
+
+    let state_path = dir.join("daemon_state.json");
+    assert!(state_path.exists(), "daemon_state.json must be saved");
+    let persisted = ArbiterState::load(&state_path).unwrap();
+    assert!(
+        persisted.active_jobs.is_empty(),
+        "CollectCraft must clear active_jobs in daemon_state.json, found {:?}",
+        persisted.active_jobs
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
+    let dir = temp_dir("park_now");
+    let ctrl_path = dir.join("daemon.control.json");
+    let status_path = dir.join("daemon.status.json");
+    let stack_path = dir.join("stack.toml");
+    let travel_path = dir.join("travel.json");
+    std::fs::write(&travel_path, declared(r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "far-trip".into(),
+                priority: 1,
+                path: travel_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    crate::daemon::write_park_request(&ctrl_path, "alarm triggered").unwrap();
+
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 20.0}),
+    );
+    // Tick 1: sunlit -> park flies to nearest shade behind ast-1.
+    // Tick 2: shaded and moving -> park issues Stop and transitions to parked_in_shade.
+    client.push_reply(
+        "get_temperature",
+        json!({"external": 480.0, "internal": 200.0, "overheat_at": 500.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default("list_overview", json!({"objects": []}));
+    client.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    client.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "ast-1", "category_name": "Asteroid", "type_name": "Silicate", "distance": 1_500.0}]}),
+    );
+    client.set_default(
+        "get_direction",
+        json!({"direction": [1.0, 0.0, 0.0], "centre_distance": 1_700.0, "distance": 1_500.0}),
+    );
+    client.set_default("get_collision_shapes", json!({"shapes": []}));
+    client.set_default("fly_to", json!({"ok": true}));
+    client.set_default("stop", json!({"ok": true}));
+
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: ctrl_path.clone(),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+
+    let fly_calls: Vec<_> = client.history().iter().filter(|c| c.command == "fly_to").collect();
+    assert!(!fly_calls.is_empty(), "park while sunlit must fly to nearest certified shade");
+    assert!(
+        fly_calls.iter().all(|c| c.arguments["x"].as_f64().unwrap_or(0.0) < 50_000.0),
+        "park must preempt the 90 km mission destination: {fly_calls:?}"
+    );
+    assert!(client.history().iter().any(|c| c.command == "stop"), "park in shade must stop");
+    let persisted = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(persisted.goals.is_empty(), "park must clear active mission goals");
+    assert!(ctrl_path.exists(), "park control file must remain active until cleared");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_reserve() {
+    let dir = temp_dir("fuel_guard");
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    // Tick 1: bays dry (0 kg) + ship unpowered; after refuel bays are 200 kg so tick 2 restores power,
+    // while total fuel (200 + 100 = 300 kg < 500 kg reserve) emits decision/fuel_low.
+    raw.push_reply(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 0.0}),
+    );
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 200.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": false, "abilities": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0}]}),
+    );
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default("refuel", json!({"loads": 1, "pending": false}));
+    raw.set_default("set_ship_power", json!({"ok": true}));
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    let inner = logged.into_inner();
+    drop(sink);
+
+    assert!(inner.history().iter().any(|c| c.command == "refuel" && c.arguments == json!({"item_id": 5001})));
+    assert!(inner.history().iter().any(|c| c.command == "set_ship_power" && c.arguments == json!({"on": true})));
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"goal_id\":\"P1:fuel_guard\"") && body.contains("\"goal_id\":\"P1:power\""), "{body}");
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"fuel_low\""), "{body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_removals() {
+    let dir = temp_dir("fail_reconcile");
+    let log_path = dir.join("watch.ndjson");
+    let status_path = dir.join("daemon.status.json");
+    let stack_path = dir.join("stack.toml");
+    let bad_cast = dir.join("bad_cast.json");
+    let keep_travel = dir.join("keep_travel.json");
+    std::fs::write(&bad_cast, declared(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#)).unwrap();
+    std::fs::write(&keep_travel, declared(r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![
+                crate::stack::StackFileEntry {
+                    id: "bad-cast".into(),
+                    priority: 1,
+                    path: bad_cast.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+                crate::stack::StackFileEntry {
+                    id: "long-route".into(),
+                    priority: 2,
+                    path: keep_travel.display().to_string(),
+                    params: BTreeMap::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 500.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default("list_cargo", json!({"items": []}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default("fly_to", json!({"ok": true}));
+    // Force invalid_params on get_cast_quote so bad-cast drops immediately on attempt 1!
+    raw.push_error(
+        "get_cast_quote",
+        gmind_client::GameError::new(-32602, "invalid_params", "bad cast param"),
+    );
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path.clone(),
+        control_file: dir.join("daemon.control.json"),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _ = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+
+    let state_after_fail = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(
+        !state_after_fail.goals.iter().any(|g| g.id == "bad-cast"),
+        "fatal invalid_params must drop failing goal immediately"
+    );
+    assert!(
+        state_after_fail.goals.iter().any(|g| g.id == "long-route"),
+        "other valid goals stay active"
+    );
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"kind\":\"decision\",\"name\":\"goal_failed\""), "{body}");
+    let removals = || {
+        let removed = decisions(&log_path).into_iter().filter(|r| r["name"] == "goal_removed");
+        removed.map(|r| r["payload"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(removals(), [json!(null); 0], "a failed goal is not a removed one");
+
+    // Now empty stack.toml (missions = []) -> declarative reconciliation must remove long-route!
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![],
+        },
+    )
+    .unwrap();
+    let _ = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let state_after_empty = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(
+        state_after_empty.goals.is_empty(),
+        "emptying stack.toml must remove active goals from daemon_state.json"
+    );
+    sink.flush();
+    let reason = "removed from stack manifest";
+    assert_eq!(removals(), [json!({"goal_id": "long-route", "reason": reason})]);
+
+    drop(logged);
+    drop(sink);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
+    let dir = temp_dir("preemptive_fuel");
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 350.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default(
+        "list_cargo",
+        json!({"items": [
+            {"type_name": "D-Fuel", "type_id": 98667, "is_fuel": true, "quantity": 100.0},
+            {"type_name": "Oxidiser", "type_id": 98215, "quantity": 45.0},
+            {"type_name": "Organics", "type_id": 96697, "quantity": 600.0}
+        ]}),
+    );
+    raw.push_reply(
+        "list_industry",
+        json!({"modules": [{"module_id": 88, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+    );
+    raw.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 88, "name": "Emergency Printer", "job": {"state": "ready"}}]}),
+    );
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default("start_job", json!({"ok": true}));
+    raw.set_default("collect_output", json!({"ok": true}));
+
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(30_000_001);
+    overlay.fuel.return_casts_from_away = Some(4);
+    overlay.fuel.per_cast_fuel_kg = Some(170.0);
+    overlay.fuel.escape_reserve_kg = Some(200.0);
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let signals = EventSignals::new();
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::by(overlay)
+        },
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    let inner = logged.into_inner();
+    drop(sink);
+
+    assert!(
+        inner.history().iter().any(|c| c.command == "start_job"
+            && c.arguments["module_id"] == json!(88)
+            && c.arguments["recipe_id"] == json!(RECIPE_FIELD_FUEL_ID)
+            && c.arguments["runs"].as_u64().is_some_and(|r| (1..=5).contains(&r))),
+        "expected pre-emptive r300 Field Fuel print on Emergency Printer: {:?}",
+        inner.history()
+    );
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"fuel_headroom\""), "{body}");
+    assert!(body.contains("\"goal_id\":\"P1:fuel_print\""), "{body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_mission() {
+    let dir = temp_dir("bingo_home");
+    let log_path = dir.join("watch.ndjson");
+    let stack_path = dir.join("stack.toml");
+    let survey_path = dir.join("survey.json");
+    let home_path = dir.join("home.json");
+    std::fs::write(&survey_path, declared(r#"[{"do": "cast", "target_id": 600001}]"#)).unwrap();
+    std::fs::write(&home_path, declared(r#"[{"do": "wait", "seconds": 1}]"#)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "survey-1".into(),
+                priority: 2,
+                path: survey_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    // Away system with 700 kg fuel (0 cargo): 4 return casts * 170 + 200 escape = 880 kg floor.
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 700.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default("list_cargo", json!({"items": []}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+    );
+    raw.set_default("cast_plot", json!({"ok": true}));
+
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(30_000_001);
+    overlay.fuel.home_mission = Some(home_path.display().to_string());
+    overlay.fuel.return_casts_from_away = Some(4);
+    overlay.fuel.escape_reserve_kg = Some(200.0);
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::by(overlay)
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    let inner = logged.into_inner();
+    drop(sink);
+
+    // Cast MUST NOT have been plotted (refused at bingo_fuel before cast_plot!).
+    assert!(
+        !inner.history().iter().any(|c| c.command == "cast_plot"),
+        "bingo fuel must refuse outbound cast before cast_plot"
+    );
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"bingo_fuel\""), "{body}");
+    assert!(body.contains("\"name\":\"bingo_home_queued\""), "{body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harvest_search() {
+    let dir = temp_dir("escape_drop_goal_failed");
+    let log_path = dir.join("watch.ndjson");
+    let status_path = dir.join("daemon.status.json");
+    let stack_path = dir.join("stack.toml");
+    let harvest_path = dir.join("harvest.json");
+    let harvest = r#"[{"do": "harvest", "kind": "Ingot", "stock": 100.0, "yields": {"Tetrataenite": 1.0}}]"#;
+    std::fs::write(&harvest_path, declared(harvest)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "survey-hot-site".into(),
+                priority: 1,
+                path: harvest_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    // Tick 1: extreme 1,100 K sunlight + internal 470 K (Inflight heat escape, drops foreground).
+    // Tick 2: shaded (2.7 K) + cool (120 K) -> EscapeTick::Resolved { drop_foreground: true }.
+    raw.push_reply(
+        "get_temperature",
+        json!({"external": 1100.0, "internal": 470.0, "overheat_at": 500.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 120.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 800.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    let salve = json!({"items": [{"item_id": 7, "type_name": "Thermal Salve", "quantity": 1}]});
+    raw.set_default("list_cargo", salve);
+    raw.set_default("use_item", json!({"used": true}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default(
+        "list_nearby",
+        json!({"objects": [{"ball_id": "grist-1", "type_name": "Grist", "group_name": "Asteroid", "distance": 6_000.0}]}),
+    );
+    raw.set_default(
+        "list_signatures",
+        json!({"signatures": [{"scan_id": "-1000000000000000099", "title": "Belt", "distance": 260_000.0}]}),
+    );
+    raw.set_default("stop", json!({"ok": true}));
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: status_path.clone(),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            auto_resume: false,
+            log: Some(sink.clone()),
+            ..RunOptions::default()
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(logged);
+    drop(sink);
+
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"harvest_search\""), "sunlit heat escape must still log harvest_search: {body}");
+    assert!(body.contains("\"Grist\":1"), "{body}");
+    assert!(body.contains("\"name\":\"goal_failed\""), "displaced foreground goal must emit goal_failed: {body}");
+    assert!(body.contains("\"goal_id\":\"survey-hot-site\""), "{body}");
+    assert!(body.contains("displaced by escape"), "{body}");
+
+    let st = crate::daemon::read_daemon_status(&status_path).unwrap().unwrap();
+    assert_eq!(st.last_event.as_deref(), Some("goal_failed: survey-hot-site"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
+    let dir = temp_dir("bingo_home_route");
+    let log_path = dir.join("watch.ndjson");
+    let stack_path = dir.join("stack.toml");
+    let survey_path = dir.join("survey.json");
+    std::fs::write(&survey_path, declared(r#"[{"do": "cast", "target_id": 600001}]"#)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                id: "survey-away".into(),
+                priority: 2,
+                path: survey_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut raw = MockClient::new();
+    raw.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30_000_003, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    raw.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    raw.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    raw.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 257.0, "fuel": 700.0}),
+    );
+    raw.set_default("list_ships", json!({"ships": []}));
+    raw.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    raw.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    raw.set_default("get_cast_status", json!({"plotted": false}));
+    raw.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    raw.set_default("list_modules", json!({"modules": []}));
+    raw.set_default("list_cargo", json!({"items": []}));
+    raw.set_default("list_overview", json!({"objects": []}));
+    raw.set_default("list_landmarks", json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}));
+    raw.set_default("list_nearby", json!({"objects": []}));
+    raw.set_default(
+        "get_cast_quote",
+        json!({"castable": true, "arrival": 1.0, "fuel_kg": 170.0, "landing_spread": 50.0, "external_k": 2.7}),
+    );
+    raw.set_default("cast_plot", json!({"ok": true}));
+
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(30_000_001);
+    overlay.fuel.home_system_name = Some("SYS-HOME".into());
+    overlay.fuel.home_point = Some([10_000.0, 0.0, 0.0]);
+    overlay.fuel.home_mission = Some("route".into());
+    overlay.fuel.return_casts_from_away = Some(4);
+    overlay.fuel.escape_reserve_kg = Some(200.0);
+
+    let mut logged = crate::telemetry::LoggingClient::new(raw, sink.clone());
+    let cfg = DaemonConfig {
+        stack_file: stack_path,
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 1,
+    };
+    let _rep = run_arbiter_daemon_session(
+        &mut logged,
+        &cfg,
+        &RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink.clone()),
+            ..RunOptions::by(overlay)
+        },
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(logged);
+    drop(sink);
+
+    let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(body.contains("\"name\":\"bingo_fuel\""), "{body}");
+    assert!(body.contains("\"name\":\"bingo_home_queued\""), "{body}");
+    assert!(body.contains("\"mode\":\"route\""), "{body}");
+
+    let st = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+    assert!(
+        st.goals.iter().any(|g| g.id == "bingo-home"
+            && matches!(&g.goal, GoalKind::DelegatedStep { step, .. } if matches!(step.as_ref(), Step::GoHome { .. }))),
+        "expected bingo-home GoHome goal in daemon_state.json: {:?}",
+        st.goals
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lost() {
+    let dir = temp_dir("lease_gone");
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    client.set_default("get_shell_status", json!({"shell_points": 2.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 100.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 5001, "type_name": "D-Fuel", "type_id": 98667, "quantity": 100.0}]}),
+    );
+    client.set_default("refuel", json!({"loads": 1, "pending": false}));
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 1,
+    };
+    let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+    let refuels = |c: &MockClient| c.history().iter().filter(|r| r.command == "refuel").count();
+
+    // A ship this low on fuel is refuelled at once.
+    client.set_holds_lease(false);
+    run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let sent = refuels(&client);
+    assert!(sent > 0 && client.holds_lease());
+
+    // Nothing would renew it any more.
+    let heartbeat = LeaseHeartbeat::new();
+    heartbeat.mark_lost();
+    let err = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        heartbeat,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("writer lease"), "{err:#}");
+    assert_eq!(refuels(&client), sent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
