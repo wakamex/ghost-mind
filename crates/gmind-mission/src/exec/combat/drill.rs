@@ -57,9 +57,18 @@ pub(super) fn wrong_pilot(
     Some(format!("kite_drill with pilot refused: pilot {pilot_id} {why}"))
 }
 
-/// Checks `never_attack`, the friends and the tribe, and the duel policy before switching on or loading any gun for a
-/// `kite_drill` with `pilot`. Returns the target's ball id when found, and the moves by which the policy attacks that
-/// ship, none for an unarmed drill.
+/// Default maneuver lines for an ordered player attack when no duel table supplies flyable moves
+/// and the mission did not specify `moves`: retreat at 40% hull and circle inside weapon reach.
+fn default_pilot_attack_moves(max_range_m: f64) -> Vec<String> {
+    let keep_km = ((max_range_m * 0.6) / 1_000.0).clamp(3.0, 24.0).round();
+    vec!["when hull < 40%: leave".to_owned(), format!("otherwise: keep {keep_km:.0} km, circle")]
+}
+
+/// Checks advisory inputs (`never_attack`, friends/tribe, and the duel policy) before an ordered
+/// `kite_drill` with `pilot`. Unarmed drills still require a friend or tribe target. Armed ordered
+/// attacks never refuse on missing/listed `never_attack`, missing/failing duel policy, or friend
+/// and tribe lists: objections are logged loudly as `pilot_attack_advisory`, and when no duel
+/// table supplies moves the drill falls back to sane default moves with a 40% hull retreat point.
 pub(super) async fn preflight_pilot(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
@@ -79,39 +88,70 @@ pub(super) async fn preflight_pilot(
         return Ok((ball_id_text(&ship["ball_id"]), Vec::new()));
     }
 
-    let Some(never_attack) = &ctx.options.overlay.never_attack else {
-        bail!("kite_drill with pilot refused: never_attack is not set in overlay.toml");
-    };
-    if never_attack.contains(&pilot_id) {
-        bail!("kite_drill with pilot refused: pilot {pilot_id} is on never_attack");
+    let mut warnings: Vec<String> = Vec::new();
+    match &ctx.options.overlay.never_attack {
+        None => warnings.push("never_attack is not set in overlay.toml".to_owned()),
+        Some(never_attack) if never_attack.contains(&pilot_id) => {
+            warnings.push(format!("pilot {pilot_id} is on never_attack"));
+        }
+        Some(_) => {}
     }
-    let Some(policy) = ctx.options.limits.duel_policy.as_deref() else {
-        bail!("kite_drill with pilot refused: there is no duel policy");
-    };
     if me.is_none() {
-        bail!("kite_drill with pilot refused: the character number of the ship's own pilot is not known");
+        warnings.push("the character number of the ship's own pilot is not known".to_owned());
+    } else if let Err(err) = know_tribe_now(client, me).await {
+        warnings.push(format!("could not list tribe members: {err:#}"));
     }
-    know_tribe_now(client, me).await.context("kite_drill with pilot refused: could not list tribe members")?;
+
     let ships = client.call("list_ships", json!({})).await?;
     let ship = ships["ships"].as_array().into_iter().flatten().find(|ship| is_pilot_id(ship, pilot_id));
     let Some(ship) = ship else {
-        if client.kept().is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id))) {
-            bail!("kite_drill with pilot refused: pilot {pilot_id} is a member of our tribe");
-        }
         bail!("kite_drill with pilot refused: pilot {pilot_id} is not in list_ships");
     };
+
     if let Some(why) = wrong_pilot(client, ship, pilot_id, false, &ctx.options.limits) {
-        bail!(why);
+        warnings.push(why);
     }
     let text = |key: &str| ship[key].as_str().unwrap_or_default();
-    let range_m = ship["distance"].as_f64().context("list_ships gives no distance to the pilot's ship")?;
-    let (way, lines) = policy
-        .attack(now_ms(), text("name"), text("pilot_name"), range_m)
-        .context("kite_drill with pilot refused by the duel policy")?;
-    let (kills, dies) = (&way.kills, &way.dies);
-    let opens = json!({"pilot": pilot_id, "ship": text("name"), "range_m": range_m.round(), "way": way.way, "kills": kills, "dies": dies, "moves": lines});
+    let range_m = ship["distance"].as_f64().unwrap_or(0.0);
+    let (way_name, kills, dies, lines, used_default) = match ctx.options.limits.duel_policy.as_deref() {
+        Some(policy) => {
+            let (picked, policy_warnings) = policy.advise_attack(now_ms(), text("name"), text("pilot_name"), range_m);
+            warnings.extend(policy_warnings);
+            match picked {
+                Some((way, lines)) => (way.way.clone(), way.kills.clone(), way.dies.clone(), lines, false),
+                None => ("default".to_owned(), Vec::new(), Vec::new(), default_pilot_attack_moves(params.max_range_m), true),
+            }
+        }
+        None => {
+            warnings.push("no duel policy loaded; using default attack moves and 40% hull retreat".to_owned());
+            ("default".to_owned(), Vec::new(), Vec::new(), default_pilot_attack_moves(params.max_range_m), true)
+        }
+    };
+    log_pilot_advisory(ctx.options, pilot_id, text("name"), text("pilot_name"), &warnings);
+    let opens = json!({
+        "pilot": pilot_id,
+        "ship": text("name"),
+        "range_m": range_m.round(),
+        "way": way_name,
+        "kills": kills,
+        "dies": dies,
+        "moves": lines,
+        "default_moves": used_default,
+        "warnings": warnings,
+    });
     ctx.options.log_decision("drill_opens", opens);
     Ok((ball_id_text(&ship["ball_id"]), lines))
+}
+
+fn log_pilot_advisory(options: &RunOptions, pilot_id: u64, ship: &str, pilot_name: &str, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    options.log_decision(
+        "pilot_attack_advisory",
+        json!({"pilot": pilot_id, "ship": ship, "pilot_name": pilot_name, "warnings": warnings}),
+    );
+    options.say(&format!("ATTACK ADVISORY (pilot {pilot_id}): {}", warnings.join("; ")));
 }
 
 pub(super) fn ship_type_label(ship: &Value) -> Option<&str> {
@@ -1313,7 +1353,9 @@ impl Drill<'_> {
                     }
                 }
             } else if let Some(ship) = raw_ships.iter().find(|ship| is_pilot_id(ship, pilot_id)) {
-                if let Some(why) = wrong_pilot(client, ship, pilot_id, self.params.unarmed, &ctx.options.limits) {
+                if self.params.unarmed
+                    && let Some(why) = wrong_pilot(client, ship, pilot_id, true, &ctx.options.limits)
+                {
                     self.pilot_ended = Some(why);
                 } else if let Some(id) = ball_id_text(&ship["ball_id"]) {
                     self.pilot_ship = Some(id.clone());
@@ -2169,7 +2211,7 @@ impl Drill<'_> {
         client: &mut impl GhostClient,
         pilot_id: u64,
         target: &Value,
-        ctx: &ExecContext<'_>,
+        _ctx: &ExecContext<'_>,
     ) -> PilotCheck {
         let target_id = ball_id_text(&target["ball_id"]).unwrap_or_default();
         let Ok(ships) = client.call("list_ships", json!({})).await else {
@@ -2194,17 +2236,6 @@ impl Drill<'_> {
         }
         if !is_pilot_id(ship, pilot_id) {
             return PilotCheck::Hold;
-        }
-        if !self.params.unarmed {
-            let Some(never_attack) = &ctx.options.overlay.never_attack else {
-                return PilotCheck::End("kite_drill with pilot refused: never_attack is not set in overlay.toml".into());
-            };
-            if never_attack.contains(&pilot_id) {
-                return PilotCheck::End(format!("kite_drill with pilot refused: pilot {pilot_id} is on never_attack"));
-            }
-            if let Some(why) = wrong_pilot(client, ship, pilot_id, false, &ctx.options.limits) {
-                return PilotCheck::End(why);
-            }
         }
         PilotCheck::Ok
     }

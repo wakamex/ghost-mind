@@ -225,14 +225,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn before_a_pilot_drill_its_target_may_lock_the_ship_only_if_the_drill_may_be_flown_against_them() {
-        // Mate is of the ship's tribe, and Pal is not.
-        for (name, unarmed) in [("Mate", true), ("Pal", true), ("Mate", false), ("Pal", false)] {
+        // Mate is of the ship's tribe, and Pal is not. Armed ordered attacks may target anyone; unarmed rehearsals
+        // only target friends or tribe members.
+        for (name, unarmed, allowed) in [
+            ("Mate", true, true),
+            ("Pal", true, false),
+            ("Mate", false, true),
+            ("Pal", false, true),
+        ] {
             let mut game = beside_two();
             let mut limits = SafetyLimits::default();
             read_safety_snapshot(&mut game, &limits).await.unwrap();
             (game.attackers, limits.pilot_target) = (vec![name], Some((pilot_id(name), unarmed)));
             let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
-            assert_eq!(snap.aggressors.is_empty(), unarmed == (name == "Mate"), "{name}, unarmed {unarmed}");
+            assert_eq!(snap.aggressors.is_empty(), allowed, "{name}, unarmed {unarmed}");
         }
     }
 

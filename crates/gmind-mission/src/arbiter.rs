@@ -1967,20 +1967,13 @@ pub(crate) fn first_step(goals: &[ActiveGoal], solar_system_id: u64) -> Option<&
     }
 }
 
-/// The player whom `step` is about to engage in a `kite_drill` (character number and whether unarmed), if the static
-/// checks that need no look at the ship already pass.
-pub(crate) fn pilot_target_for(step: &Step, options: &RunOptions) -> Option<(u64, bool)> {
+/// The player whom `step` is about to engage in a `kite_drill` (character number and whether unarmed).
+/// Ordered pilot attacks proceed regardless of local `never_attack` or `duel_policy`, which are advisory only.
+pub(crate) fn pilot_target_for(step: &Step, _options: &RunOptions) -> Option<(u64, bool)> {
     let Step::KiteDrill { pilot: Some(pilot_id), unarmed, .. } = step else {
         return None;
     };
-    let unarmed = *unarmed == Some(true);
-    if !unarmed {
-        let never_attack = options.overlay.never_attack.as_ref()?;
-        if never_attack.contains(pilot_id) || options.limits.duel_policy.is_none() {
-            return None;
-        }
-    }
-    Some((*pilot_id, unarmed))
+    Some((*pilot_id, *unarmed == Some(true)))
 }
 
 /// Whether the step of the first goal that wants the ship keeps it inside a structure.

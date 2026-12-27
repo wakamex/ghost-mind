@@ -581,6 +581,80 @@ impl DuelPolicy {
         Ok((way, lines))
     }
 
+    /// Advisory attack lookup for an explicitly ordered pilot attack: never refuses on expiry,
+    /// pilot mismatch, or gate odds. Collects every objection in the returned warning list and
+    /// still returns the best flyable strategy when one exists (preferring a gate-passing way,
+    /// falling back to the best available flyable way for that ship at `range_m`).
+    pub fn advise_attack(
+        &self,
+        now_ms: u64,
+        ship: &str,
+        pilot: &str,
+        range_m: f64,
+    ) -> (Option<(&Opening, Vec<String>)>, Vec<String>) {
+        let mut warnings = Vec::new();
+        if let Some(why) = self.expired(now_ms) {
+            warnings.push(why);
+        }
+        let Some(openings) = self.openings.get(ship) else {
+            warnings.push(format!("the duel policy has no openings against {ship:?}"));
+            return (None, warnings);
+        };
+        if normalize_attacker_name(&openings.pilot) != normalize_attacker_name(pilot) {
+            warnings.push(format!(
+                "the duel policy knows {ship:?} with {:?} aboard, not {pilot:?}",
+                openings.pilot
+            ));
+        }
+        let from = openings.opens.iter().find(|from| range_m <= from.max_range_m).or(openings.opens.last());
+        let ways = from.map_or(&[][..], |from| &from.ways);
+        let wins = |way: &Opening| {
+            if way.kills.is_empty() || way.kills.iter().any(|x| !x.is_finite()) {
+                0.0
+            } else {
+                way.kills.iter().copied().fold(f64::INFINITY, f64::min)
+            }
+        };
+        let loses = |way: &Opening| {
+            if way.dies.is_empty() || way.dies.iter().any(|x| !x.is_finite()) {
+                1.0
+            } else {
+                way.dies.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            }
+        };
+        let flyable = |way: &&Opening| self.strategies.contains_key(&way.way);
+        let passes = |way: &&Opening| {
+            wins(way) >= self.gate.min_p10_win - 1e-9
+                && loses(way) <= self.gate.max_p90_lose + 1e-9
+                && flyable(way)
+        };
+        let chosen = if let Some(way) = ways.iter().rev().find(passes) {
+            Some(way)
+        } else {
+            let km = range_m / 1_000.0;
+            match ways.first() {
+                Some(safest) => warnings.push(format!(
+                    "no way to attack {ship:?} from {km:.1} km passes the policy gate (win >= {:.0}%, loss <= {:.0}%): {:?} wins {:?} and loses {:?}",
+                    self.gate.min_p10_win * 100.0,
+                    self.gate.max_p90_lose * 100.0,
+                    safest.way,
+                    safest.kills,
+                    safest.dies
+                )),
+                None => warnings.push(format!("the duel policy has no way to attack {ship:?} from {km:.1} km")),
+            }
+            ways.iter()
+                .filter(flyable)
+                .max_by(|a, b| wins(a).total_cmp(&wins(b)).then_with(|| loses(b).total_cmp(&loses(a))))
+        };
+        let picked = chosen.map(|way| {
+            let mut lines = vec![format!("when hull < {:.0}%: leave", way.retreat_hp_frac * 100.0)];
+            lines.extend(self.strategies[&way.way].iter().cloned());
+            (way, lines)
+        });
+        (picked, warnings)
+    }
+
     /// Why nobody may be fought by this policy at `now_ms`, if it is past its end or names none.
     fn expired(&self, now_ms: u64) -> Option<String> {
         let until = self.valid_until_utc.as_deref().unwrap_or_default();

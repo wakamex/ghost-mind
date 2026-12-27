@@ -1916,9 +1916,9 @@ fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot, part
     })
 }
 
-/// The ball id of `pilot_id`'s ship in raw `ships`, when it is safe to mark as the next `kite_drill`'s target before the
-/// drill's own checks run: for an armed drill neither in the known tribe nor a `Friend` profile, and for an unarmed one
-/// either of them.
+/// The ball id of `pilot_id`'s ship in raw `ships`, when it may be marked as the next `kite_drill`'s target before the
+/// drill runs: for an armed ordered attack any matching ship, and for an unarmed rehearsal drill only a known tribe
+/// member or `Friend` profile.
 fn pilot_target_ball_id(
     client: &mut impl GhostClient,
     ships: &Value,
@@ -1928,6 +1928,9 @@ fn pilot_target_ball_id(
 ) -> Option<String> {
     let is_theirs = |entry: &&Value| entry["npc"] != true && character_id(&entry["pilot_id"]) == Some(pilot_id);
     let ship = ships["ships"].as_array()?.iter().find(is_theirs)?;
+    if !unarmed {
+        return parse_id_string(&ship["ball_id"]);
+    }
     let is_member = client
         .kept()
         .is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id)));
@@ -1936,7 +1939,7 @@ fn pilot_target_ball_id(
         && limits.pilot_profiles.iter().any(|profile| {
             profile.tier == crate::overlay::PilotThreatTier::Friend && profile.name.eq_ignore_ascii_case(name)
         });
-    ((is_member || is_friend_profile) == unarmed).then(|| parse_id_string(&ship["ball_id"]))?
+    (is_member || is_friend_profile).then(|| parse_id_string(&ship["ball_id"]))?
 }
 
 /// What these replies tell of the ship and of who is around it. Its abilities and its dock tell whether a Leap could get

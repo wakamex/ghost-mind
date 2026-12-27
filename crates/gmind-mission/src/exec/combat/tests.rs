@@ -2116,7 +2116,7 @@ async fn a_pilot_drill_hits_only_the_named_pilot_by_number_and_stands_their_lock
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pilot_drill_refuses_every_blocked_start_without_switching_on_or_loading_a_gun() {
+async fn a_pilot_drill_opens_fire_with_advisory_warnings_when_policy_or_lists_object_or_are_absent() {
     let good_policy = pilot_policy("TargetPilot", 0.0, 3_600);
     let bad_odds_policy = pilot_policy("TargetPilot", 0.50, 3_600);
     let unknown_pilot_policy = pilot_policy("SomeoneElse", 0.05, 3_600);
@@ -2144,30 +2144,59 @@ async fn a_pilot_drill_refuses_every_blocked_start_without_switching_on_or_loadi
     let in_tribe: Change = |game| game.tribe = Some(vec!["TargetPilot"]);
     let without_us: Change = |game| (game.tribe, game.leaves_us_out) = (Some(vec!["Mate"]), true);
 
-    let cases: Vec<(&str, u64, RunOptions, Change, &str)> = vec![
-        ("absent_never_attack", 42001, pilot_options(None, Some(good_policy.clone())), alone, "never_attack"),
-        ("listed", 42001, pilot_options(Some(vec![42001]), Some(good_policy.clone())), alone, "is on never_attack"),
-        ("friend_profile", 42001, with_friend(), alone, "friend"),
-        ("tribe_member", tribe_id, allowed(), in_tribe, "tribe"),
-        ("tribe_without_us", 42001, allowed(), without_us, "leaves out the ship's own pilot"),
-        ("own_pilot_unknown", 42001, nameless(), in_tribe, "own pilot is not known"),
-        ("no_policy", 42001, pilot_options(Some(vec![]), None), alone, "no duel policy"),
-        ("unknown_in_policy", 42001, pilot_options(Some(vec![]), Some(unknown_pilot_policy)), alone, "aboard, not"),
-        ("bad_odds", 42001, pilot_options(Some(vec![]), Some(bad_odds_policy)), alone, "passes the policy gate"),
-        ("expired_policy", 42001, pilot_options(Some(vec![]), Some(expired_policy)), alone, "expired"),
+    let cases: Vec<(&str, u64, RunOptions, Change, &str, bool)> = vec![
+        ("absent_never_attack", 42001, pilot_options(None, Some(good_policy.clone())), alone, "never_attack", false),
+        ("listed", 42001, pilot_options(Some(vec![42001]), Some(good_policy.clone())), alone, "is on never_attack", false),
+        ("friend_profile", 42001, with_friend(), alone, "friend", false),
+        ("tribe_member", tribe_id, allowed(), in_tribe, "tribe", false),
+        ("tribe_without_us", 42001, allowed(), without_us, "leaves out the ship's own pilot", false),
+        ("own_pilot_unknown", 42001, nameless(), in_tribe, "own pilot is not known", false),
+        ("no_policy", 42001, pilot_options(Some(vec![]), None), alone, "no duel policy", true),
+        ("unknown_in_policy", 42001, pilot_options(Some(vec![]), Some(unknown_pilot_policy)), alone, "aboard, not", false),
+        ("bad_odds", 42001, pilot_options(Some(vec![]), Some(bad_odds_policy)), alone, "passes the policy gate", false),
+        ("expired_policy", 42001, pilot_options(Some(vec![]), Some(expired_policy)), alone, "expired", false),
     ];
 
-    for (case, pid, options, change, expected) in cases {
+    for (case, pid, mut options, change, expected, expect_default_moves) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("pilot.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        options.log = Some(sink.clone());
+
         let mut game = range(&[]);
-        game.gun.as_mut().unwrap().loaded = 0;
         game.npcs = vec![Npc::player("p-target", "TargetPilot", pid, add(SHIP, [0.0, 14_000.0, 0.0]))];
         change(&mut game);
-        let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": pid, "max_shots": 2})).unwrap();
-        let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains(expected), "{case}: got {msg:?}, wanted {expected:?}");
-        for cmd in ["set_module_online", "load_charge", "fire_weapon", "aim_weapon"] {
-            assert_eq!(game.calls.get(cmd), None, "{case}: called {cmd}");
+        let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": pid, "max_shots": 1})).unwrap();
+        let out = game
+            .share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await)
+            .await
+            .unwrap_or_else(|err| panic!("{case}: ordered pilot attack must not refuse: {err:#}"));
+        sink.flush();
+        assert_eq!(out["shots_fired"], 1, "{case}: expected shot fired: {out}");
+
+        let records: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let advisory = records
+            .iter()
+            .find(|r| r["name"] == "pilot_attack_advisory")
+            .unwrap_or_else(|| panic!("{case}: missing pilot_attack_advisory in {records:?}"));
+        let warnings_str = advisory["payload"]["warnings"].to_string();
+        assert!(warnings_str.contains(expected), "{case}: got {warnings_str}, wanted {expected:?}");
+        let opens = records
+            .iter()
+            .find(|r| r["name"] == "drill_opens")
+            .unwrap_or_else(|| panic!("{case}: missing drill_opens in {records:?}"));
+        assert_eq!(
+            opens["payload"]["default_moves"],
+            json!(expect_default_moves),
+            "{case}: unexpected default_moves in {opens}"
+        );
+        if expect_default_moves {
+            let moves_str = opens["payload"]["moves"].to_string();
+            assert!(moves_str.contains("when hull < 40%: leave"), "{case}: {moves_str}");
         }
     }
 }

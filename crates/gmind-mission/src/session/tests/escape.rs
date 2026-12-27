@@ -890,24 +890,30 @@ async fn a_pilot_drill_after_break_off_has_the_escape_see_the_target_as_an_attac
 
 #[tokio::test(start_paused = true)]
 async fn a_pilot_or_unarmed_drill_does_not_switch_guns_on_before_checks_pass() {
-    // Armed pilot drill whose preflight will refuse (no duel policy), with gun offline and target in view under defend:
+    // Armed pilot drill whose target is not in list_ships, or unarmed drill, with gun offline under defend:
     // watch_gun must not switch the gun on before preflight_pilot runs.
-    for (case, drill, overlay_toml) in [
+    for (case, drill, overlay_toml, has_target) in [
         (
-            "armed_refused",
+            "armed_missing_target",
             json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1}),
             "when_attacked = \"defend\"\nnever_attack = []\n",
+            false,
         ),
         (
             "unarmed",
             json!({"do": "kite_drill", "pilot": 42001, "unarmed": true, "max_shots": 1}),
             "when_attacked = \"defend\"\n",
+            true,
         ),
     ] {
         let mut game = game_beside_a_raider();
         game.gun.as_mut().unwrap().online_s = f64::INFINITY;
-        let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
-        (game.npcs, game.hits) = (vec![target], vec![]);
+        game.npcs = if has_target {
+            vec![Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]))]
+        } else {
+            vec![]
+        };
+        game.hits = vec![];
         let mission = json!({
             "format": 1,
             "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
@@ -925,10 +931,9 @@ async fn a_pilot_or_unarmed_drill_does_not_switch_guns_on_before_checks_pass() {
 
 #[tokio::test(start_paused = true)]
 async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
-    // Case 1: preflight refusal fails fatally on attempt 1 without retries.
+    // Case 1: preflight refusal (target not in list_ships) fails fatally on attempt 1 without retries.
     let mut game = game_beside_a_raider();
-    let target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
-    (game.npcs, game.hits) = (vec![target], vec![]);
+    (game.npcs, game.hits) = (vec![], vec![]);
     let mission = json!({
         "format": 1,
         "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
@@ -937,7 +942,7 @@ async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
     .to_string();
     let beside = temp_dir("pilot_fatal_refusal");
     let overlay_path = beside.join("overlay.toml");
-    std::fs::write(&overlay_path, "never_attack = [42001]\n").unwrap();
+    std::fs::write(&overlay_path, "never_attack = []\n").unwrap();
     let (_, log) = watch_game_with(&mut game, "fatal_refusal", 20, Some(&mission), Some(overlay_path)).await;
     let _ = std::fs::remove_dir_all(&beside);
     assert_eq!(named(&log, "goal_error").len(), 1, "refusal must not be retried: {:?}", named(&log, "goal_error"));
@@ -1033,6 +1038,21 @@ async fn a_pilot_drill_target_that_already_locks_or_is_avoided_does_not_stop_the
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("safety preflight"), "earlier step must still refuse lock: {err:#}");
+
+    // Case D (daemon with NO duel policy and NO never_attack): ordered attack opens fire with advisory warning.
+    let mut game = game_beside_a_raider();
+    game.fit_cast_gear();
+    let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
+    target.locks_s = 0.0;
+    (game.npcs, game.hits) = (vec![target], vec![]);
+    let (_, log) = watch_game(&mut game, "prelock_no_policy", 90, Some(&mission)).await;
+    assert_eq!(
+        game.gun.as_ref().unwrap().shots.len(),
+        1,
+        "ordered pilot drill must fire without duel policy/never_attack"
+    );
+    assert!(!named(&log, "pilot_attack_advisory").is_empty(), "expected advisory warning in log");
+    assert!(!escapes(&log).is_empty(), "must still escape after drill ends");
     let _ = std::fs::remove_dir_all(&beside);
 }
 
