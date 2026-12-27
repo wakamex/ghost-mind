@@ -7,13 +7,15 @@
 //! order, and at every look for a line that leaves, which ends a drill. No slug leaves during a Leap, so the helm lets go
 //! of the Leap while a gun may fire and starts none until the slug has left.
 
+use crate::daemon::now_ms;
 use crate::resolve::{parse_vec3, place_told};
 use crate::safety::NearbyShipSummary;
+use crate::sightings::Sightings;
 use anyhow::Result;
 use ghost_world::circle::Friend;
 use ghost_world::flight::{Flyer, Held, Keys, Moving};
 use ghost_world::leap::LeapShipParams;
-use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
+use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, parse_id_string, scale, sub};
 use ghost_world::steer::{Steer, SteerLook};
 use ghost_world::strategy::{self, Go, Length, Order, Strategy};
 use gmind_client::GhostClient;
@@ -40,8 +42,9 @@ pub(crate) const TURNS_RAD_S: f64 = 1.59;
 const SHOWN_WITHIN: Duration = Duration::from_millis(600);
 /// The helm lets go of a Leap that it would have to hold for longer than this without a new look.
 const BLIND_FOR: Duration = Duration::from_secs(1);
-/// How near a friend has to be in `list_ships` before the eyes ask where they are.
-const FRIEND_WATCH_M: f64 = 25_000.0;
+/// How near a friend has to be in `list_ships` before the eyes ask where they are (covers the 45 km
+/// antipodal slug-reach corridor as well as close collision avoidance).
+const FRIEND_WATCH_M: f64 = 50_000.0;
 /// Shortest gap between friend `get_direction` calls on the eyes' connection: at most one every second look, keeping the
 /// connection at 18 requests a second out of 20.
 const FRIEND_POLL: Duration = Duration::from_millis(450);
@@ -58,6 +61,7 @@ const FRIEND_VEL_PREF_S: f64 = 0.15;
 /// What one look of the eyes tells the helm.
 pub(crate) struct Look {
     pub asked: Instant,
+    pub ship_ball_id: Option<String>,
     pub ship: Vec3,
     pub velocity: Vec3,
     pub nose: Vec3,
@@ -76,6 +80,7 @@ impl Look {
         let shows_leap = shows_leap(state);
         Some(Self {
             asked,
+            ship_ball_id: parse_id_string(&state["ball_id"]),
             ship: parse_vec3(&state["position"])?,
             velocity: parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]),
             nose: parse_vec3(&input["forward"])?,
@@ -255,6 +260,7 @@ struct Flown {
     within_20pct_s: f64,
     leaps: usize,
     leap_looks: usize,
+    evades: usize,
     /// How many looks each line of the strategy gave the order for, and none.
     rule_looks: Vec<usize>,
 }
@@ -375,7 +381,13 @@ impl Helm {
 
     /// What to do after `look` at the target `ball_id`: where the nose has to point, whether to Leap and where the throttle
     /// stands, as the ship will be when the orders count, which the keys bring it to as fast as the rules of flight let them.
-    pub(crate) fn steer(&mut self, ball_id: &Value, look: &Look, keeps_mj: f64) -> Orders {
+    pub(crate) fn steer(
+        &mut self,
+        ball_id: &Value,
+        look: &Look,
+        keeps_mj: f64,
+        sightings: Option<&Sightings>,
+    ) -> Orders {
         let mut orders = Orders { manual: look.assisted, ..Orders::default() };
         self.steered = Some(Instant::now());
         if self.held.leap && !look.shows_leap && self.leap_since.is_some_and(|since| since.elapsed() >= SHOWN_WITHIN) {
@@ -401,6 +413,7 @@ impl Helm {
                 within_20pct_s: 0.0,
                 leaps: 0,
                 leap_looks: 0,
+                evades: 0,
                 rule_looks: vec![0; self.strategy.rules.len() + 1],
             });
         }
@@ -445,6 +458,10 @@ impl Helm {
             .iter()
             .map(|&(pos, velocity)| Friend { to_friend: sub(add(pos, scale(velocity, COUNTS_AFTER_S)), then.at), velocity })
             .collect();
+        let eval_ms = now_ms() as f64 + COUNTS_AFTER_S * 1_000.0;
+        let incoming = sightings
+            .map(|s| s.incoming_slugs(then.at, eval_ms, look.ship_ball_id.as_deref()))
+            .unwrap_or_default();
         let seen = SteerLook {
             to_target: sub(add(look.to_target, scale(self.target_velocity, COUNTS_AFTER_S)), sub(then.at, look.ship)),
             velocity: then.velocity,
@@ -457,6 +474,7 @@ impl Helm {
             leaping: self.held.leap,
             side: self.side.unwrap_or([0.0, 0.0, 1.0]),
             friends: &friends,
+            incoming: &incoming,
         };
         let time_s = (look.asked - self.began).as_secs_f64() + COUNTS_AFTER_S;
         let (Some((_, steer)), Some((_, rule, order))) = (self.steer.as_mut(), self.order.as_ref()) else {
@@ -518,6 +536,7 @@ impl Helm {
             flown.speeds_mps.push(norm(look.velocity));
             flown.leaps += usize::from(orders.leap == Some(true));
             flown.leap_looks += usize::from(leap);
+            flown.evades += usize::from(wants.evading);
             flown.rule_looks[rule.unwrap_or(self.strategy.rules.len())] += 1;
         }
         orders
@@ -634,6 +653,7 @@ impl Helm {
             "within_20pct_s": flown.within_20pct_s,
             "leaps": flown.leaps,
             "leap_share": flown.leap_looks as f64 / looks as f64,
+            "evades": flown.evades,
             "rule_looks": flown.rule_looks,
             "moved_m": norm(sub(flown.at, flown.from)),
         }));
@@ -664,10 +684,10 @@ mod tests {
         let t0 = Instant::now();
         // No friends -> never asks.
         assert_eq!(tracks.next_to_ask(t0), None);
-        // One close friend and one beyond watch range (30 km).
+        // One close friend and one beyond watch range (60 km).
         let listed = [
             json!({"ball_id": "mate-1", "distance": 4_000.0}),
-            json!({"ball_id": "far-2", "distance": 30_000.0}),
+            json!({"ball_id": "far-2", "distance": 60_000.0}),
         ];
         tracks.set_listed(&listed, t0);
         // First ask goes out at once, next look (250 ms) is skipped to stay at 18 req/s, third look (500 ms) asks again.
@@ -688,5 +708,40 @@ mod tests {
         // Dropping the friend clears its track immediately.
         tracks.set_listed(&[], t2 + Duration::from_millis(500));
         assert!(tracks.at(t2 + Duration::from_millis(500)).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn helm_steer_reactively_evades_incoming_slug_from_sightings() {
+        let path = std::env::temp_dir().join(format!("gmind_helm_slug_{}.ndjson", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let t0 = now_ms() as f64;
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"at_ms\":{t0},\"ship\":\"enemy-1\",\"shot\":{{\"fired_ms\":{t0},\"arrives_ms\":{},\"from\":[30000.0,0.0,0.0],\"to\":[0.0,0.0,0.0],\"tolerance_m\":86.5}}}}\n",
+                t0 + 3_000.0
+            ),
+        )
+        .unwrap();
+        let sightings = Sightings::of(std::slice::from_ref(&path)).unwrap();
+        let strat = drill_strategy(&["otherwise: keep 30 km".to_owned()]).unwrap();
+        let flyer = Flyer { leap_mps: 7_000.0, engine_mps: 78.0, tau_s: 4.6, drag_aside: 1.5, turns_rad_s: 1.6, turn_lag_s: 2.3 };
+        let mut helm = Helm::new(strat, 45_000.0, json!(99), flyer);
+        helm.charge = Some((Instant::now(), 100.0));
+        let look = Look {
+            asked: Instant::now(),
+            ship_ball_id: Some("self-1".to_owned()),
+            ship: [0.0; 3],
+            velocity: [0.0; 3],
+            nose: [0.0, 1.0, 0.0],
+            to_target: [30_000.0, 0.0, 0.0],
+            friends: Vec::new(),
+            shows_leap: false,
+            assisted: false,
+        };
+        let orders = helm.steer(&json!("enemy-1"), &look, 5.0, Some(&sightings));
+        assert_eq!(orders.leap, Some(true), "nose already off slug line must engage evade Leap: {orders:?}");
+        assert_eq!(helm.flown.as_ref().unwrap().evades, 1);
+        let _ = std::fs::remove_file(&path);
     }
 }

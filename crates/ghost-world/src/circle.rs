@@ -453,6 +453,7 @@ mod tests {
                     leaping: ships[n].1.leap,
                     side: sides[n],
                     friends: std::slice::from_ref(&friend),
+                    incoming: &[],
                 };
                 let wanted = steers[n].order(order_s, &order, &seen);
                 let keys = wanted.heading.map_or(Keys::default(), |h| ship.keys(then, h, wanted.turns, wanted.leap, LOOK_S));

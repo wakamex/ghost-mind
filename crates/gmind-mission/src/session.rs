@@ -3007,7 +3007,12 @@ async fn wait_for_tick(
                 match seen {
                     Some((ball_id, look, velocity)) => {
                         helm.target_velocity = velocity;
-                        let orders = helm.steer(&ball_id, &look, ESCAPE_LEAP_MIN_CAP_MJ);
+                        let orders = helm.steer(
+                            &ball_id,
+                            &look,
+                            ESCAPE_LEAP_MIN_CAP_MJ,
+                            options.limits.sightings.as_deref(),
+                        );
                         helm.give(&mut **orders_link, orders).await;
                     }
                     None if helm.leaps() && (helm.fires || helm.is_blind()) => helm.drop_leap(&mut **orders_link).await,

@@ -1,4 +1,6 @@
 use super::*;
+use crate::sightings::Sightings;
+use std::sync::Arc;
 
 /// Where the ship and its target are, and how they move.
 #[derive(Debug, Clone)]
@@ -267,6 +269,7 @@ pub(super) struct Eyes {
     pub(super) target: RefCell<Option<Value>>,
     pub(super) track: RefCell<Track>,
     pub(super) friends: RefCell<FriendTracks>,
+    pub(super) sightings: Option<Arc<Sightings>>,
     pub(super) seen: RefCell<Vec<Look>>,
     /// The players' ships within a slug's reach, as `list_ships` gives them, at one of which every second look looks as
     /// well, each in turn, those looks, and how many looks the eyes took.
@@ -457,7 +460,7 @@ impl Eyes {
         match look {
             Some((ball_id, look)) if watched.as_ref() == Some(&ball_id) => {
                 (helm.fires, helm.target_velocity) = (self.fires(), self.target_velocity.get());
-                let orders = helm.steer(&ball_id, &look, ESCAPE_LEAP_MIN_CAP_MJ);
+                let orders = helm.steer(&ball_id, &look, ESCAPE_LEAP_MIN_CAP_MJ, self.sightings.as_deref());
                 if let Some(line) = helm.leaving().map(str::to_owned) {
                     // The drill ends at its next turn, and the escape flies the ship from then on.
                     *self.breaks_off.borrow_mut() = Some((ball_id, line, norm(look.to_target)));

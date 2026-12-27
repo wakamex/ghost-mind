@@ -7,6 +7,8 @@
 //!   ship from now on.
 //! - `{"at_ms": 1798000000000, "ship": "2100000001", "type": 99449, "shot_at_us": {"fired_ms": 1798000000000}}`:
 //!   it has shot at ours.
+//! - `{"at_ms": 1798000000000, "ship": "2100000001", "shot": {"fired_ms": 1798000000000, "arrives_ms": 1798000004600, "from": [0, 0, 0], "to": [40000, 0, 0], "tolerance_m": 86.5}}`:
+//!   an enemy projectile trajectory (also accepts `start`/`end` or explicit `velocity`) used for reactive slug evasion until `arrives_ms`.
 //!
 //! `type` and `following` may be `null` or missing, which only means that the line does not tell. The same goes for a
 //! file that is missing or silent. Every look at the ships around completes what the game lists by these lines, because
@@ -15,9 +17,10 @@
 use crate::daemon::now_ms;
 use crate::safety::is_told;
 use crate::when::LogLines;
-use ghost_world::shapes::parse_id_string;
+use ghost_world::shapes::{Vec3, add, norm, parse_id_string, scale, sub};
+use ghost_world::steer::IncomingSlug;
 use gmind_client::GhostClient;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,6 +29,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// For how long a ship counts as an attacker for a line that makes it one. No gun of a raider takes longer than 12 s from
 /// one shot to the next, so by then the game's own list tells who attacks.
 const COUNTS_MS: u64 = 15_000;
+/// Default projectile hit tolerance (m) when an observer reports a trajectory without `tolerance_m`.
+const DEFAULT_SLUG_TOLERANCE_M: f64 = 90.0;
+/// Grace period (ms) past `arrives_ms` before pruning a sighted projectile.
+const SLUG_EXPIRE_GRACE_MS: f64 = 500.0;
+/// Maximum number of active sighted projectiles retained in memory.
+const MAX_SIGHTED_SLUGS: usize = 64;
 
 /// The raiders by the number of their type, as the game lists them.
 const RAIDERS: [(u64, &str); 32] = [
@@ -72,6 +81,18 @@ struct Told {
     files: Vec<LogLines>,
     /// The ships by ball id.
     ships: HashMap<String, Sighted>,
+    /// Active enemy projectile trajectories reported by observers.
+    slugs: Vec<SightedSlug>,
+}
+
+#[derive(Debug, Clone)]
+struct SightedSlug {
+    shooter: String,
+    fired_ms: f64,
+    arrives_ms: f64,
+    start: Vec3,
+    velocity: Vec3,
+    tolerance_m: f64,
 }
 
 #[derive(Debug, Default)]
@@ -82,19 +103,69 @@ struct Sighted {
     shot_ms: Option<u64>,
 }
 
+fn de_id_string<'de, D>(de: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Value::deserialize(de)?;
+    parse_id_string(&v).ok_or_else(|| serde::de::Error::custom("expected string or integer ship id"))
+}
+
+fn de_opt_id_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Option::<Value>::deserialize(de)?;
+    Ok(v.as_ref().and_then(parse_id_string))
+}
+
 #[derive(Deserialize)]
 struct Line {
-    at_ms: u64,
+    at_ms: f64,
+    #[serde(deserialize_with = "de_id_string")]
     ship: String,
+    #[serde(default)]
+    ours: Option<bool>,
     #[serde(rename = "type")]
     type_id: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_id_string")]
     following: Option<String>,
+    #[serde(default)]
+    shot: Option<Shot>,
+    #[serde(default)]
     shot_at_us: Option<Shot>,
+    #[serde(default)]
+    fired_ms: Option<f64>,
+    #[serde(default)]
+    arrives_ms: Option<f64>,
+    #[serde(default, alias = "from")]
+    start: Option<Vec3>,
+    #[serde(default, alias = "to")]
+    end: Option<Vec3>,
+    #[serde(default)]
+    velocity: Option<Vec3>,
+    #[serde(default)]
+    tolerance_m: Option<f64>,
 }
 
 #[derive(Deserialize)]
 struct Shot {
-    fired_ms: u64,
+    #[serde(default)]
+    fired_ms: Option<f64>,
+    #[serde(default)]
+    arrives_ms: Option<f64>,
+    #[serde(default, alias = "start")]
+    from: Option<Vec3>,
+    #[serde(default, alias = "end")]
+    to: Option<Vec3>,
+    #[serde(default)]
+    velocity: Option<Vec3>,
+    #[serde(default)]
+    tolerance_m: Option<f64>,
+}
+
+fn finite_vec3(v: Vec3) -> bool {
+    v.iter().all(|c| c.is_finite())
 }
 
 /// Two are the same when they are one, which is all that comparing limits asks for.
@@ -108,26 +179,136 @@ impl Told {
     /// Takes in what the files tell since the last time.
     fn read_on(&mut self) {
         for line in self.files.iter_mut().flat_map(|file| file.by_ref()) {
-            let Ok(Line { at_ms, ship, type_id, following, shot_at_us }) = serde_json::from_str(&line) else { continue };
-            let sighted = self.ships.entry(ship).or_default();
-            let raider = RAIDERS.iter().find(|(id, _)| Some(*id) == type_id);
+            let Ok(parsed) = serde_json::from_str::<Line>(&line) else { continue };
+            if !parsed.at_ms.is_finite() || parsed.at_ms < 0.0 {
+                continue;
+            }
+            let at_ms = parsed.at_ms.round() as u64;
+            let shooter = parsed.ship.clone();
+            let sighted = self.ships.entry(shooter.clone()).or_default();
+            let raider = RAIDERS.iter().find(|(id, _)| Some(*id) == parsed.type_id);
             sighted.raider = raider.map(|(_, name)| *name).or(sighted.raider);
             // Another file may have told of something later.
-            if let Some(whom) = following
+            if let Some(whom) = parsed.following.as_deref()
                 && sighted.follows.as_ref().is_none_or(|(since, _)| *since <= at_ms)
             {
-                sighted.follows = Some((at_ms, whom));
+                sighted.follows = Some((at_ms, whom.to_owned()));
             }
-            sighted.shot_ms = sighted.shot_ms.max(shot_at_us.map(|shot| shot.fired_ms));
+            if let Some(shot_us) = &parsed.shot_at_us {
+                let fired = shot_us
+                    .fired_ms
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f.round() as u64)
+                    .unwrap_or(at_ms);
+                sighted.shot_ms = sighted.shot_ms.max(Some(fired));
+            }
+            if parsed.ours != Some(true)
+                && let Some(slug) = extract_slug(&shooter, &parsed)
+            {
+                let dup = self
+                    .slugs
+                    .iter()
+                    .any(|s| s.shooter == slug.shooter && (s.fired_ms - slug.fired_ms).abs() < 1.0);
+                if !dup {
+                    self.slugs.push(slug);
+                    if self.slugs.len() > MAX_SIGHTED_SLUGS {
+                        let drop_n = self.slugs.len() - MAX_SIGHTED_SLUGS;
+                        self.slugs.drain(0..drop_n);
+                    }
+                }
+            }
         }
     }
+}
+
+fn extract_slug(shooter: &str, line: &Line) -> Option<SightedSlug> {
+    let s_us = line.shot_at_us.as_ref();
+    let s = line.shot.as_ref();
+    let start = s_us
+        .and_then(|x| x.from)
+        .or_else(|| s.and_then(|x| x.from))
+        .or(line.start)
+        .filter(|&v| finite_vec3(v))?;
+    let end = s_us
+        .and_then(|x| x.to)
+        .or_else(|| s.and_then(|x| x.to))
+        .or(line.end)
+        .filter(|&v| finite_vec3(v));
+    let explicit_vel = s_us
+        .and_then(|x| x.velocity)
+        .or_else(|| s.and_then(|x| x.velocity))
+        .or(line.velocity)
+        .filter(|&v| finite_vec3(v) && norm(v) > 1.0);
+    let fired_ms = s_us
+        .and_then(|x| x.fired_ms)
+        .or_else(|| s.and_then(|x| x.fired_ms))
+        .or(line.fired_ms)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(line.at_ms);
+    let arrives_ms = s_us
+        .and_then(|x| x.arrives_ms)
+        .or_else(|| s.and_then(|x| x.arrives_ms))
+        .or(line.arrives_ms)
+        .filter(|v| v.is_finite() && *v > fired_ms)?;
+    let velocity = explicit_vel.or_else(|| {
+        let end = end?;
+        let dt_s = (arrives_ms - fired_ms) / 1_000.0;
+        let v = scale(sub(end, start), 1.0 / dt_s);
+        (finite_vec3(v) && norm(v) > 1.0).then_some(v)
+    })?;
+    let tolerance_m = s_us
+        .and_then(|x| x.tolerance_m)
+        .or_else(|| s.and_then(|x| x.tolerance_m))
+        .or(line.tolerance_m)
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .unwrap_or(DEFAULT_SLUG_TOLERANCE_M);
+    Some(SightedSlug {
+        shooter: shooter.to_owned(),
+        fired_ms,
+        arrives_ms,
+        start,
+        velocity,
+        tolerance_m,
+    })
 }
 
 impl Sightings {
     /// Those in `files`, if there are any files.
     pub fn of(files: &[PathBuf]) -> Option<Arc<Self>> {
         let files: Vec<_> = files.iter().map(LogLines::new).collect();
-        (!files.is_empty()).then(|| Arc::new(Self(Mutex::new(Told { files, ships: HashMap::new() }))))
+        (!files.is_empty()).then(|| Arc::new(Self(Mutex::new(Told { files, ships: HashMap::new(), slugs: Vec::new() }))))
+    }
+
+    /// Active incoming enemy projectiles projected into `ship_pos`'s frame at `at_ms`.
+    /// Projectiles past `arrives_ms` or fired by `self_ball_id` are omitted.
+    pub(crate) fn incoming_slugs(
+        &self,
+        ship_pos: Vec3,
+        at_ms: f64,
+        self_ball_id: Option<&str>,
+    ) -> Vec<IncomingSlug> {
+        let mut told = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        told.read_on();
+        told.slugs.retain(|s| s.arrives_ms + SLUG_EXPIRE_GRACE_MS >= at_ms);
+        let mut out = Vec::new();
+        for slug in &told.slugs {
+            if self_ball_id.is_some_and(|me| me == slug.shooter) {
+                continue;
+            }
+            let left_s = (slug.arrives_ms - at_ms) / 1_000.0;
+            if !left_s.is_finite() || left_s <= 0.0 {
+                continue;
+            }
+            let elapsed_s = ((at_ms - slug.fired_ms) / 1_000.0).max(0.0);
+            let slug_pos = add(slug.start, scale(slug.velocity, elapsed_s));
+            out.push(IncomingSlug {
+                to_slug: sub(slug_pos, ship_pos),
+                velocity: slug.velocity,
+                left_s,
+                tolerance_m: slug.tolerance_m,
+            });
+        }
+        out
     }
 
     /// Completes a reply to `list_ships`: a ship of which the game does not tell what it is may be a raider by its type,
@@ -300,5 +481,44 @@ mod tests {
             let snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
             assert_eq!(snap.aggressors.is_empty(), told);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incoming_slugs_parse_trajectories_float_timestamps_and_expire_past_arrives_ms() {
+        let observer = Observer::new("slugs");
+        let sightings = Sightings::of(std::slice::from_ref(&observer.0)).unwrap();
+        let t0 = now_ms() as f64;
+        // 1. Standard sightings line with fractional ms timestamps and from/to endpoints (5 s flight -> 10 km/s along +X).
+        observer.tells(&format!(
+            r#"{{"at_ms": {t0}.4, "ship": "{SHIP}", "shot": {{"at": "{OURS}", "fired_ms": {t0}.4, "arrives_ms": {}.4, "from": [0.0, 0.0, 0.0], "to": [50000.0, 0.0, 0.0], "tolerance_m": 86.5}}, "shot_at_us": {{"fired_ms": {t0}.4, "arrives_ms": {}.4}}}}"#,
+            t0 + 5_000.0,
+            t0 + 5_000.0
+        ));
+        // 2. Explicit velocity line with start/velocity/tolerance_m.
+        observer.tells(&format!(
+            r#"{{"at_ms": {t0}, "ship": "2100000099", "shot": {{"fired_ms": {t0}, "arrives_ms": {}, "start": [0.0, 40000.0, 0.0], "velocity": [0.0, -8000.0, 0.0], "tolerance_m": 110.0}}}}"#,
+            t0 + 4_000.0
+        ));
+        // 3. Own ship's shot (ours = true) and shot from self_ball_id must be ignored.
+        observer.tells(&format!(
+            r#"{{"at_ms": {t0}, "ship": "{OURS}", "ours": true, "shot": {{"fired_ms": {t0}, "arrives_ms": {}, "from": [0.0, 0.0, 0.0], "to": [10000.0, 0.0, 0.0]}}}}"#,
+            t0 + 3_000.0
+        ));
+
+        // Query 1 s after launch with our ship at [50_000, 0, 0].
+        let active = sightings.incoming_slugs([50_000.0, 0.0, 0.0], t0 + 1_000.4, Some(OURS));
+        assert_eq!(active.len(), 2, "{active:?}");
+        assert!((active[0].velocity[0] - 10_000.0).abs() < 1e-3, "{:?}", active[0]);
+        assert!((active[0].to_slug[0] + 40_000.0).abs() < 1.0, "{:?}", active[0]);
+        assert!((active[0].left_s - 4.0).abs() < 1e-3, "{:?}", active[0]);
+        assert!((active[0].tolerance_m - 86.5).abs() < 1e-6, "{:?}", active[0]);
+        assert!((active[1].velocity[1] + 8_000.0).abs() < 1e-3, "{:?}", active[1]);
+        assert!((active[1].tolerance_m - 110.0).abs() < 1e-6, "{:?}", active[1]);
+
+        // After 4.5 s only the 5 s slug remains; after 5.5 s both have expired.
+        let mid = sightings.incoming_slugs([50_000.0, 0.0, 0.0], t0 + 4_500.0, Some(OURS));
+        assert_eq!(mid.len(), 1);
+        let expired = sightings.incoming_slugs([50_000.0, 0.0, 0.0], t0 + 5_600.0, Some(OURS));
+        assert!(expired.is_empty());
     }
 }

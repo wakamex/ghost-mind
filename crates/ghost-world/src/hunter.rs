@@ -169,6 +169,7 @@ impl Hunter {
             leaping: look.leaping,
             side: self.side,
             friends: &[],
+            incoming: &[],
         };
         let HunterShip { leap_mps, leap_mw, tau_s, .. } = self.ship;
         let may_leap = leap_mps > 0.0 && look.charge_mj > leap_mw * LOOK_S;

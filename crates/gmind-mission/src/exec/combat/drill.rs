@@ -1102,7 +1102,10 @@ pub async fn execute_kite_drill(
     {
         ctx.limits.self_character_id = character_id(&sheet["character_id"]);
     }
-    let mut eyes = Eyes::default();
+    let mut eyes = Eyes {
+        sightings: ctx.limits.sightings.clone(),
+        ..Eyes::default()
+    };
     let link = client.beside().await.ok();
     let mut helm = match &params.moves {
         Some(moves) => {

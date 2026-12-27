@@ -40,6 +40,39 @@ const AHEAD_S: [f64; 5] = [0.75, 1.5, 2.5, 3.5, TURNS_ROUND_S];
 /// A Leap starts once the nose is within 10 degrees of the course, and goes on while it is within 35.
 const LEAPS_WITHIN: f64 = 0.17;
 const LEAPS_ON_WITHIN: f64 = 0.61;
+/// Extra lateral clearance (m) beyond a slug's reported hit tolerance when checking if an incoming
+/// slug threatens our coasting path.
+pub const SLUG_EVADE_MARGIN_M: f64 = 180.0;
+/// Minimum cosine between our nose and the perpendicular evade heading before engaging a Leap
+/// (Leaping cuts turn rate to 10%, so Leaping early would travel down the slug's line).
+const SLUG_EVADE_NOSE_COS: f64 = 0.70;
+/// Lateral offset (m) at closest approach above which evade jinks further to the existing offset side.
+const SLUG_EVADE_OFFSET_M: f64 = 20.0;
+/// Central angle (rad) around the target inside which ships gently spread apart on the sphere
+/// (120 deg lets n=2 flank at ~115-120 deg, n=3 settle to a 120 deg triangle, and n=4 settle to a 3D tetrahedron).
+const SPACE_SPREAD_RAD: f64 = 2.0 * PI / 3.0;
+/// Half-angle (rad) of the antipodal backstop cone around 180 deg opposite a friend within slug reach.
+const ANTIPODAL_CONE_RAD: f64 = 20.0 * PI / 180.0;
+/// Maximum ship-to-friend distance (m) at which an antipodal friend sits inside slug reach (45 km + margin).
+const ANTIPODAL_REACH_M: f64 = 46_000.0;
+/// Maximum distance (m) from the target for a friend to count as participating in spacing around that target.
+const SPACE_TARGET_MAX_M: f64 = 80_000.0;
+/// Tangent spacing magnitude deadband below which ships hold steady without drifting.
+const SPACE_DEADBAND: f64 = 0.05;
+
+/// An incoming projectile in the same ship-relative frame as [`SteerLook::to_target`] at the moment
+/// the steering order takes effect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IncomingSlug {
+    /// Vector from our ship to the slug (`slug_pos - ship_pos`), in metres.
+    pub to_slug: Vec3,
+    /// Slug velocity vector in m/s.
+    pub velocity: Vec3,
+    /// Remaining flight time until arrival or expiry, in seconds.
+    pub left_s: f64,
+    /// Hit tolerance / radius reported for the slug, in metres.
+    pub tolerance_m: f64,
+}
 
 /// Our ship, and the beat of its dodges.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +107,27 @@ pub struct SteerLook<'a> {
     pub side: Vec3,
     /// Friends' ships in view, which the ship keeps clear of.
     pub friends: &'a [Friend],
+    /// Active incoming enemy projectiles in the ship-relative frame, for reactive evasion.
+    pub incoming: &'a [IncomingSlug],
+}
+
+impl Default for SteerLook<'_> {
+    fn default() -> Self {
+        Self {
+            to_target: [0.0; 3],
+            velocity: [0.0; 3],
+            target_velocity: [0.0; 3],
+            target_course: [0.0; 3],
+            target_tau_s: 4.0,
+            their_fire: None,
+            nose: [1.0, 0.0, 0.0],
+            charge_mj: 0.0,
+            leaping: false,
+            side: [0.0, 0.0, 1.0],
+            friends: &[],
+            incoming: &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,6 +153,8 @@ pub struct SteerOrder {
     /// is near enough, where it has no heading. A pilot flies that by the game's approach, which keeps the nose on the
     /// other ship as the line turns, without a new order.
     pub goes_at: bool,
+    /// Whether this order is a reactive evasion against an incoming projectile.
+    pub evading: bool,
 }
 
 impl Steer {
@@ -109,12 +165,101 @@ impl Steer {
         Self { ship, leap_mw, keeps_mj, step_s, dodges }
     }
 
+    /// Checks whether any incoming projectile in `look.incoming` threatens our drag-adjusted coasting
+    /// path within `tolerance_m + SLUG_EVADE_MARGIN_M`, and if so returns a perpendicular evade order
+    /// that only engages Leap once the nose has turned well off the slug line.
+    fn slug_evade(&self, look: &SteerLook<'_>, may_leap: bool) -> Option<SteerOrder> {
+        if !may_leap || look.incoming.is_empty() {
+            return None;
+        }
+        let tau_s = self.ship.tau_s;
+        let coast = |t: f64| if tau_s > 1e-6 { tau_s * (1.0 - (-t / tau_s).exp()) } else { t };
+        let mut urgent: Option<(f64, Vec3, Vec3)> = None;
+        for slug in look.incoming {
+            if !slug.left_s.is_finite() || slug.left_s <= 0.0 {
+                continue;
+            }
+            if !slug.to_slug.iter().all(|v| v.is_finite()) || !slug.velocity.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let speed = norm(slug.velocity);
+            if !speed.is_finite() || speed <= 1.0 {
+                continue;
+            }
+            let along = scale(slug.velocity, 1.0 / speed);
+            let mut t_cpa = -dot(slug.to_slug, along) / speed;
+            if !t_cpa.is_finite() || t_cpa <= 0.0 {
+                continue;
+            }
+            // Refine t_cpa against our drag-adjusted coasting position so ships moving along the
+            // slug axis still compute exact closest approach.
+            for _ in 0..2 {
+                let my_pos = scale(look.velocity, coast(t_cpa.clamp(0.0, slug.left_s)));
+                t_cpa = dot(sub(my_pos, slug.to_slug), along) / speed;
+            }
+            if !t_cpa.is_finite() || t_cpa <= 0.0 || t_cpa > slug.left_s {
+                continue;
+            }
+            let my_at_cpa = scale(look.velocity, coast(t_cpa));
+            let slug_at_cpa = add(slug.to_slug, scale(slug.velocity, t_cpa));
+            let miss_vec = sub(my_at_cpa, slug_at_cpa);
+            let miss_m = norm(miss_vec);
+            let tol_m = if slug.tolerance_m.is_finite() && slug.tolerance_m > 0.0 { slug.tolerance_m } else { 0.0 };
+            if miss_m <= tol_m + SLUG_EVADE_MARGIN_M && urgent.is_none_or(|(best_t, _, _)| t_cpa < best_t) {
+                urgent = Some((t_cpa, along, miss_vec));
+            }
+        }
+        let (_, along, miss_vec) = urgent?;
+        let perp_of = |v: Vec3| sub(v, scale(along, dot(v, along)));
+        let miss_perp = perp_of(miss_vec);
+        let nose_perp = perp_of(look.nose);
+        let evade_dir = if norm(miss_perp) > SLUG_EVADE_OFFSET_M {
+            normalize(miss_perp)
+        } else if norm(nose_perp) > 0.05 {
+            normalize(nose_perp)
+        } else {
+            normalize(perp_of(look.side))
+                .or_else(|| normalize(cross(along, [0.0, 0.0, 1.0])))
+                .or_else(|| normalize(cross(along, [0.0, 1.0, 0.0])))
+        }?;
+        let leap = dot(look.nose, evade_dir) > SLUG_EVADE_NOSE_COS;
+        Some(SteerOrder {
+            heading: Some(evade_dir),
+            turns: [0.0; 3],
+            leap,
+            engines: true,
+            strafe: [0.0; 3],
+            goes_at: false,
+            evading: true,
+        })
+    }
+
     /// What the ship that `look` shows does by `order` until the next look, `time_s` being when the order counts. Its
     /// distances are in metres, as [`crate::strategy::Order::in_metres`] gives them.
     pub fn order(&mut self, time_s: f64, order: &Order, look: &SteerLook<'_>) -> SteerOrder {
         let Flyer { leap_mps, tau_s, drag_aside, .. } = self.ship;
         let may_leap = leap_mps > 0.0 && look.charge_mj - self.keeps_mj > self.leap_mw * self.step_s;
-        let wants = self.dodges.steer(time_s, self.step_s, [leap_mps, tau_s], may_leap, order, look);
+        let within = if look.leaping { LEAPS_ON_WITHIN } else { LEAPS_WITHIN };
+        let leap_hold = if look.leaping { self.step_s } else { self.step_s.max(0.5) };
+        if let Some(evade) = self.slug_evade(look, may_leap) {
+            let base_push = if evade.leap { leap_mps } else { self.ship.engine_mps };
+            let base_accel = evade.heading.map_or([0.0; 3], |h| scale(sub(scale(h, base_push), look.velocity), 1.0 / tau_s));
+            let (avoid_accel, avoiding) = avoid_friends(self.ship, look.velocity, base_accel, look.friends);
+            if avoiding {
+                let drive = add(scale(look.velocity, drag_aside), scale(avoid_accel, tau_s));
+                let heading = normalize(drive).or(evade.heading).unwrap_or(look.nose);
+                let push_mps = norm(drive) - (drag_aside - 1.0) * dot(look.velocity, heading);
+                let blocked_leap = leap_blocked(self.ship, look.velocity, look.nose, leap_hold, look.friends);
+                let leap = may_leap && !blocked_leap && push_mps > 0.05 * leap_mps && dot(heading, look.nose) > within.cos();
+                let engines = leap || !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends);
+                return SteerOrder { heading: Some(heading), turns: [0.0; 3], leap, engines, strafe: [0.0; 3], goes_at: false, evading: false };
+            }
+            let blocked_leap = leap_blocked(self.ship, look.velocity, look.nose, leap_hold, look.friends);
+            let leap = evade.leap && !blocked_leap;
+            let engines = leap || !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends);
+            return SteerOrder { leap, engines, ..evade };
+        }
+        let mut wants = self.dodges.steer(time_s, self.step_s, [leap_mps, tau_s], may_leap, order, look);
         if may_leap && order.dodge.is_some_and(|dodge| dodge.how == How::Circle) {
             let round_m = match order.go {
                 Go::Close(to) | Go::Open(to) | Go::Keep(to) | Go::Cast(to) => to.plus,
@@ -127,8 +272,6 @@ impl Steer {
             let engines = order.leap || !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends);
             return SteerOrder { heading: Some(order.heading), turns: order.turns, leap: order.leap, engines, ..SteerOrder::default() };
         }
-        let within = if look.leaping { LEAPS_ON_WITHIN } else { LEAPS_WITHIN };
-        let leap_hold = if look.leaping { self.step_s } else { self.step_s.max(0.5) };
         let base_push = if wants.leap { leap_mps } else if wants.engines { self.ship.engine_mps } else { 0.0 };
         let base_accel = wants.heading.map_or([0.0; 3], |h| scale(sub(scale(h, base_push), look.velocity), 1.0 / tau_s));
         let (avoid_accel, avoiding) = avoid_friends(self.ship, look.velocity, base_accel, look.friends);
@@ -139,7 +282,20 @@ impl Steer {
             let blocked_leap = leap_blocked(self.ship, look.velocity, look.nose, leap_hold, look.friends);
             let leap = may_leap && !blocked_leap && push_mps > 0.05 * leap_mps && dot(heading, look.nose) > within.cos();
             let engines = leap || !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends);
-            return SteerOrder { heading: Some(heading), turns: [0.0; 3], leap, engines, strafe: [0.0; 3], goes_at: false };
+            return SteerOrder { heading: Some(heading), turns: [0.0; 3], leap, engines, strafe: [0.0; 3], goes_at: false, evading: false };
+        }
+        if !wants.leap
+            && !matches!(order.go, Go::Leave | Go::Cast(_))
+            && let Some((space_dir, strength)) = friend_spacing_tangent(look.to_target, look.friends, look.side, self.dodges.way)
+        {
+            if !wants.engines {
+                wants.heading = Some(space_dir);
+                wants.engines = true;
+                wants.goes_at = false;
+            } else if let Some(base_h) = wants.heading {
+                wants.heading = normalize(add(base_h, scale(space_dir, 0.45 * strength))).or(Some(base_h));
+                wants.goes_at = false;
+            }
         }
         let blocked_leap = leap_blocked(self.ship, look.velocity, look.nose, leap_hold, look.friends);
         let leap = wants.leap && !blocked_leap && wants.heading.is_some_and(|heading| dot(heading, look.nose) > within.cos());
@@ -275,6 +431,71 @@ pub(crate) fn aside(line: Vec3, side: Vec3, over_m: f64) -> Vec3 {
     turned(line, side, FRAC_PI_2 - over_m / JUMPS_WITHIN_M)
 }
 
+/// Computes a gentle 3D tangential spacing drift on the sphere around the target from `friends`:
+/// - Repels from friends within [`SPACE_SPREAD_RAD`] (120 deg) so n=2 flanks, n=3 forms a ~120 deg
+///   triangle, and n=4 settles to a 3D tetrahedron.
+/// - Nudges off the antipodal backstop cone (within [`ANTIPODAL_CONE_RAD`] of dead-opposite through
+///   the target) whenever the friend is within [`ANTIPODAL_REACH_M`] slug reach.
+fn friend_spacing_tangent(to_target: Vec3, friends: &[Friend], side: Vec3, way: f64) -> Option<(Vec3, f64)> {
+    if friends.is_empty() {
+        return None;
+    }
+    let d_me = norm(to_target);
+    if !d_me.is_finite() || d_me < 100.0 {
+        return None;
+    }
+    let u_me = scale(to_target, -1.0 / d_me);
+    let mut net = [0.0; 3];
+    for friend in friends {
+        if !friend.to_friend.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let r_f = sub(friend.to_friend, to_target);
+        let d_f = norm(r_f);
+        if !d_f.is_finite() || !(100.0..=SPACE_TARGET_MAX_M).contains(&d_f) {
+            continue;
+        }
+        let u_f = scale(r_f, 1.0 / d_f);
+        let c = dot(u_me, u_f).clamp(-1.0, 1.0);
+        let theta = c.acos();
+        let t_f = sub(u_f, scale(u_me, c));
+        if theta < SPACE_SPREAD_RAD {
+            let weight = ((SPACE_SPREAD_RAD - theta) / SPACE_SPREAD_RAD).clamp(0.0, 1.0);
+            let away = if norm(t_f) > 1e-4 {
+                scale(t_f, -1.0 / norm(t_f))
+            } else {
+                let s = sub(side, scale(u_me, dot(side, u_me)));
+                normalize(s)
+                    .or_else(|| normalize(cross(u_me, [0.0, 0.0, 1.0])))
+                    .or_else(|| normalize(cross(u_me, [0.0, 1.0, 0.0])))
+                    .map(|v| scale(v, way.signum()))
+                    .unwrap_or([0.0, 1.0, 0.0])
+            };
+            net = add(net, scale(away, weight));
+        } else if theta > PI - ANTIPODAL_CONE_RAD && norm(friend.to_friend) <= ANTIPODAL_REACH_M {
+            let weight = ((theta - (PI - ANTIPODAL_CONE_RAD)) / ANTIPODAL_CONE_RAD).clamp(0.0, 1.0);
+            let off = if norm(t_f) > 1e-4 {
+                // Moving along +t_f reduces theta from 180 deg toward 160 deg (off the backstop axis).
+                scale(t_f, 1.0 / norm(t_f))
+            } else {
+                // World-consistent tangent vector (same sign for +u and -u) so two dead-opposite ships
+                // fold off the 180-deg line together instead of rotating as a rigid dumbbell, with a
+                // small Z tilt whose sign differs between X- and Y-axes so a flat 4-ship square folds into 3D.
+                let z_tilt = if u_me[0].abs() >= u_me[1].abs() { 0.35 } else { -0.35 };
+                let ref_axis = if u_me[1].abs() < 0.9 { [0.0, 1.0, z_tilt] } else { [1.0, 0.0, z_tilt] };
+                let proj = sub(ref_axis, scale(u_me, dot(ref_axis, u_me)));
+                normalize(proj).unwrap_or([0.0, 0.0, 1.0])
+            };
+            net = add(net, scale(off, weight));
+        }
+    }
+    let mag = norm(net);
+    if mag < SPACE_DEADBAND {
+        return None;
+    }
+    Some((scale(net, 1.0 / mag), mag.min(1.0)))
+}
+
 /// Evenly from 0 to 1 (xorshift64*).
 pub(crate) fn rolls(dice: &mut u64) -> f64 {
     *dice ^= *dice >> 12;
@@ -307,6 +528,7 @@ pub(crate) mod tests {
         leaping: false,
         side: [0.0, 0.0, 1.0],
         friends: &[],
+        incoming: &[],
     };
 
     /// The order of a strategy's rule, such as `keep 2 km, circle`.
@@ -508,8 +730,9 @@ pub(crate) mod tests {
 
     #[test]
     fn no_friend_near_gives_identical_steer_orders_across_moves() {
-        let far = Friend { to_friend: [15_000.0, 0.0, 0.0], velocity: [0.0; 3] };
-        let receding = Friend { to_friend: [4_000.0, 0.0, 0.0], velocity: [1_500.0, 0.0, 0.0] };
+        // Both friends are well-spaced (~127 deg around target) and non-colliding / receding.
+        let far = Friend { to_friend: [18_000.0, 10_000.0, 0.0], velocity: [0.0; 3] };
+        let receding = Friend { to_friend: [16_000.0, -8_000.0, 0.0], velocity: [1_500.0, 0.0, 0.0] };
         let friends = [far, receding];
         for text in [
             "keep 2 km, circle",
@@ -596,5 +819,186 @@ pub(crate) mod tests {
             }
             assert!(nearest_m > 1_000.0, "{moves}: came {nearest_m:.0} m from passive friend");
         }
+    }
+
+    #[test]
+    fn reactive_slug_evade_turns_before_leaping_ignores_off_line_and_respects_cap_and_drag() {
+        let mut steer = Steer::new(SHIP, 2.0, 5.0, LOOK_S, 1);
+        let ord = order("keep 30 km");
+        // Direct incoming slug from +X moving -X at 10 km/s, 3.0 s to impact, 86.5 m tolerance.
+        let direct = IncomingSlug {
+            to_slug: [30_000.0, 0.0, 0.0],
+            velocity: [-10_000.0, 0.0, 0.0],
+            left_s: 3.5,
+            tolerance_m: 86.5,
+        };
+        // 1. Nose pointed along the slug line (+X): must turn perpendicular WITHOUT Leaping yet (dot <= 0.70).
+        let on_line = SteerLook {
+            to_target: [30_000.0, 0.0, 0.0],
+            nose: [1.0, 0.0, 0.0],
+            charge_mj: 20.0,
+            incoming: &[direct],
+            ..LOOK
+        };
+        let turn_first = steer.order(0.0, &ord, &on_line);
+        assert!(turn_first.evading && turn_first.engines && !turn_first.leap, "{turn_first:?}");
+        assert!(dot(turn_first.heading.unwrap(), [1.0, 0.0, 0.0]).abs() < 1e-6, "evade heading must be perp: {turn_first:?}");
+
+        // 2. Nose already turned off the slug line (toward +Y, dot > 0.70): Leaps immediately perpendicular.
+        let turned = SteerLook { nose: [0.2, 0.98, 0.0], ..on_line };
+        let jink = steer.order(0.25, &ord, &turned);
+        assert!(jink.evading && jink.leap && jink.engines, "{jink:?}");
+        assert!(jink.heading.unwrap()[1] > 0.99, "{jink:?}");
+
+        // 3. Low capacitor (<= keeps_mj + leap_mw * step_s = 5.5 MJ): does not trigger evade.
+        let low_cap = SteerLook { charge_mj: 5.4, ..turned };
+        assert!(!steer.order(0.5, &ord, &low_cap).evading);
+
+        // 4. Slug aimed 1 km off our path (e.g. at an ally): ship does nothing and keeps normal heading.
+        let off_line = IncomingSlug { to_slug: [30_000.0, 1_000.0, 0.0], ..direct };
+        let safe = steer.order(0.75, &ord, &SteerLook { incoming: &[off_line], ..turned });
+        assert!(!safe.evading && !safe.leap, "{safe:?}");
+
+        // 5. Ship already coasting sideways fast enough (accounting for exponential tau_s drag) to clear threat_m: no evade.
+        let already_clearing = SteerLook { velocity: [0.0, 500.0, 0.0], ..turned };
+        assert!(!steer.order(1.0, &ord, &already_clearing).evading);
+
+        // 6. Ship moving straight away along the slug line (-X at 2 km/s) still detects CPA threat.
+        let running_away = SteerLook {
+            velocity: [-2_000.0, 0.0, 0.0],
+            incoming: &[IncomingSlug { left_s: 4.5, ..direct }],
+            ..turned
+        };
+        assert!(steer.order(1.25, &ord, &running_away).evading);
+    }
+
+    #[test]
+    fn reactive_slug_evade_yields_to_avoid_friends_collision_safety() {
+        let mut steer = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 1);
+        let ord = order("keep 30 km");
+        let direct = IncomingSlug {
+            to_slug: [30_000.0, 0.0, 0.0],
+            velocity: [-10_000.0, 0.0, 0.0],
+            left_s: 3.5,
+            tolerance_m: 86.5,
+        };
+        // Friend sits 1.2 km directly along our evade Leap direction (+Y).
+        let blocking_friend = Friend { to_friend: [0.0, 1_200.0, 0.0], velocity: [0.0; 3] };
+        let look = SteerLook {
+            to_target: [30_000.0, 0.0, 0.0],
+            nose: [0.0, 1.0, 0.0],
+            charge_mj: 20.0,
+            friends: &[blocking_friend],
+            incoming: &[direct],
+            ..LOOK
+        };
+        let out = steer.order(0.0, &ord, &look);
+        assert!(!out.leap, "must never Leap into a friend even while evading a slug: {out:?}");
+    }
+
+    /// Simulates `n` friendly ships in 3D holding around a stationary target at the origin, returning
+    /// their final unit radial directions from the target.
+    fn simulate_3d_spacing(starts: &[Vec3], moves_text: &str, steps: usize) -> Vec<Vec3> {
+        let ord = order(moves_text);
+        let mut steers: Vec<Steer> = (0..starts.len())
+            .map(|i| Steer::new(SHIP, 2.0, 0.0, LOOK_S, (i as u64) + 1))
+            .collect();
+        let mut ships: Vec<(Moving, Held)> = starts
+            .iter()
+            .map(|&at| {
+                let nose = normalize(scale(at, 1.0)).unwrap_or([1.0, 0.0, 0.0]);
+                (Moving { at, velocity: [0.0; 3], nose, turns: [0.0; 2] }, Held::default())
+            })
+            .collect();
+        for step in 0..steps {
+            let t = LOOK_S * step as f64;
+            let snap: Vec<Moving> = ships.iter().map(|(m, h)| SHIP.flies(m, h, COUNTS_AFTER_S)).collect();
+            for i in 0..ships.len() {
+                let then = snap[i];
+                let friends: Vec<Friend> = (0..ships.len())
+                    .filter(|&j| j != i)
+                    .map(|j| Friend { to_friend: sub(snap[j].at, then.at), velocity: snap[j].velocity })
+                    .collect();
+                let side = normalize(cross(then.at, [0.0, 0.0, 1.0])).unwrap_or([0.0, 1.0, 0.0]);
+                let seen = SteerLook {
+                    to_target: scale(then.at, -1.0),
+                    velocity: then.velocity,
+                    nose: then.nose,
+                    charge_mj: 50.0,
+                    leaping: ships[i].1.leap,
+                    side,
+                    friends: &friends,
+                    ..LOOK
+                };
+                let wanted = steers[i].order(t + COUNTS_AFTER_S, &ord, &seen);
+                let keys = wanted.heading.map_or(Keys::default(), |h| SHIP.keys(&then, h, wanted.turns, wanted.leap, LOOK_S));
+                ships[i].1 = Held { keys, leap: wanted.leap, engines: wanted.engines, strafe: wanted.strafe };
+                ships[i].0 = SHIP.flies(&then, &ships[i].1, LOOK_S - COUNTS_AFTER_S);
+            }
+        }
+        ships.iter().map(|(m, _)| normalize(m.at).unwrap()).collect()
+    }
+
+    fn pair_angles_deg(units: &[Vec3]) -> Vec<f64> {
+        let mut out = Vec::new();
+        for i in 0..units.len() {
+            for j in (i + 1)..units.len() {
+                out.push(dot(units[i], units[j]).clamp(-1.0, 1.0).acos().to_degrees());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn angular_spacing_2_ships_avoids_antipodal_inside_45km_and_leaves_far_opposite_alone() {
+        // Dead-opposite 180 deg at 15 km each (30 km apart <= 45 km slug reach): must break off antipodal by >= 15 deg.
+        let units = simulate_3d_spacing(&[[15_000.0, 0.0, 0.0], [-15_000.0, 0.0, 0.0]], "keep 15 km", 360);
+        let angle = pair_angles_deg(&units)[0];
+        assert!(angle <= 165.0, "2 ships inside 45 km must leave antipodal cone (got {angle:.1} deg)");
+
+        // Dead-opposite 180 deg at 30 km each (60 km apart > 46 km reach): zero antipodal drift.
+        let mut steer = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 1);
+        let far_opp = Friend { to_friend: [60_000.0, 0.0, 0.0], velocity: [0.0; 3] };
+        let look = SteerLook {
+            to_target: [30_000.0, 0.0, 0.0],
+            nose: [-1.0, 0.0, 0.0],
+            friends: &[far_opp],
+            ..LOOK
+        };
+        assert_eq!(steer.order(0.0, &order("keep 30 km"), &look), SteerOrder { heading: Some([-1.0, 0.0, 0.0]), ..SteerOrder::default() });
+    }
+
+    #[test]
+    fn angular_spacing_3_ships_settles_toward_120_degrees_in_3d() {
+        // Three ships clustered tightly on one side at 8 km radius -> spread out toward ~120 deg triangle.
+        let starts = [
+            [8_000.0, 0.0, 0.0],
+            [7_600.0, 2_500.0, 400.0],
+            [7_600.0, -2_500.0, -400.0],
+        ];
+        let units = simulate_3d_spacing(&starts, "keep 8 km", 800);
+        let angles = pair_angles_deg(&units);
+        let min_a = angles.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_a = angles.iter().copied().fold(0.0_f64, f64::max);
+        assert!(min_a >= 100.0 && max_a <= 145.0, "3 ships should spread toward ~120 deg: {angles:.1?}");
+    }
+
+    #[test]
+    fn angular_spacing_4_ships_settles_into_3d_tetrahedron_without_antipodal_pairs() {
+        // Four ships starting as a flat XY square (two exact 180 deg antipodal pairs at 16 km <= 45 km) ->
+        // must fold into 3D with zero antipodal pairs and well-spaced tetrahedral angles.
+        let starts = [
+            [8_000.0, 0.0, 0.0],
+            [-8_000.0, 0.0, 0.0],
+            [0.0, 8_000.0, 0.0],
+            [0.0, -8_000.0, 0.0],
+        ];
+        let units = simulate_3d_spacing(&starts, "keep 8 km", 900);
+        let angles = pair_angles_deg(&units);
+        let min_a = angles.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_a = angles.iter().copied().fold(0.0_f64, f64::max);
+        let z_span = units.iter().map(|u| u[2]).fold(0.0_f64, f64::max) - units.iter().map(|u| u[2]).fold(0.0_f64, f64::min);
+        assert!(min_a >= 85.0 && max_a <= 150.0, "4 ships should spread without antipodal pairs: {angles:.1?}");
+        assert!(z_span > 0.3, "4 ships should separate into 3D (z_span={z_span:.2}): {units:.2?}");
     }
 }
