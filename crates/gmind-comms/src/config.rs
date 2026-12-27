@@ -76,13 +76,21 @@ pub fn normalize_relay_key(url: &str) -> String {
 
 /// Returns true if `relays` matches the exact legacy starter set (ignoring order, case, and trailing slash).
 pub fn is_legacy_starter_relays(relays: &[String]) -> bool {
-    if relays.len() != LEGACY_STARTER_RELAYS.len() {
+    same_relay_set(relays, LEGACY_STARTER_RELAYS)
+}
+
+/// Returns true if `relays` matches the current starter set (ignoring order, case, and trailing slash).
+pub fn is_default_starter_relays(relays: &[String]) -> bool {
+    same_relay_set(relays, DEFAULT_STARTER_RELAYS)
+}
+
+fn same_relay_set(relays: &[String], expected: &[&str]) -> bool {
+    if relays.len() != expected.len() {
         return false;
     }
     let got: std::collections::BTreeSet<String> = relays.iter().map(|r| normalize_relay_key(r)).collect();
-    let legacy: std::collections::BTreeSet<String> =
-        LEGACY_STARTER_RELAYS.iter().map(|r| normalize_relay_key(r)).collect();
-    got == legacy
+    let want: std::collections::BTreeSet<String> = expected.iter().map(|r| normalize_relay_key(r)).collect();
+    got == want
 }
 
 /// Returns true if `url` is in [`KNOWN_LOSSY_RELAYS`].
@@ -238,11 +246,6 @@ pub struct CommsConfig {
     /// Explicit WebSocket relay URLs (`wss://...` or `ws://...` for local testing).
     #[serde(default)]
     pub relays: Vec<String>,
-    /// Whether gmind may locally probe and replace failing relays from its built-in pool and
-    /// republish your kind 10050 inbox relay list automatically. When absent, defaults to `true`
-    /// only for unmodified legacy starter configs and `false` for custom relay lists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_relays: Option<bool>,
     /// Path to the append-only verified inbox NDJSON log.
     pub inbox_path: PathBuf,
     /// Path to the bounded seen inner rumor-ID dedup state JSON file.
@@ -290,7 +293,6 @@ impl CommsConfig {
     /// Builds a default `CommsConfig` rooted under `base_dir` with explicit `relays`.
     pub fn default_in(base_dir: &Path, name: Option<String>, relays: Vec<String>) -> Self {
         let comms_dir = base_dir.join("comms");
-        let auto_relays = Some(relays.is_empty());
         let resolved_relays = if relays.is_empty() {
             DEFAULT_STARTER_RELAYS
                 .iter()
@@ -303,7 +305,6 @@ impl CommsConfig {
             name,
             key_path: comms_dir.join("nostr.nsec.key"),
             relays: resolved_relays,
-            auto_relays,
             inbox_path: comms_dir.join("inbox.ndjson"),
             dedup_path: comms_dir.join("seen_rumors.json"),
             cursor_path: comms_dir.join("inbox_cursor.json"),
@@ -313,17 +314,6 @@ impl CommsConfig {
             wake: WakePolicy::default(),
             shares: Vec::new(),
             chain_node: None,
-        }
-    }
-
-    /// Whether automatic relay health maintenance is active for this config.
-    ///
-    /// Hand-chosen relay lists (where `auto_relays` is absent and `relays` differs from the legacy
-    /// starter set) return `false` so custom or private relays are never overwritten.
-    pub fn uses_auto_relays(&self) -> bool {
-        match self.auto_relays {
-            Some(flag) => flag,
-            None => is_legacy_starter_relays(&self.relays),
         }
     }
 
@@ -551,35 +541,23 @@ mod tests {
     }
 
     #[test]
-    fn auto_relays_detects_legacy_defaults_and_preserves_custom_lists() {
+    fn relay_sets_distinguish_starter_legacy_custom_and_lossy() {
         let dir = tempfile::tempdir().unwrap();
-        // Default init enables auto_relays.
         let fresh = CommsConfig::default_in(dir.path(), None, Vec::new());
-        assert_eq!(fresh.auto_relays, Some(true));
-        assert!(fresh.uses_auto_relays());
+        assert!(is_default_starter_relays(&fresh.relays));
+        assert!(!is_legacy_starter_relays(&fresh.relays));
 
-        // Explicit --relay disables auto_relays.
         let custom = CommsConfig::default_in(dir.path(), None, vec!["wss://relay.tribe.example".into()]);
-        assert_eq!(custom.auto_relays, Some(false));
-        assert!(!custom.uses_auto_relays());
+        assert!(!is_default_starter_relays(&custom.relays));
+        assert!(!is_legacy_starter_relays(&custom.relays));
 
-        // Legacy comms.toml without auto_relays field: old starter set opts in (any order/case/slash).
-        let mut legacy = fresh.clone();
-        legacy.auto_relays = None;
-        legacy.relays = vec![
+        let legacy = vec![
             "wss://OFFCHAIN.PUB/".into(),
             "wss://nos.lol".into(),
             "wss://relay.primal.net/".into(),
         ];
-        assert!(is_legacy_starter_relays(&legacy.relays));
-        assert!(legacy.uses_auto_relays());
-
-        // Legacy comms.toml with custom relays stays manual.
-        let mut legacy_custom = fresh;
-        legacy_custom.auto_relays = None;
-        legacy_custom.relays = vec!["wss://relay.tribe.example".into(), "wss://relay.primal.net".into()];
-        assert!(!is_legacy_starter_relays(&legacy_custom.relays));
-        assert!(!legacy_custom.uses_auto_relays());
+        assert!(is_legacy_starter_relays(&legacy));
+        assert!(!is_default_starter_relays(&legacy));
 
         // Known lossy relays are disjoint from starter and candidate relays.
         assert!(is_known_lossy_relay("wss://relay.damus.io/"));

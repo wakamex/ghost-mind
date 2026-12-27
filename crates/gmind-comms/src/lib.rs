@@ -33,11 +33,11 @@ pub use config::{
     DEFAULT_SEND_RATE_LIMIT_PER_MIN, DEFAULT_STARTER_RELAYS, DEFAULT_WAKE_RATE_LIMIT_PER_MIN,
     KNOWN_LOSSY_RELAYS, LEGACY_STARTER_RELAYS, MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS,
     Share, WakeDecision, WakeMode, WakePolicy, default_comms_config_path, default_gmind_config_dir,
-    is_known_lossy_relay, is_legacy_starter_relays, normalize_relay_key, now_unix_secs,
+    is_default_starter_relays, is_known_lossy_relay, is_legacy_starter_relays, normalize_relay_key, now_unix_secs,
 };
 pub use relay_health::{
     DEGRADED_CHECK_EVERY_S, HEALTHY_CHECK_EVERY_S, RelayMaintenanceReport, RelayProbe, TARGET_AUTO_RELAYS,
-    is_maintenance_due, maintain_relays, probe_relay,
+    auto_relays_enabled, is_maintenance_due, maintain_relays, probe_relay, set_auto_relays,
 };
 pub use copilot::{
     Answer, Cockpit, Order, ShieldSender, order_ship, send_shields, stream_shields_stdin, watch_shields_file,
@@ -276,14 +276,15 @@ pub async fn init_comms(
         .unwrap_or_else(|| PathBuf::from("."));
 
     let mut former = Vec::new();
-    let cfg = if config_path.exists() {
+    let explicit_relays = !relays.is_empty();
+    let existed = config_path.exists();
+    let cfg = if existed {
         let mut existing = CommsConfig::load(config_path)?;
         if let Some(n) = name {
             existing.name = Some(n);
         }
-        if !relays.is_empty() {
+        if explicit_relays {
             former = std::mem::replace(&mut existing.relays, relays);
-            existing.auto_relays = Some(false);
         }
         existing
     } else {
@@ -299,6 +300,11 @@ pub async fn init_comms(
         fresh
     };
     cfg.save(config_path)?;
+    if explicit_relays {
+        set_auto_relays(&cfg, false)?;
+    } else if !existed {
+        set_auto_relays(&cfg, true)?;
+    }
 
     let npub = keys.public_key().to_bech32()?;
     let pubkey_hex = keys.public_key().to_hex();
@@ -342,13 +348,13 @@ pub async fn update_relays(
             cfg.relays.push(clean);
         }
     }
+    cfg.save(config_path)?;
     if let Some(flag) = auto_relays {
-        cfg.auto_relays = Some(flag);
+        set_auto_relays(&cfg, flag)?;
     } else if !add.is_empty() || !remove.is_empty() {
         // Explicit manual edits opt out of automatic relay swapping unless `--auto` is also set.
-        cfg.auto_relays = Some(false);
+        set_auto_relays(&cfg, false)?;
     }
-    cfg.save(config_path)?;
     let mut published = false;
     if publish {
         if cfg.relays.is_empty() {
@@ -358,7 +364,7 @@ pub async fn update_relays(
         publish_dm_relay_list(&keys, &cfg.relays, remove).await?;
         published = true;
     }
-    let auto_active = cfg.uses_auto_relays();
+    let auto_active = auto_relays_enabled(&cfg);
     Ok((cfg.relays, published, auto_active))
 }
 
@@ -1081,7 +1087,7 @@ async fn auto_maintain_if_due(config_path: &Path, degraded_hint: bool) -> bool {
 impl Writer {
     async fn load(config_path: &Path, roster_path: &Path) -> Result<Self> {
         let mut cfg = CommsConfig::load(config_path)?;
-        if cfg.uses_auto_relays() && is_legacy_starter_relays(&cfg.relays) && auto_maintain_if_due(config_path, true).await {
+        if auto_relays_enabled(&cfg) && is_legacy_starter_relays(&cfg.relays) && auto_maintain_if_due(config_path, true).await {
             cfg = CommsConfig::load(config_path)?;
         }
         if cfg.relays.is_empty() {
@@ -1214,7 +1220,7 @@ fn delivery_confirmed_on_reliable_relay(theirs: &[RelayUrl], delivery: &Delivery
 /// `inbox.ndjson`. Fails when no relay can be reached.
 pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncReport> {
     let mut cfg = CommsConfig::load(config_path)?;
-    if cfg.uses_auto_relays() && is_legacy_starter_relays(&cfg.relays) && auto_maintain_if_due(config_path, true).await {
+    if auto_relays_enabled(&cfg) && is_legacy_starter_relays(&cfg.relays) && auto_maintain_if_due(config_path, true).await {
         cfg = CommsConfig::load(config_path)?;
     }
     if cfg.relays.is_empty() {

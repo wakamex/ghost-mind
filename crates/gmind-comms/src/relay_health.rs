@@ -6,7 +6,8 @@
 //! silently drop events fail the check.
 
 use crate::config::{
-    CANDIDATE_RELAYS, CommsConfig, LEGACY_STARTER_RELAYS, is_legacy_starter_relays, normalize_relay_key, now_unix_secs,
+    CANDIDATE_RELAYS, CommsConfig, LEGACY_STARTER_RELAYS, is_default_starter_relays, is_legacy_starter_relays,
+    normalize_relay_key, now_unix_secs,
 };
 use crate::envelope::change_json;
 use crate::{Relays, client_for, load_nostr_keys, parse_relays, publish_dm_relay_list};
@@ -66,6 +67,10 @@ pub struct RelayMaintenanceReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RelayHealthState {
     checked_at_s: u64,
+    /// Persisted outside `comms.toml` (which uses `deny_unknown_fields` on older builds) so
+    /// configs remain readable across version upgrades and rollbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_relays: Option<bool>,
     #[serde(default)]
     relays: BTreeMap<String, RelayHealthRecord>,
 }
@@ -91,6 +96,26 @@ fn load_health_state(cfg: &CommsConfig) -> RelayHealthState {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
+}
+
+/// Whether automatic relay health maintenance is active for `cfg`.
+///
+/// Reads `auto_relays` from `relay_health.json` beside `inbox.ndjson` so `comms.toml` stays
+/// compatible with older `gmind` builds. When no preference has been recorded yet, defaults to
+/// `true` only for unmodified legacy or current starter relay lists and `false` for custom lists.
+pub fn auto_relays_enabled(cfg: &CommsConfig) -> bool {
+    let state = load_health_state(cfg);
+    match state.auto_relays {
+        Some(flag) => flag,
+        None => is_legacy_starter_relays(&cfg.relays) || is_default_starter_relays(&cfg.relays),
+    }
+}
+
+/// Persists the explicit `auto_relays` preference in `relay_health.json` beside `inbox.ndjson`.
+pub fn set_auto_relays(cfg: &CommsConfig, enabled: bool) -> Result<()> {
+    change_json(&health_state_path(cfg), |state: &mut RelayHealthState| {
+        state.auto_relays = Some(enabled);
+    })
 }
 
 fn state_is_due(cfg: &CommsConfig, state: &RelayHealthState, degraded_hint: bool, now_s: u64) -> bool {
@@ -119,7 +144,7 @@ fn state_is_due(cfg: &CommsConfig, state: &RelayHealthState, degraded_hint: bool
 /// Returns `false` immediately for non-auto configs, and for healthy auto configs checked within
 /// [`HEALTHY_CHECK_EVERY_S`], so normal sends and syncs incur zero network probe overhead.
 pub fn is_maintenance_due(cfg: &CommsConfig, degraded_hint: bool) -> bool {
-    if !cfg.uses_auto_relays() || cfg.relays.is_empty() {
+    if !auto_relays_enabled(cfg) || cfg.relays.is_empty() {
         return false;
     }
     let state = load_health_state(cfg);
@@ -274,7 +299,7 @@ pub async fn maintain_relays_with_candidates(
     degraded_hint: bool,
 ) -> Result<RelayMaintenanceReport> {
     let mut cfg = CommsConfig::load(config_path)?;
-    let auto_relays = cfg.uses_auto_relays();
+    let auto_relays = auto_relays_enabled(&cfg);
     let previous = cfg.relays.clone();
     if cfg.relays.is_empty() && (!auto_relays || candidates.is_empty()) {
         return Ok(RelayMaintenanceReport {
@@ -463,10 +488,10 @@ pub async fn maintain_relays_with_candidates(
     let mut note = None;
 
     if changed {
-        // Reload comms.toml after probing so concurrent edits (e.g. [wake], shares, --no-auto,
-        // or manual relay changes) are never clobbered by stale pre-probe config state.
+        // Reload comms.toml and auto_relays after probing so concurrent edits (e.g. [wake], shares,
+        // --no-auto, or manual relay changes) are never clobbered by stale pre-probe config state.
         let mut fresh = CommsConfig::load(config_path)?;
-        if !fresh.uses_auto_relays() || fresh.relays != previous {
+        if !auto_relays_enabled(&fresh) || fresh.relays != previous {
             changed = false;
             note = Some("comms.toml changed while probing; skipping automatic relay update".into());
             cfg = fresh;
@@ -475,26 +500,20 @@ pub async fn maintain_relays_with_candidates(
             publish_dm_relay_list(&keys, &kept, &removed).await?;
             published = true;
             fresh.relays = kept.clone();
-            fresh.auto_relays = Some(true);
             fresh.save(config_path).context("saving updated relays to comms.toml")?;
+            let _ = set_auto_relays(&fresh, true);
             sync_existing_profile(&keys, &previous, &fresh.relays).await;
             cfg = fresh;
         } else {
             fresh.relays = kept.clone();
-            fresh.auto_relays = Some(true);
             fresh.save(config_path).context("saving updated relays to comms.toml")?;
+            let _ = set_auto_relays(&fresh, true);
             cfg = fresh;
         }
-    } else if cfg.auto_relays.is_none() && is_legacy_starter_relays(&cfg.relays) {
-        // Record explicit opt-in even if legacy relays ever happen to recover, without clobbering concurrent edits.
-        if let Ok(mut fresh) = CommsConfig::load(config_path)
-            && fresh.auto_relays.is_none()
-            && fresh.relays == previous
-        {
-            fresh.auto_relays = Some(true);
-            let _ = fresh.save(config_path);
-            cfg = fresh;
-        }
+    } else if is_legacy_starter_relays(&cfg.relays) || is_default_starter_relays(&cfg.relays) {
+        let _ = change_json(&health_state_path(&cfg), |state: &mut RelayHealthState| {
+            state.auto_relays.get_or_insert(true);
+        });
     } else if kept.len() < TARGET_AUTO_RELAYS {
         note = Some(format!(
             "only {} healthy relay(s) available right now (target {})",
@@ -648,9 +667,8 @@ mod tests {
         .await
         .unwrap();
         // Opt into auto_relays (simulating managed defaults with 2 dead relays and 1 healthy relay).
-        let mut cfg = CommsConfig::load(&cfg_path).unwrap();
-        cfg.auto_relays = Some(true);
-        cfg.save(&cfg_path).unwrap();
+        let cfg = CommsConfig::load(&cfg_path).unwrap();
+        set_auto_relays(&cfg, true).unwrap();
 
         // Publish a kind 0 profile on the surviving relay r1 before healing.
         let keys = load_nostr_keys(&init.key_path).unwrap();
@@ -668,6 +686,9 @@ mod tests {
         assert_eq!(rep.relays, vec![r1.clone(), r2.clone(), r3.clone()]);
         assert_eq!(rep.added, vec![r2.clone(), r3.clone()]);
         assert_eq!(rep.removed, vec![dead1, dead2]);
+        // comms.toml must remain readable by older builds (no auto_relays field written to TOML).
+        let raw_toml = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw_toml.contains("auto_relays"), "auto_relays must not be written to comms.toml: {raw_toml}");
 
         // Verify updated kind 10050 AND copied kind 0 profile are stored on the newly added relay r2.
         let r2_url = RelayUrl::parse(&r2).unwrap();
@@ -703,15 +724,14 @@ mod tests {
         let (_flaky, flaky) = relay(move || LocalRelayBuilder::default().write_policy(policy.clone())).await;
         let (_r4, r4) = relay(LocalRelayBuilder::default).await;
 
-        // 1. Custom config (auto_relays: None, non-legacy URLs) is NEVER altered.
+        // 1. Custom config (no relay_health.json, non-legacy URLs) is NEVER altered.
         let manual_cfg = dir.path().join("manual.toml");
         init_comms(&manual_cfg, None, vec![r1.clone(), nowhere()], PeerKind::Agent, false, false)
             .await
             .unwrap();
-        let mut loaded = CommsConfig::load(&manual_cfg).unwrap();
-        loaded.auto_relays = None;
-        loaded.save(&manual_cfg).unwrap();
-        assert!(!loaded.uses_auto_relays());
+        let loaded = CommsConfig::load(&manual_cfg).unwrap();
+        let _ = std::fs::remove_file(health_state_path(&loaded));
+        assert!(!auto_relays_enabled(&loaded));
         let rep = maintain_relays_with_candidates(&manual_cfg, &[r2.as_str(), r4.as_str()], Duration::ZERO, true, false)
             .await
             .unwrap();
@@ -729,9 +749,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut cfg = CommsConfig::load(&auto_cfg).unwrap();
-        cfg.auto_relays = Some(true);
-        cfg.save(&auto_cfg).unwrap();
+        let cfg = CommsConfig::load(&auto_cfg).unwrap();
+        set_auto_relays(&cfg, true).unwrap();
 
         let rep1 = maintain_relays_with_candidates(&auto_cfg, &[r4.as_str()], Duration::ZERO, true, false)
             .await
@@ -752,9 +771,8 @@ mod tests {
         init_comms(&offline_cfg, None, vec![dead.clone()], PeerKind::Agent, false, false)
             .await
             .unwrap();
-        let mut ocfg = CommsConfig::load(&offline_cfg).unwrap();
-        ocfg.auto_relays = Some(true);
-        ocfg.save(&offline_cfg).unwrap();
+        let ocfg = CommsConfig::load(&offline_cfg).unwrap();
+        set_auto_relays(&ocfg, true).unwrap();
         let rep_off = maintain_relays_with_candidates(&offline_cfg, &[dead.as_str()], Duration::ZERO, true, false)
             .await
             .unwrap();
