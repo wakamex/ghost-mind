@@ -368,6 +368,11 @@ impl Helm {
         self.steered.is_some_and(|at| at.elapsed() > BLIND_FOR)
     }
 
+    /// When [`Self::is_blind`] becomes true if no newer look arrives.
+    pub(crate) fn blind_at(&self) -> Option<Instant> {
+        self.steered.map(|at| at + BLIND_FOR + Duration::from_millis(1))
+    }
+
     /// What to do after `look` at the target `ball_id`: where the nose has to point, whether to Leap and where the throttle
     /// stands, as the ship will be when the orders count, which the keys bring it to as fast as the rules of flight let them.
     pub(crate) fn steer(&mut self, ball_id: &Value, look: &Look, keeps_mj: f64) -> Orders {

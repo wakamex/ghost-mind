@@ -258,6 +258,7 @@ pub(super) type Look = (Value, Instant, Value, Value);
 #[derive(Default)]
 pub(super) struct Eyes {
     pub(super) target: RefCell<Option<Value>>,
+    pub(super) track: RefCell<Track>,
     pub(super) friends: RefCell<FriendTracks>,
     pub(super) seen: RefCell<Vec<Look>>,
     /// The players' ships within a slug's reach, as `list_ships` gives them, at one of which every second look looks as
@@ -279,6 +280,10 @@ pub(super) struct Eyes {
     pub(super) breaks_off: RefCell<Option<(Value, String, f64)>>,
     /// Wakes `wait_looking` the moment `breaks_off` is set.
     pub(super) broke: tokio::sync::Notify,
+    /// Wakes `steer` the moment a new look arrives or steering/firing state changes.
+    pub(super) helm_wake: tokio::sync::Notify,
+    /// Wakes `let_go_first` and `hold_leaps` the moment `steer` updates `holds` or `leaps`.
+    pub(super) helm_done: tokio::sync::Notify,
 }
 
 /// How long the drill waits for the helm to let go of the ship or of its Leap.
@@ -298,8 +303,22 @@ impl Eyes {
         let ball_id = target.map(|target| target["ball_id"].clone());
         if *self.target.borrow() != ball_id {
             self.target_velocity.set([0.0; 3]);
+            self.track.borrow_mut().clear();
         }
         *self.target.borrow_mut() = ball_id;
+        self.helm_wake.notify_one();
+    }
+
+    /// Updates whether the helm may steer, waking it immediately when steering stops or resumes.
+    pub(super) fn set_steers(&self, steers: bool) {
+        self.steers.set(steers);
+        self.helm_wake.notify_one();
+    }
+
+    /// Updates whether the drill is holding leaps to fire, waking the helm immediately.
+    pub(super) fn set_fires(&self, fires: bool) {
+        self.fires.set(fires);
+        self.helm_wake.notify_one();
     }
 
     /// The players' ships to look at with the target this time: on every second look, one of those within a slug's reach,
@@ -312,8 +331,20 @@ impl Eyes {
     /// Waits until the helm has let go of the ship, as it does once the eyes watch no target or the drill no longer moves.
     pub(super) async fn let_go_first(&self) {
         let gives_up = Instant::now() + LET_GO_WITHIN;
-        while self.holds.get() && Instant::now() < gives_up {
-            tokio::time::sleep(QUICK).await;
+        while self.holds.get() {
+            let remaining = gives_up.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let done = self.helm_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if !self.holds.get() {
+                break;
+            }
+            if tokio::time::timeout(remaining, done).await.is_err() {
+                break;
+            }
         }
     }
 
@@ -325,10 +356,22 @@ impl Eyes {
     /// Holds back the helm's Leaps for a slug and waits until none is on. Whether none is, and whether one ended so lately
     /// that the game may still show the ship faster than it moves.
     pub(super) async fn hold_leaps(&self) -> (bool, bool) {
-        self.fires.set(true);
+        self.set_fires(true);
         let gives_up = Instant::now() + LET_GO_WITHIN;
-        while self.leaps.get() && Instant::now() < gives_up {
-            tokio::time::sleep(QUICK).await;
+        while self.leaps.get() {
+            let remaining = gives_up.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let done = self.helm_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if !self.leaps.get() {
+                break;
+            }
+            if tokio::time::timeout(remaining, done).await.is_err() {
+                break;
+            }
         }
         (!self.leaps.get(), self.leap_ended.get().is_some_and(|ended| ended.elapsed() < SETTLES_WITHIN))
     }
@@ -369,11 +412,20 @@ impl Eyes {
                     }
                     if let (Some(state), Some(way)) = (state, way) {
                         let friends = if moves { self.friends.borrow().at(asked) } else { Vec::new() };
-                        let look = input.and_then(|input| helm::Look::read(asked, &state, &way, &input, friends));
-                        if let Some(look) = look {
-                            *self.for_helm.borrow_mut() = Some((ball_id.clone(), look));
+                        let look = input.as_ref().and_then(|input| helm::Look::read(asked, &state, &way, input, friends));
+                        let mut track = self.track.borrow_mut();
+                        if let Some(sight) = track.saw(&ball_id, asked, Some(state.clone()), Some(way.clone()), input.as_ref())
+                            && let Some(velocity) = sight.target_velocity()
+                        {
+                            self.target_velocity.set(velocity);
                         }
-                        self.seen.borrow_mut().push((ball_id, asked, state, way));
+                        track.checks.clear();
+                        drop(track);
+                        self.seen.borrow_mut().push((ball_id.clone(), asked, state, way));
+                        if let Some(look) = look {
+                            *self.for_helm.borrow_mut() = Some((ball_id, look));
+                            self.helm_wake.notify_one();
+                        }
                     }
                 }
                 tokio::time::sleep_until(next).await;
@@ -420,13 +472,30 @@ impl Eyes {
             }
             _ if watched.is_none() && helm.holds() => helm.let_go(link).await,
             _ if leapt && (self.fires() || helm.is_blind()) => helm.drop_leap(link).await,
-            _ => tokio::time::sleep(QUICK).await,
+            _ => {
+                let wake = self.helm_wake.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if self.for_helm.borrow().is_some()
+                    || (self.target.borrow().is_none() || !self.steers.get()) && helm.holds()
+                    || leapt && (self.fires() || helm.is_blind())
+                {
+                    return;
+                }
+                if let Some(blind_at) = leapt.then(|| helm.blind_at()).flatten() {
+                    let _ = tokio::time::timeout_at(blind_at, wake).await;
+                } else {
+                    wake.await;
+                }
+                return;
+            }
         }
         if leapt && !helm.leaps() {
             self.leap_ended.set(Some(Instant::now()));
         }
         self.holds.set(helm.holds());
         self.leaps.set(helm.leaps());
+        self.helm_done.notify_waiters();
         self.moved.borrow_mut().append(&mut helm.records);
     }
 }

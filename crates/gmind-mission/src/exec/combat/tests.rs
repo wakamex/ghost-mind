@@ -3126,3 +3126,40 @@ async fn shoot_back_populates_real_hull_tau_s_and_sight_reads_nose_and_engine_mp
     assert!((sight.engine_mps - 78.0).abs() < 0.1, "expected 78 m/s engine drive, got {}", sight.engine_mps);
     assert!((sight.coast_tau_s - expected_tau).abs() < 0.05);
 }
+
+#[tokio::test(start_paused = true)]
+async fn eyes_notify_wakes_hold_leaps_and_let_go_first_immediately() {
+    let eyes = Eyes::default();
+    eyes.leaps.set(true);
+    eyes.holds.set(true);
+
+    let start = Instant::now();
+    let ((held, _), ()) = tokio::join!(eyes.hold_leaps(), async {
+        eyes.helm_wake.notified().await;
+        assert!(eyes.fires());
+        eyes.leaps.set(false);
+        eyes.helm_done.notify_waiters();
+    });
+    assert!(held);
+    assert!(start.elapsed() < Duration::from_millis(5), "hold_leaps waited {:?}", start.elapsed());
+
+    let start = Instant::now();
+    let ((), ()) = tokio::join!(eyes.let_go_first(), async {
+        tokio::task::yield_now().await;
+        eyes.holds.set(false);
+        eyes.helm_done.notify_waiters();
+    });
+    assert!(start.elapsed() < Duration::from_millis(5), "let_go_first waited {:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn eyes_updates_target_velocity_directly_from_its_own_looks() {
+    let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+    game.npcs[0].velocity = [0.0, 0.0, 200.0];
+    let eyes = Eyes::default();
+    eyes.watch(Some(&json!({"ball_id": "npc-1"})));
+    // Run Eyes::look_during for 1.5 s without ever calling Drill::take_in().
+    eyes.look_during(Some(game), None::<&mut (Helm, LeapGame)>, tokio::time::sleep(Duration::from_millis(1_500))).await;
+    let vel = eyes.target_velocity.get();
+    assert!(norm(sub(vel, [0.0, 0.0, 200.0])) < 5.0, "expected direct target_velocity ~[0, 0, 200], got {vel:?}");
+}

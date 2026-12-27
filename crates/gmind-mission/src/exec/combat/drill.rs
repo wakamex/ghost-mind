@@ -581,7 +581,7 @@ pub async fn execute_kite_drill(
     {
         ctx.limits.self_character_id = character_id(&sheet["character_id"]);
     }
-    let eyes = Eyes::default();
+    let mut eyes = Eyes::default();
     let link = client.beside().await.ok();
     let mut helm = match &params.moves {
         Some(moves) => {
@@ -594,11 +594,12 @@ pub async fn execute_kite_drill(
         None => None,
     };
     let has_helm = helm.is_some();
-    eyes.steers.set(has_helm && params.ship.is_none());
+    eyes.set_steers(has_helm && params.ship.is_none());
     let tau_s = match &helm {
         Some((h, _)) => h.tau_s(),
         None => coast_tau_s(client).await,
     };
+    eyes.track.get_mut().coast_tau_s = Some(tau_s);
     let mut drill = Drill {
         params,
         allowed_types: if params.pilot.is_some() || params.spar.is_some() {
@@ -850,7 +851,7 @@ impl Drill<'_> {
         self.ship_refused.get_or_insert(why);
         self.ship_at_rest = false;
         self.target = None;
-        self.eyes.steers.set(false);
+        self.eyes.set_steers(false);
         self.eyes.watch(None);
     }
 
@@ -865,7 +866,7 @@ impl Drill<'_> {
         ctx.baseline_hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
         let weapon = self.weapon.clone();
         loop {
-            self.eyes.fires.set(false);
+            self.eyes.set_fires(false);
             if let Some(why) = self.broke_off(ctx) {
                 return Ok(why);
             }
@@ -880,7 +881,7 @@ impl Drill<'_> {
                 return Ok(why);
             }
             if let Some(why) = self.ship_refused.take() {
-                self.eyes.steers.set(false);
+                self.eyes.set_steers(false);
                 self.eyes.watch(None);
                 self.eyes.let_go_first().await;
                 return Ok(why);
@@ -897,7 +898,7 @@ impl Drill<'_> {
                 self.has_enough_kills().then_some("enough targets destroyed")
             };
             if let Some(why) = done {
-                self.eyes.steers.set(false);
+                self.eyes.set_steers(false);
                 self.eyes.let_go_first().await;
                 if let Some(why) = self.broke_off(ctx) {
                     return Ok(why);
@@ -1356,7 +1357,7 @@ impl Drill<'_> {
             match matched.len() {
                 0 => {
                     self.ship_at_rest = false;
-                    self.eyes.steers.set(false);
+                    self.eyes.set_steers(false);
                     (Vec::new(), rest)
                 }
                 1 => {
@@ -1386,7 +1387,7 @@ impl Drill<'_> {
                     } else {
                         if ship["speed"].as_f64().is_some() {
                             self.ship_at_rest = true;
-                            self.eyes.steers.set(self.has_helm);
+                            self.eyes.set_steers(self.has_helm);
                         }
                         (vec![ship], rest)
                     }
@@ -1458,7 +1459,7 @@ impl Drill<'_> {
             self.passed.push(target["ball_id"].clone());
         }
         self.eyes.watch(None);
-        self.eyes.fires.set(false);
+        self.eyes.set_fires(false);
         self.held_for_friends += 1;
         wait_out(client, LOOK).await;
     }
@@ -1967,7 +1968,7 @@ impl Drill<'_> {
                     self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" is moving"));
                 } else if !self.ship_at_rest {
                     self.ship_at_rest = true;
-                    self.eyes.steers.set(self.has_helm);
+                    self.eyes.set_steers(self.has_helm);
                 }
             }
         }
