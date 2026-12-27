@@ -609,6 +609,49 @@ fn spot(center: Vec3) -> Sphere {
     Sphere { center, radius: 0.0 }
 }
 
+/// Resolves 3D positions of NPCs in `snap.npcs` whose lower-bound distance to `place` could put them within
+/// `FERAL_GUARD_M` or within harming range, reusing cached positions on `ctx.raiders_at` while fresh.
+async fn resolve_raiders_near(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    here: Vec3,
+    place: Vec3,
+    target: RaidTarget,
+    ctx: &mut ExecContext<'_>,
+) -> HashMap<String, Vec3> {
+    let holds = ctx.options.poll_interval;
+    let (asked, mut known) = match ctx.raiders_at.take().filter(|(asked, _)| asked.elapsed() < holds) {
+        Some(cached) => cached,
+        None => (tokio::time::Instant::now(), HashMap::new()),
+    };
+    let span_m = norm(sub(place, here));
+    let mut missing: Vec<(f64, NearbyShipSummary)> = snap
+        .npcs
+        .iter()
+        .filter(|raider| !known.contains_key(&raider.ball_id))
+        .filter_map(|raider| {
+            let least_m = (raider.distance_m - span_m).abs();
+            let candidate = NearbyShipSummary { distance_m: least_m, ..raider.clone() };
+            let relevant = !crate::raid::is_peaceful(raider)
+                && crate::raid::is_armed(raider)
+                && (least_m <= crate::raid::FERAL_GUARD_M || crate::raid::could_harm(&candidate, &target));
+            relevant.then(|| (least_m, raider.clone()))
+        })
+        .collect();
+    if !missing.is_empty() {
+        missing.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut to_place: Vec<NearbyShipSummary> = missing.into_iter().map(|(_, r)| r).collect();
+        place_ships(client, here, &mut to_place).await;
+        for raider in to_place {
+            if let Some(pos) = raider.position {
+                known.insert(raider.ball_id, pos);
+            }
+        }
+    }
+    ctx.raiders_at = Some((asked, known.clone()));
+    known
+}
+
 /// What the raiders around the ship of `snap`, which is `here`, could do to it at `place` before a cast got it away. The
 /// way there and a loot take as long as a cast, so what a Leap first would save does not count. Where the raiders are is
 /// asked only when that decides, and then does for every place that the step judges until its next look would be due.
@@ -632,17 +675,53 @@ pub(crate) async fn raid_at(
     if !at_worst.is_to_be_avoided() {
         return at_worst;
     }
-    let holds = ctx.options.poll_interval;
-    let raiders_at = match ctx.raiders_at.take().filter(|(asked, _)| asked.elapsed() < holds) {
-        Some(known) => known,
-        None => {
-            let mut raiders = snap.npcs.clone();
-            place_ships(client, here, &mut raiders).await;
-            let told = raiders.into_iter().filter_map(|raider| Some((raider.ball_id, raider.position?)));
-            (tokio::time::Instant::now(), told.collect())
-        }
+    let raiders_at = resolve_raiders_near(client, snap, here, place, target, ctx).await;
+    judge(&raiders_at)
+}
+
+/// Evaluates both [`Raid`] and the list of armed non-peaceful ferals within [`FERAL_GUARD_M`](crate::raid::FERAL_GUARD_M)
+/// of `place`, resolving 3D positions whenever any listed NPC could be near `place` or trigger `is_to_be_avoided`.
+/// Returns `(raid, guarding_ferals_nearest_first, resolved_positions)`.
+pub(crate) async fn listed_raiders_at(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    here: Vec3,
+    place: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> (Raid, Vec<NearbyShipSummary>, HashMap<String, Vec3>) {
+    let target = RaidTarget { leap_out_mps: None, corruption: None, ..snap.as_target(&ctx.limits) };
+    let span_m = norm(sub(place, here));
+    let project = |raiders_at: &HashMap<String, Vec3>| -> Vec<NearbyShipSummary> {
+        snap.npcs
+            .iter()
+            .map(|raider| {
+                let least_m = (raider.distance_m - span_m).abs();
+                let position = raiders_at.get(&raider.ball_id).copied();
+                let distance_m = position.map_or(least_m, |at| norm(sub(at, place)));
+                NearbyShipSummary { distance_m, position, ..raider.clone() }
+            })
+            .collect()
     };
-    judge(&ctx.raiders_at.insert(raiders_at).1)
+    let worst_seen = project(&HashMap::new());
+    let worst_has_guard = worst_seen.iter().any(|r| {
+        !crate::raid::is_peaceful(r) && crate::raid::is_armed(r) && r.distance_m <= crate::raid::FERAL_GUARD_M
+    });
+    let at_worst = Raid::new(worst_seen.into_iter(), target);
+    if !worst_has_guard && !at_worst.is_to_be_avoided() {
+        return (at_worst, Vec::new(), HashMap::new());
+    }
+    let raiders_at = resolve_raiders_near(client, snap, here, place, target, ctx).await;
+    let seen = project(&raiders_at);
+    let mut guarding: Vec<NearbyShipSummary> = seen
+        .iter()
+        .filter(|r| {
+            !crate::raid::is_peaceful(r) && crate::raid::is_armed(r) && r.distance_m <= crate::raid::FERAL_GUARD_M
+        })
+        .cloned()
+        .collect();
+    guarding.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    let raid = Raid::new(seen.into_iter(), target);
+    (raid, guarding, raiders_at)
 }
 
 /// The point of a body that is nearest to `here`.

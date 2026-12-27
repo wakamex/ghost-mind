@@ -408,6 +408,7 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         allowed_scopes: mission.allowed_scopes.clone(),
         when_attacked: mission.when_attacked,
         max_death_chance: mission.max_death_chance,
+        avoid_zones: mission.avoid_zones.clone(),
         ..goal
     })
 }
@@ -470,6 +471,17 @@ async fn execute_step_inner(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
+    let step_options;
+    let options = if let Step::WreckRound { avoid_zones, .. } = step
+        && !avoid_zones.is_empty()
+    {
+        let mut opts = options.clone();
+        Arc::make_mut(&mut opts.overlay).avoid_zones.extend(avoid_zones.iter().cloned());
+        step_options = opts;
+        &step_options
+    } else {
+        options
+    };
     let named: Vec<[f64; 3]> = match step {
         Step::Travel { point: Some(point), .. } | Step::Route { point, .. } => vec![*point],
         Step::WreckRound { lookouts: Some(lookouts), .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
@@ -910,6 +922,9 @@ async fn execute_step_inner(
             scanner_id,
             // The daemon flies the round again.
             repeat: _,
+            clear,
+            // Already merged into `options.overlay.avoid_zones` above.
+            avoid_zones: _,
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.keep.add(keep);
@@ -925,6 +940,7 @@ async fn execute_step_inner(
                 cast_over_m: *cast_over_m,
                 nearby_m: *nearby_m,
                 scanner_id: *scanner_id,
+                clear: clear.as_deref(),
             };
             on_heap(|| crate::exec::wreck::execute_wreck_round(client, &params, &mut ctx)).await?
         }

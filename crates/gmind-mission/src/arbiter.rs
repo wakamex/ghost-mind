@@ -482,6 +482,9 @@ pub struct ActiveGoal {
     /// persisted to `daemon_state.json`, so restarts never carry stale risk limits).
     #[serde(skip)]
     pub max_death_chance: Option<f64>,
+    /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub avoid_zones: Vec<crate::overlay::AvoidZone>,
     pub goal: GoalKind,
 }
 
@@ -1702,6 +1705,7 @@ pub fn mission_to_active_goal(
         allowed_scopes: Vec::new(),
         when_attacked: None,
         max_death_chance: None,
+        avoid_zones: Vec::new(),
         goal,
     })
 }
@@ -1721,6 +1725,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
             .unwrap_or_default(),
         when_attacked: sm.mission.when_attacked,
         max_death_chance: sm.mission.max_death_chance,
+        avoid_zones: sm.mission.avoid_zones.clone(),
         ..goal
     })
 }
@@ -2260,6 +2265,7 @@ impl StackWatch {
                 goal.priority = goal_priority(sm.priority);
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
+                goal.avoid_zones = sm.mission.avoid_zones.clone();
                 if goal.when_attacked.is_some() || goal.max_death_chance.is_some() {
                     goal.background = false;
                 }
@@ -2311,6 +2317,7 @@ impl StackWatch {
                 goal.priority = goal_priority(sm.priority);
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
+                goal.avoid_zones = sm.mission.avoid_zones.clone();
                 if goal.when_attacked.is_some() || goal.max_death_chance.is_some() {
                     goal.background = false;
                 }
@@ -2695,6 +2702,7 @@ pub(crate) mod tests {
             allowed_scopes: Vec::new(),
             when_attacked: None,
             max_death_chance: None,
+            avoid_zones: Vec::new(),
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

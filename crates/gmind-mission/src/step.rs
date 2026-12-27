@@ -6,6 +6,7 @@
 
 use crate::exec::dock::{DropGoods, Keep};
 use crate::mission::Mission;
+use crate::overlay::AvoidZone;
 use anyhow::{Context, Result, bail};
 use gmind_client::catalog::scope_of;
 use schemars::{JsonSchema, schema_for};
@@ -196,6 +197,32 @@ pub struct WreckLookout {
     pub point: [f64; 3],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beacons: Vec<[f64; 3]>,
+}
+
+/// Optional clearing-drill plan for a `wreck_round` step. When set, stops with listed ferals are
+/// assessed for clearing survivability, cleared from standoff with `kite_drill`, and only then
+/// looted. When absent, stops with listed ferals are skipped or turned away from before entering reach.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClearFerals {
+    /// Clearing weapon (defaults to `"Railgun"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weapon: Option<ModuleTarget>,
+    /// Optional strategy lines passed to `kite_drill` during clearing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moves: Option<Vec<String>>,
+    /// Maximum clearing engagement range in metres (defaults to `43_000.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub max_range_m: Option<f64>,
+    /// Clearing standoff / hop-back distance in metres (defaults to `25_000.0`). Cannot be combined with `moves`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub min_range_m: Option<f64>,
+    /// Maximum shots allowed per clearing engagement (defaults to `40`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub max_shots: Option<usize>,
 }
 
 /// What a step says about its risk. `gmind run` and the strict lint refuse `parked_ok` and `accept_risk`. The daemon goes
@@ -503,6 +530,15 @@ pub enum Step {
         /// is taken off its stack.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repeat: Option<bool>,
+        /// Optional clearing drill for feral-guarded stops. Without this, any stop with listed ferals is skipped
+        /// (or turned away from on approach). With this, survivable packs are cleared from standoff and then looted,
+        /// while unsurvivable packs are skipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear: Option<Box<ClearFerals>>,
+        /// Additional avoid zones carried by this step and merged with `overlay.toml` and mission-level avoid zones
+        /// (honoured when picking wreck fields, scanning, and approaching stops).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        avoid_zones: Vec<AvoidZone>,
     },
     KiteDrill {
         /// The guns to fire: by name every online module of that name, or the first of them when none is online, which
@@ -890,12 +926,19 @@ impl Step {
             Step::Extract { .. } => {
                 StepSpec { goes_far: true, ..base("extract", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
             }
-            Step::WreckRound { repeat, .. } => StepSpec {
-                rights: JETTISON,
-                repeats: *repeat == Some(true),
-                goes_far: true,
-                ..base("wreck_round", OBS_NAV_CARGO_SHIP, HullMotion)
-            },
+            Step::WreckRound { repeat, clear, .. } => {
+                let (scopes, rights) = if clear.is_some() {
+                    (OBS_NAV_CARGO_SHIP_COMBAT, JETTISON_FIRE)
+                } else {
+                    (OBS_NAV_CARGO_SHIP, JETTISON)
+                };
+                StepSpec {
+                    rights,
+                    repeats: *repeat == Some(true),
+                    goes_far: true,
+                    ..base("wreck_round", scopes, HullMotion)
+                }
+            }
             Step::KiteDrill { pilot, hunt_players, ship, unarmed, spar, loot_kills, .. } => {
                 let loot = *loot_kills == Some(true);
                 let (action, scopes, rights) = if pilot.is_some() || *hunt_players == Some(true) {
@@ -960,8 +1003,8 @@ impl Step {
     /// The rest of a round that has to end early: only its way home, if it has one.
     pub(crate) fn way_home(&self) -> Option<Step> {
         let mut home = self.clone();
-        let Step::WreckRound { lookouts, return_to: Some(_), nearby_m, .. } = &mut home else { return None };
-        (*lookouts, *nearby_m) = (Some(Vec::new()), Some(0.0));
+        let Step::WreckRound { lookouts, return_to: Some(_), nearby_m, clear, .. } = &mut home else { return None };
+        (*lookouts, *nearby_m, *clear) = (Some(Vec::new()), Some(0.0), None);
         Some(home)
     }
 
@@ -1439,8 +1482,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wreck_round",
         executable: true,
-        fields: "lookouts?, return_to?, room?, keep?, drop?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
-        summary: "Go through the lookouts, or without them to the known wreck fields with the most wrecks a minute, loot the wrecks there unless raiders could kill the ship, and return, once or for as long as the daemon has it on its stack",
+        fields: "lookouts?, return_to?, room?, keep?, drop?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?, clear?, avoid_zones?",
+        summary: "Go through the lookouts, or without them to the known wreck fields with the most wrecks a minute (honouring avoid_zones), skip stops with listed ferals unless clear clears a survivable pack first, loot the wrecks, and return, once or for as long as the daemon has it on its stack",
     },
     StepDoc {
         kind: "kite_drill",

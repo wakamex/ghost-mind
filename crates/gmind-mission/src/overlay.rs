@@ -63,7 +63,7 @@ pub fn resolve_overlay_relative(raw: &str, overlay_path: Option<&Path>) -> PathB
 }
 
 /// One private avoid zone (for example a known hostile camp or kill zone), or a place that stops slugs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AvoidZone {
     pub name: String,

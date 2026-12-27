@@ -140,7 +140,42 @@ pub fn lint_mission(mission: &Mission, options: LintOptions) -> LintReport {
             ),
         });
     }
+    check_avoid_zones(&mission.avoid_zones, None, "avoid_zones", &mut report.diagnostics);
     report
+}
+
+fn check_avoid_zones(
+    zones: &[crate::overlay::AvoidZone],
+    step: Option<usize>,
+    prefix: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (zi, zone) in zones.iter().enumerate() {
+        if zone.name.trim().is_empty() {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                step,
+                code: "avoid_zone_name".into(),
+                message: format!("{prefix}[{zi}].name must not be empty"),
+            });
+        }
+        if !zone.position.iter().all(|v| v.is_finite()) {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                step,
+                code: "non_finite_coordinate".into(),
+                message: format!("{prefix}[{zi}].position contains non-finite coordinates"),
+            });
+        }
+        if !zone.radius_m.is_finite() || zone.radius_m <= 0.0 {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                step,
+                code: "non_positive_value".into(),
+                message: format!("{prefix}[{zi}].radius_m must be finite and > 0, got {}", zone.radius_m),
+            });
+        }
+    }
 }
 
 /// Lints an already-parsed sequence of mission steps.
@@ -569,6 +604,8 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 keep,
                 drop,
                 scanner_id,
+                clear,
+                avoid_zones,
                 ..
             } => {
                 for good in drop.iter() {
@@ -579,6 +616,58 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                             code: "keep_drop_conflict".into(),
                             message: format!("wreck_round names \"{good}\" in both keep and drop"),
                         });
+                    }
+                }
+                check_avoid_zones(avoid_zones, Some(idx), "wreck_round.avoid_zones", &mut diagnostics);
+                if let Some(plan) = clear {
+                    if plan.weapon.as_ref().is_some_and(|w| w.is_hardcoded_id()) {
+                        diagnostics.push(Diagnostic {
+                            severity: strict_sev,
+                            step: Some(idx),
+                            code: "non_portable_id".into(),
+                            message: "wreck_round clear.weapon uses a numeric module_id; name the weapon type instead".into(),
+                        });
+                    }
+                    if let Some(max_r) = plan.max_range_m {
+                        check_positive(max_r, idx, "clear.max_range_m", &mut diagnostics);
+                    }
+                    if let Some(min_r) = plan.min_range_m {
+                        check_positive(min_r, idx, "clear.min_range_m", &mut diagnostics);
+                        let cap = plan.max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M);
+                        if min_r >= cap {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                step: Some(idx),
+                                code: "wreck_round_clear".into(),
+                                message: format!("wreck_round clear.min_range_m ({min_r}) must be less than max_range_m ({cap})"),
+                            });
+                        }
+                    }
+                    if plan.max_shots == Some(0) {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "wreck_round_clear".into(),
+                            message: "wreck_round clear.max_shots must be at least 1".into(),
+                        });
+                    }
+                    if let Some(lines) = &plan.moves {
+                        if plan.min_range_m.is_some() {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                step: Some(idx),
+                                code: "wreck_round_clear".into(),
+                                message: "wreck_round clear cannot set both moves and min_range_m".into(),
+                            });
+                        }
+                        if let Err(why) = crate::exec::combat::helm::drill_strategy(lines) {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                step: Some(idx),
+                                code: "wreck_round_clear".into(),
+                                message: format!("wreck_round clear.moves: {why:#}"),
+                            });
+                        }
                     }
                 }
                 if lookouts.as_ref().is_some_and(Vec::is_empty) {
@@ -1272,6 +1361,34 @@ mod tests {
         }
         let ok = lint_str(
             r#"[{"do": "wreck_round", "keep": {"Nickel-iron": 100000}, "drop": ["Feldspar", "Carbon", "Silica"]}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(ok.error_count(), 0, "{:?}", ok.diagnostics);
+    }
+
+    #[test]
+    fn lint_validates_wreck_round_clear_and_avoid_zones() {
+        let bad_clear = lint_str(
+            r#"[{"do": "wreck_round", "clear": {"min_range_m": 20000, "moves": ["otherwise: keep 25 km, circle"]}}]"#,
+            LintOptions { strict: true },
+        );
+        assert!(bad_clear.diagnostics.iter().any(|d| d.code == "wreck_round_clear"), "{:?}", bad_clear.diagnostics);
+
+        let bad_range = lint_str(
+            r#"[{"do": "wreck_round", "clear": {"min_range_m": 45000, "max_range_m": 40000, "max_shots": 0}}]"#,
+            LintOptions { strict: true },
+        );
+        assert!(bad_range.error_count() >= 2, "{:?}", bad_range.diagnostics);
+
+        let bad_zone = lint_str(
+            r#"[{"do": "wreck_round", "avoid_zones": [{"name": " ", "position": [0, 0, 0], "radius_m": 0}]}]"#,
+            LintOptions { strict: true },
+        );
+        assert!(bad_zone.diagnostics.iter().any(|d| d.code == "avoid_zone_name"), "{:?}", bad_zone.diagnostics);
+        assert!(bad_zone.diagnostics.iter().any(|d| d.code == "non_positive_value"), "{:?}", bad_zone.diagnostics);
+
+        let ok = lint_str(
+            r#"[{"do": "wreck_round", "clear": {"weapon": "Railgun", "min_range_m": 25000, "max_range_m": 43000, "max_shots": 40}, "avoid_zones": [{"name": "Nest", "solar_system_id": 30000001, "position": [1e9, 0, 0], "radius_m": 500000}]}]"#,
             LintOptions { strict: true },
         );
         assert_eq!(ok.error_count(), 0, "{:?}", ok.diagnostics);

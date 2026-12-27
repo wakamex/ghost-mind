@@ -7,10 +7,10 @@ use crate::exec::dock::{DropGoods, Keep};
 use crate::exec::jump::most_casts;
 use crate::group_fire::{MAX_DEATH_CHANCE, MAX_ORDER_DEATH_CHANCE};
 use crate::lint::{Diagnostic, Severity};
-use crate::overlay::LocalOverlay;
+use crate::overlay::{AvoidZone, LocalOverlay};
 use crate::step::{
-    AssemblyTarget, CategoryTarget, MissionStep, ModuleTarget, Right, STEP_DOCS, ShipItemIdTarget, Step, Target,
-    TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
+    AssemblyTarget, CategoryTarget, ClearFerals, MissionStep, ModuleTarget, Right, STEP_DOCS, ShipItemIdTarget, Step,
+    Target, TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use schemars::JsonSchema;
@@ -229,6 +229,9 @@ pub struct Mission {
     /// (including on failure or restart).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_death_chance: Option<f64>,
+    /// Additional avoid zones carried by this mission (merged with `overlay.toml` while the mission runs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub avoid_zones: Vec<AvoidZone>,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -246,6 +249,7 @@ impl Mission {
             requires: Requirements::default(),
             when_attacked: None,
             max_death_chance: None,
+            avoid_zones: Vec::new(),
             steps,
         }
     }
@@ -335,6 +339,7 @@ pub fn parse_mission_with_params(
             requires: Requirements::default(),
             when_attacked: None,
             max_death_chance: None,
+            avoid_zones: Vec::new(),
             steps,
         });
     }
@@ -358,6 +363,8 @@ pub fn parse_mission_with_params(
             when_attacked: Option<WhenAttacked>,
             #[serde(default)]
             max_death_chance: Option<f64>,
+            #[serde(default)]
+            avoid_zones: Vec<AvoidZone>,
             steps: Vec<Value>,
         }
 
@@ -391,6 +398,7 @@ pub fn parse_mission_with_params(
             requires: raw.requires,
             when_attacked: raw.when_attacked,
             max_death_chance: raw.max_death_chance,
+            avoid_zones: raw.avoid_zones,
             steps,
         });
     }
@@ -509,6 +517,7 @@ fn parse_plain_text_mission(
     let mut requires = Requirements::default();
     let mut when_attacked: Option<WhenAttacked> = None;
     let mut max_death_chance: Option<f64> = None;
+    let mut avoid_zones: Vec<AvoidZone> = Vec::new();
     let mut body_lines: Vec<(usize, String)> = Vec::new();
     let mut in_body = false;
 
@@ -535,6 +544,7 @@ fn parse_plain_text_mission(
                 &mut requires,
                 &mut when_attacked,
                 &mut max_death_chance,
+                &mut avoid_zones,
             )?;
         } else {
             in_body = true;
@@ -563,6 +573,7 @@ fn parse_plain_text_mission(
         requires,
         when_attacked,
         max_death_chance,
+        avoid_zones,
         steps,
     })
 }
@@ -579,6 +590,7 @@ fn is_header_directive(line: &str) -> bool {
             | "param"
             | "when_attacked"
             | "max_death_chance"
+            | "avoid"
     )
 }
 
@@ -595,6 +607,7 @@ fn parse_header_line(
     requires: &mut Requirements,
     when_attacked: &mut Option<WhenAttacked>,
     max_death_chance: &mut Option<f64>,
+    avoid_zones: &mut Vec<AvoidZone>,
 ) -> Result<()> {
     let tokens = tokenize(line).with_context(|| format!("line {line_no}"))?;
     match tokens.first().map(String::as_str) {
@@ -702,6 +715,29 @@ fn parse_header_line(
                 );
             }
             *max_death_chance = Some(limit);
+        }
+        Some("avoid") => {
+            if tokens.len() != 6 && tokens.len() != 7 {
+                bail!("line {line_no}: expected `avoid \"Name\" x y z radius_m [system=ID]`");
+            }
+            let zone_name = tokens[1].clone();
+            let position = [
+                tokens[2].parse().with_context(|| format!("line {line_no}: invalid avoid x"))?,
+                tokens[3].parse().with_context(|| format!("line {line_no}: invalid avoid y"))?,
+                tokens[4].parse().with_context(|| format!("line {line_no}: invalid avoid z"))?,
+            ];
+            let radius_m: f64 = tokens[5]
+                .parse()
+                .with_context(|| format!("line {line_no}: invalid avoid radius_m"))?;
+            let solar_system_id = if let Some(tok) = tokens.get(6) {
+                let raw = tok
+                    .strip_prefix("system=")
+                    .with_context(|| format!("line {line_no}: expected system=ID, got \"{tok}\""))?;
+                Some(raw.parse().with_context(|| format!("line {line_no}: invalid system ID"))?)
+            } else {
+                None
+            };
+            avoid_zones.push(AvoidZone { name: zone_name, solar_system_id, position, radius_m });
         }
         other => bail!("line {line_no}: unknown header directive {other:?}"),
     }
@@ -1625,6 +1661,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut cast_over_m = None;
             let mut nearby_m = None;
             let mut repeat = None;
+            let mut clear: Option<Box<ClearFerals>> = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("room=") {
                     room = Some(v.parse().context("invalid room")?);
@@ -1650,6 +1687,13 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     cast_over_m = Some(v.parse().context("invalid cast_over_m")?);
                 } else if let Some(v) = tok.strip_prefix("nearby_m=") {
                     nearby_m = Some(v.parse().context("invalid nearby_m")?);
+                } else if tok == "clear" {
+                    clear = Some(Box::new(ClearFerals::default()));
+                } else if let Some(v) = tok.strip_prefix("clear=") {
+                    clear = Some(Box::new(ClearFerals {
+                        weapon: Some(ModuleTarget::ByName(v.to_owned())),
+                        ..ClearFerals::default()
+                    }));
                 } else {
                     return Err(refused_token("wreck_round", tok));
                 }
@@ -1668,6 +1712,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 nearby_m,
                 scanner_id: None,
                 repeat,
+                clear,
+                avoid_zones: Vec::new(),
             })
         }
         "call" => bail!("plain-text shared missions forbid raw `call`"),
@@ -1915,6 +1961,15 @@ pub fn format_mission_text(mission: &Mission) -> Result<String> {
     }
     if let Some(limit) = mission.max_death_chance {
         lines.push(format!("max_death_chance {limit}"));
+    }
+    for zone in &mission.avoid_zones {
+        let [x, y, z] = zone.position;
+        let clean_name = zone.name.replace(['"', '\n', '\r'], "");
+        let mut line = format!("avoid \"{clean_name}\" {x} {y} {z} {}", zone.radius_m);
+        if let Some(sys) = zone.solar_system_id {
+            line.push_str(&format!(" system={sys}"));
+        }
+        lines.push(line);
     }
     for (pname, spec) in &mission.params {
         let mut p = format!("param {pname}: {}", spec.kind.as_str());
@@ -2484,9 +2539,11 @@ fn format_plain_step(step: &Step) -> Result<String> {
             nearby_m,
             scanner_id,
             repeat,
+            clear,
+            avoid_zones,
         } => {
-            if lookouts.is_some() || return_to.is_some() || scanner_id.is_some() {
-                bail!("cannot format hardcoded wreck_round lookouts, coordinates, or scanner_id into portable plain text");
+            if lookouts.is_some() || return_to.is_some() || scanner_id.is_some() || !avoid_zones.is_empty() {
+                bail!("cannot format hardcoded wreck_round lookouts, coordinates, avoid_zones, or scanner_id into portable plain text");
             }
             let mut s = "wreck_round".to_owned();
             if let Some(v) = room {
@@ -2518,6 +2575,23 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = repeat {
                 s.push_str(&format!(" repeat={v}"));
+            }
+            if let Some(plan) = clear {
+                if plan.moves.is_some()
+                    || plan.max_range_m.is_some()
+                    || plan.min_range_m.is_some()
+                    || plan.max_shots.is_some()
+                {
+                    bail!("cannot format detailed wreck_round clear options into plain text; use JSON");
+                }
+                match &plan.weapon {
+                    None => s.push_str(" clear"),
+                    Some(ModuleTarget::ByName(w)) => s.push_str(&format!(" clear=\"{w}\"")),
+                    Some(ModuleTarget::ByType(t)) => s.push_str(&format!(" clear=\"{}\"", t.type_name)),
+                    Some(ModuleTarget::ById(_)) => {
+                        bail!("cannot format numeric clear weapon module_id into portable plain text");
+                    }
+                }
             }
             Ok(s)
         }
@@ -2646,6 +2720,14 @@ pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<Stri
             fight_opts.push(format!("max_death_chance={limit}"));
         }
         out.push(format!("Fight settings (while flying): {}", fight_opts.join(", ")));
+    }
+    if !mission.avoid_zones.is_empty() {
+        let names: Vec<String> = mission
+            .avoid_zones
+            .iter()
+            .map(|z| format!("\"{}\" ({:.0} km)", z.name, z.radius_m / 1000.0))
+            .collect();
+        out.push(format!("Avoid zones: {}", names.join(", ")));
     }
     out.push(format!("Effects: {}", effects(&mission.steps, overlay.fuel.effective_per_cast_kg())));
     out.push("Steps:".into());
@@ -2850,9 +2932,21 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 None => format!("Loot nearby containers{dropping}"),
             }
         }
-        Step::WreckRound { drop, .. } if !drop.is_empty() => {
+        Step::WreckRound { drop, clear, avoid_zones, .. }
+            if !drop.is_empty() || clear.is_some() || !avoid_zones.is_empty() =>
+        {
             let base = STEP_DOCS.iter().find(|doc| doc.kind == "wreck_round").map_or("", |doc| doc.summary);
-            format!("{base} (dropping {})", drop.iter().collect::<Vec<_>>().join(", "))
+            let mut notes = Vec::new();
+            if clear.is_some() {
+                notes.push("clearing survivable feral packs".to_owned());
+            }
+            if !drop.is_empty() {
+                notes.push(format!("dropping {}", drop.iter().collect::<Vec<_>>().join(", ")));
+            }
+            if !avoid_zones.is_empty() {
+                notes.push(format!("avoiding {} zone(s)", avoid_zones.len()));
+            }
+            format!("{base} ({})", notes.join("; "))
         }
         Step::DuoCast { role, partner, gate_to, point, target_id, .. } => {
             let dest = if let Some(g) = gate_to {
@@ -3610,5 +3704,42 @@ wait 5
                 .to_string()
                 .contains("max_death_chance")
         );
+    }
+
+    #[test]
+    fn mission_avoid_zones_and_wreck_round_clear_parse_format_explain_and_set_rights() {
+        let plain = "\
+mission \"Safe Wrecks\"
+format 1
+allow scopes observe, nav, cargo, ship, combat
+allow actions wreck_round
+avoid \"Caird Nest\" 1000000 2000000 3000000 500000 system=30000001
+---
+wreck_round clear=\"Railgun\" repeat=true
+";
+        let m = parse_mission_doc_str(plain).unwrap();
+        assert_eq!(m.avoid_zones.len(), 1);
+        assert_eq!(m.avoid_zones[0].name, "Caird Nest");
+        assert_eq!(m.avoid_zones[0].solar_system_id, Some(30000001));
+        assert_eq!(m.avoid_zones[0].radius_m, 500_000.0);
+        assert_eq!(m.needed_rights(), vec![Right::Jettison, Right::Fire]);
+        let formatted = format_mission_text(&m).unwrap();
+        assert!(
+            formatted.contains("avoid \"Caird Nest\" 1000000 2000000 3000000 500000 system=30000001\n"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("wreck_round repeat=true clear=\"Railgun\"\n"), "{formatted}");
+        let roundtrip = parse_mission_doc_str(&formatted).unwrap();
+        assert_eq!(roundtrip.avoid_zones, m.avoid_zones);
+        assert_eq!(roundtrip.steps, m.steps);
+
+        let explained = explain_mission(&m, &LocalOverlay::default()).unwrap();
+        assert!(explained.contains("Avoid zones: \"Caird Nest\" (500 km)"), "{explained}");
+        assert!(explained.contains("clearing survivable feral packs"), "{explained}");
+
+        // Without clear, wreck_round keeps non-combat scopes and Jettison-only rights.
+        let no_clear = parse_mission_doc_str(r#"[{"do": "wreck_round"}]"#).unwrap();
+        assert_eq!(no_clear.needed_rights(), vec![Right::Jettison]);
+        assert!(!no_clear.steps[0].step.required_scopes().contains(&"combat"));
     }
 }

@@ -400,7 +400,9 @@ async fn a_round_loots_on_while_raiders_shoot_who_could_not_kill_the_ship() {
     };
     let round = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false}]"#;
     for (tag, later, looted) in [
-        ("weak_raiders", vec![(1.0, four_mycenas)], &["first", "beside", "farther"][..]),
+        // Without a clearing drill, weak Frail Mycenas still skip guarded wrecks ("beside", "farther") once listed,
+        // while not forcing an emergency escape.
+        ("weak_raiders", vec![(1.0, four_mycenas)], &["first"][..]),
         ("strong_raiders", strong_raiders_come(1.0), &["first"]),
         ("armilla", vec![(3.0, an_armilla)], &["first"]),
     ] {
@@ -869,7 +871,10 @@ async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     let at = |km: f64| add(here, [0.0, 0.0, 1_000.0 * km]);
     let mut game = LeapGame::new(here, at(1.0), 0.0);
     (game.sunny_k, game.repair_unit, game.ship.hull_damage) = (200.0, Some(RepairUnit::default()), 600.0);
-    game.wrecks = [("first", 1.0), ("beside", 2.2), ("farther", 34.0)].map(|(id, km)| (id, "Spawn Container", at(km))).into();
+    // Wrecks lie beyond 50 km of the weak Frail Mycenas so the round flies to them while taking hits on its way.
+    game.wrecks = [("first", 55.0), ("beside", 58.0), ("farther", 90.0)]
+        .map(|(id, km)| (id, "Spawn Container", at(km)))
+        .into();
     game.later = vec![(1.0, |game| game.raiders = vec![("Frail Mycena", game.position, [0.0; 3]); 4])];
     game.hits = (1..15).map(|n| (3.0 * f64::from(n), 26.0)).collect();
     let round = r#"[{"do": "wreck_round", "lookouts": [], "refuel": false}]"#;
@@ -880,11 +885,12 @@ async fn a_round_repairs_the_hull_under_fire_on_its_way() {
 }
 
 /// With 1,600 hull points left, four Wrights would destroy the ship with a chance of 52%, and hardly ever when a run of
-/// the unit gives points back meanwhile. A Leap would leave it longer in their reach.
+/// the unit gives points back meanwhile. A Leap would leave it longer in their reach. A `wreck_round` without `clear`
+/// skips feral-guarded wrecks regardless of a repair unit.
 #[tokio::test(start_paused = true)]
 async fn a_ship_with_a_repair_unit_stays_beside_raiders_who_could_destroy_one_without() {
     let here = [500_000.0, 0.0, 0.0];
-    for (step, casts_away) in [("loot_nearby", 1), ("wreck_round", 0)] {
+    for (step, casts_away, loots_with_unit) in [("loot_nearby", 1, 1), ("wreck_round", 0, 0)] {
         for has_unit in [true, false] {
             let tag = format!("{step}_{has_unit}");
             // Out of reach, so that the ship has to fly there.
@@ -897,7 +903,7 @@ async fn a_ship_with_a_repair_unit_stays_beside_raiders_who_could_destroy_one_wi
             game.raiders = vec![("Wright", add(here, [0.0, 1_000.0, 0.0]), [0.0; 3]); 4];
             let (_, log) = watch_game(&mut game, &tag, 60, Some(&json!([{"do": step}]).to_string())).await;
             let found = (game.looted.len(), game.casts.len());
-            let expected = if has_unit { (1, 0) } else { (0, casts_away) };
+            let expected = if has_unit { (loots_with_unit, 0) } else { (0, casts_away) };
             assert_eq!(found, expected, "{tag}: {:?}", named(&log, "goal_failed"));
         }
     }
@@ -1017,8 +1023,8 @@ async fn a_round_refines_nothing_after_an_attack_until_a_cast_has_taken_the_ship
     watch_game(&mut game, "unharmed", 60, Some(&round.to_string())).await;
     let first_s = game.refiner.as_ref().unwrap().orders[0].0;
     let (mut game, round) = round_with_debris(14);
-    // One that could not kill the ship, while it loots in the first field.
-    game.raiders = vec![("Frail Mycena", add(game.wrecks[1].2, [0.0, 9_000.0, 0.0]), [0.0; 3])];
+    // One listed in the first field beyond the 50 km stop guard radius so both wrecks are still looted while the hit counts as a raider's.
+    game.raiders = vec![("Frail Mycena", add(game.wrecks[1].2, [0.0, 55_000.0, 0.0]), [0.0; 3])];
     game.hits = vec![(first_s - 40.0, 20.0)];
     let (_, log) = watch_game(&mut game, "harmed", 60, Some(&round.to_string())).await;
     assert_eq!((game.looted.len(), escapes(&log).len()), (6, 0), "{:?}", named(&log, "goal_error"));

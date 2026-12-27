@@ -397,6 +397,8 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             return_to,
             room,
             repeat,
+            clear,
+            avoid_zones,
             ..
         } => {
             json!({
@@ -405,6 +407,8 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "return_to": return_to,
                 "room": room,
                 "repeat": repeat,
+                "clear": clear,
+                "avoid_zones": avoid_zones.len(),
             })
         }
         Step::KiteDrill {

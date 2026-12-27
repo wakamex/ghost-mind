@@ -42,6 +42,12 @@ const NEXT_CAST_S: f64 = 20.5;
 const WORTH_A_LEAP: f64 = 0.01;
 /// From this share of a gun's accuracy falloff every second shot hits. The shots in the logs allow 1/17.6 to 1/14.3.
 const EVERY_SECOND_HITS: f64 = 1.0 / 16.5;
+/// Distance (m) within which listed armed non-peaceful ferals guard a wreck stop and must be cleared before looting.
+pub(crate) const FERAL_GUARD_M: f64 = 50_000.0;
+/// Maximum share of remaining hull a ship is allowed to expect to spend clearing ferals at one stop.
+pub(crate) const CLEAR_MAX_HULL_FRAC: f64 = 0.40;
+/// Maximum expected incoming DPS (HP/s) allowed during a clearing drill so weapon hits do not overheat the ship.
+pub(crate) const CLEAR_MAX_DPS: f64 = 20.0;
 /// Step of the hull points that the ship may have left.
 const STEP_HP: f64 = 10.0;
 /// The middles of five equal shares of all cases, in standard deviations. Neighbours lie apart, because the starts of a
@@ -356,6 +362,11 @@ pub(crate) fn is_peaceful(ship: &NearbyShipSummary) -> bool {
     ship.type_name.starts_with("Silphid") && !ship.attacking_me && !ship.targeting_me
 }
 
+/// Whether this kind of ship carries a gun (unlike Dowsers and Scriveners, which do no damage).
+pub(crate) fn is_armed(ship: &NearbyShipSummary) -> bool {
+    Gun::of(&ship.type_name).hit_hp > 0.0
+}
+
 /// What a pilot has to know of the ships of the game around: which of them could destroy the ship, and which could be
 /// provoked by a laser.
 pub(crate) fn warnings(npcs: &[NearbyShipSummary], target: Target) -> Vec<String> {
@@ -392,6 +403,9 @@ pub struct Raid {
     pub corruption_chance: f64,
     /// Whether the ship is better off when it Leaps away before it casts. The other numbers count for that then.
     pub leap_first: bool,
+    /// Whether active raider weapon fire has pushed the hull to or past overheat while cooler space is available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weapon_overheated: bool,
     /// In how many seconds the ship is usually gone.
     pub gone_s: f64,
 }
@@ -430,6 +444,7 @@ impl Raid {
             corruption: target.corruption,
             corruption_chance: mean(by_cast, corrupts),
             leap_first: false,
+            weapon_overheated: false,
             gone_s: ways[ways.len() / 2].gone_s,
             raiders,
         }
@@ -446,12 +461,12 @@ impl Raid {
     }
 
     pub fn must_leave(&self) -> bool {
-        self.death_chance > MAX_DEATH_CHANCE || self.is_corrupting()
+        self.death_chance > MAX_DEATH_CHANCE || self.is_corrupting() || self.weapon_overheated
     }
 
     /// Whether these raiders are dangerous enough for the ship to ask whether it can Leap.
     pub(crate) fn is_worth_a_leap(&self) -> bool {
-        self.death_chance > WORTH_A_LEAP || self.is_corrupting()
+        self.death_chance > WORTH_A_LEAP || self.is_corrupting() || self.weapon_overheated
     }
 
     /// Whether the ship had better not come to where they could do this. A hit that brings Corruption would end what it
@@ -489,6 +504,11 @@ impl Raid {
                  has taken the ship away ({chance:.0}% likely)"
             );
         }
+        if self.weapon_overheated && !is_deadly && !self.is_corrupting() {
+            return format!(
+                "raider weapon fire ({who}) overheated the hull while cooler space is available away from fire"
+            );
+        }
         format!(
             "if every raider attacked now ({who}), the ship would take some {:.0} damage on {:.0} hull points in the \
              {:.0} s until {takes} it away ({:.0}% chance of dying)",
@@ -498,6 +518,127 @@ impl Raid {
             100.0 * self.death_chance,
         )
     }
+
+    /// Evaluates whether the ship can survive clearing `raiders` with `guns` fitted weapons, accounting for the full
+    /// clearing duration (as raiders are killed one by one) plus an abort-cast margin, death chance, Corruption,
+    /// hull budget, and incoming weapon-heat DPS ceiling.
+    pub fn assess_clear_of(raiders: Vec<NearbyShipSummary>, target: Target, guns: usize) -> ClearAssessment {
+        let mut armed: Vec<_> = raiders.into_iter().filter(|r| !is_peaceful(r) && is_armed(r)).collect();
+        armed.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        if armed.is_empty() {
+            return ClearAssessment {
+                survivable: true,
+                raiders: 0,
+                guns,
+                clear_s: 0.0,
+                exposed_s: 0.0,
+                damage: 0.0,
+                dps: 0.0,
+                death_chance: 0.0,
+                brings_corruption: false,
+                reason: String::new(),
+            };
+        }
+        if guns == 0 {
+            return ClearAssessment {
+                survivable: false,
+                raiders: armed.len(),
+                guns: 0,
+                clear_s: 0.0,
+                exposed_s: 0.0,
+                damage: 0.0,
+                dps: 0.0,
+                death_chance: 0.0,
+                brings_corruption: false,
+                reason: format!("{} feral(s) listed ({}) with no clearing weapon fitted", armed.len(), listed(armed.iter().take(6))),
+            };
+        }
+        let n = armed.len() as f64;
+        let s_per_raider = (8.0 / guns as f64).max(4.0);
+        let clear_s = n * s_per_raider;
+        let abort_s = Way::by_cast(&target).gone_s;
+        let exposed_s = clear_s * (n + 1.0) / (2.0 * n) + abort_s;
+        let all_known = armed.iter().all(|r| Gun::of(&r.type_name).doubt == 1.0);
+        let way = Way { leap: None, gone_s: exposed_s };
+        let one = [way];
+        let all = [way; CASES.len()];
+        let ways: &[Way] = if all_known { &one } else { &all };
+        let raid = Self::by(armed.clone(), &target, ways);
+        let corr_chance = if target.is_immune {
+            0.0
+        } else {
+            mean(ways, |w, case| corruption_chance(&armed, w, case))
+        };
+        let brings_corruption = corr_chance > MAX_DEATH_CHANCE;
+        let dps = if exposed_s > 0.0 { raid.damage / exposed_s } else { 0.0 };
+        let hull_cap = CLEAR_MAX_HULL_FRAC * target.hull_left.max(0.0);
+        let survivable = target.hull_left > 0.0
+            && raid.death_chance <= MAX_DEATH_CHANCE
+            && !brings_corruption
+            && raid.damage <= hull_cap
+            && dps <= CLEAR_MAX_DPS;
+        let reason = if survivable {
+            String::new()
+        } else {
+            let preview = listed(armed.iter().take(6));
+            let more = if armed.len() > 6 { format!(" (+{} more)", armed.len() - 6) } else { String::new() };
+            let mut limits = Vec::new();
+            if brings_corruption {
+                limits.push(format!("{:.0}% Corruption chance", 100.0 * corr_chance));
+            }
+            if raid.death_chance > MAX_DEATH_CHANCE {
+                limits.push(format!("{:.0}% death chance", 100.0 * raid.death_chance));
+            }
+            if raid.damage > hull_cap {
+                limits.push(format!(
+                    "{:.0} expected damage exceeds {:.0}% of {:.0} hull",
+                    raid.damage,
+                    100.0 * CLEAR_MAX_HULL_FRAC,
+                    target.hull_left
+                ));
+            }
+            if dps > CLEAR_MAX_DPS {
+                limits.push(format!("{dps:.1} HP/s exceeds {CLEAR_MAX_DPS:.0} HP/s thermal ceiling"));
+            }
+            format!(
+                "clearing {} feral(s) ({preview}{more}) with {guns} gun(s) over {exposed_s:.0} s is not survivable: {}",
+                armed.len(),
+                limits.join("; ")
+            )
+        };
+        ClearAssessment {
+            survivable,
+            raiders: armed.len(),
+            guns,
+            clear_s,
+            exposed_s,
+            damage: raid.damage,
+            dps,
+            death_chance: raid.death_chance,
+            brings_corruption,
+            reason,
+        }
+    }
+
+    /// Evaluates clearing survivability for the raiders already included in this [`Raid`].
+    pub fn assess_clear(&self, target: Target, guns: usize) -> ClearAssessment {
+        Self::assess_clear_of(self.raiders.clone(), target, guns)
+    }
+}
+
+/// Whether the ship is shown to survive clearing a pack of listed ferals at a wreck stop.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClearAssessment {
+    pub survivable: bool,
+    pub raiders: usize,
+    pub guns: usize,
+    pub clear_s: f64,
+    pub exposed_s: f64,
+    pub damage: f64,
+    pub dps: f64,
+    pub death_chance: f64,
+    pub brings_corruption: bool,
+    pub reason: String,
 }
 
 #[cfg(test)]
@@ -793,5 +934,41 @@ mod tests {
         assert!(told[0].starts_with(raiders), "{told:?}");
         let silphids = "\"Silphid Guard\" 0.1 km; \"Silphid\" 14.0 km leave a ship alone until a laser touches one ";
         assert!(told[1].starts_with(silphids), "{told:?}");
+    }
+
+    #[test]
+    fn assess_clear_of_rejects_overwhelming_packs_and_allows_survivable_standoff_clears() {
+        let heavy_hull = ship(5_677.0);
+        // 45 Cairds at 25 km exceed the 20 HP/s thermal ceiling and hull budget for both 1 and 2 guns.
+        for guns in [1usize, 2] {
+            let c = Raid::assess_clear_of(raiders(&[("Caird", 25.0); 45]), heavy_hull, guns);
+            assert!(!c.survivable, "45 Cairds with {guns} gun(s) must not be survivable: {c:?}");
+            assert!(c.dps > CLEAR_MAX_DPS || c.damage > CLEAR_MAX_HULL_FRAC * heavy_hull.hull_left, "{c:?}");
+        }
+        // 25 Cairds at 2 km (close-range swarm) are far beyond survivable.
+        let close = Raid::assess_clear_of(raiders(&[("Caird", 2.0); 25]), heavy_hull, 2);
+        assert!(!close.survivable && close.dps > CLEAR_MAX_DPS, "{close:?}");
+
+        // Small packs from 25 km standoff are survivable.
+        let small = Raid::assess_clear_of(raiders(&[("Caird", 25.0); 3]), ship(2_100.0), 1);
+        assert!(small.survivable && small.raiders == 3 && small.dps < CLEAR_MAX_DPS, "{small:?}");
+        let medium = Raid::assess_clear_of(raiders(&[("Caird", 25.0); 10]), heavy_hull, 2);
+        assert!(medium.survivable && medium.raiders == 10, "{medium:?}");
+
+        // Armilla brings Corruption unless inoculated.
+        let armilla = Raid::assess_clear_of(raiders(&[("Armilla", 15.0)]), ship(3_850.0), 1);
+        assert!(!armilla.survivable && armilla.brings_corruption, "{armilla:?}");
+        let immune = Raid::assess_clear_of(
+            raiders(&[("Armilla", 15.0)]),
+            Target { is_immune: true, ..ship(3_850.0) },
+            1,
+        );
+        assert!(immune.survivable && !immune.brings_corruption, "{immune:?}");
+
+        // Unarmed ship cannot clear armed ferals; unarmed Dowsers and peaceful Silphids require no clearing.
+        let no_guns = Raid::assess_clear_of(raiders(&[("Caird", 25.0)]), ship(2_100.0), 0);
+        assert!(!no_guns.survivable && no_guns.reason.contains("no clearing weapon"), "{no_guns:?}");
+        let harmless = Raid::assess_clear_of(raiders(&[("Dowser", 1.0), ("Silphid Guard", 1.0)]), ship(2_100.0), 0);
+        assert!(harmless.survivable && harmless.raiders == 0, "{harmless:?}");
     }
 }

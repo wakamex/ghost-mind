@@ -876,8 +876,28 @@ impl SafetySnapshot {
     /// Works out what the raiders around the ship could do to it, and so whether their attacks count, and whether it
     /// stands their hits as well. Returns whether it matters if a Leap could get it away from them.
     pub(crate) fn judge_raiders(&mut self, limits: &SafetyLimits) -> bool {
-        let raid = self.raid_by(self.npcs.iter().cloned(), limits);
-        self.raiders_are_dangerous = raid.is_to_be_avoided();
+        let mut raid = self.raid_by(self.npcs.iter().cloned(), limits);
+        let target = self.as_target(limits);
+        let under_raider_fire = self.npcs.iter().any(|raider| {
+            (raider.attacking_me || raider.targeting_me)
+                && !limits.is_out_of_reach(raider)
+                && !raid::is_peaceful(raider)
+                && raid::is_armed(raider)
+                && raid::could_harm(raider, &target)
+        });
+        let weapon_overheated = under_raider_fire
+            && !raid.raiders.is_empty()
+            && (self.heat_triggered
+                || (self.overheat_at_k > 0.0
+                    && self.internal_k >= self.overheat_at_k
+                    && self.external_k < self.overheat_at_k));
+        if weapon_overheated {
+            raid.weapon_overheated = true;
+            if self.leap_out_mps.is_some() {
+                raid.leap_first = true;
+            }
+        }
+        self.raiders_are_dangerous = raid.is_to_be_avoided() || raid.weapon_overheated;
         let attack = |raider: &&NearbyShipSummary| raider.attacking_me || raider.targeting_me;
         let (vain, counting): (Vec<_>, Vec<_>) =
             self.npcs.iter().filter(attack).cloned().partition(|raider| self.is_harmless(raider, limits));
@@ -4075,5 +4095,76 @@ tier = "hunter"
         assert_eq!(snap.nearby_players[0].ball_id, "other-player");
         assert!(!snap.all_players.iter().any(|p| p.ball_id == "own-crowned-hull"));
         assert!(!snap.all_players.iter().any(|p| p.ball_id == "own-unpiloted"));
+    }
+
+    #[test]
+    fn weapon_overheating_under_raider_fire_in_cold_space_drops_stands_raiders_and_leaps_first() {
+        let cairds: Vec<Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "ball_id": format!("caird-{i}"),
+                    "type_name": "Caird",
+                    "npc": true,
+                    "distance": 3_500.0,
+                    "targeting_me": true,
+                    "attacking_me": true
+                })
+            })
+            .collect();
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        // Cold space (21.9 K), large hull (5,677 HP) where Raid death_chance is ~0%, but weapon fire cooked
+        // internal_k above overheat_at (500 K) to 633.7 K.
+        let mut snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 21.9, "internal": 633.7, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 592.0, "capacitor": 250.0, "capacitor_capacity": 250.0}),
+            &json!({"ships": cairds}),
+            &limits,
+        );
+        assert!(snap.raiders_are_dangerous, "weapon overheat under raider fire must mark raiders dangerous");
+        assert!(!snap.stands_raiders, "weapon overheat under raider fire must drop stands_raiders");
+        assert_eq!(snap.aggressors.len(), 25, "attacking raiders must count as aggressors once overheated");
+
+        // When a Leap is available, weapon overheating sets leap_first, must_leave, and mark_raid consistently.
+        snap.leap_out_mps = Some(4_000.0);
+        snap.judge_raiders(&limits);
+        let raid = snap.raid.as_ref().expect("raid summary present");
+        assert!(raid.weapon_overheated);
+        assert!(raid.must_leave(), "weapon_overheated must make raid.must_leave() true for logs and mark_raid");
+        assert!(raid.leap_first, "overheated raider escape must Leap clear first");
+        let mut world = WorldState::default();
+        mark_raid(&mut MockClient::new(), &mut world, &snap);
+        assert!(world.threats.known_hostile_evade);
+        assert!(world.threats.npc_fire_only);
+        assert!(world.threats.leap_first);
+
+        // An unarmed Dowser targeting an overheated ship (for example cooling after a hot cast) must not trigger
+        // a weapon-overheat escape.
+        let unarmed_only = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 21.9, "internal": 633.7, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 0.0}),
+            &json!({"ships": [
+                {"ball_id": "dowser-1", "type_name": "Dowser", "npc": true, "distance": 3_500.0, "targeting_me": true, "attacking_me": true}
+            ]}),
+            &limits,
+        );
+        assert!(unarmed_only.stands_raiders);
+        assert!(!unarmed_only.raiders_are_dangerous);
+        assert!(unarmed_only.raid.as_ref().is_none_or(|r| !r.weapon_overheated && !r.must_leave()));
+
+        // Below overheat_at (139.8 K) with no Heat triggered, hull-only Raid still decides.
+        let cool = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 21.9, "internal": 139.8, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 0.0}),
+            &json!({"ships": cairds}),
+            &limits,
+        );
+        assert!(cool.stands_raiders);
+        assert!(cool.aggressors.is_empty());
     }
 }

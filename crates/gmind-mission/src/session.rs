@@ -2780,6 +2780,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.allowed_scopes = goal.map(|goal| goal.allowed_scopes.clone()).unwrap_or_default();
+        if let Some(zones) = goal.map(|goal| &goal.avoid_zones).filter(|z| !z.is_empty()) {
+            Arc::make_mut(&mut options.overlay).avoid_zones.extend(zones.iter().cloned());
+        }
         if win.priority == 0 {
             options.when_attacked_override = self.active_when_attacked_override(tick.world.snap.solar_system_id);
             if (!self.escape.active || options.when_attacked() != WhenAttacked::Leave)
