@@ -1,0 +1,2689 @@
+use super::*;
+
+pub(super) fn is_blank_field(obj: &Value, key: &str) -> bool {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+}
+
+pub(super) fn is_one_of(ship_type: &str, allowed_types: &[String]) -> bool {
+    allowed_types.iter().any(|allowed| allowed.eq_ignore_ascii_case(ship_type))
+}
+
+/// Whether `pilot` flies `ship`, as the game lists it.
+pub(super) fn is_pilot(ship: &Value, pilot: &str) -> bool {
+    ship["pilot_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(pilot))
+}
+
+/// Outcome of re-verifying a `pilot` target right before firing.
+pub(super) enum PilotCheck {
+    Ok,
+    Hold,
+    End(String),
+}
+
+/// Whether `ship` is a player ship flown by character number `pilot_id`.
+pub(super) fn is_pilot_id(ship: &Value, pilot_id: u64) -> bool {
+    ship["npc"] != true && character_id(&ship["pilot_id"]) == Some(pilot_id)
+}
+
+/// Whether the player `pilot_id` flying `ship` is a friend or member of the ship's own tribe, ignoring `spars_with` and
+/// regardless of `avoid_pilots` or non-friend `pilot_profiles`.
+pub(super) fn is_friend_or_tribe(client: &mut impl GhostClient, ship: &Value, pilot_id: u64, limits: &SafetyLimits) -> bool {
+    if client.kept().is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id))) {
+        return true;
+    }
+    let no_partner = SafetyLimits { spars_with: None, ..limits.clone() };
+    let friends = Friends::of(client, &no_partner);
+    let mut summary = NearbyShipSummary::read(ship);
+    summary.pilot_id = Some(pilot_id);
+    friends.is_friend(&summary) || friends.is_known(&summary)
+}
+
+/// Why a drill may not be flown against `pilot_id`, who flies `ship`: an armed one attacks no friend and no member of the
+/// ship's tribe, and an unarmed one, which overlooks what its target does to the ship, takes nobody else.
+pub(super) fn wrong_pilot(
+    client: &mut impl GhostClient,
+    ship: &Value,
+    pilot_id: u64,
+    unarmed: bool,
+    limits: &SafetyLimits,
+) -> Option<String> {
+    let why = match (is_friend_or_tribe(client, ship, pilot_id, limits), unarmed) {
+        (true, false) => "is a friend or member of our tribe",
+        (false, true) => "is not known as a friend or member of our tribe, and an unarmed drill takes nobody else",
+        _ => return None,
+    };
+    Some(format!("kite_drill with pilot refused: pilot {pilot_id} {why}"))
+}
+
+/// Checks `never_attack`, the friends and the tribe, and the duel policy before switching on or loading any gun for a
+/// `kite_drill` with `pilot`. Returns the target's ball id when found, and the moves by which the policy attacks that
+/// ship, none for an unarmed drill.
+pub(super) async fn preflight_pilot(
+    client: &mut impl GhostClient,
+    params: &KiteDrillParams<'_>,
+    pilot_id: u64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<(Option<String>, Vec<String>)> {
+    let me = ctx.options.limits.self_character_id;
+    if params.unarmed {
+        // Whoever the game does not tell of is a friend only by the overlay.
+        let _ = know_tribe_now(client, me).await;
+        let ships = client.call("list_ships", json!({})).await?;
+        let ship = ships["ships"].as_array().into_iter().flatten().find(|ship| is_pilot_id(ship, pilot_id));
+        let Some(ship) = ship else { return Ok((None, Vec::new())) };
+        if let Some(why) = wrong_pilot(client, ship, pilot_id, true, &ctx.options.limits) {
+            bail!(why);
+        }
+        return Ok((ball_id_text(&ship["ball_id"]), Vec::new()));
+    }
+
+    let Some(never_attack) = &ctx.options.overlay.never_attack else {
+        bail!("kite_drill with pilot refused: never_attack is not set in overlay.toml");
+    };
+    if never_attack.contains(&pilot_id) {
+        bail!("kite_drill with pilot refused: pilot {pilot_id} is on never_attack");
+    }
+    let Some(policy) = ctx.options.limits.duel_policy.as_deref() else {
+        bail!("kite_drill with pilot refused: there is no duel policy");
+    };
+    if me.is_none() {
+        bail!("kite_drill with pilot refused: the character number of the ship's own pilot is not known");
+    }
+    know_tribe_now(client, me).await.context("kite_drill with pilot refused: could not list tribe members")?;
+    let ships = client.call("list_ships", json!({})).await?;
+    let ship = ships["ships"].as_array().into_iter().flatten().find(|ship| is_pilot_id(ship, pilot_id));
+    let Some(ship) = ship else {
+        if client.kept().is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id))) {
+            bail!("kite_drill with pilot refused: pilot {pilot_id} is a member of our tribe");
+        }
+        bail!("kite_drill with pilot refused: pilot {pilot_id} is not in list_ships");
+    };
+    if let Some(why) = wrong_pilot(client, ship, pilot_id, false, &ctx.options.limits) {
+        bail!(why);
+    }
+    let text = |key: &str| ship[key].as_str().unwrap_or_default();
+    let range_m = ship["distance"].as_f64().context("list_ships gives no distance to the pilot's ship")?;
+    let (way, lines) = policy
+        .attack(now_ms(), text("name"), text("pilot_name"), range_m)
+        .context("kite_drill with pilot refused by the duel policy")?;
+    let (kills, dies) = (&way.kills, &way.dies);
+    let opens = json!({"pilot": pilot_id, "ship": text("name"), "range_m": range_m.round(), "way": way.way, "kills": kills, "dies": dies, "moves": lines});
+    ctx.options.log_decision("drill_opens", opens);
+    Ok((ball_id_text(&ship["ball_id"]), lines))
+}
+
+pub(super) fn ship_type_label(ship: &Value) -> Option<&str> {
+    ship["type_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ship["name"].as_str().filter(|s| !s.trim().is_empty()))
+}
+
+/// Strict ROE gate: only NPC ships whose `type_name` (or non-empty `name`) matches `allowed_types`,
+/// that nobody flies and that belong to nobody but a faction of the game may be targeted by `KiteDrill`.
+pub fn is_allowed_drill_target(ship: &Value, allowed_types: &[String]) -> bool {
+    let owned_by_a_faction = ship["owner_id"].as_u64().is_some_and(|id| FACTION_IDS.contains(&id));
+    ship["npc"] == true
+        && is_blank_field(ship, "pilot_name")
+        && (is_blank_field(ship, "owner_name") || owned_by_a_faction)
+        && ship_type_label(ship).is_some_and(|label| is_one_of(label, allowed_types))
+}
+/// Parameters for `execute_kite_drill`.
+#[derive(Clone)]
+pub struct KiteDrillParams<'a> {
+    /// The guns to fire, as `weapon` of the step names them.
+    pub weapon: ModuleTarget,
+    /// Types of the NPC ships to shoot at. Frail Mycenas when empty.
+    pub allowed_types: &'a [String],
+    /// Exact name of one empty, resting ship of our own or of a friend to fly round without firing.
+    pub ship: Option<&'a str>,
+    pub target_ball_id: Option<&'a str>,
+    pub max_shots: usize,
+    pub max_kills: Option<u32>,
+    /// The kinds to shoot at with the kills still wanted of each, when the mission counts them.
+    pub kills_wanted: &'a BTreeMap<String, u32>,
+    /// Whether the drill loots what its kills left.
+    pub loot_kills: bool,
+    /// Room in the hold, in m3, that has to be free for a loot.
+    pub room_m3: f64,
+    /// The ship leaps away from a target closer than this. Without it, the ship stays where it is.
+    pub min_range_m: Option<f64>,
+    pub max_range_m: f64,
+    /// The farthest target that the drill moves up to.
+    pub move_up_m: f64,
+    /// How long the drill watches for a target while none is in reach.
+    pub watch: Duration,
+    pub slug_speed_mps: f64,
+    /// The drill ends when any other ship but a friend's is this close.
+    pub abort_other_m: Option<f64>,
+    /// Whether a lock by a target ends the drill, or only damage to the ship.
+    pub break_on_lock: bool,
+    /// Whether the aim follows the target's lead after each order to fire, until the gun shows its cooldown.
+    pub follow_lead: bool,
+    /// Whether every second slug leaves with the other aim than `follow_lead` gives.
+    pub alternate_follow_lead: bool,
+    /// How long after each order to fire the drill takes it that the slug leaves the gun, which it aims by.
+    pub launch_s: f64,
+    /// The other time to aim by, for the third and fourth of every four slugs.
+    pub alternate_launch_s: Option<f64>,
+    /// Whether the drill fires no slug and leaves the gun as it is.
+    pub unarmed: bool,
+    /// The fastest that the ship may fly for the drill to fire.
+    pub max_ship_mps: f64,
+    /// The speed to which the drill leaps across the line to its target before each slug.
+    pub cross_mps: Option<f64>,
+    /// How the ship moves round its target while it fires, by the lines of a strategy.
+    pub moves: Option<ghost_world::strategy::Strategy>,
+    pub offline_after: bool,
+    /// The character number of one player to attack (`pilot_id` in `list_ships`), in place of NPC ships.
+    pub pilot: Option<u64>,
+    /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
+    pub spar: Option<SparParams<'a>>,
+}
+
+/// A drill against one manned ship whose pilot agrees to each slug over gmind comms.
+#[derive(Clone)]
+pub struct SparParams<'a> {
+    /// The peer on the roster of gmind comms who agrees for the target.
+    pub with: &'a str,
+    /// The target's pilot, as the game lists the ship.
+    pub pilot: &'a str,
+    /// The spar ends after this many hits.
+    pub max_hits: usize,
+    /// It ends when the target tells fewer hull points left than these.
+    pub min_target_hull: f64,
+    /// It ends after a slug that did more damage than this.
+    pub max_slug_damage: f64,
+}
+
+/// How far from where the slug met a target that it destroyed the drill looks for what the target left.
+pub(super) const LEFT_WITHIN_M: f64 = 1_000.0;
+
+/// How far a Leap away from close raiders may take the ship, as shares of the drill's reach.
+pub(super) const LEAP_OUT_SHARES: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
+
+/// What makes a place that a Leap could take the ship to worse than another, the most first.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub(super) struct Worth {
+    /// The danger estimate would make the ship leave.
+    pub(super) must_leave: bool,
+    /// A raider that could hit the ship stands closer than the drill leaps back from, so that it would leap again.
+    pub(super) is_close: bool,
+    /// The target would be out of reach, or closer than the drill leaps back from.
+    pub(super) loses_target: bool,
+    /// Hull points that the raiders would take on average.
+    pub(super) damage: f64,
+}
+
+impl Worth {
+    /// How good `point` is to be at, with ships of the game at these places, the target at `target`, the distances
+    /// that the drill leaps back from and reaches, and `raid_by` the danger estimate.
+    pub(super) fn at(
+        point: Vec3,
+        places: &[(NearbyShipSummary, Vec3)],
+        target: Option<Vec3>,
+        (min_m, max_m): (f64, f64),
+        raid_by: &impl Fn(Vec<NearbyShipSummary>) -> Raid,
+    ) -> Self {
+        let from_there = places.iter().map(|(ship, at)| NearbyShipSummary { distance_m: norm(sub(*at, point)), ..ship.clone() });
+        let raid = raid_by(from_there.collect());
+        let is_close = raid.raiders.iter().any(|raider| raider.distance_m <= min_m);
+        let loses_target = target.is_some_and(|at| !(min_m..=max_m).contains(&norm(sub(at, point))));
+        Self { must_leave: raid.must_leave(), is_close, loses_target, damage: raid.damage }
+    }
+}
+
+/// A target that the drill destroyed.
+pub(super) struct Kill {
+    pub(super) ball_id: Value,
+    pub(super) type_name: Value,
+    /// Where the slug met it, which is where it left what it had.
+    pub(super) at: Vec3,
+}
+
+impl Kill {
+    /// What `drill_summary` tells of a kill that the drill left, and why.
+    pub(super) fn left(&self, why: &str) -> Value {
+        json!({"ball_id": self.ball_id, "type_name": self.type_name, "at": self.at, "why": why})
+    }
+}
+pub(super) struct Shot {
+    pub(super) at: Instant,
+    pub(super) at_ms: u64,
+    pub(super) target: Value,
+    pub(super) sight: Sight,
+    pub(super) aim: Vec3,
+    /// Time until the slug is at the target.
+    pub(super) flight_s: f64,
+    /// Where the target was when the slug got there, from the first looks around then. The drill keeps its looks for a
+    /// short while only, and may leap while the slug flies.
+    pub(super) seen: Option<Vec3>,
+    /// Time of the game's last message before the shot, by its own clock.
+    pub(super) after: Option<f64>,
+    /// Charges aboard before the shot.
+    pub(super) slugs: Option<f64>,
+    /// What the game told of it.
+    pub(super) told: Option<Value>,
+    /// Time until the weapon could fire again.
+    pub(super) ready_s: Option<f64>,
+    /// Its `drill_shot` record but for `ready_s`, once the drill knows what it did.
+    pub(super) outcome: Option<Value>,
+    /// Which slug of a spar it is.
+    pub(super) slug: Option<u32>,
+    /// Whether the aim was to follow the target's lead until the slug left, and how it did where the drill turned it.
+    pub(super) follow_lead: bool,
+    pub(super) follows: Option<Value>,
+    /// Which of the drill's guns fired it, and after how many of the drill's Leaps.
+    pub(super) gun: usize,
+    pub(super) leaps: usize,
+    /// How long after the order the drill took it that the slug would leave, which it aimed by.
+    pub(super) launch_s: f64,
+    /// How old the look by which the drill aimed it was when it gave the order.
+    pub(super) look_age_s: f64,
+    /// When the other slugs were fired whose hits the game's messages cannot tell from this one's.
+    pub(super) mixed_with: Vec<u64>,
+}
+
+/// A gun that the drill fires.
+pub(super) struct Weapon {
+    pub(super) module: ResolvedModule,
+    /// Charges aboard for it, in it and in the hold, as the drill counted them after its last shot.
+    pub(super) slugs: Option<f64>,
+    /// Whether it loads on an order of the drill, which it does until it can fire.
+    pub(super) loading: bool,
+    /// Whether it is empty and nothing in the hold fits it.
+    pub(super) spent: bool,
+    /// When it fired the shot whose cycle it is in, and whether a look since has shown it held up. It still reads ready
+    /// just after the order, until the game starts the cycle.
+    pub(super) cycle: Option<(Instant, bool)>,
+    /// How soon after a shot it could fire again, at the soonest that the drill has seen.
+    pub(super) ready_after_s: Option<f64>,
+}
+
+impl Weapon {
+    pub(super) fn new(module: ResolvedModule) -> Self {
+        Self { module, slugs: None, loading: false, spent: false, cycle: None, ready_after_s: None }
+    }
+}
+
+/// The shots at one target between two Leaps of the drill, against which a target that heals has the least time.
+pub(super) struct Burst {
+    pub(super) ball_id: Value,
+    pub(super) kind: Option<String>,
+    pub(super) leaps: usize,
+    /// When the first and the last shot were fired.
+    pub(super) from_ms: u64,
+    pub(super) to_ms: u64,
+    pub(super) shots: usize,
+    /// The damage of each hit, in order.
+    pub(super) damage: Vec<f64>,
+}
+
+impl Burst {
+    pub(super) fn record(&self) -> Value {
+        json!({
+            "target_ball_id": self.ball_id,
+            "target_type": self.kind,
+            "fired_ms": self.from_ms,
+            "span_s": self.to_ms.saturating_sub(self.from_ms) as f64 / 1_000.0,
+            "shots": self.shots,
+            "hits": self.damage.len(),
+            "damage": self.damage,
+        })
+    }
+}
+
+pub(super) struct Drill<'a> {
+    pub(super) params: &'a KiteDrillParams<'a>,
+    pub(super) allowed_types: &'a [String],
+    /// The guns to fire, each at its own pace, and the name of the first.
+    pub(super) weapons: Vec<Weapon>,
+    pub(super) weapon: String,
+    /// The other guns of the name, which join the drill once the game shows them online.
+    pub(super) idle: Vec<ResolvedModule>,
+    pub(super) capacitor_mj: f64,
+    /// What the drill saw of the ship at its last look.
+    pub(super) snapshot: Option<SafetySnapshot>,
+    /// The ship at which the target's pilot last agreed to a slug, in a spar.
+    pub(super) spar_ship: Option<Value>,
+    /// The ball id of the ship that `params.pilot` flew when the drill locked on; a change of ship ends the drill.
+    pub(super) pilot_ship: Option<String>,
+    /// Reason a `pilot` drill must end immediately without firing another slug.
+    pub(super) pilot_ended: Option<String>,
+    /// The raiders close to the ship when the drill last judged where to be, by ball id in order.
+    pub(super) judged_close: Vec<String>,
+    pub(super) ship_mps: f64,
+    /// When the drill last looked at its target, by a look of its own or of its eyes.
+    pub(super) sighted: Option<Instant>,
+    pub(super) eyes: &'a Eyes,
+    /// How far off the course of each look put a target [`AHEAD_S`] later, by kind.
+    pub(super) ahead: BTreeMap<String, Vec<f64>>,
+    /// Since when the ship has flown no faster than it does without a Leap, as far as the drill has seen.
+    pub(super) slow_since: Option<Instant>,
+    /// The ship to shoot at as `list_ships` gives it, where it was at the last looks, the ships of friends and the
+    /// others.
+    pub(super) target: Option<Value>,
+    pub(super) track: Track,
+    pub(super) friends: Vec<Value>,
+    pub(super) others: Vec<Value>,
+    /// The players' ships among them within a slug's reach, with the looks at each.
+    pub(super) passers: Passers,
+    /// Ball ids of the targets passed over for a friend near the line of fire, which the drill takes again once it
+    /// has passed over every target in reach.
+    pub(super) passed: Vec<Value>,
+    /// How often a friend near the line of fire held a shot.
+    pub(super) held_for_friends: usize,
+    /// Ball ids of the targets in reach to which something blocks the line from where the ship stands, and what that is,
+    /// until the drill moves round.
+    pub(super) blocked: Vec<(Value, String)>,
+    /// How often the drill has moved round a target since a slug last hit, and which way. A slug that hits nothing tells
+    /// of no clear line, and what no look shows may stand on every way round.
+    pub(super) rounds: usize,
+    pub(super) round_way: Option<Vec3>,
+    /// The target of the last slugs that should have met it and brought no hit, and how many in a row.
+    pub(super) unmet: Option<(Value, usize)>,
+    /// The targets to which a cast quote checked the line since the drill last went round, and the one of them to which
+    /// the quote saw something in the way or could not be had: the drill fires one slug at a time at that one until one
+    /// hits, and leaves it after the first that should have met it and brought no hit.
+    pub(super) quoted: Vec<Value>,
+    pub(super) doubted: Option<Value>,
+    /// The missions on the daemon's stack when the drill began.
+    pub(super) stacked: Vec<String>,
+    /// A mission that needs the ship and was put on the stack since then, for which the drill ends.
+    pub(super) yields_to: Option<String>,
+    /// The ships of the kinds to shoot at that the game lists, nearest first, also those of which no kill is wanted.
+    pub(super) raiders: Vec<Value>,
+    /// Ball ids of the targets to which the drill tried to move up since it last destroyed one or stopped short.
+    pub(super) tried_moving_up: Vec<Value>,
+    /// How far away the target was that the ship last moved up to.
+    pub(super) moved_up_from_m: Option<f64>,
+    /// The kills still wanted of each kind, when the mission counts them.
+    pub(super) still_wanted: BTreeMap<String, u32>,
+    /// The kills whose leftovers the drill has not tried to loot, and how many it looted.
+    pub(super) unlooted: Vec<Kill>,
+    pub(super) looted: usize,
+    /// The kills that a target kept the drill from, each with the target and why, and those targets, at which it
+    /// shoots whether or not more kills of their kind are wanted.
+    pub(super) guarded: Vec<(Kill, Value, String)>,
+    pub(super) guards: Vec<Value>,
+    /// The kills that it left for good, and why.
+    pub(super) left: Vec<(Kill, String)>,
+    /// When the drill last had a target in reach, began or moved up, from which it watches for another.
+    pub(super) watch_from: Instant,
+    /// Whether the ship can still back off.
+    pub(super) leaps: bool,
+    pub(super) leap_pulses: usize,
+    /// Which way the last Leap across the line to the target went and from where, and how much longer than by the model
+    /// the next one has to be for the speed across that the mission names.
+    pub(super) crossed: Option<(Vec3, Vec3)>,
+    pub(super) cross_gain: f64,
+    /// How many slugs the guns have fired.
+    pub(super) slugs_fired: usize,
+    /// When the first slug was ordered, and the first that hit, in ms since the epoch.
+    pub(super) first_shot_ms: Option<u64>,
+    pub(super) first_hit_ms: Option<u64>,
+    /// The `drill_look` records of the looks at the target that the drill has yet to log.
+    pub(super) looks: Vec<Value>,
+    /// Why the last attempts to fire failed, since a shot.
+    pub(super) misfires: Vec<String>,
+    /// The times of the game's messages of hits that the drill has put down to its shots, which take them in the order
+    /// that they come.
+    pub(super) claimed: Vec<f64>,
+    /// The targets of the slugs on their way, one for each, and the targets in reach that those should destroy, which the
+    /// drill leaves to them.
+    pub(super) on_way: Vec<Value>,
+    pub(super) doomed: Vec<Value>,
+    /// The most damage that destroyed a target of each kind, as the drill saw.
+    pub(super) destroyed_by: BTreeMap<String, f64>,
+    pub(super) bursts: Vec<Burst>,
+    pub(super) shots: usize,
+    pub(super) hits: usize,
+    pub(super) misses: usize,
+    pub(super) kills: u32,
+    /// The targets that it destroyed, by ball id.
+    pub(super) killed: Vec<Value>,
+    /// The targets that its slugs hit, each with when the last of those slugs was fired and where it met the target.
+    pub(super) last_hits: Vec<(Value, u64, Vec3)>,
+    /// When the drill last read which ships the game lists, and the targets in reach that it listed before and no
+    /// longer lists, which the drill has yet to look into.
+    pub(super) listed_at: Option<Instant>,
+    pub(super) dropped: Vec<Value>,
+    pub(super) damage: f64,
+    /// The most damage that one shot did.
+    pub(super) hardest: f64,
+    /// Whether this drill has a helm to steer once a named ship is confirmed at rest.
+    pub(super) has_helm: bool,
+    /// Whether the named ship has been confirmed at rest.
+    pub(super) ship_at_rest: bool,
+    /// Why the named ship in view was refused, if it was.
+    pub(super) ship_refused: Option<String>,
+    /// Fallback distance and cross-speed stats from looks when flying a named ship without `moves`.
+    pub(super) ship_flight: ShipFlight,
+}
+
+#[derive(Default)]
+pub(super) struct ShipFlight {
+    pub(super) min_distance_m: f64,
+    pub(super) max_distance_m: f64,
+    pub(super) cross_mps_sum: f64,
+    pub(super) looks: usize,
+    pub(super) within_20pct_s: f64,
+    pub(super) first_m: Option<f64>,
+    pub(super) last_at: Option<Instant>,
+}
+
+impl ShipFlight {
+    pub(super) fn record(&mut self, asked: Instant, distance_m: f64, cross_mps: f64) {
+        if self.looks == 0 {
+            self.min_distance_m = distance_m;
+            self.max_distance_m = distance_m;
+            self.first_m = Some(distance_m);
+        } else {
+            self.min_distance_m = self.min_distance_m.min(distance_m);
+            self.max_distance_m = self.max_distance_m.max(distance_m);
+            if let (Some(last), Some(first_m)) = (self.last_at, self.first_m)
+                && first_m > 0.0
+                && (distance_m - first_m).abs() <= 0.20 * first_m
+            {
+                self.within_20pct_s += asked.saturating_duration_since(last).as_secs_f64();
+            }
+        }
+        self.cross_mps_sum += cross_mps;
+        self.looks += 1;
+        self.last_at = Some(asked);
+    }
+
+    pub(super) fn summary(&self) -> Option<(f64, f64, f64, f64)> {
+        (self.looks > 0).then(|| (self.min_distance_m, self.max_distance_m, self.cross_mps_sum / self.looks as f64, self.within_20pct_s))
+    }
+}
+
+/// Aggregates least/greatest distance, mean cross speed, and seconds within 20% from `drill_moved` records.
+pub(super) fn moved_summary(records: &[Value]) -> Option<(f64, f64, f64, f64)> {
+    let mut min_m = f64::INFINITY;
+    let mut max_m = 0.0_f64;
+    let mut cross_sum = 0.0;
+    let mut looks = 0usize;
+    let mut within_s = 0.0;
+    for rec in records {
+        let Some(n) = rec["looks"].as_u64().filter(|&n| n > 0) else { continue };
+        let Some(least) = rec["distance_m"]["least"].as_f64() else { continue };
+        let Some(most) = rec["distance_m"]["most"].as_f64() else { continue };
+        let mean_cross = rec["mean_cross_mps"].as_f64().unwrap_or(0.0);
+        min_m = min_m.min(least);
+        max_m = max_m.max(most);
+        cross_sum += mean_cross * n as f64;
+        looks += n as usize;
+        within_s += rec["within_20pct_s"].as_f64().unwrap_or(0.0);
+    }
+    (looks > 0).then(|| (min_m, max_m, cross_sum / looks as f64, within_s))
+}
+
+/// Executes `Step::KiteDrill`: brings the weapon online, shoots at one allowed NPC ship after the other
+/// and logs a `drill_shot` for each shot. A drill that leaps back from a close target also moves up once to one
+/// that the game lists out of reach, and once again after each kill when it goes by the kills still wanted of each
+/// kind. It may loot what its kills left. Its targets may lock the ship and shoot at it. The first damage ends the
+/// drill, as does danger from anyone else, and the ship gets away. The ships of friends, as the overlay and the
+/// ship's tribe make them, neither end a drill nor hold it up, but it fires no shot that passes near one.
+pub async fn execute_kite_drill(
+    client: &mut impl GhostClient,
+    params: &KiteDrillParams<'_>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let (initial_pilot_ship, opens) = match params.pilot {
+        Some(pilot_id) => preflight_pilot(client, params, pilot_id, ctx).await?,
+        None => (None, Vec::new()),
+    };
+    ctx.unarmed = params.unarmed;
+    let mut params = params.clone();
+    if params.moves.is_none() && !opens.is_empty() {
+        params.moves = Some(helm::drill_strategy(&opens)?);
+        // As for a drill with moves of its own, which keeps its distance by them and fires at any speed.
+        (params.max_ship_mps, params.min_range_m, params.cross_mps) = (f64::INFINITY, None, None);
+    }
+    let params = &params;
+    let frail = ["Frail Mycena".to_owned()];
+    if let Some(name) = params.ship {
+        anyhow::ensure!(!name.trim().is_empty(), "kite_drill ship must not be empty");
+        anyhow::ensure!(params.unarmed, "kite_drill with ship requires unarmed: true");
+        anyhow::ensure!(params.allowed_types.is_empty(), "kite_drill cannot set both ship and types");
+        anyhow::ensure!(params.spar.is_none(), "kite_drill cannot set both ship and spar");
+        anyhow::ensure!(!params.loot_kills, "kite_drill with ship cannot set loot_kills");
+        anyhow::ensure!(params.kills_wanted.is_empty(), "kite_drill with ship cannot set kills_wanted");
+        anyhow::ensure!(params.target_ball_id.is_none(), "kite_drill cannot set both ship and target_ball_id");
+    }
+    let (weapons, idle) = if params.ship.is_some() {
+        let virtual_gun = ResolvedModule {
+            module_id: Value::Null,
+            type_name: "unarmed".into(),
+            group_name: String::new(),
+            online: false,
+        };
+        (vec![Weapon::new(virtual_gun)], Vec::new())
+    } else {
+        let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
+        // Every gun of the name that is online, or else the first, which the drill switches on. The others join it once
+        // they come online, as one does that a mission switched on just before. A spar fires one.
+        let (mut online, mut idle): (Vec<_>, Vec<_>) = fitted.into_iter().partition(|module| module.online);
+        if online.is_empty() && !idle.is_empty() {
+            online.push(idle.remove(0));
+        }
+        if params.spar.is_some() {
+            (online, idle) = (online.into_iter().take(1).collect(), Vec::new());
+        }
+        (online.into_iter().map(Weapon::new).collect(), idle)
+    };
+    if params.ship.is_some()
+        && ctx.limits.self_character_id.is_none()
+        && let Ok(sheet) = client.call("get_character_sheet", json!({})).await
+    {
+        ctx.limits.self_character_id = character_id(&sheet["character_id"]);
+    }
+    let eyes = Eyes::default();
+    let link = client.beside().await.ok();
+    let mut helm = match &params.moves {
+        Some(moves) => {
+            let (mut h, hlink) = helm_for(client, moves.clone(), params.max_range_m, link.is_some()).await?;
+            if params.ship.is_some() {
+                h.set_min_distance(NAMED_SHIP_MIN_M);
+            }
+            Some((h, hlink))
+        }
+        None => None,
+    };
+    let has_helm = helm.is_some();
+    eyes.steers.set(has_helm && params.ship.is_none());
+    let tau_s = match &helm {
+        Some((h, _)) => h.tau_s(),
+        None => coast_tau_s(client).await,
+    };
+    let mut drill = Drill {
+        params,
+        allowed_types: if params.pilot.is_some() || params.spar.is_some() {
+            &[]
+        } else if params.allowed_types.is_empty() {
+            &frail
+        } else {
+            params.allowed_types
+        },
+        weapon: weapons[0].module.type_name.clone(),
+        weapons,
+        idle,
+        capacitor_mj: 0.0,
+        snapshot: None,
+        spar_ship: None,
+        pilot_ship: initial_pilot_ship,
+        pilot_ended: None,
+        judged_close: Vec::new(),
+        ship_mps: 0.0,
+        sighted: None,
+        eyes: &eyes,
+        ahead: BTreeMap::new(),
+        slow_since: None,
+        target: None,
+        track: Track { coast_tau_s: Some(tau_s), ..Track::default() },
+        friends: Vec::new(),
+        others: Vec::new(),
+        passers: Passers::default(),
+        passed: Vec::new(),
+        held_for_friends: 0,
+        blocked: Vec::new(),
+        rounds: 0,
+        round_way: None,
+        unmet: None,
+        quoted: Vec::new(),
+        doubted: None,
+        stacked: stacked_ids(ctx.options),
+        yields_to: None,
+        raiders: Vec::new(),
+        tried_moving_up: Vec::new(),
+        moved_up_from_m: None,
+        still_wanted: params.kills_wanted.clone(),
+        unlooted: Vec::new(),
+        looted: 0,
+        guarded: Vec::new(),
+        guards: Vec::new(),
+        left: Vec::new(),
+        watch_from: Instant::now(),
+        leaps: true,
+        leap_pulses: 0,
+        crossed: None,
+        cross_gain: 1.0,
+        slugs_fired: 0,
+        first_shot_ms: None,
+        first_hit_ms: None,
+        looks: Vec::new(),
+        misfires: Vec::new(),
+        claimed: Vec::new(),
+        on_way: Vec::new(),
+        doomed: Vec::new(),
+        destroyed_by: BTreeMap::new(),
+        bursts: Vec::new(),
+        shots: 0,
+        hits: 0,
+        misses: 0,
+        kills: 0,
+        killed: Vec::new(),
+        last_hits: Vec::new(),
+        listed_at: None,
+        dropped: Vec::new(),
+        damage: 0.0,
+        hardest: 0.0,
+        has_helm,
+        ship_at_rest: false,
+        ship_refused: None,
+        ship_flight: ShipFlight::default(),
+    };
+    if let Some(ref id) = drill.pilot_ship {
+        ctx.limits.spars_with = Some(id.clone());
+        ctx.options.progress.set(&json!({"spars_with": id}));
+    }
+    let flown = async {
+        match &params.spar {
+            Some(spar) => on_heap(|| drill.spar(client, spar, ctx)).await,
+            None => on_heap(|| drill.run(client, ctx)).await,
+        }
+    };
+    let ended = on_heap(|| eyes.look_during(link, helm.as_mut(), flown)).await;
+    // On the drill's own connection, which no order of the helm may have been cut off on.
+    if let Some((helm, _)) = helm.as_mut() {
+        helm.let_go(client).await;
+        eyes.moved.borrow_mut().append(&mut helm.records);
+    }
+    let circle_stats = params.ship.and_then(|_| moved_summary(&eyes.moved.borrow()).or_else(|| drill.ship_flight.summary()));
+    drill.log_moved(ctx);
+    if params.pilot.is_some() {
+        ctx.limits.spars_with = None;
+        let mut so_far = ctx.options.progress.value();
+        if let Some(map) = so_far.as_object_mut() {
+            map.remove("spars_with");
+        }
+        if so_far.get("breaks_off_from").is_none()
+            && !params.unarmed
+            && let Some(ref ship_id) = drill.pilot_ship
+        {
+            let alive = match client.call("list_ships", json!({})).await {
+                Ok(listed) => listed["ships"].as_array().is_none_or(|ships| {
+                    ships.iter().any(|ship| ball_id_text(&ship["ball_id"]).as_deref() == Some(ship_id.as_str()))
+                }),
+                Err(_) => true,
+            };
+            if alive {
+                so_far["breaks_off_from"] = json!(ship_id);
+            }
+        }
+        ctx.options.progress.set(&so_far);
+    }
+    if params.offline_after && !params.unarmed {
+        for weapon in &drill.weapons {
+            let _ = client.call("set_module_online", json!({"module_id": weapon.module.module_id, "online": false})).await;
+        }
+    }
+    let mut summary = json!({
+        "weapon": drill.weapon,
+        "guns": if params.ship.is_some() { 0 } else { drill.weapons.len() },
+        "shots_fired": drill.shots,
+        "hits": drill.hits,
+        "first_shot_ms": drill.first_shot_ms,
+        "first_hit_ms": drill.first_hit_ms,
+        "misses": drill.misses,
+        "kills": drill.kills,
+        "damage": drill.damage,
+        "leap_pulses": drill.leap_pulses,
+        "moved_up_from_m": drill.moved_up_from_m,
+        "held_for_friends": drill.held_for_friends,
+        "bursts": drill.bursts.iter().map(Burst::record).collect::<Vec<_>>(),
+        "ahead_4s": drill.ahead.iter().map(|(kind, off_m)| (kind.clone(), off_record(off_m))).collect::<serde_json::Map<_, _>>(),
+        "ended": match &ended { Ok(why) => why.clone(), Err(err) => format!("{err:#}") },
+    });
+    if params.unarmed {
+        summary["unarmed"] = json!(true);
+    }
+    if let Some(ship) = params.ship {
+        summary["ship"] = json!(ship);
+        if let Some((min_distance_m, max_distance_m, mean_cross_mps, within_20pct_s)) = circle_stats {
+            summary["min_distance_m"] = json!(min_distance_m);
+            summary["max_distance_m"] = json!(max_distance_m);
+            summary["mean_cross_mps"] = json!(mean_cross_mps);
+            summary["within_20pct_s"] = json!(within_20pct_s);
+        }
+    }
+    if !params.kills_wanted.is_empty() {
+        summary["kills_wanted"] = json!(drill.still_wanted);
+    }
+    if params.loot_kills {
+        summary["looted"] = json!(drill.looted);
+        let guarded = drill.guarded.iter().map(|(kill, _, why)| kill.left(why));
+        let untried = drill.unlooted.iter().map(|kill| kill.left("the drill ended first"));
+        let left = drill.left.iter().map(|(kill, why)| kill.left(why));
+        summary["left"] = json!(left.chain(guarded).chain(untried).collect::<Vec<_>>());
+    }
+    if let Some(ref sink) = ctx.options.log {
+        sink.write("decision", "drill_summary", summary.clone());
+    }
+    let why = ended?;
+    if drill.shots == 0 && !why.starts_with(BROKE_OFF) {
+        bail!("kite_drill fired 0 shots: {why}");
+    }
+    Ok(summary)
+}
+
+/// The helm of a drill that moves by `moves`, with a connection of its own for its orders, where the drill's eyes have one
+/// for their looks, by which it flies, as `has_eyes` says.
+pub(super) async fn helm_for<G: GhostClient>(
+    client: &mut G,
+    moves: ghost_world::strategy::Strategy,
+    reach_m: f64,
+    has_eyes: bool,
+) -> Result<(Helm, G::Beside)> {
+    anyhow::ensure!(has_eyes, "a drill that moves needs a connection of its own for its looks at the target");
+    let helm = helm_of(client, moves, reach_m).await?;
+    let link = client.beside().await.context("a drill that moves needs a connection of its own for its orders")?;
+    Ok((helm, link))
+}
+
+/// A helm that flies `moves` with the ship's Leap, by the ship's rules of flight, where its guns reach `reach_m`.
+pub(crate) async fn helm_of(client: &mut impl GhostClient, moves: ghost_world::strategy::Strategy, reach_m: f64) -> Result<Helm> {
+    let leap = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
+    let leap = leap.context("moving by a strategy needs a Leap")?;
+    let ship = client.call("get_ship_state", json!({})).await?["ball_id"].as_str().map(str::to_owned);
+    let leap_mps = leap_speed_mps(client, ship.as_deref()).await;
+    let stats = client.call("get_ship_stats", json!({})).await?;
+    let flyer = helm::flyer(&stats, leap_mps).context("the ship's mass is not known, by which it moves by a strategy")?;
+    Ok(Helm::new(moves, reach_m, leap, flyer))
+}
+
+/// How fast the Leap of the ship `ship` goes: as the client measured it, or else as the fitted modules have it.
+pub(super) async fn leap_speed_mps(client: &mut impl GhostClient, ship: Option<&str>) -> f64 {
+    let measured = client.kept().and_then(|kept| kept.leap.clone()).filter(|(id, _)| Some(id.as_str()) == ship);
+    match measured {
+        Some((_, leap_mps)) => leap_mps,
+        None => parse_fitted_modules(&client.call("list_modules", json!({})).await.unwrap_or_default()).estimated_leap_speed_mps,
+    }
+}
+
+impl Drill<'_> {
+    /// Shoots until there is a reason to end, which it returns, and then counts and logs the shots still on their way,
+    /// with what is known of them by then.
+    pub(super) async fn run(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<String> {
+        let mut pending = Vec::new();
+        let ended = on_heap(|| self.shoot(client, &mut pending, ctx)).await.map(|why| self.broke_off(ctx).unwrap_or(why));
+        self.log_rest(client, &mut pending, ended.is_ok(), ctx).await;
+        ended
+    }
+
+    /// Ends the drill if a line of its moves has said to leave.
+    pub(super) fn broke_off(&self, ctx: &mut ExecContext<'_>) -> Option<String> {
+        let (ball_id, line, distance_m) = self.eyes.breaks_off.borrow_mut().take()?;
+        Some(self.break_off(&ball_id, &line, distance_m, ctx))
+    }
+
+    /// Ends the drill by the line `line` of its moves that says to leave, with the target `ball_id` `distance_m` away, and
+    /// leaves the ship to the escape: the step's progress names the target, from which the daemon gets the ship away. The
+    /// step is done then, as one that failed would fly again after the escape.
+    pub(super) fn break_off(&self, ball_id: &Value, line: &str, distance_m: f64, ctx: &mut ExecContext<'_>) -> String {
+        let id = ball_id_text(ball_id).unwrap_or_default();
+        ctx.limits.spars_with = None;
+        let mut so_far = ctx.options.progress.value();
+        if let Some(kept) = so_far.as_object_mut() {
+            kept.remove("spars_with");
+        }
+        if self.params.ship.is_none() && !id.is_empty() {
+            if !so_far.is_object() {
+                so_far = json!({});
+            }
+            so_far["breaks_off_from"] = json!(id);
+        }
+        ctx.options.progress.set(&so_far);
+        let record = json!({"target_ball_id": id, "line": line, "distance_m": distance_m.round()});
+        ctx.options.log_decision("drill_break_off", record);
+        format!("{BROKE_OFF} from {id} by its moves: {line}")
+    }
+
+    pub(super) fn refuse_ship(&mut self, why: String) {
+        self.ship_refused.get_or_insert(why);
+        self.ship_at_rest = false;
+        self.target = None;
+        self.eyes.steers.set(false);
+        self.eyes.watch(None);
+    }
+
+    /// Shoots until there is a reason to end, which it returns. `pending` holds the shots whose records it has not logged.
+    pub(super) async fn shoot(
+        &mut self,
+        client: &mut impl GhostClient,
+        pending: &mut Vec<Shot>,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<String> {
+        let vitals = client.call("get_vitals", json!({})).await?;
+        ctx.baseline_hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
+        let weapon = self.weapon.clone();
+        loop {
+            self.eyes.fires.set(false);
+            if let Some(why) = self.broke_off(ctx) {
+                return Ok(why);
+            }
+            let settled = on_heap(|| self.settle(client, pending, ctx)).await?;
+            if let Some(why) = self.broke_off(ctx) {
+                return Ok(why);
+            }
+            if let Some(why) = settled {
+                return Ok(format!("the {weapon} stays \"{why}\""));
+            }
+            if let Some(why) = self.pilot_ended.take() {
+                return Ok(why);
+            }
+            if let Some(why) = self.ship_refused.take() {
+                self.eyes.steers.set(false);
+                self.eyes.watch(None);
+                self.eyes.let_go_first().await;
+                return Ok(why);
+            }
+            if let Some(id) = self.yields_to.take() {
+                return Ok(format!("mission \"{id}\" was put on the stack"));
+            }
+            if self.misfires.len() >= MISFIRES {
+                return Ok(format!("the {weapon} does not fire: {}", self.misfires.join("; ")));
+            }
+            let done = if self.shots >= self.params.max_shots.max(1) {
+                Some("all shots fired")
+            } else {
+                self.has_enough_kills().then_some("enough targets destroyed")
+            };
+            if let Some(why) = done {
+                self.eyes.steers.set(false);
+                self.eyes.let_go_first().await;
+                if let Some(why) = self.broke_off(ctx) {
+                    return Ok(why);
+                }
+                if self.loot_next(client, ctx).await? {
+                    continue;
+                }
+                return Ok(why.into());
+            }
+            let near = self.params.abort_other_m.unwrap_or(0.0);
+            if let Some(ship) = self.others.iter().find(|ship| within(ship, near)) {
+                let label = ship_type_label(ship).unwrap_or("another ship");
+                return Ok(format!("{label} within {:.0} km", near / 1000.0));
+            }
+            if self.params.ship.is_none() && self.leap_out(client, ctx).await? {
+                continue;
+            }
+            let is_doubted = |ball_id: &Value| self.doubted.as_ref() == Some(ball_id);
+            if let Some((ball_id, unmet)) = self.unmet.take_if(|(ball_id, unmet)| *unmet >= UNMET || is_doubted(ball_id)) {
+                let what = format!("what no look shows: {} that should have met the target hit nothing", slugs(unmet));
+                self.doubted = None;
+                self.block_beside(client, ball_id, unmet, what, ctx).await;
+                continue;
+            }
+            if self.target.is_none() {
+                self.eyes.let_go_first().await;
+                if let Some(why) = self.broke_off(ctx) {
+                    return Ok(why);
+                }
+                // A target that kept it from a kill and has gone keeps it from none, now that the drill knows what its
+                // slugs did.
+                self.guards.retain(|guard| self.raiders.iter().any(|ship| ship["ball_id"] == *guard));
+                if self.loot_next(client, ctx).await? {
+                    continue;
+                }
+                if let Some((_, what)) = self.blocked.first().cloned() {
+                    if self.go_round(client, ctx).await? {
+                        continue;
+                    }
+                    return Ok(format!("line blocked by {what}"));
+                }
+                if self.params.ship.is_none()
+                    && let Some((from_m, point)) = self.plan_move_up(client, ctx).await
+                {
+                    self.move_up(client, from_m, point, ctx).await?;
+                    continue;
+                }
+                if self.watch_from.elapsed() < self.params.watch {
+                    wait_out(client, LOOK).await;
+                    continue;
+                }
+                let reach_km = self.params.max_range_m / 1000.0;
+                if let Some(pilot_id) = self.params.pilot {
+                    return Ok(format!("pilot {pilot_id} is not within {reach_km:.0} km"));
+                }
+                if let Some(name) = self.params.ship {
+                    return Ok(format!("{NO_SHIP} \"{name}\" within {reach_km:.0} km"));
+                }
+                let types: Vec<_> = self.allowed_types.iter().filter(|kind| self.wants_kind(kind)).collect();
+                return Ok(format!("{NO_TARGET} {types:?} within {reach_km:.0} km"));
+            }
+            if self.params.moves.is_some() {
+                // No slug leaves during a Leap, and right after one the game may show the ship faster than it moves.
+                match self.eyes.hold_leaps().await {
+                    (false, _) => continue,
+                    (true, true) => self.wait_for_true_state(client).await,
+                    (true, false) => {}
+                }
+                if let Some(why) = self.broke_off(ctx) {
+                    return Ok(why);
+                }
+            }
+            let Some(sight) = self.sight(client).await.filter(|sight| sight.course.is_some()) else {
+                continue;
+            };
+            if self.back_off(client, &sight, ctx).await {
+                continue;
+            }
+            let sight = match self.params.cross_mps {
+                Some(cross_mps) => match self.cross(client, &sight, cross_mps, ctx).await {
+                    Ok(Some(sight)) => sight,
+                    Ok(None) => continue,
+                    Err(why) => return Ok(why),
+                },
+                None => sight,
+            };
+            // The game answers a look at a ship that it has removed with where that ship was, but lists it no more. A drill
+            // that has not read the list within a look, as during a Leap across, reads it again and fires at no target that
+            // the game no longer lists.
+            let sight = if self.listed_at.is_none_or(|at| at.elapsed() >= LOOK) {
+                let aimed_at = self.target.as_ref().map(|target| target["ball_id"].clone());
+                on_heap(|| self.look(client, ctx)).await?;
+                if let Some(why) = self.pilot_ended.take() {
+                    return Ok(why);
+                }
+                if self.yields_to.is_some() || self.target.as_ref().map(|target| &target["ball_id"]) != aimed_at.as_ref() {
+                    continue;
+                }
+                // The ship has moved on meanwhile, fast after a Leap.
+                match self.sight(client).await.filter(|sight| sight.course.is_some()) {
+                    Some(sight) => sight,
+                    None => continue,
+                }
+            } else {
+                sight
+            };
+            if self.params.ship.is_none() {
+                let Some(ways) = self.ways(&sight) else {
+                    let why = if sight.course.is_some() { "the target is too fast to hit" } else { "the target's course is not known" };
+                    return Ok(why.into());
+                };
+                match self.passes_players(client, &ways).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(why) => return Ok(why),
+                }
+                let ball_id = self.target.as_ref().map_or(Value::Null, |target| target["ball_id"].clone());
+                if let Some(what) = slug_blocker(&sight, ctx.options) {
+                    self.block(ball_id, what, ctx);
+                    continue;
+                }
+                if let Some(what) = blocker(client, &ball_id, norm(sub(sight.target, sight.ship))).await {
+                    self.block(ball_id, what, ctx);
+                    continue;
+                }
+                let stands = sight.course.is_some_and(|course| norm(course.velocity) < STILL_MPS);
+                if stands && !self.quoted.contains(&ball_id) {
+                    self.quote_line(client, ball_id, &sight, ctx).await;
+                }
+            }
+            if let Some(why) = self.broke_off(ctx) {
+                return Ok(why);
+            }
+            match self.fire_volley(client, pending, ctx).await {
+                Ok(0) => {
+                    if let Some(why) = self.pilot_ended.take().or_else(|| self.broke_off(ctx)) {
+                        return Ok(why);
+                    }
+                    if self.target.is_some() {
+                        wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+                    }
+                }
+                Ok(_) => {}
+                Err(why) => return Ok(why),
+            }
+        }
+    }
+
+    /// Counts and logs the shots of `pending` that are left once the drill has stopped waiting for its guns, with what is
+    /// known of them by then.
+    pub(super) async fn log_rest(
+        &mut self,
+        client: &mut impl GhostClient,
+        pending: &mut Vec<Shot>,
+        stayed: bool,
+        ctx: &ExecContext<'_>,
+    ) {
+        for mut fired in std::mem::take(pending) {
+            if fired.outcome.is_some() || self.judge(client, &mut fired, stayed).await {
+                fired.log(ctx.options.log.as_ref());
+            }
+        }
+    }
+
+    /// Waits until a gun can fire and the course of the target is known, following meanwhile what each shot of `pending`
+    /// does. Each gun fires at its own pace while the slugs of the others are on their way: it can fire again once a
+    /// look after its last shot has shown it in its cycle and then ready, and the drill looks for that from a little
+    /// before it could after an earlier shot. A shot counts as soon as it is known what it did, and is logged once its
+    /// gun could fire again, or at once when it ends the drill, which then waits for nothing more. A spar fires its next
+    /// slug only once it knows what the last did. Returns what is still missing when the time for that is over.
+    pub(super) async fn settle(
+        &mut self,
+        client: &mut impl GhostClient,
+        pending: &mut Vec<Shot>,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<Option<String>> {
+        let pause = SOON.min(ctx.options.poll_interval);
+        let mut patience = Patience::new(READY_LOOKS, pause);
+        let mut looked: Option<Instant> = None;
+        let mut switching = vec![false; self.weapons.len()];
+        self.on_way = on_way(pending);
+        loop {
+            self.take_in();
+            self.log_moved(ctx);
+            if self.ship_refused.is_some() || self.eyes.breaks_off.borrow().is_some() {
+                return Ok(None);
+            }
+            if looked.is_none_or(|at| at.elapsed() >= LOOK) {
+                on_heap(|| self.look(client, ctx)).await?;
+                looked = Some(Instant::now());
+                if self.yields_to.is_some()
+                    || self.ship_refused.is_some()
+                    || self.eyes.breaks_off.borrow().is_some()
+                    || self.pilot_ended.is_some()
+                    || self.params.pilot.is_some() && self.target.is_none() && self.watch_from.elapsed() >= self.params.watch
+                {
+                    return Ok(None);
+                }
+            }
+            self.credit_late_kills(pending, ctx);
+            let held_up = self.held_up(client).await;
+            switching.resize(self.weapons.len(), false);
+            // The game's message of a hit names no slug, so two slugs at one target that get there within the time it
+            // takes to tell cannot be told apart. Each says so in its record.
+            let pairs = (0..pending.len()).flat_map(|one| (0..pending.len()).map(move |other| (one, other)));
+            let mixed: Vec<(usize, u64)> = pairs
+                .filter(|&(one, other)| one != other && pending[one].is_mixed_with(&pending[other]))
+                .map(|(one, other)| (one, pending[other].at_ms))
+                .collect();
+            for (one, at_ms) in mixed {
+                if !pending[one].mixed_with.contains(&at_ms) {
+                    pending[one].mixed_with.push(at_ms);
+                }
+            }
+            let (mut known, mut index) = (true, 0);
+            while let Some(fired) = pending.get_mut(index) {
+                if fired.seen.is_none() {
+                    fired.seen = self.track.place_at(&fired.target["ball_id"], fired.arrives());
+                }
+                let is_known = fired.follow(client, &mut self.claimed).await;
+                if is_known && fired.outcome.is_none() {
+                    if !self.judge(client, fired, true).await {
+                        pending.remove(index);
+                        continue;
+                    }
+                    // What it did may leave a target to the drill again, or take one away.
+                    looked = None;
+                }
+                known &= is_known;
+                index += 1;
+            }
+            self.on_way = on_way(pending);
+            // A gun can fire again once a look after its last shot has shown it in its cycle and then ready, or else once
+            // what the shot did is known.
+            for (gun, (weapon, why)) in self.weapons.iter_mut().zip(&held_up).enumerate() {
+                weapon.loading &= why.is_some();
+                let Some((at, shown)) = weapon.cycle.as_mut() else {
+                    continue;
+                };
+                *shown |= why.is_some();
+                let (at, shown) = (*at, *shown);
+                let shot = pending.iter_mut().find(|fired| fired.gun == gun && fired.at == at);
+                if why.is_none() && (shown || shot.as_ref().is_none_or(|shot| shot.outcome.is_some())) {
+                    let ready_s = at.elapsed().as_secs_f64();
+                    if shown {
+                        weapon.ready_after_s = Some(weapon.ready_after_s.map_or(ready_s, |soonest| soonest.min(ready_s)));
+                        shot.into_iter().for_each(|shot| shot.ready_s = Some(ready_s));
+                    }
+                    weapon.cycle = None;
+                }
+            }
+            let done = self.is_done();
+            let cycles: Vec<Option<Instant>> = self.weapons.iter().map(|weapon| weapon.cycle.map(|(at, _)| at)).collect();
+            for fired in pending.extract_if(.., |fired| fired.outcome.is_some() && (done || cycles[fired.gun] != Some(fired.at))) {
+                fired.log(ctx.options.log.as_ref());
+            }
+            if done || self.eyes.breaks_off.borrow().is_some() {
+                return Ok(None);
+            }
+            // A gun is due as soon after its last shot as it could fire after an earlier one, and the drill looks quickly
+            // from a pause before, as it may have seen that a pause late.
+            let due = self.weapons.iter().filter_map(|weapon| match weapon.cycle {
+                Some((at, true)) => weapon.ready_after_s.map(|ready_s| at + Duration::from_secs_f64(ready_s)),
+                _ => None,
+            });
+            let wait = due.min().map_or(pause, |due| {
+                due.saturating_duration_since(Instant::now() + pause).clamp(QUICK.min(pause), pause)
+            });
+            for ((weapon, why), switching) in self.weapons.iter_mut().zip(&held_up).zip(&mut switching) {
+                if why.as_deref() == Some("empty") && !weapon.loading && !weapon.spent {
+                    weapon.loading = true;
+                    weapon.spent = load(client, &weapon.module.module_id).await.is_none();
+                }
+                // The gun goes offline some time after a drill before this one switched it off.
+                if why.as_deref() == Some("offline") && !*switching {
+                    let on = json!({"module_id": weapon.module.module_id, "online": true});
+                    *switching = client.call("set_module_online", on).await.is_ok();
+                }
+            }
+            if self.weapons.iter().all(|weapon| weapon.spent) {
+                return Ok(Some("out of charges".into()));
+            }
+            let can_fire = |gun: usize| held_up[gun].is_none() && self.weapons[gun].cycle.is_none();
+            let missing = if !(0..held_up.len()).any(can_fire) {
+                // A gun that has fired is in its cycle, also before the look shows it.
+                let mut whys: Vec<&str> = held_up.iter().map(|why| why.as_deref().unwrap_or("cooldown")).collect();
+                whys.sort_unstable();
+                whys.dedup();
+                Some(whys.join(", "))
+            } else if self.shots + self.on_way.len() >= self.params.max_shots.max(1) {
+                Some("its last slugs on their way".into())
+            } else if self.capacitor_mj < SHOT_MIN_CAP_MJ {
+                Some("short of capacitor".into())
+            } else if self.target.is_none() && !self.doomed.is_empty() {
+                Some("waiting for the slugs on their way".into())
+            } else {
+                // A spar, and a drill at a target to which the line is in doubt, fire a slug only once they know what the
+                // last did.
+                let target = self.target.as_ref().map(|target| &target["ball_id"]);
+                let one_by_one = self.params.spar.is_some() || self.doubted.is_some() && self.doubted.as_ref() == target;
+                let has_aim = (known || !one_by_one) && self.has_looked_enough();
+                (!has_aim).then(|| "without an aim".into())
+            };
+            // Without a target, the drill waits for the ship to slow down until the game lists the ships around, which
+            // takes some 12 s after a Leap at 2 km/s, and only then for an aim.
+            if self.params.pilot.is_none() && self.target.is_none() && self.slow_since.is_none() {
+                patience = Patience::new(READY_LOOKS, pause);
+            }
+            if missing.is_none() || !patience.lasts(wait) {
+                return Ok(missing);
+            }
+            // The last slug has left a gun, which may load while it cools down. It reads empty while it loads, and
+            // another order could start that over, so the drill orders the load again after the cooldown only when the
+            // game refuses this one.
+            if let Some(event) = self.wait_looking(client, wait, looked.map(|at| at + LOOK)).await {
+                let is_empty = event["event"] == "module_empty";
+                let emptied = self.weapons.iter_mut().find(|weapon| {
+                    !self.params.unarmed && is_empty && !weapon.loading && event["payload"]["module_id"] == weapon.module.module_id
+                });
+                match emptied {
+                    Some(weapon) => weapon.loading = load(client, &weapon.module.module_id).await == Some(true),
+                    None => looked = None,
+                }
+            }
+        }
+    }
+
+    /// Waits up to `wait` for the game to tell that a gun is empty, and looks at the target meanwhile as often as
+    /// [`LOOKS_EVERY`] has it, where the eyes do not, but for a look that would come less than half that before the
+    /// drill's next look around is due, which sees the target as well.
+    pub(super) async fn wait_looking(&mut self, client: &mut impl GhostClient, wait: Duration, looks_around: Option<Instant>) -> Option<Value> {
+        let until = Instant::now() + wait;
+        loop {
+            self.take_in();
+            if self.eyes.breaks_off.borrow().is_some() {
+                return None;
+            }
+            let look_at = self.sighted.filter(|_| self.target.is_some()).map(|at| at + LOOKS_EVERY);
+            let look_at = look_at.filter(|look_at| looks_around.is_none_or(|due| *look_at + LOOKS_EVERY / 2 < due));
+            let ends = look_at.map_or(until, |look_at| look_at.min(until));
+            let event = tokio::select! {
+                biased;
+                () = self.eyes.broke.notified() => return None,
+                event = client.wait_event(&["module_empty"], ends.saturating_duration_since(Instant::now())) => event,
+            };
+            if let Ok(Some(event)) = event {
+                return Some(event);
+            }
+            if ends >= until || self.eyes.breaks_off.borrow().is_some() {
+                return None;
+            }
+            self.sight(client).await;
+        }
+    }
+
+    /// Looks after the ship, and then for the target.
+    pub(super) async fn look(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        let options = ctx.options;
+        check_stop_only(client, options, "kite_drill").await?;
+        if let Some(id) = self.newly_stacked(options) {
+            self.yields_to = Some(id);
+            return Ok(());
+        }
+        // Its targets may attack the ship, so what is told of that calls for no escape after the drill. The target of a
+        // spar, pilot attack, or a named resting ship is left to the loop.
+        if let Some(signals) = options.signals.as_ref().filter(|_| {
+            self.params.spar.is_none() && self.params.pilot.is_none() && self.params.ship.is_none()
+        }) {
+            signals.take_under_fire();
+            signals.take_locked();
+        }
+        // One batch tells what the guard needs, the ships around and where the target is.
+        let sighted = self.target.as_ref().map(|target| target["ball_id"].clone());
+        let also: Vec<(&str, Value)> = sighted.iter().map(|ball_id| ("get_direction", json!({"ball_id": ball_id}))).collect();
+        let asked = Instant::now();
+        let (snap, [state, mut ships], mut way) = read_safety_snapshot_with(client, &ctx.limits, &also).await?;
+        let mut without_targets = snap.clone();
+        if !self.params.break_on_lock && self.params.ship.is_none() {
+            let is_target = |ship: &NearbyShipSummary| {
+                ship.npc && is_one_of(&ship.type_name, self.allowed_types)
+            };
+            without_targets.aggressors.retain(|ship| !is_target(ship));
+        }
+        verify_snapshot(client, &without_targets, ctx.baseline_hull_damage, &ctx.limits, options, "aborted during kite_drill").await?;
+        ctx.baseline_hull_damage = ctx.baseline_hull_damage.min(snap.hull_damage);
+        self.capacitor_mj = snap.capacitor;
+        self.slow_since = (snap.speed <= CRUISE_MPS).then(|| self.slow_since.unwrap_or_else(Instant::now));
+        let own_ball_id = snap.ship_ball_id.clone();
+        self.snapshot = Some(snap);
+
+        let raw_ships = ships["ships"].as_array().cloned().unwrap_or_default();
+        if let Some(pilot_id) = self.params.pilot {
+            if let Some(ship_id) = self.pilot_ship.clone() {
+                let on_other = raw_ships.iter().find(|ship| {
+                    is_pilot_id(ship, pilot_id) && ball_id_text(&ship["ball_id"]).as_deref() != Some(ship_id.as_str())
+                });
+                let same_ship = raw_ships.iter().find(|ship| ball_id_text(&ship["ball_id"]).as_deref() == Some(ship_id.as_str()));
+                if let Some(other) = on_other {
+                    let other_id = ball_id_text(&other["ball_id"]).unwrap_or_default();
+                    if !other_id.is_empty() {
+                        self.pilot_ship = Some(other_id.clone());
+                    }
+                    self.pilot_ended = Some(format!("pilot {pilot_id} changed ship from {ship_id} to {other_id}"));
+                } else if let Some(same) = same_ship {
+                    let other_pilot = character_id(&same["pilot_id"]).is_some_and(|id| id != pilot_id);
+                    if other_pilot || same["npc"] == true {
+                        self.pilot_ended = Some(format!("ship {ship_id} is no longer flown by pilot {pilot_id}"));
+                    }
+                }
+            } else if let Some(ship) = raw_ships.iter().find(|ship| is_pilot_id(ship, pilot_id)) {
+                if let Some(why) = wrong_pilot(client, ship, pilot_id, self.params.unarmed, &ctx.options.limits) {
+                    self.pilot_ended = Some(why);
+                } else if let Some(id) = ball_id_text(&ship["ball_id"]) {
+                    self.pilot_ship = Some(id.clone());
+                    ctx.limits.spars_with = Some(id.clone());
+                    ctx.options.progress.set(&json!({"spars_with": id}));
+                }
+            }
+        }
+
+        recall(client, &mut ships);
+        // A target that the game no longer lists may have been destroyed by a slug that the drill has judged already.
+        if self.params.ship.is_none()
+            && let Some(now) = ships["ships"].as_array()
+        {
+            let reach_m = self.params.max_range_m;
+            let lists = |ship: &&Value| now.iter().any(|listed| listed["ball_id"] == ship["ball_id"]);
+            let gone: Vec<Value> = self.raiders.iter().filter(|ship| within(ship, reach_m) && !lists(ship)).cloned().collect();
+            self.dropped.extend(gone);
+            self.listed_at = Some(Instant::now());
+        } else if ships["ships"].is_array() {
+            self.listed_at = Some(Instant::now());
+        }
+        let recalled = ships["ships"].as_array().cloned().unwrap_or_default();
+        let friends = Friends::of(client, &ctx.limits);
+        // In a pilot drill target identification uses raw ships (never recalled pilot_id), while non-targets use
+        // recalled ships so a friend or NPC whose details drop for one look does not land in `others`.
+        let (raiders, others): (Vec<_>, Vec<_>) = if let Some(pilot_id) = self.params.pilot {
+            let raiders: Vec<_> = raw_ships.into_iter().filter(|ship| is_pilot_id(ship, pilot_id)).collect();
+            let is_pilot_ship = |ship: &Value| {
+                raiders.iter().any(|r| r["ball_id"] == ship["ball_id"])
+                    || self.pilot_ship.as_deref().is_some_and(|id| ball_id_text(&ship["ball_id"]).as_deref() == Some(id))
+            };
+            let others: Vec<_> = recalled.into_iter().filter(|ship| !is_pilot_ship(ship)).collect();
+            (raiders, others)
+        } else if let Some(name) = self.params.ship {
+            let is_named = |ship: &Value| {
+                let not_self = own_ball_id.as_deref().is_none_or(|id| ball_id_text(&ship["ball_id"]).as_deref() != Some(id));
+                not_self && ship["name"].as_str() == Some(name)
+            };
+            let (matched, rest): (Vec<_>, Vec<_>) = recalled.into_iter().partition(is_named);
+            match matched.len() {
+                0 => {
+                    self.ship_at_rest = false;
+                    self.eyes.steers.set(false);
+                    (Vec::new(), rest)
+                }
+                1 => {
+                    let ship = matched.into_iter().next().unwrap();
+                    let me = ctx.limits.self_character_id.or_else(|| {
+                        character_id(&state["character_id"]).or_else(|| character_id(&state["owner_id"]))
+                    });
+                    let owner_id = character_id(&ship["owner_id"]).filter(|&id| id != 0);
+                    let is_own = me.is_some() && owner_id == me;
+                    let mut owner = NearbyShipSummary::read(&ship);
+                    owner.pilot_id = owner_id;
+                    owner.name = ship["owner_name"].as_str().map(str::trim).unwrap_or("").to_owned();
+                    let is_friend = friends.is_friend(&owner);
+                    let has_pilot = character_id(&ship["pilot_id"]).is_some() || !is_blank_field(&ship, "pilot_name");
+                    if ship["npc"] == true {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: \"{name}\" is an NPC ship"));
+                        (Vec::new(), rest)
+                    } else if has_pilot {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" has a pilot aboard"));
+                        (Vec::new(), rest)
+                    } else if !(is_own || is_friend) {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" belongs to a stranger"));
+                        (Vec::new(), rest)
+                    } else if ship["speed"].as_f64().is_some_and(|mps| mps >= STILL_MPS) {
+                        self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" is moving"));
+                        (Vec::new(), rest)
+                    } else {
+                        if ship["speed"].as_f64().is_some() {
+                            self.ship_at_rest = true;
+                            self.eyes.steers.set(self.has_helm);
+                        }
+                        (vec![ship], rest)
+                    }
+                }
+                n => {
+                    self.refuse_ship(format!("{REFUSED_SHIP}: {n} ships named \"{name}\" in view"));
+                    (Vec::new(), rest)
+                }
+            }
+        } else {
+            // In a spar the ship of the target's pilot is no stranger, but only the one that they agreed for is a target.
+            let is_target = |ship: &Value| match &self.params.spar {
+                Some(spar) => ship["npc"] == false && is_pilot(ship, spar.pilot),
+                None => is_allowed_drill_target(ship, self.allowed_types),
+            };
+            recalled.into_iter().partition(is_target)
+        };
+        let is_friend = |ship: &Value| friends.is_friend(&NearbyShipSummary::read(ship));
+        (self.friends, self.others) = others.into_iter().partition(is_friend);
+        let players = self.players();
+        self.passers.keep(&players);
+        *self.eyes.players.borrow_mut() = players;
+        self.raiders = raiders;
+        let reach_m = self.params.max_range_m;
+        let is_wanted = |ship: &Value| match self.params.spar {
+            Some(_) => self.spar_ship.as_ref().is_some_and(|id| ship["ball_id"] == *id),
+            None if self.params.ship.is_some() => true,
+            None => self.is_wanted(ship),
+        };
+        let in_reach = |ship: &&Value| within(ship, reach_m) && is_wanted(ship);
+        let targets: Vec<Value> = self.raiders.iter().filter(in_reach).cloned().collect();
+        // A target that leaves reach may come back on another line.
+        self.blocked.retain(|(id, _)| targets.iter().any(|ship| ship["ball_id"] == *id));
+        // The slugs on their way to a target that they should destroy are left to it, and the drill counts on that kill:
+        // it turns to a target that it would still want then, or waits.
+        let (doomed, targets): (Vec<Value>, Vec<Value>) = targets.into_iter().partition(|ship| self.is_doomed(ship));
+        let mut targets: Vec<Value> = targets.into_iter().filter(|ship| self.still_wants(ship, &doomed)).collect();
+        self.doomed = doomed;
+        targets.retain(|ship| self.blocked.iter().all(|(id, _)| ship["ball_id"] != *id));
+        if targets.iter().all(|ship| self.passed.contains(&ship["ball_id"])) {
+            self.passed.clear();
+        }
+        targets.retain(|ship| !self.passed.contains(&ship["ball_id"]));
+        let last = self.target.take();
+        let same = targets.iter().find(|ship| last.as_ref().is_some_and(|last| last["ball_id"] == ship["ball_id"]));
+        if same.is_none() {
+            self.track.clear();
+        }
+        // The game lists the nearest first.
+        self.target = same.or(targets.first()).cloned();
+        if self.target.is_some() {
+            self.watch_from = Instant::now();
+        }
+        self.eyes.watch(self.target.as_ref());
+        self.eyes.watch_friends(&self.friends, asked);
+        self.take_in();
+        let way = way.pop().and_then(Result::ok);
+        match (sighted, self.target.as_ref().map(|target| target["ball_id"].clone())) {
+            (Some(was), Some(ball_id)) if was == ball_id => _ = self.saw(&ball_id, asked, Some(state), way, None),
+            _ => _ = self.sight(client).await,
+        }
+        Ok(())
+    }
+
+    /// Leaves the target for a friend near the line of fire until the next look, when the drill turns to the next
+    /// target, or to this one anew.
+    pub(super) async fn pass_over(&mut self, client: &mut impl GhostClient) {
+        if let Some(target) = self.target.take() {
+            self.passed.push(target["ball_id"].clone());
+        }
+        self.eyes.watch(None);
+        self.eyes.fires.set(false);
+        self.held_for_friends += 1;
+        wait_out(client, LOOK).await;
+    }
+
+    /// Leaves the target `ball_id`, to which `what` blocks the line from where the ship stands, until the drill moves
+    /// round.
+    pub(super) fn block(&mut self, ball_id: Value, what: String, ctx: &ExecContext<'_>) {
+        if self.target.as_ref().is_some_and(|target| target["ball_id"] == ball_id) {
+            self.target = None;
+            self.eyes.watch(None);
+        }
+        let kind = self.raiders.iter().find(|ship| ship["ball_id"] == ball_id).map(|ship| ship["type_name"].clone());
+        ctx.options.log_decision("drill_line_blocked", json!({"target_ball_id": ball_id, "type_name": kind, "by": what}));
+        self.blocked.push((ball_id, what));
+    }
+
+    /// Asks the game before the first slug at the target `ball_id`, which stands still, whether a cast along the line to
+    /// [`QUOTE_SHORT_M`] short of its hull would break on the way. The game's quote counts what stands along a cast from
+    /// where the ship is, also where the thin look before each slug saw the line clear. Where the cast would break, or
+    /// the game gives no quote, the line is in doubt.
+    pub(super) async fn quote_line(&mut self, client: &mut impl GhostClient, ball_id: Value, sight: &Sight, ctx: &ExecContext<'_>) {
+        let way = sub(sight.target, sight.ship);
+        let hop_m = norm(way) - sight.target_radius_m - QUOTE_SHORT_M;
+        let quote = match normalize(way).filter(|_| hop_m >= SHORTEST_HOP_M) {
+            Some(along) => {
+                let [x, y, z] = add(sight.ship, scale(along, hop_m));
+                let hop = json!({"target_id": 0, "x": x, "y": y, "z": z, "distance": hop_m});
+                client.call("get_cast_quote", hop).await.map_err(|err| format!("{err:#}"))
+            }
+            None => Err(format!("its hull is within {:.0} m", SHORTEST_HOP_M + QUOTE_SHORT_M)),
+        };
+        // A quote without its arrival tells nothing of the line.
+        let quoted = quote.as_ref().ok().filter(|quote| quote["arrival"].is_number()).and_then(parse_cast_quote);
+        let in_doubt = quoted.as_ref().is_none_or(|quote| quote.may_break());
+        ctx.options.log_decision("drill_line_quoted", json!({
+            "target_ball_id": ball_id,
+            "type_name": self.target.as_ref().and_then(ship_type_label),
+            "range_m": norm(way),
+            "arrival": quoted.map(|quote| quote.arrival),
+            "in_doubt": in_doubt,
+            "why": quote.err(),
+        }));
+        self.quoted.push(ball_id.clone());
+        if in_doubt {
+            self.doubted = Some(ball_id);
+        }
+    }
+
+    /// Leaves the target `ball_id`, which `unmet` slugs that should have met it missed for `what`, until the drill moves
+    /// round, and with it the other targets in reach that stand within [`BESIDE_M`] of it.
+    pub(super) async fn block_beside(
+        &mut self,
+        client: &mut impl GhostClient,
+        ball_id: Value,
+        unmet: usize,
+        what: String,
+        ctx: &ExecContext<'_>,
+    ) {
+        let reach_m = self.params.max_range_m;
+        let is_left = |ship: &Value| self.blocked.iter().any(|(id, _)| ship["ball_id"] == *id);
+        let others: Vec<Value> =
+            self.raiders.iter().filter(|ship| ship["ball_id"] != ball_id && within(ship, reach_m) && !is_left(ship)).cloned().collect();
+        let missed = self.raiders.iter().find(|ship| ship["ball_id"] == ball_id).cloned();
+        self.block(ball_id, what, ctx);
+        let Some(missed) = missed.filter(|_| !others.is_empty()) else {
+            return;
+        };
+        // Only how far they stand from each other counts, so their places are taken from the ship.
+        let Some(at) = place_in_view(client, &missed, [0.0; 3]).await else {
+            return;
+        };
+        let kind = ship_type_label(&missed).unwrap_or("target");
+        for ship in others {
+            let Some(apart_m) = place_in_view(client, &ship, [0.0; 3]).await.map(|place| norm(sub(place, at))) else {
+                continue;
+            };
+            if apart_m <= BESIDE_M {
+                let what = format!("what kept {} from the {kind} {apart_m:.0} m away", slugs(unmet));
+                self.block(ship["ball_id"].clone(), what, ctx);
+            }
+        }
+    }
+
+    /// A mission that needs the ship and was put on the stack since the drill began. A drill fires for as long as
+    /// nothing else is asked of the ship, and a mission that only works the machines goes on beside it.
+    pub(super) fn newly_stacked(&self, options: &RunOptions) -> Option<String> {
+        let path = options.stack_file.as_deref()?;
+        let stack = load_stack_file(path).ok()?;
+        let saved = SavedWork::default();
+        let flies = |entry: &StackFileEntry| saved.progress(path, entry).is_ok_and(|now| now.state == StackedState::Flies);
+        let is_new = |entry: &&StackFileEntry| !self.stacked.contains(&entry.id) && flies(entry);
+        stack.missions.iter().find(is_new).map(|entry| entry.id.clone())
+    }
+
+    /// Leaps round the nearest target to which the line is blocked, to where the ship stands as far from it and
+    /// `ROUND_DEG` further round, the same way each time: at most `ROUNDS` times before a slug hits, only to a place
+    /// that the overlay allows, and where no other ship stands near. Whether the ship leapt.
+    pub(super) async fn go_round(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        let Some((ball_id, _)) = self.blocked.first().cloned() else {
+            return Ok(false);
+        };
+        match self.round_place(client, &ball_id, ctx).await {
+            Ok((way, point)) => {
+                let round = self.rounds + 1;
+                ctx.options.log_decision("drill_goes_round", json!({"target_ball_id": ball_id, "point": point, "round": round}));
+                (self.rounds, self.round_way) = (round, Some(way));
+                self.blocked.clear();
+                self.quoted.clear();
+                Ok(self.leap_to(client, point, ctx).await)
+            }
+            Err(why) => {
+                ctx.options.log_decision("drill_cannot_go_round", json!({"target_ball_id": ball_id, "why": why}));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Where the drill would go round the target `ball_id` to, and which way round that is, or why it may not.
+    pub(super) async fn round_place(
+        &self,
+        client: &mut impl GhostClient,
+        ball_id: &Value,
+        ctx: &ExecContext<'_>,
+    ) -> Result<(Vec3, Vec3), String> {
+        if self.rounds >= ROUNDS {
+            return Err(format!("it went round {ROUNDS} times since a slug last hit"));
+        }
+        let unknown = || "where the ship and the target stand is not known".to_owned();
+        let ship = client.call("get_ship_state", json!({})).await.map_err(|err| format!("{err:#}"))?;
+        let (here, system) = (parse_vec3(&ship["position"]).ok_or_else(unknown)?, ship["solar_system_id"].as_u64());
+        let target = self.raiders.iter().find(|ship| ship["ball_id"] == *ball_id).ok_or_else(unknown)?;
+        let centre = place_in_view(client, target, here).await.ok_or_else(unknown)?;
+        let from = sub(here, centre);
+        let line = normalize(from).ok_or_else(unknown)?;
+        let kept = self.round_way.and_then(|way| normalize(sub(way, scale(line, dot(way, line)))));
+        let way = kept.or_else(|| perpendicular(line)).ok_or_else(unknown)?;
+        let (sin, cos) = ROUND_DEG.to_radians().sin_cos();
+        let point = add(centre, add(scale(from, cos), scale(way, norm(from) * sin)));
+        ctx.options.check_destination(system.unwrap_or(0), point).map_err(|why| format!("{why:#}"))?;
+        if let Some(zone) = ctx.options.overlay.slug_blocker(system.unwrap_or(0), point, centre, now_ms()) {
+            return Err(format!("\"{}\", which stops slugs, stands in the line from there", zone.name));
+        }
+        match self.crowd_near(client, here, point).await {
+            Some((why, _)) => Err(why),
+            None => Ok((way, point)),
+        }
+    }
+
+    /// Chooses a target out of reach to move up to, when it may leap back from a close target. It tries each target
+    /// once, and again after it destroyed one or stopped short on its way. It takes the one that stands farthest from
+    /// the other ships that the game lists, friends' aside, up to the drill's reach, and the nearest of those that
+    /// stand as far apart. It shoots at it from some 4 km inside its reach, or halfway to where the ship would leap
+    /// back when that is farther, on the way from the target to the ship. The drill chooses to go there, so it keeps
+    /// away from any company that it might shoot near or be shot by: no other ship but a friend's may be within the
+    /// drill's reach of there, nor within `abort_other_m`. Where it finds no such place, the log says why. Returns how
+    /// far away the target is, and the point.
+    pub(super) async fn plan_move_up(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Option<(f64, Vec3)> {
+        // A drill moves up no farther than `move_up_m`, by default twice its reach, so that it stays near where the
+        // mission brought the ship.
+        let (max_m, move_up_m) = (self.params.max_range_m, self.params.move_up_m);
+        let untried = |ship: &&Value| !self.tried_moving_up.contains(&ship["ball_id"]) && self.is_wanted(ship);
+        let out_of_reach = |ship: &&Value| !within(ship, max_m) && within(ship, move_up_m);
+        let chosen_from: Vec<Value> = self.raiders.iter().filter(untried).filter(out_of_reach).cloned().collect();
+        if chosen_from.is_empty() {
+            return None;
+        }
+        let Some(min_m) = self.params.min_range_m else {
+            self.tried_moving_up.extend(chosen_from.iter().map(|ship| ship["ball_id"].clone()));
+            let why = "it moves up only where it leaps back from a close target, as hop_trigger_m or min_range_m asks unless \
+                       leap_backoff is false";
+            ctx.options.log_decision("drill_cannot_move_up", json!({"why": why, "targets": chosen_from.len()}));
+            return None;
+        };
+        if !self.leaps {
+            return None;
+        }
+        // Each choice is made once, as reading where all these ships are takes many requests.
+        self.tried_moving_up.extend(chosen_from.iter().map(|ship| ship["ball_id"].clone()));
+        let ship = client.call("get_ship_state", json!({})).await.ok()?;
+        let (here, system) = (parse_vec3(&ship["position"])?, ship["solar_system_id"].as_u64().unwrap_or(0));
+        let near_m = max_m.max(self.params.abort_other_m.unwrap_or(0.0));
+        let label = |ship: &Value| ship_type_label(ship).unwrap_or("another ship").to_owned();
+        // Only ships this close can be near a target or a point, and the places of all of them have to be known.
+        let mut others = Vec::new();
+        for other in self.others.iter().filter(|other| within(other, move_up_m + near_m)) {
+            let Some(at) = place_in_view(client, other, here).await else {
+                let why = format!("where {} stands is not known", label(other));
+                ctx.options.log_decision("drill_cannot_move_up", json!({"why": why}));
+                return None;
+            };
+            others.push((other, at));
+        }
+        let mut targets = Vec::new();
+        for target in self.raiders.iter().filter(|target| within(target, move_up_m + max_m)) {
+            targets.extend(place_in_view(client, target, here).await.map(|at| (target, at)));
+        }
+        let apart_m = |(target, at): &(&Value, Vec3)| {
+            let all = targets.iter().filter(|(other, _)| other["ball_id"] != target["ball_id"]).map(|(_, place)| place);
+            all.chain(others.iter().map(|(_, place)| place)).map(|place| norm(sub(*place, *at))).fold(max_m, f64::min)
+        };
+        let may_go = |(target, _): &&(&Value, Vec3)| chosen_from.iter().any(|ship| ship["ball_id"] == target["ball_id"]);
+        let mut ranked: Vec<_> = targets.iter().filter(may_go).map(|target| (target, apart_m(target))).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let back_m = (max_m - 2.0 * MOVE_UP_GAP_M).max((min_m + max_m) / 2.0);
+        let mut refused = Vec::new();
+        for ((target, there), apart_m) in ranked {
+            let (Some(way), from_m) = (normalize(sub(here, *there)), norm(sub(*there, here))) else {
+                continue;
+            };
+            let point = add(*there, scale(way, back_m));
+            let off_m = |(_, place): &&(&Value, Vec3)| norm(sub(*place, point));
+            let nearest = others.iter().filter(|other| off_m(other) <= near_m).min_by(|a, b| off_m(a).total_cmp(&off_m(b)));
+            let stopper = ctx.options.overlay.slug_blocker(system, point, *there, now_ms());
+            let why = match (nearest, ctx.options.check_destination(system, point), stopper) {
+                (Some(other), _, _) => format!("{} stands {:.1} km from where it would shoot from", label(other.0), off_m(&other) / 1000.0),
+                (None, Err(why), _) => format!("{why:#}"),
+                (None, Ok(()), Some(zone)) => format!("\"{}\", which stops slugs, stands in the line from there", zone.name),
+                (None, Ok(()), None) => {
+                    let (id, kind) = (&target["ball_id"], &target["type_name"]);
+                    let why = json!({"target_ball_id": id, "type_name": kind, "from_m": from_m.round(), "apart_m": apart_m.round()});
+                    ctx.options.log_decision("drill_moves_up", why);
+                    return Some((from_m, point));
+                }
+            };
+            refused.push(json!({"target_ball_id": target["ball_id"], "type_name": target["type_name"], "from_m": from_m.round(), "why": why}));
+        }
+        ctx.options.log_decision("drill_cannot_move_up", json!({"targets": refused}));
+        None
+    }
+
+    /// Flies to `point`, from where the drill shoots at a target `from_m` away. The ship stops short where the game
+    /// lists a ship that it did not when the ship set out, but one of the kinds that the drill shoots at, and then the
+    /// drill judges anew where to move up to.
+    pub(super) async fn move_up(
+        &mut self,
+        client: &mut impl GhostClient,
+        from_m: f64,
+        point: Vec3,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        let listed = list_ships(client).await?;
+        let listed = listed["ships"].as_array().into_iter().flatten();
+        let listed = listed.map(|ship| NearbyShipSummary::read(ship).ball_id).collect();
+        ctx.lookout = Some(Lookout { listed, expected: self.allowed_types.to_vec() });
+        let flown = fly_point(client, point, MOVE_UP_GAP_M, ctx).await;
+        ctx.lookout = None;
+        if flown?["multihop"]["stopped_short"] == true {
+            self.tried_moving_up.clear();
+        }
+        self.moved_up_from_m = Some(from_m);
+        self.watch_from = Instant::now();
+        Ok(())
+    }
+
+    /// Loots what the nearest kill left that the drill has not tried to loot, as long as no ship but a friend's
+    /// stands near it: no target within the distance that the drill leaps back from, nor another ship within its
+    /// reach or `abort_other_m`, of those that the game listed at the last look. A kill that a target keeps it from
+    /// it tries again once that target is gone. Whether there was such a kill.
+    pub(super) async fn loot_next(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        let guards = &self.guards;
+        let free = self.guarded.extract_if(.., |(_, guard, _)| !guards.contains(guard)).map(|(kill, ..)| kill);
+        self.unlooted.extend(free);
+        if self.unlooted.is_empty() {
+            return Ok(false);
+        }
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let Some(here) = parse_vec3(&ship["position"]) else {
+            return Ok(false);
+        };
+        let off_m = |kill: &Kill| norm(sub(kill.at, here));
+        let nearest = (0..self.unlooted.len()).min_by(|&a, &b| off_m(&self.unlooted[a]).total_cmp(&off_m(&self.unlooted[b])));
+        let kill = self.unlooted.swap_remove(nearest.unwrap_or(0));
+        let tried = match self.crowd_near(client, here, kill.at).await {
+            Some(crowd) => Err(crowd),
+            None => self.loot_kill(client, &kill, here, ctx).await?.map_err(|why| (why, None)),
+        };
+        match tried {
+            Ok(()) => self.looted += 1,
+            Err((why, guard)) => {
+                let what = json!({"ball_id": kill.ball_id, "type_name": kill.type_name});
+                ctx.options.log_decision("kill_not_looted", json!({"kill": what, "why": why}));
+                match guard {
+                    Some(guard) => {
+                        if !self.guards.contains(&guard) {
+                            self.guards.push(guard.clone());
+                        }
+                        self.guarded.push((kill, guard, why));
+                    }
+                    None => self.left.push((kill, why)),
+                }
+            }
+        }
+        self.watch_from = Instant::now();
+        Ok(true)
+    }
+
+    /// Flies to what `kill` left, loots it and stays until the game has emptied it. Why it does not.
+    pub(super) async fn loot_kill(
+        &self,
+        client: &mut impl GhostClient,
+        kill: &Kill,
+        here: Vec3,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<Result<(), String>> {
+        let to_m = norm(sub(kill.at, here));
+        let lootable = lootable_within(client, to_m + LEFT_WITHIN_M).await?;
+        let mut left: Option<(String, &Value, Vec3)> = None;
+        for (id, object) in matching_loot_targets(&lootable, None) {
+            // The game tells how far away the surface of each is.
+            if object["distance"].as_f64().is_none_or(|m| m < to_m - 2.0 * LEFT_WITHIN_M) {
+                continue;
+            }
+            let Some(at) = place_in_view(client, object, here).await else {
+                continue;
+            };
+            let is_nearest = left.as_ref().is_none_or(|(_, _, best)| norm(sub(at, kill.at)) < norm(sub(*best, kill.at)));
+            if norm(sub(at, kill.at)) <= LEFT_WITHIN_M && is_nearest {
+                left = Some((id, object, at));
+            }
+        }
+        let Some((id, object, at)) = left else {
+            return Ok(Err("nothing lies where it was destroyed".into()));
+        };
+        let way = client.call("get_direction", json!({"ball_id": object["ball_id"]})).await.ok();
+        if let Some(why) = come_into_reach(client, &id, way.and_then(|way| way["distance"].as_f64()).unwrap_or(0.0), ctx).await? {
+            return Ok(Err(why));
+        }
+        let answer = match loot_with_room(client, &id, self.params.room_m3, ctx).await? {
+            Ok(answer) => answer,
+            Err(err) => return Ok(Err(format!("{err:#}"))),
+        };
+        let killed = json!({"ball_id": kill.ball_id, "type_name": kill.type_name});
+        let (kind, group, contents) = (&object["type_name"], &object["group_name"], &answer["contents"]);
+        let looted = json!({"ball_id": id, "type": kind, "group": group, "at": at, "kill": killed, "contents": contents});
+        ctx.options.log_decision("looted", looted);
+        see_emptied(client, None, ctx).await?;
+        Ok(Ok(()))
+    }
+
+    /// Why the drill keeps away from `point`: a target within the distance that it leaps back from, which it also
+    /// returns, or another ship but a friend's within its reach or `abort_other_m`, of those that the game listed at
+    /// the last look.
+    pub(super) async fn crowd_near(&self, client: &mut impl GhostClient, here: Vec3, point: Vec3) -> Option<(String, Option<Value>)> {
+        let to_m = norm(sub(point, here));
+        let close_m = self.params.min_range_m.unwrap_or(0.0);
+        let near_m = self.params.max_range_m.max(self.params.abort_other_m.unwrap_or(0.0));
+        let raiders = self.raiders.iter().map(|ship| (ship, close_m, true));
+        for (ship, keep_m, is_target) in raiders.chain(self.others.iter().map(|ship| (ship, near_m, false))) {
+            // Only a ship this close to the ship can be that close to the point.
+            if keep_m <= 0.0 || !within(ship, to_m + keep_m) {
+                continue;
+            }
+            let label = ship_type_label(ship).unwrap_or("another ship");
+            let Some(at) = place_in_view(client, ship, here).await else {
+                return Some((format!("where {label} stands is not known"), None));
+            };
+            let apart_m = norm(sub(at, point));
+            if apart_m <= keep_m {
+                let guard = is_target.then(|| ship["ball_id"].clone());
+                return Some((format!("{label} stands {:.1} km from it", apart_m / 1000.0), guard));
+            }
+        }
+        None
+    }
+
+    /// Whether the ship flies no faster than the drill may fire at, as after a Leap once it has slowed down, and has
+    /// watched the target for long enough to know its course. Without a target, whether the game has had the time to
+    /// list the ships around since the ship slowed down.
+    pub(super) fn has_looked_enough(&self) -> bool {
+        match &self.target {
+            Some(_) if self.ship_mps > self.params.max_ship_mps => false,
+            Some(_) if self.params.ship.is_some() && !self.ship_at_rest => false,
+            Some(_) => self.track.knows_course() && self.track.tells_turn(),
+            None => self.params.pilot.is_some() || self.slow_since.is_some_and(|since| since.elapsed() >= SHIPS_LISTED),
+        }
+    }
+
+    /// Looks at the ship after a Leap until the game shows it as it moves. For a moment after a Leap ends, the game goes
+    /// on moving the ship as the Leap would have, until the server's word that it ended arrives, and then puts it back,
+    /// so that a look then shows the ship hundreds of m/s too fast. The game shows it as it moves once two looks in a row
+    /// show it slowing down as it coasts, timed by how far it has come between them, as the game's places are of its
+    /// last tick. A ship too slow to time by its way is shown as it moves.
+    pub(super) async fn wait_for_true_state(&self, client: &mut impl GhostClient) {
+        let tau_s = self.track.coast_tau_s.unwrap_or(COAST_TAU_S);
+        let ends = Instant::now() + SETTLES_WITHIN;
+        let mut last: Option<(Vec3, Vec3)> = None;
+        while Instant::now() < ends && self.eyes.breaks_off.borrow().is_none() {
+            let state = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+            let Some(now) = parse_vec3(&state["position"]).zip(parse_vec3(&state["velocity"])) else {
+                return;
+            };
+            let coasts = |was: (Vec3, Vec3)| flown_s(was, now).is_none() || coasted_s(was, now, tau_s).is_some();
+            if flown_s(now, now).is_none() || last.is_some_and(coasts) {
+                return;
+            }
+            if last.is_none_or(|was| flown_s(was, now).is_some_and(|dt| dt > 0.0)) {
+                last = Some(now);
+            }
+            wait_out(client, QUICK).await;
+        }
+    }
+
+    /// Looks where the target is, after taking in what the eyes saw, so that a shot aims by a look of this moment, and in
+    /// the same tick where each player's ship within a slug's reach is. `None` when there is no target, or the look at it
+    /// cannot be read.
+    pub(super) async fn sight(&mut self, client: &mut impl GhostClient) -> Option<Sight> {
+        let ball_id = self.target.as_ref().map(|target| target["ball_id"].clone())?;
+        self.take_in();
+        let players = self.players();
+        let asked = Instant::now();
+        let with_nose = self.ship_mps > 1.0 || self.has_helm;
+        let ([state, way, input], found) = Track::ask_with(client, &ball_id, with_nose, &players).await;
+        self.eyes.friends.borrow_mut().saw_all(&players, asked, state.as_ref(), &found);
+        self.passers.saw_all(&players, asked, state.as_ref(), found);
+        self.saw(&ball_id, asked, state, way, input.as_ref())
+    }
+
+    /// Whether a slug along `ways` keeps clear of where each player's ship will be as it flies past, by their courses, or
+    /// else why the drill ends where it would pass near a stranger's. Where it would pass near a friend's, the drill passes
+    /// over its target first, and where the course of one is not known yet, it waits for the next looks, which tell it
+    /// within a second of the first.
+    pub(super) async fn passes_players(&mut self, client: &mut impl GhostClient, ways: &[SlugWay]) -> Result<bool, String> {
+        match (self.passers.clear_of(ways, &self.others), self.passers.clear_of(ways, &self.friends)) {
+            (Some(false), _) => Err("a player ship is near the line of fire".into()),
+            (_, Some(false)) => {
+                self.pass_over(client).await;
+                Ok(false)
+            }
+            (None, _) | (_, None) => {
+                wait_out(client, EYES_EVERY).await;
+                Ok(false)
+            }
+            (Some(true), Some(true)) => Ok(true),
+        }
+    }
+
+    /// The players' ships, of friends and strangers, within the reach of a slug, at which the drill looks with its target
+    /// so that each slug keeps clear of them.
+    pub(super) fn players(&self) -> Vec<Value> {
+        near_players(&self.others).chain(near_players(&self.friends)).cloned().collect()
+    }
+
+    /// Looks at the target until its course is known and could show a turn, for at most as long as the looks that tell it
+    /// span, as after a Leap that saw no look at it.
+    pub(super) async fn sight_course(&mut self, client: &mut impl GhostClient) -> Option<Sight> {
+        let until = Instant::now() + Duration::from_secs_f64(ghost_world::track::WINDOW_S);
+        loop {
+            let sight = self.sight(client).await;
+            let known = sight.as_ref().is_none_or(|sight| sight.course.is_some() && self.track.tells_turn());
+            if known || Instant::now() >= until {
+                return sight;
+            }
+            wait_out(client, LOOKS_EVERY).await;
+        }
+    }
+
+    /// Takes in the looks of the eyes at the drill's target and at the players' ships, oldest first.
+    pub(super) fn take_in(&mut self) {
+        let mut looks = std::mem::take(&mut *self.eyes.seen.borrow_mut());
+        looks.sort_by_key(|look| look.1);
+        let target = self.target.as_ref().map(|target| target["ball_id"].clone());
+        for (ball_id, asked, state, way) in looks.into_iter().filter(|look| target.as_ref() == Some(&look.0)) {
+            self.saw(&ball_id, asked, Some(state), Some(way), None);
+        }
+        let mut looks = std::mem::take(&mut *self.eyes.players_seen.borrow_mut());
+        looks.sort_by_key(|look| look.1);
+        for (ball_id, asked, state, way) in looks {
+            self.passers.saw(&ball_id, asked, &state, way);
+        }
+    }
+
+    /// Takes in what the game told of the ship's state and the direction to the target `ball_id` for a question asked at
+    /// `asked`, and how far off its course put the target where the looks now tell.
+    pub(super) fn saw(
+        &mut self,
+        ball_id: &Value,
+        asked: Instant,
+        state: Option<Value>,
+        way: Option<Value>,
+        input: Option<&Value>,
+    ) -> Option<Sight> {
+        self.sighted = self.sighted.max(Some(asked));
+        let sight = self.track.saw(ball_id, asked, state, way, input);
+        let checked = std::mem::take(&mut self.track.checks);
+        if let Some(target) = self.target.as_ref().filter(|_| !checked.is_empty()) {
+            let kind = ship_type_label(target).unwrap_or("target").to_owned();
+            self.ahead.entry(kind).or_default().extend(checked);
+        }
+        let sight = sight?;
+        if let Some(seen) = self.track.seen.last().filter(|seen| seen.asked == asked) {
+            self.looks.push(look_record(ball_id, seen, sight.target_velocity()));
+        }
+        self.ship_mps = norm(sight.ship_velocity);
+        if let Some(velocity) = sight.target_velocity() {
+            self.eyes.target_velocity.set(velocity);
+        }
+        if let Some(name) = self.params.ship {
+            let to_target = sub(sight.target, sight.ship);
+            let distance_m = norm(to_target);
+            let line = normalize(to_target).unwrap_or([1.0, 0.0, 0.0]);
+            let rel = sub(sight.ship_velocity, sight.target_velocity().unwrap_or([0.0; 3]));
+            let cross_mps = norm(sub(rel, scale(line, dot(rel, line))));
+            self.ship_flight.record(asked, distance_m, cross_mps);
+            if let Some(course) = sight.course {
+                if norm(course.velocity) >= STILL_MPS {
+                    self.refuse_ship(format!("{REFUSED_SHIP}: ship \"{name}\" is moving"));
+                } else if !self.ship_at_rest {
+                    self.ship_at_rest = true;
+                    self.eyes.steers.set(self.has_helm);
+                }
+            }
+        }
+        Some(sight)
+    }
+
+    /// Logs the looks at the target, and how the ship moved round each target that the helm has left, since the drill
+    /// last did.
+    pub(super) fn log_moved(&mut self, ctx: &ExecContext<'_>) {
+        for record in self.looks.drain(..) {
+            ctx.options.log_decision("drill_look", record);
+        }
+        for record in self.eyes.moved.take() {
+            ctx.options.log_decision("drill_moved", record);
+        }
+    }
+
+    /// Why each gun cannot fire now, by one look at what the ship can do, once the guns that this look shows online
+    /// have joined the drill. An unarmed drill's guns count as ready as they are, so that the drill neither loads them
+    /// nor switches them on.
+    pub(super) async fn held_up(&mut self, client: &mut impl GhostClient) -> Vec<Option<String>> {
+        if self.params.unarmed {
+            return vec![None; self.weapons.len()];
+        }
+        let abilities = client.call("list_abilities", json!({})).await.unwrap_or_default();
+        let is_online = |module: &ResolvedModule| {
+            let mut modules = abilities["modules"].as_array().into_iter().flatten();
+            modules.any(|listed| listed["module_id"] == module.module_id && listed["online"] == true)
+        };
+        let (joined, idle): (Vec<_>, Vec<_>) = std::mem::take(&mut self.idle).into_iter().partition(is_online);
+        self.idle = idle;
+        self.weapons.extend(joined.into_iter().map(Weapon::new));
+        self.weapons.iter().map(|weapon| why_held_up(&abilities, &weapon.module.module_id)).collect()
+    }
+
+    /// Leaps away from a target that is closer than the mission wants. Whether the ship did.
+    pub(super) async fn back_off(
+        &mut self,
+        client: &mut impl GhostClient,
+        sight: &Sight,
+        ctx: &mut ExecContext<'_>,
+    ) -> bool {
+        let pulse = self.params.min_range_m.filter(|_| self.leaps).and_then(|min_m| {
+            let max_m = self.params.max_range_m.max(min_m + 2_000.0);
+            let (ship, ship_velocity, target, velocity) = (sight.ship, sight.ship_velocity, sight.target, sight.target_velocity());
+            let tau_s = self.track.coast_tau_s.unwrap_or(COAST_TAU_S);
+            plan_leap_pulse(ship, ship_velocity, target, velocity.unwrap_or_default(), min_m, max_m, tau_s)
+        });
+        let Some(pulse) = pulse else {
+            return false;
+        };
+        self.leap_to(client, add(sight.ship, scale(pulse.heading, pulse.predicted_gain_m + 2_000.0)), ctx).await
+    }
+
+    /// Leaps away when NPC ships that could hit the ship, by the danger estimate, stand closer than the drill leaps
+    /// back from, other than the target, from which it backs off. It goes to the best place a Leap of up to the drill's
+    /// reach away in 26 directions, by [`Worth`], when that is better than staying. It judges this once for each set of
+    /// raiders that close, and again when one comes or goes. When the Leap does not engage, for heat or capacitor, the
+    /// drill breaks off, so that the ship casts away. Whether the ship leapt.
+    pub(super) async fn leap_out(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+        let (Some(min_m), Some(snap)) = (self.params.min_range_m, self.snapshot.as_ref()) else {
+            return Ok(false);
+        };
+        let limits = &ctx.options.limits;
+        let npcs: Vec<&Value> = self.raiders.iter().chain(&self.others).filter(|ship| ship["npc"] == true).collect();
+        let target = self.target.as_ref().map(|target| target["ball_id"].clone());
+        let close = npcs.iter().filter(|ship| within(ship, min_m) && target.as_ref() != Some(&ship["ball_id"]));
+        let close = snap.raid_by(close.map(|ship| NearbyShipSummary::read(ship)), limits).raiders;
+        let mut ids: Vec<String> = close.iter().map(|raider| raider.ball_id.clone()).collect();
+        ids.sort();
+        if ids.is_empty() || ids == self.judged_close {
+            self.judged_close = ids;
+            return Ok(false);
+        }
+        let Ok(state) = client.call("get_ship_state", json!({})).await else {
+            return Ok(false);
+        };
+        let Some(here) = parse_vec3(&state["position"]) else {
+            return Ok(false);
+        };
+        let (system, max_m) = (state["solar_system_id"].as_u64().unwrap_or(0), self.params.max_range_m);
+        // Only these could hurt the ship where a Leap takes it, and the target has to stay in reach.
+        let could_hurt = |ship: &NearbyShipSummary| {
+            let nearest = NearbyShipSummary { distance_m: (ship.distance_m - max_m).max(0.0), ..ship.clone() };
+            target.as_ref().is_some_and(|id| ship.ball_id == *id) || !snap.raid_by([nearest].into_iter(), limits).raiders.is_empty()
+        };
+        let mut places = Vec::new();
+        for ship in npcs.iter().map(|ship| (*ship, NearbyShipSummary::read(ship))).filter(|(_, read)| could_hurt(read)) {
+            places.extend(place_in_view(client, ship.0, here).await.map(|at| (ship.1, at)));
+        }
+        let target = places.iter().find(|(ship, _)| target.as_ref().is_some_and(|id| ship.ball_id == *id));
+        let target = target.map(|(_, at)| *at);
+        let raid_by = |raiders: Vec<NearbyShipSummary>| snap.raid_by(raiders.into_iter(), limits);
+        let worth = |point| Worth::at(point, &places, target, (min_m, max_m), &raid_by);
+        let steps = [-1.0, 0.0, 1.0];
+        let ways = steps.into_iter().flat_map(|x| steps.into_iter().flat_map(move |y| steps.map(move |z| [x, y, z])));
+        let points = ways.filter_map(normalize).flat_map(|way| LEAP_OUT_SHARES.map(|share| add(here, scale(way, share * max_m))));
+        let points = points.filter(|point| ctx.options.check_destination(system, *point).is_ok());
+        let stay = worth(here);
+        let mut best = (here, stay);
+        for point in points {
+            let there = worth(point);
+            if there < best.1 {
+                best = (point, there);
+            }
+        }
+        self.judged_close = ids;
+        let near: Vec<_> = close.iter().map(|raider| json!({"type_name": raider.type_name, "distance_m": raider.distance_m.round()})).collect();
+        let damage = |of: f64| (of * 10.0).round() / 10.0;
+        if best.0 == here {
+            ctx.options.log_decision("drill_stays", json!({"close": near, "damage_here": damage(stay.damage)}));
+            return Ok(false);
+        }
+        let (leap_m, there_hp) = (norm(sub(best.0, here)).round(), damage(best.1.damage));
+        let why = json!({"close": near, "leap_m": leap_m, "damage_here": damage(stay.damage), "damage_there": there_hp});
+        ctx.options.log_decision("drill_leaps_out", why);
+        if self.leap_to(client, best.0, ctx).await {
+            return Ok(true);
+        }
+        let listed = close.iter().map(|raider| format!("{} {:.1} km", raider.label(), raider.distance_m / 1000.0));
+        let why = format!("{} within {:.0} km, and the Leap away did not engage", listed.collect::<Vec<_>>().join(", "), min_m / 1000.0);
+        Err(break_off(client, "aborted during kite_drill", &[why]).await)
+    }
+
+    /// Leaps to `point`. Whether the Leap engaged, which it has to for the drill to back off again.
+    pub(super) async fn leap_to(&mut self, client: &mut impl GhostClient, point: Vec3, ctx: &mut ExecContext<'_>) -> bool {
+        self.leaps = false;
+        if let Ok(leap) = resolve_ability(client, "Leap").await
+            && let Some(module) = leap.module_id
+        {
+            let [x, y, z] = point;
+            let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
+            let _ = order_flight(client, flight).await;
+            let mut leg = LeapLeg::toward(client, module, point, 500.0, ctx.options).await;
+            self.leaps = leg.fly(client, true).await;
+            self.leap_pulses += usize::from(self.leaps);
+        }
+        self.leaps
+    }
+
+    /// Leaps across the line to the target before a slug, to the other side than the last time, so that the ship stays
+    /// where it is: square to the line from halfway between here and where the last Leap across began, so that the two
+    /// go opposite ways. A ship let go after `t` s comes to rest `leap_mps * t` beyond where it would have without the
+    /// Leap, and the Leap goes as far beyond that as the model has the ship let go at `cross_mps`, times what the speed
+    /// across at the look after the last one called for. That look is the one by which the guns fire, and is `None`
+    /// where there was none. `Err` says why the drill ends, when the ship cannot leap across.
+    pub(super) async fn cross(
+        &mut self,
+        client: &mut impl GhostClient,
+        sight: &Sight,
+        cross_mps: f64,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<Option<Sight>, String> {
+        let from = self.crossed.map_or(sight.ship, |(_, began)| scale(add(sight.ship, began), 0.5));
+        let line = normalize(sub(sight.target, from)).unwrap_or([1.0, 0.0, 0.0]);
+        let square = |way: Vec3| normalize(sub(way, scale(line, dot(way, line))));
+        let way = self.crossed.and_then(|(way, _)| square(scale(way, -1.0))).or_else(|| perpendicular(line));
+        let module = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
+        let (Some(way), Some(module)) = (way, module) else {
+            return Err("the ship has no Leap to cross the line with".into());
+        };
+        let ship = self.snapshot.as_ref().and_then(|snap| snap.ship_ball_id.clone());
+        let leap_mps = leap_speed_mps(client, ship.as_deref()).await;
+        if leap_mps <= cross_mps {
+            return Err(format!("the ship leaps at {leap_mps:.0} m/s, too slow to cross the line at {cross_mps:.0} m/s"));
+        }
+        let tau_s = coast_tau_s(client).await;
+        self.track.coast_tau_s = Some(tau_s);
+        let beyond_m = self.cross_gain * leap_mps * tau_s * (leap_mps / (leap_mps - cross_mps)).ln();
+        let rests = add(sight.ship, scale(sight.ship_velocity, tau_s));
+        let system = self.snapshot.as_ref().map_or(0, |snap| snap.solar_system_id);
+        let to = |way: Vec3| (way, add(rests, scale(way, beyond_m)));
+        let allowed = [to(way), to(scale(way, -1.0))].into_iter().find(|(_, point)| ctx.options.check_destination(system, *point).is_ok());
+        let Some((way, point)) = allowed else {
+            return Err("no place across the line to the target is allowed".into());
+        };
+        let [x, y, z] = point;
+        let _ = order_flight(client, json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false})).await;
+        let mut leg = LeapLeg::into(client, module, point, leap_mps, ctx.options).await;
+        if !leg.fly(client, true).await {
+            return Err("the Leap across the line to the target did not engage".into());
+        }
+        (self.leap_pulses, self.crossed) = (self.leap_pulses + 1, Some((way, sight.ship)));
+        self.wait_for_true_state(client).await;
+        let after = self.sight_course(client).await;
+        let across_mps = after.as_ref().map_or(0.0, |after| dot(after.ship_velocity, way));
+        if across_mps > 0.0 {
+            self.cross_gain = (self.cross_gain * cross_mps / across_mps).clamp(0.5, 2.0);
+        }
+        Ok(after)
+    }
+
+    /// Re-verifies right before an order to fire that a `pilot` target is still in the newest raw `list_ships`, still
+    /// flown by `pilot_id`, and (when armed) still not on `never_attack` or a friend/tribe member. Holds fire without
+    /// ending the drill on a transient `list_ships` failure, a missing target, or a missing `pilot_id`.
+    pub(super) async fn verify_pilot_before_fire(
+        &mut self,
+        client: &mut impl GhostClient,
+        pilot_id: u64,
+        target: &Value,
+        ctx: &ExecContext<'_>,
+    ) -> PilotCheck {
+        let target_id = ball_id_text(&target["ball_id"]).unwrap_or_default();
+        let Ok(ships) = client.call("list_ships", json!({})).await else {
+            return PilotCheck::Hold;
+        };
+        let entries = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some(other) = entries.iter().find(|ship| {
+            is_pilot_id(ship, pilot_id) && ball_id_text(&ship["ball_id"]).as_deref() != Some(target_id.as_str())
+        }) {
+            let other_id = ball_id_text(&other["ball_id"]).unwrap_or_default();
+            if !other_id.is_empty() {
+                self.pilot_ship = Some(other_id.clone());
+            }
+            return PilotCheck::End(format!("pilot {pilot_id} changed ship from {target_id} to {other_id}"));
+        }
+        let Some(ship) = entries.iter().find(|ship| ball_id_text(&ship["ball_id"]).as_deref() == Some(target_id.as_str())) else {
+            return PilotCheck::Hold;
+        };
+        let other_pilot = character_id(&ship["pilot_id"]).is_some_and(|id| id != pilot_id);
+        if other_pilot || ship["npc"] == true {
+            return PilotCheck::End(format!("ship {target_id} is no longer flown by pilot {pilot_id}"));
+        }
+        if !is_pilot_id(ship, pilot_id) {
+            return PilotCheck::Hold;
+        }
+        if !self.params.unarmed {
+            let Some(never_attack) = &ctx.options.overlay.never_attack else {
+                return PilotCheck::End("kite_drill with pilot refused: never_attack is not set in overlay.toml".into());
+            };
+            if never_attack.contains(&pilot_id) {
+                return PilotCheck::End(format!("kite_drill with pilot refused: pilot {pilot_id} is on never_attack"));
+            }
+            if let Some(why) = wrong_pilot(client, ship, pilot_id, false, &ctx.options.limits) {
+                return PilotCheck::End(why);
+            }
+        }
+        PilotCheck::Ok
+    }
+
+    /// Fires one ready gun (used by a spar, which fires one slug per consent). `Ok(None)` when none fired, or `Err`
+    /// when a stranger enters the line of fire on the fresh sight.
+    pub(super) async fn fire(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) -> Result<Option<Shot>, String> {
+        let mut fired = Vec::new();
+        self.fire_volley(client, &mut fired, ctx).await?;
+        Ok(fired.pop())
+    }
+
+    /// Fires every gun that is ready right now in one salvo (keeping `eyes.fires` held and sharing the pre-fire
+    /// `list_abilities`, pilot verification, and `list_game_messages` checks across the salvo), refreshing `sight` and
+    /// player clearance right before each gun fires. Stops after one gun when firing one-by-one (spar, doubted line,
+    /// `cross_mps`, or `follow_lead`) or once the target is already doomed or capacitor/shot limits are reached.
+    /// Returns `Err` when a stranger enters the line of fire on a fresh sight.
+    pub(super) async fn fire_volley(
+        &mut self,
+        client: &mut impl GhostClient,
+        pending: &mut Vec<Shot>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize, String> {
+        let Some(target) = self.target.clone() else {
+            return Ok(0);
+        };
+        let held_up = self.held_up(client).await;
+        let ready: Vec<usize> =
+            (0..held_up.len()).filter(|&gun| held_up[gun].is_none() && self.weapons[gun].cycle.is_none()).collect();
+        drop(held_up);
+        if ready.is_empty()
+            || self.shots + self.on_way.len() >= self.params.max_shots.max(1)
+            || self.capacitor_mj < SHOT_MIN_CAP_MJ
+        {
+            return Ok(0);
+        }
+        if let Some(pilot_id) = self.params.pilot {
+            match self.verify_pilot_before_fire(client, pilot_id, &target, ctx).await {
+                PilotCheck::Ok => {}
+                PilotCheck::Hold => return Ok(0),
+                PilotCheck::End(why) => {
+                    self.pilot_ended = Some(why);
+                    return Ok(0);
+                }
+            }
+        }
+        let clear_of: Vec<Value> = self.others.iter().chain(&self.friends).cloned().collect();
+        // What the game tells from here on is of this salvo or a later one.
+        let after = if self.params.ship.is_some() {
+            None
+        } else {
+            messages(client).await.map(|told| told.last().and_then(|m| m["time"].as_f64()).unwrap_or(0.0))
+        };
+        let one_by_one = self.params.spar.is_some()
+            || self.params.cross_mps.is_some()
+            || self.doubted.as_ref() == Some(&target["ball_id"]);
+        let mut count_fired = 0;
+        for gun in ready {
+            if self.shots + self.on_way.len() >= self.params.max_shots.max(1)
+                || self.capacitor_mj < SHOT_MIN_CAP_MJ
+                || self.eyes.breaks_off.borrow().is_some()
+                || (count_fired > 0 && self.is_doomed(&target))
+            {
+                break;
+            }
+            let weapon = &mut self.weapons[gun];
+            if !self.params.unarmed && weapon.slugs.is_none() {
+                weapon.slugs = charges(client, &weapon.module.module_id).await.map(|charges| count(&charges));
+            }
+            // Each slug aims by a look of this moment, and its way keeps clear of where players' ships will be.
+            let Some(sight) = self.sight(client).await else {
+                break;
+            };
+            if self.params.ship.is_none() {
+                let Some(ways) = self.ways(&sight) else {
+                    break;
+                };
+                match (self.passers.clear_of(&ways, &self.others), self.passers.clear_of(&ways, &self.friends)) {
+                    (Some(true), Some(true)) => {}
+                    (Some(false), _) => return Err("a player ship is near the line of fire".into()),
+                    (_, Some(false)) => {
+                        self.pass_over(client).await;
+                        break;
+                    }
+                    (None, _) | (_, None) => break,
+                }
+            }
+            let Some(shot) = self.fire_gun(client, gun, &target, sight, after, &clear_of).await else {
+                break;
+            };
+            let unarmed = self.params.unarmed;
+            let followed = shot.follow_lead;
+            let weapon = &mut self.weapons[gun];
+            weapon.cycle = Some((shot.at, false));
+            // Its next shot counts from one slug fewer, also where the drill has not counted them since.
+            weapon.slugs = weapon.slugs.map(|slugs| if unarmed { slugs } else { slugs - 1.0 });
+            self.slugs_fired += 1;
+            self.first_shot_ms.get_or_insert(shot.at_ms);
+            pending.push(shot);
+            self.on_way = on_way(pending);
+            count_fired += 1;
+            if one_by_one || followed {
+                break;
+            }
+        }
+        Ok(count_fired)
+    }
+
+    /// Whether the gun of the next slug turns its aim along the target's lead until the slug has left: as the mission
+    /// says, or the other way for every second slug where it alternates.
+    pub(super) fn follows_lead(&self) -> bool {
+        self.params.follow_lead != (self.params.alternate_follow_lead && self.slugs_fired % 2 == 1)
+    }
+
+    /// How long after its order to fire the drill takes it that the next slug leaves, which it aims by: as the mission
+    /// says, or the other time for the third and fourth of every four slugs where it alternates, so that each time sees
+    /// the ship leap across the line to both sides.
+    pub(super) fn launch_s(&self) -> f64 {
+        let other = self.params.alternate_launch_s.filter(|_| (self.slugs_fired / 2) % 2 == 1);
+        other.unwrap_or(self.params.launch_s)
+    }
+
+    /// The ways that a slug fired now by `sight`, with the aim of the next slug, could take: from where the ship is when
+    /// it leaves by the time that the slug aims by, and by the other where the drill alternates, as only one of them is
+    /// right. `None` when the target is too fast to hit.
+    pub(super) fn ways(&self, sight: &Sight) -> Option<Vec<SlugWay>> {
+        let speed_mps = self.params.slug_speed_mps;
+        let to = aim_after(sight, speed_mps, self.launch_s())?.to;
+        let times = [Some(self.params.launch_s), self.params.alternate_launch_s].into_iter().flatten();
+        Some(times.map(|leaves_s| way_after(sight, to, speed_mps, leaves_s)).collect())
+    }
+
+    /// Fires the gun `gun` at `target` by `sight`, and turns its aim where the mission says so. `None` when the game
+    /// refuses that.
+    pub(super) async fn fire_gun(
+        &mut self,
+        client: &mut impl GhostClient,
+        gun: usize,
+        target: &Value,
+        sight: Sight,
+        after: Option<f64>,
+        clear_of: &[Value],
+    ) -> Option<Shot> {
+        let (module_id, slugs, launch_s) = (self.weapons[gun].module.module_id.clone(), self.weapons[gun].slugs, self.launch_s());
+        let Aim { to: aim, lead_s: flight_s, .. } = aim_after(&sight, self.params.slug_speed_mps, launch_s)?;
+        let look_age_s = sight.at.elapsed().as_secs_f64();
+        let [x, y, z] = aim;
+        let order = json!({"module_id": module_id, "x": x, "y": y, "z": z});
+        if self.eyes.breaks_off.borrow().is_some() {
+            return None;
+        }
+        if !self.params.unarmed {
+            if let Err(err) = client.call("fire_weapon", order).await {
+                self.misfires.push(err.to_string());
+                return None;
+            }
+            self.capacitor_mj -= SLUG_MJ;
+        }
+        let (at, at_ms, turns) = (Instant::now(), now_ms(), self.follows_lead());
+        let until = at + Duration::from_secs_f64(launch_s) + LEAVES_WITHIN;
+        self.eyes.slug_leaves.set(Some(self.eyes.slug_leaves.get().map_or(until, |prev| prev.max(until))));
+        let (mut aim, mut flight_s, mut follows) = (aim, flight_s, None);
+        if turns && !self.params.unarmed {
+            let fired = Fired { module_id: &module_id, at, aim, slug_speed_mps: self.params.slug_speed_mps, launch_s };
+            // On the heap, so that the drill's other ways to fire leave room on the stack for the loop around it.
+            let followed = on_heap(|| {
+                follow_lead(
+                    client,
+                    &fired,
+                    &mut self.track,
+                    &mut self.passers,
+                    &target["ball_id"],
+                    clear_of,
+                    &self.eyes.breaks_off,
+                )
+            })
+            .await;
+            (aim, flight_s, follows) = (followed.aim, followed.lead_s.unwrap_or(flight_s), Some(followed.record));
+        }
+        let (target, told, ready_s, outcome, slug, leaps) = (target.clone(), None, None, None, None, self.leap_pulses);
+        Some(Shot {
+            at, at_ms, target, sight, aim, flight_s, seen: None, after, slugs, told, ready_s, outcome, slug, follow_lead: turns,
+            follows, gun, leaps, launch_s, look_age_s, mixed_with: Vec::new(),
+        })
+    }
+
+    /// Whether the drill has fired all its shots, or destroyed as many targets as it may.
+    pub(super) fn is_done(&self) -> bool {
+        let has_all_hits = self.params.spar.as_ref().is_some_and(|spar| self.hits >= spar.max_hits);
+        self.shots >= self.params.max_shots.max(1) || self.has_enough_kills() || has_all_hits
+    }
+
+    /// Whether the drill has destroyed as many targets as it may, or all that it wants of each kind.
+    pub(super) fn has_enough_kills(&self) -> bool {
+        // The targets that keep it from its kills are wanted as well.
+        let has_all_wanted = !self.still_wanted.is_empty() && self.still_wanted.values().all(|left| *left == 0);
+        (has_all_wanted && self.guards.is_empty()) || self.params.max_kills.is_some_and(|most| self.kills >= most)
+    }
+
+    /// Whether the drill shoots at `ship`, of a kind that it may shoot at: the target that the mission names if it
+    /// does, and of a kind of which kills are still wanted.
+    pub(super) fn is_wanted(&self, ship: &Value) -> bool {
+        if let Some(pilot_id) = self.params.pilot {
+            return is_pilot_id(ship, pilot_id)
+                && self.pilot_ship.as_deref().is_none_or(|id| ball_id_text(&ship["ball_id"]).as_deref() == Some(id));
+        }
+        let named = self.params.target_ball_id.is_none_or(|id| ship["ball_id"].as_str() == Some(id));
+        let is_guard = self.guards.contains(&ship["ball_id"]);
+        named && (is_guard || ship_type_label(ship).is_some_and(|kind| self.wants_kind(kind)))
+    }
+
+    /// Counts `target` among the drill's kills, with where its wreck should be, `at`.
+    pub(super) fn count_kill(&mut self, target: &Value, at: Vec3) {
+        let ball_id = &target["ball_id"];
+        let kind = ship_type_label(target).unwrap_or_default();
+        let dealt: f64 = self.bursts.iter().filter(|burst| burst.ball_id == *ball_id).flat_map(|burst| &burst.damage).sum();
+        let most = self.destroyed_by.entry(kind.to_owned()).or_default();
+        *most = most.max(dealt);
+        if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
+            *left.1 = left.1.saturating_sub(1);
+        }
+        // The drill goes on to the next target, wherever that is. Its last look may still list this one, which the game no
+        // longer knows, and that would keep the drill from its own wreck.
+        self.tried_moving_up.clear();
+        self.guards.retain(|guard| guard != ball_id);
+        self.raiders.retain(|ship| ship["ball_id"] != *ball_id);
+        self.kills += 1;
+        self.killed.push(ball_id.clone());
+        if self.params.loot_kills {
+            let (ball_id, type_name) = (ball_id.clone(), target["type_name"].clone());
+            self.unlooted.push(Kill { ball_id, type_name, at });
+        }
+    }
+
+    /// Counts among the kills each target that the drill's slugs hit and that the game stopped listing while it was in
+    /// reach. The game lists a ship that a slug destroyed for a while longer, so the drill may have judged that slug before
+    /// it knew. The last slug that hit the target takes the kill: its `drill_shot` says so where the drill has not logged
+    /// it yet, and a `drill_kill` record names its `fired_ms` otherwise.
+    pub(super) fn credit_late_kills(&mut self, pending: &mut [Shot], ctx: &ExecContext<'_>) {
+        let mut undecided = Vec::new();
+        for target in std::mem::take(&mut self.dropped) {
+            let ball_id = &target["ball_id"];
+            // A slug of which the drill does not know yet what it did may be the one that destroyed it.
+            if pending.iter().any(|shot| shot.outcome.is_none() && shot.target["ball_id"] == *ball_id) {
+                undecided.push(target);
+                continue;
+            }
+            let Some(&(_, fired_ms, at)) = self.last_hits.iter().find(|(id, ..)| id == ball_id) else {
+                continue;
+            };
+            if self.killed.contains(ball_id) {
+                continue;
+            }
+            let shot = pending.iter_mut().find(|shot| shot.at_ms == fired_ms && shot.target["ball_id"] == *ball_id);
+            match shot.and_then(|shot| shot.outcome.as_mut()) {
+                Some(record) => record["kill"] = json!(true),
+                None => {
+                    let record = json!({"target_ball_id": ball_id, "target_type": ship_type_label(&target), "fired_ms": fired_ms});
+                    ctx.options.log_decision("drill_kill", record);
+                }
+            }
+            self.count_kill(&target, at);
+        }
+        self.dropped = undecided;
+    }
+
+    /// Whether the slugs on their way to `ship` should destroy it, by the most damage that destroyed one of its kind and
+    /// what the hits on its kind did on average, as the drill saw both. A target that took more than that already is
+    /// tougher than those, and only what is known of it counts.
+    pub(super) fn is_doomed(&self, ship: &Value) -> bool {
+        let ball_id = &ship["ball_id"];
+        let on_way = self.on_way.iter().filter(|id| *id == ball_id).count();
+        let Some(kind) = ship_type_label(ship).filter(|_| on_way > 0) else {
+            return false;
+        };
+        let Some(destroys) = self.destroyed_by.get(kind) else {
+            return false;
+        };
+        let hits = |of: &dyn Fn(&Burst) -> bool| -> Vec<f64> {
+            self.bursts.iter().filter(|burst| of(burst)).flat_map(|burst| burst.damage.iter().copied()).collect()
+        };
+        let on_kind = hits(&|burst| burst.kind.as_deref() == Some(kind));
+        let dealt: f64 = hits(&|burst| burst.ball_id == *ball_id).iter().sum();
+        let per_hit = on_kind.iter().sum::<f64>() / on_kind.len().max(1) as f64;
+        dealt < *destroys && dealt + on_way as f64 * per_hit >= *destroys
+    }
+
+    /// Whether the drill still wants to destroy `ship` once the `doomed` targets are destroyed, which it then counts
+    /// among its kills. A target that keeps it from a kill is wanted as well.
+    pub(super) fn still_wants(&self, ship: &Value, doomed: &[Value]) -> bool {
+        if self.guards.contains(&ship["ball_id"]) {
+            return true;
+        }
+        let kind = ship_type_label(ship).unwrap_or_default();
+        let of_kind = doomed.iter().filter(|other| ship_type_label(other).is_some_and(|other| other.eq_ignore_ascii_case(kind)));
+        let left = self.still_wanted.iter().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)).map(|(_, left)| *left as usize);
+        let kills = self.kills as usize + doomed.len();
+        let has_room = self.params.max_kills.is_none_or(|most| kills < most as usize);
+        has_room && left.is_none_or(|left| left > of_kind.count())
+    }
+
+    /// Whether kills of `kind` are still wanted, which they all are when the mission does not count them.
+    pub(super) fn wants_kind(&self, kind: &str) -> bool {
+        let is_wanted = |(wanted, left): (&String, &u32)| *left > 0 && wanted.eq_ignore_ascii_case(kind);
+        self.still_wanted.is_empty() || self.still_wanted.iter().any(is_wanted)
+    }
+
+    /// Counts what `shot` did and keeps its record in it. False when no slug left the weapon. A target that was
+    /// hit and is gone while the ship `stayed` is destroyed, and a slug still on its way is neither a hit nor a
+    /// miss.
+    pub(super) async fn judge(&mut self, client: &mut impl GhostClient, shot: &mut Shot, stayed: bool) -> bool {
+        let told = match &shot.told {
+            Some(told) => Some(told.clone()),
+            None => told_after(client, shot.after, &mut self.claimed).await,
+        };
+        // A drill can end while its slug is on its way, and then what the slug did is not known.
+        let known = told.is_some() || shot.is_due();
+        let weapon = &mut self.weapons[shot.gun];
+        let left = if self.params.unarmed {
+            None
+        } else {
+            charges(client, &weapon.module.module_id).await.map(|charges| count(&charges))
+        };
+        // The slugs that a gun loads may show nowhere until they are in. A count from then would make its next shot
+        // look as if no slug left.
+        weapon.slugs = left.filter(|_| !weapon.loading);
+        if !self.params.unarmed && told.is_none() && shot.slugs.zip(left).is_some_and(|(before, left)| left >= before) {
+            self.misfires.push("no slug left it".into());
+            return false;
+        }
+        self.misfires.clear();
+        let told = told.unwrap_or_default();
+        let (hit, damage) = (told["hit"] == true, told["damage"].as_f64().unwrap_or(0.0));
+        let ball_id = &shot.target["ball_id"];
+        let need_gone = !self.params.unarmed && stayed && hit && told["kill"] != true && !self.killed.contains(ball_id);
+        let gone = if need_gone {
+            let ships = client.call("list_ships", json!({})).await.unwrap_or_default();
+            ships["ships"].as_array().is_some_and(|s| s.iter().all(|s| s["ball_id"] != *ball_id))
+        } else {
+            false
+        };
+        // Two slugs that both hit a target that the second destroys may both be judged once it is gone, and the first
+        // takes the kill.
+        let kill = !self.params.unarmed && !self.killed.contains(ball_id) && (told["kill"] == true || (stayed && hit && gone));
+        self.shots += 1;
+        self.hits += usize::from(hit);
+        self.misses += usize::from(known && !hit);
+        self.damage += damage;
+        self.hardest = self.hardest.max(damage);
+        if self.bursts.last().is_none_or(|burst| burst.ball_id != *ball_id || burst.leaps != shot.leaps) {
+            let (ball_id, kind, from_ms) = (ball_id.clone(), ship_type_label(&shot.target).map(str::to_owned), shot.at_ms);
+            self.bursts.push(Burst { ball_id, kind, leaps: shot.leaps, from_ms, to_ms: from_ms, shots: 0, damage: Vec::new() });
+        }
+        if let Some(burst) = self.bursts.last_mut() {
+            (burst.shots, burst.to_ms) = (burst.shots + 1, burst.to_ms.max(shot.at_ms));
+            burst.damage.extend(hit.then_some(damage));
+        }
+        let Sight { at: looked, ship, ship_velocity, target, course, ref bearing, .. } = shot.sight;
+        // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
+        let meets_s = (shot.at - looked).as_secs_f64() + shot.flight_s;
+        let meets_at = course.map_or(target, |course| course.place_after(meets_s));
+        if hit {
+            self.first_hit_ms = Some(self.first_hit_ms.map_or(shot.at_ms, |first| first.min(shot.at_ms)));
+            self.last_hits.retain(|(id, ..)| id != ball_id);
+            self.last_hits.push((ball_id.clone(), shot.at_ms, meets_at));
+        }
+        let target_velocity = course.map(|course| course.velocity);
+        // Where the target was when the slug got there, as the drill saw it, and how far that was from the slug's way.
+        let seen = shot.seen.or_else(|| self.track.place_at(ball_id, shot.arrives()));
+        let (muzzle, slug_velocity) = shot.slug_way(self.params.slug_speed_mps);
+        let line = normalize(slug_velocity);
+        let across = |way: Vec3| line.map_or(norm(way), |line| norm(sub(way, scale(line, dot(way, line)))));
+        let miss_m = seen.map(|at| across(sub(at, muzzle)));
+        if hit {
+            (self.unmet, self.rounds, self.round_way) = (None, 0, None);
+            self.doubted.take_if(|doubted| doubted == ball_id);
+        } else if known && !self.params.unarmed && miss_m.is_some_and(|miss_m| miss_m <= MET_M) {
+            let unmet = self.unmet.take().filter(|(id, _)| id == ball_id).map_or(1, |(_, unmet)| unmet + 1);
+            self.unmet = Some((ball_id.clone(), unmet));
+        }
+        if kill {
+            self.count_kill(&shot.target, meets_at);
+        }
+        shot.outcome = Some(json!({
+            "shot": self.shots,
+            "fired_ms": shot.at_ms,
+            "weapon": self.weapons[shot.gun].module.type_name,
+            "module_id": self.weapons[shot.gun].module.module_id,
+            "target_ball_id": ball_id,
+            "target_type": ship_type_label(&shot.target),
+            "range_m": norm(sub(target, ship)),
+            "target_mps": target_velocity.map(norm),
+            "turn_deg_s": course.map(|course| norm(course.turns).to_degrees()),
+            "ship_mps": norm(ship_velocity),
+            "ahead_right_up": bearing,
+            "aim": shot.aim,
+            "meets_at": meets_at,
+            "lead_s": shot.flight_s,
+            "launch_s": shot.launch_s,
+            "look_age_s": shot.look_age_s,
+            "crossing_mps": target_velocity.map(across),
+            "swerve_m": seen.map(|at| norm(sub(at, meets_at))),
+            "miss_m": miss_m,
+            "hit": known.then_some(hit),
+            "damage": known.then_some(damage),
+            "text": told["text"],
+            "kill": known.then_some(kill),
+            "mixed_with": (!shot.mixed_with.is_empty()).then(|| shot.mixed_with.clone()),
+            "slugs_left": left,
+            "follow_lead": shot.follow_lead,
+            "follows": shot.follows,
+            "unarmed": self.params.unarmed.then_some(true),
+        }));
+        if let (Some(slug), Some(record)) = (shot.slug, shot.outcome.as_mut()) {
+            record["slug"] = json!(slug);
+        }
+        true
+    }
+}
+
+impl Shot {
+    /// Looks at what the shot did and whether its gun is `ready` again. Whether the first is known. A message of a hit
+    /// that it takes counts among those `claimed`.
+    pub(super) async fn follow(&mut self, client: &mut impl GhostClient, claimed: &mut Vec<f64>) -> bool {
+        let since_s = self.at.elapsed().as_secs_f64();
+        if self.outcome.is_some() {
+            return true;
+        }
+        if self.told.is_none() && since_s >= self.flight_s {
+            self.told = told_after(client, self.after, claimed).await;
+        }
+        self.told.is_some() || self.is_due()
+    }
+
+    /// Where its slug left the gun, by the drill's lead for a ship that coasts from its look on, and the slug's velocity,
+    /// with the ship's on top of its own. A ship that crosses the line at speed carries a slug kilometres beside the
+    /// line of its aim.
+    pub(super) fn slug_way(&self, slug_speed_mps: f64) -> (Vec3, Vec3) {
+        let leaves_s = (self.at - self.sight.at).as_secs_f64() + self.launch_s;
+        let (muzzle, velocity) = coasted(&self.sight, leaves_s);
+        (muzzle, add(scale(self.aim, slug_speed_mps), velocity))
+    }
+
+    /// When the slug is at the target.
+    pub(super) fn arrives(&self) -> Instant {
+        self.at + Duration::from_secs_f64(self.flight_s)
+    }
+
+    /// Whether a message of a hit could be of this slug as well as of `other`: both go to one target and get there
+    /// within the time that the game takes to tell.
+    pub(super) fn is_mixed_with(&self, other: &Shot) -> bool {
+        let apart = self.arrives().max(other.arrives()) - self.arrives().min(other.arrives());
+        self.target["ball_id"] == other.target["ball_id"] && apart.as_secs_f64() < TOLD_WITHIN_S
+    }
+
+    /// Whether the game would have told by now what the slug did.
+    pub(super) fn is_due(&self) -> bool {
+        self.at.elapsed().as_secs_f64() >= self.flight_s + TOLD_WITHIN_S
+    }
+
+    /// Logs the `drill_shot` record, with the time until the weapon could fire again, which is null when the
+    /// drill ended before it could.
+    pub(super) fn log(self, log: Option<&LogSink>) {
+        if let (Some(mut record), Some(sink)) = (self.outcome, log) {
+            record["ready_s"] = json!(self.ready_s);
+            sink.write("decision", "drill_shot", record);
+        }
+    }
+}
+/// The ids of the missions on the daemon's stack, when there is one.
+pub(super) fn stacked_ids(options: &RunOptions) -> Vec<String> {
+    let stack = options.stack_file.as_deref().and_then(|path| load_stack_file(path).ok());
+    stack.map(|stack| stack.missions.into_iter().map(|entry| entry.id).collect()).unwrap_or_default()
+}
+/// The targets of the slugs of `pending` that are on their way, one for each.
+/// `n` slugs in words.
+pub(super) fn slugs(n: usize) -> String {
+    if n == 1 { "a slug".into() } else { format!("{n} slugs") }
+}
+
+pub(super) fn on_way(pending: &[Shot]) -> Vec<Value> {
+    pending.iter().filter(|shot| shot.outcome.is_none()).map(|shot| shot.target["ball_id"].clone()).collect()
+}
