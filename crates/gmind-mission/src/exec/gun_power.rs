@@ -13,7 +13,7 @@ use crate::daemon::now_ms;
 use crate::duel::{WhenAttacked, evaluate_duel_gate};
 use crate::raid::is_peaceful;
 use crate::runner::RunOptions;
-use crate::safety::{NearbyShipSummary, SafetySnapshot};
+use crate::safety::SafetySnapshot;
 use ghost_world::wire::weapons;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -139,15 +139,15 @@ fn threat(snap: &SafetySnapshot, skip_pilot: Option<u64>) -> Option<(&str, f64)>
     aggressor.or_else(comes)
 }
 
-/// The nearest non-peaceful feral (NPC ship) in view, without waiting for a lock or a shot.
-fn feral(snap: &SafetySnapshot) -> Option<(&NearbyShipSummary, String)> {
+/// The nearest non-peaceful feral (NPC ship) within weapon reach, without waiting for a lock or a shot.
+fn feral(snap: &SafetySnapshot, options: &RunOptions) -> Option<String> {
     let npc = snap
         .npcs
         .iter()
         .chain(snap.aggressors.iter().filter(|ship| ship.npc))
-        .find(|ship| !is_peaceful(ship))?;
+        .find(|ship| !is_peaceful(ship) && ship.distance_m.is_finite() && !options.limits.is_out_of_reach(ship))?;
     let label = if !npc.type_name.trim().is_empty() { npc.type_name.as_str() } else { npc.label() };
-    Some((npc, format!("\"{label}\" {:.1} km away is in view", npc.distance_m / 1_000.0)))
+    Some(format!("\"{label}\" {:.1} km away is in view", npc.distance_m / 1_000.0))
 }
 
 /// The nearest non-friend player in view whom the ship could fight (by `when_attacked` or a passing duel-policy
@@ -166,6 +166,8 @@ fn fightable_player(snap: &SafetySnapshot, options: &RunOptions, skip_pilot: Opt
     for ship in &snap.all_players {
         if ship.friend
             || ship.empty_hull
+            || !ship.distance_m.is_finite()
+            || options.limits.is_out_of_reach(ship)
             || options.limits.is_partner(ship)
             || is_skipped(snap, &ship.ball_id, skip_pilot)
         {
@@ -237,7 +239,7 @@ pub(crate) async fn gun_switch(
         .filter(|_| !duty.no_gun_on && options.overlay.when_attacked != WhenAttacked::Leave)
         .map(|(name, distance_m)| format!("\"{name}\" {:.1} km away could attack the ship", distance_m / 1_000.0));
     let seen_fightable = (!duty.no_gun_on).then(|| fightable_player(snap, options, duty.skip_pilot)).flatten();
-    let seen_feral = (!duty.no_gun_on).then(|| feral(snap).map(|(_, why)| why)).flatten();
+    let seen_feral = (!duty.no_gun_on).then(|| feral(snap, options)).flatten();
     let drills = duty.drills && !duty.no_gun_on;
     let arm_for = who.or(seen_fightable).or(seen_feral);
     let plan = {
@@ -638,7 +640,7 @@ mod tests {
         let far_defend = SafetySnapshot {
             hull_hp: 2100.0,
             all_players: vec![NearbyShipSummary { distance_m: 80_000.0, ..defend_ship }],
-            ..empty_snap_base
+            ..empty_snap_base.clone()
         };
         assert!(fightable_player(&near_defend, &base_opts(WhenAttacked::Defend), None).is_some());
         assert!(fightable_player(&far_defend, &base_opts(WhenAttacked::Defend), None).is_none());
@@ -653,5 +655,36 @@ mod tests {
 
         // skip_pilot skips the targeted pilot in fightable_player.
         assert!(fightable_player(&base_snap, &base_opts(WhenAttacked::Leave), Some(777)).is_none());
+
+        // 5. Out-of-reach targets (beyond weapon_reach_m, e.g. 589.9 km) do not arm guns under Fight or for ferals,
+        // and guns previously armed go back off after CALM once the target moves out of reach.
+        let mut far_player_snap = base_snap.clone();
+        far_player_snap.all_players[0].distance_m = 589_900.0;
+        assert!(fightable_player(&far_player_snap, &base_opts(WhenAttacked::Fight), None).is_none());
+        let mut far_feral_snap = empty_snap_base.clone();
+        far_feral_snap.npcs.push(NearbyShipSummary {
+            ball_id: "npc-far".to_owned(),
+            type_name: "Frail Mycena".to_owned(),
+            npc: true,
+            distance_m: 500_000.0,
+            ..NearbyShipSummary::default()
+        });
+        assert!(feral(&far_feral_snap, &base_opts(WhenAttacked::Fight)).is_none());
+
+        let mut reach_game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        reach_game.fit_railgun("fire_weapon");
+        reach_game.gun.as_mut().unwrap().online_s = f64::INFINITY;
+        let fight_opts = RunOptions {
+            overlay: Arc::new(LocalOverlay { when_attacked: WhenAttacked::Fight, ..LocalOverlay::default() }),
+            signals: Some(Arc::clone(&reach_game.signals)),
+            ..RunOptions::default()
+        };
+        let resting = Duty { rests: true, ..Duty::default() };
+        reach_game.players = vec![("TargetPilot", [500_000.0, 0.0, 40_000.0], [0.0; 3])];
+        assert!(apply_switch(&mut reach_game, &fight_opts, resting).await.is_some_and(|s| s.online));
+        // Target moves to 589.9 km (out of reach): after CALM, gun goes back off.
+        reach_game.players = vec![("TargetPilot", [500_000.0, 0.0, 589_900.0], [0.0; 3])];
+        tokio::time::advance(CALM).await;
+        assert!(apply_switch(&mut reach_game, &fight_opts, resting).await.is_some_and(|s| !s.online));
     }
 }
