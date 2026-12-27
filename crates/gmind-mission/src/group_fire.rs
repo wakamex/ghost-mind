@@ -227,6 +227,15 @@ impl Arms {
         self.pilots.len()
     }
 
+    /// Looks up `player` by decimal `pilot_id` first, falling back to `pilot_name` for backwards
+    /// compatibility with name-keyed weapon tables.
+    fn lookup<'a, V>(&self, map: &'a HashMap<String, V>, player: &NearbyShipSummary) -> Option<&'a V> {
+        player
+            .pilot_id
+            .and_then(|id| map.get(&id.to_string()))
+            .or_else(|| map.get(&player.name))
+    }
+
     /// In how many seconds `player` could have the ship in reach at the soonest: they come at the top speed of their Leap
     /// from now on.
     fn comes_in_s(&self, player: &NearbyShipSummary) -> f64 {
@@ -234,9 +243,9 @@ impl Arms {
             CUTTING_LASER => LASER_KILL_RANGE_M,
             other => self.weapons.get(other).map_or(LONG_REACH_M, |weapon| weapon.range_m),
         };
-        let listed = self.pilots.get(&player.name).into_iter().flatten();
+        let listed = self.lookup(&self.pilots, player).into_iter().flatten();
         let reach_m = listed.map(|(name, _)| reach_m(name)).reduce(f64::max).unwrap_or(LONG_REACH_M);
-        let leap_mps = self.leap_mps.get(&player.name).copied().unwrap_or(FAST_LEAP_MPS);
+        let leap_mps = self.lookup(&self.leap_mps, player).copied().unwrap_or(FAST_LEAP_MPS);
         let short_m = player.distance_m - reach_m;
         if short_m > 0.0 { short_m / leap_mps } else { 0.0 }
     }
@@ -249,7 +258,7 @@ impl Arms {
 
     /// The weapons of `player`.
     fn shots<'a>(&'a self, player: &'a NearbyShipSummary) -> Vec<Shot<'a>> {
-        let leap_mps = self.leap_mps.get(&player.name).copied().unwrap_or(UNKNOWN_LEAP_MPS);
+        let leap_mps = self.lookup(&self.leap_mps, player).copied().unwrap_or(UNKNOWN_LEAP_MPS);
         let shot = |name, together, other: Option<&'a Weapon>| {
             let range_m = other.map_or(LASER_KILL_RANGE_M, |weapon| weapon.range_m);
             let short_m = player.distance_m - range_m;
@@ -260,7 +269,7 @@ impl Arms {
             };
             Shot { player, name, together, other, range_m, from_s, until_s: f64::INFINITY }
         };
-        let listed = self.pilots.get(&player.name).into_iter().flatten();
+        let listed = self.lookup(&self.pilots, player).into_iter().flatten();
         let mut shots: Vec<Shot<'a>> = listed
             .filter_map(|(name, together)| {
                 let together = vec![(1.0, *together)];
@@ -276,8 +285,11 @@ impl Arms {
         shots
     }
 
-    fn lenses(&self, pilot: &str) -> LensDistribution {
-        self.lens.get(pilot).copied().map(LensDistribution::normalized).unwrap_or_default()
+    fn lenses(&self, player: &NearbyShipSummary) -> LensDistribution {
+        self.lookup(&self.lens, player)
+            .copied()
+            .map(LensDistribution::normalized)
+            .unwrap_or_default()
     }
 
     /// Damage from one of the weapons of `shot`, with a standard lens. A laser hits every `hit_s`.
@@ -304,7 +316,7 @@ impl Arms {
         let mut chances = vec![0.0; dead + 1];
         chances[0] = 1.0;
         for shot in shots {
-            let lenses = self.lenses(&shot.player.name);
+            let lenses = self.lenses(shot.player);
             // Only a Cutting Laser takes a lens and is crafted to a cadence.
             let each: Vec<(f64, f64)> = if shot.other.is_some() {
                 vec![(1.0, Self::damage(shot, 0.0))]
@@ -916,5 +928,41 @@ mod tests {
         let by = |t| laser_damage_by(t, 0.45);
         let expected = by(7.5 + 9.0 / 4.0) + by(7.5 + 63f64.sqrt() / 4.0);
         assert!((e.damage_at_escape - expected).abs() < 1e-9, "{e:?}");
+    }
+
+    #[test]
+    fn arms_looks_up_pilot_id_first_and_falls_back_to_pilot_name() {
+        let arms: Arms = serde_json::from_str(
+            r#"{
+              "pilots": {
+                "42001": {"Cutting Laser": 4},
+                "OldName": {"Cutting Laser": 1}
+              },
+              "leap_mps": {
+                "42001": 1500.0,
+                "OldName": 5000.0
+              }
+            }"#,
+        )
+        .unwrap();
+        let renamed = NearbyShipSummary {
+            pilot_id: Some(42001),
+            name: "RenamedPilot".into(),
+            ..ships(&[("RenamedPilot", 10.0)]).remove(0)
+        };
+        let legacy = NearbyShipSummary {
+            pilot_id: Some(99999),
+            name: "OldName".into(),
+            ..ships(&[("OldName", 10.0)]).remove(0)
+        };
+        let renamed_shots = arms.shots(&renamed);
+        assert_eq!(renamed_shots.len(), 1);
+        assert_eq!(renamed_shots[0].likeliest(), 4.0);
+        assert_eq!(arms.comes_in_s(&NearbyShipSummary { distance_m: 15_000.0, ..renamed }), 2.0);
+
+        let legacy_shots = arms.shots(&legacy);
+        assert_eq!(legacy_shots.len(), 1);
+        assert_eq!(legacy_shots[0].likeliest(), 1.0);
+        assert_eq!(arms.comes_in_s(&NearbyShipSummary { distance_m: 17_000.0, ..legacy }), 1.0);
     }
 }

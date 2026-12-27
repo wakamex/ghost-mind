@@ -476,6 +476,26 @@ pub(crate) async fn cmd_daemon_run(
             cfg.overlay_path.as_deref(),
         );
         serve_shares(&cfg, resolved_shields, log_path.zip(sink.as_ref())).await?;
+        if let Some(overlay_file) = cfg.overlay_path.clone()
+            && let Ok((comms_cfg, _)) = comms_files(None, None)
+        {
+            let sink_fetch = sink.clone();
+            let tell_fetch = move |name: &str, record: Value, words: &str| {
+                eprintln!("{words}");
+                if let Some(sink) = &sink_fetch {
+                    sink.write("decision", name, record);
+                }
+            };
+            tokio::spawn(gmind_comms::run_fetch_loop(comms_cfg, overlay_file, tell_fetch));
+        }
+    }
+    #[cfg(not(feature = "comms"))]
+    if !overlay.fetch.is_empty() {
+        let msg = "overlay.toml configures [[fetch]], but this gmind binary was built without the comms feature";
+        eprintln!("{msg}");
+        if let Some(ref sink) = sink {
+            sink.write("decision", "fetch_unavailable", json!({"entries": overlay.fetch.len(), "reason": msg}));
+        }
     }
 
     // Clear any stale one-shot binary-swap request left behind from a prior daemon instance so

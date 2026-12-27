@@ -208,9 +208,9 @@ pub(crate) fn cmd_replay(
             None => ov
                 .duel_policy_path
                 .as_deref()
-                .map(Path::new)
+                .map(|raw| gmind_mission::resolve_overlay_relative(raw, overlay))
                 .filter(|p| p.exists())
-                .map(gmind_mission::DuelPolicy::load)
+                .map(|p| gmind_mission::DuelPolicy::load(&p))
                 .transpose()?
                 .map(Arc::new),
         };

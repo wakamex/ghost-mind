@@ -35,6 +35,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 /// How often a report goes out.
 pub const REPORT_EVERY: Duration = Duration::from_secs(20);
+/// Minimum spacing between two immediate reports triggered by a new player entering `list_ships`.
+const MIN_NEW_PLAYER_REPORT: Duration = Duration::from_secs(3);
 /// How long after one report of a list the next one waits, in reports.
 const LIST_WAITS: u32 = 3;
 /// How many of the last events and decisions each report repeats, so that a lost one takes none with it.
@@ -64,7 +66,7 @@ pub(crate) const SHIELDS: &str = "shields";
 const STATE: [&str; 6] =
     ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 51] = [
+const NEWS: [&str; 53] = [
     "arbiter",
     "attacked_by",
     "auto_update_staged",
@@ -82,6 +84,8 @@ const NEWS: [&str; 51] = [
     "dock_changed",
     "drill_shield_clear",
     "drill_shield_hold",
+    "fetch_error",
+    "fetch_ok",
     "fight_shield_hold",
     "fuel_low",
     "game_message",
@@ -447,8 +451,29 @@ impl Sender {
     }
 }
 
+/// Extracts non-NPC player ship `ball_id`s from a `list_ships` log line.
+fn player_ball_ids(line: &str) -> Option<BTreeSet<String>> {
+    let record: Value = serde_json::from_str(line).ok()?;
+    if record["kind"] != "poll" || record["name"] != "list_ships" {
+        return None;
+    }
+    let ships = record["result"]["ships"].as_array()?;
+    let ids = ships
+        .iter()
+        .filter(|s| s["npc"] != true && !s["pilot_id"].is_null())
+        .filter_map(|s| {
+            s["ball_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| s["ball_id"].as_u64().map(|n| n.to_string()))
+        })
+        .collect();
+    Some(ids)
+}
+
 /// Follows the daemon's log and hands what is new in it to everybody who sees the ship. `tell` hears for each of them
-/// how that goes, the first time and whenever it changes.
+/// how that goes, the first time and whenever it changes. Sends on the normal `every` cadence and immediately (paced
+/// by at least 3 s) when a new player ship enters `list_ships`.
 pub async fn show_ship(
     config: PathBuf,
     roster: PathBuf,
@@ -458,11 +483,31 @@ pub async fn show_ship(
 ) {
     let (mut lines, mut ship, mut sender) = (LogLines::from_now_on(&log), Ship::default(), Sender::default());
     let mut told: HashMap<String, Option<String>> = HashMap::new();
-    let mut ticks = tokio::time::interval(every);
+    let poll_every = every.min(Duration::from_secs(1));
+    let alert_pace = every.min(MIN_NEW_PLAYER_REPORT);
+    let mut ticks = tokio::time::interval(poll_every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_sent: Option<Instant> = None;
+    let mut last_players: BTreeSet<String> = BTreeSet::new();
+    let mut current_players: BTreeSet<String> = BTreeSet::new();
     loop {
         ticks.tick().await;
-        lines.by_ref().filter_map(|line| Record::of(&line)).for_each(|record| ship.take(record));
+        for line in lines.by_ref() {
+            if let Some(ids) = player_ball_ids(&line) {
+                current_players = ids;
+            }
+            if let Some(record) = Record::of(&line) {
+                ship.take(record);
+            }
+        }
+        let has_new_player = current_players.iter().any(|id| !last_players.contains(id));
+        let due_regular = last_sent.is_none_or(|at| at.elapsed() >= every);
+        let due_alert = has_new_player && last_sent.is_none_or(|at| at.elapsed() >= alert_pace);
+        if !due_regular && !due_alert {
+            continue;
+        }
+        last_sent = Some(Instant::now());
+        last_players = current_players.clone();
         let known = || {
             let cfg = CommsConfig::load(&config)?;
             Ok((viewers(&cfg, &load_roster(&roster)?), cfg))
@@ -931,5 +976,18 @@ mod tests {
         assert!(records.is_sorted_by_key(|record| record.at));
         assert_eq!(records.iter().filter(|record| record.name == "get_vitals").count(), 1);
         assert_eq!(ship.report("list_cargo"), None);
+    }
+
+    #[test]
+    fn player_ball_ids_tracks_non_npc_players_only() {
+        let line = r#"{"kind":"poll","name":"list_ships","result":{"ships":[
+            {"ball_id":"101","pilot_id":42001,"npc":false},
+            {"ball_id":202,"pilot_id":42002,"npc":false},
+            {"ball_id":"303","pilot_id":42003,"npc":true},
+            {"ball_id":"404","pilot_id":null,"npc":false}
+        ]}}"#;
+        let ids = player_ball_ids(line).unwrap();
+        assert_eq!(ids, BTreeSet::from(["101".to_owned(), "202".to_owned()]));
+        assert_eq!(player_ball_ids(r#"{"kind":"poll","name":"get_vitals","result":{}}"#), None);
     }
 }

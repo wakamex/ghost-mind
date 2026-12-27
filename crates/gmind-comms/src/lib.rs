@@ -17,6 +17,7 @@ pub mod claim;
 pub mod config;
 pub mod copilot;
 pub mod envelope;
+pub mod fetch;
 mod hello;
 mod missed;
 pub mod offers;
@@ -34,6 +35,10 @@ pub use config::{
 };
 pub use copilot::{
     Answer, Cockpit, Order, ShieldSender, order_ship, send_shields, stream_shields_stdin, watch_shields_file,
+};
+pub use fetch::{
+    FetchOutcome, MAX_FETCH_BYTES, fetch_once, nip98_auth_header, run_fetch_loop, validate_fetch_target,
+    validate_fetch_url,
 };
 pub use envelope::{
     InboxCursor, InboxRecord, MessageDirection, PerKeyRateLimiter, SeenRumors, append_inbox_record,

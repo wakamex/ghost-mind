@@ -1027,8 +1027,26 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Goes by what the overlay says now.
     fn apply_overlay(&mut self) {
         let options = &mut self.options;
+        let overlay_path = self.daemon.and_then(|daemon| daemon.overlay_path.as_deref());
         let given = self.daemon.and_then(|daemon| daemon.duel_policy_path.clone());
-        self.duel_policy_path = given.or_else(|| options.overlay.duel_policy_path.as_deref().map(PathBuf::from));
+        self.duel_policy_path = given.or_else(|| {
+            options
+                .overlay
+                .duel_policy_path
+                .as_deref()
+                .map(|raw| crate::overlay::resolve_overlay_relative(raw, overlay_path))
+        });
+        let atlas_wreck = self.daemon.and_then(|d| d.atlas_path.as_deref()).map(wreck_table_beside);
+        let overlay_wreck = overlay_path.map(wreck_table_beside);
+        let fetches_wreck = options.overlay.fetch.iter().any(|e| {
+            let clean = e.file.trim().trim_start_matches("./").trim_start_matches(".\\");
+            clean == "wreck-fields.json"
+        });
+        options.wreck_table = match (atlas_wreck, overlay_wreck) {
+            (Some(a), Some(o)) if fetches_wreck || (!a.exists() && o.exists()) => Some(o),
+            (Some(a), _) => Some(a),
+            (None, o) => o,
+        };
         let cli_shields = self.daemon.and_then(|daemon| daemon.shields_path.clone());
         let mut base = SafetyLimits { parked_ok: true, ..self.limits.clone() };
         base.shield_feed = cli_shields.map(|path| Arc::new(crate::shields::ShieldFeed::new(path)));

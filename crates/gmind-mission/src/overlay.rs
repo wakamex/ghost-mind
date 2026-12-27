@@ -22,6 +22,44 @@ use std::time::SystemTime;
 
 /// File beside the overlay file that says what other players shoot with. See [`Arms`].
 pub const WEAPONS_FILE: &str = "gmind-weapons.json";
+/// Default refresh interval (seconds) for a `[[fetch]]` entry in `overlay.toml`.
+pub const DEFAULT_FETCH_INTERVAL_S: u64 = 300;
+/// Minimum allowed refresh interval (seconds) for a `[[fetch]]` entry in `overlay.toml`.
+pub const MIN_FETCH_INTERVAL_S: u64 = 30;
+
+fn default_fetch_interval_s() -> u64 {
+    DEFAULT_FETCH_INTERVAL_S
+}
+
+/// One periodic HTTPS JSON fetch configured locally under `[[fetch]]` in `overlay.toml`.
+///
+/// Files are always written atomically inside the directory containing `overlay.toml`. When `sign`
+/// is `true`, each request carries a NIP-98 (`Authorization: Nostr ...`) header signed with the
+/// local comms key from `comms.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchEntry {
+    pub url: String,
+    pub file: String,
+    #[serde(default = "default_fetch_interval_s")]
+    pub every_s: u64,
+    #[serde(default)]
+    pub sign: bool,
+}
+
+/// Resolves a configured path string relative to `overlay_path`'s parent directory when relative.
+pub fn resolve_overlay_relative(raw: &str, overlay_path: Option<&Path>) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        return p;
+    }
+    if let Some(parent) = overlay_path.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join(p);
+    }
+    p
+}
 
 /// One private avoid zone (for example a known hostile camp or kill zone), or a place that stops slugs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,6 +217,9 @@ pub struct LocalOverlay {
     /// When omitted, defaults to `shields.json` beside `overlay.toml` (or `GMIND_SHIELDS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shields_path: Option<String>,
+    /// Optional periodic HTTPS JSON fetches written atomically beside `overlay.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetch: Vec<FetchEntry>,
     /// What the ship does when a player locks or hits it: `"leave"` (the default), `"defend"` or `"fight"`.
     #[serde(default, skip_serializing_if = "is_leave")]
     pub when_attacked: WhenAttacked,
@@ -866,5 +907,42 @@ cast_ability = "casts"
         assert_eq!(listed.never_attack, Some(vec![42001, 42002]));
         assert!(listed.is_never_attack(42001) && listed.is_never_attack(42002) && !listed.is_never_attack(42003));
         assert_eq!(toml::from_str::<LocalOverlay>(&toml::to_string(&listed).unwrap()).unwrap(), listed);
+    }
+
+    #[test]
+    fn fetch_entries_and_overlay_relative_paths_parse_and_resolve() {
+        let toml_text = r#"
+duel_policy_path = "duel-policy.json"
+
+[[fetch]]
+url = "https://example.invalid/duel.json"
+file = "duel-policy.json"
+every_s = 600
+sign = true
+
+[[fetch]]
+url = "https://example.invalid/public.json"
+file = "wreck-fields.json"
+"#;
+        let overlay: LocalOverlay = toml::from_str(toml_text).unwrap();
+        assert_eq!(overlay.fetch.len(), 2);
+        assert_eq!(overlay.fetch[0].every_s, 600);
+        assert!(overlay.fetch[0].sign);
+        assert_eq!(overlay.fetch[1].every_s, DEFAULT_FETCH_INTERVAL_S);
+        assert!(!overlay.fetch[1].sign);
+
+        let ov_path = Path::new("/tmp/gmind-cfg/overlay.toml");
+        assert_eq!(
+            resolve_overlay_relative("duel-policy.json", Some(ov_path)),
+            PathBuf::from("/tmp/gmind-cfg/duel-policy.json")
+        );
+        assert_eq!(
+            resolve_overlay_relative("/abs/duel.json", Some(ov_path)),
+            PathBuf::from("/abs/duel.json")
+        );
+        assert_eq!(
+            resolve_overlay_relative("duel-policy.json", None),
+            PathBuf::from("duel-policy.json")
+        );
     }
 }
