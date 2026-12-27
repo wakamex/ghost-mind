@@ -601,6 +601,7 @@ fn parked_ok_watches_parked_non_hostile_at_13km_but_refuses_hostiles_movers_and_
             tier: PilotThreatTier::Hunter,
             cast_ability: CastCapability::Casts,
             parked_radius_m: None,
+            hours_played: None,
             notes: String::new(),
         }],
         ..SafetyLimits::default()

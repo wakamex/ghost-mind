@@ -730,6 +730,7 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
         tier: crate::overlay::PilotThreatTier::Neutral,
         cast_ability: crate::overlay::CastCapability::NonCaster,
         parked_radius_m: None,
+        hours_played: None,
         notes: String::new(),
     });
 

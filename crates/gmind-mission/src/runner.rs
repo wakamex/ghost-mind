@@ -888,9 +888,26 @@ async fn execute_step_inner(
             move_up_m,
             watch_s,
             pilot,
+            hunt_players,
+            min_hours,
             spar,
         } => {
             use crate::exec::combat;
+            if *hunt_players == Some(true) {
+                if pilot.is_some() || spar.is_some() || *unarmed == Some(true) || ship.is_some() || target_ball_id.is_some() {
+                    bail!("kite_drill with hunt_players cannot also set pilot, spar, unarmed, ship, or target_ball_id");
+                }
+                if !types.is_empty() || !kills_wanted.is_empty() || frail_only.is_some() {
+                    bail!("kite_drill with hunt_players cannot also set types, kills_wanted, or frail_only");
+                }
+                if let Some(h) = *min_hours
+                    && (!h.is_finite() || h < 0.0)
+                {
+                    bail!("kite_drill min_hours must be finite and >= 0, got {h}");
+                }
+            } else if min_hours.is_some() {
+                bail!("kite_drill min_hours requires hunt_players: true");
+            }
             if let Some(pilot_id) = *pilot {
                 if pilot_id == 0 {
                     bail!("kite_drill pilot must be a non-zero character number");
@@ -910,7 +927,7 @@ async fn execute_step_inner(
             let types = if types.is_empty() { kills_wanted.keys().cloned().collect() } else { types.clone() };
             let types = types.iter().filter(|kind| !frail_only || is_weak_raider(kind));
             let params = combat::KiteDrillParams {
-                weapon: weapon.clone().unwrap_or_else(|| ModuleTarget::ByName("Railgun".into())),
+                weapon: weapon.as_deref().cloned().unwrap_or_else(|| ModuleTarget::ByName("Railgun".into())),
                 allowed_types: &types.cloned().collect::<Vec<_>>(),
                 ship: ship.as_deref(),
                 target_ball_id: target_ball_id.as_deref(),
@@ -922,10 +939,11 @@ async fn execute_step_inner(
                 min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                 max_range_m,
                 move_up_m: move_up_m.unwrap_or(2.0 * max_range_m),
-                watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match (spar, pilot) {
-                    (Some(_), _) => Duration::from_secs(60),
-                    (None, Some(_)) => Duration::from_secs(5),
-                    (None, None) => Duration::ZERO,
+                watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match (spar, pilot, *hunt_players == Some(true)) {
+                    (Some(_), _, _) => Duration::from_secs(60),
+                    (None, Some(_), _) => Duration::from_secs(5),
+                    (None, None, true) => Duration::from_secs(15),
+                    (None, None, false) => Duration::ZERO,
                 }),
                 slug_speed_mps: slug_speed_mps.unwrap_or(combat::DEFAULT_SLUG_SPEED_MPS),
                 abort_other_m: *abort_other_m,
@@ -940,6 +958,8 @@ async fn execute_step_inner(
                 moves: moves.as_deref().map(combat::helm::drill_strategy).transpose()?,
                 offline_after: *offline_after,
                 pilot: *pilot,
+                hunt_players: *hunt_players == Some(true),
+                min_hours: *min_hours,
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,
                     pilot: &spar.pilot,

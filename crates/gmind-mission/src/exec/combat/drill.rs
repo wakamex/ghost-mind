@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::pace::up_to;
 
 pub(super) fn is_blank_field(obj: &Value, key: &str) -> bool {
     obj.get(key)
@@ -57,11 +58,302 @@ pub(super) fn wrong_pilot(
     Some(format!("kite_drill with pilot refused: pilot {pilot_id} {why}"))
 }
 
+/// Default minimum hours played required for `kite_drill` with `hunt_players = true`.
+pub(crate) const DEFAULT_HUNT_MIN_HOURS: f64 = 20.0;
+/// Radius (m) within which nearby Creche structures disqualify autonomous `hunt_players`.
+const HUNT_CRECHE_SEARCH_M: f64 = 300_000.0;
+/// Time window (s) over which a candidate ship must move in 3D to count as really flying.
+const HUNT_MOTION_SAMPLE: Duration = Duration::from_secs(3);
+/// Minimum average 3D speed (m/s) across `HUNT_MOTION_SAMPLE` to count as really flying.
+const HUNT_MIN_SPEED_MPS: f64 = 5.0;
+/// Minimum 3D displacement (m) across `HUNT_MOTION_SAMPLE` to count as really flying.
+const HUNT_MIN_MOVED_M: f64 = 15.0;
+
+/// Checks whether the ship is in an avoided/Creche system or beside a Creche structure.
+async fn in_or_beside_creche(
+    client: &mut impl GhostClient,
+    solar_system_id: u64,
+    overlay: &crate::overlay::LocalOverlay,
+) -> Option<String> {
+    if overlay.creche_systems.contains(&solar_system_id) {
+        return Some(format!("system {solar_system_id} is a Creche system"));
+    }
+    if overlay.avoid_systems.contains(&solar_system_id) {
+        return Some(format!("system {solar_system_id} is in avoid_systems"));
+    }
+    let nearby = match client.call("list_nearby", json!({"distance": HUNT_CRECHE_SEARCH_M})).await {
+        Ok(nearby) => nearby,
+        Err(_) => return Some("could not check nearby Creche structures".to_owned()),
+    };
+    for obj in nearby["objects"].as_array().into_iter().flatten() {
+        let name = obj["name"].as_str().unwrap_or("");
+        let type_name = obj["type_name"].as_str().unwrap_or("");
+        let group_name = obj["group_name"].as_str().unwrap_or("");
+        let name_lc = name.to_ascii_lowercase();
+        let type_lc = type_name.to_ascii_lowercase();
+        let group_lc = group_name.to_ascii_lowercase();
+        let is_creche = name_lc.contains("creche")
+            || type_lc.contains("creche")
+            || group_lc.contains("creche")
+            || name_lc.contains("keeper's assembly")
+            || type_lc.contains("keeper's assembly")
+            || group_lc.contains("keeper's assembly")
+            || overlay.creches.keys().any(|k| {
+                k.eq_ignore_ascii_case(name)
+                    || k.eq_ignore_ascii_case(type_name)
+                    || k.eq_ignore_ascii_case(group_name)
+            });
+        if is_creche {
+            let label = if !type_name.is_empty() {
+                type_name
+            } else if !name.is_empty() {
+                name
+            } else {
+                group_name
+            };
+            return Some(format!("near Creche structure \"{label}\""));
+        }
+    }
+    None
+}
+
+async fn sample_world_position(client: &mut impl GhostClient, ball_id: &str) -> Option<(Vec3, Instant)> {
+    let asks = [("get_ship_state", json!({})), ("get_direction", json!({"ball_id": ball_id}))];
+    let mut replies = client.call_batch(&asks).await.ok()?.into_iter();
+    let state = replies.next()?.ok()?;
+    let way = replies.next()?.ok()?;
+    let here = parse_vec3(&state["position"])?;
+    let dir = parse_vec3(&way["direction"])?;
+    let dist = way["centre_distance"].as_f64().or_else(|| way["distance"].as_f64())?;
+    Some((add(here, scale(dir, dist)), Instant::now()))
+}
+
+/// Autonomously selects one qualifying player ship in view by the standing hunt rule:
+/// at least `min_hours` played (default 20 h), not on `never_attack`, not a friend or tribe
+/// member, not in/beside a Creche, alone (the only non-friend piloted player ship in view),
+/// really flying (moving >= 5 m/s / 15 m over 3 s in 3D), and passing the duel policy gate
+/// when a policy is loaded. Returns `Ok(None)` when no target qualifies within `params.watch`.
+async fn pick_hunt_target(
+    client: &mut impl GhostClient,
+    params: &KiteDrillParams<'_>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<(u64, String, Vec<String>)>> {
+    if ctx.options.overlay.never_attack.is_none() {
+        ctx.options.log_decision(
+            "hunt_skip",
+            json!({"reason": "never_attack is not set in overlay.toml"}),
+        );
+        return Ok(None);
+    }
+    let me = match ctx.options.limits.self_character_id {
+        Some(id) => Some(id),
+        None => client
+            .call("get_character_sheet", json!({}))
+            .await
+            .ok()
+            .and_then(|sheet| character_id(&sheet["character_id"])),
+    };
+    let Some(me_id) = me else {
+        ctx.options.log_decision(
+            "hunt_skip",
+            json!({"reason": "could not determine own character_id for tribe check"}),
+        );
+        return Ok(None);
+    };
+    if let Err(err) = know_tribe_now(client, Some(me_id)).await {
+        ctx.options.log_decision(
+            "hunt_skip",
+            json!({"reason": format!("could not list tribe members: {err:#}")}),
+        );
+        return Ok(None);
+    }
+    let min_hours = params.min_hours.unwrap_or(DEFAULT_HUNT_MIN_HOURS);
+    let deadline = Instant::now() + params.watch;
+    let mut motion_track: Option<(String, u64, Vec3, Instant)> = None;
+    let mut last_skip: Option<String> = None;
+    let mut note_skip = |options: &RunOptions, payload: Value, key: String| {
+        if last_skip.as_deref() != Some(key.as_str()) {
+            options.log_decision("hunt_skip", payload);
+            last_skip = Some(key);
+        }
+    };
+    let mut creche_checked_system: Option<u64> = None;
+
+    loop {
+        let snap = ctx.look(client, "checking hunt area").await?;
+        if creche_checked_system != Some(snap.solar_system_id) {
+            if let Some(why) = in_or_beside_creche(client, snap.solar_system_id, &ctx.options.overlay).await {
+                ctx.options.log_decision("hunt_skip", json!({"reason": why}));
+                return Ok(None);
+            }
+            creche_checked_system = Some(snap.solar_system_id);
+        }
+        let hull_frac = if snap.hull_hp > 0.0 {
+            ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let asks = [("get_ship_state", json!({})), ("list_ships", json!({}))];
+        let mut replies = client.call_batch(&asks).await?.into_iter();
+        let state = replies.next().context("missing get_ship_state")??;
+        let ships = replies.next().context("missing list_ships")??;
+        let own_ball_id = ball_id_text(&state["ball_id"]);
+
+        let mut strangers: Vec<(u64, &Value)> = Vec::new();
+        let mut unresolved_others = 0usize;
+        for ship in ships["ships"].as_array().into_iter().flatten() {
+            if ship["npc"] == true {
+                continue;
+            }
+            if own_ball_id.is_some() && ball_id_text(&ship["ball_id"]) == own_ball_id {
+                continue;
+            }
+            let Some(pid) = character_id(&ship["pilot_id"]) else {
+                if ship["resolved"] != true {
+                    unresolved_others += 1;
+                }
+                continue;
+            };
+            if me_id == pid || is_friend_or_tribe(client, ship, pid, &ctx.limits) {
+                continue;
+            }
+            strangers.push((pid, ship));
+        }
+
+        if strangers.len() + unresolved_others > 1 {
+            let count = strangers.len() + unresolved_others;
+            note_skip(
+                ctx.options,
+                json!({"reason": "not alone", "strangers": count, "unresolved": unresolved_others}),
+                format!("not_alone:{count}:{unresolved_others}"),
+            );
+            motion_track = None;
+        } else if let [(pid, ship)] = strangers.as_slice() {
+            let pid = *pid;
+            let pilot_name = ship["pilot_name"].as_str().unwrap_or("");
+            let ship_name = ship["name"].as_str().unwrap_or("");
+            let range_m = ship["distance"].as_f64().unwrap_or(f64::INFINITY);
+            let ball_id = ball_id_text(&ship["ball_id"]).unwrap_or_default();
+
+            if ctx.options.overlay.is_never_attack(pid) {
+                note_skip(
+                    ctx.options,
+                    json!({"pilot": pid, "pilot_name": pilot_name, "reason": "on never_attack"}),
+                    format!("never_attack:{pid}"),
+                );
+                motion_track = None;
+            } else {
+                let hours = ctx.options.overlay.hours_played(pid, pilot_name);
+                if min_hours > 0.0 && hours.is_none_or(|h| !h.is_finite() || h < min_hours) {
+                    note_skip(
+                        ctx.options,
+                        json!({"pilot": pid, "pilot_name": pilot_name, "hours_played": hours, "min_hours": min_hours, "reason": "below min_hours"}),
+                        format!("hours:{pid}"),
+                    );
+                    motion_track = None;
+                } else {
+                    let reach_limit_m = params.max_range_m.max(params.move_up_m);
+                    let policy_pick = match ctx.options.limits.duel_policy.as_deref() {
+                        Some(policy) => match policy.attack(now_ms(), ship_name, pilot_name, range_m) {
+                            Ok((way, _lines)) if hull_frac <= way.retreat_hp_frac => Err(format!(
+                                "hull fraction {hull_frac:.2} is at or below retreat threshold {:.2}",
+                                way.retreat_hp_frac
+                            )),
+                            Ok((way, lines)) => Ok((way.way.clone(), lines)),
+                            Err(why) => Err(format!("{why:#}")),
+                        },
+                        None if !range_m.is_finite() || range_m > reach_limit_m => Err(format!(
+                            "target distance {range_m:.0} m is outside hunt reach {reach_limit_m:.0} m"
+                        )),
+                        None if hull_frac <= DEFAULT_PILOT_RETREAT_HP_FRAC => Err(format!(
+                            "hull fraction {hull_frac:.2} is at or below default retreat threshold {:.2}",
+                            DEFAULT_PILOT_RETREAT_HP_FRAC
+                        )),
+                        None => Ok(("default".to_owned(), default_pilot_attack_moves(params.max_range_m))),
+                    };
+                    match policy_pick {
+                        Err(why) => {
+                            note_skip(
+                                ctx.options,
+                                json!({"pilot": pid, "pilot_name": pilot_name, "ship": ship_name, "range_m": range_m.round(), "reason": why}),
+                                format!("policy:{pid}:{why}"),
+                            );
+                            motion_track = None;
+                        }
+                        Ok((way_name, lines)) => {
+                            if !ball_id.is_empty()
+                                && let Some((pos, at)) = sample_world_position(client, &ball_id).await
+                            {
+                                match &motion_track {
+                                    Some((prev_ball, prev_pid, first_pos, first_at))
+                                        if prev_ball == &ball_id && *prev_pid == pid =>
+                                    {
+                                        let dt = at.saturating_duration_since(*first_at).as_secs_f64();
+                                        if dt >= HUNT_MOTION_SAMPLE.as_secs_f64() {
+                                            let moved_m = norm(sub(pos, *first_pos));
+                                            let speed_mps = moved_m / dt.max(0.001);
+                                            if speed_mps >= HUNT_MIN_SPEED_MPS && moved_m >= HUNT_MIN_MOVED_M {
+                                                let picked = json!({
+                                                    "pilot": pid,
+                                                    "pilot_name": pilot_name,
+                                                    "ship": ship_name,
+                                                    "ball_id": ball_id,
+                                                    "range_m": range_m.round(),
+                                                    "hours_played": hours,
+                                                    "speed_mps": (speed_mps * 10.0).round() / 10.0,
+                                                    "way": way_name,
+                                                    "moves": lines,
+                                                });
+                                                ctx.options.log_decision("hunt_picked", picked);
+                                                return Ok(Some((pid, ball_id, lines)));
+                                            }
+                                            note_skip(
+                                                ctx.options,
+                                                json!({"pilot": pid, "pilot_name": pilot_name, "speed_mps": (speed_mps * 10.0).round() / 10.0, "reason": "not moving / parked"}),
+                                                format!("parked:{pid}"),
+                                            );
+                                            motion_track = Some((ball_id, pid, pos, at));
+                                        }
+                                    }
+                                    _ => {
+                                        motion_track = Some((ball_id, pid, pos, at));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            motion_track = None;
+        }
+
+        let now = Instant::now();
+        let motion_grace = deadline + HUNT_MOTION_SAMPLE + Duration::from_secs(1);
+        if now >= motion_grace || (now >= deadline && motion_track.is_none()) {
+            return Ok(None);
+        }
+        ctx.watch(
+            client,
+            &["object_added"],
+            up_to(Duration::from_secs(1), ctx.options.poll_interval),
+            "watching for hunt target",
+        )
+        .await?;
+    }
+}
+
+/// Default retreat hull fraction when no duel policy supplies moves.
+const DEFAULT_PILOT_RETREAT_HP_FRAC: f64 = 0.40;
+
 /// Default maneuver lines for an ordered player attack when no duel table supplies flyable moves
 /// and the mission did not specify `moves`: retreat at 40% hull and circle inside weapon reach.
 fn default_pilot_attack_moves(max_range_m: f64) -> Vec<String> {
     let keep_km = ((max_range_m * 0.6) / 1_000.0).clamp(3.0, 24.0).round();
-    vec!["when hull < 40%: leave".to_owned(), format!("otherwise: keep {keep_km:.0} km, circle")]
+    vec![
+        format!("when hull < {:.0}%: leave", DEFAULT_PILOT_RETREAT_HP_FRAC * 100.0),
+        format!("otherwise: keep {keep_km:.0} km, circle"),
+    ]
 }
 
 /// Checks advisory inputs (`never_attack`, friends/tribe, and the duel policy) before an ordered
@@ -219,6 +511,10 @@ pub struct KiteDrillParams<'a> {
     pub offline_after: bool,
     /// The character number of one player to attack (`pilot_id` in `list_ships`), in place of NPC ships.
     pub pilot: Option<u64>,
+    /// Autonomously pick one qualifying flying solo player target in view by the standing hunt rule.
+    pub hunt_players: bool,
+    /// Minimum hours played required for `hunt_players` (defaults to 20.0).
+    pub min_hours: Option<f64>,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
     pub spar: Option<SparParams<'a>>,
 }
@@ -572,12 +868,30 @@ pub async fn execute_kite_drill(
     params: &KiteDrillParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let (initial_pilot_ship, opens) = match params.pilot {
-        Some(pilot_id) => preflight_pilot(client, params, pilot_id, ctx).await?,
-        None => (None, Vec::new()),
+    let mut params = params.clone();
+    let (initial_pilot_ship, opens) = if params.hunt_players && params.pilot.is_none() {
+        match pick_hunt_target(client, &params, ctx).await? {
+            Some((pid, ball_id, lines)) => {
+                params.pilot = Some(pid);
+                (Some(ball_id), lines)
+            }
+            None => {
+                return Ok(json!({
+                    "hunt_players": true,
+                    "picked": null,
+                    "shots_fired": 0,
+                    "hits": 0,
+                    "kills": 0,
+                }));
+            }
+        }
+    } else {
+        match params.pilot {
+            Some(pilot_id) => preflight_pilot(client, &params, pilot_id, ctx).await?,
+            None => (None, Vec::new()),
+        }
     };
     ctx.unarmed = params.unarmed;
-    let mut params = params.clone();
     if params.moves.is_none() && !opens.is_empty() {
         params.moves = Some(helm::drill_strategy(&opens)?);
         // As for a drill with moves of its own, which keeps its distance by them and fires at any speed.

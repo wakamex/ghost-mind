@@ -453,7 +453,7 @@ pub enum Step {
         /// `drill_kill` record names its `fired_ms`. Before a slug leaves, the drill reads the list again when its last
         /// reading is older than a second, and fires at no target that the game no longer lists. A Railgun when unset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        weapon: Option<ModuleTarget>,
+        weapon: Option<Box<ModuleTarget>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         types: Vec<String>,
         /// The exact name of one empty, resting ship of our own or of a friend to fly round without firing. Requires
@@ -593,6 +593,15 @@ pub enum Step {
         /// a member of the ship's tribe.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pilot: Option<u64>,
+        /// Autonomously pick and attack one qualifying player ship in view by the standing hunt
+        /// rule: at least `min_hours` played (default 20 h), not on `never_attack`, not a friend
+        /// or tribe member, not in/beside a Creche, alone, really flying (moving in 3D), and
+        /// passing the duel policy gate when a policy is loaded. Counts as `attack_player`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hunt_players: Option<bool>,
+        /// Minimum hours played required for `hunt_players` (default 20.0; set 0 to disable).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_hours: Option<f64>,
         /// A spar in place of NPC ships: the drill asks `spar.with` for one and fires at the ship of `spar.pilot` alone,
         /// each slug only on that peer's consent to it, which names this ship, the slug and their own ship, and holds
         /// until a time of their choosing. It ends for good after `max_shots` or `spar.max_hits`, when what they told
@@ -802,9 +811,9 @@ impl Step {
                 goes_far: true,
                 ..base("wreck_round", OBS_NAV_CARGO_SHIP, HullMotion)
             },
-            Step::KiteDrill { pilot, ship, unarmed, spar, loot_kills, .. } => {
+            Step::KiteDrill { pilot, hunt_players, ship, unarmed, spar, loot_kills, .. } => {
                 let loot = *loot_kills == Some(true);
-                let (action, scopes, rights) = if pilot.is_some() {
+                let (action, scopes, rights) = if pilot.is_some() || *hunt_players == Some(true) {
                     let s = if loot { OBS_NAV_CARGO_SHIP_COMBAT } else { OBS_NAV_SHIP_COMBAT };
                     let r = if loot { JETTISON_FIRE_ATTACK } else { FIRE_ATTACK };
                     ("attack_player", s, r)
@@ -1333,8 +1342,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, spar?",
-        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
+        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, spar?",
+        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number or picked by the standing hunt rule, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {
         kind: "weave",
@@ -1625,7 +1634,10 @@ mod tests {
             (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "wreck_round"}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
             (&[Right::Jettison, Right::Fire], json!([{"do": "kite_drill", "loot_kills": true}])),
-            (&[Right::Fire, Right::AttackPlayer], json!([{"do": "kite_drill", "pilot": 42001}])),
+            (&[Right::Fire, Right::AttackPlayer], json!([
+                {"do": "kite_drill", "pilot": 42001},
+                {"do": "kite_drill", "hunt_players": true},
+            ])),
             (&[Right::Jettison, Right::Fire, Right::AttackPlayer], json!([{"do": "kite_drill", "pilot": 42001, "loot_kills": true}])),
             (&[Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar}])),
             (&[Right::Jettison, Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar, "loot_kills": true}])),

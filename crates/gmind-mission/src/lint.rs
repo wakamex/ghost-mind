@@ -530,6 +530,8 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 cross_mps,
                 max_ship_mps,
                 pilot,
+                hunt_players,
+                min_hours,
                 spar,
                 moves,
                 min_range_m,
@@ -542,6 +544,47 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 unarmed,
                 ..
             } => {
+                if *hunt_players == Some(true) {
+                    if pilot.is_some() || spar.is_some() || *unarmed == Some(true) || ship.is_some() || target_ball_id.is_some() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_hunt".into(),
+                            message: "kite_drill with hunt_players cannot also set pilot, spar, unarmed, ship, or target_ball_id".into(),
+                        });
+                    }
+                    if !types.is_empty() || !kills_wanted.is_empty() || frail_only.is_some() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_hunt".into(),
+                            message: "kite_drill with hunt_players cannot also set raider kinds (types, kills_wanted, or frail_only)".into(),
+                        });
+                    }
+                    if let Some(h) = *min_hours
+                        && (!h.is_finite() || h < 0.0)
+                    {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_hunt".into(),
+                            message: format!("kite_drill min_hours must be finite and >= 0, got {h}"),
+                        });
+                    }
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        step: Some(idx),
+                        code: "elevated_action".into(),
+                        message: "kite_drill with hunt_players uses elevated action attack_player".into(),
+                    });
+                } else if min_hours.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "kite_drill_hunt".into(),
+                        message: "kite_drill min_hours requires hunt_players: true".into(),
+                    });
+                }
                 if let Some(pilot_id) = *pilot {
                     if pilot_id == 0 {
                         diagnostics.push(Diagnostic {

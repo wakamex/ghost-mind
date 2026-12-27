@@ -396,6 +396,8 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             cross_mps,
             moves,
             pilot,
+            hunt_players,
+            min_hours,
             spar,
             ..
         } => {
@@ -416,6 +418,8 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "cross_mps": cross_mps,
                 "moves": moves,
                 "pilot": pilot,
+                "hunt_players": *hunt_players == Some(true),
+                "min_hours": min_hours,
                 "spar_with": spar.as_ref().map(|spar| &spar.with),
             })
         }

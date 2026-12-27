@@ -2126,6 +2126,7 @@ async fn a_pilot_drill_opens_fire_with_advisory_warnings_when_policy_or_lists_ob
         tier: crate::overlay::PilotThreatTier::Friend,
         cast_ability: Default::default(),
         parked_radius_m: None,
+        hours_played: None,
         notes: String::new(),
     };
     let tribe_id = pilot_id("TargetPilot");
@@ -2240,6 +2241,7 @@ async fn an_unarmed_pilot_drill_with_a_friend_flies_moves_and_break_off_without_
         tier: crate::overlay::PilotThreatTier::Friend,
         cast_ability: Default::default(),
         parked_radius_m: None,
+        hours_played: None,
         notes: String::new(),
     };
     for (case, fields, expects_break_off) in [
@@ -2334,6 +2336,7 @@ async fn a_pilot_drill_logs_advisory_on_tribe_list_error_without_caching_empty_a
         tier: crate::overlay::PilotThreatTier::Hunter,
         cast_ability: Default::default(),
         parked_radius_m: None,
+        hours_played: None,
         notes: String::new(),
     }];
 
@@ -2367,6 +2370,137 @@ async fn a_pilot_drill_logs_advisory_on_tribe_list_error_without_caching_empty_a
         advisories.iter().any(|w| w.contains("tribe")),
         "missing tribe-member advisory: {advisories:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hunt_players_enforces_standing_rule_and_engages_flying_solo_target_with_or_without_duel_table() {
+    use crate::lint::{LintOptions, Severity, lint_mission};
+    use crate::mission::{format_mission_text, parse_mission_doc_str};
+
+    // 1. Plain-text round-trip, strict lint, and attack_player permission check.
+    let src = "\
+mission \"Auto Hunt\"
+format 1
+allow scopes observe, nav, ship, combat
+allow actions attack_player
+---
+kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
+";
+    let doc = parse_mission_doc_str(src).unwrap();
+    doc.check_allow().unwrap();
+    let lint = lint_mission(&doc, LintOptions { strict: true });
+    assert!(lint.diagnostics.iter().all(|d| d.severity != Severity::Error), "{:?}", lint.diagnostics);
+    assert!(lint.diagnostics.iter().any(|d| d.code == "elevated_action"));
+    let reparsed = parse_mission_doc_str(&format_mission_text(&doc).unwrap()).unwrap();
+    assert_eq!(doc.steps, reparsed.steps);
+
+    let step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "hunt_players": true,
+        "min_hours": 20.0,
+        "watch_s": 5.0,
+        "max_shots": 1
+    }))
+    .unwrap();
+
+    let flying_target_at = |id: &'static str, name: &'static str, pid: u64, dist_m: f64| {
+        let mut npc = Npc::player(id, name, pid, add(SHIP, [0.0, dist_m, 0.0]));
+        npc.velocity = [40.0, 0.0, 0.0];
+        npc
+    };
+    let flying_target = |id: &'static str, name: &'static str, pid: u64| flying_target_at(id, name, pid, 14_000.0);
+    let make_opts = |hours: Option<f64>, never: Option<Vec<u64>>, policy: Option<Arc<crate::duel::DuelPolicy>>, creche_sys: Vec<u64>| {
+        let mut overlay = LocalOverlay {
+            never_attack: never,
+            creche_systems: creche_sys,
+            ..LocalOverlay::default()
+        };
+        if let Some(h) = hours {
+            overlay.pilot_hours.insert("42001".into(), h);
+        }
+        let mut opts = RunOptions::by(overlay);
+        opts.limits.duel_policy = policy;
+        opts.limits.self_character_id = Some(OUR_PILOT);
+        opts
+    };
+    let good_policy = pilot_policy("TargetPilot", 0.0, 3_600);
+    let bad_policy = pilot_policy("TargetPilot", 0.50, 3_600);
+
+    // 2. Skip cases: < 20 h, unknown hours, missing never_attack, on never_attack, Creche system, not alone, parked, out of reach, bad odds.
+    let skip_cases: Vec<(&str, Vec<Npc>, RunOptions)> = vec![
+        ("under_20h", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(19.5), Some(vec![]), None, vec![])),
+        ("unknown_hours", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(None, Some(vec![]), None, vec![])),
+        ("missing_never_attack", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(40.0), None, None, vec![])),
+        ("never_attack", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(40.0), Some(vec![42001]), None, vec![])),
+        ("creche_system", vec![flying_target("p-1", "TargetPilot", 42001)], make_opts(Some(40.0), Some(vec![]), None, vec![30_000_001])),
+        (
+            "not_alone",
+            vec![
+                flying_target_at("p-1", "TargetPilot", 42001, 60_000.0),
+                flying_target_at("p-2", "Wingman", 42002, 65_000.0),
+            ],
+            make_opts(Some(40.0), Some(vec![]), None, vec![]),
+        ),
+        (
+            "parked",
+            vec![Npc::player("p-1", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))],
+            make_opts(Some(40.0), Some(vec![]), None, vec![]),
+        ),
+        (
+            "out_of_reach",
+            vec![flying_target_at("p-1", "TargetPilot", 42001, 200_000.0)],
+            make_opts(Some(40.0), Some(vec![]), None, vec![]),
+        ),
+        (
+            "bad_odds",
+            vec![flying_target_at("p-1", "TargetPilot", 42001, 60_000.0)],
+            make_opts(Some(40.0), Some(vec![]), Some(bad_policy), vec![]),
+        ),
+    ];
+    for (case, npcs, opts) in skip_cases {
+        let mut game = range(&[]);
+        game.npcs = npcs;
+        let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 0, "{case}: must not shoot: {out}");
+        assert!(out["picked"].is_null(), "{case}: must not pick: {out}");
+    }
+
+    // 2b. Damaged ship (hull_frac <= 0.40) without a duel policy must skip rather than arming and retreating.
+    {
+        let mut game = range(&[]);
+        game.ship.hull_damage = 1_400.0;
+        game.npcs = vec![flying_target_at("p-1", "TargetPilot", 42001, 40_000.0)];
+        let opts = make_opts(Some(40.0), Some(vec![]), None, vec![]);
+        let out = game.share(async |mut link| execute_step(&mut link, &step, 1_400.0, &opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 0, "low_hull: must not shoot: {out}");
+        assert!(out["picked"].is_null(), "low_hull: must not pick: {out}");
+    }
+
+    // 2c. Standalone run with self_character_id = None still fetches character_id and protects tribe members.
+    {
+        let mut game = range(&[]);
+        game.tribe = Some(vec!["Ally"]);
+        let mut ally = Npc::player("p-ally", "Ally", pilot_id("Ally"), add(SHIP, [0.0, 14_000.0, 0.0]));
+        ally.velocity = [40.0, 0.0, 0.0];
+        game.npcs = vec![ally];
+        let mut opts = make_opts(Some(40.0), Some(vec![]), None, vec![]);
+        Arc::make_mut(&mut opts.overlay).pilot_hours.insert(pilot_id("Ally").to_string(), 40.0);
+        opts.limits.self_character_id = None;
+        let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 0, "tribe_with_unset_self_id: must not shoot tribe member: {out}");
+        assert!(out["picked"].is_null(), "tribe_with_unset_self_id: must not pick tribe member: {out}");
+    }
+
+    // 3. Qualifying flying solo target (>= 20 h, alone even beside our tribe wingman): fires WITH good table AND WITHOUT any table.
+    for (case, policy) in [("with_table", Some(good_policy)), ("without_table", None)] {
+        let mut game = range(&[]);
+        game.tribe = Some(vec!["Ally"]);
+        let ally = Npc::player("p-ally", "Ally", pilot_id("Ally"), add(SHIP, [0.0, -5_000.0, 0.0]));
+        game.npcs = vec![flying_target("p-1", "TargetPilot", 42001), ally];
+        let opts = make_opts(Some(25.0), Some(vec![]), policy, vec![]);
+        let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 1, "{case}: expected shot fired: {out}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2865,6 +2999,8 @@ fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_
         moves: None,
         offline_after: false,
         pilot: None,
+        hunt_players: false,
+        min_hours: None,
         spar: None,
     }
 }

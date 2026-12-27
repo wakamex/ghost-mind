@@ -97,6 +97,8 @@ pub struct PilotProfile {
     pub cast_ability: CastCapability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_radius_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours_played: Option<f64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
 }
@@ -200,8 +202,16 @@ pub struct LocalOverlay {
     pub avoid_pilots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pilot_profiles: Vec<PilotProfile>,
+    /// Observed total hours played by pilot character ID (`"42001" = 42.5`), used by
+    /// `kite_drill` with `hunt_players = true` to enforce the minimum hours-played floor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pilot_hours: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_systems: Vec<u64>,
+    /// Solar system IDs known to contain Creches, excluded from autonomous `hunt_players` picks
+    /// in addition to live nearby Creche structure checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub creche_systems: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routine_scopes: Vec<String>,
     /// Ways through the creches, by the type name of their structure (`[creches."Old Creche"]`).
@@ -247,6 +257,21 @@ impl LocalOverlay {
     /// Whether `pilot_id` is listed in `never_attack`.
     pub fn is_never_attack(&self, pilot_id: u64) -> bool {
         self.never_attack.as_ref().is_some_and(|ids| ids.contains(&pilot_id))
+    }
+
+    /// Hours played for `pilot_id` (or matching `pilot_name` in `pilot_profiles`), if known.
+    pub fn hours_played(&self, pilot_id: u64, pilot_name: &str) -> Option<f64> {
+        if let Some(&h) = self.pilot_hours.get(&pilot_id.to_string()) {
+            return Some(h);
+        }
+        let name = pilot_name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        self.pilot_profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .and_then(|p| p.hours_played)
     }
 
     /// The first of the `slug_blockers` in the system `solar_system_id` that the line from `from` to `to` passes

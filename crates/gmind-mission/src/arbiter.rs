@@ -2035,7 +2035,15 @@ pub(crate) fn flies_drill(goal: &GoalKind) -> bool {
     match goal {
         GoalKind::Sequence { steps, cursor } => steps.iter().skip(*cursor).any(flies_drill),
         GoalKind::DelegatedStep { step, completed, .. } => {
-            !completed && matches!(**step, Step::KiteDrill { unarmed, pilot, ref ship, .. } if unarmed != Some(true) && pilot.is_none() && ship.is_none())
+            !completed
+                && matches!(
+                    **step,
+                    Step::KiteDrill { unarmed, pilot, hunt_players, ref ship, .. }
+                        if unarmed != Some(true)
+                            && pilot.is_none()
+                            && hunt_players != Some(true)
+                            && ship.is_none()
+                )
         }
         _ => false,
     }

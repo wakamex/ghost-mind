@@ -1308,9 +1308,11 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut move_up_m = None;
             let mut watch_s = None;
             let mut pilot = None;
+            let mut hunt_players = None;
+            let mut min_hours = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("weapon=") {
-                    weapon = Some(ModuleTarget::ByName(v.to_owned()));
+                    weapon = Some(Box::new(ModuleTarget::ByName(v.to_owned())));
                 } else if let Some(v) = tok.strip_prefix("types=") {
                     types = v
                         .split(',')
@@ -1389,6 +1391,12 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     watch_s = Some(v.parse().context("invalid watch_s")?);
                 } else if let Some(v) = tok.strip_prefix("pilot=") {
                     pilot = Some(v.parse().context("invalid pilot")?);
+                } else if tok == "hunt_players" {
+                    hunt_players = Some(true);
+                } else if let Some(v) = tok.strip_prefix("hunt_players=") {
+                    hunt_players = Some(v.parse().context("invalid hunt_players boolean")?);
+                } else if let Some(v) = tok.strip_prefix("min_hours=") {
+                    min_hours = Some(v.parse().context("invalid min_hours")?);
                 } else {
                     return Err(refused_token("kite_drill", tok));
                 }
@@ -1423,6 +1431,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 move_up_m,
                 watch_s,
                 pilot,
+                hunt_players,
+                min_hours,
                 spar: None,
             };
             step.validate_kite_drill_ship()?;
@@ -2119,6 +2129,8 @@ fn format_plain_step(step: &Step) -> Result<String> {
             move_up_m,
             watch_s,
             pilot,
+            hunt_players,
+            min_hours,
             spar,
         } => {
             if target_ball_id.is_some() {
@@ -2134,7 +2146,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
                 bail!("cannot format kite_drill moves into portable plain text");
             }
             let mut s = "kite_drill".to_owned();
-            match weapon {
+            match weapon.as_deref() {
                 Some(ModuleTarget::ByName(name)) => s.push_str(&format!(" weapon=\"{name}\"")),
                 Some(ModuleTarget::ByType(spec)) => s.push_str(&format!(" weapon=\"{}\"", spec.type_name)),
                 Some(ModuleTarget::ById(id)) => bail!("cannot format numeric module_id {id} into portable plain text"),
@@ -2215,6 +2227,12 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if let Some(v) = watch_s {
                 s.push_str(&format!(" watch_s={v}"));
+            }
+            if let Some(v) = hunt_players {
+                s.push_str(&format!(" hunt_players={v}"));
+            }
+            if let Some(v) = min_hours {
+                s.push_str(&format!(" min_hours={v}"));
             }
             Ok(s)
         }
@@ -2440,7 +2458,10 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
             "fires at raiders".into(),
         ),
         (
-            has(|step| matches!(step, Step::KiteDrill { pilot: Some(_), unarmed, .. } if *unarmed != Some(true))),
+            has(|step| {
+                matches!(step, Step::KiteDrill { pilot: Some(_), unarmed, .. } if *unarmed != Some(true))
+                    || matches!(step, Step::KiteDrill { hunt_players: Some(true), .. })
+            }),
             "attacks one player's ship".into(),
         ),
         (
@@ -2681,6 +2702,12 @@ pub(crate) fn describe_step(step: &Step) -> String {
         }
         Step::KiteDrill { pilot: Some(id), .. } => {
             format!("Attack player pilot {id} with kite_drill (attack_player)")
+        }
+        Step::KiteDrill { hunt_players: Some(true), min_hours, .. } => {
+            let min_h = min_hours.unwrap_or(20.0);
+            format!(
+                "Pick and attack one qualifying flying solo player ship (>= {min_h:.0} h played, not on never_attack, outside Creches) with kite_drill (attack_player)"
+            )
         }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),
         other => STEP_DOCS.iter().find(|doc| doc.kind == other.kind()).map_or("", |doc| doc.summary).into(),

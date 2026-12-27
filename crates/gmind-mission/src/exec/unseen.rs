@@ -178,8 +178,8 @@ mod tests {
         let friend: Change = |game, options| {
             put_beside(game, "Friend", 40.0);
             let (name, tier) = ("Friend".into(), PilotThreatTier::Friend);
-            let (cast_ability, parked_radius_m, notes) = Default::default();
-            options.limits.pilot_profiles = vec![PilotProfile { name, tier, cast_ability, parked_radius_m, notes }];
+            let (cast_ability, parked_radius_m, hours_played, notes) = Default::default();
+            options.limits.pilot_profiles = vec![PilotProfile { name, tier, cast_ability, parked_radius_m, hours_played, notes }];
         };
         let with_a_friend: Change = |game, options| {
             put_beside(game, "Stranger", 40.0);
