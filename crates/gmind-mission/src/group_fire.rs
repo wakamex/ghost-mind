@@ -259,7 +259,7 @@ impl Arms {
     /// The weapons of `player`.
     fn shots<'a>(&'a self, player: &'a NearbyShipSummary) -> Vec<Shot<'a>> {
         let leap_mps = self.lookup(&self.leap_mps, player).copied().unwrap_or(UNKNOWN_LEAP_MPS);
-        let shot = |name, together, other: Option<&'a Weapon>| {
+        let shot = |name, together, other: Option<&'a Weapon>, assumed: bool| {
             let range_m = other.map_or(LASER_KILL_RANGE_M, |weapon| weapon.range_m);
             let short_m = player.distance_m - range_m;
             let from_s = if short_m > 0.0 {
@@ -267,20 +267,20 @@ impl Arms {
             } else {
                 0.0
             };
-            Shot { player, name, together, other, range_m, from_s, until_s: f64::INFINITY }
+            Shot { player, name, together, other, assumed, range_m, from_s, until_s: f64::INFINITY }
         };
         let listed = self.lookup(&self.pilots, player).into_iter().flatten();
         let mut shots: Vec<Shot<'a>> = listed
             .filter_map(|(name, together)| {
                 let together = vec![(1.0, *together)];
                 if name == CUTTING_LASER {
-                    return Some(shot(CUTTING_LASER, together, None));
+                    return Some(shot(CUTTING_LASER, together, None, false));
                 }
-                Some(shot(name, together, Some(self.weapons.get(name)?)))
+                Some(shot(name, together, Some(self.weapons.get(name)?), false))
             })
             .collect();
         if shots.is_empty() {
-            shots.push(shot(CUTTING_LASER, self.unknown.clone(), None));
+            shots.push(shot(CUTTING_LASER, self.unknown.clone(), None, true));
         }
         shots
     }
@@ -352,6 +352,8 @@ struct Shot<'a> {
     /// The chance of each number of them that fire as one.
     together: Vec<(f64, f64)>,
     other: Option<&'a Weapon>,
+    /// True when the weapon was assumed because the pilot was not listed in the weapons file.
+    assumed: bool,
     range_m: f64,
     /// Seconds until it can open fire, and until the ship is out of its reach.
     from_s: f64,
@@ -416,13 +418,16 @@ pub(crate) fn chance_to_die_by(gone_s: f64, players: &[NearbyShipSummary], arms:
     arms.death_chance(&fired_on.collect::<Vec<_>>(), hull_left)
 }
 
-/// A player who could hit the ship before it got away.
+/// A player who could hit the ship before it got away (hypothetical exposure, not an observed attack).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attacker {
     pub ball_id: String,
     pub name: String,
     pub distance_m: f64,
     pub weapon: String,
+    /// True when `weapon` is an assumed default because the pilot is not listed in the weapons file.
+    #[serde(default)]
+    pub weapon_assumed: bool,
     /// How many of them fire as one, where that is known.
     pub together: Option<f64>,
     /// Seconds until they have the ship in reach.
@@ -435,6 +440,7 @@ pub struct Attacker {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Exposure {
     /// Those who could hit the ship before it got away, nearest first.
+    #[serde(rename = "could_fire", alias = "attackers")]
     pub attackers: Vec<Attacker>,
     pub hull_left: f64,
     /// How fast the ship's Leap would carry it away, in m/s on average.
@@ -442,8 +448,9 @@ pub struct Exposure {
     /// Seconds for which the game still holds the ship after a landing. The other numbers leave them out,
     /// because until then the ship can no more leave than decide to stay.
     pub held_s: f64,
-    /// Damage by the time the ship is out of everyone's reach, if they all use standard lenses and the
-    /// likeliest number of weapons.
+    /// Expected damage by the time the ship is out of everyone's reach if they all attacked now,
+    /// using standard lenses and the likeliest number of weapons.
+    #[serde(rename = "expected_damage_if_attacked", alias = "damage_at_escape")]
     pub damage_at_escape: f64,
     /// Seconds until then.
     pub seconds_to_safety: f64,
@@ -483,7 +490,8 @@ impl Exposure {
             name: shot.player.label().to_owned(),
             distance_m: shot.player.distance_m,
             weapon: shot.name.to_owned(),
-            together: (shot.together.len() == 1).then(|| shot.likeliest()),
+            weapon_assumed: shot.assumed,
+            together: (!shot.assumed && shot.together.len() == 1).then(|| shot.likeliest()),
             from_s: shot.from_s,
         });
         Self {
@@ -522,24 +530,30 @@ impl Exposure {
         self.max_death_chance < 1.0 && self.death_chance > self.max_death_chance
     }
 
-    /// Who could hit the ship, in words.
+    /// Who could fire on the ship, in words (marking assumed weapons explicitly).
     pub fn who(&self) -> String {
         let players = self.attackers.iter().map(|p| {
-            let known = p.together.map(|n| format!(" with {n} x {}", p.weapon)).unwrap_or_default();
+            let weapon = if p.weapon_assumed {
+                format!(" (assumed {})", p.weapon)
+            } else if let Some(n) = p.together {
+                format!(" with {n} x {}", p.weapon)
+            } else {
+                format!(" with {}", p.weapon)
+            };
             let comes = if p.from_s > 0.0 {
                 format!(", in reach after {:.1} s", p.from_s)
             } else {
                 String::new()
             };
-            format!("\"{}\" {:.1} km{known}{comes}", p.name, p.distance_m / 1000.0)
+            format!("\"{}\" {:.1} km{weapon}{comes}", p.name, p.distance_m / 1000.0)
         });
         players.collect::<Vec<_>>().join("; ")
     }
 
-    /// The numbers in words, for a refusal.
+    /// The hypothetical exposure estimate in words, phrased explicitly so it cannot be mistaken for an observed hit.
     pub fn reason(&self) -> String {
         format!(
-            "if every player attacked now ({}), the ship would take {:.0} damage on {:.0} hull points in the {:.1} s it usually needs to get away ({:.0}% chance of dying)",
+            "estimate only (no hit): if every player who could fire attacked now ({}), expected damage is {:.0} on {:.0} hull points in the {:.1} s needed to get away ({:.0}% estimated chance of dying)",
             self.who(),
             self.damage_at_escape,
             self.hull_left,
@@ -828,11 +842,19 @@ mod tests {
         let (single, quad, unknown) = (near("Single"), near("Quad"), near("Stranger"));
         assert!(quad.death_chance > 0.9, "{quad:?}");
         let words = quad.reason();
+        assert!(words.starts_with("estimate only (no hit): if every player who could fire attacked now "), "{words}");
         assert!(words.contains("\"Quad\" 3.0 km with 4 x Cutting Laser)"), "{words}");
-        // One unknown ship in ten has four.
+        assert!(!quad.attackers[0].weapon_assumed);
+        // One unknown ship in ten has four, and its weapon is explicitly marked as assumed.
         let mixed = 0.1 * quad.death_chance + 0.9 * single.death_chance;
         assert!((unknown.death_chance - mixed).abs() < 1e-9, "{unknown:?}");
         assert_eq!(unknown.attackers[0].together, None);
+        assert!(unknown.attackers[0].weapon_assumed);
+        assert!(unknown.reason().contains("\"Stranger\" 3.0 km (assumed Cutting Laser)"), "{}", unknown.reason());
+        let encoded = serde_json::to_value(&unknown).unwrap();
+        assert!(encoded.get("could_fire").is_some() && encoded.get("attackers").is_none());
+        assert!(encoded.get("expected_damage_if_attacked").is_some() && encoded.get("damage_at_escape").is_none());
+        assert_eq!(encoded["could_fire"][0]["weapon_assumed"], true);
         // One stranger is a small risk by default, two are not.
         let alone = |players: usize| {
             let players = ships(&vec![("Stranger", 3.0); players]);

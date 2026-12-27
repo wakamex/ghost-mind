@@ -392,7 +392,8 @@ fn listed<'a>(ships: impl Iterator<Item = &'a NearbyShipSummary>) -> String {
 pub struct Raid {
     /// Those who would do a point of damage or more on average to a ship that casts at once, nearest first.
     pub raiders: Vec<NearbyShipSummary>,
-    /// Hull points that they would take together on average.
+    /// Expected hull points that they would take together on average if they all attacked now.
+    #[serde(rename = "expected_damage_if_attacked")]
     pub damage: f64,
     pub hull_left: f64,
     pub death_chance: f64,
@@ -460,6 +461,12 @@ impl Raid {
         self.corruption_chance > MAX_DEATH_CHANCE
     }
 
+    /// Whether this raid record represents a hypothetical pre-attack estimate rather than an active
+    /// live condition (active Corruption or active raider weapon overheating).
+    pub fn is_estimate(&self) -> bool {
+        !self.is_corrupting() && !self.weapon_overheated
+    }
+
     pub fn must_leave(&self) -> bool {
         self.death_chance > MAX_DEATH_CHANCE || self.is_corrupting() || self.weapon_overheated
     }
@@ -500,8 +507,8 @@ impl Raid {
         if self.is_to_be_avoided() && !is_deadly {
             let chance = 100.0 * self.corruption_chance;
             return format!(
-                "if every raider attacked now ({who}), a hit would bring Corruption to the pilot's shell before a cast \
-                 has taken the ship away ({chance:.0}% likely)"
+                "estimate only (no hit): if every raider attacked now ({who}), a hit would bring Corruption to the \
+                 pilot's shell before a cast has taken the ship away ({chance:.0}% estimated chance)"
             );
         }
         if self.weapon_overheated && !is_deadly && !self.is_corrupting() {
@@ -510,8 +517,8 @@ impl Raid {
             );
         }
         format!(
-            "if every raider attacked now ({who}), the ship would take some {:.0} damage on {:.0} hull points in the \
-             {:.0} s until {takes} it away ({:.0}% chance of dying)",
+            "estimate only (no hit): if every raider attacked now ({who}), expected damage is some {:.0} on {:.0} hull \
+             points in the {:.0} s until {takes} it away ({:.0}% estimated chance of dying)",
             self.damage,
             self.hull_left,
             self.gone_s,
@@ -903,21 +910,21 @@ mod tests {
     #[test]
     fn the_reason_tells_who_how_much_and_how_likely() {
         let two = [("Shambler", 7.0), ("Frail Mycena", 0.8)];
-        let who = "if every raider attacked now (\"Frail Mycena\" 0.8 km; \"Shambler\" 7.0 km), the ship would take some";
-        let by_cast = "411 damage on 600 hull points in the 39 s until a cast has taken it away (8% chance of dying)";
+        let who = "estimate only (no hit): if every raider attacked now (\"Frail Mycena\" 0.8 km; \"Shambler\" 7.0 km), expected damage is some";
+        let by_cast = "411 on 600 hull points in the 39 s until a cast has taken it away (8% estimated chance of dying)";
         assert_eq!(raid(&two, 600.0).reason(), format!("{who} {by_cast}"));
-        let by_leap = "129 damage on 600 hull points in the 62 s until a Leap and then a cast have taken it away \
-                       (0% chance of dying)";
+        let by_leap = "129 on 600 hull points in the 62 s until a Leap and then a cast have taken it away \
+                       (0% estimated chance of dying)";
         assert_eq!(raid_before_a_leap(&two, 600.0).reason(), format!("{who} {by_leap}"));
         // Corruption goes before what the ship would survive.
         let armilla = [("Armilla", 5.0)];
-        let would = "if every raider attacked now (\"Armilla\" 5.0 km), a hit would bring Corruption to the pilot's \
-                     shell before a cast has taken the ship away (100% likely)";
+        let would = "estimate only (no hit): if every raider attacked now (\"Armilla\" 5.0 km), a hit would bring Corruption to the pilot's \
+                     shell before a cast has taken the ship away (100% estimated chance)";
         assert_eq!(raid(&armilla, 3_850.0).reason(), would);
         let risen = Target { corruption: Some(0.049), ..ship(3_850.0) };
         let reason = Raid::new(raiders(&armilla).into_iter(), risen).reason();
         assert_eq!(reason, "Corruption is at 5% in the pilot's shell, with raiders in reach (\"Armilla\" 5.0 km)");
-        assert!(raid(&[("Armilla", 0.0); 20], 100.0).reason().ends_with("(100% chance of dying)"));
+        assert!(raid(&[("Armilla", 0.0); 20], 100.0).reason().ends_with("(100% estimated chance of dying)"));
     }
 
     #[test]
@@ -930,7 +937,7 @@ mod tests {
         assert_eq!((warned(&silphids).len(), warned(&raiders).len()), (1, 1));
         let told = warned(&[&silphids[..], &raiders[..]].concat());
         assert_eq!(told.len(), 2, "{told:?}");
-        let raiders = "if every raider attacked now (\"Shambler\" 1.0 km; \"Watcher\" 1.5 km; \"Shambler\" 2.0 km), ";
+        let raiders = "estimate only (no hit): if every raider attacked now (\"Shambler\" 1.0 km; \"Watcher\" 1.5 km; \"Shambler\" 2.0 km), ";
         assert!(told[0].starts_with(raiders), "{told:?}");
         let silphids = "\"Silphid Guard\" 0.1 km; \"Silphid\" 14.0 km leave a ship alone until a laser touches one ";
         assert!(told[1].starts_with(silphids), "{told:?}");

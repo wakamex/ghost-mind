@@ -495,8 +495,11 @@ mod tests {
         // It passes 5 km away and is too far off to come in time after 100 s.
         game.players = vec![("Passer", [500_000.0, 5_000.0, 15_000.0], [0.0, 0.0, -500.0])];
         let verdicts = decisions(game, &SafetyLimits::default(), "group_fire").await;
+        assert_eq!(verdicts[0]["estimate"], json!(true));
+        assert_eq!(verdicts[0]["could_fire"][0]["weapon_assumed"], json!(true));
+        assert!(verdicts[0]["summary"].as_str().unwrap().contains("assumed Cutting Laser"));
         let verdicts: Vec<_> =
-            verdicts.iter().map(|v| (v["verdict"].clone(), v["attackers"][0]["name"].clone())).collect();
+            verdicts.iter().map(|v| (v["verdict"].clone(), v["could_fire"][0]["name"].clone())).collect();
         assert_eq!(verdicts, [(json!("stay"), json!("Passer")), (json!("stay"), Value::Null)]);
     }
 

@@ -2271,13 +2271,13 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
     let (verdict, numbers) = match &snapshot.danger {
         Some(danger) if danger.must_leave() => ("leave", json!(danger)),
         Some(danger) => ("stay", json!(danger)),
-        None if snapshot.nearby_players.is_empty() => ("stay", json!({"attackers": []})),
+        None if snapshot.nearby_players.is_empty() => ("stay", json!({"could_fire": []})),
         None if snapshot.stranded => ("stranded", json!({})),
         None => ("by_distance", json!({})),
     };
     let verdict = if snapshot.stronger.is_empty() { verdict } else { "leave" };
-    let attackers = numbers["attackers"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str());
-    let mut who: Vec<&str> = attackers.chain(snapshot.stronger.iter().map(|ship| &ship.name[..])).collect();
+    let could_fire = numbers["could_fire"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str());
+    let mut who: Vec<&str> = could_fire.chain(snapshot.stronger.iter().map(|ship| &ship.name[..])).collect();
     who.sort_unstable();
     let mut friends: Vec<&str> = snapshot.friends.iter().map(|ship| ship.name.as_str()).collect();
     friends.sort_unstable();
@@ -2285,17 +2285,20 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         ("stay", true) => String::new(),
         _ => format!("{verdict} {} beside {}", who.join(", "), friends.join(", ")),
     };
-    let mut record = json!({"verdict": verdict, "friends": friends});
+    let mut record = json!({"verdict": verdict, "estimate": true, "friends": friends});
     if !snapshot.stronger.is_empty() {
         record["stronger"] = json!(snapshot.stronger);
     }
     if let (Some(record), Value::Object(numbers)) = (record.as_object_mut(), numbers) {
         record.extend(numbers);
     }
-    if let Some(danger) = &snapshot.danger
-        && (danger.max_death_chance - group_fire::MAX_DEATH_CHANCE).abs() > 1e-9
-    {
-        record["max_death_chance"] = json!(danger.max_death_chance);
+    if let Some(danger) = &snapshot.danger {
+        if !danger.attackers.is_empty() {
+            record["summary"] = json!(danger.reason());
+        }
+        if (danger.max_death_chance - group_fire::MAX_DEATH_CHANCE).abs() > 1e-9 {
+            record["max_death_chance"] = json!(danger.max_death_chance);
+        }
     }
     client.log_change("group_fire", &key, record);
     if let Some(raid) = &snapshot.raid {
@@ -2306,6 +2309,10 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         };
         let mut record = json!(raid);
         record["verdict"] = json!(verdict);
+        record["estimate"] = json!(raid.is_estimate());
+        if !raid.raiders.is_empty() {
+            record["summary"] = json!(raid.reason());
+        }
         client.log_change("raid", &key, record);
     }
 }
@@ -3306,9 +3313,9 @@ mod tests {
             let verdict = evaluate_preflight(&damaged, &limits);
             assert!(!verdict.is_safe());
             let reason = &verdict.reasons()[0];
-            assert!(reason.contains("\"Stranger 0\" 3.0 km"), "{reason}");
+            assert!(reason.contains("\"Stranger 0\" 3.0 km (assumed Cutting Laser)"), "{reason}");
             assert!(reason.contains("on 300 hull points"), "{reason}");
-            assert!(reason.contains("(100% chance of dying)"), "{reason}");
+            assert!(reason.contains("(100% estimated chance of dying)"), "{reason}");
         }
     }
 

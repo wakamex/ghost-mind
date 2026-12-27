@@ -532,7 +532,7 @@ pub(crate) async fn cmd_status(
     if let Some(danger) = &snap.danger
         && !danger.attackers.is_empty()
     {
-        println!("Risk: {}", danger.reason());
+        println!("Risk (estimate): {}", danger.reason());
     }
 
     if let Some(arr) = modules["modules"].as_array()

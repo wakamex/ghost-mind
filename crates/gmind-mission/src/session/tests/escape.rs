@@ -1837,11 +1837,12 @@ async fn the_daemon_leaps_out_of_a_group_it_could_not_leave_in_time_and_logs_the
     let verdicts = named(&log, "group_fire");
     let told: Vec<_> = verdicts
         .iter()
-        .map(|v| (v["verdict"].as_str().unwrap(), v["attackers"].as_array().unwrap().len()))
+        .map(|v| (v["verdict"].as_str().unwrap(), v["could_fire"].as_array().unwrap().len()))
         .collect();
     assert_eq!((told[0], told[told.len() - 1]), (("leave", 3), ("stay", 0)), "{told:?}");
+    assert_eq!(verdicts[0]["estimate"], json!(true));
     assert!(verdicts[0]["death_chance"].as_f64().unwrap() > 0.5);
-    assert!(verdicts[0]["damage_at_escape"].as_f64().unwrap() > 2_100.0);
+    assert!(verdicts[0]["expected_damage_if_attacked"].as_f64().unwrap() > 2_100.0);
     assert!(verdicts[0]["seconds_to_safety"].as_f64().unwrap() > 9.0);
 }
 
@@ -1877,10 +1878,12 @@ async fn the_daemon_leaves_a_neighbour_once_the_weapons_file_shows_linked_lasers
         let _ = std::fs::remove_dir_all(&beside);
 
         let verdicts = named(&log, "group_fire");
-        let told = |i: usize| (&verdicts[i]["verdict"], &verdicts[i]["attackers"][0]["together"]);
+        let told = |i: usize| (&verdicts[i]["verdict"], &verdicts[i]["could_fire"][0]["together"]);
         assert_eq!(told(0), (&json!("stay"), &Value::Null), "{tag}");
+        assert_eq!(verdicts[0]["could_fire"][0]["weapon_assumed"], json!(true));
         if leaves {
             assert_eq!(told(1), (&json!("leave"), &json!(4.0)));
+            assert_eq!(verdicts[1]["could_fire"][0]["weapon_assumed"], json!(false));
             assert_eq!(named(&log, "overlay_reloaded")[0]["known_weapons"], 1);
             let left_s = game.engaged[0].0;
             assert!((10.0..20.0).contains(&left_s), "left after {left_s:.1} s");
