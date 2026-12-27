@@ -42,7 +42,9 @@ use crate::exec::laid_cast::LEFT_BEHIND;
 use crate::exec::leap::{LEAPING_MPS, LeapLeg, LegState};
 use crate::exec::nav::{DetourQuery, DetourReply, flight_end};
 use crate::exec::pace::{Refusals, SOON};
-use crate::exec::repair::{has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair};
+use crate::exec::repair::{
+    fitted_idle_repair_unit, has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair,
+};
 use crate::exec::shell::{INOCULATION, wants_inoculation};
 use crate::exec::shield;
 use crate::exec::wreck::visits_by_then;
@@ -108,6 +110,7 @@ const STOP_REPAIR_TICKS: u64 = 16;
 /// The goal ids of some orders of the daemon's own.
 const PARKING: &str = "P1:park";
 const HOLDING: &str = "P1:hold";
+const SHIELDING: &str = "P1:shield";
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
 const GUN_SHOWS: Duration = Duration::from_secs(10);
@@ -310,6 +313,9 @@ struct Tick {
     /// The goals that have to wait until they may go on, each with the reason.
     held: Vec<String>,
     blocked_slots: HashSet<ResourceSlot>,
+    /// Whether `hold_if_stuck` dropped a non-escape moving or casting order (such as `P1:park` or
+    /// `bingo-home`), so `shield_at_rest` lowers the shield before it.
+    held_own_move: bool,
     /// Whether an order that takes long, or a step, has been seen through since the loop looked at the ship.
     is_out_of_date: bool,
 }
@@ -323,11 +329,40 @@ fn is_own(goal_id: &str) -> bool {
 /// but for its order for power, which the game refuses as long as the generator is offline.
 fn waits_for(goal_id: &str) -> RangeInclusive<Duration> {
     match goal_id {
-        ESCAPE_POWER | PARKING | HOLDING => Duration::ZERO..=Duration::from_secs(5),
+        ESCAPE_POWER | PARKING | HOLDING | SHIELDING => Duration::ZERO..=Duration::from_secs(5),
         REFINING => REFUSED_FOR,
         _ if goal_id.starts_with("P1:") => Duration::ZERO..=Duration::from_secs(60),
         _ => Duration::ZERO..=Duration::ZERO,
     }
+}
+
+/// Whether an order needs the Displacement Shield down before it can run.
+fn order_needs_shield_down(order: &CommandProposal) -> bool {
+    match &order.command {
+        ShipCommand::FlyToPoint { .. } | ShipCommand::EscapeCast | ShipCommand::RepairHull => true,
+        ShipCommand::ExecuteStep { step, .. } => step_needs_shield_down(step),
+        _ => false,
+    }
+}
+
+fn step_needs_shield_down(step: &Step) -> bool {
+    !matches!(
+        step,
+        Step::Wait { .. }
+            | Step::Recharge { .. }
+            | Step::Shield { .. }
+            | Step::Craft { .. }
+            | Step::FinishOrders { .. }
+            | Step::Use { .. }
+            | Step::Refuel { .. }
+            | Step::Install { .. }
+            | Step::InstallExterior { .. }
+            | Step::Uninstall { .. }
+            | Step::SetModuleOnline { .. }
+            | Step::RenameShip { .. }
+            | Step::SetAssemblyPower { .. }
+            | Step::SetAssemblyModuleOnline { .. }
+    )
 }
 
 /// An order of the daemon itself that comes after an escape and before every goal.
@@ -494,6 +529,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.ask_goals(&mut tick);
             }
             self.hold_place(&mut tick).await;
+            self.watch_shield(&mut tick);
             self.hold_refused(&mut tick);
             self.log_mode(&tick.world);
             let (speed_mps, stood_raiders) = (tick.world.snap.speed, tick.world.snap.stands_raiders);
@@ -664,6 +700,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "known_weapons": overlay.arms.known_pilots(),
                         "creches": overlay.creches.keys().collect::<Vec<_>>(),
                         "when_attacked": overlay.when_attacked,
+                        "shield_at_rest": overlay.shield_at_rest,
                     });
                     self.options.log_decision("overlay_reloaded", what);
                     self.options.overlay = Arc::new(overlay);
@@ -905,6 +942,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             orders: Vec::new(),
             held: Vec::new(),
             blocked_slots: HashSet::new(),
+            held_own_move: false,
             is_out_of_date: false,
         }))
     }
@@ -1809,17 +1847,96 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let is_shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
             let can_cast = tick.world.ws.ship_powered && !is_shielded;
             let orders = tick.orders.len();
-            tick.orders.retain(|order| match order.resource {
-                ResourceSlot::HullMotion => false,
-                // That of a mission goes out and tells by its failure what is in its way.
-                ResourceSlot::CastSlot => can_cast || !is_own(&order.goal_id),
-                _ => true,
+            tick.orders.retain(|order| {
+                let keep = match order.resource {
+                    ResourceSlot::HullMotion => false,
+                    // That of a mission goes out and tells by its failure what is in its way.
+                    ResourceSlot::CastSlot => can_cast || !is_own(&order.goal_id),
+                    _ => true,
+                };
+                if !keep && order.priority > 0 && order_needs_shield_down(order) {
+                    tick.held_own_move = true;
+                }
+                keep
             });
             if tick.orders.len() < orders {
                 (stays, self.escape.last_escape_fly) = ("the ship cannot move and stays where it is", None);
             }
         }
         self.client.log_change("held_still", stays, json!({"reason": stays}));
+    }
+
+    /// When `shield_at_rest` is enabled in the overlay, raises a fitted Displacement Shield while
+    /// resting with nothing about to move, cast, or repair, and lowers it before any order that
+    /// needs the ship to move, cast, or repair so that order is never refused.
+    fn watch_shield(&mut self, tick: &mut Tick) {
+        if self.daemon.is_none()
+            || !self.options.overlay.shield_at_rest
+            || self.escape.active
+            || tick.world.ws.docked
+            || !tick.world.ws.ship_powered
+            || self.signals.needs_answers()
+        {
+            return;
+        }
+        let Some(abilities) = self.polls.cached_abilities() else { return };
+        if !shield::has_shield(abilities) {
+            return;
+        }
+        let has_explicit_shield_step = tick.orders.iter().any(|order| {
+            matches!(&order.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Shield { .. }))
+        });
+        if has_explicit_shield_step {
+            return;
+        }
+        let snap = &tick.world.snap;
+        let shield_up = shield::is_up(abilities);
+        if shield_up {
+            let mission_moves = tick.orders.iter().any(order_needs_shield_down);
+            let wants_hull_repair = wants_repair(snap) && fitted_idle_repair_unit(abilities).is_some();
+            if mission_moves || tick.held_own_move || wants_hull_repair {
+                tick.orders.retain(|order| !order_needs_shield_down(order));
+                let why = if wants_hull_repair && !mission_moves && !tick.held_own_move {
+                    "lower Displacement Shield before hull repair".to_owned()
+                } else {
+                    "lower Displacement Shield before moving or casting".to_owned()
+                };
+                let cmd = ShipCommand::ExecuteStep {
+                    step: Box::new(Step::Shield { up: false }),
+                    known_wrecks: Vec::new(),
+                    drill_reach_m: None,
+                };
+                tick.orders.push(own_order(SHIELDING, ResourceSlot::ShipSystem, cmd, why));
+            }
+            return;
+        }
+        if !shield::can_raise(abilities)
+            || snap.cannot_move()
+            || self.state.breaks_off_from.is_some()
+            || self.ship.leap.is_some()
+            || self.ship.flown_by_hand
+            || self.is_order_out()
+            || snap.speed >= CRAFT_PARKED_SPEED_MPS
+            || !snap.is_shaded(self.options.limits.sunlit_k)
+            || tick.held_own_move
+            || tick.orders.iter().any(order_needs_shield_down)
+            || want_ship(&self.state.goals, snap.solar_system_id).next().is_some()
+            || running_repair_unit(abilities).is_some()
+            || (is_damaged(snap) && has_repair_unit(abilities))
+        {
+            return;
+        }
+        let cmd = ShipCommand::ExecuteStep {
+            step: Box::new(Step::Shield { up: true }),
+            known_wrecks: Vec::new(),
+            drill_reach_m: None,
+        };
+        tick.orders.push(own_order(
+            SHIELDING,
+            ResourceSlot::ShipSystem,
+            cmd,
+            "raise Displacement Shield at rest".to_owned(),
+        ));
     }
 
     // ---- P2 and on: the goals ----
@@ -2078,7 +2195,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.polls.forget_surroundings();
         }
         // The next look has to tell whether the unit runs now.
-        if win.resource == ResourceSlot::RepairUnit {
+        if win.resource == ResourceSlot::RepairUnit
+            || matches!(&win.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Shield { .. }))
+        {
             self.polls.forget_abilities();
         }
         let so_far = options.progress.value();

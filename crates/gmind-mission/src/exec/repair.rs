@@ -44,6 +44,12 @@ pub(crate) fn idle_repair_unit(abilities: &Value) -> Option<&Value> {
     unit_with(abilities, "activate_effect").filter(|_| !shield::is_up(abilities))
 }
 
+/// The id of an idle repair unit regardless of whether the Displacement Shield is up, used by
+/// `shield_at_rest` to lower the shield before repairing the hull.
+pub(crate) fn fitted_idle_repair_unit(abilities: &Value) -> Option<&Value> {
+    unit_with(abilities, "activate_effect")
+}
+
 /// The id of a unit that runs, also when it has been told to stop at the end of the run.
 pub(crate) fn running_repair_unit(abilities: &Value) -> Option<&Value> {
     unit_with(abilities, "deactivate_effect")

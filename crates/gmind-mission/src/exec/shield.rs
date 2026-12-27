@@ -32,9 +32,29 @@ fn shields(modules: &Value) -> impl Iterator<Item = &Value> {
     })
 }
 
+/// Whether the ship has a Displacement Shield fitted, by such an answer.
+pub(crate) fn has_shield(modules: &Value) -> bool {
+    shields(modules).next().is_some()
+}
+
 /// Whether a shield of the ship is up or goes up, by such an answer.
 pub(crate) fn is_up(modules: &Value) -> bool {
     shields(modules).any(|shield| shield["active"] == true)
+}
+
+/// Whether a fitted shield is down, off cooldown, online, and ready to be raised.
+pub(crate) fn can_raise(modules: &Value) -> bool {
+    shields(modules).any(|shield| {
+        if shield["active"] == true || shield["cooldown"] == true || shield["online"] == false {
+            return false;
+        }
+        match shield["abilities"].as_array() {
+            Some(abilities) if !abilities.is_empty() => abilities
+                .iter()
+                .any(|ability| ability["ability"] == "activate_effect" && ability["usable"] != false),
+            _ => true,
+        }
+    })
 }
 
 /// Why the shield has to stay up: somebody attacks the ship, or could harm it before it got away, for which the shield

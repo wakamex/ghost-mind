@@ -746,6 +746,124 @@ async fn the_shield_comes_down_for_a_mission_once_nobody_around_could_harm_the_s
 }
 
 #[tokio::test(start_paused = true)]
+async fn shield_at_rest_raises_when_idle_and_lowers_before_moving_casting_or_repairing() {
+    // 1. Default off: resting ship does not raise the shield.
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::down());
+    let dir = temp_dir("shield_rest_off");
+    let (_, _) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!game.is_shielded(), "shield must stay down when shield_at_rest is false");
+
+    // 2. Enabled: raises at rest, then lowers cleanly before a travel mission with zero errors,
+    //    and raises again once the mission is done and cooldown has passed.
+    let (mut game, there) = game_at_rest();
+    game.shield = Some(Shield::down());
+    let dir = temp_dir("shield_rest_travel");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+    let mission_dir = dir.clone();
+    let travel = json!([{"do": "travel", "point": there, "gap": 100}]).to_string();
+    game.then = Some((25.0, Box::new(move || put_on_stack(&mission_dir, &travel))));
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(named(&log, "goal_error").is_empty(), "mission errored: {:?}", named(&log, "goal_error"));
+    assert_eq!(named(&log, "mission_done").len(), 1, "travel did not finish");
+    assert!(
+        game.calls.get("activate_module").copied().unwrap_or(0) >= 2,
+        "expected raise at rest + re-raise after travel: {:?}",
+        game.calls
+    );
+    assert_eq!(
+        game.calls.get("deactivate_module").copied().unwrap_or(0),
+        1,
+        "expected lower before travel: {:?}",
+        game.calls
+    );
+    assert!(game.is_shielded(), "expected shield back up at rest after travel + cooldown");
+
+    // 3. Enabled with shield up and damaged hull: lowers before repairing, repairs hull, and stays down while damaged.
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::up());
+    game.repair_unit = Some(RepairUnit::default());
+    game.ship.hull_damage = 200.0;
+    let dir = temp_dir("shield_rest_repair");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+    let (_, _) = Box::pin(watch_session(&mut game, &dir, 45, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!repairs(&game).is_empty(), "expected repair run after lowering shield");
+    assert_eq!(game.hull_damage(), 0.0, "hull should be repaired");
+
+    // 4. Enabled with shield up while strong raiders are outside: holds shield up until raiders leave,
+    //    then lowers and finishes travel with zero goal_error.
+    let (mut game, there) = game_at_rest();
+    game.shield = Some(Shield::up());
+    game.raiders = vec![("Shambler", game.position, [0.0; 3]); 12];
+    game.later = vec![(30.0, |game| game.raiders.clear())];
+    let dir = temp_dir("shield_rest_danger_hold");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+    put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 90, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(named(&log, "goal_error").is_empty(), "mission errored: {:?}", named(&log, "goal_error"));
+    let [(_, done_s)] = told(&log, "mission_done")[..] else { panic!("expected mission_done") };
+    assert!(done_s > 40.0, "should wait for raiders to leave at 30 s + 11 s drop, finished at {done_s} s");
+
+    // 5. Enabled in hot sunlight: does not immobilize the ship behind its shield.
+    let mut game = LeapGame::new([0.0, 600_000.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game.rock = Some(([0.0, 0.0, 1.0e9], 500.0));
+    (game.sun_k, game.sunny_k, game.shield) = (560.0, 200.0, Some(Shield::down()));
+    let dir = temp_dir("shield_rest_hot_sun");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+    let (_, _) = Box::pin(watch_session(&mut game, &dir, 15, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!game.is_shielded(), "must not raise shield in hot sunlight");
+
+    // 6. Enabled with shield down and max_speed == 0 (e.g. offline engine): neither raises nor spuriously lowers.
+    let (mut game, there) = game_at_rest();
+    game.shield = Some(Shield::down());
+    game.cruise_mps = 0.0;
+    let dir = temp_dir("shield_rest_cannot_move");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+    put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+    let (_, _) = Box::pin(watch_session(&mut game, &dir, 15, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0, "must not raise when max_speed == 0");
+    assert_eq!(
+        game.calls.get("deactivate_module").copied().unwrap_or(0),
+        0,
+        "must not try to lower a shield that is already down"
+    );
+
+    // 7. Enabled with shield up and scan_around on stack: lowers shield before scanning, completes
+    //    scan_around cleanly, and raises the shield again once back at rest.
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::up());
+    let dir = temp_dir("shield_rest_scan_around");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
+    put_on_stack(&dir, &json!([{"do": "scan_around"}]).to_string());
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 15, Some(overlay_path))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(named(&log, "goal_error").is_empty(), "scan_around errored: {:?}", named(&log, "goal_error"));
+    assert_eq!(named(&log, "mission_done").len(), 1, "scan_around did not finish");
+    assert_eq!(
+        game.calls.get("deactivate_module").copied().unwrap_or(0),
+        1,
+        "expected shield lowered before scan_around"
+    );
+    assert!(
+        game.calls.get("directional_scan").copied().unwrap_or(0) >= 1,
+        "expected directional_scan to run after lowering shield"
+    );
+    assert!(game.is_shielded(), "expected shield raised again at rest after scan_around");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_round_repairs_the_hull_under_fire_on_its_way() {
     let here = [500_000.0, 0.0, 0.0];
     let at = |km: f64| add(here, [0.0, 0.0, 1_000.0 * km]);
