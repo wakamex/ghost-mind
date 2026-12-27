@@ -1372,7 +1372,11 @@ pub(crate) mod tests {
                 let fly = parse_mission_str(&format!("[{{{step}}}]")).unwrap();
                 let flown = run_mission(&mut game, &fly, &RunOptions::default()).await;
                 let why = flown.as_ref().err().map(|err| format!("{err:#}")).unwrap_or_default();
-                assert_eq!(why.contains("raiders are too close to it: if every"), is_refused, "{kind}, {step}: {why}");
+                assert_eq!(
+                    why.contains("raiders are too close to it: estimate only (no hit): if every"),
+                    is_refused,
+                    "{kind}, {step}: {why}"
+                );
                 let found = (flown.is_err(), !game.flown_from.is_empty());
                 assert_eq!(found, (is_refused, !is_refused), "{kind}, {step}, {distance_m} m: {why}");
             }

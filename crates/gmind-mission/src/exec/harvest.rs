@@ -1627,7 +1627,7 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &opts);
         let out = execute_extract(&mut client, None, Some(1), None, None, None, Some(false), &mut ctx).await;
         let err = out.unwrap_err().to_string();
-        assert!(err.starts_with("aborted during extract: if every raider attacked now"), "{err}");
+        assert!(err.starts_with("aborted during extract: estimate only (no hit): if every raider attacked now"), "{err}");
         assert!(client.history().iter().all(|call| call.command != "start_mining"));
     }
 
@@ -2089,8 +2089,8 @@ mod tests {
             ([465_000.0, 50_000.0, 0.0], [0.0, -3_000.0, 0.0], 1),
         ] {
             let err = cut_one(&mut beside(&pack, place, velocity)).await.unwrap_err().to_string();
-            assert!(err.contains("if every raider attacked now (\""), "{err}");
-            assert!(err.ends_with("% chance of dying)"), "{err}");
+            assert!(err.contains("estimate only (no hit): if every raider attacked now (\""), "{err}");
+            assert!(err.ends_with("% estimated chance of dying)"), "{err}");
             let mut game = beside(&pack, place, velocity);
             let err = cut_until_danger(&mut game).await;
             assert_eq!(err, "step 1 of 1 (harvest): displaced by escape Company");

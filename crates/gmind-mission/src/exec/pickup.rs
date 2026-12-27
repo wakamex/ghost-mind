@@ -480,7 +480,7 @@ mod tests {
         let report = crate::runner::run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
         let detail = &report.steps[0].detail;
         assert_eq!((&detail["looted"], &game.looted), (&json!(1), &vec!["free"]));
-        let why = "raiders are too close to it: if every raider attacked now (\"Armilla\" 3.0 km), a hit would bring";
+        let why = "raiders are too close to it: estimate only (no hit): if every raider attacked now (\"Armilla\" 3.0 km), a hit would bring";
         assert!(detail["left"].as_str().unwrap().contains(why), "{detail}");
         // One that is within reach already stays closed as well, unless the pilot has taken an inoculation.
         game.wrecks = vec![("within reach", "Wreck", add(game.position, [0.0, 2_000.0, 0.0]))];
