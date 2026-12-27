@@ -145,6 +145,8 @@ pub struct RunOptions {
     /// How far the targets of the `kite_drill` that comes after the step under way may be. A travel to a ship that the
     /// game lists is over once that ship is within this reach and no Leap drives ours.
     pub drill_reach_m: Option<f64>,
+    /// Preferred standoff distance (m) of the `kite_drill` that comes after the step under way.
+    pub drill_standoff_m: Option<f64>,
     /// How far the step under way has come, shared by its tries.
     pub progress: Arc<Progress>,
     /// Where fight-back has seen the ship it shoots at, shared in the same way.
@@ -192,6 +194,7 @@ impl Default for RunOptions {
             escape_memory: Arc::default(),
             known_wrecks: Vec::new(),
             drill_reach_m: None,
+            drill_standoff_m: None,
             progress: Arc::default(),
             fight_track: Arc::default(),
             gun_power: Arc::default(),
@@ -427,6 +430,7 @@ pub(crate) async fn run_steps(
         let mut options = RunOptions { progress: Arc::default(), ..options.clone() };
         options.limits.indoors = step.is_indoors();
         options.drill_reach_m = steps.get(idx + 1).and_then(|next| next.step.drill_reach_m());
+        options.drill_standoff_m = steps.get(idx + 1).and_then(|next| next.step.drill_standoff_m());
         let detail = Box::pin(execute_step(client, step, preflight.hull_damage, &options)).await?;
         let stop_mission = detail["stop_mission"] == true;
         let (mission, step, status) = (String::new(), step.kind().into(), "ok".into());
@@ -519,7 +523,19 @@ async fn execute_step_inner(
                 let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
                 let arrival = match options.drill_reach_m {
                     Some(reach_m) => {
-                        on_heap(|| fly_into_drill_reach(client, ball_id, gap_m, reach_m, baseline_hull_damage, options)).await?
+                        on_heap(|| {
+                            fly_into_drill_reach(
+                                client,
+                                ball_id,
+                                gap_m,
+                                gap.is_some(),
+                                reach_m,
+                                options.drill_standoff_m,
+                                baseline_hull_damage,
+                                options,
+                            )
+                        })
+                        .await?
                     }
                     None => {
                         let arrival = on_heap(|| fly_object_guarded(client, ball_id, gap_m, baseline_hull_damage, options));
@@ -1297,6 +1313,45 @@ pub(crate) mod tests {
         let _ = run_steps(&mut game, &parse_mission_str(&fly).unwrap(), &RunOptions::default()).await;
         let left_m = norm(sub(ROCK, game.position)) - 1_000.0;
         assert!((left_m - 300.0).abs() < 60.0, "{left_m:.0} m left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_travel_to_a_ship_before_a_drill_leaps_to_drill_standoff_instead_of_on_top_of_target() {
+        let travel_no_gap = r#"{"do": "travel", "target": "4242"}"#;
+        let cases: &[(&str, &str, std::ops::RangeInclusive<f64>)] = &[
+            (
+                "moves keep 40 km with leave < 30 km",
+                r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "moves": ["when distance < 30 km: leave", "otherwise: keep 40 km"]}"#,
+                38_500.0..=41_500.0,
+            ),
+            (
+                "moves leave floor only (< 30 km)",
+                r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "moves": ["when distance < 30 km: leave", "otherwise: hold"]}"#,
+                35_500.0..=39_000.0,
+            ),
+            (
+                "min_range_m 25 km without moves",
+                r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "min_range_m": 25000.0}"#,
+                33_500.0..=36_500.0,
+            ),
+            (
+                "no gap and no moves still stays inside firing range instead of 500 m",
+                r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0}"#,
+                39_500.0..=42_500.0,
+            ),
+        ];
+        for (label, drill, expected_m) in cases {
+            let mut game = LeapGame::new([ROCK[0] - 150_000.0, 0.0, 0.0], ROCK, 0.0);
+            let feral = Npc { seen_s: Some(-10.0), ..Npc::new("4242", "Frail Mycena", ROCK) };
+            (game.npcs, game.sunny_k) = (vec![feral], 200.0);
+            let steps = parse_mission_str(&format!("[{travel_no_gap}, {drill}]")).unwrap();
+            let _ = run_steps(&mut game, &steps, &RunOptions::default()).await;
+            let dist_m = norm(sub(ROCK, game.position));
+            assert!(
+                expected_m.contains(&dist_m),
+                "{label}: expected arrival in {expected_m:?}, got {dist_m:.0} m"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

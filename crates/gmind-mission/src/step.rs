@@ -1043,6 +1043,82 @@ impl Step {
         }
     }
 
+    /// Preferred standoff distance (m) for a `travel` to a ship right before a `kite_drill`.
+    /// Uses the `moves` strategy's `keep` / `close to` distance when given (or midpoint above a
+    /// `distance < X: leave` floor), otherwise the midpoint of `min_range_m` / `hop_trigger_m` and
+    /// `max_range_m`, or `None` when the drill names neither.
+    pub(crate) fn drill_standoff_m(&self) -> Option<f64> {
+        let Step::KiteDrill {
+            ship: None,
+            max_range_m,
+            min_range_m,
+            hop_trigger_m,
+            leap_backoff,
+            moves,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let reach_m = max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M);
+        let cap = (reach_m - 500.0).max(0.0).min(reach_m);
+        let floor = 3_000.0_f64.min(cap);
+        if let Some(lines) = moves.as_deref()
+            && !lines.is_empty()
+            && let Ok(strategy) = crate::exec::combat::helm::drill_strategy(lines)
+        {
+            use ghost_world::strategy::{Ask, Base, Go, Length, Reading, Than};
+            let resolve = |len: Length| match len.from {
+                Base::Zero => Some(len.plus),
+                Base::MyReach => Some(reach_m + len.plus),
+                Base::TheirReach => None,
+            };
+            let extract = |go: Go| match go {
+                Go::Keep(len) | Go::Close(len) => resolve(len),
+                _ => None,
+            };
+            let leave_floor = strategy
+                .rules
+                .iter()
+                .filter(|r| matches!(r.order.go, Go::Leave))
+                .flat_map(|r| &r.when)
+                .filter(|t| !t.not)
+                .filter_map(|t| match t.ask {
+                    Ask::Is(Reading::Distance, Than::Less | Than::LessOrEqual, len) => resolve(len),
+                    _ => None,
+                })
+                .fold(0.0_f64, f64::max);
+            let preferred = strategy
+                .rules
+                .iter()
+                .filter(|r| r.when.is_empty())
+                .find_map(|r| extract(r.order.go))
+                .or_else(|| strategy.rules.iter().find_map(|r| extract(r.order.go)));
+            if let Some(dist) = preferred
+                && dist.is_finite()
+                && dist > 0.0
+            {
+                let safe = if leave_floor > 0.0 && leave_floor < cap && dist <= leave_floor {
+                    (leave_floor + cap) / 2.0
+                } else {
+                    dist
+                };
+                return Some(safe.clamp(floor, cap));
+            }
+            if leave_floor > 0.0 && leave_floor < cap {
+                return Some(((leave_floor + cap) / 2.0).clamp(floor, cap));
+            }
+        }
+        if *leap_backoff != Some(false)
+            && let Some(min_m) = min_range_m.or(*hop_trigger_m)
+            && min_m.is_finite()
+            && min_m > 0.0
+        {
+            return Some(((min_m + reach_m) / 2.0).clamp(min_m.min(cap), cap));
+        }
+        None
+    }
+
     /// The action name this step requires in the mission header's `allow.actions`. A `kite_drill` targeting a player
     /// (`pilot`) counts as `attack_player` so ordinary `kite_drill` permission does not cover it.
     pub fn action(&self) -> &'static str {
