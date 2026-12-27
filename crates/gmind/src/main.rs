@@ -22,25 +22,27 @@ use gmind_mission::sightings::Sightings;
 use gmind_mission::{LocalOverlay, printable};
 use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
-    AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
-    DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LintOptions, LintReport, LogSink, LoggingClient, Mission, NearbyShipSummary, NewMission,
-    OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
+    AutoUpdateFetcher, AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_AUTO_UPDATE_INTERVAL_S,
+    DEFAULT_CLIENT_EXIT_AFTER_S, DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S,
+    DaemonConfig, EventSignals, ExecutionPlan, LintOptions, LintReport, LogSink, LoggingClient,
+    MIN_AUTO_UPDATE_INTERVAL_S, Mission, NearbyShipSummary, NewMission, OfficerKeypair, PeerEntry,
+    PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
     SafetyVerdict, SavedWork, Severity, ShadowConfig, ShieldFeed, StackedMission, StackedState,
-    SwapOptions, TribeRoster, WaypointDetourHook, add_to_stack, apply_plan,
-    build_officer_entry, build_plan, check_daemon_health, clear_control_file,
-    default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
-    default_roster_path, diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap,
-    explain_mission, explain_stack, format_mission_diff, format_mission_text, format_plan_diff,
-    ghost_world, import_pack, lint_mission, list_pack_missions, load_default_atlas,
+    SwapOptions, TribeRoster, WaypointDetourHook, add_to_stack, apply_plan, auto_update_path,
+    build_officer_entry, build_plan, check_daemon_health, clear_control_file, default_atlas_path,
+    default_daemon_dir, default_missions_dir, default_overlay_path, default_roster_path,
+    diff_missions, diff_plans, evaluate_preflight, execute_daemon_swap, explain_mission,
+    explain_stack, format_mission_diff, format_mission_text, format_plan_diff, ghost_world,
+    import_pack, lint_mission, list_pack_missions, load_auto_update, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
-    load_stack_file, load_stacked_missions_from_file, lock_stack_file, mission_json_schema, mission_sha256,
-    parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet, probe_live_wire_schema,
-    read_daemon_status, read_safety_snapshot, replay_wire_logs, resolve_mission_path, run_arbiter_daemon_session,
-    run_missions, run_shadow_session, save_overlay_to,
-    save_roster_to, spawn_detached_command, split_signed_mission_text, starter_overlay_toml,
-    stop_requested, take_off_stack, verify_signed_mission_text, vet, WireReplayConfig,
-    wreck_table_beside, write_park_request, write_stop_request,
+    load_stack_file, load_stacked_missions_from_file, lock_stack_file, mission_json_schema,
+    mission_sha256, parse_mission_doc_file, parse_mission_doc_str, parse_officer_snippet,
+    probe_live_wire_schema, read_daemon_status, read_safety_snapshot, replay_wire_logs,
+    resolve_mission_path, run_arbiter_daemon_session, run_missions, run_shadow_session,
+    save_auto_update, save_overlay_to, save_roster_to, spawn_detached_command,
+    split_signed_mission_text, starter_overlay_toml, stop_requested, take_off_stack,
+    verify_signed_mission_text, vet, WireReplayConfig, wreck_table_beside, write_park_request,
+    write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -347,6 +349,15 @@ enum Command {
         /// Take the build of the newest `main` commit that passed all tests instead of the latest stable release.
         #[arg(long)]
         edge: bool,
+        /// Opt in to automatic rolling self-updates checked by the running daemon (swaps only at a safe rest moment in shade).
+        #[arg(long, conflicts_with = "auto_off")]
+        auto: bool,
+        /// Disable automatic rolling self-updates previously enabled with `--auto`.
+        #[arg(long = "auto-off", conflicts_with = "auto")]
+        auto_off: bool,
+        /// Check interval in seconds when `--auto` is enabled (default 120 s, minimum 30 s).
+        #[arg(long = "auto-interval-s", default_value_t = DEFAULT_AUTO_UPDATE_INTERVAL_S)]
+        auto_interval_s: u64,
         /// Check whether an update is available without downloading or replacing anything.
         #[arg(long)]
         check: bool,
@@ -1358,6 +1369,15 @@ enum DaemonCommand {
         /// Replace the binary on disk without relaunching the daemon.
         #[arg(long = "no-relaunch")]
         no_relaunch: bool,
+        /// Require a full auto-update safe rest moment before the daemon hands over for swap.
+        #[arg(long = "safe-only")]
+        safe_only: bool,
+        /// Build identifier recorded in `auto_update.json`'s `skipped` list if the new binary fails to start.
+        #[arg(long = "skip-on-fail", value_name = "ID")]
+        skip_on_fail: Option<String>,
+        /// Temporary staging directory to remove after swap completes or rolls back.
+        #[arg(long = "cleanup-dir", value_name = "DIR", hide = true)]
+        cleanup_dir: Option<PathBuf>,
         /// Output structured JSON swap report.
         #[arg(long)]
         json: bool,
@@ -1476,6 +1496,9 @@ fn run() -> Result<()> {
                     verify_duration_s,
                     timeout_s,
                     no_relaunch,
+                    safe_only,
+                    skip_on_fail,
+                    cleanup_dir,
                     json,
                 },
         } => cmd_daemon_swap(
@@ -1492,6 +1515,9 @@ fn run() -> Result<()> {
             verify_duration_s,
             timeout_s,
             no_relaunch,
+            safe_only,
+            skip_on_fail,
+            cleanup_dir,
             json,
         ),
         Command::Daemon {
@@ -1513,6 +1539,9 @@ fn run() -> Result<()> {
         } => cmd_daemon_status(status.as_deref(), log.as_deref(), max_stale_s, as_json),
         Command::Update {
             edge,
+            auto,
+            auto_off,
+            auto_interval_s,
             check,
             force,
             out,
@@ -1528,6 +1557,9 @@ fn run() -> Result<()> {
             cli.character.as_deref(),
             cli.pid,
             edge,
+            auto,
+            auto_off,
+            auto_interval_s,
             check,
             force,
             out.as_deref(),

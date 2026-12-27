@@ -9,7 +9,9 @@
 //!   a local Rust toolchain.
 //! - Never auto-runs on startup; invoked strictly when the operator runs `gmind update`.
 
-use gmind_mission::{SwapOptions, SwapReport, execute_daemon_swap};
+use gmind_mission::{
+    AutoUpdateConfig, StagedAutoUpdate, SwapOptions, SwapReport, execute_daemon_swap, verify_staged_binary,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -146,8 +148,26 @@ pub fn verify_archive_checksum(archive_path: &Path, sums_text: &str) -> Result<S
     Ok(actual)
 }
 
+/// The edge prerelease of the newest commit that carries both the matching platform archive for
+/// `target` and `SHA256SUMS`. Edge releases are published as soon as the Windows job passes, so
+/// Linux and macOS skip newer Windows-only releases until their platform archive is uploaded.
+pub fn newest_edge_release_for_target<'a>(releases: &'a Value, target: &str) -> Result<&'a Value> {
+    releases
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|release| {
+            release["prerelease"] == true
+                && release["tag_name"].as_str().is_some_and(|tag| tag.starts_with(EDGE_TAG))
+                && select_release_assets(release, target).is_ok()
+        })
+        .max_by_key(|release| release["created_at"].as_str())
+        .with_context(|| format!("no edge build with an archive for {target} is published"))
+}
+
 /// The edge prerelease of the newest commit. One whose checks took longer is published after that of a later commit, so
 /// `created_at`, the time of the commit, decides.
+#[cfg(test)]
 pub fn newest_edge_release(releases: &Value) -> Result<&Value> {
     releases
         .as_array()
@@ -271,17 +291,28 @@ pub fn extract_binary_from_archive(archive_path: &Path, out_dir: &Path) -> Resul
             bail!("`tar -xzf` failed extracting {}", archive_path.display());
         }
         // Search up to 2 levels deep inside out_dir for the extracted `gmind` binary.
+        let mut found: Option<PathBuf> = None;
         for entry in std::fs::read_dir(out_dir)? {
             let p = entry?.path();
             if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("gmind") {
-                return Ok(p);
+                found = Some(p);
+                break;
             }
             if p.is_dir() {
                 let cand = p.join("gmind");
                 if cand.is_file() {
-                    return Ok(cand);
+                    found = Some(cand);
+                    break;
                 }
             }
+        }
+        if let Some(bin) = found {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+            }
+            return Ok(bin);
         }
         bail!("no gmind executable found after extracting {}", archive_path.display());
     }
@@ -355,7 +386,7 @@ pub fn check_for_update(repo: &str, channel: UpdateChannel) -> Result<UpdateChec
     let answer: Value = serde_json::from_str(&raw).context("parsing GitHub release JSON")?;
     let release = match channel {
         UpdateChannel::Stable => &answer,
-        UpdateChannel::Edge => newest_edge_release(&answer)?,
+        UpdateChannel::Edge => newest_edge_release_for_target(&answer, &target)?,
     };
     let (tag, asset_name, download_url, sums_url) = select_release_assets(release, &target)?;
     let available_sha = tag.strip_prefix(EDGE_TAG).map(str::to_owned);
@@ -453,6 +484,55 @@ pub fn run_update(
     result
 }
 
+/// Checks GitHub for a newer release/edge build matching `cfg` (skipping any ID in `cfg.skipped`),
+/// downloads and SHA-256 verifies it, extracts the binary, runs `--version`, and returns the
+/// staged binary ready for a safe-moment daemon swap.
+pub fn fetch_staged_auto_update(cfg: &AutoUpdateConfig) -> Result<Option<StagedAutoUpdate>> {
+    let channel = if cfg.channel.eq_ignore_ascii_case("stable") {
+        UpdateChannel::Stable
+    } else {
+        UpdateChannel::Edge
+    };
+    let check = check_for_update(&cfg.repo, channel)?;
+    let id = check
+        .available_sha
+        .clone()
+        .unwrap_or_else(|| check.available_version.clone());
+    if !check.update_available || cfg.skipped.iter().any(|skipped| skipped == &id) {
+        return Ok(None);
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "gmind_autoupdate_{}_{}",
+        std::process::id(),
+        now_ms
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let staged = (|| -> Result<StagedAutoUpdate> {
+        let archive_path = tmp_dir.join(&check.asset_name);
+        curl_download_file(&check.download_url, &archive_path)?;
+        let sums_text = curl_get_text(&check.sums_url)?;
+        let _verified_sha = verify_archive_checksum(&archive_path, &sums_text)?;
+        let extract_dir = tmp_dir.join("extracted");
+        let binary = extract_binary_from_archive(&archive_path, &extract_dir)?;
+        let _ver = verify_staged_binary(&binary, "gmind", None, None, 0)?;
+        Ok(StagedAutoUpdate {
+            id,
+            version: check.available_version,
+            staged_exe: binary,
+            cleanup_dir: tmp_dir.clone(),
+        })
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+    staged.map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +595,45 @@ mod tests {
         assert_eq!(newest_edge_release(&releases).unwrap()["tag_name"], "edge-bbbbbbb");
         assert!(newest_edge_release(&json!([release("v0.6.0", false, "2026-12-24T23:59:00Z")])).is_err());
         assert!(newest_edge_release(&json!({"message": "Not Found"})).is_err());
+    }
+
+    #[test]
+    fn edge_release_for_target_skips_windows_only_release_on_linux_and_macos() {
+        let asset = |name: &str| json!({"name": name, "browser_download_url": format!("https://example.invalid/{name}")});
+        let releases = json!([
+            {
+                "tag_name": "edge-2222222",
+                "prerelease": true,
+                "created_at": "2026-12-26T23:05:00Z",
+                "assets": [
+                    asset("gmind-edge-2222222-x86_64-pc-windows-msvc.zip"),
+                    asset("SHA256SUMS")
+                ]
+            },
+            {
+                "tag_name": "edge-1111111",
+                "prerelease": true,
+                "created_at": "2026-12-26T22:50:00Z",
+                "assets": [
+                    asset("gmind-edge-1111111-x86_64-pc-windows-msvc.zip"),
+                    asset("gmind-edge-1111111-x86_64-unknown-linux-gnu.tar.gz"),
+                    asset("gmind-edge-1111111-aarch64-apple-darwin.tar.gz"),
+                    asset("SHA256SUMS")
+                ]
+            }
+        ]);
+        assert_eq!(
+            newest_edge_release_for_target(&releases, "x86_64-pc-windows-msvc").unwrap()["tag_name"],
+            "edge-2222222"
+        );
+        assert_eq!(
+            newest_edge_release_for_target(&releases, "x86_64-unknown-linux-gnu").unwrap()["tag_name"],
+            "edge-1111111"
+        );
+        assert_eq!(
+            newest_edge_release_for_target(&releases, "aarch64-apple-darwin").unwrap()["tag_name"],
+            "edge-1111111"
+        );
     }
 
     #[test]

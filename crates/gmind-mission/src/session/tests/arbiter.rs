@@ -168,6 +168,7 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -285,6 +286,7 @@ async fn arbiter_swap_waits_for_safe_boundary_then_persists_state_and_exits() {
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -393,6 +395,7 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
         overlay_path: Some(overlay_path),
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -512,6 +515,7 @@ async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -597,6 +601,7 @@ async fn idle_arbiter_refuels_from_cargo_restores_power_and_alarms_on_low_fuel_r
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -703,6 +708,7 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -842,6 +848,7 @@ async fn arbiter_preemptively_prints_field_fuel_and_logs_fuel_headroom() {
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -952,6 +959,7 @@ async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_missio
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1062,6 +1070,7 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1169,6 +1178,7 @@ async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1240,6 +1250,7 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
         overlay_path: None,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: Vec::new(),
         detour_hook: None,
         render_off: false,
@@ -1280,4 +1291,92 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
     assert!(err.to_string().contains("writer lease"), "{err:#}");
     assert_eq!(refuels(&client), sent);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
+    use crate::daemon::{read_daemon_status, write_swap_request_with};
+
+    let run_case = |external_k: f64, ships: Value, cast_plotted: bool, never_attack: Vec<u64>| async move {
+        let dir = temp_dir("safe_only_swap");
+        let control = dir.join("daemon.control.json");
+        let status = dir.join("daemon.status.json");
+        write_swap_request_with(&control, "auto-update to edge-test", true).unwrap();
+
+        let mut client = MockClient::new();
+        client.set_holds_lease(true);
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": external_k, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 500.0}));
+        client.set_default("list_ships", ships);
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": cast_plotted}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: control,
+            status_file: status.clone(),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let overlay = LocalOverlay { never_attack: Some(never_attack), ..LocalOverlay::default() };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::by(overlay) };
+        let rep = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let st = read_daemon_status(&status).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (rep, st)
+    };
+
+    // 1. Clean rest in shade -> hands over cleanly as ready_for_swap.
+    let (_, st) = run_case(2.7, json!({"ships": []}), false, vec![]).await;
+    assert_eq!(st.state, "ready_for_swap", "clean rest in shade should swap: {st:?}");
+
+    // 2. Sunlit -> refuses safe_only swap.
+    let (_, st) = run_case(350.0, json!({"ships": []}), false, vec![]).await;
+    assert_ne!(st.state, "ready_for_swap", "sunlit ship must not auto-swap: {st:?}");
+
+    // 3. Cast plotted -> refuses safe_only swap.
+    let (_, st) = run_case(2.7, json!({"ships": []}), true, vec![]).await;
+    assert_ne!(st.state, "ready_for_swap", "plotted cast must not auto-swap: {st:?}");
+
+    // 4. Untrusted player nearby -> refuses safe_only swap.
+    let stranger = json!({"ships": [{"ball_id": "p-1", "npc": false, "name": "Hull", "pilot_id": 9999, "pilot_name": "Stranger", "distance": 40_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false}]});
+    let (_, st) = run_case(2.7, stranger, false, vec![]).await;
+    assert_ne!(st.state, "ready_for_swap", "untrusted player must block auto-swap: {st:?}");
+
+    // 5. Peaceful never_attack player nearby -> ignored, hands over cleanly.
+    let trusted = json!({"ships": [{"ball_id": "p-2", "npc": false, "name": "WingHull", "pilot_id": 7777, "pilot_name": "Wingman", "distance": 40_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false}]});
+    let (_, st) = run_case(2.7, trusted, false, vec![7777]).await;
+    assert_eq!(st.state, "ready_for_swap", "peaceful never_attack ship should not block auto-swap: {st:?}");
+
+    // 6. never_attack player locking/targeting us -> still blocks auto-swap!
+    let locking = json!({"ships": [{"ball_id": "p-2", "npc": false, "name": "WingHull", "pilot_id": 7777, "pilot_name": "Wingman", "distance": 15_000.0, "speed": 0.0, "targeting_me": true, "attacking_me": false}]});
+    let (_, st) = run_case(2.7, locking, false, vec![7777]).await;
+    assert_ne!(st.state, "ready_for_swap", "locking player must block auto-swap even if never_attack: {st:?}");
 }

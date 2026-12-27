@@ -37,9 +37,12 @@ mod swap;
 mod tests;
 
 pub use control::{
-    DaemonConfig, DaemonControl, DaemonHealth, DaemonStatus, PluginHook, ReconnectState, check_daemon_health,
-    clear_control_file, default_daemon_dir, park_requested, read_daemon_status, spawn_detached_command,
-    stop_requested, swap_requested, write_park_request, write_stop_request, write_swap_request,
+    AutoUpdateConfig, AutoUpdateFetcher, DEFAULT_AUTO_UPDATE_INTERVAL_S, DaemonConfig, DaemonControl,
+    DaemonHealth, DaemonStatus, MIN_AUTO_UPDATE_INTERVAL_S, PluginHook, ReconnectState, StagedAutoUpdate,
+    auto_update_path, check_daemon_health, clear_control_file, default_daemon_dir, load_auto_update,
+    park_requested, read_daemon_status, record_skipped_update, save_auto_update, spawn_detached_command,
+    stop_requested, swap_request_details, swap_requested, write_park_request, write_stop_request,
+    write_swap_request, write_swap_request_with,
 };
 pub(crate) use control::{dispatch_hooks, write_daemon_status};
 pub use shadow::{CharacterSheetTracker, ShadowConfig, ShadowReport, run_shadow_session};
@@ -50,6 +53,7 @@ pub use signals::{
 };
 pub(crate) use signals::{NeedsAnswers, OnlyWaits, cast_got_away, passive_cast};
 pub use swap::{SwapOptions, SwapReport, execute_daemon_swap, verify_staged_binary};
+pub(crate) use swap::spawn_detached_process;
 
 #[allow(unused_imports)]
 use control::*;

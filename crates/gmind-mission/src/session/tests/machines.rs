@@ -120,6 +120,7 @@ impl PrinterGame {
             overlay_path: None,
             duel_policy_path: None,
             shields_path: None,
+            auto_update_fetcher: None,
                 hooks: Vec::new(),
             detour_hook: None,
             render_off: false,

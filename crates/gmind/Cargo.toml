@@ -10,6 +10,10 @@ description = "CLI toolkit for playing EVE Frontier through Ghost Protocol"
 name = "gmind"
 path = "src/main.rs"
 
+[[test]]
+name = "real_swap"
+harness = false
+
 [features]
 default = ["comms"]
 comms = ["dep:gmind-comms"]

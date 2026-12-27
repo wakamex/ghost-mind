@@ -465,7 +465,7 @@ pub struct StaggeredPollCache {
     cached_dock_status: Option<Value>,
     cached_flight_input: Option<Value>,
     cached_abilities: Option<Value>,
-    cached_beam_state: Option<Value>,
+    pub(crate) cached_beam_state: Option<Value>,
     last_speed_mps: f64,
     cached_occluders: HashMap<String, CachedOccluder>,
 }

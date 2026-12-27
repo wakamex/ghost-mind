@@ -25,10 +25,12 @@ use crate::arbiter::{
     stands_raiders, want_ship,
 };
 use crate::daemon::{
-    CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker, DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S,
-    DaemonConfig, DaemonReport, DaemonStatus, EventSignals, LeaseHeartbeat, clear_control_file, dispatch_hooks,
-    extract_system_security, is_incoming_combat_hit, now_ms, park_requested, passive_cast, stop_requested,
-    summarize_scan_signatures, swap_requested, write_daemon_status,
+    AutoUpdateConfig, CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker,
+    DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonReport, DaemonStatus, EventSignals,
+    LeaseHeartbeat, MIN_AUTO_UPDATE_INTERVAL_S, StagedAutoUpdate, clear_control_file, dispatch_hooks,
+    extract_system_security, is_incoming_combat_hit, load_auto_update, now_ms, park_requested,
+    passive_cast, spawn_detached_process, stop_requested, summarize_scan_signatures,
+    swap_request_details, swap_requested, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
@@ -237,6 +239,20 @@ struct Session<'a, G: GhostClient> {
     /// The bodies that the last escapes ended at, and where others were met, for the next one to go elsewhere.
     recent_escape_occluders: Vec<(String, Instant)>,
     recent_contacts: Vec<(Vec3, Instant)>,
+    auto_update: AutoUpdateWatch,
+}
+
+/// Rolling opt-in self-update watcher state owned by a live daemon session.
+#[derive(Default)]
+struct AutoUpdateWatch {
+    last_cfg_poll: Option<Instant>,
+    cfg: Option<AutoUpdateConfig>,
+    last_check: Option<Instant>,
+    in_flight: Option<tokio::task::JoinHandle<Result<Option<StagedAutoUpdate>>>>,
+    staged: Option<StagedAutoUpdate>,
+    last_wait_reason: Option<String>,
+    last_check_error: Option<String>,
+    swap_spawned_at: Option<Instant>,
 }
 
 /// What the log has already, because it is told of changes only.
@@ -445,6 +461,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             escape_occluder: None,
             recent_escape_occluders: Vec::new(),
             recent_contacts: Vec::new(),
+            auto_update: AutoUpdateWatch::default(),
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -515,7 +532,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let Some(mut tick) = self.observe().await? else { continue };
             self.shield(&mut tick).await;
             self.free_ship_for_escape(&tick).await;
-            if let Some(report) = self.hand_over_if_asked(&tick.world).await {
+            if let Some(report) = self.hand_over_if_asked(&tick).await {
                 return Ok(report);
             }
             let is_parking = Box::pin(self.park(&mut tick)).await;
@@ -533,6 +550,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.watch_shield(&mut tick);
             self.hold_refused(&mut tick);
             self.log_mode(&tick.world);
+            self.watch_auto_update(&tick).await;
             let (speed_mps, stood_raiders) = (tick.world.snap.speed, tick.world.snap.stands_raiders);
             self.act(tick).await?;
             // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
@@ -642,13 +660,97 @@ impl<'a, G: GhostClient> Session<'a, G> {
         had_all.then(|| self.end("idle_done", None))
     }
 
+    /// Returns `Some(reason)` when the ship is not at a safe rest moment for an automatic update
+    /// swap: requires Rest mode, at rest in shade (or docked), no active mission, escape, Leap,
+    /// cast, beam, lock, weapon fire, dangerous raiders, or non-trusted player in view. Friends,
+    /// tribe members, and `never_attack` ships nearby without locking or attacking do not block.
+    fn auto_swap_busy_reason(&self, tick: &Tick) -> Option<String> {
+        if self.escape.active || !tick.world.chain_state.is_closed() {
+            return Some("escape or open safety chain".into());
+        }
+        if self.is_order_out() {
+            return Some("order in flight".into());
+        }
+        if self.is_asked(park_requested).is_some() {
+            return Some("park hold requested".into());
+        }
+        if self.logged.mode != "Rest" {
+            return Some(format!("mode is {}", self.logged.mode));
+        }
+        if self.ship.leap.is_some() {
+            return Some("Leap under way".into());
+        }
+        if self.ship.flown_by_hand {
+            return Some("ship flown by hand".into());
+        }
+        if self.fight_helm.is_some() || self.options.fight_track.watched().is_some() {
+            return Some("fight-back active".into());
+        }
+        if self.state.breaks_off_from.is_some() {
+            return Some("breaking off from attacker".into());
+        }
+        if !self.state.goals.is_empty() {
+            return Some("mission active on stack".into());
+        }
+        if tick.is_attacked
+            || !tick.world.snap.aggressors.is_empty()
+            || self.signals.locked_by.load(std::sync::atomic::Ordering::Acquire)
+            || self.signals.attacked_by.load(std::sync::atomic::Ordering::Acquire)
+            || self.signals.incoming_combat_hit.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some("lock or weapon fire".into());
+        }
+        if self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true) {
+            return Some("beam firing".into());
+        }
+        if self.cast_plotted {
+            return Some("cast plotted or active".into());
+        }
+        if tick.world.snap.in_space {
+            if !tick.world.snap.is_shaded(self.options.limits.sunlit_k) {
+                return Some(format!("not in shade ({:.1} K)", tick.world.snap.external_k));
+            }
+            if tick.world.snap.speed > 5.0 {
+                return Some(format!("ship moving ({:.1} m/s)", tick.world.snap.speed));
+            }
+        }
+        if tick.world.snap.raid.as_ref().is_some_and(|r| r.must_leave()) {
+            return Some("dangerous raiders in view".into());
+        }
+        let never_attack = self.options.overlay.never_attack.as_deref().unwrap_or(&[]);
+        if let Some(ship) = tick.world.snap.all_players.iter().find(|ship| {
+            !ship.npc
+                && !ship.empty_hull
+                && !ship.friend
+                && !ship.pilot_id.is_some_and(|pid| never_attack.contains(&pid))
+        }) {
+            return Some(format!("non-trusted player \"{}\" in view", ship.label()));
+        }
+        None
+    }
+
     /// Ends the session for a swap of the binary, which Windows only lets go of when the process ends. It waits until
-    /// the ship is safe and no order is out that must not go out twice.
-    async fn hand_over_if_asked(&mut self, world: &ArbiterWorld) -> Option<DaemonReport> {
-        let reason = self.is_asked(swap_requested)?;
-        if self.escape.active || !world.chain_state.is_closed() || self.is_order_out() {
+    /// the ship is safe and no order is out that must not go out twice (and for `safe_only` auto-update swaps, until
+    /// the ship is at a full safe rest moment with no cast plotted).
+    async fn hand_over_if_asked(&mut self, tick: &Tick) -> Option<DaemonReport> {
+        let (reason, safe_only) = self
+            .options
+            .control_file
+            .as_deref()
+            .and_then(swap_request_details)?;
+        if self.escape.active || !tick.world.chain_state.is_closed() || self.is_order_out() {
             self.status.last_event = Some("swap_waiting_for_safe_boundary".into());
             return None;
+        }
+        if safe_only {
+            if let Some(busy) = self.auto_swap_busy_reason(tick) {
+                self.status.last_event = Some(format!("auto_swap_waiting: {busy}"));
+                return None;
+            }
+            if crate::safety::is_cast_plotted(self.client).await {
+                self.status.last_event = Some("auto_swap_waiting: cast plotted".into());
+                return None;
+            }
         }
         self.stop_own_flight().await;
         self.has_done_as_asked();
@@ -658,6 +760,163 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let report = self.end("ready_for_swap", Some(event));
         self.tell_hooks("swap", &json!({"reason": reason}));
         Some(report)
+    }
+
+    /// Polls opt-in `auto_update.json` beside `status_file`, checks for newer builds off-thread at
+    /// `interval_s`, and spawns a detached self-swap helper once the ship reaches a safe rest moment.
+    async fn watch_auto_update(&mut self, tick: &Tick) {
+        let Some(daemon) = self.daemon else { return };
+        let Some(fetcher) = daemon.auto_update_fetcher.clone() else { return };
+
+        // Reload auto_update.json at most every 5 s so operators can toggle --auto / --auto-off live.
+        if self
+            .auto_update
+            .last_cfg_poll
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.auto_update.last_cfg_poll = Some(Instant::now());
+            self.auto_update.cfg = load_auto_update(&daemon.status_file);
+        }
+
+        // Collect any finished off-thread update check.
+        if self.auto_update.in_flight.as_ref().is_some_and(|h| h.is_finished()) {
+            let handle = self.auto_update.in_flight.take().expect("checked above");
+            self.auto_update.last_check = Some(Instant::now());
+            match handle.await {
+                Ok(Ok(Some(staged))) => {
+                    self.auto_update.last_check_error = None;
+                    self.auto_update.last_wait_reason = None;
+                    self.options.log_decision(
+                        "auto_update_staged",
+                        json!({"version": staged.version, "id": staged.id}),
+                    );
+                    self.options.say(&format!(
+                        "auto-update staged {} ({}); waiting for safe rest moment to swap",
+                        staged.version, staged.id
+                    ));
+                    self.auto_update.staged = Some(staged);
+                }
+                Ok(Ok(None)) => {
+                    self.auto_update.last_check_error = None;
+                }
+                Ok(Err(err)) => {
+                    let msg = format!("{err:#}");
+                    if self.auto_update.last_check_error.as_deref() != Some(msg.as_str()) {
+                        self.auto_update.last_check_error = Some(msg.clone());
+                        self.options.log_decision("auto_update_check_error", json!({"error": msg}));
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("auto-update task panicked: {err}");
+                    self.options.log_decision("auto_update_check_error", json!({"error": msg}));
+                }
+            }
+        }
+
+        let Some(cfg) = self.auto_update.cfg.clone().filter(|c| c.enabled) else {
+            if let Some(old) = self.auto_update.staged.take() {
+                let _ = std::fs::remove_dir_all(&old.cleanup_dir);
+            }
+            return;
+        };
+
+        // Drop a staged update if it was added to skipped (e.g. after a failed swap attempt).
+        if let Some(ref staged) = self.auto_update.staged
+            && cfg.skipped.iter().any(|s| s == &staged.id)
+        {
+            let old = self.auto_update.staged.take().expect("checked above");
+            let _ = std::fs::remove_dir_all(&old.cleanup_dir);
+            self.auto_update.swap_spawned_at = None;
+            return;
+        }
+
+        // Launch a non-blocking update check when due and nothing is staged or in flight.
+        if self.auto_update.staged.is_none() && self.auto_update.in_flight.is_none() {
+            let interval = Duration::from_secs(cfg.interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S));
+            if self.auto_update.last_check.is_none_or(|at| at.elapsed() >= interval) {
+                let cfg_clone = cfg.clone();
+                self.auto_update.in_flight = Some(tokio::task::spawn_blocking(move || fetcher.fetch(&cfg_clone)));
+            }
+            return;
+        }
+
+        // A verified binary is staged: wait for a verified safe rest moment, then hand off to a
+        // detached swap helper running our current known-good executable.
+        if self
+            .auto_update
+            .swap_spawned_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
+        {
+            return;
+        }
+        if let Some(busy) = self.auto_swap_busy_reason(tick) {
+            if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
+                self.auto_update.last_wait_reason = Some(busy.clone());
+                self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+            }
+            return;
+        }
+        if crate::safety::is_cast_plotted(self.client).await {
+            let busy = "cast plotted".to_owned();
+            if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
+                self.auto_update.last_wait_reason = Some(busy.clone());
+                self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+            }
+            return;
+        }
+
+        let Some(ref exe_str) = self.status.exe_path else { return };
+        if self.status.launch_args.is_empty() {
+            return;
+        }
+        let staged = self.auto_update.staged.as_ref().expect("staged checked above").clone();
+        self.write_status();
+        let exe = PathBuf::from(exe_str);
+        let args = vec![
+            "daemon".to_owned(),
+            "swap".to_owned(),
+            "--control".to_owned(),
+            daemon.control_file.to_string_lossy().into_owned(),
+            "--status".to_owned(),
+            daemon.status_file.to_string_lossy().into_owned(),
+            "--replace".to_owned(),
+            staged.staged_exe.to_string_lossy().into_owned(),
+            "--target".to_owned(),
+            exe_str.clone(),
+            "--reason".to_owned(),
+            format!("auto-update to {}", staged.version),
+            "--timeout-s".to_owned(),
+            "60".to_owned(),
+            "--safe-only".to_owned(),
+            "--skip-on-fail".to_owned(),
+            staged.id.clone(),
+            "--cleanup-dir".to_owned(),
+            staged.cleanup_dir.to_string_lossy().into_owned(),
+        ];
+        let helper_log = daemon.status_file.with_extension("autoupdate.stderr.txt");
+        match spawn_detached_process(&exe, &args, Some(&helper_log)) {
+            Ok(_) => {
+                self.auto_update.swap_spawned_at = Some(Instant::now());
+                self.auto_update.last_wait_reason = None;
+                self.options.log_decision(
+                    "auto_update_swapping",
+                    json!({
+                        "from_sha": crate::GIT_SHA,
+                        "to_version": staged.version,
+                        "to_id": staged.id,
+                    }),
+                );
+                self.options.say(&format!(
+                    "auto-update swapping at safe rest moment to {}",
+                    staged.version
+                ));
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                self.auto_update.swap_spawned_at = Some(Instant::now());
+                self.options.log_decision("auto_update_swap_error", json!({"error": msg}));
+            }
+        }
     }
 
     /// Leaves the goals to the next session, and `state` in the status file.

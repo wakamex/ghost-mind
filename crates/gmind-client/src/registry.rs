@@ -327,9 +327,38 @@ pub fn process_alive(pid: u64) -> bool {
     // SAFETY: kill with signal 0 performs an existence/permission check only and sends no signal.
     let rc = unsafe { libc::kill(pid, 0) };
     if rc == 0 {
-        return true;
+        return !is_unix_zombie(pid);
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn is_unix_zombie(pid: libc::pid_t) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rfind(')')
+        {
+            return stat[after_comm + 1..]
+                .trim_start()
+                .starts_with(['Z', 'X']);
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim().starts_with('Z'))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 #[cfg(windows)]

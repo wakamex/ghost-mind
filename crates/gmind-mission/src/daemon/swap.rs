@@ -38,6 +38,12 @@ pub struct SwapOptions {
     /// For the old daemon to leave, and again for the next one to look at the game.
     pub timeout: Duration,
     pub no_relaunch: bool,
+    /// When `true`, the running daemon refuses to hand over unless it is at a full auto-update
+    /// safe rest moment (at rest in shade, no active mission/cast/lock/fire/untrusted player).
+    pub safe_only: bool,
+    /// Optional build identifier (short SHA or tag) recorded into `auto_update.json`'s `skipped`
+    /// list if the staged binary fails verification or fails to come up and report after swap.
+    pub skip_on_fail: Option<String>,
 }
 
 /// Verifies a staged `gmind` binary before swapping: always checks `--version` so we know the
@@ -232,7 +238,7 @@ pub(super) fn move_file(from: &Path, to: &Path) -> Result<()> {
 /// Has the daemon finish what must not go out twice, and waits until its process has ended. One that does not get that
 /// far in time flies on.
 pub(super) fn see_off(opts: &SwapOptions, pid: u32) -> Result<()> {
-    write_swap_request(&opts.control_file, &opts.reason)?;
+    write_swap_request_with(&opts.control_file, &opts.reason, opts.safe_only)?;
     let has_ended = || {
         let deadline = Instant::now() + opts.timeout;
         while gmind_client::process_alive(u64::from(pid)) {
@@ -257,12 +263,16 @@ pub(super) fn see_off(opts: &SwapOptions, pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Starts a detached daemon and waits until it has looked at the game, for as long as the swap waits at most. Returns its
-/// status then, or none for one that has not looked yet. One that ends is an error.
-pub(super) fn launch(exe: &Path, args: &[String], opts: &SwapOptions) -> Result<(Child, Option<DaemonStatus>)> {
-    let started_ms = now_ms();
-    let stderr_file = opts.status_file.with_extension("stderr.txt");
-    let stderr = std::fs::File::create(&stderr_file).map_or_else(|_| Stdio::null(), Stdio::from);
+/// Spawns `exe` detached from the parent session/console on Windows (`DETACHED_PROCESS |
+/// CREATE_NEW_PROCESS_GROUP`) and Unix (`setsid`) so it survives parent exit cleanly.
+pub(crate) fn spawn_detached_process(
+    exe: &Path,
+    args: &[String],
+    stderr_file: Option<&Path>,
+) -> Result<Child> {
+    let stderr = stderr_file
+        .and_then(|path| std::fs::File::create(path).ok())
+        .map_or_else(Stdio::null, Stdio::from);
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
     #[cfg(windows)]
@@ -271,11 +281,35 @@ pub(super) fn launch(exe: &Path, args: &[String], opts: &SwapOptions) -> Result<
         // DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200)
         cmd.creation_flags(0x0000_0208);
     }
-    let mut daemon = cmd.spawn().with_context(|| format!("starting {}", exe.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and takes no pointers or locks.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().with_context(|| format!("starting {}", exe.display()))
+}
+
+/// Starts a detached daemon and waits until it has looked at the game, for as long as the swap waits at most. Returns its
+/// status then, or none for one that has not looked yet. One that ends is an error.
+pub(super) fn launch(exe: &Path, args: &[String], opts: &SwapOptions) -> Result<(Child, Option<DaemonStatus>)> {
+    let started_ms = now_ms();
+    let stderr_file = opts.status_file.with_extension("stderr.txt");
+    let mut daemon = spawn_detached_process(exe, args, Some(&stderr_file))?;
+    let expected_pid = daemon.id();
     let deadline = Instant::now() + opts.timeout;
     while Instant::now() < deadline {
         let status = read_daemon_status(&opts.status_file).ok().flatten();
-        let looks = status.filter(|st| st.updated_ms >= started_ms && st.ticks >= 1 && !st.is_over());
+        let looks = status.filter(|st| {
+            st.pid == expected_pid && st.updated_ms >= started_ms && st.ticks >= 1 && !st.is_over()
+        });
         if looks.is_some() {
             return Ok((daemon, looks));
         }
@@ -313,13 +347,21 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         } else {
             0
         };
-        let ver = verify_staged_binary(
+        let ver = match verify_staged_binary(
             staged,
             &opts.program,
             opts.character.as_deref(),
             opts.pid,
             shadow_s,
-        )?;
+        ) {
+            Ok(ver) => ver,
+            Err(err) => {
+                if let Some(ref id) = opts.skip_on_fail {
+                    let _ = record_skipped_update(&opts.status_file, id, &format!("{err:#}"));
+                }
+                return Err(err);
+            }
+        };
         report.new_version = Some(ver);
         report.verified = opts.verify;
     }
@@ -334,7 +376,7 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
 
     // 3. Fire-and-forget mode (default when neither --wait nor --replace is given).
     if !opts.wait && opts.replace_with.is_none() {
-        write_swap_request(&opts.control_file, &opts.reason)?;
+        write_swap_request_with(&opts.control_file, &opts.reason, opts.safe_only)?;
         return Ok(report);
     }
 
@@ -391,6 +433,9 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         }
         Err(failure) => failure,
     };
+    if let Some(ref id) = opts.skip_on_fail {
+        let _ = record_skipped_update(&opts.status_file, id, &format!("{failure:#}"));
+    }
     let old_exe = old.exe_path.as_deref().map_or(target_exe, PathBuf::from);
     match made.undo().and_then(|()| launch(&old_exe, &old.launch_args, opts)) {
         // One that has not looked yet either waits for the game, so it stays.

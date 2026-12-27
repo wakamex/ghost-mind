@@ -25,6 +25,9 @@ pub(crate) fn cmd_daemon_swap(
     verify_duration_s: u64,
     timeout_s: u64,
     no_relaunch: bool,
+    safe_only: bool,
+    skip_on_fail: Option<String>,
+    cleanup_dir: Option<PathBuf>,
     as_json: bool,
 ) -> Result<()> {
     let control_file = match control {
@@ -38,7 +41,7 @@ pub(crate) fn cmd_daemon_swap(
             None => default_daemon_dir()?.join("daemon.status.json"),
         },
     };
-    let report = execute_daemon_swap(&SwapOptions {
+    let res = execute_daemon_swap(&SwapOptions {
         control_file: control_file.clone(),
         status_file,
         reason: reason.to_owned(),
@@ -52,7 +55,13 @@ pub(crate) fn cmd_daemon_swap(
         pid,
         timeout: std::time::Duration::from_secs(timeout_s),
         no_relaunch,
-    })?;
+        safe_only,
+        skip_on_fail,
+    });
+    if let Some(dir) = cleanup_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let report = res?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if report.replaced {
@@ -112,6 +121,9 @@ pub(crate) fn cmd_update(
     character: Option<&str>,
     pid: Option<u64>,
     edge: bool,
+    auto: bool,
+    auto_off: bool,
+    auto_interval_s: u64,
     check_only: bool,
     force: bool,
     out_path: Option<&Path>,
@@ -123,6 +135,47 @@ pub(crate) fn cmd_update(
     repo: &str,
     as_json: bool,
 ) -> Result<()> {
+    let status_file = match status {
+        Some(p) => p.to_path_buf(),
+        None => match control {
+            Some(c) => c.with_file_name("daemon.status.json"),
+            None => default_daemon_dir()?.join("daemon.status.json"),
+        },
+    };
+    if auto || auto_off {
+        let mut cfg = load_auto_update(&status_file).unwrap_or_default();
+        if auto_off {
+            cfg.enabled = false;
+        } else {
+            cfg.enabled = true;
+            cfg.channel = if edge { "edge" } else { "stable" }.to_owned();
+            cfg.repo = repo.to_owned();
+            cfg.interval_s = auto_interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S);
+        }
+        cfg.updated_ms = Some(now_unix_ms());
+        save_auto_update(&status_file, &cfg)?;
+        let cfg_path = auto_update_path(&status_file);
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "auto_update_file": cfg_path.display().to_string(),
+                    "config": cfg,
+                }))?
+            );
+        } else if cfg.enabled {
+            println!(
+                "Enabled automatic {} updates every {} s (saved to {}). The running daemon will check and swap at the next safe rest moment; turn off with `gmind update --auto-off`.",
+                cfg.channel,
+                cfg.interval_s,
+                cfg_path.display()
+            );
+        } else {
+            println!("Disabled automatic updates (saved to {}).", cfg_path.display());
+        }
+        return Ok(());
+    }
+
     let channel = if edge {
         UpdateChannel::Edge
     } else {
@@ -132,13 +185,6 @@ pub(crate) fn cmd_update(
         let control_file = match control {
             Some(p) => p.to_path_buf(),
             None => default_daemon_dir()?.join("daemon.control.json"),
-        };
-        let status_file = match status {
-            Some(p) => p.to_path_buf(),
-            None => match control {
-                Some(c) => c.with_file_name("daemon.status.json"),
-                None => default_daemon_dir()?.join("daemon.status.json"),
-            },
         };
         Some(SwapOptions {
             control_file,
@@ -157,6 +203,8 @@ pub(crate) fn cmd_update(
             pid,
             timeout: std::time::Duration::from_secs(60),
             no_relaunch,
+            safe_only: false,
+            skip_on_fail: None,
         })
     } else {
         None
@@ -401,6 +449,7 @@ pub(crate) async fn cmd_daemon_run(
         cfg.shields_path = Some(sp);
     }
     cfg.render_off = render_off;
+    cfg.auto_update_fetcher = Some(AutoUpdateFetcher::new(crate::update::fetch_staged_auto_update));
     for spec in hook_specs {
         cfg.hooks.push(PluginHook::parse_spec(spec)?);
     }

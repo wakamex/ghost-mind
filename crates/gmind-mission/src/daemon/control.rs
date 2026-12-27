@@ -64,6 +64,133 @@ impl ReconnectState {
     }
 }
 
+/// Default check interval (seconds) for opt-in rolling automatic updates (`gmind update --edge --auto`).
+pub const DEFAULT_AUTO_UPDATE_INTERVAL_S: u64 = 120;
+/// Minimum allowed check interval (seconds) for automatic updates.
+pub const MIN_AUTO_UPDATE_INTERVAL_S: u64 = 30;
+/// Default GitHub repository for automatic updates.
+const DEFAULT_AUTO_UPDATE_REPO: &str = "wakamex/ghost-mind";
+
+fn default_auto_channel() -> String {
+    "edge".to_owned()
+}
+
+fn default_auto_repo() -> String {
+    DEFAULT_AUTO_UPDATE_REPO.to_owned()
+}
+
+fn default_auto_interval_s() -> u64 {
+    DEFAULT_AUTO_UPDATE_INTERVAL_S
+}
+
+/// Persistent opt-in configuration and failed-build skip list for rolling daemon self-updates.
+/// Stored beside `daemon.status.json` as `auto_update.json`. Absent or `enabled: false` disables
+/// all automatic update checks (off by default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoUpdateConfig {
+    pub enabled: bool,
+    /// `"edge"` or `"stable"`.
+    #[serde(default = "default_auto_channel")]
+    pub channel: String,
+    #[serde(default = "default_auto_repo")]
+    pub repo: String,
+    #[serde(default = "default_auto_interval_s")]
+    pub interval_s: u64,
+    /// Commit short SHAs or release tags whose binary failed to come up and must be skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_ms: Option<u64>,
+}
+
+impl Default for AutoUpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            channel: default_auto_channel(),
+            repo: default_auto_repo(),
+            interval_s: default_auto_interval_s(),
+            skipped: Vec::new(),
+            last_error: None,
+            updated_ms: None,
+        }
+    }
+}
+
+/// Verified update binary staged in a temporary directory, waiting for a safe rest moment to swap.
+#[derive(Debug, Clone)]
+pub struct StagedAutoUpdate {
+    /// Short SHA (for edge) or release tag (for stable) used for skip tracking.
+    pub id: String,
+    /// Human-readable release/edge tag (for example `edge-abc1234` or `v0.6.0`).
+    pub version: String,
+    pub staged_exe: PathBuf,
+    pub cleanup_dir: PathBuf,
+}
+
+type AutoUpdateFetchFn = dyn Fn(&AutoUpdateConfig) -> Result<Option<StagedAutoUpdate>> + Send + Sync;
+
+/// Callback supplied by the CLI crate so the daemon checks/downloads updates off-thread without
+/// coupling `gmind-mission` to GitHub release fetching.
+#[derive(Clone)]
+pub struct AutoUpdateFetcher(Arc<AutoUpdateFetchFn>);
+
+impl AutoUpdateFetcher {
+    pub fn new(
+        f: impl Fn(&AutoUpdateConfig) -> Result<Option<StagedAutoUpdate>> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn fetch(&self, cfg: &AutoUpdateConfig) -> Result<Option<StagedAutoUpdate>> {
+        (self.0)(cfg)
+    }
+}
+
+impl std::fmt::Debug for AutoUpdateFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AutoUpdateFetcher(..)")
+    }
+}
+
+/// Path to `auto_update.json` beside a daemon's `status_file`.
+pub fn auto_update_path(status_file: &Path) -> PathBuf {
+    status_file.with_file_name("auto_update.json")
+}
+
+/// Loads `auto_update.json` beside `status_file` (`None` when missing or unreadable).
+pub fn load_auto_update(status_file: &Path) -> Option<AutoUpdateConfig> {
+    let raw = std::fs::read_to_string(auto_update_path(status_file)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Atomically writes `auto_update.json` beside `status_file`.
+pub fn save_auto_update(status_file: &Path, cfg: &AutoUpdateConfig) -> Result<()> {
+    let path = auto_update_path(status_file);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(cfg)?;
+    ghost_world::atomic_write_file(&path, &bytes)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Records a failed build identifier in `auto_update.json`'s `skipped` list so rolling updates do
+/// not retry that broken build.
+pub fn record_skipped_update(status_file: &Path, id: &str, error: &str) -> Result<()> {
+    let mut cfg = load_auto_update(status_file).unwrap_or_default();
+    if !id.is_empty() && !cfg.skipped.iter().any(|existing| existing == id) {
+        cfg.skipped.push(id.to_owned());
+    }
+    cfg.last_error = Some(error.to_owned());
+    cfg.updated_ms = Some(now_ms());
+    save_auto_update(status_file, &cfg)
+}
+
 /// Control-file command written by `gmind daemon stop` / `swap` / `park` (or external supervisors).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -75,12 +202,16 @@ pub enum DaemonControl {
         requested_ms: u64,
     },
     /// Graceful binary-swap handoff: waits until P0 safety chain is closed and no non-idempotent
-    /// intent is in flight, flushes `daemon_state.json` + telemetry, releases the lease, and exits 0.
+    /// intent is in flight (and when `safe_only` is true, until the ship is at rest in shade with
+    /// no active mission, cast, lock, weapon fire, or non-trusted player in view), flushes
+    /// `daemon_state.json` + telemetry, releases the lease, and exits 0.
     Swap {
         #[serde(default)]
         reason: String,
         #[serde(default)]
         requested_ms: u64,
+        #[serde(default)]
+        safe_only: bool,
     },
     /// Emergency park-now command: preempts all active missions, moves to the nearest certified
     /// shade, and holds stationary in shade until cleared or stopped.
@@ -223,6 +354,8 @@ pub struct DaemonConfig {
     pub duel_policy_path: Option<PathBuf>,
     /// Optional local `ghost.shields.v1` target shield readings path (overrides overlay and default sibling `shields.json`).
     pub shields_path: Option<PathBuf>,
+    /// Optional off-thread fetcher for opt-in rolling automatic updates (`auto_update.json`).
+    pub auto_update_fetcher: Option<AutoUpdateFetcher>,
     pub hooks: Vec<PluginHook>,
     pub detour_hook: Option<WaypointDetourHook>,
     /// Stop the client from drawing the game world, once each time it has started.
@@ -243,6 +376,7 @@ impl DaemonConfig {
             overlay_path: crate::overlay::default_overlay_path().ok(),
             duel_policy_path: None,
             shields_path: None,
+            auto_update_fetcher: None,
             hooks: Vec::new(),
             detour_hook: None,
             render_off: false,
@@ -300,6 +434,12 @@ pub fn stop_requested(control_file: &Path) -> Option<String> {
 /// P0 safety escape, flushes `daemon_state.json`, releases its writer lease, and exits 0 cleanly
 /// (unlocking `gmind.exe` on Windows for binary replacement and supervisor relaunch).
 pub fn write_swap_request(control_file: &Path, reason: &str) -> Result<()> {
+    write_swap_request_with(control_file, reason, false)
+}
+
+/// Writes a graceful `Swap` request into `control_file`, optionally requiring full auto-update
+/// safe-rest conditions (`safe_only = true`).
+pub fn write_swap_request_with(control_file: &Path, reason: &str, safe_only: bool) -> Result<()> {
     if let Some(parent) = control_file.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -308,6 +448,7 @@ pub fn write_swap_request(control_file: &Path, reason: &str) -> Result<()> {
     let ctrl = DaemonControl::Swap {
         reason: reason.to_owned(),
         requested_ms: now_ms(),
+        safe_only,
     };
     let tmp = control_file.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&ctrl)?)?;
@@ -315,18 +456,26 @@ pub fn write_swap_request(control_file: &Path, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// Returns `Some(reason)` when `control_file` currently requests a graceful binary-swap handoff.
-pub fn swap_requested(control_file: &Path) -> Option<String> {
+/// Returns `Some((reason, safe_only))` when `control_file` currently requests a graceful binary-swap handoff.
+pub fn swap_request_details(control_file: &Path) -> Option<(String, bool)> {
     let raw = std::fs::read_to_string(control_file).ok()?;
     let ctrl: DaemonControl = serde_json::from_str(&raw).ok()?;
     match ctrl {
-        DaemonControl::Swap { reason, .. } => Some(if reason.is_empty() {
-            "binary swap requested".into()
-        } else {
-            reason
-        }),
+        DaemonControl::Swap { reason, safe_only, .. } => Some((
+            if reason.is_empty() {
+                "binary swap requested".into()
+            } else {
+                reason
+            },
+            safe_only,
+        )),
         DaemonControl::Stop { .. } | DaemonControl::Park { .. } => None,
     }
+}
+
+/// Returns `Some(reason)` when `control_file` currently requests a graceful binary-swap handoff.
+pub fn swap_requested(control_file: &Path) -> Option<String> {
+    swap_request_details(control_file).map(|(reason, _)| reason)
 }
 
 /// Writes an emergency `Park` request into `control_file` so a running daemon preempts all active

@@ -127,6 +127,7 @@ async fn watch_session_from(
         overlay_path,
         duel_policy_path: None,
         shields_path: None,
+        auto_update_fetcher: None,
         hooks: std::fs::read_to_string(dir.join("hook")).iter().map(|hook| PluginHook::parse_spec(hook).unwrap()).collect(),
         detour_hook: None,
         render_off: !game.drawing.is_empty(),
