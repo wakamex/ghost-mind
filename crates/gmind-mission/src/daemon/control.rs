@@ -64,6 +64,10 @@ impl ReconnectState {
     }
 }
 
+/// Exit code returned by `gmind daemon run` after a graceful `Swap` requested with
+/// `--no-relaunch`, signalling an external supervisor (systemd, launchd, or wrapper loop) to
+/// relaunch the already-replaced executable inside the same supervisor lifecycle.
+pub const SWAP_RELAUNCH_EXIT_CODE: i32 = 75;
 /// Default check interval (seconds) for opt-in rolling automatic updates (`gmind update --edge --auto`).
 pub const DEFAULT_AUTO_UPDATE_INTERVAL_S: u64 = 120;
 /// Minimum allowed check interval (seconds) for automatic updates.
@@ -96,6 +100,11 @@ pub struct AutoUpdateConfig {
     pub repo: String,
     #[serde(default = "default_auto_interval_s")]
     pub interval_s: u64,
+    /// When `true`, auto-update replaces the binary on disk and exits with
+    /// [`SWAP_RELAUNCH_EXIT_CODE`] (75) instead of spawning a detached replacement process, so an
+    /// external supervisor can relaunch the new binary inside its own lifecycle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_relaunch: bool,
     /// Commit short SHAs or release tags whose binary failed to come up and must be skipped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
@@ -112,11 +121,16 @@ impl Default for AutoUpdateConfig {
             channel: default_auto_channel(),
             repo: default_auto_repo(),
             interval_s: default_auto_interval_s(),
+            no_relaunch: false,
             skipped: Vec::new(),
             last_error: None,
             updated_ms: None,
         }
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Verified update binary staged in a temporary directory, waiting for a safe rest moment to swap.
@@ -204,7 +218,8 @@ pub enum DaemonControl {
     /// Graceful binary-swap handoff: waits until P0 safety chain is closed and no non-idempotent
     /// intent is in flight (and when `safe_only` is true, until the ship is at rest in shade with
     /// no active mission, cast, lock, weapon fire, or non-trusted player in view), flushes
-    /// `daemon_state.json` + telemetry, releases the lease, and exits 0.
+    /// `daemon_state.json` + telemetry, releases the lease, and exits 0 (or
+    /// [`SWAP_RELAUNCH_EXIT_CODE`] 75 when `no_relaunch` is true).
     Swap {
         #[serde(default)]
         reason: String,
@@ -212,6 +227,8 @@ pub enum DaemonControl {
         requested_ms: u64,
         #[serde(default)]
         safe_only: bool,
+        #[serde(default)]
+        no_relaunch: bool,
     },
     /// Emergency park-now command: preempts all active missions, moves to the nearest certified
     /// shade, and holds stationary in shade until cleared or stopped.
@@ -440,6 +457,18 @@ pub fn write_swap_request(control_file: &Path, reason: &str) -> Result<()> {
 /// Writes a graceful `Swap` request into `control_file`, optionally requiring full auto-update
 /// safe-rest conditions (`safe_only = true`).
 pub fn write_swap_request_with(control_file: &Path, reason: &str, safe_only: bool) -> Result<()> {
+    write_swap_request_full(control_file, reason, safe_only, false)
+}
+
+/// Writes a graceful `Swap` request into `control_file`, optionally requiring full auto-update
+/// safe-rest conditions (`safe_only = true`) and external supervisor relaunch (`no_relaunch = true`,
+/// causing `gmind daemon run` to exit with [`SWAP_RELAUNCH_EXIT_CODE`]).
+pub fn write_swap_request_full(
+    control_file: &Path,
+    reason: &str,
+    safe_only: bool,
+    no_relaunch: bool,
+) -> Result<()> {
     if let Some(parent) = control_file.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -449,6 +478,7 @@ pub fn write_swap_request_with(control_file: &Path, reason: &str, safe_only: boo
         reason: reason.to_owned(),
         requested_ms: now_ms(),
         safe_only,
+        no_relaunch,
     };
     let tmp = control_file.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&ctrl)?)?;
@@ -456,21 +486,28 @@ pub fn write_swap_request_with(control_file: &Path, reason: &str, safe_only: boo
     Ok(())
 }
 
-/// Returns `Some((reason, safe_only))` when `control_file` currently requests a graceful binary-swap handoff.
-pub fn swap_request_details(control_file: &Path) -> Option<(String, bool)> {
+/// Returns `Some((reason, safe_only, no_relaunch))` when `control_file` currently requests a
+/// graceful binary-swap handoff.
+pub fn swap_request_full(control_file: &Path) -> Option<(String, bool, bool)> {
     let raw = std::fs::read_to_string(control_file).ok()?;
     let ctrl: DaemonControl = serde_json::from_str(&raw).ok()?;
     match ctrl {
-        DaemonControl::Swap { reason, safe_only, .. } => Some((
+        DaemonControl::Swap { reason, safe_only, no_relaunch, .. } => Some((
             if reason.is_empty() {
                 "binary swap requested".into()
             } else {
                 reason
             },
             safe_only,
+            no_relaunch,
         )),
         DaemonControl::Stop { .. } | DaemonControl::Park { .. } => None,
     }
+}
+
+/// Returns `Some((reason, safe_only))` when `control_file` currently requests a graceful binary-swap handoff.
+pub fn swap_request_details(control_file: &Path) -> Option<(String, bool)> {
+    swap_request_full(control_file).map(|(reason, safe_only, _)| (reason, safe_only))
 }
 
 /// Returns `Some(reason)` when `control_file` currently requests a graceful binary-swap handoff.

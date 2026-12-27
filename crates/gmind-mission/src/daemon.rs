@@ -38,11 +38,12 @@ mod tests;
 
 pub use control::{
     AutoUpdateConfig, AutoUpdateFetcher, DEFAULT_AUTO_UPDATE_INTERVAL_S, DaemonConfig, DaemonControl,
-    DaemonHealth, DaemonStatus, MIN_AUTO_UPDATE_INTERVAL_S, PluginHook, ReconnectState, StagedAutoUpdate,
-    auto_update_path, check_daemon_health, clear_control_file, default_daemon_dir, load_auto_update,
-    park_requested, read_daemon_status, record_skipped_update, save_auto_update, spawn_detached_command,
-    stop_requested, swap_request_details, swap_requested, write_park_request, write_stop_request,
-    write_swap_request, write_swap_request_with,
+    DaemonHealth, DaemonStatus, MIN_AUTO_UPDATE_INTERVAL_S, PluginHook, ReconnectState,
+    SWAP_RELAUNCH_EXIT_CODE, StagedAutoUpdate, auto_update_path, check_daemon_health,
+    clear_control_file, default_daemon_dir, load_auto_update, park_requested, read_daemon_status,
+    record_skipped_update, save_auto_update, spawn_detached_command, stop_requested,
+    swap_request_details, swap_request_full, swap_requested, write_park_request, write_stop_request,
+    write_swap_request, write_swap_request_full, write_swap_request_with,
 };
 pub(crate) use control::{dispatch_hooks, write_daemon_status};
 pub use shadow::{CharacterSheetTracker, ShadowConfig, ShadowReport, run_shadow_session};
@@ -194,5 +195,8 @@ pub struct DaemonReport {
     pub stack_runs: u64,
     pub stopped_cleanly: bool,
     pub stop_reason: Option<String>,
+    /// Optional non-zero exit code for supervised handoff (for example `SWAP_RELAUNCH_EXIT_CODE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 

@@ -5,8 +5,9 @@
 
 use gmind_client::process_alive;
 use gmind_mission::{
-    DaemonStatus, SwapOptions, auto_update_path, clear_control_file, execute_daemon_swap,
-    load_auto_update, read_daemon_status, stop_requested, swap_requested, write_stop_request,
+    DaemonStatus, SWAP_RELAUNCH_EXIT_CODE, SwapOptions, auto_update_path, clear_control_file,
+    execute_daemon_swap, load_auto_update, read_daemon_status, stop_requested, swap_request_full,
+    write_stop_request,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,12 +42,15 @@ fn run_stub_daemon(status_file: &Path, control_file: &Path) {
             write_status(status_file, &status);
             return;
         }
-        if let Some(reason) = swap_requested(control_file) {
+        if let Some((reason, _safe_only, no_relaunch)) = swap_request_full(control_file) {
             clear_control_file(control_file);
             status.state = "ready_for_swap".into();
             status.last_event = Some(format!("swap: {reason}"));
             status.updated_ms = now_ms();
             write_status(status_file, &status);
+            if no_relaunch {
+                std::process::exit(SWAP_RELAUNCH_EXIT_CODE);
+            }
             return;
         }
         status.ticks += 1;
@@ -252,4 +256,181 @@ fn run_real_swap_suite(dir: &Path) {
     // Cleanly stop the rolled-back daemon process so no stray process remains.
     write_stop_request(&control_file, "real_swap test complete").unwrap();
     wait_for_pid_exit(restored.pid, Duration::from_secs(10));
+
+    // 6. Verify supervised `--no-relaunch` mode: CLI persists `no_relaunch: true`, stub daemon exits
+    // with SWAP_RELAUNCH_EXIT_CODE (75), an external supervisor loop relaunches the already-replaced
+    // binary inside its own lifecycle, and `execute_daemon_swap` verifies the new PID ticks cleanly
+    // (and rolls back + skips if a bad binary fails under the supervisor).
+    let sup_enable = Command::new(&gmind_bin)
+        .args([
+            "update",
+            "--edge",
+            "--auto",
+            "--no-relaunch",
+            "--auto-interval-s",
+            "90",
+            "--status",
+        ])
+        .arg(&status_file)
+        .output()
+        .unwrap();
+    assert!(sup_enable.status.success());
+    let sup_cfg = load_auto_update(&status_file).unwrap();
+    assert!(sup_cfg.enabled && sup_cfg.no_relaunch);
+
+    let sup_target = target_exe.clone();
+    let sup_status = status_file.clone();
+    let sup_control = control_file.clone();
+    let supervisor = std::thread::spawn(move || {
+        let mut launches = 0u32;
+        loop {
+            launches += 1;
+            let code = Command::new(&sup_target)
+                .arg("--stub-daemon")
+                .arg(&sup_status)
+                .arg(&sup_control)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .code()
+                .unwrap_or(-1);
+            if code != SWAP_RELAUNCH_EXIT_CODE || launches >= 4 {
+                return (launches, code);
+            }
+        }
+    });
+
+    // Wait for supervisor's initial launch to tick.
+    let wait_start = now_ms();
+    let mut sup_pid1 = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(st) = read_daemon_status(&status_file).ok().flatten()
+            && st.updated_ms >= wait_start
+            && st.ticks >= 1
+            && st.state == "arbiter"
+        {
+            sup_pid1 = st.pid;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sup_pid1 != 0, "supervised daemon did not start");
+
+    let staged_v3 = dir.join(format!("gmind_v3{ext}"));
+    std::fs::copy(&self_exe, &staged_v3).unwrap();
+    let sup_ok = execute_daemon_swap(&SwapOptions {
+        control_file: control_file.clone(),
+        status_file: status_file.clone(),
+        reason: "auto-update to edge-v3sup".into(),
+        wait: true,
+        replace_with: Some(staged_v3),
+        target_exe: Some(target_exe.clone()),
+        verify: false,
+        verify_duration_s: 0,
+        program: "gmind".into(),
+        character: None,
+        pid: None,
+        timeout: Duration::from_secs(15),
+        no_relaunch: true,
+        safe_only: false,
+        skip_on_fail: Some("v3sup".into()),
+    })
+    .expect("supervised --no-relaunch swap must succeed");
+    assert!(sup_ok.replaced && sup_ok.relaunched && sup_ok.waited_ready);
+    assert_eq!(sup_ok.old_pid, Some(sup_pid1));
+    let sup_pid2 = sup_ok.new_pid.expect("new_pid from supervisor relaunch");
+    assert_ne!(sup_pid2, sup_pid1);
+    assert!(process_alive(u64::from(sup_pid2)));
+
+    // Clean stop exits 0 so the supervisor exits cleanly without relaunching.
+    write_stop_request(&control_file, "supervised test complete").unwrap();
+    let (launches, final_code) = supervisor.join().unwrap();
+    assert_eq!(launches, 2, "supervisor must have launched v1 then relaunched v3 on code 75");
+    assert_eq!(final_code, 0, "stop request must exit 0");
+
+    // 7. Supervised rollback + skipped test: launch stub daemon under a supervisor, swap to a bad
+    // binary (`gmind`, which passes `--version` but exits non-zero on `--stub-daemon`), and verify
+    // `execute_daemon_swap` restores the prior stub binary at target_exe and records `bad_sup` in skipped.
+    let prior_len = std::fs::metadata(&target_exe).unwrap().len();
+    let sup2_target = target_exe.clone();
+    let sup2_status = status_file.clone();
+    let sup2_control = control_file.clone();
+    let supervisor2 = std::thread::spawn(move || {
+        let mut launches = 0u32;
+        loop {
+            launches += 1;
+            let code = Command::new(&sup2_target)
+                .arg("--stub-daemon")
+                .arg(&sup2_status)
+                .arg(&sup2_control)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .code()
+                .unwrap_or(-1);
+            if code != SWAP_RELAUNCH_EXIT_CODE || launches >= 4 {
+                return (launches, code);
+            }
+        }
+    });
+    let wait2 = now_ms();
+    let mut sup2_pid = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(st) = read_daemon_status(&status_file).ok().flatten()
+            && st.updated_ms >= wait2
+            && st.ticks >= 1
+            && st.state == "arbiter"
+        {
+            sup2_pid = st.pid;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sup2_pid != 0, "supervised rollback stub did not start");
+
+    let staged_bad_sup = dir.join(format!("gmind_bad_sup{ext}"));
+    std::fs::copy(&gmind_bin, &staged_bad_sup).unwrap();
+    let sup_rollback_err = execute_daemon_swap(&SwapOptions {
+        control_file: control_file.clone(),
+        status_file: status_file.clone(),
+        reason: "auto-update to edge-bad_sup".into(),
+        wait: true,
+        replace_with: Some(staged_bad_sup),
+        target_exe: Some(target_exe.clone()),
+        verify: false,
+        verify_duration_s: 0,
+        program: "gmind".into(),
+        character: None,
+        pid: None,
+        timeout: Duration::from_secs(3),
+        no_relaunch: true,
+        safe_only: false,
+        skip_on_fail: Some("bad_sup".into()),
+    })
+    .expect_err("bad binary under supervisor must fail and roll back");
+    let sup_msg = format!("{sup_rollback_err:#}");
+    assert!(
+        sup_msg.contains("old binary is back in its place") && sup_msg.contains("restart the supervisor"),
+        "expected supervised rollback message, got: {sup_msg}"
+    );
+    let (launches2, bad_code) = supervisor2.join().unwrap();
+    assert_eq!(launches2, 2, "supervisor must have exited after bad binary crashed");
+    assert_ne!(bad_code, 0);
+    assert_eq!(
+        std::fs::metadata(&target_exe).unwrap().len(),
+        prior_len,
+        "target_exe must be rolled back to prior stub binary"
+    );
+    let after_sup = load_auto_update(&status_file).unwrap();
+    assert!(
+        after_sup.skipped.iter().any(|s| s == "bad_sup"),
+        "bad_sup must be recorded in skipped: {:?}",
+        after_sup.skipped
+    );
 }

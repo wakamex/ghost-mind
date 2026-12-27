@@ -238,7 +238,7 @@ pub(super) fn move_file(from: &Path, to: &Path) -> Result<()> {
 /// Has the daemon finish what must not go out twice, and waits until its process has ended. One that does not get that
 /// far in time flies on.
 pub(super) fn see_off(opts: &SwapOptions, pid: u32) -> Result<()> {
-    write_swap_request_with(&opts.control_file, &opts.reason, opts.safe_only)?;
+    write_swap_request_full(&opts.control_file, &opts.reason, opts.safe_only, opts.no_relaunch)?;
     let has_ended = || {
         let deadline = Instant::now() + opts.timeout;
         while gmind_client::process_alive(u64::from(pid)) {
@@ -250,8 +250,16 @@ pub(super) fn see_off(opts: &SwapOptions, pid: u32) -> Result<()> {
         true
     };
     // The daemon removes the request when it goes by it, so without one to take back it is about to end.
-    let is_gone = has_ended() || std::fs::remove_file(&opts.control_file).is_err() && has_ended();
-    clear_control_file(&opts.control_file);
+    // Guard removals with `swap_requested` so a supervisor-restarted daemon's fresh Park/Stop control
+    // file is never clobbered.
+    let remove_swap = || {
+        swap_requested(&opts.control_file).is_some()
+            && std::fs::remove_file(&opts.control_file).is_ok()
+    };
+    let is_gone = has_ended() || (!remove_swap() && has_ended());
+    if swap_requested(&opts.control_file).is_some() {
+        clear_control_file(&opts.control_file);
+    }
     if !is_gone {
         let status = read_daemon_status(&opts.status_file).ok().flatten();
         anyhow::bail!(
@@ -378,7 +386,7 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
 
     // 3. Fire-and-forget mode (default when neither --wait nor --replace is given).
     if !opts.wait && opts.replace_with.is_none() {
-        write_swap_request_with(&opts.control_file, &opts.reason, opts.safe_only)?;
+        write_swap_request_full(&opts.control_file, &opts.reason, opts.safe_only, opts.no_relaunch)?;
         return Ok(report);
     }
 
@@ -408,6 +416,7 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
     })?;
 
     // 6. Request graceful swap and wait for the old PID's exit when daemon is active.
+    let swap_started_ms = now_ms();
     if let Some(old) = flying {
         if let Err(err) = see_off(opts, old.pid) {
             made.undo().with_context(|| format!("{err:#}, and its program is not back in its place"))?;
@@ -419,8 +428,41 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
     report.backup_exe = Some(made.backup_exe.clone());
     report.replaced = true;
 
-    // 7. Relaunch detached with saved launch_args and verify the new PID ticks cleanly, or go back.
-    let Some(old) = relaunched else { return Ok(report) };
+    // 7. Relaunch detached (default) or verify an external supervisor relaunched the new binary
+    // when `--no-relaunch` is paired with `--skip-on-fail`, rolling back on startup failure.
+    let Some(old) = relaunched else {
+        if let (Some(old), Some(id)) = (flying, opts.skip_on_fail.as_deref()) {
+            let deadline = Instant::now() + opts.timeout;
+            while Instant::now() < deadline {
+                let status = read_daemon_status(&opts.status_file).ok().flatten();
+                if let Some(new) = status.filter(|st| {
+                    st.pid != old.pid
+                        && st.updated_ms >= swap_started_ms
+                        && st.ticks >= 1
+                        && !st.is_over()
+                        && gmind_client::process_alive(u64::from(st.pid))
+                }) {
+                    report.new_pid = Some(new.pid);
+                    report.new_version = new.version.or(report.new_version);
+                    report.relaunched = true;
+                    return Ok(report);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let failure = anyhow::anyhow!(
+                "supervisor did not bring up a ticking new daemon within {}s",
+                opts.timeout.as_secs()
+            );
+            let _ = record_skipped_update(&opts.status_file, id, &format!("{failure:#}"));
+            made.undo().with_context(|| {
+                format!("{failure:#}, and rolling back {} failed", target_exe.display())
+            })?;
+            return Err(failure.context(
+                "the new program did not come up under the supervisor, so the old binary is back in its place on disk; restart the supervisor if it stopped or hit its restart limit on the bad binary",
+            ));
+        }
+        return Ok(report);
+    };
     let failure = match launch(&target_exe, &old.launch_args, opts) {
         Ok((_, Some(new))) => {
             report.new_pid = Some(new.pid);

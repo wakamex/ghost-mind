@@ -379,7 +379,7 @@ enum Command {
         /// Run a read-only shadow + wire-replay pre-check with the downloaded binary before swapping.
         #[arg(long)]
         verify: bool,
-        /// Replace on disk without relaunching the daemon.
+        /// Replace on disk without relaunching the daemon (the old daemon exits with code 75 for an external supervisor).
         #[arg(long = "no-relaunch")]
         no_relaunch: bool,
         /// GitHub repository (OWNER/REPO) to pull releases/builds from.
@@ -1366,7 +1366,7 @@ enum DaemonCommand {
         /// (default 60 s).
         #[arg(long = "timeout-s", default_value_t = 60)]
         timeout_s: u64,
-        /// Replace the binary on disk without relaunching the daemon.
+        /// Replace the binary on disk without relaunching the daemon (the old daemon exits with code 75 for an external supervisor).
         #[arg(long = "no-relaunch")]
         no_relaunch: bool,
         /// Require a full auto-update safe rest moment before the daemon hands over for swap.

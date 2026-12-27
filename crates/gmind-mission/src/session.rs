@@ -27,10 +27,10 @@ use crate::arbiter::{
 use crate::daemon::{
     AutoUpdateConfig, CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker,
     DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonReport, DaemonStatus, EventSignals,
-    LeaseHeartbeat, MIN_AUTO_UPDATE_INTERVAL_S, StagedAutoUpdate, clear_control_file, dispatch_hooks,
-    extract_system_security, is_incoming_combat_hit, load_auto_update, now_ms, park_requested,
-    passive_cast, spawn_detached_process, stop_requested, summarize_scan_signatures,
-    swap_request_details, swap_requested, write_daemon_status,
+    LeaseHeartbeat, MIN_AUTO_UPDATE_INTERVAL_S, SWAP_RELAUNCH_EXIT_CODE, StagedAutoUpdate,
+    clear_control_file, dispatch_hooks, extract_system_security, is_incoming_combat_hit,
+    load_auto_update, now_ms, park_requested, passive_cast, spawn_detached_process, stop_requested,
+    summarize_scan_signatures, swap_request_full, swap_requested, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
@@ -745,11 +745,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// the ship is safe and no order is out that must not go out twice (and for `safe_only` auto-update swaps, until
     /// the ship is at a full safe rest moment with no cast plotted).
     async fn hand_over_if_asked(&mut self, tick: &Tick) -> Option<DaemonReport> {
-        let (reason, safe_only) = self
+        let (reason, safe_only, no_relaunch) = self
             .options
             .control_file
             .as_deref()
-            .and_then(swap_request_details)?;
+            .and_then(swap_request_full)?;
         if self.escape.active || !tick.world.chain_state.is_closed() || self.is_order_out() {
             self.status.last_event = Some("swap_waiting_for_safe_boundary".into());
             return None;
@@ -769,8 +769,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.save_atlas();
         let event = format!("swap: {reason}");
         self.status.last_event = Some(event.clone());
-        let report = self.end("ready_for_swap", Some(event));
-        self.tell_hooks("swap", &json!({"reason": reason}));
+        let mut report = self.end("ready_for_swap", Some(event));
+        if no_relaunch {
+            report.exit_code = Some(SWAP_RELAUNCH_EXIT_CODE);
+        }
+        self.tell_hooks("swap", &json!({"reason": reason, "no_relaunch": no_relaunch}));
         Some(report)
     }
 
@@ -892,13 +895,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let Some(ref exe_str) = self.status.exe_path else { return };
-        if self.status.launch_args.is_empty() {
+        if !cfg.no_relaunch && self.status.launch_args.is_empty() {
             return;
         }
         let staged = self.auto_update.staged.take().expect("staged checked above");
         self.write_status();
         let exe = PathBuf::from(exe_str);
-        let args = vec![
+        let mut args = vec![
             "daemon".to_owned(),
             "swap".to_owned(),
             "--control".to_owned(),
@@ -919,6 +922,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "--cleanup-dir".to_owned(),
             staged.cleanup_dir.to_string_lossy().into_owned(),
         ];
+        if cfg.no_relaunch {
+            args.push("--no-relaunch".to_owned());
+        }
         let helper_log = daemon.status_file.with_extension("autoupdate.stderr.txt");
         match spawn_detached_process(&exe, &args, Some(&helper_log)) {
             Ok(_) => {
@@ -958,6 +964,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             stack_runs: self.status.stack_runs,
             stopped_cleanly: true,
             stop_reason,
+            exit_code: None,
         }
     }
 

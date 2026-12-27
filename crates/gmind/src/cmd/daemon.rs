@@ -151,6 +151,7 @@ pub(crate) fn cmd_update(
             cfg.channel = if edge { "edge" } else { "stable" }.to_owned();
             cfg.repo = repo.to_owned();
             cfg.interval_s = auto_interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S);
+            cfg.no_relaunch = no_relaunch;
         }
         cfg.updated_ms = Some(now_unix_ms());
         save_auto_update(&status_file, &cfg)?;
@@ -164,8 +165,16 @@ pub(crate) fn cmd_update(
                 }))?
             );
         } else if cfg.enabled {
+            let mode = if cfg.no_relaunch {
+                format!(
+                    " (supervised --no-relaunch: exits with code {} after replacing binary)",
+                    gmind_mission::SWAP_RELAUNCH_EXIT_CODE
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "Enabled automatic {} updates every {} s (saved to {}). The running daemon will check and swap at the next safe rest moment; turn off with `gmind update --auto-off`.",
+                "Enabled automatic {} updates every {} s{mode} (saved to {}). The running daemon will check and swap at the next safe rest moment; turn off with `gmind update --auto-off`.",
                 cfg.channel,
                 cfg.interval_s,
                 cfg_path.display()
@@ -563,6 +572,13 @@ pub(crate) async fn cmd_daemon_run(
         };
         let err = match ended {
             Ok(rep) => {
+                if let Some(code) = rep.exit_code {
+                    println!(
+                        "Daemon exiting for supervised swap (code={}, ticks={}, escapes={}, stack_runs={})",
+                        code, rep.ticks, rep.guard_escapes, rep.stack_runs
+                    );
+                    std::process::exit(code);
+                }
                 println!(
                     "Daemon exited cleanly (ticks={}, escapes={}, stack_runs={})",
                     rep.ticks, rep.guard_escapes, rep.stack_runs
