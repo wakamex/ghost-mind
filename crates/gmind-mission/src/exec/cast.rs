@@ -4,7 +4,7 @@ use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M, OnlyWaits};
 use crate::exec::ExecContext;
 use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{Interrupted, break_off};
-use crate::exec::gate::{check_signals, evaluate_step_safety, pending_signal, verify_snapshot};
+use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, verify_snapshot};
 use crate::exec::laid_cast::{
     BESIDE_M, TOO_NEAR, distance_m, has_come_along, keeps_away, missing, name_of, ships_near, too_near, unnamed,
 };
@@ -23,7 +23,7 @@ use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{add, count_cargo_qty, norm, parse_vec3, resolve_stargate, scale, sub};
 use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
 use crate::safety::{
-    SafetyLimits, SafetySnapshot, SafetyVerdict, count_with, ensure_certified,
+    SafetyLimits, SafetySnapshot, count_with, ensure_certified,
     read_safety_snapshot,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -1050,12 +1050,12 @@ async fn align_cast_plot(
 
         if check_inflight {
             let cur = read_safety_snapshot(client, &options.limits).await?;
-            if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+            if let Err(reasons) = check_step_snapshot(
+                client,
                 &cur,
                 baseline_hull_damage,
                 &options.limits,
-                Some(&options.overlay),
-                options.atlas.as_ref(),
+                options,
             ) {
                 return Ok(CastAlignOutcome::Preempted {
                     context: "cast aborted before commit for safety".into(),

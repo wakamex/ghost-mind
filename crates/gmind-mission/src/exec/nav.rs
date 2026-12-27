@@ -6,7 +6,7 @@ use crate::exec::ExecContext;
 use crate::exec::cast::{FORMS_S, surroundings_listed, watch_cast};
 use crate::exec::dock::{FuelWanted, execute_refuel, see_emptied};
 use crate::exec::escape::break_off;
-use crate::exec::gate::{check_signals, evaluate_step_safety, pending_signal, verify_snapshot};
+use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, verify_snapshot};
 use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around, shut_off};
@@ -21,7 +21,7 @@ use crate::resolve::{
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
-    NearbyShipSummary, SafetySnapshot, SafetyVerdict, list_ships, npcs_in, place_ships,
+    NearbyShipSummary, SafetySnapshot, list_ships, npcs_in, place_ships,
     read_safety_snapshot, recall, see_company,
 };
 use crate::step::Target;
@@ -1147,12 +1147,12 @@ impl TravelLeg {
             // connection would run out of room for requests.
             if self.leap.is_none() || is_woken || ctx.look_due().is_zero() {
                 snap = ctx.read(client).await?;
-                if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+                if let Err(reasons) = check_step_snapshot(
+                    client,
                     &snap,
                     ctx.baseline_hull_damage,
                     &ctx.limits,
-                    Some(&options.overlay),
-                    options.atlas.as_ref(),
+                    options,
                 ) {
                     if let Some(ref mut leap) = self.leap {
                         leap.release(client).await;
@@ -1641,12 +1641,12 @@ pub async fn execute_static_cast(
     let mut ready = false;
     loop {
         let poll_snap = read_safety_snapshot(client, &ctx.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+        if let Err(reasons) = check_step_snapshot(
+            client,
             &poll_snap,
             ctx.baseline_hull_damage,
             &ctx.limits,
-            Some(&ctx.options.overlay),
-            ctx.options.atlas.as_ref(),
+            ctx.options,
         ) {
             let _ = client.call("cast_abort", json!({})).await;
             return Err(break_off(client, "aborted during static_cast positioning", &reasons).await);

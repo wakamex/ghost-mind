@@ -851,7 +851,7 @@ async fn an_escape_waits_for_no_printer_and_no_refuelling_unless_the_ship_cannot
         let mut game = game_in_sunlight(cruise_mps);
         game.printer.borrow_mut().job_s = Some(2.0);
         game.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
-        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.raiders = vec![("Wright", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0]); 6];
         game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
         let (_, log) = watch_change(&mut game, "flee", 14.0, vec![prints()], vec![prints(), refuel.clone()]).await;
         let (escape, orders) = (escapes(&log)[0].clone(), told(&log, "arbiter"));
@@ -880,7 +880,7 @@ async fn the_ship_gets_away_while_the_game_still_works_on_an_order() {
         let mut game = game_in_sunlight(777.0);
         (game.hold_slow_s, game.fuel_kg, game.hold_kg) = (10.0, 500.0, 700.0);
         (game.holds_back, game.printer.borrow_mut().job_s) = (holds_back, Some(5.0));
-        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.raiders = vec![("Wright", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0]); 6];
         game.hits = vec![(hit_s, 26.0), (hit_s + 3.0, 26.0)];
         let dir = temp_dir(&tag);
         put_all_on_stack(&dir, missions);

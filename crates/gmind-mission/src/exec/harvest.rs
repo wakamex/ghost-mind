@@ -6,7 +6,7 @@
 use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
 use crate::exec::escape::break_off;
-use crate::exec::gate::{check_signals, evaluate_step_safety, verify_snapshot};
+use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
 use crate::exec::flight::wait_for_flight_unsuppressed;
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
@@ -20,7 +20,7 @@ use crate::resolve::{
 };
 use crate::runner::{POINT_GAP_M, on_heap};
 use crate::safety::{
-    SafetySnapshot, SafetyVerdict, read_safety_snapshot,
+    SafetySnapshot, read_safety_snapshot,
     verify_unknown_player_speeds,
 };
 use crate::step::Target;
@@ -1379,12 +1379,12 @@ pub async fn execute_extract(
             break;
         }
         let snap = read_safety_snapshot(client, &ctx.limits).await?;
-        if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+        if let Err(reasons) = check_step_snapshot(
+            client,
             &snap,
             ctx.baseline_hull_damage,
             &ctx.limits,
-            Some(&ctx.options.overlay),
-            ctx.options.atlas.as_ref(),
+            ctx.options,
         ) {
             let _ = client
                 .call("stop_mining", json!({"module_id": extractor}))

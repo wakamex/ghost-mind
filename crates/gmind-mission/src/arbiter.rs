@@ -1996,16 +1996,24 @@ pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool 
     )
 }
 
-/// Whether not even the hits of raiders are a reason to leave by themselves: for a goal that is at a wreck round, or at
-/// its drill or past it. They are for a drill that breaks off when its targets lock the ship, and for what comes after.
+/// Whether not even the hits of raiders are a reason to leave by themselves: for every step except a spar, a drill
+/// that breaks off when its targets lock the ship, and what comes after such a drill.
 pub(crate) fn stands_raiders(goal: &GoalKind) -> bool {
-    is_at_a_round(goal) || drill_breaks_off_at_a_lock(goal) == Some(false)
+    !flees_locks(goal) && !is_sparring(goal)
 }
 
 /// Whether already a lock by raiders is a reason to leave: for a goal that is at a drill that breaks off when its targets
 /// lock the ship, or past it.
 pub(crate) fn flees_locks(goal: &GoalKind) -> bool {
     !is_at_a_round(goal) && drill_breaks_off_at_a_lock(goal) == Some(true)
+}
+
+fn is_sparring(goal: &GoalKind) -> bool {
+    matches!(
+        current_step(goal),
+        Some(GoalKind::DelegatedStep { step, .. })
+            if matches!(**step, Step::Weave { .. } | Step::KiteDrill { spar: Some(_), .. })
+    )
 }
 
 fn is_at_a_round(goal: &GoalKind) -> bool {
@@ -2642,24 +2650,26 @@ pub(crate) mod tests {
         assert_eq!([0, 1, 2].map(flies_at), [true, true, false]);
         assert!(!flies_drill(&goal_of(r#"[{"do": "wreck_round"}]"#).goal));
         assert!(!flies_drill(&goal_of(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]"#).goal));
-        assert!(!stands_raiders(&goal_of(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]"#).goal));
+        assert!(stands_raiders(&goal_of(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]"#).goal));
     }
 
     #[test]
-    fn a_goal_stands_raiders_in_a_round_and_from_a_drill_on_and_flees_them_from_one_that_breaks_off_at_a_lock() {
+    fn a_goal_stands_raiders_except_for_spars_and_drills_that_break_off_at_a_lock() {
         let (wait, drill) = (r#"{"do": "wait", "seconds": 5}"#, r#"{"do": "kite_drill"}"#);
         let (breaks_off, round) = (r#"{"do": "kite_drill", "break_on_lock": true}"#, r#"{"do": "wreck_round"}"#);
+        let spar = r#"{"do": "weave", "spar": {"with": "Mate", "pilot": "42", "min_hull": 500, "max_slug_damage": 200}}"#;
         const LEAVES_AT_A_HIT: (bool, bool) = (false, false);
         const STANDS: (bool, bool) = (true, false);
         const FLEES_LOCKS: (bool, bool) = (false, true);
         let of = |goal: &GoalKind| (stands_raiders(goal), flees_locks(goal));
         for (steps, expected) in [
-            ([wait, round, wait], [LEAVES_AT_A_HIT, STANDS, LEAVES_AT_A_HIT]),
+            ([wait, round, wait], [STANDS, STANDS, STANDS]),
             ([drill, round, wait], [STANDS, STANDS, STANDS]),
             ([breaks_off, round, wait], [FLEES_LOCKS, STANDS, FLEES_LOCKS]),
-            ([wait, drill, wait], [LEAVES_AT_A_HIT, STANDS, STANDS]),
+            ([wait, drill, wait], [STANDS, STANDS, STANDS]),
             ([drill, breaks_off, wait], [STANDS, FLEES_LOCKS, FLEES_LOCKS]),
             ([breaks_off, wait, drill], [FLEES_LOCKS, FLEES_LOCKS, STANDS]),
+            ([wait, spar, wait], [STANDS, LEAVES_AT_A_HIT, STANDS]),
         ] {
             let at = |done| {
                 let mut goal = goal_of(&format!("[{}]", steps.join(", ")));

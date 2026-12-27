@@ -515,7 +515,8 @@ pub async fn evaluate_guard_chain(
 ) -> (WorldState, ChainState) {
     let mut ws = build_live_world_state(client, snap, &options.overlay.avoid_zones).await;
     options.add_known_shade(snap.solar_system_id, &mut ws);
-    if snap.hull_damage > baseline_hull_damage + 0.5 && !snap.stands_raiders {
+    let effective_baseline = crate::exec::gate::stood_baseline(client, snap, baseline_hull_damage, &options.limits);
+    if snap.hull_damage > effective_baseline + 0.5 && !snap.stands_raiders {
         ws.threats.hull_damage_rose = true;
     }
     mark_group_fire(client, &mut ws, snap);

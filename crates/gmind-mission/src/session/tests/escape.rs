@@ -272,8 +272,8 @@ async fn a_ship_leaps_away_from_raiders_before_it_casts_when_it_would_hardly_liv
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
     let place = add(HERE, [0.0, 2_000.0, 0.0]);
     for (tag, raiders, hull_damage, leaps) in [
-        ("few", vec![("Shambler", place, [0.0; 3]); 2], 0.0, 0),
-        ("pack", vec![("Shambler", place, [0.0; 3]); 5], 0.0, 1),
+        ("few", vec![("Wright", place, [0.0; 3]); 2], 1_950.0, 0),
+        ("pack", vec![("Shambler", place, [0.0; 3]); 12], 0.0, 1),
         // These would still be likely to destroy it from where the Leap is let go of, but by then it is fastest to cast.
         ("far_guns", vec![("Wright", place, [0.0; 3]); 4], 600.0, 1),
     ] {
@@ -297,7 +297,10 @@ async fn a_ship_leaps_away_from_raiders_before_it_casts_when_it_would_hardly_liv
 #[tokio::test(start_paused = true)]
 async fn a_ship_casts_only_a_short_way_from_raiders_where_it_may_stay_in_the_light() {
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
-    let raider = |game: &mut LeapGame| game.raiders = vec![("Shambler", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3])];
+    let raider = |game: &mut LeapGame| {
+        game.raiders = vec![("Wright", add(HERE, [0.0, 2_000.0, 0.0]), [0.0; 3]); 2];
+        game.ship.hull_damage = 1_950.0;
+    };
     let player = |game: &mut LeapGame| {
         game.players = vec![("Stranger", add(HERE, [0.0, 18_000.0, 0.0]), [0.0; 3])];
         game.later = vec![(5.0, |game| game.tell_of_hit("9 from Stranger [TAG] - Cutting Laser - Hits"))];
@@ -339,12 +342,12 @@ async fn a_ship_casts_only_a_short_way_from_raiders_where_it_may_stay_in_the_lig
 /// Raiders lock a ship again some seconds after its landing and shoot from thousands of kilometers away. Neither the list
 /// of ships nor the events tell that they hit nothing from there.
 #[tokio::test(start_paused = true)]
-async fn raiders_who_shoot_end_a_mission_only_when_they_hit_or_could_kill_the_ship() {
+async fn raiders_who_shoot_end_a_mission_only_when_they_could_kill_the_ship_or_could_be_players() {
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
     // The list of ships names an attacker only after its first shot.
     let first_shot: Change = |game| game.tell_of_attack("Shambler");
     let listed: Change = |game| game.attackers = vec!["Shambler"];
-    let pack: Change = |game| game.raiders = vec![("Shambler", add(game.position, [0.0, 5_000.0, 0.0]), [0.0; 3]); 12];
+    let pack: Change = |game| game.raiders = vec![("Shambler", add(game.position, [0.0, 5_000.0, 0.0]), [0.0; 3]); 15];
     let hit: Change = |game| {
         game.ship.hull_damage += 26.0;
         game.tell_of_hit("26 from Some object - Hits");
@@ -354,7 +357,7 @@ async fn raiders_who_shoot_end_a_mission_only_when_they_hit_or_could_kill_the_sh
     for (tag, details, many, km, shots, leaves) in [
         ("far_shots", told, 8, 2_567.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
         ("near_shots", told, 1, 30.0, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
-        ("near_hit", told, 1, 30.0, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], Some(8.0..10.0)),
+        ("near_hit", told, 1, 30.0, vec![(5.0, listed), (5.0, first_shot), (8.0, hit)], None),
         ("pack_shots", told, 0, 0.0, vec![(5.0, pack), (5.0, listed), (5.0, first_shot)], Some(5.0..7.0)),
         ("pack_first_shot", told, 0, 0.0, vec![(5.0, pack), (5.0, first_shot)], Some(5.0..7.0)),
         ("untold_far_shots", untold, 1, 178.5, vec![(5.0, listed), (5.0, first_shot), (25.0, first_shot)], None),
@@ -497,14 +500,16 @@ async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_sti
         game.tell_of_hit("26 from Stranger [TAG] - Cutting Laser - Hits");
     };
     let flees: fn(&mut LeapGame) = |game| {
+        game.gun = Some(Gun::default());
         game.raiders = vec![("Frail Mycena", add(HERE, [0.0, -20_000.0, 0.0]), [0.0; 3])];
         game.hits = vec![(5.0, 41.0)];
     };
+    let break_on_lock = json!([{"do": "kite_drill", "break_on_lock": true, "max_shots": 1, "max_range_m": 10_000, "move_up_m": 0, "watch_s": 60}]);
     for (tag, prepare, mission, hit_s, leaps) in [
         ("cast_charges", (|_| ()) as fn(&mut LeapGame), &flight, 9.0, true),
         ("cast_forms", |_| (), &flight, 20.0, false),
-        ("escape_charges", flees, &json!([{"do": "wait", "seconds": 60}]), 14.0, true),
-        ("escape_forms", flees, &json!([{"do": "wait", "seconds": 60}]), 28.0, false),
+        ("escape_charges", flees, &break_on_lock, 14.0, true),
+        ("escape_forms", flees, &break_on_lock, 28.0, false),
     ] {
         let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
         game.fit_cast_gear();
@@ -588,8 +593,8 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         ("strong_attackers", &drill, add_strong_attackers, Some(0.0..2.0)),
         ("armilla", &drill, add_armilla, Some(0.0..2.0)),
         ("raider_who_ends_the_drill", &ends_with_a_lock, as_it_is, Some(5.0..7.0)),
-        // It has locked the ship since 5 s, and hits it at 8 s.
-        ("raider_without_drill", &wait, as_it_is, Some(8.0..10.0)),
+        // Harmless feral hits do not force an escape on non-drill steps either.
+        ("raider_without_drill", &wait, as_it_is, None),
     ] {
         let mut game = game_beside_a_raider();
         beside(&mut game);
@@ -601,7 +606,10 @@ async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_th
         let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
         let Some(due_s) = leaves else {
             let (errors, summary) = (named(&log, "goal_error"), named(&log, "drill_summary"));
-            assert!(errors.is_empty() && summary[0]["shots_fired"] == 2, "{tag}: {errors:?} {summary:?}");
+            assert!(errors.is_empty(), "{tag}: {errors:?}");
+            if tag != "raider_without_drill" {
+                assert_eq!(summary[0]["shots_fired"], 2, "{tag}: {summary:?}");
+            }
             // The raider still attacks the ship when the mission is over, but hits it no more.
             assert!(left_s.is_empty(), "{tag}: left at {left_s:?}");
             continue;
@@ -1219,7 +1227,7 @@ async fn a_mission_begins_when_another_program_gives_the_lease_back() {
 async fn an_escape_flies_off_as_soon_as_another_program_gives_the_lease_back() {
     let mut game = game_in_sunlight(77.7);
     game.other_writer_s = (5.0, 16.0);
-    game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+    game.raiders = vec![("Wright", [501_505.0, 9_000.0, 0.0], [0.0; 3]); 6];
     game.hits = vec![(12.0, 26.0)];
     watch_game(&mut game, "escape_lease", 25, None).await;
     let off_s = game.flown_from.first().map(|flight| flight.0);
@@ -1432,7 +1440,7 @@ async fn a_daemon_told_to_stop_stops_its_own_flight_and_no_other() {
 async fn a_ship_that_cannot_move_gives_the_lease_back_in_danger() {
     let mut game = game_in_sunlight(0.0);
     run_low_on_fuel(&mut game);
-    game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0; 3])];
+    game.raiders = vec![("Wright", [501_505.0, 9_000.0, 0.0], [0.0; 3]); 6];
     game.hits = vec![(5.0, 26.0)];
     let (_, log) = watch_game(&mut game, "sealed_refuel", 30, None).await;
     assert_eq!(named(&log, "mode").last().unwrap()["to"], "Escape");
@@ -1450,7 +1458,7 @@ async fn a_ship_that_cannot_move_stays_behind_its_shield_and_leaves_the_lease_fr
     for (cruise_mps, prepare, flies) in [(77.7, None, true), (0.0, None, false), (77.7, Some(shield), false)] {
         let mut game = game_in_sunlight(cruise_mps);
         prepare.iter().for_each(|prepare| prepare(&mut game));
-        game.raiders = vec![("Frail Mycena", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0])];
+        game.raiders = vec![("Wright", [501_505.0, 9_000.0, 0.0], [0.0, 1_000.0, 0.0]); 6];
         game.hits = vec![(12.0, 26.0), (15.0, 26.0)];
         let (_, log) = watch_game(&mut game, "sealed", 90, None).await;
         let told: Vec<Value> = named(&log, "held_still").iter().map(|what| what["reason"].clone()).collect();
@@ -2100,4 +2108,96 @@ async fn the_daemon_comes_home_from_beyond_a_systems_edge_though_a_cast_misses()
         assert!(slowest_s < 42.0, "{tag}: {slowest_s:.1} s from one lay to the next");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn harmless_feral_hits_stay_on_travel_and_at_rest_while_players_and_unlisted_hits_escape() {
+    const HERE: Vec3 = [600_000.0, 0.0, 0.0];
+    let feral = |game: &mut LeapGame| {
+        game.raiders = vec![("Frail Mycena", add(HERE, [0.0, 30_000.0, 0.0]), [0.0; 3])];
+        game.hits = vec![(5.0, 34.9)];
+    };
+
+    // 1. Travel taking a 34.9 HP hit from a harmless feral stays and finishes even after the feral leaves view.
+    let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+    game.fit_cast_gear();
+    (game.sun_k, game.sunny_k) = (100.0, 100.0);
+    feral(&mut game);
+    game.later = vec![(8.0, |game| game.raiders.clear())];
+    let flight = json!([{"do": "travel", "point": add(HERE, [5_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
+    let (_, log) = watch_game(&mut game, "travel_harmless_feral", 90, Some(&flight)).await;
+    assert!(escapes(&log).is_empty(), "travel escaped: {:?}", escapes(&log));
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+
+    // 2. At rest taking a 34.9 HP hit from a harmless feral stays with zero escapes.
+    let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+    game.fit_cast_gear();
+    (game.sun_k, game.sunny_k) = (100.0, 100.0);
+    feral(&mut game);
+    let (_, log) = watch_game(&mut game, "rest_harmless_feral", 40, None).await;
+    assert!(escapes(&log).is_empty(), "rest escaped: {:?}", escapes(&log));
+
+    // 3. At rest beside a harmless feral, a non-friend player lock or hit still forces an escape.
+    for (tag, action) in [
+        ("rest_player_lock", (|game: &mut LeapGame| game.attackers = vec!["Stranger"]) as Change),
+        (
+            "rest_player_hit",
+            (|game: &mut LeapGame| {
+                game.ship.hull_damage += 26.0;
+                game.tell_of_hit("26 from Stranger [TAG] - Cutting Laser - Hits");
+            }) as Change,
+        ),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        (game.sun_k, game.sunny_k) = (100.0, 100.0);
+        feral(&mut game);
+        game.players = vec![("Stranger", add(HERE, [0.0, 80_000.0, 0.0]), [0.0; 3])];
+        game.later = vec![(8.0, action)];
+        let (_, log) = watch_game(&mut game, tag, 40, None).await;
+        assert_eq!(escapes(&log).len(), 1, "{tag}: expected escape, got {:?}", escapes(&log));
+    }
+
+    // 4. After casting to empty space (raider seen only before landing), an unlisted hit still forces an escape.
+    let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+    game.fit_cast_gear();
+    (game.sun_k, game.sunny_k) = (100.0, 100.0);
+    game.raiders = vec![("Frail Mycena", add(HERE, [0.0, 30_000.0, 0.0]), [0.0; 3])];
+    game.later = vec![
+        (2.0, |game| {
+            game.raiders.clear();
+            game.landed_s = game.time_s;
+        }),
+    ];
+    game.hits = vec![(10.0, 34.9)];
+    let (_, log) = watch_game(&mut game, "post_cast_unlisted_hit", 60, None).await;
+    assert_eq!(escapes(&log).len(), 1, "expected escape on unlisted post-cast hit: {:?}", escapes(&log));
+
+    // 5. After a Stargate jump or a >250 km displacement away from a raider, an unlisted hit forces an escape.
+    for (tag, move_away) in [
+        (
+            "post_jump_unlisted_hit",
+            (|game: &mut LeapGame| {
+                game.raiders.clear();
+                game.ship.solar_system_id += 1;
+            }) as Change,
+        ),
+        (
+            "post_long_leap_unlisted_hit",
+            (|game: &mut LeapGame| {
+                game.raiders.clear();
+                game.position = add(game.position, [400_000.0, 0.0, 0.0]);
+            }) as Change,
+        ),
+    ] {
+        let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 0.0], 0.0);
+        game.fit_cast_gear();
+        (game.sun_k, game.sunny_k) = (100.0, 100.0);
+        game.raiders = vec![("Frail Mycena", add(HERE, [0.0, 30_000.0, 0.0]), [0.0; 3])];
+        game.later = vec![(2.0, move_away)];
+        game.hits = vec![(10.0, 34.9)];
+        let (_, log) = watch_game(&mut game, tag, 60, None).await;
+        assert_eq!(escapes(&log).len(), 1, "{tag}: expected escape, got {:?}", escapes(&log));
+    }
+}
+
 

@@ -3,12 +3,12 @@
 
 use crate::exec::ExecContext;
 use crate::exec::escape::break_off;
-use crate::exec::gate::{check_signals, evaluate_step_safety};
+use crate::exec::gate::{check_signals, check_step_snapshot};
 use crate::exec::harvest::tell_parked_from_moving;
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
 use crate::resolve::parse_vec3;
 use crate::safety::{
-    SafetySnapshot, SafetyVerdict, certify_aim_mining_live, certify_start_mining_live,
+    SafetySnapshot, certify_aim_mining_live, certify_start_mining_live,
     ensure_certified, near_the_beam,
 };
 use anyhow::{Context, Result, anyhow};
@@ -369,12 +369,12 @@ impl Beam<'_> {
             (self.snap, self.is_checked) = (ctx.read(client).await?, false);
             tell_parked_from_moving(client, &mut self.snap, ctx).await;
         }
-        if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+        if let Err(reasons) = check_step_snapshot(
+            client,
             &self.snap,
             ctx.baseline_hull_damage,
             &ctx.limits,
-            Some(&ctx.options.overlay),
-            ctx.options.atlas.as_ref(),
+            ctx.options,
         ) {
             let _ = client.call("stop_mining", laser).await;
             let label = "aborted during harvest";
@@ -712,6 +712,10 @@ mod tests {
         let mut game = asteroid(1_505.0);
         game.fit_cast_gear();
         (game.raiders, game.hits) = (vec![("Silphid", [500_900.0, 200.0, 0.0], [0.0; 3])], vec![(5.0, 30.0)]);
+        game.later = vec![(5.0, |game| {
+            game.raiders.extend(vec![("Wright", [500_900.0, 2_000.0, 0.0], [0.0; 3]); 2]);
+            game.ship.hull_damage = 1_950.0;
+        })];
         let opts = RunOptions { signals: Some(game.signals.clone()), ..RunOptions::default() };
         let cuts = r#"[{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1}, "stock": 1000}]"#;
         let cuts = crate::step::parse_mission_str(cuts).unwrap();

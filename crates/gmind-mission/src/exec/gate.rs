@@ -499,6 +499,133 @@ pub(crate) async fn check_stop_only(
     Ok(())
 }
 
+fn kept_hull_base(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    baseline_hull_damage: f64,
+) -> Option<(f64, f64)> {
+    let since_landing = client.since_landing();
+    let kept = client.kept()?;
+    let saved = kept.hull_base.as_ref()?;
+    let same_ship = saved.ship_ball_id == snap.ship_ball_id && saved.solar_system_id == snap.solar_system_id;
+    let since_landing = since_landing.is_none_or(|since| saved.at.elapsed() <= since);
+    let same_or_higher =
+        (saved.step_baseline - baseline_hull_damage).abs() <= 1e-6 || baseline_hull_damage <= saved.base_hull;
+    (same_ship && since_landing && same_or_higher).then_some((saved.base_hull, saved.last_hull))
+}
+
+/// Returns the effective hull-damage baseline including any damage already stood from harmless
+/// raiders during the current step (excluding spars), tracked through `hull_base` so repairs
+/// lower the baseline and cannot hide a subsequent unlisted hit.
+pub(crate) fn stood_baseline(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    baseline_hull_damage: f64,
+    limits: &SafetyLimits,
+) -> f64 {
+    if limits.spars_with.is_some() {
+        return baseline_hull_damage;
+    }
+    let mut state =
+        kept_hull_base(client, snap, baseline_hull_damage).or(Some((baseline_hull_damage, baseline_hull_damage)));
+    crate::safety::hull_base(&mut state, snap.hull_damage, false)
+}
+
+/// Unified live-step safety check combining `evaluate_step_safety`, per-ship `hull_base`
+/// absorption for stood harmless-raider damage, and deferred Pipe 1 combat signal checks.
+/// Returns `Err(reasons)` when unsafe so callers with custom teardown (stopping a mining beam,
+/// releasing a Leap, or aborting a cast) can clean up before calling `break_off`.
+pub(crate) fn check_step_snapshot<G: GhostClient>(
+    client: &mut G,
+    snap: &SafetySnapshot,
+    baseline_hull_damage: f64,
+    limits: &SafetyLimits,
+    options: &RunOptions,
+) -> std::result::Result<(), Vec<String>> {
+    let use_hull_base = limits.spars_with.is_none();
+    let mut state = if use_hull_base {
+        kept_hull_base(client, snap, baseline_hull_damage).or(Some((baseline_hull_damage, baseline_hull_damage)))
+    } else {
+        None
+    };
+    let effective_baseline = if use_hull_base {
+        crate::safety::hull_base(&mut state, snap.hull_damage, false)
+    } else {
+        baseline_hull_damage
+    };
+    let save_hull_base = |client: &mut G, state: Option<(f64, f64)>| {
+        if use_hull_base
+            && let Some((base_hull, last_hull)) = state
+            && let Some(mut kept) = client.kept()
+        {
+            kept.hull_base = Some(gmind_client::StoodHullBase {
+                ship_ball_id: snap.ship_ball_id.clone(),
+                solar_system_id: snap.solar_system_id,
+                step_baseline: baseline_hull_damage,
+                base_hull,
+                last_hull,
+                at: tokio::time::Instant::now(),
+            });
+        }
+    };
+    if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+        snap,
+        effective_baseline,
+        limits,
+        Some(&options.overlay),
+        options.atlas.as_ref(),
+    ) {
+        save_hull_base(client, state);
+        return Err(reasons);
+    }
+    if use_hull_base && let Some(signals) = &options.signals {
+        if !snap.stands_raiders {
+            if let Some(reason) =
+                combat_signal(options, &SafetyLimits { stands_raiders: false, ..limits.clone() })
+            {
+                save_hull_base(client, state);
+                return Err(vec![reason]);
+            }
+        } else {
+            let kept_raiders: Vec<String> = client
+                .kept()
+                .map(|kept| {
+                    kept.ships
+                        .values()
+                        .filter(|ship| ship["npc"] == true)
+                        .filter_map(|ship| ship["type_name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raiders: std::collections::HashSet<&str> = snap
+                .npcs
+                .iter()
+                .map(|npc| npc.type_name.as_str())
+                .chain(kept_raiders.iter().map(String::as_str))
+                .collect();
+            let stood_npc_ids: std::collections::HashSet<&str> = snap
+                .npcs
+                .iter()
+                .filter(|npc| !limits.is_left(npc))
+                .map(|npc| npc.ball_id.as_str())
+                .collect();
+            if let Some(reason) = signals.check_and_forget_stood_raiders(
+                &raiders,
+                &stood_npc_ids,
+                !snap.all_players.is_empty(),
+            ) {
+                save_hull_base(client, state);
+                return Err(vec![reason.into()]);
+            }
+        }
+    }
+    if use_hull_base {
+        crate::safety::hull_base(&mut state, snap.hull_damage, snap.stands_raiders);
+        save_hull_base(client, state);
+    }
+    Ok(())
+}
+
 /// Evaluates `snap` through the unified safety judge and breaks off (stopping the ship and
 /// returning `Interrupted`) when unsafe.
 pub(crate) async fn verify_snapshot(
@@ -509,13 +636,7 @@ pub(crate) async fn verify_snapshot(
     options: &RunOptions,
     label: &str,
 ) -> Result<()> {
-    if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
-        snap,
-        baseline_hull_damage,
-        limits,
-        Some(&options.overlay),
-        options.atlas.as_ref(),
-    ) {
+    if let Err(reasons) = check_step_snapshot(client, snap, baseline_hull_damage, limits, options) {
         return Err(break_off(client, label, &reasons).await);
     }
     Ok(())
@@ -700,6 +821,116 @@ mod tests {
                 !prod.contains("combat_signal("),
                 "{name} directly calls combat_signal instead of exec::gate"
             );
+            assert!(
+                !prod.contains("evaluate_step_safety("),
+                "{name} directly calls evaluate_step_safety instead of check_step_snapshot / verify_snapshot"
+            );
         }
+    }
+
+    #[test]
+    fn check_step_snapshot_tracks_repair_and_preserves_pipe1_player_and_hull_low_signals() {
+        use crate::daemon::EventSignals;
+        use crate::exec::leap_game::LeapGame;
+        use std::sync::Arc;
+
+        let make_snap = |hull_damage: f64, stands_raiders: bool| {
+            let mut snap = crate::safety::snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self-1", "ship_item_id": 7, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+                &json!({"external": 2.7, "internal": 120.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 4.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2100.0, "hull_damage": hull_damage, "capacitor": 200.0, "capacitor_capacity": 250.0, "fuel": 500.0}),
+                &json!({"ships": []}),
+                &SafetyLimits::default(),
+            );
+            snap.stands_raiders = stands_raiders;
+            snap
+        };
+
+        // 1. Stand 200 HP harmless feral hit -> repair to 0 HP -> unlisted 150 HP hit MUST refuse.
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        let options = RunOptions { limits: limits.clone(), ..RunOptions::default() };
+        assert!(check_step_snapshot(&mut client, &make_snap(200.0, true), 0.0, &limits, &options).is_ok());
+        assert!(check_step_snapshot(&mut client, &make_snap(0.0, false), 0.0, &limits, &options).is_ok());
+        let err = check_step_snapshot(&mut client, &make_snap(150.0, false), 0.0, &limits, &options).unwrap_err();
+        assert!(
+            err.iter().any(|r| r.contains("hull damage increased from 0.0 to 150.0")),
+            "expected hull-damage refusal after repair, got {err:?}"
+        );
+        // Kept hull_base preserves base = 0.0 so the daemon loop also sees hull_damage_rose.
+        let kept = client.kept().unwrap();
+        let saved = kept.hull_base.as_ref().unwrap();
+        assert_eq!((saved.base_hull, saved.last_hull), (0.0, 150.0));
+        drop(kept);
+
+        // A retry step starting with higher baseline (150.0) resets past the earlier aborted step's 0.0 baseline.
+        assert!(check_step_snapshot(&mut client, &make_snap(150.0, false), 150.0, &limits, &options).is_ok());
+
+        // 2. Pipe 1 hull_low while stands_raiders == true MUST refuse and MUST NOT wipe hull_low.
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let signals = Arc::new(EventSignals::default());
+        let options = RunOptions { signals: Some(Arc::clone(&signals)), limits: limits.clone(), ..RunOptions::default() };
+        signals.ingest(&json!({"event": "hull_low", "payload": {}}), None);
+        let err = check_step_snapshot(&mut client, &make_snap(200.0, true), 0.0, &limits, &options).unwrap_err();
+        assert!(err.iter().any(|r| r.contains("hull_low")), "{err:?}");
+        assert!(signals.tells_of_hull_low(), "hull_low must not be wiped");
+
+        // 3. Pipe 1 player locked_by racing in while stands_raiders == true MUST refuse and survive.
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let signals = Arc::new(EventSignals::default());
+        let options = RunOptions { signals: Some(Arc::clone(&signals)), limits: limits.clone(), ..RunOptions::default() };
+        signals.ingest(&json!({"event": "locked_by", "payload": {"ball_id": "p-stranger"}}), None);
+        let err = check_step_snapshot(&mut client, &make_snap(0.0, true), 0.0, &limits, &options).unwrap_err();
+        assert!(err.iter().any(|r| r.contains("locked")), "{err:?}");
+        assert!(signals.tells_of_lock(), "player locked_by must not be wiped");
+
+        // 4. Pipe 1 player-weapon combat hit racing in while stands_raiders == true MUST refuse.
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let signals = Arc::new(EventSignals::default());
+        let options = RunOptions { signals: Some(Arc::clone(&signals)), limits: limits.clone(), ..RunOptions::default() };
+        signals.ingest(
+            &json!({"event": "game_message", "payload": {"kind": "combat", "text": "26 from Stranger [TAG] - Cutting Laser - Hits"}}),
+            None,
+        );
+        let err = check_step_snapshot(&mut client, &make_snap(0.0, true), 0.0, &limits, &options).unwrap_err();
+        assert!(err.iter().any(|r| r.contains("under active fire")), "{err:?}");
+        assert!(signals.tells_of_hit(), "player combat hit must not be wiped");
+
+        // 5. Pipe 1 locked_by with no raiders (stands_raiders == false) while limits.stands_raiders == true MUST refuse.
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let signals = Arc::new(EventSignals::default());
+        let options = RunOptions { signals: Some(Arc::clone(&signals)), limits: limits.clone(), ..RunOptions::default() };
+        signals.ingest(&json!({"event": "locked_by", "payload": {"ball_id": "p-stranger"}}), None);
+        let err = check_step_snapshot(&mut client, &make_snap(0.0, false), 0.0, &limits, &options).unwrap_err();
+        assert!(err.iter().any(|r| r.contains("locked")), "{err:?}");
+
+        // 6. Close Mycena (within 15 km, so NOT in feed.harmless(), yet raid.must_leave() == false
+        //    so snap.stands_raiders == true) sending locked_by/attacked_by MUST NOT falsely abort.
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let signals = Arc::new(EventSignals::default());
+        let options = RunOptions { signals: Some(Arc::clone(&signals)), limits: limits.clone(), ..RunOptions::default() };
+        let mut snap = make_snap(0.0, true);
+        snap.npcs.push(crate::safety::NearbyShipSummary {
+            ball_id: "npc-mycena".into(),
+            name: String::new(),
+            ship_name: String::new(),
+            type_name: "Frail Mycena".into(),
+            npc: true,
+            empty_hull: false,
+            distance_m: 10_000.0,
+            speed_mps: 40.0,
+            speed_known: true,
+            attacking_me: true,
+            targeting_me: true,
+            pilot_id: None,
+            friend: false,
+            attacks_from_afar: false,
+            position: None,
+        });
+        signals.ingest(&json!({"event": "locked_by", "payload": {"ball_id": "npc-mycena"}}), None);
+        signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "npc-mycena"}}), None);
+        assert!(check_step_snapshot(&mut client, &snap, 0.0, &limits, &options).is_ok());
+        assert!(!signals.tells_of_lock() && !signals.tells_of_hit());
     }
 }

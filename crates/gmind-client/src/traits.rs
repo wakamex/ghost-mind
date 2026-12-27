@@ -60,6 +60,18 @@ pub struct KeptReply {
     pub reply: Value,
 }
 
+/// Per-ship hull-damage baseline absorbed from harmless raiders during a step, invalidated on
+/// landing, system change, ship swap, escape, or a new step starting at a higher baseline.
+#[derive(Debug, Clone)]
+pub struct StoodHullBase {
+    pub ship_ball_id: Option<String>,
+    pub solar_system_id: u64,
+    pub step_baseline: f64,
+    pub base_hull: f64,
+    pub last_hull: f64,
+    pub at: Instant,
+}
+
 /// What a client keeps from earlier replies.
 #[derive(Debug, Clone, Default)]
 pub struct Kept {
@@ -78,6 +90,10 @@ pub struct Kept {
     pub inoculated: Option<Instant>,
     /// When a player who is no friend was last in view.
     pub stranger: Option<Instant>,
+    /// Last observed NPC raider: `(solar_system_id, ship_position, at)`.
+    pub raider: Option<(u64, Option<[f64; 3]>, Instant)>,
+    /// Per-ship hull-damage baseline absorbed from harmless raiders across step polls.
+    pub hull_base: Option<StoodHullBase>,
     /// When the ship last landed at an empty place far away, and by when somebody who cast after it would be there too.
     pub empty_place: Option<(Instant, Instant)>,
 }

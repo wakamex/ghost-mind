@@ -328,6 +328,85 @@ impl EventSignals {
         }
     }
 
+    pub(crate) fn tells_of_hull_low(&self) -> bool {
+        self.hull_low.load(Ordering::Acquire)
+    }
+
+    /// Selectively clears Pipe 1 `attacked_by`, `locked_by`, and `incoming_combat_hit` flags that
+    /// belong exclusively to harmless raiders already stood by the current snapshot, without ever
+    /// clearing `hull_low` or any non-harmless / player event that raced in between `list_ships`
+    /// and the snapshot check.
+    ///
+    /// Returns `Some(reason)` if `hull_low`, a non-harmless player attack/lock, or a non-raider
+    /// hit is already present in Pipe 1.
+    pub(crate) fn check_and_forget_stood_raiders(
+        &self,
+        raiders: &HashSet<&str>,
+        stood_npc_ids: &HashSet<&str>,
+        players_in_view: bool,
+    ) -> Option<&'static str> {
+        if self.tells_of_hull_low() {
+            return Some("Pipe 1 hull warning (hull_low / hull_critical)");
+        }
+        self.forget_harmless_attackers();
+        let within = fight_so_far(self.feed.since_landing());
+        for (name, told) in [("attacked_by", &self.attacked_by), ("locked_by", &self.locked_by)] {
+            if !told.load(Ordering::Acquire) {
+                continue;
+            }
+            let recent = self.feed.recent(name, within);
+            let mut has_anonymous = false;
+            let has_non_stood = recent.iter().any(|event| {
+                let id = &event["payload"]["ball_id"];
+                if let Some(s) = id.as_str().filter(|s| !s.is_empty()) {
+                    !stood_npc_ids.contains(s)
+                } else if let Some(n) = id.as_u64() {
+                    !stood_npc_ids.contains(n.to_string().as_str())
+                } else {
+                    has_anonymous = true;
+                    false
+                }
+            });
+            if has_non_stood {
+                return Some(if name == "attacked_by" {
+                    "Pipe 1 combat event (under active fire)"
+                } else {
+                    "Pipe 1 event (locked by another ship)"
+                });
+            }
+            if !has_anonymous || !players_in_view {
+                told.store(false, Ordering::Release);
+            }
+        }
+        if self.incoming_combat_hit.load(Ordering::Acquire) {
+            let recent = self.feed.recent("game_message", within);
+            let is_raider_hit = |text: &str| {
+                let by = text.split_once(" from ").and_then(|(_, by)| by.split_once(" - "));
+                by.is_some_and(|(who, how)| raiders.contains(who) && !how.contains(" - "))
+            };
+            let is_player_weapon_hit = |text: &str| {
+                text.split_once(" from ")
+                    .and_then(|(_, by)| by.split_once(" - "))
+                    .is_some_and(|(_, how)| how.contains(" - "))
+            };
+            let hits: Vec<&str> = recent
+                .iter()
+                .map(|event| &event["payload"])
+                .filter(|payload| is_incoming_combat_hit(payload))
+                .filter_map(|payload| payload["text"].as_str())
+                .collect();
+            if hits.iter().any(|text| {
+                is_player_weapon_hit(text) || (players_in_view && !is_raider_hit(text))
+            }) {
+                return Some("Pipe 1 combat event (under active fire)");
+            }
+            if hits.iter().all(|text| is_raider_hit(text) || !players_in_view) {
+                self.incoming_combat_hit.store(false, Ordering::Release);
+            }
+        }
+        None
+    }
+
     pub(crate) fn tells_of_hit(&self) -> bool {
         let told = [&self.incoming_combat_hit, &self.attacked_by, &self.hull_low];
         told.into_iter().any(|told| told.load(Ordering::Acquire))

@@ -411,10 +411,14 @@ async fn a_round_loots_on_while_raiders_shoot_who_could_not_kill_the_ship() {
         (game.hits, game.later) = ((1..30).map(|n| (3.0 * f64::from(n), 26.0)).collect(), later);
         let (_, log) = watch_game(&mut game, tag, 100, Some(round)).await;
         assert_eq!(game.looted, looted, "{tag}: {:?}", named(&log, "goal_error"));
-        // They shoot from 3 s on, and are a reason to leave once the round is over.
-        let from_s = told(&log, "mission_done").first().map_or(3.0, |done| done.1);
+        // Lethal raiders and Armilla force an escape from 3 s on; harmless Frail Mycenas do not, even at rest after the round.
         let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
-        assert!(left_s.len() == 1 && (from_s..from_s + 4.0).contains(&left_s[0]), "{tag}: {left_s:?}, not from {from_s} s");
+        if tag == "weak_raiders" {
+            assert_eq!(told(&log, "mission_done").len(), 1, "{tag}: did not finish");
+            assert!(left_s.is_empty(), "{tag}: unexpected escape at {left_s:?}");
+        } else {
+            assert!(left_s.len() == 1 && (3.0..7.0).contains(&left_s[0]), "{tag}: {left_s:?}, not from 3 s");
+        }
     }
 }
 
@@ -787,7 +791,7 @@ async fn an_escape_repairs_the_hull_but_for_its_leap() {
     let fled = async |tag: &str, hits: Vec<(f64, f64)>, prepare: fn(&mut LeapGame)| {
         let (mut game, _) = game_at_rest();
         (game.repair_unit, game.hits) = (Some(RepairUnit::default()), hits);
-        game.raiders = vec![("Frail Mycena", add(game.position, [0.0, -20_000.0, 0.0]), [0.0; 3])];
+        game.raiders = vec![("Wright", add(game.position, [0.0, -20_000.0, 0.0]), [0.0; 3]); 10];
         prepare(&mut game);
         let (_, log) = watch_game(&mut game, tag, 90, None).await;
         (game, escapes(&log).remove(0))

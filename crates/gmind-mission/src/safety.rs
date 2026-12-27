@@ -59,8 +59,8 @@ pub struct SafetyLimits {
     /// Whether raiders who could kill the ship before a cast gets it away are a reason to leave even before they
     /// attack. Only for a harvest that has not cut anything yet, and for steps that extract, take or loot.
     pub flee_raiders: bool,
-    /// Whether raiders who could not are no reason to leave even when they attack. Only for a wreck round, and for a mission
-    /// from its drill on.
+    /// Whether raiders who could not are no reason to leave even when they hit: for every step and at rest, except
+    /// during escapes, spars, `break_on_lock` drills, and at the end of a standalone run.
     pub stands_raiders: bool,
     /// Whether every raider who attacks or locks the ship and could take a hull point from where they are is a reason to
     /// leave, also when they could not kill it. Only while the ship gets away, and for a mission from a drill on that
@@ -1835,9 +1835,26 @@ fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, lim
     };
     let let_go = snap.all_players.iter().filter(has_let_go).cloned();
     snap.aggressors.extend(let_go.map(|who| NearbyShipSummary { targeting_me: true, ..who }));
+    /// Maximum displacement (m) within which a recently seen NPC raider still counts as part of
+    /// the current fight after dropping out of `list_ships`. Beyond this (for example after a long
+    /// Leap into empty space) an unlisted hit forces an escape.
+    const RAIDER_MEMORY_RANGE_M: f64 = 250_000.0;
+    let saw_raider = !snap.npcs.is_empty()
+        || client.kept().and_then(|kept| kept.raider).is_some_and(|(sys, place, seen)| {
+            sys == snap.solar_system_id
+                && seen.elapsed() <= fight_so_far(client.since_landing())
+                && match (place, snap.position) {
+                    (Some(a), Some(b)) => norm(sub(a, b)) <= RAIDER_MEMORY_RANGE_M,
+                    _ => true,
+                }
+        });
+    let cannot_check_hits =
+        partner.is_none() && !snap.all_players.is_empty() && hits_told(client).is_none();
     snap.hit_by_another = was_hit_by_another(client, snap, partner.as_ref());
-    snap.stands_raiders =
-        !snap.hit_by_another && snap.aggressors.iter().all(|who| stands_raiders && who.npc && !limits.is_left(who));
+    snap.stands_raiders = !snap.hit_by_another
+        && !cannot_check_hits
+        && (partner.is_some() || saw_raider)
+        && snap.aggressors.iter().all(|who| stands_raiders && who.npc && !limits.is_left(who));
     if snap.stands_raiders {
         snap.aggressors.clear();
     }
@@ -1870,7 +1887,9 @@ fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot, part
     if snap.all_players.is_empty() && partner.is_none() {
         return false;
     }
-    let Some(hits) = hits_told(client) else { return partner.is_none_or(|partner| !partner.is_alone) };
+    let Some(hits) = hits_told(client) else {
+        return partner.is_some_and(|partner| !partner.is_alone);
+    };
     let kept_raiders: Vec<String> = client
         .kept()
         .map(|kept| {
@@ -1964,6 +1983,11 @@ async fn see_surroundings(
         && let Some(mut kept) = client.kept()
     {
         kept.stranger = Some(Instant::now());
+    }
+    if !snap.npcs.is_empty()
+        && let Some(mut kept) = client.kept()
+    {
+        kept.raider = Some((snap.solar_system_id, snap.position, Instant::now()));
     }
     if let Some((abilities, dock)) = known {
         judge_company(&mut snap, limits, abilities, dock);
@@ -2281,8 +2305,10 @@ pub(crate) fn mark_raid(client: &mut impl GhostClient, world: &mut WorldState, s
     let raid = snapshot.raid.as_ref().filter(|raid| !(threats.known_hostile_evade || raid.raiders.is_empty()));
     let Some(raid) = raid else { return };
     threats.known_hostile_evade = raid.must_leave();
-    threats.npc_fire_only =
-        snapshot.aggressors.iter().all(|who| who.npc) && !was_hit_by_another(client, snapshot, None);
+    let cannot_check_hits = !snapshot.all_players.is_empty() && hits_told(client).is_none();
+    threats.npc_fire_only = !cannot_check_hits
+        && snapshot.aggressors.iter().all(|who| who.npc)
+        && !was_hit_by_another(client, snapshot, None);
     if threats.npc_fire_only {
         (threats.leap_first, threats.known_hostile_pos) = (raid.leap_first, raid.middle());
     }
@@ -2749,7 +2775,12 @@ mod tests {
             let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
             (game.rock, game.landed_s) = (Some(([499_000.0, 0.0, 0.0], 500.0)), -1_000.0);
             let ship = (who, [500_000.0 + km * 1_000.0, 0.0, 0.0], [0.0; 3]);
-            if who == "Frail Mycena" { &mut game.raiders } else { &mut game.players }.push(ship);
+            if who == "Frail Mycena" {
+                game.raiders.push(ship);
+            } else {
+                game.raiders.push(("Frail Mycena", [540_000.0, 0.0, 0.0], [0.0; 3]));
+                game.players.push(ship);
+            }
             game.tribe = Some(vec!["Mate"]);
             read_safety_snapshot(&mut game, &limits).await.unwrap();
             game.signals.ingest(&json!({"event": event, "payload": {"ball_id": who}}), None);
@@ -2904,13 +2935,24 @@ mod tests {
             ("get_shell_status", json!({})),
             ("get_vitals", json!({"hull_hp": 2_100.0, "hull_damage": 0.0})),
             ("get_temperature", json!({"external": 2.7, "internal": 100.0})),
-            ("list_ships", json!({"ships": [{"ball_id": "p-1", "pilot_name": "Stranger", "npc": false, "distance": 2.0e5}]})),
+            (
+                "list_ships",
+                json!({"ships": [
+                    {"ball_id": "p-1", "pilot_name": "Stranger", "npc": false, "distance": 2.0e5},
+                    {"ball_id": "npc-1", "type_name": "Frail Mycena", "npc": true, "distance": 2.0e4},
+                ]}),
+            ),
         ] {
             client.set_default(command, reply);
         }
         let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
-        let snap = read_safety_snapshot(&mut client, &limits).await.unwrap();
-        assert!(snap.hit_by_another && !snap.stands_raiders);
+        let mut snap = read_safety_snapshot(&mut client, &limits).await.unwrap();
+        // Without an event feed, a client cannot stand raiders beside a player, yet an unhit ship
+        // beside a peaceful distant player is not falsely marked hit_by_another.
+        assert!(!snap.stands_raiders && !snap.hit_by_another);
+        assert_eq!(evaluate_inflight(&snap, 0.0, &limits), SafetyVerdict::Safe);
+        snap.hull_damage = 10.0;
+        assert!(!evaluate_inflight(&snap, 0.0, &limits).is_safe());
     }
 
     #[test]

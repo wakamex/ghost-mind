@@ -743,9 +743,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Once the ship gets away from raiders, each who attacks it counts. So does each when a flight without the daemon
         // is over, after which nobody looks after the ship.
         let first = want_ship(&self.state.goals, system).next();
-        limits.stands_raiders = !self.escape.active && first.is_some_and(|goal| stands_raiders(&goal.goal));
         let ends = self.outcome.is_some() && self.state.goals.is_empty();
         limits.flees_locks = self.escape.active || ends || first.is_some_and(|goal| flees_locks(&goal.goal));
+        limits.stands_raiders =
+            !self.escape.active && !ends && !limits.flees_locks && first.is_none_or(|goal| stands_raiders(&goal.goal));
         // The first look after a spar still goes by it. What the partner has done until then counts no more.
         let is_left = self.state.breaks_off_from.is_some();
         let partner = partner(&self.state.goals, system).filter(|_| !is_left);
@@ -1067,8 +1068,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.lens_tracker.prune_stale(now_ms());
 
         self.signals.forget_harmless_attackers();
+        let hull_low = self.signals.tells_of_hull_low();
         let (hit, locked) = (self.signals.take_under_fire(), self.signals.take_locked());
-        let (hit, locked) = (hit && !snap.stands_raiders || snap.hit_by_another, locked && !snap.stands_raiders);
+        let (hit, locked) = (
+            hull_low || hit && !snap.stands_raiders || snap.hit_by_another,
+            locked && !snap.stands_raiders,
+        );
         ws.threats.under_active_fire |= hit;
         ws.threats.attacking_me |= hit;
         ws.threats.targeting_me |= locked;
@@ -1078,6 +1083,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let got_away = got_away_signal || is_over || snap.stands_raiders;
         if got_away_signal || is_over {
             self.clear_left();
+        }
+        if let Some(saved) = self.client.kept().and_then(|mut kept| kept.hull_base.take())
+            && !self.escape.active
+            && saved.ship_ball_id == snap.ship_ball_id
+            && saved.solar_system_id == snap.solar_system_id
+            && self.client.since_landing().is_none_or(|since| saved.at.elapsed() <= since)
+        {
+            self.ship.base_hull = Some((saved.base_hull, saved.last_hull));
         }
         let base_hull = hull_base(&mut self.ship.base_hull, snap.hull_damage, got_away);
         ws.threats.hull_damage_rose |= snap.hull_damage > base_hull + 0.5;
@@ -2036,8 +2049,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.allowed_scopes = goal.map(|goal| goal.allowed_scopes.clone()).unwrap_or_default();
-        options.limits.stands_raiders = goal.is_some_and(|goal| stands_raiders(&goal.goal));
-        options.limits.flees_locks = goal.is_some_and(|goal| flees_locks(&goal.goal));
+        options.limits.flees_locks =
+            self.escape.active || win.priority == 0 || goal.is_some_and(|goal| flees_locks(&goal.goal));
+        options.limits.stands_raiders =
+            !options.limits.flees_locks && goal.is_none_or(|goal| stands_raiders(&goal.goal));
         options.limits.spars_with = self.spars_with.clone();
         options.limits.breaks_off_from = self.state.breaks_off_from.clone();
         let parked_ok = active_step_parked_ok(&self.state.goals, tick.world.snap.solar_system_id);
