@@ -2317,13 +2317,17 @@ async fn shoot_back_refuses_a_pilot_on_never_attack() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pilot_drill_refuses_on_tribe_list_error_without_caching_empty_and_refuses_tribe_despite_overlay_profiles() {
+async fn a_pilot_drill_logs_advisory_on_tribe_list_error_without_caching_empty_and_warns_tribe_despite_overlay_profiles() {
     let tribe_id = crate::exec::leap_game::pilot_id("TargetPilot");
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("tribe_advisory.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+
     let mut game = range(&[]);
-    game.gun.as_mut().unwrap().loaded = 0;
     game.tribe = Some(vec!["TargetPilot"]);
     game.npcs = vec![Npc::player("p-target", "TargetPilot", tribe_id, add(SHIP, [0.0, 14_000.0, 0.0]))];
     let mut options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+    options.log = Some(sink.clone());
     options.limits.avoid_pilots = vec!["TargetPilot".into()];
     options.limits.pilot_profiles = vec![crate::overlay::PilotProfile {
         name: "TargetPilot".into(),
@@ -2333,22 +2337,36 @@ async fn a_pilot_drill_refuses_on_tribe_list_error_without_caching_empty_and_ref
         notes: String::new(),
     }];
 
-    // A transient list_tribe_members failure must neither cache an empty tribe nor let the attack start.
+    // A transient list_tribe_members failure must not cache an empty tribe, while an ordered attack still fires and logs advisory.
     game.laid.unread = "list_tribe_members";
     let _ = crate::safety::read_safety_snapshot(&mut game, &options.limits).await.unwrap();
     assert!(game.kept().unwrap().tribe.is_none(), "failed list_tribe_members must not be cached as empty");
-    let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": tribe_id, "max_shots": 2})).unwrap();
-    let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
-    assert!(format!("{err:#}").contains("could not list tribe members"), "{err:#}");
+    let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": tribe_id, "max_shots": 1})).unwrap();
+    let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap();
+    assert_eq!(out["shots_fired"], 1, "{out}");
     assert!(game.kept().unwrap().tribe.is_none(), "failed list_tribe_members in preflight must not be cached as empty");
 
-    // Once list_tribe_members works again, the tribe member is refused even when avoid_pilots and a hunter profile name them.
+    // Once list_tribe_members works again, the tribe member still gets a loud tribe advisory even when avoid_pilots and a hunter profile name them.
     game.laid.unread = "";
-    let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
-    assert!(format!("{err:#}").contains("tribe"), "{err:#}");
-    for cmd in ["set_module_online", "load_charge", "fire_weapon", "aim_weapon"] {
-        assert_eq!(game.calls.get(cmd), None, "called {cmd}");
-    }
+    let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap();
+    assert_eq!(out["shots_fired"], 1, "{out}");
+    sink.flush();
+
+    let advisories: Vec<String> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|r| r["name"] == "pilot_attack_advisory")
+        .map(|r| r["payload"]["warnings"].to_string())
+        .collect();
+    assert!(
+        advisories.iter().any(|w| w.contains("could not list tribe members")),
+        "missing tribe-list error advisory: {advisories:?}"
+    );
+    assert!(
+        advisories.iter().any(|w| w.contains("tribe")),
+        "missing tribe-member advisory: {advisories:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
