@@ -1659,6 +1659,8 @@ pub fn replay_wire_logs(
                         craft_held_reason: None,
                         ship_is_busy: false,
                         active_duel_assessment,
+                        active_feral_fight: None,
+                        feral_must_escape: false,
                     };
 
                     match escape.tick(&world, base_hull, &base_options) {

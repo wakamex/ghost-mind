@@ -48,6 +48,17 @@ pub(crate) const FERAL_GUARD_M: f64 = 50_000.0;
 pub(crate) const CLEAR_MAX_HULL_FRAC: f64 = 0.40;
 /// Maximum expected incoming DPS (HP/s) allowed during a clearing drill so weapon hits do not overheat the ship.
 pub(crate) const CLEAR_MAX_DPS: f64 = 20.0;
+
+/// Calibrated thresholds for autonomous feral fight-or-leave decisions.
+pub const AUTO_FIGHT_MAX_CLEAR_HULL_FRAC: f64 = 0.30;
+pub const AUTO_FIGHT_MAX_CLEAR_DPS: f64 = 20.0;
+pub const AUTO_FIGHT_LEAVE_HULL_FRAC: f64 = 0.55;
+pub const AUTO_FIGHT_HULL_PACE_MARGIN: f64 = 0.60;
+pub const AUTO_FIGHT_MIN_SLUG_RESERVE: usize = 8;
+pub const AUTO_FIGHT_MIN_CAP_MJ: f64 = 120.0;
+pub const AUTO_FIGHT_ENTRY_MIN_CAP_MJ: f64 = 200.0;
+pub const AUTO_FIGHT_MAX_SHELL_POINTS: f64 = 20.0;
+pub const AUTO_FIGHT_OVERHEAT_MARGIN_K: f64 = 120.0;
 /// Step of the hull points that the ship may have left.
 const STEP_HP: f64 = 10.0;
 /// The middles of five equal shares of all cases, in standard deviations. Neighbours lie apart, because the starts of a
@@ -103,8 +114,8 @@ impl Gun {
             // These have no gun.
             "Dowser" => (0.0, 10.0, 10_000.0, 200.0),
             "Scrivener" => (0.0, 10.0, 10_000.0, 300.0),
-            // The game shows no figures of it. It took 260 points every 2.1 s from a ship, and its reach is a guess.
-            "Silphid Guard" => (260.0, 2.1, 165_000.0, 60.0),
+            // Calibrated Silphid Guard weapon profile.
+            "Silphid Guard" => (264.0, 2.0, 50_000.0, 500.0),
             // About the middle of the kinds above, and as wide a guess as they are apart. Five of them bring Corruption.
             _ => return Self { hit_hp: 120.0, every_s: 7.0, falloff_m: 250_000.0, mps: 100.0, doubt: E, corrupts: 0.2 },
         };
@@ -119,6 +130,373 @@ impl Gun {
         let half_m = EVERY_SECOND_HITS * self.falloff_m * off;
         (1.0 / (1.0 + (distance_m / half_m).powi(2)), self.hit_hp * off)
     }
+}
+
+/// Calibrated combat profile for one feral NPC type, used to judge autonomous fight-or-leave decisions
+/// and clearing-drill survival from live ship hull, shell, slugs, capacitor, and fitted weapons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeralProfile {
+    pub hull_hp: f64,
+    pub heat_k_per_hit: f64,
+    pub slugs_per_kill_mean: f64,
+    pub slugs_per_kill_p90: f64,
+    pub s_per_kill_1gun: f64,
+    pub s_per_kill_2gun: f64,
+    pub engage_range_m: f64,
+    pub preferred_range_m: f64,
+    pub auto_fight: bool,
+    pub auto_fight_max_pack: Option<usize>,
+}
+
+impl FeralProfile {
+    /// Returns the calibrated profile for `kind`, or a conservative non-auto-fight fallback for unknown types.
+    pub fn of(kind: &str) -> Self {
+        match kind {
+            "Frail Mycena" => Self {
+                hull_hp: 1_188.0,
+                heat_k_per_hit: 20.0,
+                slugs_per_kill_mean: 3.2,
+                slugs_per_kill_p90: 4.0,
+                s_per_kill_1gun: 25.4,
+                s_per_kill_2gun: 13.5,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 32_000.0,
+                auto_fight: true,
+                auto_fight_max_pack: Some(12),
+            },
+            "Mycena" => Self {
+                hull_hp: 1_188.0,
+                heat_k_per_hit: 32.0,
+                slugs_per_kill_mean: 3.2,
+                slugs_per_kill_p90: 4.0,
+                s_per_kill_1gun: 25.4,
+                s_per_kill_2gun: 13.5,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 38_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Armilla" => Self {
+                hull_hp: 2_677.0,
+                heat_k_per_hit: 45.5,
+                slugs_per_kill_mean: 6.0,
+                slugs_per_kill_p90: 10.0,
+                s_per_kill_1gun: 46.4,
+                s_per_kill_2gun: 24.0,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 40_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Caird" => Self {
+                hull_hp: 597.0,
+                heat_k_per_hit: 40.0,
+                slugs_per_kill_mean: 2.0,
+                slugs_per_kill_p90: 3.0,
+                s_per_kill_1gun: 16.5,
+                s_per_kill_2gun: 9.0,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 38_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Grave Caird" => Self {
+                hull_hp: 2_003.0,
+                heat_k_per_hit: 52.0,
+                slugs_per_kill_mean: 4.6,
+                slugs_per_kill_p90: 6.0,
+                s_per_kill_1gun: 36.0,
+                s_per_kill_2gun: 18.8,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 40_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Luthier" => Self {
+                hull_hp: 893.0,
+                heat_k_per_hit: 0.0,
+                slugs_per_kill_mean: 2.5,
+                slugs_per_kill_p90: 3.0,
+                s_per_kill_1gun: 20.2,
+                s_per_kill_2gun: 10.8,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 38_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Ostler" => Self {
+                hull_hp: 1_088.0,
+                heat_k_per_hit: 48.0,
+                slugs_per_kill_mean: 2.8,
+                slugs_per_kill_p90: 4.0,
+                s_per_kill_1gun: 22.4,
+                s_per_kill_2gun: 12.0,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 40_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Wright" => Self {
+                hull_hp: 1_512.0,
+                heat_k_per_hit: 36.0,
+                slugs_per_kill_mean: 3.6,
+                slugs_per_kill_p90: 5.0,
+                s_per_kill_1gun: 28.7,
+                s_per_kill_2gun: 15.1,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Shambler" => Self {
+                hull_hp: 1_848.0,
+                heat_k_per_hit: 96.0,
+                slugs_per_kill_mean: 4.3,
+                slugs_per_kill_p90: 6.0,
+                s_per_kill_1gun: 33.7,
+                s_per_kill_2gun: 17.6,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 38_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Collier" => Self {
+                hull_hp: 1_782.0,
+                heat_k_per_hit: 23.6,
+                slugs_per_kill_mean: 4.2,
+                slugs_per_kill_p90: 5.0,
+                s_per_kill_1gun: 32.7,
+                s_per_kill_2gun: 17.1,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 38_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Shifter" => Self {
+                hull_hp: 1_946.0,
+                heat_k_per_hit: 36.6,
+                slugs_per_kill_mean: 4.5,
+                slugs_per_kill_p90: 6.0,
+                s_per_kill_1gun: 35.2,
+                s_per_kill_2gun: 18.3,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 40_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Quarrier" => Self {
+                hull_hp: 597.0,
+                heat_k_per_hit: 18.0,
+                slugs_per_kill_mean: 2.0,
+                slugs_per_kill_p90: 3.0,
+                s_per_kill_1gun: 16.5,
+                s_per_kill_2gun: 9.0,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 35_000.0,
+                auto_fight: true,
+                auto_fight_max_pack: Some(8),
+            },
+            "Hellier" => Self {
+                hull_hp: 7_055.0,
+                heat_k_per_hit: 119.0,
+                slugs_per_kill_mean: 14.7,
+                slugs_per_kill_p90: 17.0,
+                s_per_kill_1gun: 111.7,
+                s_per_kill_2gun: 56.6,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Watcher" => Self {
+                hull_hp: 11_500.0,
+                heat_k_per_hit: 0.0,
+                slugs_per_kill_mean: 23.7,
+                slugs_per_kill_p90: 27.0,
+                s_per_kill_1gun: 178.5,
+                s_per_kill_2gun: 90.0,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Grave Luthier" => Self {
+                hull_hp: 2_606.0,
+                heat_k_per_hit: 16.0,
+                slugs_per_kill_mean: 5.8,
+                slugs_per_kill_p90: 7.0,
+                s_per_kill_1gun: 45.1,
+                s_per_kill_2gun: 23.3,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 40_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Grave Ostler" => Self {
+                hull_hp: 2_880.0,
+                heat_k_per_hit: 110.0,
+                slugs_per_kill_mean: 6.4,
+                slugs_per_kill_p90: 8.0,
+                s_per_kill_1gun: 49.2,
+                s_per_kill_2gun: 25.4,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Grave Wright" => Self {
+                hull_hp: 3_447.0,
+                heat_k_per_hit: 46.0,
+                slugs_per_kill_mean: 7.5,
+                slugs_per_kill_p90: 9.0,
+                s_per_kill_1gun: 57.6,
+                s_per_kill_2gun: 29.6,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 43_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Grave Shambler" => Self {
+                hull_hp: 3_981.0,
+                heat_k_per_hit: 240.0,
+                slugs_per_kill_mean: 8.6,
+                slugs_per_kill_p90: 10.0,
+                s_per_kill_1gun: 65.6,
+                s_per_kill_2gun: 33.6,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Grave Watcher" => Self {
+                hull_hp: 15_500.0,
+                heat_k_per_hit: 60.0,
+                slugs_per_kill_mean: 31.7,
+                slugs_per_kill_p90: 35.0,
+                s_per_kill_1gun: 238.3,
+                s_per_kill_2gun: 119.9,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Fell Watcher" => Self {
+                hull_hp: 32_000.0,
+                heat_k_per_hit: 130.0,
+                slugs_per_kill_mean: 64.7,
+                slugs_per_kill_p90: 70.0,
+                s_per_kill_1gun: 485.3,
+                s_per_kill_2gun: 243.4,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Calliphor" => Self {
+                hull_hp: 7_857.0,
+                heat_k_per_hit: 630.0,
+                slugs_per_kill_mean: 16.4,
+                slugs_per_kill_p90: 19.0,
+                s_per_kill_1gun: 123.9,
+                s_per_kill_2gun: 62.7,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 43_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Histerid" => Self {
+                hull_hp: 17_615.0,
+                heat_k_per_hit: 432.0,
+                slugs_per_kill_mean: 35.9,
+                slugs_per_kill_p90: 39.0,
+                s_per_kill_1gun: 270.0,
+                s_per_kill_2gun: 135.7,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 43_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Dermestid" => Self {
+                hull_hp: 25_458.0,
+                heat_k_per_hit: 300.0,
+                slugs_per_kill_mean: 51.6,
+                slugs_per_kill_p90: 56.0,
+                s_per_kill_1gun: 387.2,
+                s_per_kill_2gun: 194.4,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 43_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            "Silphid Guard" => Self {
+                hull_hp: 1_188.0,
+                heat_k_per_hit: 312.0,
+                slugs_per_kill_mean: 3.2,
+                slugs_per_kill_p90: 4.0,
+                s_per_kill_1gun: 25.4,
+                s_per_kill_2gun: 13.5,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 42_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+            _ => Self {
+                hull_hp: 2_500.0,
+                heat_k_per_hit: 80.0,
+                slugs_per_kill_mean: 6.0,
+                slugs_per_kill_p90: 8.0,
+                s_per_kill_1gun: 45.0,
+                s_per_kill_2gun: 24.0,
+                engage_range_m: 44_000.0,
+                preferred_range_m: 40_000.0,
+                auto_fight: false,
+                auto_fight_max_pack: None,
+            },
+        }
+    }
+
+    /// Expected seconds to kill one feral of this kind with `guns` fitted weapons.
+    pub fn s_per_kill(&self, guns: usize) -> f64 {
+        match guns {
+            0 | 1 => self.s_per_kill_1gun,
+            2 => self.s_per_kill_2gun,
+            n => (self.s_per_kill_2gun * (2.0 / n as f64)).max(4.0),
+        }
+    }
+}
+
+/// Live ship-state inputs to [`Raid::decide_ferals`].
+#[derive(Debug, Clone, Copy)]
+pub struct FeralFightInput {
+    pub target: Target,
+    pub shell_points: f64,
+    pub internal_k: f64,
+    pub overheat_at_k: f64,
+    pub cap_mj: f64,
+    pub guns: usize,
+    /// Loaded + spare slugs aboard, or `None` if weapons use no charges.
+    pub slugs_aboard: Option<usize>,
+    /// Whether the ship is already mid-fight with this pack (relaxes entry cap to stay cap and enables hull-pace check).
+    pub in_fight: bool,
+    /// Hull points lost since this feral fight began.
+    pub hull_drop_since_start: f64,
+    /// Ferals destroyed since this feral fight began.
+    pub ferals_killed_since_start: usize,
+}
+
+/// Result of an autonomous feral fight-or-leave decision, including a one-line summary for logs and chat.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FeralDecision {
+    pub fight: bool,
+    pub who: String,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_ball_id: Option<String>,
+    pub preferred_range_m: f64,
+    pub expected_damage_if_fought: f64,
+    pub expected_clear_s: f64,
+    pub reason: String,
+    pub summary: String,
 }
 
 /// The ship that raiders would shoot at, and what it has to get away with.
@@ -561,8 +939,7 @@ impl Raid {
             };
         }
         let n = armed.len() as f64;
-        let s_per_raider = (8.0 / guns as f64).max(4.0);
-        let clear_s = n * s_per_raider;
+        let clear_s: f64 = armed.iter().map(|r| FeralProfile::of(&r.type_name).s_per_kill(guns)).sum();
         let abort_s = Way::by_cast(&target).gone_s;
         let exposed_s = clear_s * (n + 1.0) / (2.0 * n) + abort_s;
         let all_known = armed.iter().all(|r| Gun::of(&r.type_name).doubt == 1.0);
@@ -625,6 +1002,221 @@ impl Raid {
             brings_corruption,
             reason,
         }
+    }
+
+    /// Autonomous fight-or-leave decision for closing or attacking ferals, from live ship hull, shell,
+    /// slugs, capacitor, thermal headroom, fitted weapons, and mid-fight hull-vs-kill pace.
+    pub fn decide_ferals(raiders: &[NearbyShipSummary], input: FeralFightInput) -> Option<FeralDecision> {
+        let mut armed: Vec<NearbyShipSummary> = raiders
+            .iter()
+            .filter(|r| !is_peaceful(r) && is_armed(r))
+            .cloned()
+            .collect();
+        if armed.is_empty() {
+            return None;
+        }
+        armed.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        let count = armed.len();
+        let nearest = &armed[0];
+        let mut by_type: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for r in &armed {
+            let key = if r.type_name.trim().is_empty() { "unknown feral" } else { r.type_name.as_str() };
+            *by_type.entry(key).or_insert(0) += 1;
+        }
+        let who = by_type
+            .iter()
+            .map(|(ty, n)| format!("{n} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let preferred_range_m = armed
+            .iter()
+            .map(|r| FeralProfile::of(&r.type_name).preferred_range_m)
+            .fold(0.0_f64, f64::max);
+        let hull_left = input.target.hull_left.max(0.0);
+        let hull_hp = input.target.hull.max(hull_left).max(1.0);
+        let hull_pct = (100.0 * hull_left / hull_hp).clamp(0.0, 100.0);
+        let slugs_label = match input.slugs_aboard {
+            Some(n) => format!("{n}"),
+            None => "n/a".into(),
+        };
+        let state_tail = format!(
+            "hull {hull_left:.0}/{hull_hp:.0} ({hull_pct:.0}%), shell {:.0}, slugs {slugs_label}, cap {:.0} MJ, {} gun(s)",
+            input.shell_points, input.cap_mj, input.guns
+        );
+        let leave = |reason: String, expected_damage: f64, expected_s: f64| FeralDecision {
+            fight: false,
+            who: who.clone(),
+            count,
+            target_ball_id: None,
+            preferred_range_m,
+            expected_damage_if_fought: expected_damage,
+            expected_clear_s: expected_s,
+            summary: format!("leave: {who} (nearest {:.1} km) - {reason}; {state_tail}", nearest.distance_m / 1_000.0),
+            reason,
+        };
+
+        // 1. Type gate: only ferals explicitly marked auto_fight in the calibrated table fight automatically.
+        let mut disallowed: Vec<String> = Vec::new();
+        for (ty, n) in &by_type {
+            let prof = FeralProfile::of(ty);
+            if !prof.auto_fight {
+                disallowed.push(format!("{n} {ty}"));
+            } else if let Some(cap) = prof.auto_fight_max_pack
+                && *n > cap
+            {
+                return Some(leave(
+                    format!("{n} {ty} exceeds auto-fight pack cap ({cap})"),
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        if !disallowed.is_empty() {
+            return Some(leave(
+                format!("{} not cleared for auto-fight (wait for plan)", disallowed.join(", ")),
+                0.0,
+                0.0,
+            ));
+        }
+        if input.guns == 0 {
+            return Some(leave("no combat weapon fitted".into(), 0.0, 0.0));
+        }
+        if input.target.corruption.is_some() && !input.target.is_immune {
+            return Some(leave("active Corruption in pilot shell".into(), 0.0, 0.0));
+        }
+        if input.shell_points >= AUTO_FIGHT_MAX_SHELL_POINTS {
+            return Some(leave(
+                format!("shell injuries ({:.0}) at or above {:.0} cap", input.shell_points, AUTO_FIGHT_MAX_SHELL_POINTS),
+                0.0,
+                0.0,
+            ));
+        }
+        if input.overheat_at_k > 0.0 && input.internal_k >= input.overheat_at_k - AUTO_FIGHT_OVERHEAT_MARGIN_K {
+            return Some(leave(
+                format!(
+                    "hull heat ({:.0} K) within {:.0} K of overheat ({:.0} K)",
+                    input.internal_k, AUTO_FIGHT_OVERHEAT_MARGIN_K, input.overheat_at_k
+                ),
+                0.0,
+                0.0,
+            ));
+        }
+        let min_cap = if input.in_fight { AUTO_FIGHT_MIN_CAP_MJ } else { AUTO_FIGHT_ENTRY_MIN_CAP_MJ };
+        if input.cap_mj < min_cap {
+            return Some(leave(
+                format!("capacitor {:.0} MJ below {:.0} MJ reserve", input.cap_mj, min_cap),
+                0.0,
+                0.0,
+            ));
+        }
+        if hull_left / hull_hp <= AUTO_FIGHT_LEAVE_HULL_FRAC {
+            return Some(leave(
+                format!("hull at {hull_pct:.0}% (at or below {:.0}% floor)", 100.0 * AUTO_FIGHT_LEAVE_HULL_FRAC),
+                0.0,
+                0.0,
+            ));
+        }
+        if let Some(slugs) = input.slugs_aboard {
+            let need_pack: usize = armed
+                .iter()
+                .map(|r| FeralProfile::of(&r.type_name).slugs_per_kill_p90.ceil().max(1.0) as usize)
+                .sum();
+            let required = need_pack.saturating_add(AUTO_FIGHT_MIN_SLUG_RESERVE);
+            if slugs < required {
+                return Some(leave(
+                    format!("{slugs} slugs aboard < {required} needed ({need_pack} p90 + {AUTO_FIGHT_MIN_SLUG_RESERVE} reserve)"),
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+
+        // 2. Calibrated survival, thermal, and hull-pace projection.
+        let clear = Self::assess_clear_of(armed.clone(), input.target, input.guns);
+        if clear.brings_corruption && !input.target.is_immune {
+            return Some(leave("pack brings Corruption without active inoculation".into(), clear.damage, clear.clear_s));
+        }
+        if clear.death_chance > MAX_DEATH_CHANCE {
+            return Some(leave(
+                format!("{:.0}% estimated death chance exceeds {:.0}%", 100.0 * clear.death_chance, 100.0 * MAX_DEATH_CHANCE),
+                clear.damage,
+                clear.clear_s,
+            ));
+        }
+        if clear.dps > AUTO_FIGHT_MAX_CLEAR_DPS {
+            return Some(leave(
+                format!("{:.1} HP/s expected incoming fire exceeds {:.0} HP/s ceiling", clear.dps, AUTO_FIGHT_MAX_CLEAR_DPS),
+                clear.damage,
+                clear.clear_s,
+            ));
+        }
+        let max_hull_spend = AUTO_FIGHT_MAX_CLEAR_HULL_FRAC * hull_left;
+        if !input.in_fight && clear.damage > max_hull_spend {
+            return Some(leave(
+                format!(
+                    "expected {:.0} HP damage exceeds {:.0}% entry hull budget ({max_hull_spend:.0} HP)",
+                    clear.damage,
+                    100.0 * AUTO_FIGHT_MAX_CLEAR_HULL_FRAC
+                ),
+                clear.damage,
+                clear.clear_s,
+            ));
+        }
+        let floor_hp = AUTO_FIGHT_LEAVE_HULL_FRAC * hull_hp;
+        let spendable_above_floor = (hull_left - floor_hp).max(0.0);
+        if input.in_fight && clear.damage > AUTO_FIGHT_HULL_PACE_MARGIN * spendable_above_floor {
+            return Some(leave(
+                format!(
+                    "expected {:.0} HP to finish remaining {count} exceeds {:.0}% of hull above 55% floor ({spendable_above_floor:.0} HP)",
+                    clear.damage,
+                    100.0 * AUTO_FIGHT_HULL_PACE_MARGIN
+                ),
+                clear.damage,
+                clear.clear_s,
+            ));
+        }
+        // Observed mid-fight hull pace: break off if hull is dropping faster than ferals are dying.
+        if input.in_fight && input.hull_drop_since_start > 0.0 {
+            let hp_per_kill = if input.ferals_killed_since_start > 0 {
+                input.hull_drop_since_start / input.ferals_killed_since_start as f64
+            } else {
+                input.hull_drop_since_start
+            };
+            let projected_remaining_loss = hp_per_kill * count as f64;
+            if projected_remaining_loss >= spendable_above_floor {
+                return Some(leave(
+                    format!(
+                        "hull dropping faster than kills ({:.0} HP lost, {} killed; projected {:.0} HP left >= {:.0} HP above 55% floor)",
+                        input.hull_drop_since_start,
+                        input.ferals_killed_since_start,
+                        projected_remaining_loss,
+                        spendable_above_floor
+                    ),
+                    clear.damage,
+                    clear.clear_s,
+                ));
+            }
+        }
+
+        let reason = format!(
+            "est. {:.0} HP over {:.0} s ({:.1} HP/s)",
+            clear.damage, clear.clear_s, clear.dps
+        );
+        let summary = format!(
+            "fight: {who} (nearest {:.1} km) - {reason}; {state_tail}",
+            nearest.distance_m / 1_000.0
+        );
+        Some(FeralDecision {
+            fight: true,
+            who,
+            count,
+            target_ball_id: Some(nearest.ball_id.clone()),
+            preferred_range_m,
+            expected_damage_if_fought: clear.damage,
+            expected_clear_s: clear.clear_s,
+            reason,
+            summary,
+        })
     }
 
     /// Evaluates clearing survivability for the raiders already included in this [`Raid`].
@@ -977,5 +1569,63 @@ mod tests {
         assert!(!no_guns.survivable && no_guns.reason.contains("no clearing weapon"), "{no_guns:?}");
         let harmless = Raid::assess_clear_of(raiders(&[("Dowser", 1.0), ("Silphid Guard", 1.0)]), ship(2_100.0), 0);
         assert!(harmless.survivable && harmless.raiders == 0, "{harmless:?}");
+    }
+
+    #[test]
+    fn decide_ferals_fights_small_frail_mycena_packs_and_leaves_cairds_or_bad_odds() {
+        let base_input = |hull_hp: f64, guns: usize| FeralFightInput {
+            target: ship(hull_hp),
+            shell_points: 0.0,
+            internal_k: 120.0,
+            overheat_at_k: 500.0,
+            cap_mj: 250.0,
+            guns,
+            slugs_aboard: Some(60),
+            in_fight: false,
+            hull_drop_since_start: 0.0,
+            ferals_killed_since_start: 0,
+        };
+        let mut four_mycena = raiders(&[("Frail Mycena", 20.0); 4]);
+        for (i, r) in four_mycena.iter_mut().enumerate() {
+            r.ball_id = format!("fm-{i}");
+        }
+
+        // 4 Frail Mycena are a fight for both 1-gun (light hull) and 2-gun (heavy hull) ships.
+        for (hull, guns) in [(3_850.0, 1usize), (5_677.0, 2usize)] {
+            let d = Raid::decide_ferals(&four_mycena, base_input(hull, guns)).unwrap();
+            assert!(d.fight, "expected fight for hull={hull} guns={guns}: {d:?}");
+            assert_eq!(d.target_ball_id.as_deref(), Some("fm-0"));
+            assert!(d.summary.starts_with("fight: 4 Frail Mycena"), "{}", d.summary);
+        }
+
+        // Cairds still wait for the plan (auto_fight = false).
+        let cairds = raiders(&[("Caird", 25.0); 3]);
+        let d_caird = Raid::decide_ferals(&cairds, base_input(5_677.0, 2)).unwrap();
+        assert!(!d_caird.fight && d_caird.reason.contains("wait for plan"), "{d_caird:?}");
+        assert!(d_caird.summary.starts_with("leave: 3 Caird"), "{}", d_caird.summary);
+
+        // Low slugs (4 Frail Mycena need 4*3 + 8 = 20 slugs), low cap, high shell, or no guns -> leave.
+        let mut low_slugs = base_input(3_850.0, 1);
+        low_slugs.slugs_aboard = Some(15);
+        assert!(!Raid::decide_ferals(&four_mycena, low_slugs).unwrap().fight);
+
+        let mut low_cap = base_input(3_850.0, 1);
+        low_cap.cap_mj = 150.0;
+        assert!(!Raid::decide_ferals(&four_mycena, low_cap).unwrap().fight);
+
+        let mut hurt_shell = base_input(3_850.0, 1);
+        hurt_shell.shell_points = 20.0;
+        assert!(!Raid::decide_ferals(&four_mycena, hurt_shell).unwrap().fight);
+
+        assert!(!Raid::decide_ferals(&four_mycena, base_input(3_850.0, 0)).unwrap().fight);
+
+        // Mid-fight hull dropping faster than kills breaks off before reaching the 55% floor.
+        let mut bad_pace = base_input(3_850.0, 1);
+        bad_pace.in_fight = true;
+        bad_pace.target.hull_left = 3_000.0; // 882.5 HP above 55% floor (2,117.5 HP)
+        bad_pace.hull_drop_since_start = 850.0;
+        bad_pace.ferals_killed_since_start = 1; // 850 HP/kill * 4 left = 3,400 >= 882.5
+        let d_pace = Raid::decide_ferals(&four_mycena, bad_pace).unwrap();
+        assert!(!d_pace.fight && d_pace.reason.contains("hull dropping faster than kills"), "{d_pace:?}");
     }
 }

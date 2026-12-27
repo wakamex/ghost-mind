@@ -132,6 +132,8 @@ pub(crate) struct Duty {
     pub cloaked: bool,
     /// True when called from the daemon's own `watch_gun` loop (full authority, outside `GuardedClient`).
     pub from_daemon: bool,
+    /// True when autonomous feral fight-back is active on this tick.
+    pub feral_fight: bool,
 }
 
 /// What a look at the guns is for.
@@ -282,7 +284,12 @@ pub(crate) async fn gun_switch(
         .filter(|_| !duty.no_gun_on && options.when_attacked() != WhenAttacked::Leave)
         .map(|(name, distance_m)| format!("\"{name}\" {:.1} km away could attack the ship", distance_m / 1_000.0));
     let seen_fightable = (!duty.no_gun_on).then(|| fightable_player(snap, options, duty.skip_pilot)).flatten();
-    let seen_feral = (!duty.no_gun_on).then(|| feral(snap, options)).flatten();
+    let seen_feral = (!duty.no_gun_on)
+        .then(|| {
+            feral(snap, options)
+                .or_else(|| duty.feral_fight.then(|| "autonomous feral fight is active".to_owned()))
+        })
+        .flatten();
     let drills = duty.drills && !duty.no_gun_on;
     let arm_for = who.or(seen_fightable).or(seen_feral);
     let plan = {

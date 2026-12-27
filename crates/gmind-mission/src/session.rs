@@ -67,6 +67,10 @@ use crate::machines::{MachineWork, needs_only_a_machine};
 use crate::mission::{Requirements, mission_sha256};
 use crate::overlay::{load_overlay_from, overlay_written};
 use crate::plan::{UNMET, check_requirements, what_is_lacking};
+use crate::raid::{
+    AUTO_FIGHT_LEAVE_HULL_FRAC, FeralDecision, FeralFightInput, FeralProfile, Raid, is_armed,
+    is_peaceful,
+};
 use crate::refine::{REFINING, REFUSED_FOR, is_refining, refining};
 use crate::resolve::SHADE_GAP_M;
 use crate::runner::RunOptions;
@@ -311,6 +315,21 @@ struct Aboard {
     /// When a gun was last switched for a fight that may come or for the ship's rest, and whether on, as of the last look
     /// for it.
     gun_switched: Option<(Instant, bool)>,
+    /// State for autonomous feral fight-or-leave decisions and mid-fight hull-vs-kill pace tracking.
+    feral_fight: FeralFightTrack,
+}
+
+/// Tracks hull loss and kills during an autonomous feral fight so the daemon breaks off if hull
+/// drops faster than ferals die, and deduplicates `fight_or_leave` announcements.
+#[derive(Default)]
+struct FeralFightTrack {
+    start_hull_left: Option<f64>,
+    seen_ids: HashSet<String>,
+    killed: usize,
+    /// Latched when an active feral fight breaks off above the hull floor so ticks do not
+    /// oscillate back into fighting before the ship escapes the pack.
+    broken_off: bool,
+    logged_key: Option<String>,
 }
 
 /// The modules that the daemon itself works with.
@@ -583,6 +602,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.watch_shell(&mut tick);
             self.watch_hull(&mut tick);
             self.watch_gun(&mut tick).await;
+            self.watch_feral_fight(&mut tick, is_parking);
             self.hold_if_stuck(&mut tick);
             if !is_parking {
                 self.check_requirements(&tick.world).await;
@@ -734,6 +754,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         if self.fight_helm.is_some() || self.options.fight_track.watched().is_some() {
             return Some("fight-back active".into());
+        }
+        if tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight) {
+            return Some("feral fight active".into());
         }
         if self.state.breaks_off_from.is_some() {
             return Some("breaking off from attacker".into());
@@ -1305,6 +1328,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let craft_held_reason =
             craft_player_hold(&snap, ws.docked, &self.options.overlay.avoid_pilots).map(|(_, reason)| reason.to_owned());
         let active_duel_assessment = self.assess_duel(&snap, &ws);
+        let (active_feral_fight, feral_must_escape) = if active_duel_assessment.is_none() {
+            self.assess_ferals(&snap, &ws, &limits)
+        } else {
+            self.ship.feral_fight.start_hull_left = None;
+            self.ship.feral_fight.seen_ids.clear();
+            self.ship.feral_fight.killed = 0;
+            (None, false)
+        };
         let fitted = &self.ship.fitted;
         let world = ArbiterWorld {
             tick: self.ticks,
@@ -1321,6 +1352,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             craft_held_reason,
             ship_is_busy: false,
             active_duel_assessment,
+            active_feral_fight,
+            feral_must_escape,
         };
         // No leg of this session holds a Leap that was already running, so nothing would let it go,
         // and the game refuses every fly_to until something does.
@@ -1769,8 +1802,241 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.logged.duel_gate.as_ref() != Some(&key) {
             self.logged.duel_gate = Some(key);
             self.options.log_decision("duel_gate", json!(duel));
+            let choice = if duel.gate_pass { "fight" } else { "leave" };
+            let summary = format!(
+                "{choice}: {} ({:.1} km) - {}",
+                duel.attacker_name,
+                duel.range_m / 1_000.0,
+                duel.reason
+            );
+            self.options.log_decision(
+                "fight_or_leave",
+                json!({
+                    "kind": "player",
+                    "choice": choice,
+                    "who": duel.attacker_name,
+                    "range_m": duel.range_m.round(),
+                    "reason": duel.reason,
+                    "summary": summary,
+                }),
+            );
         }
         Some(duel)
+    }
+
+    /// Decides autonomously whether to fight or leave closing/attacking ferals from live hull,
+    /// shell, slugs, capacitor, thermal headroom, fitted weapons, and mid-fight hull-vs-kill pace.
+    /// Reports every choice and reason in one line via the `fight_or_leave` decision record.
+    fn assess_ferals(
+        &mut self,
+        snap: &SafetySnapshot,
+        ws: &WorldState,
+        limits: &SafetyLimits,
+    ) -> (Option<FeralDecision>, bool) {
+        let clear_fight = |track: &mut FeralFightTrack| {
+            track.start_hull_left = None;
+            track.seen_ids.clear();
+            track.killed = 0;
+        };
+        if ws.docked
+            || self.signals.is_cloaked()
+            || snap.cannot_move()
+            || self.is_asked(park_requested).is_some()
+        {
+            clear_fight(&mut self.ship.feral_fight);
+            return (None, false);
+        }
+        let player_threat = snap.aggressors.iter().any(|a| !a.npc)
+            || !snap.stronger.is_empty()
+            || snap.danger.as_ref().is_some_and(|d| d.must_leave())
+            || (ws.threats.known_hostile_evade && !ws.threats.npc_fire_only);
+        let drill_opt_out = first_step(&self.state.goals, snap.solar_system_id).is_some_and(|s| {
+            matches!(
+                s,
+                Step::KiteDrill { break_on_lock: Some(true), .. }
+                    | Step::KiteDrill { unarmed: Some(true), .. }
+            )
+        });
+        if player_threat || drill_opt_out {
+            clear_fight(&mut self.ship.feral_fight);
+            self.ship.feral_fight.broken_off = false;
+            return (None, false);
+        }
+
+        let weapon_range_m = self.ship.fitted.weapon_range_m;
+        let mut seen_ball_ids: HashSet<&str> = HashSet::new();
+        let mut relevant = Vec::new();
+        for npc in snap
+            .npcs
+            .iter()
+            .chain(snap.aggressors.iter().filter(|a| a.npc))
+        {
+            if is_peaceful(npc) || !is_armed(npc) {
+                continue;
+            }
+            if !npc.ball_id.is_empty() && !seen_ball_ids.insert(npc.ball_id.as_str()) {
+                continue;
+            }
+            let base_engage_m = FeralProfile::of(&npc.type_name).engage_range_m;
+            let engage_m = if weapon_range_m > 0.0 {
+                base_engage_m.min(weapon_range_m)
+            } else {
+                base_engage_m
+            };
+            if npc.attacking_me
+                || npc.targeting_me
+                || (npc.distance_m.is_finite() && npc.distance_m <= engage_m)
+            {
+                relevant.push(npc.clone());
+            }
+        }
+        if relevant.is_empty() {
+            self.ship.feral_fight = FeralFightTrack::default();
+            return (None, false);
+        }
+        let any_attacking = relevant.iter().any(|n| n.attacking_me || n.targeting_me)
+            || (ws.threats.npc_fire_only
+                && (ws.threats.under_active_fire || ws.threats.hull_damage_rose));
+        let was_in_fight = self.ship.feral_fight.start_hull_left.is_some();
+        let was_broken_off = self.ship.feral_fight.broken_off;
+        if !self.escape.active && !self.rests(snap.solar_system_id) && !was_in_fight && !was_broken_off
+        {
+            return (None, false);
+        }
+
+        let cached_modules = self.polls.cached_modules();
+        let weapons = cached_modules
+            .map(ghost_world::wire::weapons)
+            .unwrap_or_default();
+        let guns = if weapons.is_empty() && self.ship.fitted.weapon_id.is_some() {
+            1
+        } else {
+            weapons.len()
+        };
+        let uses_slugs = weapons.iter().any(|w| {
+            w["type_name"]
+                .as_str()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("railgun"))
+                || w["charge"]["type_name"]
+                    .as_str()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("slug"))
+        });
+        let slugs_aboard = if uses_slugs {
+            let cargo = self.polls.cached_cargo().unwrap_or(&Value::Null);
+            Some(count_slugs_aboard(cached_modules, cargo).total as usize)
+        } else {
+            None
+        };
+
+        let current_ids: HashSet<String> = relevant
+            .iter()
+            .filter(|r| !r.ball_id.is_empty())
+            .map(|r| r.ball_id.clone())
+            .collect();
+        if was_in_fight {
+            let listed_npcs: HashSet<&str> =
+                snap.npcs.iter().map(|n| n.ball_id.as_str()).collect();
+            let gone = self
+                .ship
+                .feral_fight
+                .seen_ids
+                .iter()
+                .filter(|id| !listed_npcs.contains(id.as_str()))
+                .count();
+            self.ship.feral_fight.killed = self.ship.feral_fight.killed.saturating_add(gone);
+            self.ship
+                .feral_fight
+                .seen_ids
+                .retain(|id| listed_npcs.contains(id.as_str()));
+            self.ship
+                .feral_fight
+                .seen_ids
+                .extend(current_ids.iter().cloned());
+        }
+
+        let hull_left = (snap.hull_hp - snap.hull_damage).max(0.0);
+        let hull_drop_since_start = self
+            .ship
+            .feral_fight
+            .start_hull_left
+            .map_or(0.0, |start| (start - hull_left).max(0.0));
+        let input = FeralFightInput {
+            target: snap.as_target(limits),
+            shell_points: snap.shell_points,
+            internal_k: snap.internal_k,
+            overheat_at_k: snap.overheat_at_k,
+            cap_mj: snap.capacitor,
+            guns,
+            slugs_aboard,
+            in_fight: was_in_fight,
+            hull_drop_since_start,
+            ferals_killed_since_start: self.ship.feral_fight.killed,
+        };
+        let Some(mut decision) = Raid::decide_ferals(&relevant, input) else {
+            clear_fight(&mut self.ship.feral_fight);
+            return (None, false);
+        };
+        let all_beyond_weapon = weapon_range_m > 0.0
+            && relevant
+                .iter()
+                .all(|r| !r.distance_m.is_finite() || r.distance_m > weapon_range_m);
+        if decision.fight && (was_broken_off || all_beyond_weapon) {
+            decision.fight = false;
+            decision.target_ball_id = None;
+            decision.reason = if was_broken_off {
+                "breaking off from feral pack until clear".into()
+            } else {
+                format!("all ferals beyond weapon reach ({:.0} km)", weapon_range_m / 1_000.0)
+            };
+            decision.summary = format!("leave: {} - {}", decision.who, decision.reason);
+        }
+        if decision.fight {
+            if !was_in_fight {
+                self.ship.feral_fight.start_hull_left = Some(hull_left);
+                self.ship.feral_fight.seen_ids = current_ids;
+                self.ship.feral_fight.killed = 0;
+            }
+        } else {
+            clear_fight(&mut self.ship.feral_fight);
+            if was_in_fight {
+                self.ship.feral_fight.broken_off = true;
+            }
+        }
+
+        let key_reason: String = if decision.fight {
+            "fight".into()
+        } else {
+            decision
+                .reason
+                .chars()
+                .filter(|c| !c.is_ascii_digit())
+                .collect()
+        };
+        let key = format!("feral:{}:{}:{key_reason}", decision.fight, decision.who);
+        if self.ship.feral_fight.logged_key.as_ref() != Some(&key) {
+            self.ship.feral_fight.logged_key = Some(key);
+            let choice = if decision.fight { "fight" } else { "leave" };
+            self.options.log_decision(
+                "fight_or_leave",
+                json!({
+                    "kind": "feral",
+                    "choice": choice,
+                    "who": decision.who,
+                    "count": decision.count,
+                    "reason": decision.reason,
+                    "summary": decision.summary,
+                    "expected_damage_if_fought": decision.expected_damage_if_fought.round(),
+                    "expected_clear_s": decision.expected_clear_s.round(),
+                }),
+            );
+            self.options.say(&decision.summary);
+        }
+        let must_escape = !decision.fight
+            && (self.ship.feral_fight.broken_off
+                || (any_attacking
+                    && snap.hull_hp > 0.0
+                    && hull_left / snap.hull_hp <= AUTO_FIGHT_LEAVE_HULL_FRAC));
+        (Some(decision), must_escape)
     }
 
     // ---- P0: the escape ----
@@ -1910,6 +2176,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Goes back to the goals once the ship is safe. After an attack those that fly are dropped, but a wreck round goes on
     /// with its next lookout.
     fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, contact: &str) {
+        self.ship.feral_fight.broken_off = false;
         // A ship that dropped out of the last look or two may be back in the next.
         if !(1..LEFT_MISSING_LOOKS).contains(&self.left_missing) {
             self.clear_left();
@@ -2364,8 +2631,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The weapon to fight with shows only in a look at the modules from after the switch, which takes the game a
         // moment. The switch may also have come during a step. During a Leap under `when_attacked = "leave"`, defer
         // the refresh until the Leap finishes so extra module polls cannot crowd the Leap's wire budget.
-        let needs_weapon_during_leap =
-            self.active_when_attacked(tick.world.snap.solar_system_id) != WhenAttacked::Leave;
+        let feral_fight = tick
+            .world
+            .active_feral_fight
+            .as_ref()
+            .is_some_and(|f| f.fight);
+        let needs_weapon_during_leap = feral_fight
+            || self.active_when_attacked(tick.world.snap.solar_system_id) != WhenAttacked::Leave;
         if !self.signals.needs_answers() || needs_weapon_during_leap {
             let switched = self.options.gun_power.switched();
             if switched != self.ship.gun_switched {
@@ -2394,7 +2666,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let rests = !self.escape.active && snap.aggressors.is_empty();
         let shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
         let cloaked = self.signals.is_cloaked();
-        let duty = Duty { rests, drills, no_gun_on, skip_pilot, shielded, cloaked, from_daemon: true };
+        let duty = Duty { rests, drills, no_gun_on, skip_pilot, shielded, cloaked, from_daemon: true, feral_fight };
         let gun_options = self.effective_options(snap.solar_system_id);
         let Some(switch) = gun_switch(self.client, snap, &gun_options, Some(duty)).await else { return };
         let command = ShipCommand::SwitchGun { module_ids: switch.module_ids, online: switch.online };
@@ -2402,6 +2674,51 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // back where it would leave otherwise.
         let goal_id = "P0:gun".into();
         tick.orders.push(CommandProposal { priority: 0, goal_id, resource: ResourceSlot::MinerOrWeapon, command, reason: switch.why });
+    }
+
+    /// Engages closing or attacking ferals when `assess_ferals` chose `fight` outside `EscapeMode`
+    /// (for example while parked in shade when Frail Mycena close within engagement range).
+    fn watch_feral_fight(&mut self, tick: &mut Tick, is_parking: bool) {
+        if self.escape.active
+            || is_parking
+            || !self.rests(tick.world.snap.solar_system_id)
+            || tick.world.ws.docked
+            || tick.world.is_held_still()
+            || self.signals.is_cloaked()
+        {
+            return;
+        }
+        let Some(feral) = tick.world.active_feral_fight.as_ref().filter(|f| f.fight) else {
+            return;
+        };
+        let (Some(target_ball_id), Some(weapon_id)) =
+            (&feral.target_ball_id, &tick.world.fitted_weapon_id)
+        else {
+            return;
+        };
+        let target_dist_m = tick
+            .world
+            .snap
+            .npcs
+            .iter()
+            .chain(&tick.world.snap.aggressors)
+            .find(|s| s.ball_id == *target_ball_id)
+            .map(|s| s.distance_m);
+        if tick.world.fitted_weapon_range_m > 0.0
+            && target_dist_m.is_some_and(|d| d > tick.world.fitted_weapon_range_m)
+        {
+            return;
+        }
+        tick.orders.push(CommandProposal {
+            priority: 0,
+            goal_id: "P0:feral_fight".into(),
+            resource: ResourceSlot::MinerOrWeapon,
+            command: ShipCommand::EngageTarget {
+                target_ball_id: target_ball_id.clone(),
+                weapon_module_id: weapon_id.clone(),
+            },
+            reason: feral.summary.clone(),
+        });
     }
 
     /// Logs the fuel every few minutes and when it falls below what the way home takes. Of that, or of less than the next
@@ -2531,6 +2848,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || want_ship(&self.state.goals, snap.solar_system_id).next().is_some()
             || self.drop_ready_now()
             || self.signals.is_cloaked()
+            || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight)
             || running_repair_unit(abilities).is_some()
             || (is_damaged(snap) && has_repair_unit(abilities))
         {

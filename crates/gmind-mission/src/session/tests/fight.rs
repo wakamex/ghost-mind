@@ -884,3 +884,107 @@ async fn shield_up_disarms_online_guns_immediately_and_moving_ship_still_disarms
         assert!((30.0..42.0).contains(&offline_s), "moving calm ship did not disarm at 30 s: {offline_s:.1} s");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn autonomous_feral_fight_engages_frail_mycena_and_leaves_cairds_reporting_choice() {
+    // 1. Parked armed ship (even on overlay `when_attacked = "leave"` with guns initially offline):
+    //    4 Frail Mycena close to 20 km -> guns come on, ship shoots back, and logs one-line `fight_or_leave`.
+    let mut game = gun_off(f64::INFINITY);
+    game.players.clear();
+    game.gun.as_mut().unwrap().loaded = 4;
+    game.gun.as_mut().unwrap().spare = 60;
+    game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 60}]}));
+    game.npcs = ["fm-0", "fm-1", "fm-2", "fm-3"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| Npc {
+            seen_s: Some(-10.0),
+            ..Npc::new(id, "Frail Mycena", add(game.position, [0.0, 20_000.0 + 100.0 * i as f64, 0.0]))
+        })
+        .collect();
+    let log = watch_fight_by(&mut game, "auto_feral_fight", "leave", 0.05, 3_600, 15, None).await;
+    let decisions = named(&log, "fight_or_leave");
+    assert!(
+        decisions.iter().any(|d| d["kind"] == "feral" && d["choice"] == "fight" && d["summary"].as_str().unwrap_or("").starts_with("fight: 4 Frail Mycena")),
+        "expected feral fight decision: {decisions:?}"
+    );
+    assert!(
+        !game.gun.as_ref().unwrap().shots.is_empty(),
+        "armed ship should power guns on and shoot back at 4 Frail Mycena: {:?}",
+        named(&log, "gun_power")
+    );
+    assert!(
+        escapes(&log).is_empty(),
+        "ship should stay and fight 4 Frail Mycena instead of escaping: {:?}",
+        escapes(&log)
+    );
+
+    // 2. Cairds pack closing to 15 km: `decide_ferals` chooses `leave` ("wait for plan"), logs `fight_or_leave`,
+    //    and does not shoot them autonomously.
+    let mut caird_game = gun_off(0.0);
+    caird_game.players.clear();
+    caird_game.gun.as_mut().unwrap().loaded = 4;
+    caird_game.gun.as_mut().unwrap().spare = 60;
+    caird_game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 60}]}));
+    caird_game.npcs = ["c-0", "c-1", "c-2", "c-3", "c-4"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| Npc {
+            seen_s: Some(-10.0),
+            ..Npc::new(id, "Caird", add(caird_game.position, [0.0, 15_000.0 + 100.0 * i as f64, 0.0]))
+        })
+        .collect();
+    let caird_log = watch_fight_by(&mut caird_game, "auto_feral_cairds", "leave", 0.05, 3_600, 12, None).await;
+    let caird_decisions = named(&caird_log, "fight_or_leave");
+    assert!(
+        caird_decisions.iter().any(|d| d["kind"] == "feral" && d["choice"] == "leave" && d["reason"].as_str().unwrap_or("").contains("wait for plan")),
+        "expected feral leave decision for Cairds: {caird_decisions:?}"
+    );
+    assert!(
+        caird_game.gun.as_ref().unwrap().shots.is_empty(),
+        "must not autonomously shoot Cairds without a plan"
+    );
+
+    // 3. Mid-fight hull-drop break-off latches broken_off and escapes cleanly instead of oscillating
+    //    back into fighting on tick N+1 when hull is still above the 55% floor.
+    let mut break_game = gun_off(0.0);
+    break_game.fit_cast_gear();
+    break_game.players.clear();
+    break_game.gun.as_mut().unwrap().loaded = 4;
+    break_game.gun.as_mut().unwrap().spare = 60;
+    break_game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 60}]}));
+    break_game.npcs = ["fm-0", "fm-1", "fm-2", "fm-3"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| Npc {
+            seen_s: Some(-10.0),
+            hull: 50_000.0,
+            ..Npc::new(id, "Frail Mycena", add(break_game.position, [0.0, 20_000.0 + 100.0 * i as f64, 0.0]))
+        })
+        .collect();
+    // At t=3 s (while mid-fight, 0 kills), deal 350 HP damage (hull still 1,750/2,100 = 83% > 55% floor,
+    // projected remaining 4*350 = 1,400 HP >= 595 HP spendable above 55% floor) -> must break off & stay out.
+    break_game.later = vec![(3.0, |g| g.ship.hull_damage = 350.0)];
+    let break_log = watch_fight_by(&mut break_game, "auto_feral_break_off", "leave", 0.05, 3_600, 15, None).await;
+    let break_decisions: Vec<_> = named(&break_log, "fight_or_leave")
+        .into_iter()
+        .filter(|d| d["kind"] == "feral")
+        .collect();
+    assert!(
+        break_decisions.iter().any(|d| d["choice"] == "fight"),
+        "expected initial fight before hull drop: {break_decisions:?}"
+    );
+    let leave_idx = break_decisions
+        .iter()
+        .position(|d| d["choice"] == "leave")
+        .unwrap_or_else(|| panic!("expected mid-fight leave on hull drop: {break_decisions:?}"));
+    assert!(
+        !break_decisions[leave_idx..].iter().any(|d| d["choice"] == "fight"),
+        "must not oscillate back into fight after breaking off: {break_decisions:?}"
+    );
+    assert!(
+        !escapes(&break_log).is_empty(),
+        "breaking off mid-fight above 55% floor must trigger escape: {:?}",
+        named(&break_log, "mode")
+    );
+}

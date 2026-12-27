@@ -260,6 +260,11 @@ pub struct ArbiterWorld {
     /// before that step.
     pub ship_is_busy: bool,
     pub active_duel_assessment: Option<DuelAssessment>,
+    /// Autonomous feral fight-or-leave decision for closing or attacking ferals on this tick.
+    pub active_feral_fight: Option<crate::raid::FeralDecision>,
+    /// True when an active feral fight broke off (or a hurt ship chose leave under feral fire)
+    /// and must escape even when `stands_raiders` would otherwise hold.
+    pub feral_must_escape: bool,
 }
 
 /// Evaluates by `rule` whether the ship fights back against the active combat attacker (if any),
@@ -921,7 +926,10 @@ impl EscapeMode {
 /// missions keep it until it gets hot, and also then when an escape could do nothing about it: one of them may lead to a
 /// dock, or to shade farther away.
 pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) -> bool {
-    if !world.snap.aggressors.is_empty() || world.snap.hull_damage > base_hull + 0.5 {
+    if !world.snap.aggressors.is_empty()
+        || world.snap.hull_damage > base_hull + 0.5
+        || world.feral_must_escape
+    {
         return true;
     }
     let is_hot = is_hot(&world.snap, limits);
@@ -1129,12 +1137,37 @@ impl EscapeMode {
                 self.gun_out = true;
             }
             let certified_duel = certified_duel.filter(|_| !(aimed && self.gun_out));
+            let no_player_threat = raiders_only
+                || (world.snap.aggressors.iter().all(|a| a.npc)
+                    && !world.ws.threats.known_hostile_evade
+                    && world.snap.stronger.is_empty()
+                    && !world.snap.danger.as_ref().is_some_and(|d| d.must_leave()));
+            let thermal_safe_for_ferals = world.snap.overheat_at_k <= 0.0
+                || world.ws.internal_k
+                    < world.snap.overheat_at_k - crate::raid::AUTO_FIGHT_OVERHEAT_MARGIN_K;
+            let feral_fight = if certified_duel.is_none()
+                && !strain_contact
+                && no_player_threat
+                && thermal_safe_for_ferals
+            {
+                world
+                    .active_feral_fight
+                    .as_ref()
+                    .filter(|f| f.fight)
+                    .and_then(|feral| {
+                        let target_ball_id = feral.target_ball_id.as_ref()?;
+                        Some((feral, target_ball_id.clone(), world.fitted_weapon_id.clone()))
+                    })
+            } else {
+                None
+            };
+            let stand_and_fight = certified_duel.is_some() || feral_fight.is_some();
             // The ship that stands and fights may go on where it is once the other has let go of it.
-            self.from_a_player |= is_attacked && !raiders_only && certified_duel.is_none();
+            self.from_a_player |= is_attacked && !raiders_only && !stand_and_fight;
             let stays_in_shade = !is_hunted && stays_in_shade(&world.chain_state, &world.snap, &options.limits);
             // From its order until it takes the ship away, a cast holds it nearly still. So the ship Leaps on for as long
             // as a player could have it in reach by then, unless the sun would hurt it meanwhile.
-            self.leaps_on = certified_duel.is_none()
+            self.leaps_on = !stand_and_fight
                 && !(steps_aside || stays_in_shade || is_hot(&world.snap, &options.limits))
                 && world.now_ms >= self.leap_backoff_until_ms
                 && world.can_cast_away()
@@ -1144,7 +1177,7 @@ impl EscapeMode {
                 self.last_escape_fly = None;
             }
             // The estimate for raiders counts on the whole Leap. The cast can charge as soon as the ship only coasts.
-            let want_cast = certified_duel.is_none()
+            let want_cast = !stand_and_fight
                 && !self.leaps_on
                 && !(raiders_only && self.is_driven)
                 && world.now_ms >= self.cast_backoff_until_ms
@@ -1278,6 +1311,62 @@ impl EscapeMode {
                             "duel hold outside weapon range ({:.0} m > {:.0} m)",
                             duel.range_m, world.fitted_weapon_range_m
                         ),
+                    });
+                }
+            } else if let Some((feral, target_ball_id, weapon_id)) = feral_fight {
+                self.last_escape_fly = None;
+                let target_dist_m = world
+                    .snap
+                    .npcs
+                    .iter()
+                    .chain(&world.snap.aggressors)
+                    .find(|s| s.ball_id == target_ball_id)
+                    .map(|s| s.distance_m);
+                let in_weapon_range = world.fitted_weapon_range_m <= 0.0
+                    || target_dist_m.is_none_or(|d| d <= world.fitted_weapon_range_m);
+                if world.ws.leaping || self.is_leaping {
+                    if world.ws.leaping && world.fitted_leap_id.is_some() {
+                        proposals.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::DeactivateLeap,
+                            reason: format!("deactivate Leap to engage ferals: {}", feral.summary),
+                        });
+                    }
+                } else if let Some(weapon_id) = weapon_id {
+                    if in_weapon_range {
+                        proposals.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::MinerOrWeapon,
+                            command: ShipCommand::EngageTarget {
+                                target_ball_id,
+                                weapon_module_id: weapon_id,
+                            },
+                            reason: feral.summary.clone(),
+                        });
+                    } else if world.snap.speed > 2.0 {
+                        proposals.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::Stop,
+                            reason: format!(
+                                "hold for closing ferals outside weapon range ({:.0} m > {:.0} m)",
+                                target_dist_m.unwrap_or(0.0),
+                                world.fitted_weapon_range_m
+                            ),
+                        });
+                    }
+                } else if world.snap.speed > 2.0 {
+                    // Guns are fitted and powering online via P0:gun; hold steady instead of fleeing.
+                    proposals.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:safety".into(),
+                        resource: ResourceSlot::HullMotion,
+                        command: ShipCommand::Stop,
+                        reason: format!("hold while guns power on: {}", feral.summary),
                     });
                 }
             } else if want_cast {
@@ -1904,16 +1993,19 @@ pub(crate) async fn execute_arbiter_command(
                 .all_players
                 .iter()
                 .chain(&world.snap.aggressors)
+                .chain(&world.snap.npcs)
                 .find(|ship| ship.ball_id == *target_ball_id);
             if let Some(ship) = snap_ship {
-                if ship.empty_hull {
-                    anyhow::bail!("target {target_ball_id} is an empty hull");
-                }
-                if let Some(id) = ship.pilot_id.filter(|id| options.overlay.is_never_attack(*id)) {
-                    anyhow::bail!("pilot {id} is on never_attack");
-                }
-                if has_never && ship.pilot_id.is_none() {
-                    anyhow::bail!("target {target_ball_id}'s pilot_id is not told while never_attack is set");
+                if !ship.npc {
+                    if ship.empty_hull {
+                        anyhow::bail!("target {target_ball_id} is an empty hull");
+                    }
+                    if let Some(id) = ship.pilot_id.filter(|id| options.overlay.is_never_attack(*id)) {
+                        anyhow::bail!("pilot {id} is on never_attack");
+                    }
+                    if has_never && ship.pilot_id.is_none() {
+                        anyhow::bail!("target {target_ball_id}'s pilot_id is not told while never_attack is set");
+                    }
                 }
             } else if has_never {
                 anyhow::bail!("target {target_ball_id} is not in list_ships while never_attack is set");
@@ -3047,6 +3139,8 @@ pub(crate) mod tests {
             craft_held_reason: None,
             ship_is_busy: false,
             active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
         };
         let opts = RunOptions::default();
 
@@ -3126,6 +3220,8 @@ pub(crate) mod tests {
             craft_held_reason: None,
             ship_is_busy: false,
             active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
         }
     }
 
@@ -3544,6 +3640,8 @@ pub(crate) mod tests {
             craft_held_reason: None,
             ship_is_busy: false,
             active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
         };
         let mut escape = EscapeMode::default();
         match escape.tick(&world_cast, 298.0, &RunOptions::default()) {
@@ -3645,6 +3743,8 @@ pub(crate) mod tests {
             craft_held_reason: None,
             ship_is_busy: false,
             active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
         };
         assert!(should_use_leap(&world, 98_000.0), "98 km dropped Leap in sunlight must resume at 175 MJ");
         assert!(should_use_leap(&world, 500_000.0), "500 km multi-tank leg in sunlight must resume at 68% cap");
@@ -3803,6 +3903,8 @@ pub(crate) mod tests {
             craft_held_reason: None,
             ship_is_busy: false,
             active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
         };
 
         let opts = RunOptions::default();
@@ -4048,6 +4150,8 @@ pub(crate) mod tests {
             craft_held_reason: None,
             ship_is_busy: false,
             active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
         };
         let opts = RunOptions::default();
         let mut esc = EscapeMode::default();

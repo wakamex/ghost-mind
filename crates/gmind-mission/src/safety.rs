@@ -280,6 +280,9 @@ pub(crate) fn fire_back_refusal(ships: &[Value], target: &str, never_attack: Opt
     let Some(ship) = ships.iter().find(|ship| parse_id_string(&ship["ball_id"]).as_deref() == Some(target)) else {
         return has_never.then(|| format!("target {target} is not in list_ships while never_attack is set"));
     };
+    if ship["npc"] == true {
+        return None;
+    }
     if is_empty_hull(ship) {
         return Some(format!("target {target} is an empty hull"));
     }
