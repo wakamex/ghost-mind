@@ -784,6 +784,19 @@ enum CommsCommand {
         json: bool,
     },
 
+    /// Publish a public Nostr profile (NIP-01 kind 0) with only your name to your configured relays.
+    Profile {
+        /// Public name to publish in kind 0 metadata (no other fields are included).
+        #[arg(long)]
+        name: String,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Send a plain UTF-8 NIP-17/44/59 message to somebody you know or to all of them (`--tribe`).
     ///
     /// It goes to your relays and to those on each recipient's published relay list, where they look for messages.

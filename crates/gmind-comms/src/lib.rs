@@ -88,6 +88,15 @@ pub struct InitReport {
     pub roster_peer_snippet: String,
 }
 
+/// Output returned by `publish_profile`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileReport {
+    pub event_id: String,
+    pub npub: String,
+    pub name: String,
+    pub delivery: Delivery,
+}
+
 /// Output returned by `send_message`.
 #[derive(Debug, Clone, Serialize)]
 pub struct SendReport {
@@ -336,6 +345,74 @@ pub async fn update_relays(
         published = true;
     }
     Ok((cfg.relays, published))
+}
+
+/// Validates and trims a public Nostr profile name.
+fn clean_profile_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("profile name cannot be empty");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("profile name cannot contain control characters");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Builds and signs a NIP-01 kind 0 metadata event containing only `{"name": ...}` and no other fields or tags.
+pub fn build_profile_event(keys: &Keys, name: &str, created_at: Timestamp) -> Result<Event> {
+    let clean = clean_profile_name(name)?;
+    let content = serde_json::json!({ "name": clean }).to_string();
+    EventBuilder::new(Kind::Metadata, content)
+        .custom_created_at(created_at)
+        .finalize(keys)
+        .context("signing kind 0 profile event")
+}
+
+/// Publishes a NIP-01 kind 0 profile containing only `name` to all relays configured in `config_path`.
+/// Does not modify `comms.toml`. Fails when no relays are configured or none of them accepts the event.
+pub async fn publish_profile(config_path: &Path, name: &str) -> Result<ProfileReport> {
+    let clean = clean_profile_name(name)?;
+    let cfg = CommsConfig::load(config_path)?;
+    if cfg.relays.is_empty() {
+        bail!("cannot publish kind 0 profile: comms.toml has no relays configured");
+    }
+    let keys = load_nostr_keys(&cfg.key_path)?;
+    publish_profile_to_relays(&keys, &cfg.relays, &clean).await
+}
+
+/// Publishes a NIP-01 kind 0 profile containing only `name` for `keys` to `relays`.
+/// Fails when none of `relays` accepts the event.
+pub async fn publish_profile_to_relays(keys: &Keys, relays: &[String], name: &str) -> Result<ProfileReport> {
+    let clean = clean_profile_name(name)?;
+    let listed = parse_relays(relays)?;
+    if listed.is_empty() {
+        bail!("cannot publish kind 0 profile: no relays configured");
+    }
+    let reached = Relays::reach(keys, &listed).await?;
+
+    // Kind 0 is replaceable: advance created_at past any existing profile signed by this key so relays replace it.
+    let wanted = Filter::new().kind(Kind::Metadata).authors([keys.public_key()]);
+    let (found, _) = reached.all(wanted, 1).await;
+    let last = found
+        .iter()
+        .filter(|event| event.kind == Kind::Metadata && event.pubkey == keys.public_key())
+        .max_by_key(|event| event.created_at);
+    let now = Timestamp::now();
+    let time = last.map_or(now, |last| now.max(last.created_at + 1));
+
+    let event = build_profile_event(keys, &clean, time)?;
+    let delivery = reached.publish("your profile", &event, listed.iter()).await?;
+    reached.client.disconnect().await;
+    if delivery.taken_by.is_empty() {
+        bail!("none of your relays took {delivery}");
+    }
+    Ok(ProfileReport {
+        event_id: event.id.to_hex(),
+        npub: keys.public_key().to_bech32()?,
+        name: clean,
+        delivery,
+    })
 }
 
 /// Publishes a NIP-17 kind 10050 DM inbox relay list (`["relay", url]` tags) to `relays`, and to the `former` ones,
@@ -2288,5 +2365,106 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(second.synced_new, 0);
         assert_eq!(second.returned, 0);
+    }
+
+    #[test]
+    fn profile_event_has_only_name_field_and_rejects_invalid_names() {
+        let keys = Keys::generate();
+        let ev = build_profile_event(&keys, "  alice  ", Timestamp::from(1_700_000_000)).unwrap();
+        assert_eq!(ev.kind, Kind::Metadata);
+        assert_eq!(ev.pubkey, keys.public_key());
+        assert!(ev.tags.is_empty(), "kind 0 profile should have no tags");
+        ev.verify().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&ev.content).unwrap();
+        let obj = parsed.as_object().expect("JSON object");
+        assert_eq!(obj.len(), 1, "only name field allowed: {parsed}");
+        assert_eq!(obj.get("name").and_then(|v| v.as_str()), Some("alice"));
+
+        assert!(build_profile_event(&keys, "", Timestamp::from(1)).is_err());
+        assert!(build_profile_event(&keys, "   ", Timestamp::from(1)).is_err());
+        assert!(build_profile_event(&keys, "alice\nbob", Timestamp::from(1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn publish_profile_replaces_kind_0_and_reports_relay_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_relay, up) = relay(LocalRelayBuilder::default).await;
+        let down = nowhere();
+
+        let cfg_path = dir.path().join("comms.toml");
+        let init = init_comms(
+            &cfg_path,
+            Some("local-alias".into()),
+            vec![up.clone(), down.clone()],
+            PeerKind::Agent,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let before_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+
+        let first = publish_profile(&cfg_path, "alice").await.unwrap();
+        assert_eq!(first.name, "alice");
+        assert_eq!(first.npub, init.npub);
+        assert_eq!(first.delivery.taken_by.len(), 1);
+        assert!(first.delivery.taken_by.contains(&RelayUrl::parse(&up).unwrap()));
+        assert_eq!(first.delivery.failed.len(), 1);
+        assert!(first.delivery.failed.contains_key(&RelayUrl::parse(&down).unwrap()));
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            before_cfg,
+            "publish_profile must not modify comms.toml"
+        );
+
+        let keys = load_nostr_keys(&init.key_path).unwrap();
+        let read_back = || async {
+            let reached = Relays::reach(&keys, &[RelayUrl::parse(&up).unwrap()]).await.unwrap();
+            let wanted = Filter::new().kind(Kind::Metadata).authors([keys.public_key()]);
+            let (found, _) = reached.all(wanted, 1).await;
+            reached.client.disconnect().await;
+            found
+        };
+        let stored1 = read_back().await;
+        assert_eq!(stored1.len(), 1);
+        assert_eq!(stored1[0].kind, Kind::Metadata);
+        assert!(stored1[0].tags.is_empty());
+        assert_eq!(stored1[0].content, r#"{"name":"alice"}"#);
+
+        // Second publish in the same second advances created_at and replaces the stored kind 0 event.
+        let second = publish_profile(&cfg_path, "alice-2").await.unwrap();
+        assert_ne!(second.event_id, first.event_id);
+        let stored2 = read_back().await;
+        assert_eq!(stored2.len(), 1);
+        assert_eq!(stored2[0].content, r#"{"name":"alice-2"}"#);
+        assert!(stored2[0].created_at > stored1[0].created_at);
+
+        // Fails when the only configured relay refuses the kind 0 event.
+        #[derive(Debug)]
+        struct RefusesKind(Kind);
+        impl WritePolicy for RefusesKind {
+            fn admit_event<'a>(
+                &'a self,
+                event: &'a Event,
+                _: &'a SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+                let refused = event.kind == self.0;
+                Box::pin(async move {
+                    if refused {
+                        WritePolicyResult::reject(MachineReadablePrefix::Blocked, "kind rejected")
+                    } else {
+                        WritePolicyResult::Accept
+                    }
+                })
+            }
+        }
+        let (_strict, strict) = relay(|| LocalRelayBuilder::default().write_policy(RefusesKind(Kind::Metadata))).await;
+        let err = publish_profile_to_relays(&keys, &[strict], "alice-3").await.unwrap_err().to_string();
+        assert!(err.contains("none of your relays took your profile"), "{err}");
+        assert!(err.contains("kind rejected"), "{err}");
+
+        // Fails when no relays are configured.
+        let err = publish_profile_to_relays(&keys, &[], "alice-3").await.unwrap_err().to_string();
+        assert!(err.contains("no relays configured"), "{err}");
     }
 }

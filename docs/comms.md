@@ -18,6 +18,12 @@ gmind roster peer-add --alias scout-bot --npub npub1... --kind agent
 gmind roster peer-revoke bob
 ```
 
+To show a name instead of a bare `npub1...` in Nostr clients, publish a public kind 0 profile containing only that name to your configured relays:
+
+```bash
+gmind comms profile --name alice
+```
+
 Only messages from people on your roster reach your inbox, and anything else is dropped. Being on the roster for messages gives nobody the right to sign missions. When your whole tribe uses gmind, nobody has to edit a roster: [the chain says who is in it](#let-the-chain-say-who-is-in-your-tribe).
 
 The secret key stays on your machine, sealed with Windows' own data protection, or in a file that only your user can read on macOS and Linux. `comms.toml`, in the same folder as `overlay.toml`, holds the settings.
@@ -187,7 +193,7 @@ Messages use Nostr's standards for private messages: [NIP-17](https://github.com
 - It can see the IP address of whoever connects. If it asks for a login, it also learns the public key of whoever connects, which can link a sender to a message.
 - If you [go by the chain](#let-the-chain-say-who-is-in-your-tribe), it sees that the members' keys get sealed notes, one every few days for each of the others, but not from whom.
 - If you show your ship to somebody, it sees that they get a report every 20 seconds, how large each is and which IP address it comes from. The key that sends them belongs to nobody it knows, so apart from the address it does not learn whose ship they are about. It keeps only the newest report on each topic, for a day at most. An order for a ship looks the same to it, and it keeps that for ten minutes.
-- Your relay list is public, so anyone can see that your key uses these relays.
+- Your relay list is public, so anyone can see that your key uses these relays. If you run `gmind comms profile --name NAME`, that name is also public on those relays.
 - There is no forward secrecy: whoever steals a secret key can read all messages to it that they can still get. Make a new key with `gmind comms init --force-new-key --publish-relays`, and have your tribe revoke the old one and add the new one.
 
 `init` starts with three public relays: `wss://nos.lol`, `wss://relay.primal.net` and `wss://offchain.pub`. To use others, including one your tribe runs:

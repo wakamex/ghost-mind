@@ -1101,6 +1101,24 @@ fn comms_and_roster_peer_cli_work_offline() {
         .unwrap();
     assert!(revoke_out.status.success());
 
+    let profile_help = Command::new(gmind_bin())
+        .args(["comms", "profile", "--help"])
+        .output()
+        .unwrap();
+    assert!(profile_help.status.success());
+    let profile_empty = Command::new(gmind_bin())
+        .args(["comms", "profile", "--config"])
+        .arg(&cfg_path)
+        .args(["--name", "   "])
+        .output()
+        .unwrap();
+    assert!(!profile_empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&profile_empty.stderr).contains("profile name cannot be empty"),
+        "{}",
+        String::from_utf8_lossy(&profile_empty.stderr)
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -199,6 +199,24 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             }
             Ok(())
         }
+        CommsCommand::Profile {
+            config,
+            name,
+            json: as_json,
+        } => {
+            let cfg_path = match config {
+                Some(p) => p,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let rep = gmind_comms::publish_profile(&cfg_path, &name).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!("Published kind 0 profile \"{}\" for {} (event {}).", rep.name, rep.npub, rep.event_id);
+            println!("  {}", rep.delivery);
+            Ok(())
+        }
         CommsCommand::Send {
             config,
             roster,
