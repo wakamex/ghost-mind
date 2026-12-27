@@ -14,6 +14,7 @@ pub mod creche;
 #[cfg(test)]
 pub(crate) mod creche_game;
 pub mod dock;
+pub(crate) mod duo_cast;
 pub(crate) mod escape;
 pub(crate) mod fit;
 pub(crate) mod flight;

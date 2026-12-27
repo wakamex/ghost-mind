@@ -68,6 +68,7 @@ fn takes_the_ship_away(step: &Step) -> bool {
             | Step::Route { .. }
             | Step::Cast { .. }
             | Step::LaidCast { .. }
+            | Step::DuoCast { .. }
             | Step::StaticCast { .. }
             | Step::Jump { .. }
             | Step::GoHome { .. }
@@ -379,6 +380,62 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
                 if let Some(p) = point {
                     check_vec3(p, idx, "point", &mut diagnostics);
+                }
+            }
+            Step::DuoCast { partner, target_id, point, gate_to, gap_m, wait_s, .. } => {
+                if partner.trim().is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "duo_cast_partner".into(),
+                        message: "duo_cast step requires a non-empty partner name".into(),
+                    });
+                }
+                if target_id.is_none() && point.is_none() && gate_to.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "cast_missing_destination".into(),
+                        message: "duo_cast step requires target_id, point, or gate_to".into(),
+                    });
+                }
+                if target_id.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: strict_sev,
+                        step: Some(idx),
+                        code: "non_portable_id".into(),
+                        message: "duo_cast uses a hardcoded target_id; prefer gate_to or point when sharing missions".into(),
+                    });
+                }
+                if let Some(p) = point {
+                    check_vec3(p, idx, "point", &mut diagnostics);
+                }
+                if let Some(gap) = gap_m {
+                    check_positive(*gap, idx, "gap_m", &mut diagnostics);
+                    if *gap > crate::exec::duo_cast::MAX_CARRY_GAP_M {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "duo_cast_gap".into(),
+                            message: format!(
+                                "duo_cast gap_m ({gap}) exceeds max carry range ({} m)",
+                                crate::exec::duo_cast::MAX_CARRY_GAP_M
+                            ),
+                        });
+                    }
+                }
+                if let Some(w) = wait_s
+                    && *w < crate::exec::duo_cast::MIN_WAIT_S
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "duo_cast_wait".into(),
+                        message: format!(
+                            "duo_cast wait_s ({w}) must be at least {} s",
+                            crate::exec::duo_cast::MIN_WAIT_S
+                        ),
+                    });
                 }
             }
             Step::Cast {

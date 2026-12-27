@@ -1075,6 +1075,56 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             }
             Ok(Step::LaidCast { system, point, size_ls, along })
         }
+        "duo_cast" => {
+            let mut role = None;
+            let mut partner = None;
+            let mut gate_to = None;
+            let mut point = None;
+            let mut refuel = None;
+            let mut gap_m = None;
+            let mut wait_s = None;
+            let mut i = 1;
+            while i < tokens.len() {
+                let tok = tokens[i].as_str();
+                let value = |key: &str| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix(['=', ':']));
+                if tok.eq_ignore_ascii_case("carry") {
+                    role = Some(crate::step::DuoCastRole::Carry);
+                } else if tok.eq_ignore_ascii_case("ride") {
+                    role = Some(crate::step::DuoCastRole::Ride);
+                } else if let Some(v) = value("role") {
+                    role = Some(match v.to_ascii_lowercase().as_str() {
+                        "carry" => crate::step::DuoCastRole::Carry,
+                        "ride" => crate::step::DuoCastRole::Ride,
+                        _ => bail!("invalid duo_cast role \"{v}\" (expected carry or ride)"),
+                    });
+                } else if let Some(v) = value("partner") {
+                    partner = Some(v.to_owned());
+                } else if tok == "gate_to" {
+                    let g = tokens.get(i + 1).context("duo_cast gate_to requires a system name")?;
+                    gate_to = Some(g.clone());
+                    i += 1;
+                } else if let Some(v) = value("gate_to") {
+                    gate_to = Some(v.to_owned());
+                } else if tok == "point" {
+                    point = Some(parse_plain_point(&tokens[i + 1..])?);
+                    i += 3;
+                } else if tok == "refuel" {
+                    refuel = Some(true);
+                } else if let Some(v) = value("refuel") {
+                    refuel = Some(v.parse().context("invalid refuel boolean")?);
+                } else if let Some(v) = value("gap_m") {
+                    gap_m = Some(v.parse().context("invalid gap_m")?);
+                } else if let Some(v) = value("wait_s") {
+                    wait_s = Some(v.parse().context("invalid wait_s")?);
+                } else {
+                    bail!("unknown duo_cast token \"{tok}\"");
+                }
+                i += 1;
+            }
+            let role = role.context("duo_cast requires role=carry or role=ride")?;
+            let partner = partner.context("duo_cast requires partner=\"...\"")?;
+            Ok(Step::DuoCast { role, partner, gate_to, point, target_id: None, refuel, gap_m, wait_s })
+        }
         "jump" => {
             let mut gate_to = None;
             let mut target = None;
@@ -2048,6 +2098,32 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
+        Step::DuoCast { role, partner, gate_to, point, target_id, refuel, gap_m, wait_s } => {
+            if target_id.is_some() {
+                bail!("cannot format hardcoded duo_cast target_id into portable plain text");
+            }
+            let role_s = match role {
+                crate::step::DuoCastRole::Carry => "carry",
+                crate::step::DuoCastRole::Ride => "ride",
+            };
+            let mut s = format!("duo_cast role={role_s} partner=\"{partner}\"");
+            if let Some(g) = gate_to {
+                s.push_str(&format!(" gate_to=\"{g}\""));
+            }
+            if let Some(p) = point {
+                s.push_str(&format!(" point {} {} {}", p[0], p[1], p[2]));
+            }
+            if *refuel == Some(true) {
+                s.push_str(" refuel");
+            }
+            if let Some(g) = gap_m {
+                s.push_str(&format!(" gap_m={g}"));
+            }
+            if let Some(w) = wait_s {
+                s.push_str(&format!(" wait_s={w}"));
+            }
+            Ok(s)
+        }
         Step::StaticCast { target } => Ok(format!("static_cast {}", format_plain_target(target)?)),
         Step::ScoutSystem {
             expect_system,
@@ -2624,6 +2700,21 @@ pub(crate) fn describe_step(step: &Step) -> String {
             Some(ty) => format!("Loot nearby \"{ty}\" containers"),
             None => "Loot nearby containers".into(),
         },
+        Step::DuoCast { role, partner, gate_to, point, target_id, .. } => {
+            let dest = if let Some(g) = gate_to {
+                format!("Stargate for \"{g}\"")
+            } else if let Some(p) = point {
+                format!("[{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2])
+            } else if let Some(id) = target_id {
+                format!("target_id {id}")
+            } else {
+                "destination".to_owned()
+            };
+            match role {
+                crate::step::DuoCastRole::Carry => format!("Close up with \"{partner}\", verify carry weight, and cast together to {dest}"),
+                crate::step::DuoCastRole::Ride => format!("Verify shield is down, close up with \"{partner}\", ride cast to {dest}, or cast after if left behind"),
+            }
+        }
         Step::Cast {
             gate_to: Some(g),
             refuel,

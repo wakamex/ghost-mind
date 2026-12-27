@@ -152,6 +152,18 @@ pub struct HuntRoster {
     pub never_attack: Option<Vec<u64>>,
 }
 
+/// Role of this ship in a coordinated two-ship cast (`duo_cast`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DuoCastRole {
+    /// Closes up to carry range, verifies carry weight in `cast_plot`, casts to carry the
+    /// partner, and waits at the destination if the partner was left behind.
+    Carry,
+    /// Lowers Displacement Shield, closes up into the carrier's carry range, rides along when
+    /// carried, logs post-carry cooldown telemetry, and casts after at once if left behind.
+    Ride,
+}
+
 /// The other ship of a spar, a drill against one manned ship whose pilot agrees to each slug in messages signed by the keys
 /// of gmind comms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -347,6 +359,30 @@ pub enum Step {
         size_ls: Option<f64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         along: Vec<String>,
+    },
+    /// Coordinated two-ship cast: close up within carry range, ensure shield down on the
+    /// passenger and carry weight in the carrier's cast plot, carry the partner, verify both
+    /// arrived, and cast after at once if left behind.
+    DuoCast {
+        role: DuoCastRole,
+        /// Ship name or pilot name of the partner ship.
+        partner: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refuel: Option<bool>,
+        /// Target separation (m) when closing up into carry range (default 35 m, max 150 m).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        gap_m: Option<f64>,
+        /// Seconds to wait for rendezvous / carry before falling back or failing (default 180 s).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 10))]
+        wait_s: Option<u64>,
     },
     StaticCast { target: Target },
     Jump {
@@ -813,6 +849,9 @@ impl Step {
             Step::Cast { .. } => StepSpec { goes_far: true, ..base("cast", OBS_NAV_SHIP, CastSlot) },
             Step::LaidCast { .. } => {
                 StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("laid_cast", OBS_NAV_SHIP, CastSlot) }
+            }
+            Step::DuoCast { .. } => {
+                StepSpec { goes_far: true, ..base("duo_cast", OBS_NAV_SHIP, CastSlot) }
             }
             Step::StaticCast { .. } => {
                 StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("static_cast", OBS_NAV_SHIP, CastSlot) }
@@ -1327,6 +1366,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Lay 3 Cast Torches from the hold round the ship and cast to another system or a point",
     },
     StepDoc {
+        kind: "duo_cast",
+        executable: true,
+        fields: "role (carry or ride), partner, gate_to | point | target_id, refuel?, gap_m?, wait_s?",
+        summary: "Close up into carry range with a partner, verify shield is down and carry weight is in plot, carry to the destination, and cast after if left behind",
+    },
+    StepDoc {
         kind: "static_cast",
         executable: true,
         fields: "target",
@@ -1663,9 +1708,12 @@ mod tests {
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
                 {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
                 {"do": "kite_drill", "unarmed": true, "ship": "Bench"},
+                {"do": "duo_cast", "role": "carry", "partner": "Wing", "point": [1.0, 2.0, 3.0]},
+                {"do": "duo_cast", "role": "ride", "partner": "Lead", "point": [1.0, 2.0, 3.0]},
             ])),
             (&[Right::LeaveSystem], json!([
-                {"do": "laid_cast", "system": "SYS-B"}, {"do": "static_cast", "target": {"type": "Torch"}},
+                {"do": "laid_cast", "system": "SYS-B"},
+                {"do": "static_cast", "target": {"type": "Torch"}},
                 {"do": "jump", "gate_to": "SYS-B"}, {"do": "go_home"},
             ])),
             (&[Right::OtherShips], json!([
@@ -1683,7 +1731,10 @@ mod tests {
             (&[Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar}])),
             (&[Right::Jettison, Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar, "loot_kills": true}])),
             (&[Right::Spar], json!([{"do": "weave", "spar": spar}])),
-            (&[Right::Shield], json!([{"do": "shield", "up": true}, {"do": "shield", "up": false}])),
+            (&[Right::Shield], json!([
+                {"do": "shield", "up": true},
+                {"do": "shield", "up": false},
+            ])),
         ] {
             for step in parse_mission_values(steps.as_array().unwrap()).unwrap() {
                 assert_eq!(Right::needed_by(std::slice::from_ref(&step)), needed, "{}", step.step.kind());
@@ -1776,6 +1827,7 @@ mod tests {
             {"do": "finish_orders"},
             {"do": "cast", "point": [1.0, 2.0, 3.0]},
             {"do": "laid_cast", "system": "SYS-B"},
+            {"do": "duo_cast", "role": "carry", "partner": "Wing", "point": [1.0, 2.0, 3.0]},
             {"do": "static_cast", "target": {"type": "Static Caster"}},
             {"do": "jump", "gate_to": "SYS-B"},
             {"do": "scout_system"},

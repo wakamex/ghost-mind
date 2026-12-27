@@ -430,8 +430,10 @@ pub(crate) fn distance_m(ship: &Value) -> f64 {
 }
 
 /// Whether `name` is that of the ship or of its pilot.
-fn is_called(ship: &Value, name: &str) -> bool {
-    ["name", "pilot_name"].iter().any(|key| ship[key].as_str().is_some_and(|told| told.eq_ignore_ascii_case(name)))
+pub(crate) fn is_called(ship: &Value, name: &str) -> bool {
+    ["name", "ship_name", "pilot_name"]
+        .iter()
+        .any(|key| ship[key].as_str().is_some_and(|told| told.eq_ignore_ascii_case(name)))
 }
 
 /// The first of these ships that is not named in `along`.

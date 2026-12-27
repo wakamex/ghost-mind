@@ -723,6 +723,20 @@ async fn execute_step_inner(
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             on_heap(|| execute_laid_cast(client, system.as_deref(), *point, *size_ls, along, &mut ctx)).await?
         }
+        Step::DuoCast { role, partner, gate_to, point, target_id, refuel, gap_m, wait_s } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            let params = crate::exec::duo_cast::DuoCastParams {
+                role: *role,
+                partner,
+                gate_to: gate_to.as_deref(),
+                point: *point,
+                target_id: *target_id,
+                refuel: *refuel == Some(true),
+                gap_m: *gap_m,
+                wait_s: *wait_s,
+            };
+            on_heap(|| crate::exec::duo_cast::execute_duo_cast(client, &params, &mut ctx)).await?
+        }
         Step::Jump { gate_to, target } => {
             on_heap(|| execute_jump(
                 client,

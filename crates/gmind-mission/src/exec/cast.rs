@@ -98,7 +98,9 @@ pub(crate) const CAST_UNREACHABLE: &str = "cast destination unreachable";
 const WOULD_CARRY: &str = "the cast would take along";
 
 /// Error of a cast that would leave somebody behind who is to come along.
-const STAYS_BEHIND: &str = "too far away to come along";
+pub(crate) const STAYS_BEHIND: &str = "too far away to come along";
+/// Part of the refusal when a partner in `along` is outside `BESIDE_M` before plotting.
+pub(crate) const NOT_WITHIN_CARRY: &str = "is not within 500 m to come along";
 
 /// Within this time after a plot the game has weighed anew who comes along. It took 1 to 3.2 s.
 const WEIGHED_WITHIN: Duration = Duration::from_secs(6);
@@ -759,7 +761,7 @@ async fn wrong_company(
     }
     beside.retain(|ship| ship["npc"] != true && distance_m(ship) < BESIDE_M);
     if let Some(name) = missing(&beside, along) {
-        return Ok(Some(format!("{name} is not within {BESIDE_M:.0} m to come along")));
+        return Ok(Some(format!("{name} {NOT_WITHIN_CARRY}")));
     }
     if beside.is_empty() || quote.is_null() {
         return Ok(None);
@@ -906,7 +908,7 @@ fn awaited(status: &CastStatus) -> String {
 }
 
 /// Why no cast goes from behind a shield.
-const SHIELDED: &str = "held_still (a Displacement Shield holds the ship, and a `shield down` step lowers it)";
+pub(crate) const SHIELDED: &str = "held_still (a Displacement Shield holds the ship, and a `shield down` step lowers it)";
 
 /// Plots a cast and waits for alignment (`plot.aligned == true`) while beating `LeaseHeartbeat`,
 /// re-plotting once on turn stall, failing fast on `held_still` (Mass Displacement Shield), and

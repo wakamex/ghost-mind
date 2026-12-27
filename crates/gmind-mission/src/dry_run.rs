@@ -254,6 +254,25 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::LaidCast { system, point, size_ls, along } => {
             json!({"action": "laid_cast", "system": system, "point": point, "size_ls": size_ls, "along": along})
         }
+        Step::DuoCast { role, partner, gate_to, point, target_id, refuel, gap_m, wait_s } => {
+            let dest = if let Some(g) = gate_to {
+                let gate = resolve_stargate(client, g).await?;
+                json!({"gate_to": g, "target_id": gate.target_id, "distance_m": gate.distance_m})
+            } else if let Some(p) = point {
+                json!({"point": p})
+            } else {
+                json!({"target_id": target_id})
+            };
+            json!({
+                "action": "duo_cast",
+                "role": role,
+                "partner": partner,
+                "destination": dest,
+                "refuel": refuel,
+                "gap_m": gap_m.unwrap_or(crate::exec::duo_cast::DEFAULT_CARRY_GAP_M),
+                "wait_s": wait_s.unwrap_or(crate::exec::duo_cast::DEFAULT_WAIT_S),
+            })
+        }
         Step::Jump { gate_to, target } => {
             let gate = Gate::find(client, gate_to.as_deref(), target.as_ref()).await?;
             let dest = json!({"gate_to": gate_to, "ball_id": gate.ball_id, "distance_m": gate.distance_m});

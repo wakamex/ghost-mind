@@ -450,6 +450,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         Step::Shield { .. } => claims.push(ResourceClaim::Hull),
         Step::Cast { .. }
         | Step::LaidCast { .. }
+        | Step::DuoCast { .. }
         | Step::StaticCast { .. }
         | Step::Harvest { .. }
         | Step::ScanAround { .. } => {
