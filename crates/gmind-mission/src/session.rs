@@ -2225,16 +2225,26 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// every gun off while the ship rests.
     async fn watch_gun(&mut self, tick: &mut Tick) {
         // The weapon to fight with shows only in a look at the modules from after the switch, which takes the game a
-        // moment. The switch may also have come during a step.
-        let switched = self.options.gun_power.switched();
-        if switched != self.ship.gun_switched {
-            self.ship.gun_switched = switched;
-            self.forget_modules();
-        } else if switched.is_some_and(|(at, on)| on && at.elapsed() < GUN_SHOWS) && self.ship.fitted.weapon_id.is_none() {
-            self.polls.invalidate_modules();
+        // moment. The switch may also have come during a step. During a Leap under `when_attacked = "leave"`, defer
+        // the refresh until the Leap finishes so extra module polls cannot crowd the Leap's wire budget.
+        let needs_weapon_during_leap =
+            self.active_when_attacked(tick.world.snap.solar_system_id) != WhenAttacked::Leave;
+        if !self.signals.needs_answers() || needs_weapon_during_leap {
+            let switched = self.options.gun_power.switched();
+            if switched != self.ship.gun_switched {
+                self.ship.gun_switched = switched;
+                self.forget_modules();
+            } else if switched.is_some_and(|(at, on)| on && at.elapsed() < GUN_SHOWS)
+                && self.ship.fitted.weapon_id.is_none()
+            {
+                self.polls.invalidate_modules();
+            }
         }
         // A Leap has to be let go of on time, and a docked ship fights nobody.
         if self.signals.needs_answers() || tick.world.ws.docked {
+            return;
+        }
+        if self.polls.cached_modules().is_some_and(|modules| ghost_world::wire::weapons(modules).is_empty()) {
             return;
         }
         let snap = &tick.world.snap;

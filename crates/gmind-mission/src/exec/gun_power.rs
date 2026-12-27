@@ -462,6 +462,7 @@ pub(crate) async fn arm_drill_weapons(
     }
     if !switched.is_empty() {
         options.gun_power.note(&switched, true);
+        options.gun_power.state().checked = Some((Instant::now(), true));
         options.log_decision(
             "gun_power",
             json!({"online": true, "reason": why, "guns": switched.len(), "module_ids": switched}),
