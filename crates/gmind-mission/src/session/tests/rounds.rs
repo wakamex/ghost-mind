@@ -1700,3 +1700,162 @@ async fn a_step_that_comes_farther_between_its_failures_is_not_given_up() {
     assert_eq!((count("goal_failed"), count("mission_done"), game.aboard), (0, 1, 36.0));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_wreck_round_with_drop_leaves_behind_looted_and_refined_spare_goods() {
+    let (mut game, mut round) = round_with_debris(0);
+    game.refiner.as_mut().unwrap().debris = 20;
+    round[0]["drop"] = json!(["Feldspar", "Carbon", "Silica"]);
+    game.mock.set_default(
+        "list_cargo",
+        json!({
+            "containers": [{"container_id": 1, "capacity": 500.0, "free": 300.0, "dedicated": false}],
+            "items": [
+                {"item_id": 101, "container_id": 1, "type_name": "Feldspar", "quantity": 500.0, "volume": 5.0},
+                {"item_id": 102, "container_id": 1, "type_name": "Carbon", "quantity": 3_000.0, "volume": 10.0},
+                {"item_id": 103, "container_id": 1, "type_name": "Silica", "quantity": 830.0, "volume": 4.0},
+                {"item_id": 104, "container_id": 1, "type_name": "Nickel-iron", "quantity": 5_000.0, "volume": 5.0},
+                {"item_id": 105, "container_id": 1, "type_name": "Feral Data", "quantity": 6.0, "volume": 0.6}
+            ]
+        }),
+    );
+    game.mock.set_default("jettison", json!({"issued": true}));
+    let (_, log) = watch_game(&mut game, "wreck_drop", 120, Some(&round.to_string())).await;
+    let drops = named(&log, "dropped_goods");
+    assert!(!drops.is_empty(), "expected dropped_goods decisions, log={log:?}");
+    assert!(!game.cans.is_empty(), "expected jettisoned can in space");
+    for drop in &drops {
+        assert_eq!(
+            drop["goods"],
+            json!(["Carbon", "Feldspar", "Silica"]),
+            "only Feldspar/Carbon/Silica may be dropped, never Nickel-iron or Feral Data: {drop}"
+        );
+        assert_eq!(drop["stacks"], json!(3), "expected exactly the 3 spare stacks dropped: {drop}");
+    }
+    // P1:refine ran and collected Debris, and P1:drop was dispatched for refined outputs too.
+    assert!(game.refiner.as_ref().unwrap().made >= 2, "expected Debris refining to complete");
+    assert!(
+        named(&log, "arbiter").iter().any(|order| order["goal_id"] == "P1:drop"),
+        "expected P1:drop after P1:refine collection"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_salvage_refine_waits_with_only_waits_for_running_job_to_collect_before_drop() {
+    let (mut game, _) = game_at_rest();
+    // Pre-existing running Debris refine job finishing at t = 4 s.
+    game.refiner = Some(Refiner { job: Some((2, 4.0)), ..Refiner::default() });
+    game.mock.set_default(
+        "list_cargo",
+        json!({
+            "containers": [{"container_id": 1, "capacity": 500.0, "free": 300.0, "dedicated": false}],
+            "items": [
+                {"item_id": 201, "container_id": 1, "type_name": "Silica", "quantity": 830.0, "volume": 4.0}
+            ]
+        }),
+    );
+    game.mock.set_default("jettison", json!({"issued": true}));
+    let round = json!([{"do": "wreck_round", "lookouts": [], "refuel": false, "drop": ["Silica"]}]).to_string();
+    let (_, log) = watch_game(&mut game, "settle_salvage_refine", 40, Some(&round)).await;
+    assert_eq!(game.refiner.as_ref().unwrap().made, 2, "MachineWork should collect the running job under OnlyWaits");
+    let done = told(&log, "mission_done");
+    let [(_, done_s)] = done[..] else { panic!("expected mission_done, log={log:?}") };
+    assert!(done_s < 12.0, "settle_salvage_refine should return promptly after collection, done at {done_s:.1} s");
+    assert!(!named(&log, "dropped_goods").is_empty(), "expected Silica dropped right after collection");
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1_drop_backs_off_on_refusal_and_does_not_hold_shield_at_rest_down() {
+    let silica_cargo = json!({
+        "containers": [{"container_id": 1, "capacity": 500.0, "free": 300.0, "dedicated": false}],
+        "items": [
+            {"item_id": 301, "container_id": 1, "type_name": "Silica", "quantity": 830.0, "volume": 4.0}
+        ]
+    });
+
+    // 1. Without shield_at_rest: refused P1:drop backs off exponentially instead of retrying every other tick.
+    let dir = temp_dir("p1_drop_backoff");
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "drop = [\"Silica\"]\n").unwrap();
+    let (mut game, _) = game_at_rest();
+    // Ready salvage job collected by MachineWork during settle_salvage_refine, populating drop_after_refine.
+    game.refiner = Some(Refiner { job: Some((1, 1.0)), ..Refiner::default() });
+    game.mock.set_default("list_cargo", silica_cargo.clone());
+    game.refuses = &["jettison"];
+    game.later = vec![(110.0, |g| g.refuses = &[])];
+    let round = json!([{"do": "wreck_round", "lookouts": [], "refuel": false, "drop": ["Silica"]}]).to_string();
+    put_on_stack(&dir, &round);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 160, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let drop_orders: Vec<f64> = told(&log, "arbiter")
+        .into_iter()
+        .filter(|(id, _)| id == "P1:drop")
+        .map(|(_, at)| at)
+        .collect();
+    let (refused, accepted): (Vec<f64>, Vec<f64>) = drop_orders.into_iter().partition(|&at| at < 110.0);
+    assert!(
+        (4..=10).contains(&refused.len()),
+        "expected exponential refusal backoff (4..=10 attempts before 110 s), got {} attempts: {refused:?}",
+        refused.len()
+    );
+    assert!(!accepted.is_empty(), "expected P1:drop to succeed once jettison refusal cleared");
+
+    // 2. With shield_at_rest = true: refused P1:drop does not hold the Displacement Shield down.
+    let dir = temp_dir("p1_drop_shield_rest");
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "shield_at_rest = true\ndrop = [\"Silica\"]\n").unwrap();
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::down());
+    game.refiner = Some(Refiner { job: Some((1, 1.0)), ..Refiner::default() });
+    game.mock.set_default("list_cargo", silica_cargo);
+    game.refuses = &["jettison"];
+    put_on_stack(&dir, &round);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        told(&log, "arbiter").iter().any(|(id, _)| id == "P1:drop"),
+        "expected P1:drop to be tried and refused"
+    );
+    assert!(
+        game.is_shielded(),
+        "shield_at_rest must still raise the Displacement Shield when P1:drop is refused"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn is_mission_over_does_not_hang_when_docked_or_shielded_after_refine_collects() {
+    let silica_cargo = json!({
+        "containers": [{"container_id": 1, "capacity": 500.0, "free": 300.0, "dedicated": false}],
+        "items": [
+            {"item_id": 401, "container_id": 1, "type_name": "Silica", "quantity": 830.0, "volume": 4.0}
+        ]
+    });
+
+    // 1. Shield raised before P1:refine finishes collecting: gmind run must complete without hanging.
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::down());
+    // Job finishes at t = 25 s (after wreck_round's 15 s settle wait and after shield up raises the shield).
+    game.refiner = Some(Refiner { job: Some((1, 25.0)), ..Refiner::default() });
+    game.mock.set_default("list_cargo", silica_cargo.clone());
+    game.mock.set_default("jettison", json!({"issued": true}));
+    let mission = json!([
+        {"do": "wreck_round", "lookouts": [], "refuel": false, "drop": ["Silica"]},
+        {"do": "shield", "up": true}
+    ])
+    .to_string();
+    let (_, log) = watch_game(&mut game, "drop_shielded_done", 60, Some(&mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "shielded run must finish cleanly");
+    assert!(game.is_shielded(), "shield must remain raised");
+
+    // 2. Ship docks before P1:refine finishes collecting: drop_after_refine clears and gmind run finishes.
+    let (mut game, _) = game_at_rest();
+    game.refiner = Some(Refiner { job: Some((1, 20.0)), ..Refiner::default() });
+    game.mock.set_default("list_cargo", silica_cargo);
+    game.mock.set_default("jettison", json!({"issued": true}));
+    game.later = vec![(17.0, |g| {
+        g.mock.set_default("get_dock_status", json!({"docked": true, "docking_mode": false}));
+    })];
+    let mission = json!([{"do": "wreck_round", "lookouts": [], "refuel": false, "drop": ["Silica"]}]).to_string();
+    let (_, log) = watch_game(&mut game, "drop_docked_done", 60, Some(&mission)).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "docked run must finish cleanly without hanging");
+}
+

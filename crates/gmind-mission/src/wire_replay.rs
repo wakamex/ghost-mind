@@ -471,6 +471,7 @@ fn ship_command_to_wire_calls(
             json!({"module_id": 1, "recipe_id": recipe_id, "runs": runs}),
         )],
         ShipCommand::CollectCraft { .. } => vec![("collect_output", json!({"module_id": 1}))],
+        ShipCommand::Jettison { item_ids, .. } => vec![("jettison", json!({"item_ids": item_ids}))],
         ShipCommand::RepairHull => {
             ["activate_module", "deactivate_module"].map(|order| (order, json!({"module_id": 1}))).to_vec()
         }
@@ -507,6 +508,7 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::EscapeCast => "EscapeCast",
         ShipCommand::StartCraft { .. } => "StartCraft",
         ShipCommand::CollectCraft { .. } => "CollectCraft",
+        ShipCommand::Jettison { .. } => "Jettison",
         ShipCommand::RepairHull => "RepairHull",
         ShipCommand::StopRepair { .. } => "StopRepair",
         ShipCommand::EngageTarget { .. } => "EngageTarget",

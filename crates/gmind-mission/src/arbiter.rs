@@ -11,6 +11,7 @@ use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
 use crate::exec::combat::{FightMoves, SHOT_MIN_CAP_MJ, shoot_back};
 use crate::exec::craft::{is_no_active_job_error, start_job};
+use crate::exec::dock::{DropGoods, effective_drop};
 use crate::exec::fit::fit_collected;
 use crate::exec::leap::AT_REST_MPS;
 use crate::exec::nav::{ensure_within_travel, order_flight};
@@ -148,6 +149,11 @@ pub enum ShipCommand {
         machine_key: String,
         recipe_id: u64,
         fit: bool,
+    },
+    /// Jettisons stacks of unwanted bulk goods (for example refine products left behind by a wreck round).
+    Jettison {
+        item_ids: Vec<Value>,
+        goods: Vec<String>,
     },
     /// One run of the unit that repairs the hull.
     RepairHull,
@@ -1550,6 +1556,12 @@ pub struct ArbiterState {
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
     pub file: Option<PathBuf>,
+    /// Active drop goods snapshotted when `P1:refine` started a salvage refine job.
+    #[serde(skip)]
+    pub(crate) pending_refine_drop: DropGoods,
+    /// Unwanted bulk goods produced by a collected `P1:refine` salvage job, awaiting `P1:drop`.
+    #[serde(skip)]
+    pub(crate) drop_after_refine: DropGoods,
 }
 
 impl Default for ArbiterState {
@@ -1566,6 +1578,8 @@ impl Default for ArbiterState {
             breaks_off_from: None,
             updated_ms: now_ms(),
             file: None,
+            pending_refine_drop: DropGoods::default(),
+            drop_after_refine: DropGoods::default(),
         }
     }
 }
@@ -1851,6 +1865,9 @@ pub(crate) async fn execute_arbiter_command(
                 fit_collected(client, &collected).await;
             }
             Ok(collected)
+        }
+        ShipCommand::Jettison { item_ids, .. } => {
+            client.call("jettison", json!({"item_ids": item_ids})).await
         }
         ShipCommand::RepairHull => {
             repair_hull(client, &world.snap, options).await.map(|()| Value::Null)
@@ -2325,6 +2342,31 @@ pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonSt
 
 /// Books a job that was started, or whose output was collected, by what the game has answered. The batch counts for the
 /// goal that started it, whoever collects it.
+/// Effective `drop` goods active for background Debris refining (`P1:refine`), combining overlay
+/// and active `wreck_round` / `loot_nearby` steps while respecting explicit overlay and step `[keep]`.
+fn active_drop_for_refine(state: &ArbiterState, options: &RunOptions) -> DropGoods {
+    if !state.goals.iter().any(ActiveGoal::throws_out) {
+        return DropGoods::default();
+    }
+    let mut drop = options.overlay.drop.clone();
+    let mut keep = options.overlay.keep.clone();
+    for goal in &state.goals {
+        for step in goal.steps().iter().skip(goal.steps_done()) {
+            if let GoalKind::DelegatedStep { step, .. } = step {
+                match &**step {
+                    Step::WreckRound { keep: step_keep, drop: step_drop, .. }
+                    | Step::LootNearby { keep: step_keep, drop: step_drop, .. } => {
+                        keep.add(step_keep);
+                        drop.add(step_drop);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    effective_drop(&drop, &keep)
+}
+
 pub(crate) fn book_craft(
     state: &mut ArbiterState,
     slots: &mut HashMap<String, IndustrySlot>,
@@ -2337,6 +2379,9 @@ pub(crate) fn book_craft(
     let (module, now_is, now_recipe, what, told) = match &order.command {
         ShipCommand::StartCraft { machine_key, recipe_id, runs, .. } => {
             state.active_jobs.insert(machine_key.clone(), *recipe_id);
+            if goal_id == crate::refine::REFINING {
+                state.pending_refine_drop = active_drop_for_refine(state, options);
+            }
             let started = found["runs"].as_f64().map_or(*runs, |started| started as u32);
             let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
             if let Some(GoalKind::CraftOrder { batch_started, rest, .. }) = goal.and_then(craft_order) {
@@ -2347,6 +2392,15 @@ pub(crate) fn book_craft(
         }
         ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
             state.active_jobs.remove(machine_key);
+            if goal_id == crate::refine::REFINING {
+                let mut drop = active_drop_for_refine(state, options);
+                drop.add(&state.pending_refine_drop);
+                state.pending_refine_drop.clear();
+                let drop = effective_drop(&drop, &options.overlay.keep);
+                if !drop.is_empty() {
+                    state.drop_after_refine.add(&drop);
+                }
+            }
             let module = module_of(machine_key);
             for wanted in state.goals.iter_mut().filter_map(craft_order) {
                 if let GoalKind::CraftOrder { machine_key, recipe_id: made, batch_started: true, .. } = &*wanted

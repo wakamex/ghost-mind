@@ -38,10 +38,11 @@
 //! round that repeats does end: the daemon keeps what it has found, brings the ship home and flies the next one when it is
 //! due.
 
-use crate::daemon::{NeedsAnswers, now_ms};
+use crate::arbiter::{IndustryJobState, parse_industry_slots};
+use crate::daemon::{NeedsAnswers, OnlyWaits, now_ms};
 use crate::exec::ExecContext;
 use crate::exec::cast::{LANDS_BESIDE_M, cast_near};
-use crate::exec::dock::{FuelWanted, execute_refuel, loot_with_room, see_emptied};
+use crate::exec::dock::{FuelWanted, drop_unwanted, effective_drop, execute_refuel, loot_with_room, see_emptied};
 use crate::exec::escape::Interrupted;
 use crate::exec::harvest::{check_scan, start_scan};
 use crate::exec::leap::{LONGEST_LOOK_M, LOOKS_AT_ONCE, shut_off};
@@ -67,6 +68,7 @@ use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// Default fuel reserve floor (kg) maintained before launching out to a lookout.
@@ -892,6 +894,77 @@ impl Round {
     }
 }
 
+/// Maximum time to wait at the end of a wreck round for an already-running Debris refine job to
+/// complete and be collected by `MachineWork` so its unwanted outputs can be left behind in the field.
+const REFINE_SETTLE_WAIT: Duration = Duration::from_secs(15);
+
+/// When `ctx.drop` (after `ctx.keep`) is non-empty and the area is calm, waits briefly while
+/// holding [`OnlyWaits`] for any in-flight salvage refine job (Debris / Cargo Debris) to finish
+/// and be collected by `MachineWork` so its unwanted refine outputs are dropped before leaving.
+async fn settle_salvage_refine(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+    if ctx.options.signals.is_none() || effective_drop(&ctx.drop, &ctx.keep).is_empty() {
+        return Ok(());
+    }
+    let snap = ctx.look(client, "checking salvage refine before leaving").await?;
+    if !snap.aggressors.is_empty() || snap.raiders_are_dangerous || !snap.nearby_players.is_empty() {
+        return Ok(());
+    }
+    let salvage_state = |ind: &Value| {
+        let slots = parse_industry_slots(ind);
+        let mut any_active = false;
+        let mut any_ready = false;
+        for (key, slot) in &slots {
+            if !key.starts_with("id:")
+                || !slot.is_refiner
+                || slot.state == IndustryJobState::Idle
+                || !slot
+                    .recipe_id
+                    .is_some_and(|rid| crate::refine::SALVAGE.iter().any(|(_, id, _)| *id == rid))
+            {
+                continue;
+            }
+            any_active = true;
+            if slot.state == IndustryJobState::Ready {
+                any_ready = true;
+            }
+        }
+        (any_active, any_ready)
+    };
+    let ind = client.call("list_industry", json!({})).await.unwrap_or_default();
+    let (any_active, mut saw_ready) = salvage_state(&ind);
+    if !any_active {
+        return Ok(());
+    }
+    let _only_waits = OnlyWaits::new(ctx.options.signals.as_ref());
+    let deadline = Instant::now() + REFINE_SETTLE_WAIT;
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let step_wait = left.min(Duration::from_secs(2));
+        let ev = ctx
+            .watch(client, &["industry_job_ready"], step_wait, "waiting for salvage refine")
+            .await?;
+        if ev.is_some() {
+            saw_ready = true;
+            // Brief yield while still holding OnlyWaits so MachineWork collects the finished job.
+            let _ = ctx
+                .watch(client, &[], Duration::from_millis(1_500), "collecting salvage refine")
+                .await?;
+        }
+        let ind = client.call("list_industry", json!({})).await.unwrap_or_default();
+        let (any_active, any_ready) = salvage_state(&ind);
+        if !any_active {
+            break;
+        }
+        if any_ready {
+            saw_ready = true;
+        } else if saw_ready {
+            // The initial job has already been collected and MachineWork started another batch.
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Executes `Step::WreckRound`.
 pub async fn execute_wreck_round(
     client: &mut impl GhostClient,
@@ -970,17 +1043,27 @@ pub async fn execute_wreck_round(
         round.note(ctx, |so_far| so_far.set_out(lookout));
     }
 
+    let mut dropped = 0usize;
+    if !ctx.drop.is_empty() {
+        see_emptied(client, None, ctx).await?;
+        settle_salvage_refine(client, ctx).await?;
+        dropped += drop_unwanted(client, false, ctx).await?;
+    }
+
     let mut returned = false;
     if let Some(home) = params.return_to {
         let options = RunOptions { exempt_from_bingo: true, ..ctx.options.clone() };
         if cast_if_far(client, home, 0.0, round.cast_over_m, round.refuel, &options, ctx).await?.is_none() {
             see_emptied(client, Some(toward(home)), ctx).await?;
         }
-        let mut ctx = ExecContext::new(ctx.baseline_hull_damage, &options);
-        travel_point_multihop(client, home, 500.0, &mut ctx).await?;
+        let mut return_ctx = ExecContext::new(ctx.baseline_hull_damage, &options);
+        travel_point_multihop(client, home, 500.0, &mut return_ctx).await?;
         returned = true;
     }
     see_emptied(client, None, ctx).await?;
+    if returned && !ctx.drop.is_empty() {
+        dropped += drop_unwanted(client, false, ctx).await?;
+    }
     let stacks = if round.so_far.finds.total_looted > 0 { merge_stacks(client, ctx).await? } else { None };
 
     let Round { so_far: SoFar { mut finds, set_out_for, .. }, low_fuel, .. } = round;
@@ -993,6 +1076,9 @@ pub async fn execute_wreck_round(
     found["lookouts"] = json!(named.len());
     found["low_fuel_abort"] = json!(low_fuel.is_some());
     found["returned"] = json!(returned);
+    if dropped > 0 {
+        found["dropped"] = json!(dropped);
+    }
     if let Some(stacks) = stacks {
         found["stacks"] = json!(stacks);
     }

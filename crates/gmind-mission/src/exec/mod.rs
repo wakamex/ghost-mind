@@ -48,7 +48,7 @@ pub mod weave;
 pub mod wreck_clock;
 pub mod wreck_fields;
 
-use crate::exec::dock::Keep;
+use crate::exec::dock::{DropGoods, Keep};
 use crate::exec::gate::{check_signals, check_stop_only, verify_snapshot};
 use crate::exec::gun_power::power_gun;
 use crate::exec::shell::look_after;
@@ -116,6 +116,9 @@ pub struct ExecContext<'a> {
     pub(crate) thrown: Vec<Instant>,
     /// What stays in the hold then, by the pilot's overlay and by the step.
     pub(crate) keep: Keep,
+    /// Bulk goods to leave behind (jettisoned with floor 0 and proactively after looting/refining),
+    /// unless explicitly protected by `keep`.
+    pub(crate) drop: DropGoods,
     /// Consecutive position/distance samples for `speed: null` nearby ships (build 3871971+),
     /// used to verify `parked_ok` without re-sleeping on every poll.
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
@@ -142,6 +145,7 @@ impl<'a> ExecContext<'a> {
             looted_last: None,
             thrown: Vec::new(),
             keep: options.overlay.keep.clone(),
+            drop: options.overlay.drop.clone(),
             observed_ship_samples: HashMap::new(),
             lookout: None,
             looked: Instant::now(),

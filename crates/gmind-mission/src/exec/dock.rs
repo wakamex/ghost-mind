@@ -16,7 +16,7 @@ use gmind_client::GhostClient;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -34,8 +34,10 @@ const SPARE_ROOM: f64 = 3.0;
 /// worth more than the throws that it takes.
 const METAL_ROOM: f64 = 1.5;
 /// The game allows this many throws in such a time. It refuses one more, but only after 11 s.
-const THROWS: usize = 5;
-const THROWS_PER: Duration = Duration::from_secs(300);
+pub(crate) const THROWS: usize = 5;
+pub(crate) const THROWS_PER: Duration = Duration::from_secs(300);
+/// Maximum number of stacks accepted by a single `jettison` RPC call (`item_ids` schema limit).
+const MAX_JETTISON_ITEMS: usize = 200;
 
 /// The goods that a ship may throw out to make room for salvage, the first to go first, and how much of each stays
 /// aboard. They are bulky and easy to get again.
@@ -97,6 +99,16 @@ impl Keep {
         self.0.is_empty()
     }
 
+    /// Whether `type_name` is explicitly protected in this keep table.
+    pub fn contains(&self, type_name: &str) -> bool {
+        self.0.contains_key(type_name)
+    }
+
+    /// Iterates `(good_name, min_amount)` entries in this keep table.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.0.iter().map(|(name, &amount)| (name.as_str(), amount))
+    }
+
     /// Keeps what `other` keeps as well.
     pub(crate) fn add(&mut self, other: &Self) {
         for (name, amount) in &other.0 {
@@ -111,6 +123,74 @@ impl Keep {
         let kept = self.0.get(type_name).copied().unwrap_or_default();
         Some((place, kept.max(stays)))
     }
+}
+
+/// Bulk goods from the jettisonable list that a round or overlay wants left behind (jettisoned even
+/// when the hold still has free space, and with floor 0 when making room unless explicitly protected
+/// by an owner's `[keep]` entry).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "Vec<String>")]
+pub struct DropGoods(BTreeSet<String>);
+
+impl TryFrom<Vec<String>> for DropGoods {
+    type Error = anyhow::Error;
+
+    /// Refuses unknown goods or non-bulk items so typos and precious cargo can never be dropped.
+    fn try_from(names: Vec<String>) -> Result<Self> {
+        let mut set = BTreeSet::new();
+        for raw in names {
+            let name = raw.trim();
+            if name.is_empty() {
+                bail!("`drop` contains an empty good name");
+            }
+            if !goods().any(|(good, _)| good == name) {
+                let allowed = goods().map(|(good, _)| good).collect::<Vec<_>>().join(", ");
+                bail!("`drop` names {name:?}, which no ship throws out. It takes these goods: {allowed}");
+            }
+            set.insert(name.to_owned());
+        }
+        Ok(Self(set))
+    }
+}
+
+impl fmt::Display for DropGoods {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let list: Vec<&str> = self.0.iter().map(String::as_str).collect();
+        f.write_str(&list.join(","))
+    }
+}
+
+impl DropGoods {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, type_name: &str) -> bool {
+        self.0.contains(type_name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        self.0.extend(other.0.iter().cloned());
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Goods in `drop` that are not explicitly protected by `keep`.
+pub fn effective_drop(drop: &DropGoods, keep: &Keep) -> DropGoods {
+    DropGoods(
+        drop.0
+            .iter()
+            .filter(|name| !keep.contains(name))
+            .cloned()
+            .collect(),
+    )
 }
 
 pub fn is_full_hold_error(reason: &str) -> bool {
@@ -159,10 +239,17 @@ pub(crate) fn room_needed_m3(reason: &str) -> Option<f64> {
     None
 }
 
-/// The stacks in a hold that go to free `to_free_m3` more in it, beyond what stays of each good and what `keep` names. Of
-/// [`JUNK`] go all stacks that may, so that the next throw is long in coming. [`METAL`] goes a stack at a time, and only
-/// until `metal_frees_m3` are freed.
-fn stacks_to_throw_out(cargo: &Value, hold: &Value, to_free_m3: f64, metal_frees_m3: f64, keep: &Keep) -> Vec<Value> {
+/// The stacks in a hold that go to free `to_free_m3` more in it, beyond what stays of each good and what `keep` names.
+/// Goods in `drop` (not explicitly protected in `keep`) go first with floor 0. Of [`JUNK`] go all stacks that may, so
+/// that the next throw is long in coming. [`METAL`] goes a stack at a time, and only until `metal_frees_m3` are freed.
+fn stacks_to_throw_out(
+    cargo: &Value,
+    hold: &Value,
+    to_free_m3: f64,
+    metal_frees_m3: f64,
+    keep: &Keep,
+    drop: &DropGoods,
+) -> Vec<Value> {
     let items = || cargo["items"].as_array().into_iter().flatten();
     let mut totals: HashMap<String, f64> = HashMap::new();
     for it in items() {
@@ -175,7 +262,12 @@ fn stacks_to_throw_out(cargo: &Value, hold: &Value, to_free_m3: f64, metal_frees
         .filter(|it| it["container_id"].is_null() || hold.is_null() || it["container_id"] == *hold)
         .filter_map(|it| {
             let name = it["type_name"].as_str()?;
-            let (place, floor) = keep.rule(name)?;
+            let (place, floor) = if drop.contains(name) && !keep.contains(name) {
+                (0, 0.0)
+            } else {
+                let (p, f) = keep.rule(name)?;
+                (p + 1, f)
+            };
             let vol = it["volume"].as_f64().unwrap_or(1.0).max(0.01);
             let qty = it["quantity"].as_f64().unwrap_or(0.0);
             let id = it["item_id"].clone();
@@ -188,14 +280,18 @@ fn stacks_to_throw_out(cargo: &Value, hold: &Value, to_free_m3: f64, metal_frees
     let mut ids = Vec::new();
     let mut last = String::new();
     for (place, floor, vol, id, name, qty) in cands {
-        let is_metal = place >= JUNK.len();
+        if ids.len() >= MAX_JETTISON_ITEMS {
+            break;
+        }
+        let is_drop = place == 0;
+        let is_metal = place > JUNK.len();
         let is_enough = freed >= if is_metal { metal_frees_m3 } else { to_free_m3 };
-        if is_enough && (is_metal || name != last) {
+        if !is_drop && is_enough && (is_metal || name != last) {
             break;
         }
         last.clone_from(&name);
         let rem = totals.get_mut(&name).expect("counted above");
-        if *rem - qty + 1e-6 < floor {
+        if floor > 0.0 && *rem - qty + 1e-6 < floor {
             continue;
         }
         *rem -= qty;
@@ -203,6 +299,98 @@ fn stacks_to_throw_out(cargo: &Value, hold: &Value, to_free_m3: f64, metal_frees
         ids.push(id);
     }
     ids
+}
+
+/// Stacks across non-dedicated holds whose `type_name` is in `drop` and not explicitly protected by
+/// `keep` (up to [`MAX_JETTISON_ITEMS`] per batch).
+pub(crate) fn drop_stacks(cargo: &Value, drop: &DropGoods, keep: &Keep) -> (Vec<Value>, Vec<String>) {
+    drop_stacks_excluding(cargo, drop, keep, &std::collections::HashSet::new())
+}
+
+fn drop_stacks_excluding(
+    cargo: &Value,
+    drop: &DropGoods,
+    keep: &Keep,
+    skip_ids: &std::collections::HashSet<String>,
+) -> (Vec<Value>, Vec<String>) {
+    if drop.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let dedicated: Vec<&Value> = cargo["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|hold| hold["dedicated"] == true)
+        .map(|hold| &hold["container_id"])
+        .collect();
+    let mut ids = Vec::new();
+    let mut names = BTreeSet::new();
+    for it in cargo["items"].as_array().into_iter().flatten() {
+        if ids.len() >= MAX_JETTISON_ITEMS {
+            break;
+        }
+        let in_dedicated = !it["container_id"].is_null() && dedicated.iter().any(|id| **id == it["container_id"]);
+        if in_dedicated {
+            continue;
+        }
+        let Some(name) = it["type_name"].as_str() else { continue };
+        if drop.contains(name)
+            && !keep.contains(name)
+            && !it["item_id"].is_null()
+            && !skip_ids.contains(&it["item_id"].to_string())
+        {
+            ids.push(it["item_id"].clone());
+            names.insert(name.to_owned());
+        }
+    }
+    (ids, names.into_iter().collect())
+}
+
+/// Proactively jettisons all stacks of goods listed in `ctx.drop` (excluding any explicitly protected
+/// in `ctx.keep`), even when the cargo hold still has free space. Respects the game's 5-throws-in-5-min
+/// limit; when throttled and `waits` is false, skips cleanly without failing the step.
+pub async fn drop_unwanted(
+    client: &mut impl GhostClient,
+    waits: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
+    if ctx.drop.is_empty() {
+        return Ok(0);
+    }
+    let mut dropped = 0usize;
+    let mut sent = std::collections::HashSet::new();
+    loop {
+        let cargo = client.call("list_cargo", json!({})).await.unwrap_or_default();
+        let (ids, goods) = drop_stacks_excluding(&cargo, &ctx.drop, &ctx.keep, &sent);
+        if ids.is_empty() {
+            break;
+        }
+        if let Some(fifth_last) = ctx.thrown.len().checked_sub(THROWS) {
+            let again_in = (ctx.thrown[fifth_last] + THROWS_PER).saturating_duration_since(Instant::now());
+            if !again_in.is_zero() {
+                if !waits {
+                    break;
+                }
+                ctx.watch(client, &[], again_in, "waiting to leave spare goods behind").await?;
+            }
+        }
+        let count = ids.len();
+        let sent_keys: Vec<String> = ids.iter().map(Value::to_string).collect();
+        let thrown = ctx
+            .order(client, "jettison", json!({"item_ids": ids}), "leaving spare goods behind")
+            .await?;
+        if thrown.is_err() {
+            break;
+        }
+        sent.extend(sent_keys);
+        ctx.thrown.push(Instant::now());
+        dropped += count;
+        ctx.options.log_decision("dropped_goods", json!({"stacks": count, "goods": goods}));
+        if count < MAX_JETTISON_ITEMS {
+            break;
+        }
+    }
+    Ok(dropped)
 }
 
 /// Frees `to_free_m3` in a cargo hold when no hold has `min_free_m3` free, by [throwing out](stacks_to_throw_out) goods
@@ -229,7 +417,7 @@ pub async fn make_loot_room(
     holds.sort_by(|(_, a), (_, b)| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)));
     let metal_to_m3 = to_free_m3.min(METAL_ROOM * min_free_m3);
     let mut thrown = holds.into_iter().map(|(hold, (_, free_m3))| {
-        stacks_to_throw_out(&cargo, hold, to_free_m3 - free_m3, metal_to_m3 - free_m3, &ctx.keep)
+        stacks_to_throw_out(&cargo, hold, to_free_m3 - free_m3, metal_to_m3 - free_m3, &ctx.keep, &ctx.drop)
     });
     let Some(ids) = thrown.find(|ids| !ids.is_empty()) else {
         return Ok(false);
@@ -1639,5 +1827,109 @@ mod tests {
         ]});
         assert_eq!(free_room_m3(&cargo), Some(18.5));
         assert_eq!(free_room_m3(&json!({"items": []})), None);
+    }
+
+    #[tokio::test]
+    async fn drop_goods_validates_overrides_builtin_floors_respects_overlay_keep_and_jettisons_proactively() {
+        // Validation accepts known bulk goods and rejects typos or precious items.
+        let valid = DropGoods::try_from(vec!["Feldspar".into(), "Carbon".into(), "Silica".into()]).unwrap();
+        assert_eq!(valid.to_string(), "Carbon,Feldspar,Silica");
+        assert!(DropGoods::try_from(vec!["Feral Data".into()]).is_err());
+        assert!(DropGoods::try_from(vec!["D-Fuel".into()]).is_err());
+        assert!(DropGoods::try_from(vec!["Feldsapr".into()]).is_err());
+
+        // Proactive drop_unwanted jettisons Feldspar, Carbon, Silica even when hold has plenty of free space,
+        // ignores hardcoded floors (Silica 1_000, Feldspar 1_000, Carbon 10_000), leaves Feral Data and
+        // Nickel-iron untouched, and respects explicit overlay/step keep protection (here: Carbon kept).
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 500.0, "free": 300.0, "dedicated": false}],
+                "items": [
+                    {"item_id": 10, "container_id": 1, "type_name": "Feldspar", "quantity": 500.0, "volume": 5.0},
+                    {"item_id": 11, "container_id": 1, "type_name": "Silica", "quantity": 400.0, "volume": 4.0},
+                    {"item_id": 12, "container_id": 1, "type_name": "Carbon", "quantity": 2_000.0, "volume": 8.0},
+                    {"item_id": 13, "container_id": 1, "type_name": "Nickel-iron", "quantity": 10_000.0, "volume": 10.0},
+                    {"item_id": 14, "container_id": 1, "type_name": "Feral Data", "quantity": 3.0, "volume": 0.3}
+                ]
+            }),
+        );
+        client.set_default("jettison", json!({"issued": true}));
+
+        let overlay = crate::overlay::LocalOverlay {
+            keep: Keep::try_from(BTreeMap::from([("Carbon".into(), 1.0e9)])).unwrap(),
+            ..Default::default()
+        };
+        let opts = RunOptions { overlay: std::sync::Arc::new(overlay), ..fast_opts() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        ctx.drop.add(&valid);
+
+        let dropped = drop_unwanted(&mut client, false, &mut ctx).await.unwrap();
+        assert_eq!(dropped, 2);
+        let call = client.history().iter().find(|c| c.command == "jettison").unwrap();
+        assert_eq!(call.arguments["item_ids"], json!([10, 11]), "Carbon explicitly kept; Feldspar & Silica dropped");
+
+        // In make_loot_room (full hold), dropped goods go BEFORE normal junk with floor 0.
+        let mut room_client = MockClient::new();
+        room_client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 500.0, "free": 10.0, "dedicated": false}],
+                "items": [
+                    {"item_id": 20, "container_id": 1, "type_name": "Iron sulfide", "quantity": 1_000.0, "volume": 40.0},
+                    {"item_id": 21, "container_id": 1, "type_name": "Feldspar", "quantity": 500.0, "volume": 50.0},
+                    {"item_id": 22, "container_id": 1, "type_name": "Carbon", "quantity": 5_000.0, "volume": 50.0}
+                ]
+            }),
+        );
+        room_client.set_default("jettison", json!({"issued": true}));
+        let plain_opts = fast_opts();
+        let mut room_ctx = ExecContext::new(0.0, &plain_opts);
+        room_ctx.drop = DropGoods::try_from(vec!["Feldspar".into(), "Carbon".into()]).unwrap();
+        assert!(make_loot_room(&mut room_client, 20.0, 40.0, false, &mut room_ctx).await.unwrap());
+        let call = room_client.history().iter().find(|c| c.command == "jettison").unwrap();
+        // Feldspar & Carbon (both below built-in floors 1_000 & 10_000) are thrown first without touching Iron sulfide.
+        assert_eq!(call.arguments["item_ids"], json!([21, 22]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_unwanted_dedups_sent_item_ids_across_multi_batch_jettisons() {
+        let items: Vec<Value> = (1..=250)
+            .map(|id| json!({"item_id": id, "container_id": 1, "type_name": "Feldspar", "quantity": 10.0, "volume": 0.1}))
+            .collect();
+        let mut client = MockClient::new();
+        // Persistent mock that simulates live 1-3 s server lag where list_cargo still lists sent stacks.
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 500.0, "free": 300.0, "dedicated": false}],
+                "items": items
+            }),
+        );
+        client.set_default("jettison", json!({"issued": true}));
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        ctx.drop = DropGoods::try_from(vec!["Feldspar".into()]).unwrap();
+
+        let dropped = drop_unwanted(&mut client, false, &mut ctx).await.unwrap();
+        assert_eq!(dropped, 250);
+        let calls: Vec<_> = client.history().iter().filter(|c| c.command == "jettison").collect();
+        assert_eq!(calls.len(), 2, "expected 2 batches (200 + 50), got {}", calls.len());
+        let batch1: std::collections::HashSet<u64> = calls[0].arguments["item_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        let batch2: std::collections::HashSet<u64> = calls[1].arguments["item_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(batch1.len(), 200);
+        assert_eq!(batch2.len(), 50);
+        assert!(batch1.is_disjoint(&batch2), "batch 2 must not re-send already-jettisoned item_ids");
     }
 }

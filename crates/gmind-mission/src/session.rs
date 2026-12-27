@@ -37,7 +37,7 @@ use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::helm::{self, Helm};
 use crate::exec::combat::{FightMoves, FightTrack, NO_SHIP, NO_TARGET, REFUSED_SHIP, helm_of};
-use crate::exec::dock::{free_room_m3, room_needed_m3};
+use crate::exec::dock::{THROWS, THROWS_PER, drop_stacks, free_room_m3, room_needed_m3};
 use crate::exec::fit::execute_rename_ship;
 use crate::exec::gun_power::{Duty, gun_switch};
 use crate::exec::harvest::summarize_harvest_site_snapshot;
@@ -114,6 +114,7 @@ const STOP_REPAIR_TICKS: u64 = 16;
 const PARKING: &str = "P1:park";
 const HOLDING: &str = "P1:hold";
 const SHIELDING: &str = "P1:shield";
+const DROPPING: &str = "P1:drop";
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
 const GUN_SHOWS: Duration = Duration::from_secs(10);
@@ -300,6 +301,8 @@ struct Aboard {
     /// Cached mission craft recipes so stock fuel printing preserves their inputs.
     recipes: RecipeCache,
     fuel: FuelWatch,
+    /// Timestamps of recent `P1:drop` jettisons (for the 5-in-5-min game rate limit).
+    thrown: Vec<Instant>,
     /// When a gun was last switched for a fight that may come or for the ship's rest, and whether on, as of the last look
     /// for it.
     gun_switched: Option<(Instant, bool)>,
@@ -546,6 +549,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let is_parking = Box::pin(self.park(&mut tick)).await;
             self.watch_fuel(&mut tick);
             self.watch_debris(&mut tick);
+            self.watch_drop(&mut tick);
             self.watch_shell(&mut tick);
             self.watch_hull(&mut tick);
             self.watch_gun(&mut tick).await;
@@ -559,10 +563,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.hold_refused(&mut tick);
             self.log_mode(&tick.world);
             self.watch_auto_update(&tick).await;
-            let (speed_mps, stood_raiders) = (tick.world.snap.speed, tick.world.snap.stands_raiders);
+            let (speed_mps, stood_raiders, docked) =
+                (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
             self.act(tick).await?;
             // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
-            if !is_parking && !stood_raiders && self.is_mission_over(speed_mps) {
+            if !is_parking && !stood_raiders && self.is_mission_over(speed_mps, docked) {
                 return Ok(self.end("done", None));
             }
             self.wait_until(self.next_look(tick_ends)).await;
@@ -571,13 +576,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Whether a flight without the daemon has nothing more to do. A ship that has fled comes to rest first, since what
     /// it does ends with the lease.
-    fn is_mission_over(&self, speed_mps: f64) -> bool {
+    fn is_mission_over(&self, speed_mps: f64, docked: bool) -> bool {
         let Some(outcome) = &self.outcome else { return false };
         let is_at_rest = outcome.failed.is_empty() || speed_mps < CRAFT_PARKED_SPEED_MPS;
         let is_safe = !self.options.auto_escape || !self.escape.active && is_at_rest;
-        // What a round has put into a processor last is still to come aboard.
+        // What a round has put into a processor last is still to come aboard, and its unwanted outputs dropped.
         let refines = !self.ship.refusals.has(REFINING) && is_refining(&self.state, &self.ship.machines);
-        self.state.goals.is_empty() && self.state.breaks_off_from.is_none() && is_safe && !refines
+        let shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
+        let drops = !docked && !shielded && self.drop_ready_now();
+        self.state.goals.is_empty() && self.state.breaks_off_from.is_none() && is_safe && !refines && !drops
     }
 
     /// Ends the missions that are left.
@@ -1156,6 +1163,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         if extras.new_ship {
             self.ship = Aboard::default();
+            self.state.pending_refine_drop.clear();
+            self.state.drop_after_refine.clear();
             self.options.gun_power.forget();
         }
         let is_first_look = self.status.ticks == 0;
@@ -2029,8 +2038,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn hold_refused(&mut self, tick: &mut Tick) {
         let free_m3 = self.polls.cached_cargo().and_then(free_room_m3);
         let refusals = &mut self.ship.refusals;
+        let drop_pending = !self.state.drop_after_refine.is_empty();
         refusals.retain(|goal_id| {
-            matches!(goal_id, REFINING | FUEL_PRINT) || tick.orders.iter().any(|order| order.goal_id == goal_id)
+            matches!(goal_id, REFINING | FUEL_PRINT)
+                || (goal_id == DROPPING && drop_pending)
+                || tick.orders.iter().any(|order| order.goal_id == goal_id)
         });
         for order in &tick.orders {
             if !matches!(order.command, ShipCommand::CollectCraft { .. }) {
@@ -2103,6 +2115,53 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if rests && let Some(hold) = self.polls.cached_cargo() {
             tick.orders.extend(refining(&self.state, &tick.world.industry, hold));
         }
+    }
+
+    /// Whether `P1:drop` is blocked by the game's 5-throws-in-5-minutes throttle.
+    fn drop_throttled(&self) -> bool {
+        self.ship
+            .thrown
+            .len()
+            .checked_sub(THROWS)
+            .is_some_and(|idx| self.ship.thrown[idx].elapsed() < THROWS_PER)
+    }
+
+    /// Whether `P1:drop` is ready to run without being throttled or backed off after a refusal.
+    fn drop_ready_now(&self) -> bool {
+        !self.state.drop_after_refine.is_empty()
+            && !self.drop_throttled()
+            && !self.ship.refusals.has(DROPPING)
+    }
+
+    /// Jettisons unwanted bulk goods produced by `P1:refine` when a wreck/loot mission requested `drop`.
+    fn watch_drop(&mut self, tick: &mut Tick) {
+        if self.state.drop_after_refine.is_empty() {
+            return;
+        }
+        if tick.world.ws.docked {
+            self.state.drop_after_refine.clear();
+            return;
+        }
+        if self.escape.active
+            || self.signals.needs_answers()
+            || self.drop_throttled()
+            || self.polls.cached_abilities().is_some_and(shield::is_up)
+        {
+            return;
+        }
+        let Some(hold) = self.polls.cached_cargo() else { return };
+        let (item_ids, goods) = drop_stacks(hold, &self.state.drop_after_refine, &self.options.overlay.keep);
+        if item_ids.is_empty() {
+            self.state.drop_after_refine.clear();
+            return;
+        }
+        let why = format!("leave behind refined spare goods ({})", goods.join(", "));
+        tick.orders.push(own_order(
+            DROPPING,
+            ResourceSlot::CargoTransfer,
+            ShipCommand::Jettison { item_ids, goods },
+            why,
+        ));
     }
 
     /// Has the pilot take an inoculation once Corruption injures the shell. During a step its own looks see to that.
@@ -2299,6 +2358,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || tick.held_own_move
             || tick.orders.iter().any(order_needs_shield_down)
             || want_ship(&self.state.goals, snap.solar_system_id).next().is_some()
+            || self.drop_ready_now()
             || running_repair_unit(abilities).is_some()
             || (is_damaged(snap) && has_repair_unit(abilities))
         {
@@ -2677,6 +2737,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             stacks: self.polls.stacks(),
         };
         let flown = Box::pin(work.beside(step, other.as_ref())).await;
+        if !self.state.drop_after_refine.is_empty() {
+            self.polls.forget_hold();
+        }
         self.refused_beside = flown.refused;
         self.under_way.replace(flown.under_way);
         for done in &flown.done {
@@ -2698,6 +2761,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         match &win.command {
             ShipCommand::CollectCraft { .. } | ShipCommand::StartCraft { .. } => {
                 book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
+            }
+            ShipCommand::Jettison { item_ids, goods } => {
+                self.ship.thrown.push(Instant::now());
+                self.polls.forget_hold();
+                options.log_decision("dropped_goods", json!({"stacks": item_ids.len(), "goods": goods}));
             }
             ShipCommand::FlyToPoint { point, distance, activate_leap: true, into_shade, .. } => {
                 if let Some(id) = world.fitted_leap_id.clone() {

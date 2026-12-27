@@ -5,7 +5,7 @@
 //! loosen them, except that the pilots it calls friends are no danger until they attack.
 
 use crate::duel::WhenAttacked;
-use crate::exec::dock::Keep;
+use crate::exec::dock::{DropGoods, Keep};
 use crate::fuel::FuelPolicy;
 use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
@@ -234,6 +234,10 @@ pub struct LocalOverlay {
     /// How much of which goods stays aboard when the ship throws some out to make room (`[keep]`).
     #[serde(default, skip_serializing_if = "Keep::is_empty")]
     pub keep: Keep,
+    /// Bulk goods that `wreck_round` and `loot_nearby` should leave behind (jettisoned with floor 0
+    /// and after looting or background Debris refining).
+    #[serde(default, skip_serializing_if = "DropGoods::is_empty")]
+    pub drop: DropGoods,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
     /// Places at rest that stop slugs although no look shows them, each a sphere in a system, until
@@ -634,6 +638,11 @@ pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
     } else {
         toml::from_str(&text).with_context(|| format!("parsing TOML overlay {}", path.display()))?
     };
+    for good in overlay.drop.iter() {
+        if overlay.keep.contains(good) {
+            anyhow::bail!("local overlay {} names {good:?} in both [keep] and drop", path.display());
+        }
+    }
     overlay.arms = Arc::new(Arms::load(&path.with_file_name(WEAPONS_FILE))?);
     overlay.shield_feed = ShieldFeed::resolve_path(None, overlay.shields_path.as_deref(), Some(path))
         .map(|p| Arc::new(ShieldFeed::new(p)));
@@ -703,6 +712,8 @@ pub fn starter_overlay_toml() -> &'static str {
      # How much of a good stays aboard at least when a full hold throws some out.\n\
      # [keep]\n\
      # Nickel-iron = 94000\n\
+     # Bulk goods to leave behind on wreck_round / loot_nearby (including Debris refine products).\n\
+     # drop = [\"Feldspar\", \"Carbon\", \"Silica\"]\n\
      # \"Iron sulfide\" = 5000\n\
      \n\
      # The daemon tells `reserve_low` once when the ship has less fuel than this, with what it can make of its hold.\n\
@@ -944,5 +955,20 @@ file = "wreck-fields.json"
             resolve_overlay_relative("duel-policy.json", None),
             PathBuf::from("duel-policy.json")
         );
+    }
+
+    #[test]
+    fn overlay_drop_parses_and_rejects_overlap_with_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("ok.toml");
+        std::fs::write(&ok_path, "drop = [\"Feldspar\", \"Carbon\", \"Silica\"]\n[keep]\nNickel-iron = 1e9\n").unwrap();
+        let ov = load_overlay_from(&ok_path).unwrap();
+        assert_eq!(ov.drop.to_string(), "Carbon,Feldspar,Silica");
+        assert!(ov.keep.contains("Nickel-iron"));
+
+        let bad_path = dir.path().join("bad.toml");
+        std::fs::write(&bad_path, "drop = [\"Feldspar\"]\n[keep]\nFeldspar = 1e9\n").unwrap();
+        let err = load_overlay_from(&bad_path).unwrap_err().to_string();
+        assert!(err.contains("both [keep] and drop"), "{err}");
     }
 }

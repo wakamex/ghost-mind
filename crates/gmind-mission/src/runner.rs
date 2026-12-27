@@ -603,6 +603,7 @@ async fn execute_step_inner(
             radius,
             room,
             keep,
+            drop,
         } => {
             let min_room_m3 = room.unwrap_or(0.0);
             let lootable = lootable_within(
@@ -615,6 +616,7 @@ async fn execute_step_inner(
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;
             ctx.keep.add(keep);
+            ctx.drop.add(drop);
             let (mut looted, mut left) = (0usize, None);
             for (ball_id, object) in targets {
                 let dist = client
@@ -636,7 +638,8 @@ async fn execute_step_inner(
                 }
             }
             on_heap(|| see_emptied(client, None, &mut ctx)).await?;
-            json!({"type": object_type, "looted": looted, "left": left})
+            let dropped = on_heap(|| crate::exec::dock::drop_unwanted(client, false, &mut ctx)).await?;
+            json!({"type": object_type, "looted": looted, "dropped": dropped, "left": left})
         }
         Step::Travel {
             target: None,
@@ -877,6 +880,7 @@ async fn execute_step_inner(
             return_to,
             room,
             keep,
+            drop,
             standoff_m,
             refuel,
             fuel_floor_kg,
@@ -889,6 +893,7 @@ async fn execute_step_inner(
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.keep.add(keep);
+            ctx.drop.add(drop);
             let params = crate::exec::wreck::WreckRoundParams {
                 lookouts: lookouts.as_deref(),
                 return_to: *return_to,

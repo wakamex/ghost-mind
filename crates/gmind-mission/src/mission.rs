@@ -3,7 +3,7 @@
 //! parameters, requirements, canonical formatting, SHA-256 hashing, and plain-English explanation.
 
 use crate::duel::WhenAttacked;
-use crate::exec::dock::Keep;
+use crate::exec::dock::{DropGoods, Keep};
 use crate::exec::jump::most_casts;
 use crate::group_fire::{MAX_DEATH_CHANCE, MAX_ORDER_DEATH_CHANCE};
 use crate::lint::{Diagnostic, Severity};
@@ -1084,6 +1084,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut radius = None;
             let mut room = None;
             let mut keep = Keep::default();
+            let mut drop = DropGoods::default();
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("type=") {
                     object_type = Some(v.to_owned());
@@ -1093,6 +1094,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     room = Some(v.parse().context("invalid room")?);
                 } else if let Some(v) = tok.strip_prefix("keep=") {
                     keep = parse_amounts("keep", v)?.try_into()?;
+                } else if let Some(v) = tok.strip_prefix("drop=") {
+                    drop = parse_goods_list(v).try_into()?;
                 } else {
                     bail!("unknown loot_nearby token \"{tok}\"");
                 }
@@ -1102,6 +1105,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 radius,
                 room,
                 keep,
+                drop,
             })
         }
         "cast" => {
@@ -1613,6 +1617,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         "wreck_round" => {
             let mut room = None;
             let mut keep = Keep::default();
+            let mut drop = DropGoods::default();
             let mut standoff_m = None;
             let mut refuel = None;
             let mut fuel_floor_kg = None;
@@ -1625,6 +1630,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     room = Some(v.parse().context("invalid room")?);
                 } else if let Some(v) = tok.strip_prefix("keep=") {
                     keep = parse_amounts("keep", v)?.try_into()?;
+                } else if let Some(v) = tok.strip_prefix("drop=") {
+                    drop = parse_goods_list(v).try_into()?;
                 } else if tok == "repeat" {
                     repeat = Some(true);
                 } else if let Some(v) = tok.strip_prefix("repeat=") {
@@ -1652,6 +1659,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 return_to: None,
                 room,
                 keep,
+                drop,
                 standoff_m,
                 refuel,
                 fuel_floor_kg,
@@ -1665,6 +1673,15 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         "call" => bail!("plain-text shared missions forbid raw `call`"),
         other => bail!("unknown plain-text step verb \"{other}\""),
     }
+}
+
+/// Comma-separated good names, as in `Feldspar,Carbon,Silica`.
+fn parse_goods_list(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 /// Goods with an amount each, as in `Nickel-iron:94000,Copper:40000`.
@@ -2065,6 +2082,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             radius,
             room,
             keep,
+            drop,
         } => {
             let mut s = "loot_nearby".to_owned();
             if let Some(ty) = object_type {
@@ -2078,6 +2096,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if !keep.is_empty() {
                 s.push_str(&format!(" keep=\"{keep}\""));
+            }
+            if !drop.is_empty() {
+                s.push_str(&format!(" drop=\"{drop}\""));
             }
             Ok(s)
         }
@@ -2454,6 +2475,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             return_to,
             room,
             keep,
+            drop,
             standoff_m,
             refuel,
             fuel_floor_kg,
@@ -2472,6 +2494,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if !keep.is_empty() {
                 s.push_str(&format!(" keep=\"{keep}\""));
+            }
+            if !drop.is_empty() {
+                s.push_str(&format!(" drop=\"{drop}\""));
             }
             if let Some(v) = standoff_m {
                 s.push_str(&format!(" standoff_m={v}"));
@@ -2650,6 +2675,13 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
         ),
         (has(|step| step.rights().contains(&Right::Jettison)), "throws cheap goods out of a full hold".into()),
         (
+            has(|step| matches!(
+                step,
+                Step::WreckRound { drop, .. } | Step::LootNearby { drop, .. } if !drop.is_empty()
+            )),
+            "proactively jettisons listed bulk goods".into(),
+        ),
+        (
             has(|step| {
                 step.rights().contains(&Right::Fire)
                     && !step.rights().contains(&Right::Spar)
@@ -2807,10 +2839,21 @@ pub(crate) fn describe_step(step: &Step) -> String {
             "Pick up up to {} nearby \"{object_type}\"",
             count.unwrap_or(1)
         ),
-        Step::LootNearby { object_type, .. } => match object_type {
-            Some(ty) => format!("Loot nearby \"{ty}\" containers"),
-            None => "Loot nearby containers".into(),
-        },
+        Step::LootNearby { object_type, drop, .. } => {
+            let dropping = if drop.is_empty() {
+                String::new()
+            } else {
+                format!(" (dropping {})", drop.iter().collect::<Vec<_>>().join(", "))
+            };
+            match object_type {
+                Some(ty) => format!("Loot nearby \"{ty}\" containers{dropping}"),
+                None => format!("Loot nearby containers{dropping}"),
+            }
+        }
+        Step::WreckRound { drop, .. } if !drop.is_empty() => {
+            let base = STEP_DOCS.iter().find(|doc| doc.kind == "wreck_round").map_or("", |doc| doc.summary);
+            format!("{base} (dropping {})", drop.iter().collect::<Vec<_>>().join(", "))
+        }
         Step::DuoCast { role, partner, gate_to, point, target_id, .. } => {
             let dest = if let Some(g) = gate_to {
                 format!("Stargate for \"{g}\"")
@@ -3213,6 +3256,17 @@ uninstall "Leap Booster"
     fn an_explanation_tells_what_a_mission_costs_and_brings_about() {
         const NOTHING: &str = "spends no money, trades nothing and hands over nothing";
         const THROWS: &str = "throws cheap goods out of a full hold";
+        let drop_doc = parse_mission_doc_str(
+            r#"{"name":"Drop","steps":[{"do":"wreck_round","drop":["Feldspar","Silica"]}]}"#,
+        )
+        .unwrap();
+        let drop_explained = explain_mission(&drop_doc, &LocalOverlay::default()).unwrap();
+        assert!(
+            drop_explained.contains("proactively jettisons listed bulk goods"),
+            "expected proactive drop effect in explanation: {drop_explained}"
+        );
+        let desc = describe_step(&drop_doc.steps[0].step);
+        assert!(desc.contains("dropping Feldspar, Silica"), "expected drop goods in step description: {desc}");
         let mut overlay = LocalOverlay::default();
         overlay.fuel.per_cast_fuel_kg = Some(200.0);
         let (cast, home) = (r#"{"do": "cast", "point": [9e9, 0, 0]}"#, r#"{"do": "go_home"}"#);
@@ -3328,8 +3382,8 @@ set_module_online "Cutting Laser" on
 set_module_online "Leap" online=false
 static_cast assembly:"Field Caster"
 extract want=250 seconds=90 cast_away=true
-loot_nearby type="Can" radius=9000 room=20 keep="Copper:40000,Nickel-iron:94000.5"
-wreck_round room=120 keep="Debris:1000000000" standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
+loot_nearby type="Can" radius=9000 room=20 keep="Copper:40000,Nickel-iron:94000.5" drop="Feldspar,Silica"
+wreck_round room=120 keep="Debris:1000000000" drop="Carbon,Feldspar,Silica" standoff_m=3000 refuel=true fuel_floor_kg=250 min_fd_per_min=2.5 cast_over_m=500000 nearby_m=30000 repeat=true
 kite_drill weapon="Railgun" types="Frail Mycena" frail_only=true kills_wanted="Frail Mycena:2,Ostler:1" loot_kills=true room=40 slug_speed_mps=8000 hop_trigger_m=15000 leap_backoff=false abort_other_m=32000 break_on_lock=true follow_lead=true alternate_follow_lead=true launch_s=0.05 alternate_launch_s=0.5 unarmed=true max_ship_mps=1500 cross_mps=1250 offline_after=true move_up_m=250000 watch_s=420
 rename_ship "READY TO GO"
 cast point 1 2 3 along="First Pilot" refuel along:Second
@@ -3342,7 +3396,12 @@ shield down
         assert!(check_mission_permissions(&m).is_empty());
 
         let formatted = format_mission_text(&m).unwrap();
-        for keep in ["keep=\"Copper:40000,Nickel-iron:94000.5\"", "keep=\"Debris:1000000000\""] {
+        for keep in [
+            "keep=\"Copper:40000,Nickel-iron:94000.5\"",
+            "drop=\"Feldspar,Silica\"",
+            "keep=\"Debris:1000000000\"",
+            "drop=\"Carbon,Feldspar,Silica\"",
+        ] {
             assert!(formatted.contains(keep), "{formatted}");
         }
         let reparsed = parse_mission_doc_str(&formatted).unwrap();

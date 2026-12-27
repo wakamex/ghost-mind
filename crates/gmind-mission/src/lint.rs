@@ -551,12 +551,36 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::LootNearby { keep, drop, .. } => {
+                for good in drop.iter() {
+                    if keep.contains(good) {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "keep_drop_conflict".into(),
+                            message: format!("loot_nearby names \"{good}\" in both keep and drop"),
+                        });
+                    }
+                }
+            }
             Step::WreckRound {
                 lookouts,
                 return_to,
+                keep,
+                drop,
                 scanner_id,
                 ..
             } => {
+                for good in drop.iter() {
+                    if keep.contains(good) {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "keep_drop_conflict".into(),
+                            message: format!("wreck_round names \"{good}\" in both keep and drop"),
+                        });
+                    }
+                }
                 if lookouts.as_ref().is_some_and(Vec::is_empty) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -1224,5 +1248,26 @@ mod tests {
         }
         let frail = lint_str(r#"[{"do": "kite_drill", "unarmed": true, "ship": "Bench", "frail_only": true}]"#, LintOptions { strict: true });
         assert!(frail.diagnostics.iter().any(|d| d.code == "kite_drill_unused"), "{:?}", frail.diagnostics);
+    }
+
+    #[test]
+    fn wreck_round_and_loot_nearby_refuse_keep_drop_overlap() {
+        for raw in [
+            r#"[{"do": "wreck_round", "keep": {"Feldspar": 1000}, "drop": ["Feldspar", "Silica"]}]"#,
+            r#"[{"do": "loot_nearby", "keep": {"Carbon": 5000}, "drop": ["Carbon"]}]"#,
+        ] {
+            let report = lint_str(raw, LintOptions { strict: true });
+            assert!(
+                report.diagnostics.iter().any(|d| d.code == "keep_drop_conflict"),
+                "{raw}: {:?}",
+                report.diagnostics
+            );
+            assert!(report.error_count() >= 1);
+        }
+        let ok = lint_str(
+            r#"[{"do": "wreck_round", "keep": {"Nickel-iron": 100000}, "drop": ["Feldspar", "Carbon", "Silica"]}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(ok.error_count(), 0, "{:?}", ok.diagnostics);
     }
 }

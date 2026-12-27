@@ -4,7 +4,7 @@
 //! risk-override fields) are separated cleanly during deserialization while every unknown field is
 //! refused.
 
-use crate::exec::dock::Keep;
+use crate::exec::dock::{DropGoods, Keep};
 use crate::mission::Mission;
 use anyhow::{Context, Result, bail};
 use gmind_client::catalog::scope_of;
@@ -431,6 +431,10 @@ pub enum Step {
         /// what the overlay keeps.
         #[serde(default, skip_serializing_if = "Keep::is_empty")]
         keep: Keep,
+        /// Bulk goods to leave behind (jettisoned with floor 0 when making room and proactively after looting/refining,
+        /// unless protected by the owner's overlay `[keep]`).
+        #[serde(default, skip_serializing_if = "DropGoods::is_empty")]
+        drop: DropGoods,
     },
     Harvest {
         kind: String,
@@ -476,6 +480,10 @@ pub enum Step {
         /// what the overlay keeps.
         #[serde(default, skip_serializing_if = "Keep::is_empty")]
         keep: Keep,
+        /// Bulk goods to leave behind (jettisoned with floor 0 when making room and proactively after looting/refining,
+        /// unless protected by the owner's overlay `[keep]`).
+        #[serde(default, skip_serializing_if = "DropGoods::is_empty")]
+        drop: DropGoods,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standoff_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1273,7 +1281,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "loot_nearby",
         executable: true,
-        fields: "type?, radius?, room?, keep?",
+        fields: "type?, radius?, room?, keep?, drop?",
         summary: "Fly within reach of the containers and wrecks within `radius`, 30 km by default, and of what dead raiders left there, the nearest first, and loot them",
     },
     StepDoc {
@@ -1429,7 +1437,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wreck_round",
         executable: true,
-        fields: "lookouts?, return_to?, room?, keep?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
+        fields: "lookouts?, return_to?, room?, keep?, drop?, standoff_m?, refuel?, fuel_floor_kg?, min_fd_per_min?, cast_over_m?, nearby_m?, scanner_id?, repeat?",
         summary: "Go through the lookouts, or without them to the known wreck fields with the most wrecks a minute, loot the wrecks there unless raiders could kill the ship, and return, once or for as long as the daemon has it on its stack",
     },
     StepDoc {
