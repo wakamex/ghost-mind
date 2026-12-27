@@ -204,9 +204,15 @@ pub(crate) async fn execute_go_home(
     point: Option<[f64; 3]>,
     refuel: bool,
     shade: bool,
+    if_below_kg: Option<f64>,
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
+    if let Some(floor_kg) = if_below_kg
+        && (!floor_kg.is_finite() || floor_kg <= 0.0)
+    {
+        bail!("go_home if_below_kg must be a finite positive number, got {floor_kg}");
+    }
     let target_sys_id = system_id.or(options.overlay.fuel.home_system_id);
     let target_sys_name = system_name
         .map(str::to_owned)
@@ -216,6 +222,36 @@ pub(crate) async fn execute_go_home(
         bail!(
             "go_home requires home_system_id, home_system_name, or home_point (in step or [fuel] overlay)"
         );
+    }
+
+    let mut ready_fuel_checked: Option<f64> = None;
+    if let Some(floor_kg) = if_below_kg {
+        let ready_kg = read_ready_fuel_kg(client, options.poll_interval).await?;
+        ready_fuel_checked = Some(ready_kg);
+        if ready_kg >= floor_kg {
+            let summary = json!({
+                "action": "go_home",
+                "skipped": true,
+                "went_home": false,
+                "stop_mission": false,
+                "ready_fuel_kg": (ready_kg * 10.0).round() / 10.0,
+                "if_below_kg": floor_kg,
+            });
+            if let Some(ref sink) = options.log {
+                sink.write("decision", "go_home_skipped", summary.clone());
+            }
+            return Ok(summary);
+        }
+        if let Some(ref sink) = options.log {
+            sink.write(
+                "decision",
+                "go_home_fuel_floor",
+                json!({
+                    "ready_fuel_kg": (ready_kg * 10.0).round() / 10.0,
+                    "if_below_kg": floor_kg,
+                }),
+            );
+        }
     }
 
     let mut home_opts = options.clone();
@@ -325,17 +361,55 @@ pub(crate) async fn execute_go_home(
     }
 
     let shaded = snap.is_shaded(home_opts.limits.sunlit_k);
-    let summary = json!({
+    let mut summary = json!({
         "action": "go_home",
+        "skipped": false,
+        "went_home": true,
         "hops_jumped": route_taken.len(),
         "route_taken": route_taken,
         "final_system_id": snap.solar_system_id,
         "shaded": shaded,
     });
+    if let Some(floor_kg) = if_below_kg {
+        summary["if_below_kg"] = json!(floor_kg);
+        summary["stop_mission"] = json!(true);
+        if let Some(ready_kg) = ready_fuel_checked {
+            summary["ready_fuel_kg"] = json!((ready_kg * 10.0).round() / 10.0);
+        }
+    }
     if let Some(ref sink) = home_opts.log {
         sink.write("decision", "go_home_completed", summary.clone());
     }
     Ok(summary)
+}
+
+/// Reads current ready fuel (kg, tanks plus D-Fuel in the cargo hold), retrying once after a
+/// brief pause if `get_vitals` reports the transient post-cast empty-tank reading.
+async fn read_ready_fuel_kg(client: &mut impl GhostClient, poll_interval: Duration) -> Result<f64> {
+    let mut bay_fuel_kg = None;
+    let mut cargo = Value::Null;
+    for attempt in 0..2 {
+        if attempt > 0 && !poll_interval.is_zero() {
+            tokio::time::sleep(Duration::from_secs(1).min(poll_interval)).await;
+        }
+        let asks = [("get_vitals", json!({})), ("list_cargo", json!({}))];
+        let mut replies = client.call_batch(&asks).await?.into_iter();
+        let vitals = replies.next().context("missing get_vitals")??;
+        cargo = replies.next().context("missing list_cargo")??;
+        bay_fuel_kg = crate::fuel::tank_fuel_kg(&vitals);
+        if bay_fuel_kg.is_some() {
+            break;
+        }
+    }
+    let bay_kg = bay_fuel_kg.context("go_home could not read tank fuel from get_vitals")?;
+    let headroom = crate::fuel::compute_fuel_headroom(
+        bay_kg,
+        Some(&cargo),
+        crate::fuel::DEFAULT_PER_CAST_FUEL_KG,
+        0,
+        0.0,
+    );
+    Ok(headroom.ready_fuel_kg)
 }
 
 #[cfg(test)]
@@ -482,7 +556,7 @@ mod tests {
     async fn go_home_routes_two_gate_hops_via_list_known_systems_and_casts_to_home_point() {
         let (mut client, opts) = two_hop_trip_home();
 
-        let out = execute_go_home(&mut client, None, None, None, false, true, 0.0, &opts)
+        let out = execute_go_home(&mut client, None, None, None, false, true, None, 0.0, &opts)
             .await
             .expect("go_home must plan 2 gate hops and cast to home_point without self-blocking on bingo");
         assert_eq!(out["hops_jumped"], json!(2));
@@ -528,7 +602,7 @@ mod tests {
         let (mut client, mut opts) = two_hop_trip_home();
         opts.stack_file = Some(stack_path.clone());
         opts.active_goal_id = Some("home-run".into());
-        let out = execute_go_home(&mut client, None, None, None, false, true, 0.0, &opts)
+        let out = execute_go_home(&mut client, None, None, None, false, true, None, 0.0, &opts)
             .await
             .expect("go_home must finish while its mission is in the manifest");
         assert_eq!(out["final_system_id"], json!(30_000_001));
@@ -540,7 +614,7 @@ mod tests {
         let (mut client, mut opts) = two_hop_trip_home();
         opts.stack_file = Some(stack_path.clone());
         opts.active_goal_id = Some("home-run".into());
-        let err = execute_go_home(&mut client, None, None, None, false, true, 0.0, &opts)
+        let err = execute_go_home(&mut client, None, None, None, false, true, None, 0.0, &opts)
             .await
             .expect_err("removing the running mission must interrupt go_home");
         assert!(
@@ -607,5 +681,41 @@ mod tests {
         .await
         .expect("tier 3 atlas BFS must resolve multi-hop route");
         assert_eq!(hops, vec!["SYS-MID", "SYS-HOME"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_home_if_below_kg_skips_above_floor_and_stops_mission_below_floor() {
+        const HERE: [f64; 3] = [500_000.0, 0.0, 0.0];
+        const HOME: [f64; 3] = [500_000.0, 0.0, 5.0e10];
+        const FIELD2: [f64; 3] = [500_000.0, 5.0e10, 0.0];
+        let mission_json = json!([
+            {"do": "go_home", "if_below_kg": 800.0, "point": HOME, "shade": false},
+            {"do": "cast", "point": FIELD2}
+        ])
+        .to_string();
+        let steps = parse_mission_str(&mission_json).unwrap();
+
+        // 1. Tank fuel (400 kg) + cargo D-Fuel (500 kg) = 900 kg >= 800 kg -> skips go_home and flies leg 2.
+        let mut high = LeapGame::new(HERE, HOME, 0.0);
+        high.fuel_kg = 400.0;
+        high.hold_kg = 500.0;
+        let report = run_mission(&mut high, &steps, &RunOptions::default()).await.unwrap();
+        assert_eq!(report.steps.len(), 2, "{:?}", report.steps);
+        assert_eq!(report.steps[0].detail["skipped"], true);
+        assert_eq!(report.steps[0].detail["went_home"], false);
+        assert_eq!(high.casts.len(), 1, "expected second-leg cast to run when above floor");
+        assert!(norm(sub(high.position, FIELD2)) < 10_000.0);
+
+        // 2. Tank fuel (300 kg) + cargo D-Fuel (200 kg) = 500 kg < 800 kg -> goes home and skips leg 2.
+        let mut low = LeapGame::new(HERE, HOME, 0.0);
+        low.fuel_kg = 300.0;
+        low.hold_kg = 200.0;
+        let report = run_mission(&mut low, &steps, &RunOptions::default()).await.unwrap();
+        assert_eq!(report.steps.len(), 1, "remaining outbound legs must not run after early go_home: {:?}", report.steps);
+        assert_eq!(report.steps[0].detail["skipped"], false);
+        assert_eq!(report.steps[0].detail["went_home"], true);
+        assert_eq!(report.steps[0].detail["stop_mission"], true);
+        assert_eq!(low.casts.len(), 1, "expected only the cast home, not leg 2");
+        assert!(norm(sub(low.position, HOME)) < 10_000.0);
     }
 }

@@ -410,8 +410,12 @@ pub(crate) async fn run_steps(
         options.limits.indoors = step.is_indoors();
         options.drill_reach_m = steps.get(idx + 1).and_then(|next| next.step.drill_reach_m());
         let detail = Box::pin(execute_step(client, step, preflight.hull_damage, &options)).await?;
+        let stop_mission = detail["stop_mission"] == true;
         let (mission, step, status) = (String::new(), step.kind().into(), "ok".into());
         done.push(StepOutcome { mission, index: idx, step, status, detail });
+        if stop_mission {
+            break;
+        }
     }
     let (missions, failed, hot_reloads) = (Vec::new(), Vec::new(), Vec::new());
     Ok(RunReport { dry_run: false, preflight, missions, steps: done, failed, escapes: 0, hot_reloads })
@@ -811,6 +815,7 @@ async fn execute_step_inner(
             point,
             refuel,
             shade,
+            if_below_kg,
         } => {
             on_heap(|| execute_go_home(
                 client,
@@ -819,6 +824,7 @@ async fn execute_step_inner(
                 *point,
                 *refuel,
                 *shade,
+                *if_below_kg,
                 baseline_hull_damage,
                 options,
             ))

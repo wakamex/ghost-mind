@@ -736,6 +736,13 @@ pub enum Step {
         refuel: bool,
         #[serde(default = "default_true")]
         shade: bool,
+        /// Optional ready-fuel floor (kg, tanks plus D-Fuel in hold). When set and ready fuel is
+        /// at least this floor, `go_home` skips itself and the mission continues; when ready fuel
+        /// is below this floor, `go_home` flies home and finishes the mission early so later
+        /// outbound legs do not run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        if_below_kg: Option<f64>,
     },
     Call {
         command: String,
@@ -1446,8 +1453,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "go_home",
         executable: true,
-        fields: "system_id? | system_name?, point?, refuel?, shade?",
-        summary: "Cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in shade",
+        fields: "system_id? | system_name?, point?, refuel?, shade?, if_below_kg?",
+        summary: "Cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in shade; with if_below_kg, skips if ready fuel meets the floor and ends the mission early when it goes home",
     },
 ];
 

@@ -2400,6 +2400,24 @@ pub(crate) fn mark_one_shot_goal_completed(goals: &mut [ActiveGoal], goal_id: &s
     }
 }
 
+/// Marks the current step of `goal_id` completed and drops any remaining steps in its sequence so
+/// the mission finishes cleanly after an early return (for example `go_home` triggered by
+/// `if_below_kg`).
+pub(crate) fn mark_mission_completed(goals: &mut [ActiveGoal], goal_id: &str) {
+    for goal in goals.iter_mut().filter(|goal| goal.id == goal_id) {
+        match &mut goal.goal {
+            GoalKind::Sequence { steps, cursor } => {
+                if let Some(GoalKind::DelegatedStep { completed, .. }) = steps.get_mut(*cursor) {
+                    *completed = true;
+                }
+                steps.truncate((*cursor + 1).min(steps.len()));
+            }
+            GoalKind::DelegatedStep { completed, .. } => *completed = true,
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot> {
     let mut map = HashMap::new();
     for m in ind["modules"].as_array().into_iter().flatten() {

@@ -1296,6 +1296,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut point = None;
             let mut refuel = true;
             let mut shade = true;
+            let mut if_below_kg = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("system_id=") {
                     system_id = Some(v.parse().context("invalid system_id")?);
@@ -1318,6 +1319,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     shade = true;
                 } else if let Some(v) = tok.strip_prefix("shade=") {
                     shade = v.parse().context("invalid shade boolean")?;
+                } else if let Some(v) = tok.strip_prefix("if_below_kg=") {
+                    if_below_kg = Some(v.parse().context("invalid go_home if_below_kg")?);
                 } else {
                     bail!("unknown go_home token \"{tok}\"");
                 }
@@ -1328,6 +1331,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 point,
                 refuel,
                 shade,
+                if_below_kg,
             })
         }
         "kite_drill" => {
@@ -2161,6 +2165,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             point,
             refuel,
             shade,
+            if_below_kg,
         } => {
             let mut s = "go_home".to_owned();
             if let Some(id) = system_id {
@@ -2177,6 +2182,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if !shade {
                 s.push_str(" shade=false");
+            }
+            if let Some(kg) = if_below_kg {
+                s.push_str(&format!(" if_below_kg={kg}"));
             }
             Ok(s)
         }
@@ -2789,6 +2797,7 @@ pub(crate) fn describe_step(step: &Step) -> String {
             point,
             refuel,
             shade,
+            if_below_kg,
         } => {
             let dest = match (system_name, system_id) {
                 (Some(name), Some(id)) => format!("system \"{name}\" ({id})"),
@@ -2799,7 +2808,10 @@ pub(crate) fn describe_step(step: &Step) -> String {
             let pt = point
                 .map(|p| format!(" at [{:.0}, {:.0}, {:.0}]", p[0], p[1], p[2]))
                 .unwrap_or_default();
-            format!("Route home to {dest}{pt} (refuel={refuel}, shade={shade})")
+            let cond = if_below_kg
+                .map(|kg| format!(" if ready fuel < {kg:.0} kg (ending mission early)"))
+                .unwrap_or_default();
+            format!("Route home to {dest}{pt}{cond} (refuel={refuel}, shade={shade})")
         }
         Step::KiteDrill { pilot: Some(id), unarmed: Some(true), .. } => {
             format!("Unarmed kite_drill rehearsal against player pilot {id}")
@@ -3260,7 +3272,7 @@ allow scopes observe, nav, ship
 allow actions go_home
 ---
 go_home
-go_home system_id=30000001 system="SYS-HOME" point=10000,20000,-30000 refuel=false shade=false
+go_home system_id=30000001 system="SYS-HOME" point=10000,20000,-30000 refuel=false shade=false if_below_kg=800
 "#;
         let m = parse_mission_doc_str(src).unwrap();
         assert_eq!(m.steps.len(), 2);

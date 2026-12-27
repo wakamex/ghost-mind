@@ -810,6 +810,14 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_unused".into(), message });
                 }
             }
+            Step::GoHome { point, if_below_kg, .. } => {
+                if let Some(p) = point {
+                    check_vec3(p, idx, "point", &mut diagnostics);
+                }
+                if let Some(kg) = if_below_kg {
+                    check_positive(*kg, idx, "if_below_kg", &mut diagnostics);
+                }
+            }
             Step::Call {
                 command, arguments, ..
             } => {
@@ -880,7 +888,11 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
     for ms in steps {
         match &ms.step {
             Step::Shade { .. } => shaded = true,
-            Step::GoHome { shade, .. } => shaded = *shade,
+            Step::GoHome { shade, if_below_kg, .. } => {
+                if if_below_kg.is_none() {
+                    shaded = *shade;
+                }
+            }
             Step::Travel { shade, .. } => shaded = *shade == Some(true),
             Step::Dock { stay, .. } => shaded = *stay,
             Step::Wait { .. }

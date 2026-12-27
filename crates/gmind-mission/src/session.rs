@@ -19,7 +19,8 @@ use crate::arbiter::{
     GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
     current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
-    goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed,
+    goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_mission_completed,
+    mark_one_shot_goal_completed,
     mission_to_active_goal, parse_industry_slots, partner, pilot_target_for, progress_of, retire, should_use_leap, spars_with,
     stands_raiders, want_ship,
 };
@@ -2362,6 +2363,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.status.last_event = Some(format!("round_done: {}", win.goal_id));
                 self.save();
             }
+            ShipCommand::ExecuteStep { .. } if found["stop_mission"] == true => {
+                mark_mission_completed(&mut self.state.goals, &win.goal_id);
+            }
             ShipCommand::ExecuteStep { .. } => mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id),
             _ => {}
         }
@@ -2507,7 +2511,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
         let (way, sha, steps, what) = if policy.uses_route_home() {
-            let step = Step::GoHome { system_id: None, system_name: None, point: None, refuel: true, shade: true };
+            let step = Step::GoHome {
+                system_id: None,
+                system_name: None,
+                point: None,
+                refuel: true,
+                shade: true,
+                if_below_kg: None,
+            };
             let note = Some("route-aware bingo-fuel return home".into());
             let what = json!({
                 "triggered_by_goal": goal_id,
