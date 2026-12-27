@@ -3300,6 +3300,7 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         scanner_id: None,
         scan_in_flight: None,
         scan_retry_at: None,
+        scan_cloak_broken: false,
         scan_unavailable: false,
         last_scan: None,
         leaps: true,
@@ -3723,6 +3724,24 @@ async fn kite_drill_self_scans_for_npc_pilot_and_hunt_targets_before_giving_up()
     no_scan_game.scans_refused = Some("no scanner");
     let (out, _) = drill(&mut no_scan_game, json!({"max_shots": 1, "watch_s": 10.0}), RunOptions::default()).await;
     assert!(format!("{:#}", out.unwrap_err()).contains(NO_TARGET));
+
+    // 5. Persistent cloak refusal on Drill inline scan breaks cloak at most once instead of spinning.
+    let mut cloak_stuck = range(&[]);
+    cloak_stuck.scans_refused = Some(
+        "Interference from the cloaking you are doing is preventing your systems from functioning at this time.",
+    );
+    let (out, _) = drill(&mut cloak_stuck, json!({"max_shots": 1, "watch_s": 12.0}), RunOptions::default()).await;
+    assert!(format!("{:#}", out.unwrap_err()).contains(NO_TARGET));
+    assert!(
+        cloak_stuck.calls.get("directional_scan").copied().unwrap_or(0) <= 2,
+        "Drill must break cloak at most once instead of spinning on persistent cloak refusal, got {:?}",
+        cloak_stuck.calls
+    );
+    assert!(
+        cloak_stuck.calls.get("set_throttle").copied().unwrap_or(0) <= 2,
+        "Drill must issue at most one cloak-break pulse, got {:?}",
+        cloak_stuck.calls
+    );
 }
 
 #[tokio::test(start_paused = true)]

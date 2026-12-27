@@ -4,12 +4,14 @@
 //! everything is down, the Leap included. A hot hull lowers what the generator gives.
 
 use crate::exec::ExecContext;
+use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
 use crate::exec::pace::{Patience, Trend};
 use crate::resolve::{find_cargo_item, resolve_module};
 use crate::step::{ExteriorSpot, ModuleTarget};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 /// How many looks in a row may find no more power than before until a wait for it is over.
 const LOOKS_WITHOUT_GAIN: usize = 10;
@@ -90,12 +92,28 @@ pub(crate) async fn execute_set_module_online(
     online: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "set_module_online").await?;
     let resolved = resolve_module(client, module).await?;
     if online && !resolved.online {
         wait_for_power(client, &resolved.module_id, ctx).await?;
     }
     let order = json!({"module_id": resolved.module_id, "online": online});
-    let result = client.call("set_module_online", order).await?;
+    let started = tokio::time::Instant::now();
+    let result = match client.call("set_module_online", order.clone()).await {
+        Ok(res) => res,
+        Err(err)
+            if is_cloak_refusal(
+                client,
+                Some(&format!("{err:#}")),
+                started.elapsed().min(Duration::from_secs(12)),
+            )
+            .is_some()
+                && break_cloak(client, ctx, "set_module_online refused while cloaked").await? =>
+        {
+            client.call("set_module_online", order).await?
+        }
+        Err(err) => return Err(err),
+    };
     Ok(json!({"module": resolved.type_name, "online": online, "result": result}))
 }
 
@@ -114,10 +132,26 @@ pub(crate) async fn execute_install(
     module_type: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "install").await?;
     let item_id = in_the_hold(client, module_type).await?;
     wait_for_power(client, &item_id, ctx).await?;
-    let result = fit_inside(client, &item_id)
-        .await?
+    let started = tokio::time::Instant::now();
+    let fitted = match fit_inside(client, &item_id).await {
+        Ok(res) => res,
+        Err(err)
+            if is_cloak_refusal(
+                client,
+                Some(&format!("{err:#}")),
+                started.elapsed().min(Duration::from_secs(12)),
+            )
+            .is_some()
+                && break_cloak(client, ctx, "install refused while cloaked").await? =>
+        {
+            fit_inside(client, &item_id).await?
+        }
+        Err(err) => return Err(err),
+    };
+    let result = fitted
         .with_context(|| format!("no interior fit spot available for \"{module_type}\""))?;
     Ok(json!({"type": module_type, "result": result}))
 }
@@ -130,10 +164,26 @@ pub(crate) async fn execute_install_exterior(
     want_spot: Option<&ExteriorSpot>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "install_exterior").await?;
     let item_id = in_the_hold(client, module_type).await?;
     wait_for_power(client, &item_id, ctx).await?;
-    let (spot, result) = fit_outside(client, &item_id, facing, want_spot)
-        .await?
+    let started = tokio::time::Instant::now();
+    let fitted = match fit_outside(client, &item_id, facing, want_spot).await {
+        Ok(res) => res,
+        Err(err)
+            if is_cloak_refusal(
+                client,
+                Some(&format!("{err:#}")),
+                started.elapsed().min(Duration::from_secs(12)),
+            )
+            .is_some()
+                && break_cloak(client, ctx, "install_exterior refused while cloaked").await? =>
+        {
+            fit_outside(client, &item_id, facing, want_spot).await?
+        }
+        Err(err) => return Err(err),
+    };
+    let (spot, result) = fitted
         .with_context(|| match want_spot {
             Some(want) => format!(
                 "requested exterior fit spot (section_id={}, level={}, x={}, y={}, rotation={:?}) is not among the game's listed fit spots for \"{module_type}\"",
@@ -149,12 +199,14 @@ pub(crate) async fn execute_uninstall(
     client: &mut impl GhostClient,
     module_type: Option<&str>,
     module_id: Option<u64>,
+    ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     if let Some(want) = module_type
         && want.trim().is_empty()
     {
         bail!("uninstall step type must not be empty");
     }
+    ensure_uncloaked(client, ctx, "uninstall").await?;
     let module_type = module_type.map(str::trim);
     let resolved = match (module_id, module_type) {
         (Some(id), want_type) => {
@@ -170,9 +222,23 @@ pub(crate) async fn execute_uninstall(
         (None, Some(want)) => resolve_module(client, &ModuleTarget::ByName(want.to_owned())).await?,
         (None, None) => bail!("uninstall step requires type or module_id"),
     };
-    let result = client
-        .call("uninstall_module", json!({"module_id": resolved.module_id}))
-        .await?;
+    let order = json!({"module_id": resolved.module_id});
+    let started = tokio::time::Instant::now();
+    let result = match client.call("uninstall_module", order.clone()).await {
+        Ok(res) => res,
+        Err(err)
+            if is_cloak_refusal(
+                client,
+                Some(&format!("{err:#}")),
+                started.elapsed().min(Duration::from_secs(12)),
+            )
+            .is_some()
+                && break_cloak(client, ctx, "uninstall refused while cloaked").await? =>
+        {
+            client.call("uninstall_module", order).await?
+        }
+        Err(err) => return Err(err),
+    };
     Ok(json!({"type": resolved.type_name, "module_id": resolved.module_id, "result": result}))
 }
 
@@ -438,10 +504,39 @@ mod tests {
         client.set_default("install_exterior_module", json!({"ok": true}));
 
         // Uninstall by module_id succeeds and rejects a mismatched type.
-        let out = execute_uninstall(&mut client, Some("Railgun"), Some(42)).await.unwrap();
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_uninstall(&mut client, Some("Railgun"), Some(42), &mut ctx).await.unwrap();
         assert_eq!(out["module_id"], 42);
-        let mismatch = execute_uninstall(&mut client, Some("Railgun"), Some(43)).await.unwrap_err();
+        let mismatch = execute_uninstall(&mut client, Some("Railgun"), Some(43), &mut ctx).await.unwrap_err();
         assert!(mismatch.to_string().contains("not \"Railgun\""), "{mismatch}");
+
+        // SetModuleOnline breaks gate cloak and retries when refused for cloaking interference.
+        client.push_reply("get_ship_state", json!({"in_space": true, "speed": 0.0, "mode_name": "stop"}));
+        client.set_default("get_ship_state", json!({"in_space": true, "speed": 4.0, "mode_name": "manual"}));
+        client.set_default("get_flight_input", json!({"suppressed": false}));
+        client.set_default("set_throttle", json!({"issued": true}));
+        client.set_default("stop", json!({"issued": true}));
+        client.push_error(
+            "set_module_online",
+            gmind_client::GameError::new(
+                -32000,
+                "refused",
+                "Interference from the cloaking you are doing is preventing your systems from functioning at this time.",
+            ),
+        );
+        client.set_default("set_module_online", json!({"online": true}));
+        let mod_out = execute_set_module_online(&mut client, &ModuleTarget::ByName("Railgun".into()), true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(mod_out["online"], true);
+        assert!(
+            client
+                .history()
+                .iter()
+                .any(|c| c.command == "set_throttle" && c.arguments["fraction"].as_f64().unwrap_or(0.0) > 0.0),
+            "expected cloak-breaking throttle pulse before retrying set_module_online"
+        );
 
         // InstallExterior with exact listed spot stops paging on page 0 even when truncated=true,
         // and picks quarter_turns=2.
@@ -457,8 +552,6 @@ mod tests {
         );
         let list_calls_before = client.history().iter().filter(|c| c.command == "list_exterior_spots").count();
         let want = ExteriorSpot { section_id: 2, level: 1, x: 6, y: 5, rotation: Some(2) };
-        let opts = RunOptions::default();
-        let mut ctx = ExecContext::new(0.0, &opts);
         let fitted = execute_install_exterior(&mut client, "Railgun", None, Some(&want), &mut ctx).await.unwrap();
         assert_eq!(fitted["spot"]["quarter_turns"], 2);
         let list_calls_after = client.history().iter().filter(|c| c.command == "list_exterior_spots").count();
@@ -497,7 +590,7 @@ mod tests {
         .unwrap();
         let empty_report = lint_mission(&empty_doc, LintOptions { strict: true });
         assert!(empty_report.diagnostics.iter().any(|d| d.code == "uninstall_missing_target"));
-        let empty_err = execute_uninstall(&mut client, Some("  "), None).await.unwrap_err();
+        let empty_err = execute_uninstall(&mut client, Some("  "), None, &mut ctx).await.unwrap_err();
         assert!(empty_err.to_string().contains("must not be empty"), "{empty_err}");
     }
 }

@@ -7,7 +7,7 @@ use crate::exec::ExecContext;
 use crate::exec::beam::{Rock, cut};
 use crate::exec::escape::break_off;
 use crate::exec::gate::{check_signals, check_step_snapshot, verify_snapshot};
-use crate::exec::flight::wait_for_flight_unsuppressed;
+use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal, wait_for_flight_unsuppressed};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
     NoWay, cast_out_cold_space, fly_into_shade, go_beside, order_flight, safe_unit_toward, travel_near,
@@ -671,39 +671,75 @@ pub struct HarvestParams<'a> {
 /// Runs a directional scan and returns once it has ended, which takes the game 7.2 s and after which
 /// what it found is listed. False when the game does not take it.
 async fn run_scan(client: &mut impl GhostClient, args: Value, ctx: &mut ExecContext<'_>) -> Result<bool> {
-    let Some(longest) = start_scan(client, args, ctx).await else {
-        return Ok(false);
-    };
-    let ended = ctx.watch(client, &["scan_finished"], longest, "scanning").await?;
-    check_scan(client, &ended.unwrap_or_default())?;
-    Ok(true)
+    let mut broke_cloak = false;
+    loop {
+        let started = Instant::now();
+        let longest = match start_scan(client, args.clone(), ctx).await {
+            Ok(longest) => longest,
+            Err(err) => {
+                let err_text = format!("{err:#}");
+                let within = started.elapsed().min(SCAN_LONGEST);
+                if is_cloak_refusal(client, Some(&err_text), within).is_some() {
+                    if !broke_cloak && break_cloak(client, ctx, "harvest scan refused while cloaked").await? {
+                        broke_cloak = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(false);
+            }
+        };
+        let ended = ctx.watch(client, &["scan_finished"], longest, "scanning").await?;
+        let ended = ended.unwrap_or_default();
+        let within = started.elapsed().min(SCAN_LONGEST);
+        if let Err(err) = check_scan_within(client, &ended, within) {
+            let err_text = format!("{err:#}");
+            if !broke_cloak
+                && is_cloak_refusal(client, Some(&err_text), within).is_some()
+                && break_cloak(client, ctx, "harvest scan refused while cloaked").await?
+            {
+                broke_cloak = true;
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(true);
+    }
 }
 
 /// Fails when a scan `ended` without having looked, with what the game says of it, such as that the ship's own shield is
 /// up. Not when only the charge was short, because the next scan may have enough.
+#[cfg(test)]
 pub(crate) fn check_scan(client: &impl GhostClient, ended: &Value) -> Result<()> {
+    check_scan_within(client, ended, SCAN_LONGEST)
+}
+
+/// Same as [`check_scan`], restricting notify `game_message` lookup to `within` (call-scoped) so a
+/// stale notification from an earlier scan or cloak refusal cannot attach to a later unrelated error.
+pub(crate) fn check_scan_within(client: &impl GhostClient, ended: &Value, within: Duration) -> Result<()> {
     let (outcome, reason) = (&ended["payload"]["outcome"], &ended["payload"]["reason"]);
     if outcome != "failed" || reason == "NOT_ENOUGH_ENERGY" {
         return Ok(());
     }
-    let told = client.recent_events("game_message", SCAN_LONGEST).unwrap_or_default();
+    let told = client.recent_events("game_message", within).unwrap_or_default();
     let note = told.iter().rev().map(|message| &message["payload"]).find(|told| told["kind"] == "notify");
     let texts = [Some(reason), note.map(|told| &told["text"])].into_iter().flatten().filter_map(Value::as_str);
     bail!("the scan failed: {}", texts.collect::<Vec<_>>().join(": "))
 }
 
-/// Starts a directional scan as soon as the game lets the ship, and returns how long to wait for its end
-/// at most. `None` when the game refuses it.
+/// Starts a directional scan as soon as the game lets the ship (ending any post-gate-jump cloak
+/// first), and returns how long to wait for its end at most.
 pub(crate) async fn start_scan(
     client: &mut impl GhostClient,
     args: Value,
     ctx: &mut ExecContext<'_>,
-) -> Option<Duration> {
+) -> Result<Duration> {
+    ensure_uncloaked(client, ctx, "directional scan").await?;
     wait_for_flight_unsuppressed(client, ctx.options).await;
     // Forgets a scan that ended before this one.
     let _ = client.wait_event(&[], Duration::ZERO).await;
-    client.call("directional_scan", args).await.ok()?;
-    Some(up_to(SCAN_LONGEST, ctx.options.poll_interval))
+    client.call("directional_scan", args).await?;
+    Ok(up_to(SCAN_LONGEST, ctx.options.poll_interval))
 }
 
 /// Tells parked players from moving ones, which takes two looks at ships whose speed the game does not

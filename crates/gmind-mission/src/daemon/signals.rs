@@ -1,4 +1,9 @@
 use super::*;
+use crate::exec::flight::is_self_cloak_error;
+use tokio::time::Instant;
+
+/// How long a post-gate-jump cloak lasts (60 s server timer plus a small margin).
+const GATE_CLOAK_DURATION: Duration = Duration::from_secs(65);
 
 /// A jump through a gate, by the ids of the two systems and the name of the second.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +40,8 @@ pub struct EventSignals {
     cast_to: AtomicU64,
     /// The same for the owner loop, until it takes it.
     cast_arrived: Mutex<Option<u64>>,
+    /// Deadline while the ship is known to be under a post-gate-jump cloak.
+    cloaked_until: Mutex<Option<Instant>>,
     /// Every event, for the client whose waits inside a step end when theirs arrives.
     pub feed: Arc<EventFeed>,
     combat_messages: Mutex<VecDeque<(u64, Value)>>,
@@ -149,6 +156,11 @@ impl EventSignals {
         let mut combat = false;
         match event_name {
             "game_message" => {
+                if payload["kind"] == "notify"
+                    && payload["text"].as_str().is_some_and(is_self_cloak_error)
+                {
+                    self.note_cloaked();
+                }
                 if is_incoming_combat_hit(&payload) {
                     self.incoming_combat_hit.store(true, Ordering::Release);
                     if let Ok(mut q) = self.combat_messages.lock() {
@@ -183,17 +195,19 @@ impl EventSignals {
             }
             "dock_changed" => {
                 self.dock_changed.store(true, Ordering::Release);
+                self.clear_cloak();
                 urgent_wake = true;
             }
             "jumped" => {
                 let system = |key: &str| payload[key].as_u64().unwrap_or(0);
                 let (from, to) = (system("from_solar_system_id"), system("to_solar_system_id"));
-                // A cast to another system ends with a jump, too.
-                if self.cast_to.swap(0, Ordering::AcqRel) != to
-                    && let Ok(mut jumps) = self.gate_jumps.lock()
-                {
-                    let to_name = payload["to_solar_system_name"].as_str().map(str::to_owned);
-                    jumps.push(GateJump { from, to, to_name });
+                // A cast to another system ends with a jump, too. Only a gate jump grants a gate cloak.
+                if self.cast_to.swap(0, Ordering::AcqRel) != to {
+                    self.note_cloaked();
+                    if let Ok(mut jumps) = self.gate_jumps.lock() {
+                        let to_name = payload["to_solar_system_name"].as_str().map(str::to_owned);
+                        jumps.push(GateJump { from, to, to_name });
+                    }
                 }
                 urgent_wake = true;
             }
@@ -208,6 +222,7 @@ impl EventSignals {
                     *arrived = Some(landed_in);
                 }
                 if cast_got_away(&payload) {
+                    self.clear_cloak();
                     // Whoever hit or locked the ship before the cast is not where it is now.
                     for signal in
                         [&self.incoming_combat_hit, &self.attacked_by, &self.locked_by, &self.hull_low]
@@ -292,6 +307,34 @@ impl EventSignals {
 
     pub fn take_got_away(&self) -> bool {
         self.got_away.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks the ship as under a post-gate-jump cloak until the 60 s timer (plus margin) elapses
+    /// or [`Self::clear_cloak`] is called.
+    pub(crate) fn note_cloaked(&self) {
+        if let Ok(mut guard) = self.cloaked_until.lock() {
+            *guard = Some(Instant::now() + GATE_CLOAK_DURATION);
+        }
+    }
+
+    /// Clears the post-gate-jump cloak flag once the ship has moved, cast, docked, or uncloaked.
+    pub(crate) fn clear_cloak(&self) {
+        if let Ok(mut guard) = self.cloaked_until.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Whether the ship is currently known to be under a post-gate-jump cloak.
+    pub(crate) fn is_cloaked(&self) -> bool {
+        if let Ok(mut guard) = self.cloaked_until.lock()
+            && let Some(until) = *guard
+        {
+            if Instant::now() < until {
+                return true;
+            }
+            *guard = None;
+        }
+        false
     }
 
     /// Feeds the signals from the messages of a subscribed connection until it closes.

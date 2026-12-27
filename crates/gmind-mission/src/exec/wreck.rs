@@ -44,7 +44,8 @@ use crate::exec::ExecContext;
 use crate::exec::cast::{LANDS_BESIDE_M, cast_near};
 use crate::exec::dock::{FuelWanted, drop_unwanted, effective_drop, execute_refuel, loot_with_room, see_emptied};
 use crate::exec::escape::Interrupted;
-use crate::exec::harvest::{check_scan, start_scan};
+use crate::exec::flight::{break_cloak, is_cloak_refusal};
+use crate::exec::harvest::{check_scan_within, start_scan};
 use crate::exec::leap::{LONGEST_LOOK_M, LOOKS_AT_ONCE, shut_off};
 use crate::exec::nav::{
     NoWay, PASS_FROM_M, order_flight, raid_at, safe_unit_toward, travel_into_reach, travel_point_multihop,
@@ -506,21 +507,56 @@ impl Round {
         wanted: Option<&str>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<bool> {
+        if self.scanner.is_none() {
+            return Ok(false);
+        }
         // What a scan shows may drop out of view a second later, and a look that is answered after that misses it.
         let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
         let cone = json!({"module_id": self.scanner, "angle": 45.0, "x": x, "y": y, "z": z});
-        let longest = start_scan(client, cone, ctx).await.unwrap_or_default();
-        let ends = Instant::now() + longest;
+        let mut broke_cloak = false;
         loop {
-            let news = ["scan_finished", "object_added"];
-            let event = ctx.watch(client, &news, ends - Instant::now(), "scanning").await?.unwrap_or_default();
-            self.look_around(client, f64::INFINITY, ctx).await;
-            if wanted.is_some_and(|id| self.in_view.contains(id)) {
-                return Ok(false);
-            }
-            if event["event"] != "object_added" {
-                check_scan(client, &event)?;
-                return Ok(event["payload"]["outcome"] == "finished");
+            let scan_started = Instant::now();
+            let longest = match start_scan(client, cone.clone(), ctx).await {
+                Ok(longest) => longest,
+                Err(err) => {
+                    let err_text = format!("{err:#}");
+                    let within = scan_started.elapsed().min(Duration::from_secs(12));
+                    if is_cloak_refusal(client, Some(&err_text), within).is_some() {
+                        if !broke_cloak && break_cloak(client, ctx, "wreck scan refused while cloaked").await? {
+                            broke_cloak = true;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return Ok(false);
+                }
+            };
+            let ends = Instant::now() + longest;
+            let retry_after_cloak = loop {
+                let news = ["scan_finished", "object_added"];
+                let event = ctx.watch(client, &news, ends - Instant::now(), "scanning").await?.unwrap_or_default();
+                self.look_around(client, f64::INFINITY, ctx).await;
+                if wanted.is_some_and(|id| self.in_view.contains(id)) {
+                    return Ok(false);
+                }
+                if event["event"] != "object_added" {
+                    let within = scan_started.elapsed().min(Duration::from_secs(12));
+                    if let Err(err) = check_scan_within(client, &event, within) {
+                        let err_text = format!("{err:#}");
+                        if !broke_cloak
+                            && is_cloak_refusal(client, Some(&err_text), within).is_some()
+                            && break_cloak(client, ctx, "wreck scan refused while cloaked").await?
+                        {
+                            break true;
+                        }
+                        return Err(err);
+                    }
+                    return Ok(event["payload"]["outcome"] == "finished");
+                }
+            };
+            if retry_after_cloak {
+                broke_cloak = true;
+                continue;
             }
         }
     }
@@ -588,6 +624,7 @@ impl Round {
     ) -> Result<()> {
         // An order to a printer could hold the loot back until the wreck is out of view again.
         let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
+        let mut loot_started = Instant::now();
         let mut looted = loot_with_room(client, id, self.room_m3, ctx).await?;
         if let Err(ref refusal) = looted {
             if refusal.to_string().contains("No object") {
@@ -599,20 +636,37 @@ impl Round {
                 come_to_rest(client, ctx).await?;
                 travel_into_reach(client, wreck.position, Some(id), self.standoff_m, f64::INFINITY, ctx).await?;
             }
+            loot_started = Instant::now();
             looted = loot_with_room(client, id, self.room_m3, ctx).await?;
         }
-        if let Ok(answer) = looted {
-            let stacks = answer["contents"].as_array().into_iter().flatten();
-            let feral_data = stacks.filter(|stack| stack["type_name"] == "Feral Data");
-            let feral_data: f64 = feral_data.filter_map(|stack| stack["quantity"].as_f64()).sum();
-            self.note(ctx, |so_far| {
-                so_far.finds.total_looted += 1;
-                so_far.finds.feral_data += feral_data as u64;
-            });
-            // Others may see this, so it names no place.
-            let Finds { total_looted, feral_data, .. } = self.so_far.finds;
-            let opened = json!({"goal_id": ctx.options.active_goal_id, "wrecks": total_looted, "feral_data": feral_data});
-            ctx.options.log_decision("wrecks_opened", opened);
+        match looted {
+            Ok(answer) => {
+                let stacks = answer["contents"].as_array().into_iter().flatten();
+                let feral_data = stacks.filter(|stack| stack["type_name"] == "Feral Data");
+                let feral_data: f64 = feral_data.filter_map(|stack| stack["quantity"].as_f64()).sum();
+                self.note(ctx, |so_far| {
+                    so_far.finds.total_looted += 1;
+                    so_far.finds.feral_data += feral_data as u64;
+                });
+                // Others may see this, so it names no place.
+                let Finds { total_looted, feral_data, .. } = self.so_far.finds;
+                let opened = json!({"goal_id": ctx.options.active_goal_id, "wrecks": total_looted, "feral_data": feral_data});
+                ctx.options.log_decision("wrecks_opened", opened);
+            }
+            Err(refusal) => {
+                let why = format!("{refusal:#}");
+                ctx.options.log_decision(
+                    "loot_refused",
+                    json!({"ball_id": id, "kind": wreck.kind, "reason": why}),
+                );
+                let within = loot_started.elapsed().min(Duration::from_secs(12));
+                if is_cloak_refusal(client, Some(&why), within).is_some() {
+                    return Err(refusal);
+                }
+                self.note(ctx, |so_far| {
+                    so_far.finds.left_out.push(format!("{}: {why}", wreck.kind));
+                });
+            }
         }
         Ok(())
     }

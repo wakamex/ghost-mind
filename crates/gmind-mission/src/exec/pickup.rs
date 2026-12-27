@@ -6,6 +6,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{is_full_hold_error, see_emptied};
+use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
 use crate::exec::harvest::approach_object_for_harvest;
 use crate::exec::nav::{NoWay, check_here};
 use crate::exec::pace::{Patience, up_to};
@@ -37,11 +38,31 @@ pub(crate) async fn reel_in(
     type_name: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Reeled> {
+    ensure_uncloaked(client, ctx, "taking loose item").await?;
     let before = count_cargo_qty(client, type_name).await?;
     // Forgets the boxes that came before.
     client.wait_event(&[], Duration::ZERO).await?;
+    let take_started = tokio::time::Instant::now();
     if let Err(err) = client.call("take", json!({"ball_id": ball_id})).await {
-        return Ok(Reeled { units: 0.0, left: Some(format!("{err:#}")) });
+        let err_text = format!("{err:#}");
+        let within = take_started.elapsed().min(Duration::from_secs(12));
+        if is_cloak_refusal(client, Some(&err_text), within).is_some() {
+            if break_cloak(client, ctx, "take refused while cloaked").await? {
+                let retry_started = tokio::time::Instant::now();
+                if let Err(retry_err) = client.call("take", json!({"ball_id": ball_id})).await {
+                    let retry_text = format!("{retry_err:#}");
+                    let retry_within = retry_started.elapsed().min(Duration::from_secs(12));
+                    if is_cloak_refusal(client, Some(&retry_text), retry_within).is_some() {
+                        return Err(retry_err);
+                    }
+                    return Ok(Reeled { units: 0.0, left: Some(retry_text) });
+                }
+            } else {
+                return Err(err);
+            }
+        } else {
+            return Ok(Reeled { units: 0.0, left: Some(err_text) });
+        }
     }
     let look = up_to(REEL_LOOK, ctx.options.poll_interval);
     let mut patience = Patience::new(REEL_LOOKS, look);

@@ -9,8 +9,8 @@
 
 use crate::daemon::NeedsAnswers;
 use crate::exec::ExecContext;
-use crate::exec::flight::wait_for_flight_unsuppressed;
-use crate::exec::harvest::check_scan;
+use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal, wait_for_flight_unsuppressed};
+use crate::exec::harvest::check_scan_within;
 use crate::exec::pace::up_to;
 use crate::mission::Requirements;
 use crate::plan::{UNMET, what_is_lacking};
@@ -278,8 +278,11 @@ where
         return Ok(ConeScanOutcome::Unavailable);
     };
 
+    ensure_uncloaked(client, ctx, why).await?;
+
     let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
     let mut retries = 0usize;
+    let mut broke_cloak = false;
     let overall_end = Instant::now() + max_wait;
     loop {
         wait_for_flight_unsuppressed(client, ctx.options).await;
@@ -291,14 +294,24 @@ where
             "y": y,
             "z": z,
         });
+        let scan_started = Instant::now();
         if let Err(err) = client.call("directional_scan", cone).await {
+            let err_text = format!("{err:#}");
+            let within = scan_started.elapsed().min(SCAN_LONGEST);
+            if !broke_cloak
+                && is_cloak_refusal(client, Some(&err_text), within).is_some()
+                && break_cloak(client, ctx, why).await?
+            {
+                broke_cloak = true;
+                continue;
+            }
             ctx.options.log_decision(
                 "drill_scan",
                 json!({
                     "why": why,
                     "cone": cone_idx + 1,
                     "found": false,
-                    "refused": format!("{err:#}"),
+                    "refused": err_text,
                 }),
             );
             return Ok(ConeScanOutcome::Unavailable);
@@ -370,10 +383,19 @@ where
             }
             return Ok(ConeScanOutcome::Clear);
         }
-        if check_scan(client, &outcome).is_err() {
+        let within = scan_started.elapsed().min(SCAN_LONGEST);
+        if let Err(err) = check_scan_within(client, &outcome, within) {
+            let err_text = format!("{err:#}");
+            if !broke_cloak
+                && is_cloak_refusal(client, Some(&err_text), within).is_some()
+                && break_cloak(client, ctx, why).await?
+            {
+                broke_cloak = true;
+                continue;
+            }
             ctx.options.log_decision(
                 "drill_scan",
-                json!({"why": why, "cone": cone_idx + 1, "found": false, "refused": true}),
+                json!({"why": why, "cone": cone_idx + 1, "found": false, "refused": err_text}),
             );
             return Ok(ConeScanOutcome::Unavailable);
         }
@@ -458,6 +480,8 @@ pub async fn execute_scan_around(
     let solar_system_id = ship.as_ref().and_then(|s| s["solar_system_id"].as_u64());
     let position = ship.as_ref().and_then(|s| parse_vec3(&s["position"]));
 
+    ensure_uncloaked(client, ctx, "scan_around").await?;
+
     let mut seen: BTreeMap<String, ScannedShip> = BTreeMap::new();
     let mut known_npcs: HashSet<String> = HashSet::new();
     capture_player_ships(client, &mut seen, &mut known_npcs).await;
@@ -465,6 +489,7 @@ pub async fn execute_scan_around(
     let dirs = all_around_directions();
     let mut scans_completed = 0usize;
     let mut scans_failed = 0usize;
+    let mut broke_cloak = false;
 
     // Hold NeedsAnswers so background machine orders never delay looks during the 1 to 10 s window.
     let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
@@ -481,7 +506,18 @@ pub async fn execute_scan_around(
                 "y": y,
                 "z": z,
             });
+            let scan_started = Instant::now();
             if let Err(err) = client.call("directional_scan", cone).await {
+                let err_text = format!("{err:#}");
+                let within = scan_started.elapsed().min(SCAN_LONGEST);
+                if !broke_cloak
+                    && is_cloak_refusal(client, Some(&err_text), within).is_some()
+                {
+                    broke_cloak = true;
+                    if break_cloak(client, ctx, "scan_around refused while cloaked").await? {
+                        continue;
+                    }
+                }
                 let partial = build_report(
                     solar_system_id,
                     position,
@@ -564,7 +600,17 @@ pub async fn execute_scan_around(
                 break;
             }
 
-            if let Err(err) = check_scan(client, &outcome) {
+            let within = scan_started.elapsed().min(SCAN_LONGEST);
+            if let Err(err) = check_scan_within(client, &outcome, within) {
+                let err_text = format!("{err:#}");
+                if !broke_cloak
+                    && is_cloak_refusal(client, Some(&err_text), within).is_some()
+                {
+                    broke_cloak = true;
+                    if break_cloak(client, ctx, "scan_around refused while cloaked").await? {
+                        continue;
+                    }
+                }
                 let partial = build_report(
                     solar_system_id,
                     position,
@@ -592,10 +638,16 @@ pub async fn execute_scan_around(
         dirs.len(),
         scans_completed,
         scans_failed,
-        false,
+        scans_completed == 0 && scans_failed > 0,
         &seen,
     );
     ctx.options.log_decision("scan_around", report.clone());
+    if scans_completed == 0 && scans_failed > 0 {
+        bail!(
+            "scan_around completed 0 of {} cones ({scans_failed} failed without finishing)",
+            dirs.len()
+        );
+    }
     Ok(report)
 }
 
@@ -640,6 +692,9 @@ mod tests {
         energy_fail_once: bool,
         burst_count_on_cone_1: usize,
         timeout_cone_1: bool,
+        timeout_all: bool,
+        cloaked: bool,
+        throttle_calls: Vec<f64>,
         list_ships_calls: usize,
         refuse_reason: Option<(&'static str, &'static str)>,
         modules: Vec<Value>,
@@ -654,6 +709,9 @@ mod tests {
                 energy_fail_once: false,
                 burst_count_on_cone_1: 0,
                 timeout_cone_1: false,
+                timeout_all: false,
+                cloaked: false,
+                throttle_calls: Vec::new(),
                 list_ships_calls: 0,
                 refuse_reason: None,
                 modules: vec![
@@ -670,15 +728,19 @@ mod tests {
         async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
             match command {
                 "list_modules" => Ok(json!({"modules": self.modules})),
-                "get_ship_state" => Ok(json!({
-                    "in_space": true,
-                    "solar_system_id": 30000001,
-                    "position": [0.0, 0.0, 0.0],
-                    "speed": 0.0,
-                    "velocity": [0.0, 0.0, 0.0],
-                    "hull_damage": 0.0,
-                    "hull_hp": 2100.0,
-                })),
+                "get_ship_state" => {
+                    let moving = self.throttle_calls.last().copied().unwrap_or(0.0).abs() > 0.01;
+                    Ok(json!({
+                        "in_space": true,
+                        "solar_system_id": 30000001,
+                        "position": [0.0, 0.0, 0.0],
+                        "speed": if moving { 5.0 } else { 0.0 },
+                        "mode_name": if moving { "manual" } else { "stop" },
+                        "velocity": [0.0, 0.0, 0.0],
+                        "hull_damage": 0.0,
+                        "hull_hp": 2100.0,
+                    }))
+                }
                 "get_vitals" => Ok(json!({
                     "in_space": true,
                     "capacitor": 500.0,
@@ -743,6 +805,16 @@ mod tests {
                     }
                     _ => bail!("No object"),
                 },
+                "set_throttle" => {
+                    let frac = arguments["fraction"].as_f64().unwrap_or(0.0);
+                    self.throttle_calls.push(frac);
+                    if frac.abs() > 0.01 {
+                        self.cloaked = false;
+                        self.refuse_reason = None;
+                    }
+                    Ok(json!({"issued": true, "requested_fraction": frac}))
+                }
+                "stop" => Ok(json!({"issued": true})),
                 "directional_scan" => {
                     assert_eq!(arguments["module_id"], json!(SCANNER_ID));
                     assert_eq!(arguments["angle"], json!(45.0));
@@ -752,7 +824,16 @@ mod tests {
                         arguments["z"].as_f64().unwrap(),
                     ];
                     self.scans.push(aim);
-                    if let Some((reason, _)) = self.refuse_reason {
+                    if self.cloaked {
+                        self.refuse_reason = Some((
+                            "REFUSED",
+                            "Interference from the cloaking you are doing is preventing your systems from functioning at this time.",
+                        ));
+                        self.pending_events.push_back(json!({
+                            "event": "scan_finished",
+                            "payload": {"outcome": "failed", "reason": "REFUSED"},
+                        }));
+                    } else if let Some((reason, _)) = self.refuse_reason {
                         self.pending_events.push_back(json!({
                             "event": "scan_finished",
                             "payload": {"outcome": "failed", "reason": reason},
@@ -763,7 +844,7 @@ mod tests {
                             "event": "scan_finished",
                             "payload": {"outcome": "failed", "reason": "NOT_ENOUGH_ENERGY"},
                         }));
-                    } else if self.timeout_cone_1 && self.scans.len() == 1 {
+                    } else if self.timeout_all || (self.timeout_cone_1 && self.scans.len() == 1) {
                         // Emit nothing so the cone times out without scan_finished.
                     } else {
                         if self.scans.len() == 1 {
@@ -998,5 +1079,36 @@ mod tests {
         assert_eq!(ships[0]["ball_id"], "b");
         assert_eq!(ships[1]["ball_id"], "a");
         assert!(ships[1].get("distance_m").is_none());
+
+        // 5. Cloaked refusal on cone 1 breaks gate cloak via set_throttle and retries cone 1 cleanly.
+        let mut cloaked = ScanMock::new();
+        cloaked.cloaked = true;
+        let report = run_mission(&mut cloaked, &steps, &RunOptions::default()).await.unwrap();
+        assert!(!cloaked.cloaked, "scan_around must break cloak when refused for cloaking interference");
+        assert!(
+            cloaked.throttle_calls.iter().any(|&f| f > 0.0),
+            "expected non-zero throttle pulse to end cloak: {:?}",
+            cloaked.throttle_calls
+        );
+        assert_eq!(report.steps[0].detail["scans_completed"], 10);
+        assert_eq!(report.steps[0].detail["scans_failed"], 0);
+
+        // 6. All cones failing without completing must fail loudly instead of returning an empty scan.
+        let mut all_failed = ScanMock::new();
+        all_failed.timeout_all = true;
+        let err = run_mission(&mut all_failed, &steps, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("completed 0 of 10 cones"), "{err:#}");
+
+        // 7. Ship-only (observe, ship) scan_around mission after a gate jump uncloaks under daemon authority.
+        let mut jumped_game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        jumped_game.signals.note_cloaked();
+        let ship_only_opts = RunOptions {
+            signals: Some(Arc::clone(&jumped_game.signals)),
+            allowed_scopes: vec!["observe".into(), "ship".into()],
+            ..RunOptions::default()
+        };
+        let report = run_mission(&mut jumped_game, &steps, &ship_only_opts).await.unwrap();
+        assert!(!jumped_game.signals.is_cloaked(), "daemon must uncloak before ship-only scan_around");
+        assert_eq!(report.steps[0].detail["scans_completed"], 10);
     }
 }

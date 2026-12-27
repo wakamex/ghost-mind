@@ -5,14 +5,209 @@ use crate::exec::dock::{docked, undock};
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near};
-use crate::exec::pace::{Patience, SOON, arrival_due};
+use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
 use crate::exec::shell::look_after;
-use crate::resolve::{norm, object_ball_id, sub};
+use crate::resolve::{add, norm, object_ball_id, parse_vec3, scale, sub};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot};
 use anyhow::{Context, Result};
 use gmind_client::GhostClient;
 use serde_json::json;
+use std::time::Duration;
+
+/// Fraction of max speed commanded briefly to end a post-gate-jump cloak.
+const CLOAK_BREAK_THROTTLE: f64 = 0.1;
+/// Maximum time to wait for a small throttle pulse to register motion and break gate cloak.
+const CLOAK_BREAK_WAIT: Duration = Duration::from_secs(2);
+/// Fallback guided nudge distance (m) if `set_throttle` alone leaves the ship in `stop` mode.
+const CLOAK_BREAK_FALLBACK_M: f64 = 200.0;
+
+/// Whether a game message or error string says our own ship's cloak is blocking an action
+/// (excluding target-cloaked lock refusals such as `DeniedTargetingTargetCloaked`).
+pub(crate) fn is_self_cloak_error(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    if low.contains("targetcloaked")
+        || low.contains("target_cloaked")
+        || low.contains("target is cloaked")
+    {
+        return false;
+    }
+    low.contains("cloaking")
+        || low.contains("whilecloaked")
+        || low.contains("while_cloaked")
+        || low.contains("while cloaked")
+        || low.contains("deniedtargetingcloaked")
+}
+
+/// Returns the most recent notify `game_message` within `within` that reports our own cloak
+/// interfering with ship systems, if any.
+pub(crate) fn recent_cloak_message(client: &impl GhostClient, within: Duration) -> Option<String> {
+    let messages = client.recent_events("game_message", within)?;
+    messages.iter().rev().find_map(|msg| {
+        let payload = &msg["payload"];
+        let text = payload["text"].as_str()?;
+        (payload["kind"] == "notify" && is_self_cloak_error(text)).then(|| text.to_owned())
+    })
+}
+
+/// Checks both an optional error text and recent `game_message` notify events for a refusal
+/// caused by our own ship being cloaked.
+pub(crate) fn is_cloak_refusal(
+    client: &impl GhostClient,
+    err_text: Option<&str>,
+    within: Duration,
+) -> Option<String> {
+    if let Some(text) = err_text.filter(|t| is_self_cloak_error(t)) {
+        return Some(text.to_owned());
+    }
+    recent_cloak_message(client, within)
+}
+
+/// If the ship is known to be under a post-gate-jump cloak, ends the cloak with a short low-throttle
+/// pulse before a scan, loot, take, or module action. No-op (zero extra RPCs) when not cloaked.
+pub(crate) async fn ensure_uncloaked(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    why: &str,
+) -> Result<bool> {
+    if !ctx.options.signals.as_ref().is_some_and(|s| s.is_cloaked()) {
+        return Ok(false);
+    }
+    break_cloak(client, ctx, why).await
+}
+
+/// Ends an active gate cloak by briefly applying non-zero throttle (`set_throttle(0.1)`) and
+/// stopping again. Returns `Ok(true)` if the ship moved (or was already moving/uncloaked), and
+/// `Ok(false)` if movement was unavailable (docked, berthed, held still, or `set_throttle` /
+/// `fly_to` failed to move the ship).
+pub(crate) async fn break_cloak(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    why: &str,
+) -> Result<bool> {
+    let clear = |ctx: &ExecContext<'_>| {
+        if let Some(signals) = &ctx.options.signals {
+            signals.clear_cloak();
+            signals.feed.forget("game_message", |ev| {
+                ev["payload"]["kind"] == "notify"
+                    && ev["payload"]["text"].as_str().is_some_and(is_self_cloak_error)
+            });
+        }
+    };
+    if let Ok(state) = client.call("get_ship_state", json!({})).await {
+        if state["in_space"] == false || state["berthed"] == true {
+            clear(ctx);
+            return Ok(false);
+        }
+        if state["max_speed"].as_f64() == Some(0.0) {
+            ctx.options.log_decision(
+                "cloak_break_failed",
+                json!({"reason": why, "error": "ship cannot move (max_speed is 0)"}),
+            );
+            return Ok(false);
+        }
+        let speed = state["speed"].as_f64().unwrap_or(0.0);
+        let frac = state["speed_fraction"].as_f64().unwrap_or(0.0);
+        if speed >= 0.5 || frac.abs() >= 0.01 {
+            clear(ctx);
+            return Ok(true);
+        }
+    }
+
+    wait_for_flight_unsuppressed(client, ctx.options).await;
+    if let Err(err) = client
+        .call("set_throttle", json!({"fraction": CLOAK_BREAK_THROTTLE}))
+        .await
+    {
+        if let Some(signals) = &ctx.options.signals {
+            signals.note_cloaked();
+        }
+        ctx.options.log_decision(
+            "cloak_break_failed",
+            json!({"reason": why, "error": format!("{err:#}")}),
+        );
+        return Ok(false);
+    }
+
+    let poll = up_to(Duration::from_millis(250), ctx.options.poll_interval);
+    let min_wait = up_to(Duration::from_millis(500), ctx.options.poll_interval);
+    let max_wait = up_to(CLOAK_BREAK_WAIT, ctx.options.poll_interval);
+    let started = tokio::time::Instant::now();
+    let mut moved = false;
+    loop {
+        if !poll.is_zero()
+            && let Err(err) = ctx.watch(client, &[], poll, "ending gate cloak").await
+        {
+            let _ = client.call("set_throttle", json!({"fraction": 0.0})).await;
+            let _ = client.call("stop", json!({})).await;
+            return Err(err);
+        }
+        if let Ok(state) = client.call("get_ship_state", json!({})).await {
+            let speed = state["speed"].as_f64().unwrap_or(0.0);
+            let mode = state["mode_name"].as_str().unwrap_or("");
+            if speed >= 0.25 || (!mode.is_empty() && mode != "stop") {
+                moved = true;
+            }
+        }
+        let elapsed = started.elapsed();
+        if (moved && elapsed >= min_wait) || elapsed >= max_wait {
+            break;
+        }
+    }
+
+    let mut method = "set_throttle";
+    let mut fly_to_succeeded = false;
+    if !moved
+        && let Ok(state) = client.call("get_ship_state", json!({})).await
+        && let Some(pos) = parse_vec3(&state["position"])
+    {
+        let fwd = client
+            .call("get_flight_input", json!({}))
+            .await
+            .ok()
+            .and_then(|fi| parse_vec3(&fi["forward"]))
+            .filter(|&v| norm(v) > 0.5)
+            .unwrap_or([1.0, 0.0, 0.0]);
+        let target = add(pos, scale(fwd, CLOAK_BREAK_FALLBACK_M));
+        let flight = json!({
+            "ball_id": 0,
+            "x": target[0],
+            "y": target[1],
+            "z": target[2],
+            "distance": 50.0,
+            "go_around": false,
+        });
+        if client.call("fly_to", flight).await.is_ok() {
+            method = "fly_to";
+            fly_to_succeeded = true;
+            let nudge = up_to(Duration::from_secs(1), ctx.options.poll_interval);
+            if !nudge.is_zero()
+                && let Err(err) = ctx.watch(client, &[], nudge, "ending gate cloak").await
+            {
+                let _ = client.call("set_throttle", json!({"fraction": 0.0})).await;
+                let _ = client.call("stop", json!({})).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let _ = client.call("set_throttle", json!({"fraction": 0.0})).await;
+    let _ = client.call("stop", json!({})).await;
+    if !(moved || fly_to_succeeded) {
+        ctx.options.log_decision(
+            "cloak_break_failed",
+            json!({"reason": why, "error": "ship did not move after throttle pulse"}),
+        );
+        return Ok(false);
+    }
+    let settle = up_to(Duration::from_millis(500), ctx.options.poll_interval);
+    if !settle.is_zero() {
+        ctx.watch(client, &[], settle, "settling after ending gate cloak").await?;
+    }
+    clear(ctx);
+    ctx.options.log_decision("cloak_broken", json!({"reason": why, "method": method}));
+    Ok(true)
+}
 
 pub(crate) async fn fly_point_guarded(
     client: &mut impl GhostClient,
@@ -239,5 +434,91 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("aborted flight for safety"));
         assert!(client.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gate_cloak_tracking_and_uncloak_pulse_work_cleanly() {
+        use crate::daemon::EventSignals;
+        use std::sync::Arc;
+
+        // 1. Self-cloak error classifier distinguishes self cloak from target cloak and normal messages.
+        assert!(is_self_cloak_error(
+            "Interference from the cloaking you are doing is preventing your systems from functioning at this time."
+        ));
+        assert!(is_self_cloak_error("CantDockWhileCloaked"));
+        assert!(is_self_cloak_error("CantJumpWhileCloaked"));
+        assert!(is_self_cloak_error("DeniedTargetingCloaked"));
+        assert!(!is_self_cloak_error("DeniedTargetingTargetCloaked"));
+        assert!(!is_self_cloak_error("Ship stopping"));
+
+        // 2. EventSignals marks gate jumps (not cross-system casts) as cloaked for 65 s, and clears on cast/dock.
+        let signals = EventSignals::new();
+        assert!(!signals.is_cloaked());
+        signals.ingest(
+            &json!({"event": "jumped", "payload": {"from_solar_system_id": 1, "to_solar_system_id": 2}}),
+            None,
+        );
+        assert!(signals.is_cloaked());
+        signals.ingest(&json!({"event": "dock_changed", "payload": {"docked": true}}), None);
+        assert!(!signals.is_cloaked());
+
+        // Cross-system cast emits cast_arrived then jumped to same system -> not gate-cloaked.
+        signals.ingest(
+            &json!({"event": "cast_arrived", "payload": {"outcome": "arrived", "solar_system_id": 3}}),
+            None,
+        );
+        signals.ingest(
+            &json!({"event": "jumped", "payload": {"from_solar_system_id": 2, "to_solar_system_id": 3}}),
+            None,
+        );
+        assert!(!signals.is_cloaked());
+
+        // Notify game_message about cloaking interference marks cloaked and expires after 65 s.
+        signals.ingest(
+            &json!({"event": "game_message", "payload": {"kind": "notify", "text": "Interference from the cloaking you are doing is preventing your systems from functioning at this time."}}),
+            None,
+        );
+        assert!(signals.is_cloaked());
+        tokio::time::sleep(Duration::from_secs(66)).await;
+        assert!(!signals.is_cloaked());
+
+        // 3. ensure_uncloaked is zero-RPC when not cloaked, and pulses set_throttle(0.1) -> 0.0 -> stop when cloaked.
+        let mut client = MockClient::new();
+        client.push_reply("get_ship_state", json!({"in_space": true, "speed": 0.0, "mode_name": "stop"}));
+        client.set_default("get_ship_state", json!({"in_space": true, "speed": 4.0, "mode_name": "manual"}));
+        client.set_default("get_flight_input", json!({"suppressed": false}));
+        client.set_default("set_throttle", json!({"issued": true}));
+        client.set_default("stop", json!({"issued": true}));
+        let opts = RunOptions {
+            signals: Some(Arc::clone(&signals)),
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        assert!(!ensure_uncloaked(&mut client, &mut ctx, "test").await.unwrap());
+        assert!(client.history().is_empty(), "must issue zero RPCs when not cloaked");
+
+        signals.note_cloaked();
+        assert!(ensure_uncloaked(&mut client, &mut ctx, "test").await.unwrap());
+        assert!(!signals.is_cloaked(), "cloak flag must clear after uncloak pulse");
+        let throttles: Vec<f64> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_throttle")
+            .filter_map(|c| c.arguments["fraction"].as_f64())
+            .collect();
+        assert_eq!(throttles, vec![CLOAK_BREAK_THROTTLE, 0.0]);
+        assert!(client.history().iter().any(|c| c.command == "stop"));
+
+        // 4. break_cloak returns Ok(false) and keeps cloak flag set when neither set_throttle nor fly_to moves the ship.
+        let mut stuck = MockClient::new();
+        stuck.set_default("get_ship_state", json!({"in_space": true, "speed": 0.0, "mode_name": "stop"}));
+        stuck.set_default("get_flight_input", json!({"suppressed": false}));
+        stuck.set_default("set_throttle", json!({"issued": true}));
+        stuck.set_default("stop", json!({"issued": true}));
+        signals.note_cloaked();
+        assert!(!break_cloak(&mut stuck, &mut ctx, "immobile").await.unwrap());
+        assert!(signals.is_cloaked(), "cloak flag must stay set when the ship never moved");
+        assert!(stuck.history().iter().any(|c| c.command == "stop"));
     }
 }

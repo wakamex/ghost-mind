@@ -2,7 +2,10 @@
 //! `loot_with_room`).
 
 use crate::exec::ExecContext;
-use crate::exec::flight::{Destination, fly_object_guarded, monitor_guided_flight, wait_for_flight_unsuppressed};
+use crate::exec::flight::{
+    Destination, break_cloak, ensure_uncloaked, fly_object_guarded, is_cloak_refusal,
+    monitor_guided_flight, wait_for_flight_unsuppressed,
+};
 use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, up_to};
 use crate::fuel::{MIN_LOADABLE_FUEL_STACK_KG, tank_fuel_kg};
@@ -434,17 +437,31 @@ pub async fn make_loot_room(
     Ok(thrown.is_ok())
 }
 
-/// Loots `target`, for which `min_room_m3` have to be free. When the loot does not fit, it makes more room and tries once
-/// again. Returns the game's answer.
+/// Loots `target`, for which `min_room_m3` have to be free. Ends any post-gate-jump cloak first
+/// (and retries once if the server refuses due to cloaking). When the loot does not fit, it makes
+/// more room and tries once again. Returns the game's answer.
 pub async fn loot_with_room(
     client: &mut impl GhostClient,
     target: &str,
     min_room_m3: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Result<Value>> {
+    ensure_uncloaked(client, ctx, "looting").await?;
     make_loot_room(client, min_room_m3, SPARE_ROOM * min_room_m3, false, ctx).await?;
     let loot = json!({"ball_id": target});
+    let loot_started = Instant::now();
     let mut looted = ctx.order(client, "loot", loot.clone(), "looting").await?;
+    if let Err(ref err) = looted
+        && is_cloak_refusal(
+            client,
+            Some(&format!("{err:#}")),
+            loot_started.elapsed().min(Duration::from_secs(12)),
+        )
+        .is_some()
+        && break_cloak(client, ctx, "loot refused while cloaked").await?
+    {
+        looted = ctx.order(client, "loot", loot.clone(), "looting").await?;
+    }
     let more_m3 = min_room_m3.max(80.0);
     if looted.as_ref().is_err_and(|err| is_full_hold_error(&err.to_string()))
         && make_loot_room(client, more_m3, more_m3, true, ctx).await?
@@ -1931,5 +1948,108 @@ mod tests {
         assert_eq!(batch1.len(), 200);
         assert_eq!(batch2.len(), 50);
         assert!(batch1.is_disjoint(&batch2), "batch 2 must not re-send already-jettisoned item_ids");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loot_breaks_cloak_and_loot_nearby_never_drops_refused_loot_silently() {
+        use crate::runner::tests::seed_safe_space;
+        use crate::step::parse_mission_str;
+
+        // 1. Reactive cloak break on loot_with_room retries loot and succeeds.
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.push_reply("get_ship_state", json!({"in_space": true, "speed": 0.0, "mode_name": "stop"}));
+        client.set_default("get_ship_state", json!({"in_space": true, "speed": 4.0, "mode_name": "manual"}));
+        client.set_default("get_flight_input", json!({"suppressed": false}));
+        client.set_default("set_throttle", json!({"issued": true}));
+        client.set_default("stop", json!({"issued": true}));
+        client.push_error(
+            "loot",
+            GameError::new(
+                -32000,
+                "refused",
+                "Interference from the cloaking you are doing is preventing your systems from functioning at this time.",
+            ),
+        );
+        client.set_default("loot", json!({"taken": [{"type_name": "Feral Data", "quantity": 1}]}));
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = loot_with_room(&mut client, "cache-1", 0.0, &mut ctx).await.unwrap();
+        assert!(res.is_ok(), "expected loot retry after breaking cloak to succeed: {res:?}");
+        assert!(
+            client
+                .history()
+                .iter()
+                .any(|c| c.command == "set_throttle" && c.arguments["fraction"].as_f64().unwrap_or(0.0) > 0.0),
+            "expected throttle pulse to end cloak before retrying loot"
+        );
+
+        // 2. Stale cloak notify from an earlier event must NOT trigger another break_cloak or false
+        // cloak abort on a subsequent unrelated loot error (No object) after break_cloak cleared it.
+        let mut game = crate::exec::leap_game::LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.signals.ingest(
+            &json!({
+                "event": "game_message",
+                "payload": {
+                    "kind": "notify",
+                    "text": "Interference from the cloaking you are doing is preventing your systems from functioning at this time."
+                }
+            }),
+            None,
+        );
+        let leap_opts = RunOptions { signals: Some(std::sync::Arc::clone(&game.signals)), ..RunOptions::default() };
+        let mut leap_ctx = ExecContext::new(0.0, &leap_opts);
+        assert!(crate::exec::flight::break_cloak(&mut game, &mut leap_ctx, "test").await.unwrap());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let throttles_before = game.calls.get("set_throttle").copied().unwrap_or(0);
+        // Simulate a subsequent unrelated error (No object) within 12 s of the old cloak notify.
+        game.mock.push_error("loot", GameError::new(-32000, "game_error", "No object"));
+        let res = loot_with_room(&mut game, "gone-cache", 0.0, &mut leap_ctx).await.unwrap();
+        assert!(res.is_err());
+        assert_eq!(
+            game.calls.get("set_throttle").copied().unwrap_or(0),
+            throttles_before,
+            "stale cloak notify must not trigger a spurious break_cloak on an unrelated No object error"
+        );
+        assert!(
+            is_cloak_refusal(&game, Some("No object"), Duration::from_millis(50)).is_none(),
+            "call-scoped cloak check must ignore stale pre-call cloak notify"
+        );
+
+        // 3. Step::LootNearby never silently drops a refused cache: returns Err if loot fails and uncloak cannot fix it.
+        let mut stuck = MockClient::new();
+        seed_safe_space(&mut stuck);
+        stuck.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "cache-2", "group_name": "Spawn Container", "type_name": "Damaged Drifting Cache", "distance": 500.0}]}),
+        );
+        stuck.set_default("get_direction", json!({"distance": 500.0}));
+        stuck.set_default("set_throttle", json!({"issued": true}));
+        stuck.set_default("stop", json!({"issued": true}));
+        stuck.set_default(
+            "loot",
+            json!({}),
+        );
+        stuck.push_error(
+            "loot",
+            GameError::new(
+                -32000,
+                "refused",
+                "Interference from the cloaking you are doing is preventing your systems from functioning at this time.",
+            ),
+        );
+        stuck.push_error(
+            "loot",
+            GameError::new(
+                -32000,
+                "refused",
+                "Interference from the cloaking you are doing is preventing your systems from functioning at this time.",
+            ),
+        );
+        let steps = parse_mission_str(r#"[{"do": "loot_nearby"}]"#).unwrap();
+        let err = crate::runner::run_steps(&mut stuck, &steps, &fast_opts())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cloaking"), "expected cloak refusal error, got: {err:#}");
     }
 }

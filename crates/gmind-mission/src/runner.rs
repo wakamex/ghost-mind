@@ -618,6 +618,8 @@ async fn execute_step_inner(
             ctx.keep.add(keep);
             ctx.drop.add(drop);
             let (mut looted, mut left) = (0usize, None);
+            let mut loot_refusals = 0usize;
+            let total_targets = targets.len();
             for (ball_id, object) in targets {
                 let dist = client
                     .call("get_direction", json!({"ball_id": ball_id}))
@@ -629,16 +631,33 @@ async fn execute_step_inner(
                     left = Some(why);
                     continue;
                 }
-                if on_heap(|| crate::exec::dock::loot_with_room(client, &ball_id, min_room_m3, &mut ctx)).await?.is_ok() {
-                    looted += 1;
-                    // Where it lay tells what left it, such as a raider that a drill destroyed there.
-                    let at = place_of(client, &ball_id).await.ok().flatten();
-                    let (kind, group) = (&object["type_name"], &object["group_name"]);
-                    options.log_decision("looted", json!({"ball_id": ball_id, "type": kind, "group": group, "at": at}));
+                let loot_started = tokio::time::Instant::now();
+                match on_heap(|| crate::exec::dock::loot_with_room(client, &ball_id, min_room_m3, &mut ctx)).await? {
+                    Ok(_) => {
+                        looted += 1;
+                        // Where it lay tells what left it, such as a raider that a drill destroyed there.
+                        let at = place_of(client, &ball_id).await.ok().flatten();
+                        let (kind, group) = (&object["type_name"], &object["group_name"]);
+                        options.log_decision("looted", json!({"ball_id": ball_id, "type": kind, "group": group, "at": at}));
+                    }
+                    Err(err) => {
+                        let why = format!("{err:#}");
+                        loot_refusals += 1;
+                        options.log_decision("loot_refused", json!({"ball_id": ball_id, "reason": why}));
+                        let within = loot_started.elapsed().min(Duration::from_secs(12));
+                        if crate::exec::flight::is_cloak_refusal(client, Some(&why), within).is_some() {
+                            return Err(err);
+                        }
+                        left = Some(why);
+                    }
                 }
             }
             on_heap(|| see_emptied(client, None, &mut ctx)).await?;
             let dropped = on_heap(|| crate::exec::dock::drop_unwanted(client, false, &mut ctx)).await?;
+            if total_targets > 0 && looted == 0 && loot_refusals > 0 {
+                let why = left.as_deref().unwrap_or("loot refused");
+                bail!("looted nothing from {total_targets} container(s): {why}");
+            }
             json!({"type": object_type, "looted": looted, "dropped": dropped, "left": left})
         }
         Step::Travel {
@@ -722,7 +741,8 @@ async fn execute_step_inner(
             module_type,
             module_id,
         } => {
-            on_heap(|| execute_uninstall(client, module_type.as_deref(), *module_id)).await?
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| execute_uninstall(client, module_type.as_deref(), *module_id, &mut ctx)).await?
         }
         Step::Cast {
             gate_to,

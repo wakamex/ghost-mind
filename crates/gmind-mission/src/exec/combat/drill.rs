@@ -909,6 +909,8 @@ pub(super) struct Drill<'a> {
     pub(super) scan_in_flight: Option<Instant>,
     /// Earliest time the next scan cone may be issued after a `NOT_ENOUGH_ENERGY` pause.
     pub(super) scan_retry_at: Option<Instant>,
+    /// Whether `Drill` has already attempted a cloak-breaking pulse for the current scan attempt.
+    pub(super) scan_cloak_broken: bool,
     /// Set if no online scanner/sensor is fitted or the game refused scanning during this drill.
     pub(super) scan_unavailable: bool,
     /// When the drill last completed a 10-cone sweep while no target was listed.
@@ -1179,6 +1181,7 @@ pub async fn execute_kite_drill(
         scanner_id: None,
         scan_in_flight: None,
         scan_retry_at: None,
+        scan_cloak_broken: false,
         scan_unavailable: false,
         last_scan: None,
         leaps: true,
@@ -1524,6 +1527,7 @@ impl Drill<'_> {
                             }
                         }
                         if let Some(scanner) = self.scanner_id.clone() {
+                            let _ = crate::exec::flight::ensure_uncloaked(client, ctx, "kite_drill scan").await?;
                             let _ = client.wait_event(&[], Duration::ZERO).await;
                             let dirs = crate::exec::scan::all_around_directions();
                             let [x, y, z] = dirs[self.scan_cone];
@@ -1534,42 +1538,88 @@ impl Drill<'_> {
                                 "y": y,
                                 "z": z,
                             });
-                            match client.call("directional_scan", cone).await {
+                            let scan_ordered = Instant::now();
+                            match client.call("directional_scan", cone.clone()).await {
                                 Ok(_) => {
-                                    self.scan_in_flight = Some(Instant::now());
+                                    self.scan_in_flight = Some(scan_ordered);
                                     ctx.options.log_decision(
                                         "drill_scan",
                                         json!({"why": "kite_drill", "cone": self.scan_cone + 1}),
                                     );
                                 }
                                 Err(err) if format!("{err:#}").to_ascii_lowercase().contains("busy") => {
-                                    self.scan_in_flight = Some(Instant::now());
+                                    self.scan_in_flight = Some(scan_ordered);
                                 }
                                 Err(err) => {
-                                    self.scan_unavailable = true;
-                                    ctx.options.log_decision(
-                                        "drill_scan",
-                                        json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": format!("{err:#}")}),
-                                    );
+                                    let err_text = format!("{err:#}");
+                                    let within = scan_ordered.elapsed().min(crate::exec::scan::SCAN_LONGEST);
+                                    let retried = if !self.scan_cloak_broken
+                                        && crate::exec::flight::is_cloak_refusal(client, Some(&err_text), within)
+                                            .is_some()
+                                    {
+                                        self.scan_cloak_broken = true;
+                                        crate::exec::flight::break_cloak(
+                                            client,
+                                            ctx,
+                                            "kite_drill scan refused while cloaked",
+                                        )
+                                        .await?
+                                    } else {
+                                        false
+                                    };
+                                    if retried {
+                                        self.scan_retry_at = Some(Instant::now());
+                                    } else {
+                                        self.scan_unavailable = true;
+                                        ctx.options.log_decision(
+                                            "drill_scan",
+                                            json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": err_text}),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 if self.watch_from.elapsed() < self.params.watch {
-                    if self.scan_in_flight.is_some() {
+                    if let Some(started) = self.scan_in_flight {
                         if let Ok(Some(ev)) = client.wait_event(&["scan_finished"], LOOK).await
                             && ev["event"] == "scan_finished"
                         {
                             self.scan_in_flight = None;
+                            let within = started.elapsed().min(crate::exec::scan::SCAN_LONGEST);
                             let is_energy = ev["payload"]["outcome"] == "failed"
                                 && ev["payload"]["reason"] == "NOT_ENOUGH_ENERGY";
                             if is_energy {
                                 self.scan_retry_at =
                                     Some(Instant::now() + up_to(Duration::from_secs(4), ctx.options.poll_interval));
-                            } else if crate::exec::harvest::check_scan(client, &ev).is_err() {
-                                self.scan_unavailable = true;
+                            } else if let Err(err) = crate::exec::harvest::check_scan_within(client, &ev, within) {
+                                let err_text = format!("{err:#}");
+                                let retried = if !self.scan_cloak_broken
+                                    && crate::exec::flight::is_cloak_refusal(client, Some(&err_text), within)
+                                        .is_some()
+                                {
+                                    self.scan_cloak_broken = true;
+                                    crate::exec::flight::break_cloak(
+                                        client,
+                                        ctx,
+                                        "kite_drill scan refused while cloaked",
+                                    )
+                                    .await?
+                                } else {
+                                    false
+                                };
+                                if retried {
+                                    self.scan_retry_at = Some(Instant::now());
+                                } else {
+                                    self.scan_unavailable = true;
+                                    ctx.options.log_decision(
+                                        "drill_scan",
+                                        json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": err_text}),
+                                    );
+                                }
                             } else {
+                                self.scan_cloak_broken = false;
                                 self.scan_cone += 1;
                                 if self.scan_cone >= 10 {
                                     self.last_scan = Some(Instant::now());

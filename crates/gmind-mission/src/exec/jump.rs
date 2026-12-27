@@ -3,7 +3,7 @@
 use crate::daemon::extract_system_security;
 use crate::exec::ExecContext;
 use crate::exec::cast::{CAST_UNREACHABLE, execute_cast};
-use crate::exec::flight::{fly_object_guarded, wait_for_flight_unsuppressed};
+use crate::exec::flight::{break_cloak, fly_object_guarded, is_cloak_refusal, wait_for_flight_unsuppressed};
 use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_to_gate};
 use crate::exec::pace::{Patience, SOON};
 use crate::resolve::{place_told, resolve_stargate, resolve_target};
@@ -143,9 +143,24 @@ pub fn most_casts(steps: &[MissionStep], casts_home: usize) -> usize {
 async fn order_jump(client: &mut impl GhostClient, ball_id: &str, ctx: &mut ExecContext<'_>) -> Result<Value> {
     const DOING: &str = "waiting for the system behind the gate to load";
     let gives_up = Instant::now() + SYSTEM_LOADS;
+    let mut broke_cloak = false;
     loop {
         let ordered = Instant::now();
         let reply = client.call("jump", json!({"ball_id": ball_id})).await;
+        if let Err(ref err) = reply
+            && !broke_cloak
+            && is_cloak_refusal(
+                client,
+                Some(&format!("{err:#}")),
+                ordered.elapsed().min(Duration::from_secs(12)),
+            )
+            .is_some()
+        {
+            broke_cloak = true;
+            if break_cloak(client, ctx, "jump refused while cloaked").await? {
+                continue;
+            }
+        }
         let is_loading = reply.as_ref().is_err_and(|err| err.to_string().contains("JumpFailed_Loading"));
         if !is_loading || Instant::now() >= gives_up {
             return reply;
@@ -318,6 +333,9 @@ pub(crate) async fn execute_jump(
                         }),
                     );
                 }
+                if let Some(signals) = &options.signals {
+                    signals.note_cloaked();
+                }
                 return Ok(json!({
                     "gate": label,
                     "gate_type": gate_type,
@@ -329,6 +347,9 @@ pub(crate) async fn execute_jump(
                 }));
             }
         }
+    }
+    if let Some(signals) = &options.signals {
+        signals.note_cloaked();
     }
     Ok(json!({"gate": label, "gate_type": gate_type, "cast": cast, "jumped": true}))
 }

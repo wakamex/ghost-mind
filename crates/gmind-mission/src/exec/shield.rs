@@ -2,6 +2,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::escape::stop_asked;
+use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
 use crate::exec::pace::{up_to, wait_out};
 use crate::group_fire::Stronger;
 use crate::runner::RunOptions;
@@ -125,11 +126,32 @@ pub(crate) async fn execute_shield(
         bail!(why);
     }
 
+    if is_ordered && up {
+        ensure_uncloaked(client, ctx, "shield").await?;
+    }
     // Nothing gets the ship away once the order is out, so in danger as well the step sees it through.
     let ends = Instant::now() + TAKES_WITHIN;
+    let mut broke_cloak = false;
     while seen.is_up != up {
         ensure!(Instant::now() < ends, "nothing comes of the order for the shield to go {goes}");
-        client.call(command, json!({"module_id": seen.module_id})).await?;
+        let started = Instant::now();
+        if let Err(err) = client.call(command, json!({"module_id": seen.module_id})).await {
+            if up
+                && !broke_cloak
+                && is_cloak_refusal(
+                    client,
+                    Some(&format!("{err:#}")),
+                    started.elapsed().min(Duration::from_secs(12)),
+                )
+                .is_some()
+                && break_cloak(client, ctx, "shield refused while cloaked").await?
+            {
+                broke_cloak = true;
+                seen = see(client).await?;
+                continue;
+            }
+            return Err(err);
+        }
         seen = see_again(client, options).await?;
     }
     let ends = Instant::now() + MOVES_WITHIN;

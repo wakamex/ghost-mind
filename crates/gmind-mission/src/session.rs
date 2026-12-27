@@ -364,6 +364,24 @@ fn waits_for(goal_id: &str) -> RangeInclusive<Duration> {
     }
 }
 
+/// Whether a mission step needs the post-gate-jump cloak ended before it can run.
+fn step_needs_uncloaked(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::ScanAround { .. }
+            | Step::LootNearby { .. }
+            | Step::TakeNearby { .. }
+            | Step::WreckRound { .. }
+            | Step::Harvest { .. }
+            | Step::KiteDrill { .. }
+            | Step::SetModuleOnline { .. }
+            | Step::Install { .. }
+            | Step::InstallExterior { .. }
+            | Step::Uninstall { .. }
+            | Step::Shield { up: true }
+    )
+}
+
 /// Whether an order needs the Displacement Shield down before it can run.
 fn order_needs_shield_down(order: &CommandProposal) -> bool {
     match &order.command {
@@ -1165,6 +1183,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.ship = Aboard::default();
             self.state.pending_refine_drop.clear();
             self.state.drop_after_refine.clear();
+            self.signals.clear_cloak();
             self.options.gun_power.forget();
         }
         let is_first_look = self.status.ticks == 0;
@@ -1192,6 +1211,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.look_for_the_log(&snap).await;
 
         let mut ws = self.world_state(&snap, &extras).await;
+        if ws.docked || snap.speed >= 0.5 {
+            self.signals.clear_cloak();
+        }
         let (is_attacked, base_hull) = self.note_attacks(&snap, &mut ws, &limits);
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
@@ -2359,6 +2381,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || tick.orders.iter().any(order_needs_shield_down)
             || want_ship(&self.state.goals, snap.solar_system_id).next().is_some()
             || self.drop_ready_now()
+            || self.signals.is_cloaked()
             || running_repair_unit(abilities).is_some()
             || (is_damaged(snap) && has_repair_unit(abilities))
         {
@@ -2711,6 +2734,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Sees an order through. A step of a goal can keep this loop for minutes, and the machines go on meanwhile.
     async fn carry_out(&mut self, Order { win, options, .. }: &Order, tick: &mut Tick) -> Result<Value> {
+        if let ShipCommand::ExecuteStep { step, .. } = &win.command
+            && self.signals.is_cloaked()
+            && step_needs_uncloaked(step)
+        {
+            // End gate cloak under the daemon's own authority before GuardedClient narrows scopes,
+            // so ship-only steps (scan_around, set_module_online, install, uninstall, shield up)
+            // uncloak cleanly without requiring `nav` scope on the mission.
+            let mut ctx = crate::exec::ExecContext::new(tick.base_hull, &self.options);
+            let _ = crate::exec::flight::ensure_uncloaked(self.client, &mut ctx, step.kind()).await?;
+        }
         let is_of_goal = matches!(win.command, ShipCommand::ExecuteStep { .. }) && options.active_goal_id.is_some();
         // The step has this connection to itself until it ends.
         let other = if is_of_goal { self.client.beside().await.ok() } else { None };
