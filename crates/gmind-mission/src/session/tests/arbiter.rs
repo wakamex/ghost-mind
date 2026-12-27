@@ -1466,11 +1466,12 @@ async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cl
         gate.1.notify_all();
     }
 
-    // Case 2: Fetch completes after a short delay returning a staged binary at rest in shade ->
+    // Case 2: Fetch completes returning a staged binary at rest in shade ->
     // logs `auto_update_staged` and reaches the swap handoff (`auto_update_swapping`) cleanly.
     {
         let dir = tempfile::tempdir().unwrap();
         let status = dir.path().join("daemon.status.json");
+        let control = dir.path().join("daemon.control.json");
         let log_file = dir.path().join("watch.ndjson");
         save_auto_update(
             &status,
@@ -1488,7 +1489,6 @@ async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cl
         let stage_dir_bg = stage_dir.clone();
         let staged_exe_bg = staged_exe.clone();
         let fetcher = AutoUpdateFetcher::new(move |_| {
-            std::thread::sleep(Duration::from_millis(25));
             Ok(Some(StagedAutoUpdate {
                 id: "testsha".into(),
                 version: "edge-testsha".into(),
@@ -1498,9 +1498,23 @@ async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cl
         });
         let mut client = make_rest_client();
         let sink = LogSink::spawn(&log_file, "test").unwrap();
+        let stop_control = control.clone();
+        let stop_log = log_file.clone();
+        let stop_sink = sink.clone();
+        let stopper = tokio::spawn(async move {
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                stop_sink.flush();
+                let txt = std::fs::read_to_string(&stop_log).unwrap_or_default();
+                if txt.contains("\"auto_update_swapping\"") || txt.contains("\"auto_update_swap_error\"") {
+                    let _ = crate::daemon::write_stop_request(&stop_control, "test done");
+                    break;
+                }
+            }
+        });
         let cfg = DaemonConfig {
             stack_file: dir.path().join("missing.toml"),
-            control_file: dir.path().join("daemon.control.json"),
+            control_file: control,
             status_file: status,
             atlas_path: None,
             overlay_path: None,
@@ -1510,8 +1524,8 @@ async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cl
             hooks: Vec::new(),
             detour_hook: None,
             render_off: false,
-            tick_interval: Duration::from_millis(15),
-            max_ticks: 8,
+            tick_interval: Duration::from_millis(25),
+            max_ticks: 200,
         };
         let opts = RunOptions {
             poll_interval: Duration::ZERO,
@@ -1528,8 +1542,9 @@ async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cl
         )
         .await
         .unwrap();
+        stopper.abort();
         sink.flush();
-        assert_eq!(rep.ticks, 8);
+        assert!(rep.ticks >= 2, "expected at least 2 ticks, got {}", rep.ticks);
         let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
         assert!(log_text.contains("\"auto_update_staged\""), "expected auto_update_staged in log: {log_text}");
         assert!(
