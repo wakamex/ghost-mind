@@ -18,6 +18,13 @@ publish = false
 # Backtraces keep file and line. Full debug information would take about twice the time to rebuild and 1.7 times the room.
 debug = "line-tables-only"
 
+[profile.dev.package."*"]
+# Optimize dependencies in dev/test builds (cached across CI runs) so simulation and JSON-heavy tests run much faster without slowing down workspace crate compiles.
+opt-level = 2
+
+[profile.dev.package.ghost-world]
+opt-level = 2
+
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"

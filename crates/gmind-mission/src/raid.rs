@@ -218,25 +218,124 @@ pub(crate) fn could_harm(raider: &NearbyShipSummary, target: &Target) -> bool {
     usual_damage(raider, &[Way::by_cast(target); CASES.len()]) >= 1.0
 }
 
+/// A single discrete hull-change event in [`death_chance`].
+enum HullEvent {
+    Shot { hits: f64, hit_hp: f64 },
+    Repair,
+}
+
 /// The chance that `raiders` leave the ship no hull points before it is gone, in one of the [`CASES`].
 fn death_chance(raiders: &[NearbyShipSummary], target: &Target, way: Way, case: f64) -> f64 {
     let steps = |points: f64| (points / STEP_HP).ceil().max(0.0) as usize;
-    // The chance of each number of steps of hull points left. With none left the ship is gone.
-    let mut chances = vec![0.0; steps(target.hull.max(target.hull_left)) + 1];
-    chances[steps(target.hull_left)] = 1.0;
+    let start_steps = steps(target.hull_left);
+    if start_steps == 0 {
+        return 1.0;
+    }
+    let max_step = steps(target.hull.max(target.hull_left));
+    let mut changes: Vec<(f64, HullEvent)> = Vec::new();
+    let mut max_possible_loss: usize = 0;
+    let max_share = HITS.iter().copied().fold(0.0_f64, f64::max);
+    for raider in raiders {
+        for Shot { at_s, hits, hit_hp } in shots(raider, way, case) {
+            if hits <= 0.0 || hit_hp <= 0.0 {
+                continue;
+            }
+            let worst = ((max_share * hit_hp) / STEP_HP).round().max(0.0) as usize;
+            if worst == 0 {
+                continue;
+            }
+            max_possible_loss = max_possible_loss.saturating_add(worst);
+            changes.push((at_s, HullEvent::Shot { hits, hit_hp }));
+        }
+    }
+    if max_possible_loss < start_steps {
+        return 0.0;
+    }
     // A Leap takes the charge that a run needs, and while a cast forms, the reactor hardly gives any.
     let first_s = target.repaired_in_s.filter(|_| way.leap.is_none());
     let ends_s = first_s.into_iter().flat_map(|first_s| [first_s, first_s + RUN_S]);
-    let ends_s = ends_s.filter(|ends_s| ends_s - RUN_S < way.gone_s - FORMS_S);
-    let repairs = ends_s.map(|ends_s| (ends_s, vec![(1.0, -RUN_HP)]));
-    let shots = raiders.iter().flat_map(|raider| shots(raider, way, case)).map(|Shot { at_s, hits, hit_hp }| {
-        let hit = HITS.iter().map(|share| (hits / HITS.len() as f64, share * hit_hp));
-        (at_s, hit.chain([(1.0 - hits, 0.0)]).collect())
-    });
-    let mut changes: Vec<(f64, Vec<(f64, f64)>)> = shots.chain(repairs).collect();
+    for ends_s in ends_s.filter(|ends_s| ends_s - RUN_S < way.gone_s - FORMS_S) {
+        changes.push((ends_s, HullEvent::Repair));
+    }
     changes.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, takes) in changes {
-        chances = after(&chances, &takes);
+
+    // The chance of each number of steps of hull points left. With none left the ship is gone.
+    let len = max_step + 1;
+    let mut chances = vec![0.0; len];
+    let mut next = vec![0.0; len];
+    chances[start_steps] = 1.0;
+    let (mut lo, mut hi) = (start_steps, start_steps);
+    let repair_steps = (-RUN_HP / STEP_HP).round() as i64;
+    let max_i64 = max_step as i64;
+
+    for (_, event) in changes {
+        next[0] = chances[0];
+        let mut new_lo = len;
+        let mut new_hi = 0usize;
+        match event {
+            HullEvent::Repair => {
+                let mut left = lo;
+                while left <= hi {
+                    let before = chances[left];
+                    if before != 0.0 {
+                        let dst = (left as i64 - repair_steps).clamp(0, max_i64) as usize;
+                        next[dst] += before;
+                        if dst > 0 {
+                            if dst < new_lo {
+                                new_lo = dst;
+                            }
+                            if dst > new_hi {
+                                new_hi = dst;
+                            }
+                        }
+                    }
+                    left += 1;
+                }
+            }
+            HullEvent::Shot { hits, hit_hp } => {
+                let hit_p = hits / HITS.len() as f64;
+                let miss_p = 1.0 - hits;
+                let hit_steps = HITS.map(|share| ((share * hit_hp) / STEP_HP).round() as i64);
+                let mut left = lo;
+                while left <= hi {
+                    let before = chances[left];
+                    if before != 0.0 {
+                        let left_i = left as i64;
+                        if miss_p != 0.0 {
+                            next[left] += miss_p * before;
+                            if left < new_lo {
+                                new_lo = left;
+                            }
+                            if left > new_hi {
+                                new_hi = left;
+                            }
+                        }
+                        let mut k = 0;
+                        while k < hit_steps.len() {
+                            let dst = (left_i - hit_steps[k]).clamp(0, max_i64) as usize;
+                            next[dst] += hit_p * before;
+                            if dst > 0 {
+                                if dst < new_lo {
+                                    new_lo = dst;
+                                }
+                                if dst > new_hi {
+                                    new_hi = dst;
+                                }
+                            }
+                            k += 1;
+                        }
+                    }
+                    left += 1;
+                }
+            }
+        }
+        chances[lo..=hi].fill(0.0);
+        chances[0] = 0.0;
+        std::mem::swap(&mut chances, &mut next);
+        if new_lo > new_hi {
+            break;
+        }
+        (lo, hi) = (new_lo, new_hi);
     }
     chances[0]
 }
@@ -249,19 +348,6 @@ fn corruption_chance(raiders: &[NearbyShipSummary], way: Way, case: f64) -> f64 
         1.0 - Gun::of(&raider.type_name).corrupts * (1.0 - misses)
     };
     1.0 - raiders.iter().map(brings_none).product::<f64>()
-}
-
-/// The chances after something that takes so many hull points, each number with a chance of its own.
-fn after(chances: &[f64], takes: &[(f64, f64)]) -> Vec<f64> {
-    let mut next = vec![0.0; chances.len()];
-    next[0] = chances[0];
-    for (chance, points) in takes {
-        let steps = (points / STEP_HP).round() as i64;
-        for (left, before) in (1..).zip(&chances[1..]) {
-            next[(left - steps).clamp(0, chances.len() as i64 - 1) as usize] += chance * before;
-        }
-    }
-    next
 }
 
 /// Whether a ship of the game leaves ours alone as long as no laser touches one of its kind. Silphids hovered beside
@@ -312,11 +398,14 @@ pub struct Raid {
 
 impl Raid {
     pub fn new(raiders: impl Iterator<Item = NearbyShipSummary>, target: Target) -> Self {
-        let by_cast = [Way::by_cast(&target); CASES.len()];
+        let by_cast_one = [Way::by_cast(&target)];
+        let by_cast_all = [Way::by_cast(&target); CASES.len()];
         let counts = |raider: &NearbyShipSummary| !is_peaceful(raider) && could_harm(raider, &target);
         let mut raiders: Vec<_> = raiders.filter(counts).collect();
         raiders.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-        let casts = Self::by(raiders, &target, &by_cast);
+        let all_known = raiders.iter().all(|raider| Gun::of(&raider.type_name).doubt == 1.0);
+        let by_cast: &[Way] = if all_known { &by_cast_one } else { &by_cast_all };
+        let casts = Self::by(raiders, &target, by_cast);
         let mps = target.leap_out_mps.filter(|_| casts.is_worth_a_leap());
         let leaps = mps.map(|mps| {
             let by_leap = LEAP_STARTS_S.map(|starts_s| Way::by_leap(&target, mps, starts_s));
@@ -328,7 +417,10 @@ impl Raid {
 
     /// The same for a ship that gets away in one of these ways.
     fn by(raiders: Vec<NearbyShipSummary>, target: &Target, ways: &[Way]) -> Self {
-        let by_cast = [Way::by_cast(target); CASES.len()];
+        let all_known = raiders.iter().all(|raider| Gun::of(&raider.type_name).doubt == 1.0);
+        let by_cast_one = [Way::by_cast(target)];
+        let by_cast_all = [Way::by_cast(target); CASES.len()];
+        let by_cast: &[Way] = if all_known { &by_cast_one } else { &by_cast_all };
         let dies = |way, case| if raiders.is_empty() { 0.0 } else { death_chance(&raiders, target, way, case) };
         let corrupts = |way, case| if target.is_immune { 0.0 } else { corruption_chance(&raiders, way, case) };
         Self {
@@ -336,7 +428,7 @@ impl Raid {
             hull_left: target.hull_left,
             death_chance: mean(ways, dies),
             corruption: target.corruption,
-            corruption_chance: mean(&by_cast, corrupts),
+            corruption_chance: mean(by_cast, corrupts),
             leap_first: false,
             gone_s: ways[ways.len() / 2].gone_s,
             raiders,

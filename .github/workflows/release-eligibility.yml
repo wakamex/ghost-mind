@@ -10,13 +10,49 @@ permissions:
   contents: read
 
 jobs:
-  release-eligible:
-    uses: ./.github/workflows/validation.yml
+  check-linux:
+    name: release-eligible / check (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-platform
+        with:
+          target: x86_64-unknown-linux-gnu
+          ext: tar.gz
+          bin: gmind
+
+  check-windows:
+    name: release-eligible / check (windows-2025)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-platform
+        with:
+          target: x86_64-pc-windows-msvc
+          ext: zip
+          bin: gmind.exe
+
+  check-macos:
+    name: release-eligible / check (macos-15)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-platform
+        with:
+          target: aarch64-apple-darwin
+          ext: tar.gz
+          bin: gmind
 
   edge:
     name: Publish edge build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: release-eligible
+    needs: [check-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -32,7 +68,7 @@ jobs:
         with:
           pattern: gmind-edge-*
           path: builds
-      - name: Gather the archives under one SHA256SUMS
+      - name: Gather available edge archives under one SHA256SUMS
         run: |
           set -euo pipefail
           mkdir assets
@@ -41,7 +77,7 @@ jobs:
             mv "$build"/gmind-edge-* assets/
           done
           cd assets
-          test "$(ls -1 | wc -l)" -eq 3
+          ls -1 gmind-edge-*-x86_64-pc-windows-msvc.zip > /dev/null
           sha256sum -- * > SHA256SUMS
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -56,7 +92,7 @@ jobs:
             echo "$tag is already published"
             exit 0
           fi
-          printf '%s\n\nTest build of commit %s for `gmind update --edge`. It passed all tests and may not have flown yet.\n' "${MESSAGE%%$'\n'*}" "$GITHUB_SHA" > notes.md
+          printf '%s\n\nTest build of commit %s for `gmind update --edge`. Published as soon as the Windows check passed; remaining platform checks complete under `release-eligible / validate`.\n' "${MESSAGE%%$'\n'*}" "$GITHUB_SHA" > notes.md
           gh release create "$tag" assets/* --prerelease --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md
       - name: Keep the ten newest edge builds
         continue-on-error: true
@@ -65,3 +101,13 @@ jobs:
           gh release list --limit 100 --json tagName,isPrerelease,createdAt \
             --jq '[.[] | select(.isPrerelease and (.tagName | startswith("edge-")))] | sort_by(.createdAt) | reverse | .[10:][].tagName' |
             while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
+
+  validate:
+    name: release-eligible / validate
+    if: always()
+    needs: [check-linux, check-windows, check-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: wakamex/release-actions/validate-gate@stable
+        with:
+          needs: ${{ toJSON(needs) }}
