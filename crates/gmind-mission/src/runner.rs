@@ -890,6 +890,7 @@ async fn execute_step_inner(
             pilot,
             hunt_players,
             min_hours,
+            hunt,
             spar,
         } => {
             use crate::exec::combat;
@@ -905,8 +906,20 @@ async fn execute_step_inner(
                 {
                     bail!("kite_drill min_hours must be finite and >= 0, got {h}");
                 }
-            } else if min_hours.is_some() {
-                bail!("kite_drill min_hours requires hunt_players: true");
+                if let Some(roster) = hunt {
+                    for (who, &hours) in &roster.pilot_hours {
+                        if !hours.is_finite() || hours < 0.0 {
+                            bail!("kite_drill hunt.pilot_hours[{who:?}] must be finite and >= 0, got {hours}");
+                        }
+                    }
+                }
+            } else {
+                if min_hours.is_some() {
+                    bail!("kite_drill min_hours requires hunt_players: true");
+                }
+                if hunt.is_some() {
+                    bail!("kite_drill hunt requires hunt_players: true");
+                }
             }
             if let Some(pilot_id) = *pilot {
                 if pilot_id == 0 {
@@ -960,6 +973,7 @@ async fn execute_step_inner(
                 pilot: *pilot,
                 hunt_players: *hunt_players == Some(true),
                 min_hours: *min_hours,
+                hunt: hunt.as_deref(),
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,
                     pilot: &spar.pilot,

@@ -132,6 +132,26 @@ pub struct ModuleTypeTarget {
     pub type_name: String,
 }
 
+/// Optional per-order hunt data merged on top of the owner's `overlay.toml` so shared
+/// `kite_drill` orders with `hunt_players: true` work without local overlay setup on the target PC.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HuntRoster {
+    /// Observed total hours played keyed by pilot character ID or pilot name, merged with
+    /// `overlay.toml` (`[pilot_hours]` / `pilot_profiles.hours_played`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pilot_hours: BTreeMap<String, f64>,
+    /// Extra solar system IDs treated as Creche systems alongside `overlay.toml`
+    /// (`creche_systems` and `avoid_systems`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub creche_systems: Vec<u64>,
+    /// Extra character IDs that must never be attacked, unioned with `overlay.toml`
+    /// `never_attack`. Supplying `Some(...)` (even `[]`) satisfies the `never_attack`
+    /// requirement when the owner's local overlay has none configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never_attack: Option<Vec<u64>>,
+}
+
 /// The other ship of a spar, a drill against one manned ship whose pilot agrees to each slug in messages signed by the keys
 /// of gmind comms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -602,6 +622,10 @@ pub enum Step {
         /// Minimum hours played required for `hunt_players` (default 20.0; set 0 to disable).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_hours: Option<f64>,
+        /// Optional per-order hunt roster (`pilot_hours`, `creche_systems`, `never_attack`)
+        /// merged with `overlay.toml` so shared `hunt_players` orders need no local setup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hunt: Option<Box<HuntRoster>>,
         /// A spar in place of NPC ships: the drill asks `spar.with` for one and fires at the ship of `spar.pilot` alone,
         /// each slug only on that peer's consent to it, which names this ship, the slug and their own ship, and holds
         /// until a time of their choosing. It ends for good after `max_shots` or `spar.max_hits`, when what they told
@@ -1342,7 +1366,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, spar?",
+        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, hunt?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number or picked by the standing hunt rule, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

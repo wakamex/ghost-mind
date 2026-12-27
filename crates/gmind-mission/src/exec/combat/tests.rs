@@ -2463,6 +2463,67 @@ kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
         let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await).await.unwrap();
         assert_eq!(out["shots_fired"], 0, "{case}: must not shoot: {out}");
         assert!(out["picked"].is_null(), "{case}: must not pick: {out}");
+        assert!(
+            out["why"].as_str().is_some_and(|w| !w.trim().is_empty()),
+            "{case}: must explain why nobody was picked: {out}"
+        );
+        assert!(
+            out["skips"].as_array().is_some_and(|s| !s.is_empty()),
+            "{case}: must list skip reasons: {out}"
+        );
+    }
+
+    // 2d. Order carrying hunt { pilot_hours, creche_systems, never_attack } works with an empty local overlay
+    // (zero setup on the target PC), still unions with the owner's local overlay never_attack, and honors
+    // order-carried creche_systems.
+    {
+        let order_step: crate::step::Step = serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "min_hours": 20.0,
+            "watch_s": 5.0,
+            "max_shots": 1,
+            "hunt": {
+                "pilot_hours": {"42001": 35.0},
+                "creche_systems": [30_000_099],
+                "never_attack": [42009]
+            }
+        }))
+        .unwrap();
+
+        // Empty overlay + no duel table -> order-carried roster lets it open fire immediately.
+        let mut game = range(&[]);
+        game.npcs = vec![flying_target("p-1", "TargetPilot", 42001)];
+        let empty_opts = RunOptions::by(LocalOverlay::default());
+        let out = game.share(async |mut link| execute_step(&mut link, &order_step, 0.0, &empty_opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 1, "zero-setup order must fire: {out}");
+
+        // Owner's own overlay never_attack still protects even when the order's hunt.never_attack does not list them.
+        let mut game = range(&[]);
+        game.npcs = vec![flying_target("p-1", "TargetPilot", 42001)];
+        let owner_protects = make_opts(None, Some(vec![42001]), None, vec![]);
+        let out = game.share(async |mut link| execute_step(&mut link, &order_step, 0.0, &owner_protects).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 0, "owner never_attack must still protect: {out}");
+        assert!(out["why"].as_str().unwrap_or("").contains("never_attack"), "{out}");
+
+        // Order-carried creche_systems blocks hunting in that system even with an empty local overlay.
+        let creche_order: crate::step::Step = serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "watch_s": 5.0,
+            "max_shots": 1,
+            "hunt": {
+                "pilot_hours": {"42001": 35.0},
+                "creche_systems": [30_000_001],
+                "never_attack": []
+            }
+        }))
+        .unwrap();
+        let mut game = range(&[]);
+        game.npcs = vec![flying_target("p-1", "TargetPilot", 42001)];
+        let out = game.share(async |mut link| execute_step(&mut link, &creche_order, 0.0, &empty_opts).await).await.unwrap();
+        assert_eq!(out["shots_fired"], 0, "order creche_systems must block: {out}");
+        assert!(out["why"].as_str().unwrap_or("").contains("Creche"), "{out}");
     }
 
     // 2b. Damaged ship (hull_frac <= 0.40) without a duel policy must skip rather than arming and retreating.
@@ -3001,6 +3062,7 @@ fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_
         pilot: None,
         hunt_players: false,
         min_hours: None,
+        hunt: None,
         spar: None,
     }
 }

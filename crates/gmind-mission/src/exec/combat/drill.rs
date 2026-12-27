@@ -74,8 +74,9 @@ async fn in_or_beside_creche(
     client: &mut impl GhostClient,
     solar_system_id: u64,
     overlay: &crate::overlay::LocalOverlay,
+    extra_creche_systems: &[u64],
 ) -> Option<String> {
-    if overlay.creche_systems.contains(&solar_system_id) {
+    if overlay.creche_systems.contains(&solar_system_id) || extra_creche_systems.contains(&solar_system_id) {
         return Some(format!("system {solar_system_id} is a Creche system"));
     }
     if overlay.avoid_systems.contains(&solar_system_id) {
@@ -128,23 +129,86 @@ async fn sample_world_position(client: &mut impl GhostClient, ball_id: &str) -> 
     Some((add(here, scale(dir, dist)), Instant::now()))
 }
 
+/// Looks up hours played for a pilot by checking the order's `hunt.pilot_hours` first
+/// (matching character ID or case-insensitive pilot name) and falling back to `overlay.toml`.
+fn hunt_hours_played(
+    overlay: &crate::overlay::LocalOverlay,
+    hunt: Option<&crate::step::HuntRoster>,
+    pilot_id: u64,
+    pilot_name: &str,
+) -> Option<f64> {
+    if let Some(roster) = hunt {
+        let id_key = pilot_id.to_string();
+        if let Some(&h) = roster.pilot_hours.get(&id_key) {
+            return Some(h);
+        }
+        if !pilot_name.is_empty()
+            && let Some((_, &h)) = roster
+                .pilot_hours
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(pilot_name))
+        {
+            return Some(h);
+        }
+    }
+    overlay.hours_played(pilot_id, pilot_name)
+}
+
+enum HuntPick {
+    Picked {
+        pilot_id: u64,
+        ball_id: String,
+        moves: Vec<String>,
+    },
+    None {
+        why: String,
+        skips: Vec<String>,
+    },
+}
+
 /// Autonomously selects one qualifying player ship in view by the standing hunt rule:
-/// at least `min_hours` played (default 20 h), not on `never_attack`, not a friend or tribe
-/// member, not in/beside a Creche, alone (the only non-friend piloted player ship in view),
-/// really flying (moving >= 5 m/s / 15 m over 3 s in 3D), and passing the duel policy gate
-/// when a policy is loaded. Returns `Ok(None)` when no target qualifies within `params.watch`.
+/// at least `min_hours` played (default 20 h), not on `never_attack` (union of overlay and
+/// per-order `hunt.never_attack`), not a friend or tribe member, not in/beside a Creche,
+/// alone (the only non-friend piloted player ship in view), really flying (moving >= 5 m/s /
+/// 15 m over 3 s in 3D), and passing the duel policy gate when a policy is loaded. Returns
+/// `HuntPick::None` with explicit reasons whenever no target qualifies within `params.watch`.
 async fn pick_hunt_target(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
     ctx: &mut ExecContext<'_>,
-) -> Result<Option<(u64, String, Vec<String>)>> {
-    if ctx.options.overlay.never_attack.is_none() {
-        ctx.options.log_decision(
-            "hunt_skip",
-            json!({"reason": "never_attack is not set in overlay.toml"}),
-        );
-        return Ok(None);
+) -> Result<HuntPick> {
+    let mut skips: Vec<String> = Vec::new();
+    let mut record_skip = |options: &RunOptions, payload: Value, summary: String| {
+        if !skips.contains(&summary) {
+            options.log_decision("hunt_skip", payload);
+            skips.push(summary);
+        }
+    };
+    let finish_none = |options: &RunOptions, skips: Vec<String>| -> HuntPick {
+        let skips = if skips.is_empty() {
+            let msg = "no non-friend piloted player ships seen in view".to_owned();
+            options.log_decision("hunt_skip", json!({"reason": &msg}));
+            vec![msg]
+        } else {
+            skips
+        };
+        let why = skips.join("; ");
+        options.say(&format!("hunt_players picked nobody: {why}"));
+        HuntPick::None { why, skips }
+    };
+
+    let step_never = params.hunt.and_then(|h| h.never_attack.as_deref());
+    let overlay_never = ctx.options.overlay.never_attack.as_deref();
+    if overlay_never.is_none() && step_never.is_none() {
+        let msg = "never_attack is not set in overlay.toml or step hunt.never_attack".to_owned();
+        record_skip(ctx.options, json!({"reason": &msg}), msg);
+        return Ok(finish_none(ctx.options, skips));
     }
+    let is_never_attack = |pid: u64| {
+        overlay_never.is_some_and(|list| list.contains(&pid))
+            || step_never.is_some_and(|list| list.contains(&pid))
+    };
+
     let me = match ctx.options.limits.self_character_id {
         Some(id) => Some(id),
         None => client
@@ -154,37 +218,30 @@ async fn pick_hunt_target(
             .and_then(|sheet| character_id(&sheet["character_id"])),
     };
     let Some(me_id) = me else {
-        ctx.options.log_decision(
-            "hunt_skip",
-            json!({"reason": "could not determine own character_id for tribe check"}),
-        );
-        return Ok(None);
+        let msg = "could not determine own character_id for tribe check".to_owned();
+        record_skip(ctx.options, json!({"reason": &msg}), msg);
+        return Ok(finish_none(ctx.options, skips));
     };
     if let Err(err) = know_tribe_now(client, Some(me_id)).await {
-        ctx.options.log_decision(
-            "hunt_skip",
-            json!({"reason": format!("could not list tribe members: {err:#}")}),
-        );
-        return Ok(None);
+        let msg = format!("could not list tribe members: {err:#}");
+        record_skip(ctx.options, json!({"reason": &msg}), msg);
+        return Ok(finish_none(ctx.options, skips));
     }
+
+    let extra_creche = params.hunt.map_or(&[][..], |h| h.creche_systems.as_slice());
     let min_hours = params.min_hours.unwrap_or(DEFAULT_HUNT_MIN_HOURS);
     let deadline = Instant::now() + params.watch;
     let mut motion_track: Option<(String, u64, Vec3, Instant)> = None;
-    let mut last_skip: Option<String> = None;
-    let mut note_skip = |options: &RunOptions, payload: Value, key: String| {
-        if last_skip.as_deref() != Some(key.as_str()) {
-            options.log_decision("hunt_skip", payload);
-            last_skip = Some(key);
-        }
-    };
     let mut creche_checked_system: Option<u64> = None;
 
     loop {
         let snap = ctx.look(client, "checking hunt area").await?;
         if creche_checked_system != Some(snap.solar_system_id) {
-            if let Some(why) = in_or_beside_creche(client, snap.solar_system_id, &ctx.options.overlay).await {
-                ctx.options.log_decision("hunt_skip", json!({"reason": why}));
-                return Ok(None);
+            if let Some(why) =
+                in_or_beside_creche(client, snap.solar_system_id, &ctx.options.overlay, extra_creche).await
+            {
+                record_skip(ctx.options, json!({"reason": &why}), why);
+                return Ok(finish_none(ctx.options, skips));
             }
             creche_checked_system = Some(snap.solar_system_id);
         }
@@ -222,10 +279,10 @@ async fn pick_hunt_target(
 
         if strangers.len() + unresolved_others > 1 {
             let count = strangers.len() + unresolved_others;
-            note_skip(
+            record_skip(
                 ctx.options,
                 json!({"reason": "not alone", "strangers": count, "unresolved": unresolved_others}),
-                format!("not_alone:{count}:{unresolved_others}"),
+                format!("not alone ({count} non-friend ships on grid)"),
             );
             motion_track = None;
         } else if let [(pid, ship)] = strangers.as_slice() {
@@ -234,25 +291,31 @@ async fn pick_hunt_target(
             let ship_name = ship["name"].as_str().unwrap_or("");
             let range_m = ship["distance"].as_f64().unwrap_or(f64::INFINITY);
             let ball_id = ball_id_text(&ship["ball_id"]).unwrap_or_default();
+            let who = if pilot_name.is_empty() { format!("pilot {pid}") } else { format!("{pilot_name} ({pid})") };
 
-            if ctx.options.overlay.is_never_attack(pid) {
-                note_skip(
+            if is_never_attack(pid) {
+                record_skip(
                     ctx.options,
                     json!({"pilot": pid, "pilot_name": pilot_name, "reason": "on never_attack"}),
-                    format!("never_attack:{pid}"),
+                    format!("{who}: on never_attack"),
                 );
                 motion_track = None;
             } else {
-                let hours = ctx.options.overlay.hours_played(pid, pilot_name);
+                let hours = hunt_hours_played(&ctx.options.overlay, params.hunt, pid, pilot_name);
                 if min_hours > 0.0 && hours.is_none_or(|h| !h.is_finite() || h < min_hours) {
-                    note_skip(
+                    let detail = match hours {
+                        Some(h) => format!("{h:.1} h < {min_hours:.1} h minimum"),
+                        None => format!("hours played unknown (need >= {min_hours:.1} h in overlay [pilot_hours] or step hunt.pilot_hours)"),
+                    };
+                    record_skip(
                         ctx.options,
-                        json!({"pilot": pid, "pilot_name": pilot_name, "hours_played": hours, "min_hours": min_hours, "reason": "below min_hours"}),
-                        format!("hours:{pid}"),
+                        json!({"pilot": pid, "pilot_name": pilot_name, "hours_played": hours, "min_hours": min_hours, "reason": &detail}),
+                        format!("{who}: {detail}"),
                     );
                     motion_track = None;
                 } else {
                     let reach_limit_m = params.max_range_m.max(params.move_up_m);
+                    let has_duel_table = ctx.options.limits.duel_policy.is_some();
                     let policy_pick = match ctx.options.limits.duel_policy.as_deref() {
                         Some(policy) => match policy.attack(now_ms(), ship_name, pilot_name, range_m) {
                             Ok((way, _lines)) if hull_frac <= way.retreat_hp_frac => Err(format!(
@@ -273,10 +336,10 @@ async fn pick_hunt_target(
                     };
                     match policy_pick {
                         Err(why) => {
-                            note_skip(
+                            record_skip(
                                 ctx.options,
-                                json!({"pilot": pid, "pilot_name": pilot_name, "ship": ship_name, "range_m": range_m.round(), "reason": why}),
-                                format!("policy:{pid}:{why}"),
+                                json!({"pilot": pid, "pilot_name": pilot_name, "ship": ship_name, "range_m": range_m.round(), "reason": &why}),
+                                format!("{who}: {why}"),
                             );
                             motion_track = None;
                         }
@@ -301,16 +364,22 @@ async fn pick_hunt_target(
                                                     "range_m": range_m.round(),
                                                     "hours_played": hours,
                                                     "speed_mps": (speed_mps * 10.0).round() / 10.0,
+                                                    "duel_table": if has_duel_table { "policy" } else { "none (default moves)" },
                                                     "way": way_name,
                                                     "moves": lines,
                                                 });
                                                 ctx.options.log_decision("hunt_picked", picked);
-                                                return Ok(Some((pid, ball_id, lines)));
+                                                return Ok(HuntPick::Picked {
+                                                    pilot_id: pid,
+                                                    ball_id,
+                                                    moves: lines,
+                                                });
                                             }
-                                            note_skip(
+                                            let detail = format!("parked / moving only {:.1} m/s ({moved_m:.1} m)", speed_mps);
+                                            record_skip(
                                                 ctx.options,
-                                                json!({"pilot": pid, "pilot_name": pilot_name, "speed_mps": (speed_mps * 10.0).round() / 10.0, "reason": "not moving / parked"}),
-                                                format!("parked:{pid}"),
+                                                json!({"pilot": pid, "pilot_name": pilot_name, "speed_mps": (speed_mps * 10.0).round() / 10.0, "reason": &detail}),
+                                                format!("{who}: {detail}"),
                                             );
                                             motion_track = Some((ball_id, pid, pos, at));
                                         }
@@ -331,7 +400,7 @@ async fn pick_hunt_target(
         let now = Instant::now();
         let motion_grace = deadline + HUNT_MOTION_SAMPLE + Duration::from_secs(1);
         if now >= motion_grace || (now >= deadline && motion_track.is_none()) {
-            return Ok(None);
+            return Ok(finish_none(ctx.options, skips));
         }
         ctx.watch(
             client,
@@ -515,6 +584,8 @@ pub struct KiteDrillParams<'a> {
     pub hunt_players: bool,
     /// Minimum hours played required for `hunt_players` (defaults to 20.0).
     pub min_hours: Option<f64>,
+    /// Optional per-order hunt roster (`pilot_hours`, `creche_systems`, `never_attack`) merged with overlay.
+    pub hunt: Option<&'a crate::step::HuntRoster>,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
     pub spar: Option<SparParams<'a>>,
 }
@@ -871,14 +942,16 @@ pub async fn execute_kite_drill(
     let mut params = params.clone();
     let (initial_pilot_ship, opens) = if params.hunt_players && params.pilot.is_none() {
         match pick_hunt_target(client, &params, ctx).await? {
-            Some((pid, ball_id, lines)) => {
-                params.pilot = Some(pid);
-                (Some(ball_id), lines)
+            HuntPick::Picked { pilot_id, ball_id, moves } => {
+                params.pilot = Some(pilot_id);
+                (Some(ball_id), moves)
             }
-            None => {
+            HuntPick::None { why, skips } => {
                 return Ok(json!({
                     "hunt_players": true,
                     "picked": null,
+                    "why": why,
+                    "skips": skips,
                     "shots_fired": 0,
                     "hits": 0,
                     "kills": 0,

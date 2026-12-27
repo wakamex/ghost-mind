@@ -532,6 +532,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 pilot,
                 hunt_players,
                 min_hours,
+                hunt,
                 spar,
                 moves,
                 min_range_m,
@@ -571,19 +572,41 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                             message: format!("kite_drill min_hours must be finite and >= 0, got {h}"),
                         });
                     }
+                    if let Some(roster) = hunt {
+                        for (who, &hours) in &roster.pilot_hours {
+                            if !hours.is_finite() || hours < 0.0 {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    step: Some(idx),
+                                    code: "kite_drill_hunt".into(),
+                                    message: format!("kite_drill hunt.pilot_hours[{who:?}] must be finite and >= 0, got {hours}"),
+                                });
+                            }
+                        }
+                    }
                     diagnostics.push(Diagnostic {
                         severity: Severity::Warning,
                         step: Some(idx),
                         code: "elevated_action".into(),
                         message: "kite_drill with hunt_players uses elevated action attack_player".into(),
                     });
-                } else if min_hours.is_some() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "kite_drill_hunt".into(),
-                        message: "kite_drill min_hours requires hunt_players: true".into(),
-                    });
+                } else {
+                    if min_hours.is_some() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_hunt".into(),
+                            message: "kite_drill min_hours requires hunt_players: true".into(),
+                        });
+                    }
+                    if hunt.is_some() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_hunt".into(),
+                            message: "kite_drill hunt requires hunt_players: true".into(),
+                        });
+                    }
                 }
                 if let Some(pilot_id) = *pilot {
                     if pilot_id == 0 {

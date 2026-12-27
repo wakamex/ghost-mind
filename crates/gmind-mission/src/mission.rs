@@ -1433,6 +1433,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 pilot,
                 hunt_players,
                 min_hours,
+                hunt: None,
                 spar: None,
             };
             step.validate_kite_drill_ship()?;
@@ -2131,6 +2132,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             pilot,
             hunt_players,
             min_hours,
+            hunt,
             spar,
         } => {
             if target_ball_id.is_some() {
@@ -2138,6 +2140,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if pilot.is_some() {
                 bail!("cannot format a kite_drill against a pilot into portable plain text");
+            }
+            if hunt.is_some() {
+                bail!("cannot format a kite_drill hunt roster into portable plain text");
             }
             if spar.is_some() {
                 bail!("cannot format a kite_drill spar into portable plain text");
