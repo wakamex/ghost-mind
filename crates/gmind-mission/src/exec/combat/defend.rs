@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 /// Why the weapon `module_id` cannot fire now, in the words of `list_abilities`. `None` when it can.
 pub(super) async fn held_up(client: &mut impl GhostClient, module_id: &Value) -> Option<String> {
@@ -101,6 +102,11 @@ pub struct FightTrack {
     /// between the daemon's ticks looks as well, each in turn, with how many such looks there were, and the looks at each.
     pub(super) players: Mutex<(Vec<Value>, usize)>,
     pub(super) passers: Mutex<Passers>,
+    /// Targets that fight-back has already fired a slug at recently (within 60 s), so the fresh
+    /// shield check runs right before the first slug of each fight.
+    pub(super) fired_targets: Mutex<HashMap<String, Instant>>,
+    /// Target ball_id for which `fight_shield_hold` was already logged while holding fire.
+    pub(super) shield_hold_logged: Mutex<Option<String>>,
 }
 
 /// How the ship moves while it fights a pilot by the strategy that the duel policy gives for them: its lines, and how far
@@ -313,6 +319,47 @@ pub(crate) async fn shoot_back(
                 bail!("{why}");
             }
             recall(client, &mut ships);
+            let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
+            let already_fired = {
+                let mut map = options.fight_track.fired_targets.lock().expect("nothing panics while holding it");
+                map.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+                map.contains_key(target)
+            };
+            if !already_fired
+                && let Some(feed) = &options.limits.shield_feed
+                && let Some(ship) = listed.iter().find(|s| ball_id_text(&s["ball_id"]).as_deref() == Some(target))
+                && let Some(pid) = character_id(&ship["pilot_id"])
+            {
+                let ship_name = ship["name"].as_str().unwrap_or("");
+                let reading = feed.lookup_fresh(pid, ship_name, now_ms());
+                if reading.state.is_raised() {
+                    let mut logged = options.fight_track.shield_hold_logged.lock().expect("nothing panics while holding it");
+                    if logged.as_deref() != Some(target) {
+                        *logged = Some(target.to_owned());
+                        let who = ship["pilot_name"].as_str().filter(|s| !s.is_empty()).unwrap_or("target");
+                        let summary = reading.summary();
+                        options.log_decision(
+                            "fight_shield_hold",
+                            json!({
+                                "target_ball_id": target,
+                                "pilot": pid,
+                                "pilot_name": who,
+                                "ship": ship_name,
+                                "target_shield": reading,
+                            }),
+                        );
+                        options.say(&format!(
+                            "fight-back holding fire on {who} ({ship_name}): shield {summary}"
+                        ));
+                    }
+                    return Ok(json!({
+                        "fired": false,
+                        "guns": [],
+                        "why": "target_shield_raised",
+                        "target_shield": reading,
+                    }));
+                }
+            }
             checked_ships = Some(ships);
         }
         let mut fire_ctx = FireBackContext {
@@ -338,9 +385,19 @@ pub(crate) async fn shoot_back(
     let fires = |gun: &Value| guns.iter().any(|answer| answer["module_id"] == *gun && answer["fired"] == true);
     *fired = ids.iter().map(|gun| (gun.clone(), if fires(gun) { Some(now) } else { last(gun) })).collect();
     drop(fired);
+    let any_fired = guns.iter().any(|gun| gun["fired"] == true);
+    if any_fired {
+        options
+            .fight_track
+            .fired_targets
+            .lock()
+            .expect("nothing panics while holding it")
+            .insert(target.to_owned(), now);
+        *options.fight_track.shield_hold_logged.lock().expect("nothing panics while holding it") = None;
+    }
     match failed.filter(|_| guns.is_empty()) {
         Some(err) => Err(err),
-        None => Ok(json!({"fired": guns.iter().any(|gun| gun["fired"] == true), "guns": guns})),
+        None => Ok(json!({"fired": any_fired, "guns": guns})),
     }
 }
 

@@ -221,6 +221,8 @@ pub struct DaemonConfig {
     pub overlay_path: Option<PathBuf>,
     /// Optional local `ghost.duel_policy.v1` JSON policy path (hot-reloaded on mtime change).
     pub duel_policy_path: Option<PathBuf>,
+    /// Optional local `ghost.shields.v1` target shield readings path (overrides overlay and default sibling `shields.json`).
+    pub shields_path: Option<PathBuf>,
     pub hooks: Vec<PluginHook>,
     pub detour_hook: Option<WaypointDetourHook>,
     /// Stop the client from drawing the game world, once each time it has started.
@@ -240,6 +242,7 @@ impl DaemonConfig {
             atlas_path: default_atlas_path().ok(),
             overlay_path: crate::overlay::default_overlay_path().ok(),
             duel_policy_path: None,
+            shields_path: None,
             hooks: Vec::new(),
             detour_hook: None,
             render_off: false,

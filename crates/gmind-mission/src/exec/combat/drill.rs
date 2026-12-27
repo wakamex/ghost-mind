@@ -306,6 +306,20 @@ async fn pick_hunt_target(
                     format!("{who}: on never_attack"),
                 );
                 motion_track = None;
+            } else if let Some(reading) = ctx
+                .limits
+                .shield_feed
+                .as_ref()
+                .map(|feed| feed.lookup_fresh(pid, ship_name, now_ms()))
+                .filter(|reading| reading.state.is_raised())
+            {
+                let detail = format!("target shield is {}", reading.summary());
+                record_skip(
+                    ctx.options,
+                    json!({"pilot": pid, "pilot_name": pilot_name, "ship": ship_name, "target_shield": reading, "reason": &detail}),
+                    format!("{who}: {detail}"),
+                );
+                motion_track = None;
             } else {
                 let hours = hunt_hours_played(&ctx.options.overlay, params.hunt, pid, pilot_name);
                 if min_hours > 0.0 && hours.is_none_or(|h| !h.is_finite() || h < min_hours) {
@@ -844,6 +858,12 @@ pub(super) struct Drill<'a> {
     pub(super) passed: Vec<Value>,
     /// How often a friend near the line of fire held a shot.
     pub(super) held_for_friends: usize,
+    /// Latest raised-shield reading that held opening fire on a player target.
+    pub(super) held_for_shield: Option<crate::shields::TargetShieldReading>,
+    /// When the drill first started holding opening fire for a raised shield.
+    pub(super) shield_held_since: Option<Instant>,
+    /// Whether `drill_shield_hold` has already been logged for the current shield hold.
+    pub(super) shield_hold_logged: bool,
     /// Ball ids of the targets in reach to which something blocks the line from where the ship stands, and what that is,
     /// until the drill moves round.
     pub(super) blocked: Vec<(Value, String)>,
@@ -1131,6 +1151,9 @@ pub async fn execute_kite_drill(
         passers: Passers::default(),
         passed: Vec::new(),
         held_for_friends: 0,
+        held_for_shield: None,
+        shield_held_since: None,
+        shield_hold_logged: false,
         blocked: Vec::new(),
         rounds: 0,
         round_way: None,
@@ -1209,6 +1232,7 @@ pub async fn execute_kite_drill(
             map.remove("spars_with");
         }
         if so_far.get("breaks_off_from").is_none()
+            && drill.shots > 0
             && !params.unarmed
             && ctx.limits.max_death_chance < 1.0
             && ctx.options.overlay.when_attacked == crate::duel::WhenAttacked::Leave
@@ -1251,6 +1275,11 @@ pub async fn execute_kite_drill(
     if params.unarmed {
         summary["unarmed"] = json!(true);
     }
+    if drill.shots == 0
+        && let Some(ref reading) = drill.held_for_shield
+    {
+        summary["held_for_shield"] = json!(reading);
+    }
     if let Some(ship) = params.ship {
         summary["ship"] = json!(ship);
         if let Some((min_distance_m, max_distance_m, mean_cross_mps, within_20pct_s)) = circle_stats {
@@ -1274,6 +1303,9 @@ pub async fn execute_kite_drill(
         sink.write("decision", "drill_summary", summary.clone());
     }
     let why = ended?;
+    if drill.shots == 0 && drill.held_for_shield.is_some() {
+        return Ok(summary);
+    }
     if drill.shots == 0 && !why.starts_with(BROKE_OFF) {
         bail!("kite_drill fired 0 shots: {why}");
     }
@@ -1556,6 +1588,27 @@ impl Drill<'_> {
                 let types: Vec<_> = self.allowed_types.iter().filter(|kind| self.wants_kind(kind)).collect();
                 return Ok(format!("{NO_TARGET} {types:?} within {reach_km:.0} km"));
             }
+            if self.shield_hold_logged
+                && self.shots == 0
+                && !self.params.unarmed
+                && let Some(pilot_id) = self.params.pilot
+                && let Some(feed) = &ctx.limits.shield_feed
+                && let Some(ref target) = self.target
+            {
+                let ship_name = target["name"].as_str().unwrap_or("");
+                let reading = feed.lookup_fresh(pilot_id, ship_name, now_ms());
+                if reading.state.is_raised() {
+                    let summary = reading.summary();
+                    let since = *self.shield_held_since.get_or_insert_with(Instant::now);
+                    self.held_for_shield = Some(reading);
+                    if self.params.watch.is_zero() || since.elapsed() >= self.params.watch {
+                        return Ok(format!("target shield is {summary} (held fire)"));
+                    }
+                    self.eyes.set_fires(false);
+                    wait_for(client, &[], LOOK).await;
+                    continue;
+                }
+            }
             if self.params.moves.is_some() {
                 // No slug leaves during a Leap, and right after one the game may show the ship faster than it moves.
                 match self.eyes.hold_leaps().await {
@@ -1634,7 +1687,9 @@ impl Drill<'_> {
                         return Ok(why);
                     }
                     if self.target.is_some() {
-                        wait_for(client, &[], SOON.min(ctx.options.poll_interval)).await;
+                        self.eyes.set_fires(false);
+                        let pace = if self.shield_hold_logged { LOOK } else { SOON.min(ctx.options.poll_interval) };
+                        wait_for(client, &[], pace).await;
                     }
                 }
                 Ok(_) => {}
@@ -2067,13 +2122,31 @@ impl Drill<'_> {
 
     /// Leaves the target `ball_id`, to which `what` blocks the line from where the ship stands, until the drill moves
     /// round.
-    pub(super) fn block(&mut self, ball_id: Value, what: String, ctx: &ExecContext<'_>) {
+    pub(super) fn block(&mut self, ball_id: Value, mut what: String, ctx: &ExecContext<'_>) {
+        let ship_name = self
+            .target
+            .as_ref()
+            .filter(|target| target["ball_id"] == ball_id)
+            .and_then(|target| target["name"].as_str())
+            .unwrap_or("")
+            .to_owned();
         if self.target.as_ref().is_some_and(|target| target["ball_id"] == ball_id) {
             self.target = None;
             self.eyes.watch(None);
         }
         let kind = self.raiders.iter().find(|ship| ship["ball_id"] == ball_id).map(|ship| ship["type_name"].clone());
-        ctx.options.log_decision("drill_line_blocked", json!({"target_ball_id": ball_id, "type_name": kind, "by": what}));
+        let mut record = json!({"target_ball_id": ball_id, "type_name": kind, "by": what});
+        if let Some(pilot_id) = self.params.pilot
+            && let Some(feed) = &ctx.limits.shield_feed
+        {
+            let reading = feed.lookup_fresh(pilot_id, &ship_name, now_ms());
+            record["target_shield"] = json!(reading);
+            if reading.state.is_raised() {
+                what = format!("{what}; target shield is {}", reading.summary());
+                record["by"] = json!(&what);
+            }
+        }
+        ctx.options.log_decision("drill_line_blocked", record);
         self.blocked.push((ball_id, what));
     }
 
@@ -2841,6 +2914,61 @@ impl Drill<'_> {
                 PilotCheck::End(why) => {
                     self.pilot_ended = Some(why);
                     return Ok(0);
+                }
+            }
+            // Fresh shield check right before the first slug: hold fire while raised; unknown or stale does not stop.
+            if self.shots == 0
+                && self.on_way.is_empty()
+                && !self.params.unarmed
+                && let Some(feed) = &ctx.limits.shield_feed
+            {
+                let ship_name = target["name"].as_str().unwrap_or("");
+                let reading = feed.lookup_fresh(pilot_id, ship_name, now_ms());
+                let who = target["pilot_name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("target");
+                if reading.state.is_raised() {
+                    let summary = reading.summary();
+                    if !self.shield_hold_logged {
+                        self.shield_hold_logged = true;
+                        ctx.options.log_decision(
+                            "drill_shield_hold",
+                            json!({
+                                "pilot": pilot_id,
+                                "pilot_name": who,
+                                "ship": ship_name,
+                                "target_shield": reading,
+                            }),
+                        );
+                        ctx.options.say(&format!(
+                            "kite_drill holding fire on {who} ({ship_name}): shield {summary}"
+                        ));
+                    }
+                    let since = *self.shield_held_since.get_or_insert_with(Instant::now);
+                    self.held_for_shield = Some(reading);
+                    if self.params.watch.is_zero() || since.elapsed() >= self.params.watch {
+                        self.pilot_ended = Some(format!("target shield is {summary} (held fire)"));
+                    }
+                    return Ok(0);
+                }
+                if self.shield_hold_logged {
+                    self.shield_hold_logged = false;
+                    self.shield_held_since = None;
+                    self.held_for_shield = None;
+                    let summary = reading.summary();
+                    ctx.options.log_decision(
+                        "drill_shield_clear",
+                        json!({
+                            "pilot": pilot_id,
+                            "pilot_name": who,
+                            "ship": ship_name,
+                            "target_shield": reading,
+                        }),
+                    );
+                    ctx.options.say(&format!(
+                        "kite_drill shield clear on {who} ({ship_name}): {summary}"
+                    ));
                 }
             }
         }

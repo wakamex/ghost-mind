@@ -24,9 +24,9 @@ use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
     AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_CLIENT_EXIT_AFTER_S,
     DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, EventSignals,
-    ExecutionPlan, LintOptions, LintReport, LogSink, LoggingClient, Mission, NewMission,
+    ExecutionPlan, LintOptions, LintReport, LogSink, LoggingClient, Mission, NearbyShipSummary, NewMission,
     OfficerKeypair, PeerEntry, PeerKind, PluginHook, ReconnectState, RunOptions, RunReport, STEP_DOCS, SafetyLimits,
-    SafetyVerdict, SavedWork, Severity, ShadowConfig, StackedMission, StackedState,
+    SafetyVerdict, SavedWork, Severity, ShadowConfig, ShieldFeed, StackedMission, StackedState,
     SwapOptions, TribeRoster, WaypointDetourHook, add_to_stack, apply_plan,
     build_officer_entry, build_plan, check_daemon_health, clear_control_file,
     default_atlas_path, default_daemon_dir, default_missions_dir, default_overlay_path,
@@ -141,6 +141,9 @@ enum Command {
 
     /// Show read-only ship state, temperature, shell status, vitals, threats, and fitted modules.
     Status {
+        /// Optional `ghost.shields.v1` JSON file of external target shield readings (defaults to overlay setting or sibling `shields.json`).
+        #[arg(long)]
+        shields: Option<PathBuf>,
         /// Output JSON instead of a human-readable summary.
         #[arg(long)]
         json: bool,
@@ -532,6 +535,9 @@ enum Command {
         /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
         #[arg(long)]
         log: Option<PathBuf>,
+        /// Optional `ghost.shields.v1` JSON file of external target shield readings.
+        #[arg(long)]
+        shields: Option<PathBuf>,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -986,6 +992,29 @@ enum CommsCommand {
         roster: Option<PathBuf>,
     },
 
+    /// Push external `ghost.shields.v1` target shield readings to co-piloted ship(s) over relays.
+    ///
+    /// Uses encrypted replaceable non-chat events (outside DM chat rate limits). With `--file PATH`,
+    /// sends the file once (or keeps sending on every change with `--watch`). Without `--file` or with
+    /// `--file -`, reads one JSON snapshot per line from stdin until EOF over one persistent relay connection.
+    Shields {
+        /// Alias or npub of each recipient ship owner on your roster (repeatable).
+        #[arg(long = "to", required = true)]
+        to: Vec<String>,
+        /// Path to a `ghost.shields.v1` JSON file (omit or pass `-` to stream JSON lines from stdin).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Keep watching `--file` and push updates whenever it changes.
+        #[arg(long, requires = "file")]
+        watch: bool,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to roster.toml.
+        #[arg(long)]
+        roster: Option<PathBuf>,
+    },
+
     /// Stop showing your ship to somebody, and take their missions off its stack, at once.
     Unshare {
         /// Alias or npub that `gmind comms share` lists.
@@ -1208,6 +1237,10 @@ enum DaemonCommand {
         /// `valid_until_utc` or names none.
         #[arg(long = "duel-policy")]
         duel_policy: Option<PathBuf>,
+        /// Optional local `ghost.shields.v1` JSON file of external target shield readings (overrides overlay
+        /// `shields_path` and default sibling `shields.json`; also receives co-pilot relay updates).
+        #[arg(long)]
+        shields: Option<PathBuf>,
         /// External JSON plugin hook as EVENT=CMD (repeatable, e.g. contact_open=/path/to/alert.sh).
         #[arg(long = "hook", value_name = "EVENT=CMD")]
         hooks: Vec<String>,
@@ -1606,8 +1639,8 @@ async fn rt_dispatch(
         Command::Pair { scopes } => {
             cmd_pair(&program, character.as_deref(), pid, scopes.as_deref()).await
         }
-        Command::Status { json: as_json } => {
-            cmd_status(&program, character.as_deref(), pid, as_json).await
+        Command::Status { shields, json: as_json } => {
+            cmd_status(&program, character.as_deref(), pid, shields.as_deref(), as_json).await
         }
         Command::Events {
             filter,
@@ -1699,6 +1732,7 @@ async fn rt_dispatch(
                     atlas,
                     overlay,
                     duel_policy,
+                    shields,
                     hooks,
                     detour_hook,
                     detour_hook_timeout_ms,
@@ -1723,6 +1757,7 @@ async fn rt_dispatch(
                 atlas,
                 overlay,
                 duel_policy,
+                shields,
                 &hooks,
                 detour_hook.as_deref(),
                 detour_hook_timeout_ms,
@@ -1745,9 +1780,10 @@ async fn rt_dispatch(
             stop_only,
             no_auto_resume,
             log,
+            shields,
             json: as_json,
         } => {
-            let options = RunOptions {
+            let mut options = RunOptions {
                 dry_run,
                 allow_raw_call,
                 auto_escape: !stop_only,
@@ -1755,6 +1791,9 @@ async fn rt_dispatch(
                 tell: (!as_json).then_some(|line| eprintln!("{line}")),
                 ..default_options()?
             };
+            if let Some(path) = shields {
+                options.limits.shield_feed = Some(Arc::new(ShieldFeed::new(path)));
+            }
             cmd_run(&program, character.as_deref(), pid, &missions, options, log.as_deref(), as_json).await
         }
         _ => unreachable!("offline commands are handled synchronously"),

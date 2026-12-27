@@ -43,6 +43,8 @@ const REPEATS: usize = 40;
 const KEPT_S: u64 = 86_400;
 /// How long a relay keeps an order, and how long it counts.
 pub(crate) const ORDER_HOLDS_S: u64 = 600;
+/// How long a relay keeps a target shield reading snapshot.
+pub(crate) const SHIELDS_HOLDS_S: u64 = 120;
 /// How long the relay lists of those who see the ship count as known.
 const LISTS_HOLD: Duration = Duration::from_secs(3_600);
 /// The most that a report may hold.
@@ -57,10 +59,12 @@ pub(crate) const NOW: &str = "now";
 const START: &str = "start";
 /// What somebody who may fly the ship wants it to do goes the other way.
 pub(crate) const ORDER: &str = "order";
+/// External target shield readings pushed by an authorized co-pilot.
+pub(crate) const SHIELDS: &str = "shields";
 const STATE: [&str; 6] =
     ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 45] = [
+const NEWS: [&str; 49] = [
     "arbiter",
     "attacked_by",
     "cast_arrived",
@@ -68,11 +72,15 @@ const NEWS: [&str; 45] = [
     "cast_way_blocked",
     "collision",
     "contact",
+    "contact_shields",
     "copilot_order",
     "craft_refused",
     "crafted",
     "death_screen",
     "dock_changed",
+    "drill_shield_clear",
+    "drill_shield_hold",
+    "fight_shield_hold",
     "fuel_low",
     "game_message",
     "gate_jump",
@@ -296,7 +304,11 @@ pub(crate) fn addressed(
 }
 
 pub(crate) fn seal(ours: &Keys, receiver: &PublicKey, topic: &str, text: &str) -> Result<Event> {
-    let kept_s = if topic == ORDER { ORDER_HOLDS_S } else { KEPT_S };
+    let kept_s = match topic {
+        ORDER => ORDER_HOLDS_S,
+        SHIELDS => SHIELDS_HOLDS_S,
+        _ => KEPT_S,
+    };
     let content = sealed_text(ours, receiver, text)?;
     addressed(&author(ours, receiver)?, receiver, topic, content, now_unix_secs(), kept_s)
 }
@@ -343,11 +355,15 @@ impl Post {
         Ok(Self { keys, client, relays, opened: Instant::now() })
     }
 
-    /// Whether it leads to all of these. The list of somebody who had none is looked for again sooner.
-    fn leads_to(&self, viewers: &[Viewer]) -> bool {
+    /// Whether this connection's cached recipient relay lists are still fresh.
+    pub(crate) fn is_fresh(&self) -> bool {
         let is_whole = self.relays.values().all(|relays| !relays.is_empty());
         self.opened.elapsed() < if is_whole { LISTS_HOLD } else { LISTS_HOLD / 12 }
-            && viewers.iter().all(|viewer| self.relays.contains_key(&viewer.key))
+    }
+
+    /// Whether it leads to all of these. The list of somebody who had none is looked for again sooner.
+    fn leads_to(&self, viewers: &[Viewer]) -> bool {
+        self.is_fresh() && viewers.iter().all(|viewer| self.relays.contains_key(&viewer.key))
     }
 
     pub(crate) async fn send(&self, alias: &str, key: &PublicKey, topic: &str, text: &str) -> Result<()> {

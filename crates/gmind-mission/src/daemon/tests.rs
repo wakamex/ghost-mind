@@ -751,6 +751,7 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
             attacks_from_afar: false,
             friend: false,
             empty_hull: false,
+            target_shield: None,
         };
         SafetySnapshot {
             friends: vec![],

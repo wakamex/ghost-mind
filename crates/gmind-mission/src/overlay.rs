@@ -10,6 +10,7 @@ use crate::fuel::FuelPolicy;
 use crate::group_fire::Arms;
 use crate::resolve::{norm, sub};
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
+use crate::shields::ShieldFeed;
 use anyhow::{Context, Result};
 use ghost_world::safety_filter::point_to_segment_distance;
 use serde::{Deserialize, Serialize};
@@ -174,6 +175,10 @@ pub struct LocalOverlay {
     /// Optional local path to a `ghost.duel_policy.v1` JSON file, by whose odds `when_attacked = "defend"` fights.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duel_policy_path: Option<String>,
+    /// Optional local path to a `ghost.shields.v1` JSON file of external target shield readings.
+    /// When omitted, defaults to `shields.json` beside `overlay.toml` (or `GMIND_SHIELDS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shields_path: Option<String>,
     /// What the ship does when a player locks or hits it: `"leave"` (the default), `"defend"` or `"fight"`.
     #[serde(default, skip_serializing_if = "is_leave")]
     pub when_attacked: WhenAttacked,
@@ -224,6 +229,9 @@ pub struct LocalOverlay {
     /// From the [`WEAPONS_FILE`] beside the overlay file.
     #[serde(skip)]
     pub arms: Arc<Arms>,
+    /// Resolved local `ghost.shields.v1` target shield readings feed (`None` on `LocalOverlay::default()`).
+    #[serde(skip)]
+    pub shield_feed: Option<Arc<ShieldFeed>>,
     /// When the two files were last written as of loading them, so that a later change is seen.
     #[serde(skip)]
     pub written: Option<(SystemTime, Option<SystemTime>)>,
@@ -334,6 +342,9 @@ impl LocalOverlay {
             base.parked_ok = parked_ok;
         }
         base.arms = Arc::clone(&self.arms);
+        if base.shield_feed.is_none() {
+            base.shield_feed = self.shield_feed.clone();
+        }
         base.avoid_pilots = self.avoid_pilots.clone();
         base.pilot_profiles = self.pilot_profiles.clone();
         base
@@ -567,7 +578,11 @@ pub(crate) fn overlay_written(path: &Path) -> Option<(SystemTime, Option<SystemT
 /// `Default` when missing.
 pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
     if !path.exists() {
-        return Ok(LocalOverlay::default());
+        return Ok(LocalOverlay {
+            shield_feed: ShieldFeed::resolve_path(None, None, Some(path))
+                .map(|p| Arc::new(ShieldFeed::new(p))),
+            ..LocalOverlay::default()
+        });
     }
     let written = overlay_written(path);
     let text = std::fs::read_to_string(path)
@@ -579,6 +594,8 @@ pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
         toml::from_str(&text).with_context(|| format!("parsing TOML overlay {}", path.display()))?
     };
     overlay.arms = Arc::new(Arms::load(&path.with_file_name(WEAPONS_FILE))?);
+    overlay.shield_feed = ShieldFeed::resolve_path(None, overlay.shields_path.as_deref(), Some(path))
+        .map(|p| Arc::new(ShieldFeed::new(p)));
     overlay.written = written;
     Ok(overlay)
 }
@@ -806,6 +823,7 @@ cast_ability = "casts"
             position: None,
             friend: false,
             empty_hull: false,
+            target_shield: None,
         };
 
         // Hunter evades on sight at 200 km.

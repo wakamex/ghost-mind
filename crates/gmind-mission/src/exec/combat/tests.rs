@@ -3275,6 +3275,9 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         passers: Passers::default(),
         passed: Vec::new(),
         held_for_friends: 0,
+        held_for_shield: None,
+        shield_held_since: None,
+        shield_hold_logged: false,
         blocked: Vec::new(),
         rounds: 0,
         round_way: None,
@@ -3720,4 +3723,111 @@ async fn kite_drill_self_scans_for_npc_pilot_and_hunt_targets_before_giving_up()
     no_scan_game.scans_refused = Some("no scanner");
     let (out, _) = drill(&mut no_scan_game, json!({"max_shots": 1, "watch_s": 10.0}), RunOptions::default()).await;
     assert!(format!("{:#}", out.unwrap_err()).contains(NO_TARGET));
+}
+
+#[tokio::test(start_paused = true)]
+async fn target_shield_feed_holds_opening_fire_on_raised_shield_and_allows_lowered_or_unknown() {
+    use crate::shields::{ShieldFeed, ShieldState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let shields_path = dir.path().join("shields.json");
+    let write_shield = |state: &str, age_ms: u64| {
+        let now = now_ms();
+        let doc = json!({
+            "schema": "ghost.shields.v1",
+            "written_ms": now,
+            "ships": [{
+                "pilot_id": 42001,
+                "ship": "TargetPilot",
+                "item_id": null,
+                "shield": state,
+                "read_ms": now.saturating_sub(age_ms),
+                "power_until_ms": now + 7_200_000
+            }]
+        });
+        std::fs::write(&shields_path, doc.to_string()).unwrap();
+    };
+
+    // 1. Pilot kite_drill with watch_s = 0 holds fire cleanly on a raised shield with no breaks_off_from.
+    write_shield("raised", 1_500);
+    let mut g1 = range(&[]);
+    g1.npcs.push(Npc::player("p-shield", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0])));
+    let mut opts = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
+    opts.limits.shield_feed = Some(Arc::new(ShieldFeed::new(shields_path.clone())));
+    // Snapshot also exposes target_shield on every visible player.
+    let snap = crate::safety::read_safety_snapshot(&mut g1, &opts.limits).await.unwrap();
+    assert_eq!(snap.all_players.len(), 1);
+    assert_eq!(
+        snap.all_players[0].target_shield.as_ref().map(|r| r.state),
+        Some(ShieldState::Raised)
+    );
+    let (out, shots) = drill(&mut g1, json!({"pilot": 42001, "max_shots": 1, "watch_s": 0.0}), opts.clone()).await;
+    let out = out.expect("holding fire for raised shield should finish cleanly");
+    assert_eq!(out["shots_fired"], 0);
+    assert_eq!(out["held_for_shield"]["state"], "raised");
+    assert!(shots.is_empty());
+    assert!(opts.progress.value().get("breaks_off_from").is_none(), "holding fire must not trigger breaks_off_from");
+
+    // 2. Stale reading (> 30 s) resolves to unknown and does NOT stop an attack.
+    write_shield("raised", 35_000);
+    let mut g2 = range(&[]);
+    g2.npcs.push(Npc::player("p-stale", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0])));
+    let (out, shots) = drill(&mut g2, json!({"pilot": 42001, "max_shots": 1}), opts.clone()).await;
+    assert_eq!(out.unwrap()["shots_fired"], 1);
+    assert_eq!(shots.len(), 1);
+
+    // 3. Lowered reading allows opening fire immediately.
+    write_shield("lowered", 1_000);
+    let mut g3 = range(&[]);
+    g3.npcs.push(Npc::player("p-low", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0])));
+    let (out, shots) = drill(&mut g3, json!({"pilot": 42001, "max_shots": 1}), opts.clone()).await;
+    assert_eq!(out.unwrap()["shots_fired"], 1);
+    assert_eq!(shots.len(), 1);
+
+    // 4. hunt_players skips a flying solo target whose shield is raised.
+    write_shield("raised", 1_000);
+    let mut g4 = range(&[]);
+    let mut flyer = Npc::player("p-hunt-shield", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0]));
+    flyer.velocity = [40.0, 0.0, 0.0];
+    g4.npcs.push(flyer);
+    let mut hunt_opts = RunOptions::by(LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() });
+    hunt_opts.limits.self_character_id = Some(OUR_PILOT);
+    hunt_opts.limits.shield_feed = Some(Arc::new(ShieldFeed::new(shields_path.clone())));
+    let hunt_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "hunt_players": true,
+        "watch_s": 2.0,
+        "max_shots": 1
+    }))
+    .unwrap();
+    let hunt_out = g4
+        .share(async |mut link| execute_step(&mut link, &hunt_step, 0.0, &hunt_opts).await)
+        .await
+        .unwrap();
+    assert_eq!(hunt_out["shots_fired"], 0);
+    assert!(
+        hunt_out["why"].as_str().unwrap_or("").contains("target shield is raised"),
+        "expected raised-shield skip reason, got {hunt_out}"
+    );
+
+    // 5. shoot_back holds fire on a raised shield and fires once the reading lowers.
+    write_shield("raised", 1_000);
+    let mut g5 = range(&[]);
+    g5.gun.as_mut().unwrap().online_s = 0.0;
+    g5.npcs.push(Npc::player("p-back", "TargetPilot", 42001, add(SHIP, [0.0, 14_000.0, 0.0])));
+    let fb_opts = opts.clone();
+    for _ in 0..4 {
+        let _ = shoot_back(&mut g5, &json!(RAILGUN_ID), "p-back", None, 200.0, &fb_opts).await.unwrap();
+        tokio::time::advance(Duration::from_millis(350)).await;
+        g5.time_s += 0.35;
+    }
+    let held = shoot_back(&mut g5, &json!(RAILGUN_ID), "p-back", None, 200.0, &fb_opts).await.unwrap();
+    assert_eq!(held["fired"], false);
+    assert_eq!(held["why"], "target_shield_raised");
+
+    write_shield("lowered", 1_000);
+    tokio::time::advance(Duration::from_millis(350)).await;
+    g5.time_s += 0.35;
+    let fired = shoot_back(&mut g5, &json!(RAILGUN_ID), "p-back", None, 200.0, &fb_opts).await.unwrap();
+    assert_eq!(fired["fired"], true, "expected shoot_back to fire once shield lowered: {fired}");
 }

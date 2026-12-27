@@ -430,13 +430,18 @@ pub(crate) async fn cmd_status(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
+    shields_path: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
     let (inst, mut client) = connect_authenticated(program, character, pid).await?;
-    let limits = load_default_overlay()?.tighten_limits(SafetyLimits {
+    let mut base = SafetyLimits {
         self_character_id: inst.character_id,
         ..SafetyLimits::default()
-    });
+    };
+    if let Some(path) = shields_path {
+        base.shield_feed = Some(Arc::new(ShieldFeed::new(path.to_path_buf())));
+    }
+    let limits = load_default_overlay()?.tighten_limits(base);
     let snap = read_safety_snapshot(&mut client, &limits).await?;
     let modules = client
         .call("list_modules", json!({}))
@@ -496,11 +501,33 @@ pub(crate) async fn cmd_status(
         limits.player_clearance_m / 1000.0,
         snap.aggressors.len()
     );
-    for (what, ships) in [("Friends", &snap.friends), ("NPC ships", &snap.npcs)] {
-        if !ships.is_empty() {
-            let ships = ships.iter().map(|ship| format!("{} at {:.1} km", ship.label(), ship.distance_m / 1000.0));
-            println!("{what}: {}", ships.collect::<Vec<_>>().join(", "));
+    let format_contact = |ship: &NearbyShipSummary| {
+        let shield = ship
+            .target_shield
+            .as_ref()
+            .map(|r| format!(" [shield: {}]", r.summary()))
+            .unwrap_or_default();
+        if !ship.ship_name.is_empty() && ship.ship_name != ship.label() {
+            format!("{} ({}) at {:.1} km{shield}", ship.label(), ship.ship_name, ship.distance_m / 1000.0)
+        } else {
+            format!("{} at {:.1} km{shield}", ship.label(), ship.distance_m / 1000.0)
         }
+    };
+    if !snap.all_players.is_empty() {
+        let ships: Vec<String> = snap.all_players.iter().map(format_contact).collect();
+        println!("Players: {}", ships.join(", "));
+    }
+    if !snap.friends.is_empty() {
+        let ships: Vec<String> = snap.friends.iter().map(format_contact).collect();
+        println!("Friends: {}", ships.join(", "));
+    }
+    if !snap.npcs.is_empty() {
+        let ships: Vec<String> = snap
+            .npcs
+            .iter()
+            .map(|ship| format!("{} at {:.1} km", ship.label(), ship.distance_m / 1000.0))
+            .collect();
+        println!("NPC ships: {}", ships.join(", "));
     }
     if let Some(danger) = &snap.danger
         && !danger.attackers.is_empty()

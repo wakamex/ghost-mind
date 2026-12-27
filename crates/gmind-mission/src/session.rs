@@ -702,6 +702,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "creches": overlay.creches.keys().collect::<Vec<_>>(),
                         "when_attacked": overlay.when_attacked,
                         "shield_at_rest": overlay.shield_at_rest,
+                        "shields_path": overlay.shields_path,
                     });
                     self.options.log_decision("overlay_reloaded", what);
                     self.options.overlay = Arc::new(overlay);
@@ -742,7 +743,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let options = &mut self.options;
         let given = self.daemon.and_then(|daemon| daemon.duel_policy_path.clone());
         self.duel_policy_path = given.or_else(|| options.overlay.duel_policy_path.as_deref().map(PathBuf::from));
-        options.limits = options.overlay.tighten_limits(SafetyLimits { parked_ok: true, ..self.limits.clone() });
+        let cli_shields = self.daemon.and_then(|daemon| daemon.shields_path.clone());
+        let mut base = SafetyLimits { parked_ok: true, ..self.limits.clone() };
+        base.shield_feed = cli_shields.map(|path| Arc::new(crate::shields::ShieldFeed::new(path)));
+        options.limits = options.overlay.tighten_limits(base);
     }
 
     // ---- The look at the game ----

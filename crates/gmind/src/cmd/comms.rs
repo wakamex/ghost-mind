@@ -486,6 +486,23 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             println!("{name}'s ship: {answer}");
             Ok(())
         }
+        CommsCommand::Shields { to, file, watch, config, roster } => {
+            let (cfg_path, roster_path) = comms_files(config, roster)?;
+            match file {
+                None => gmind_comms::stream_shields_stdin(&cfg_path, &roster_path, &to).await,
+                Some(path) if path == Path::new("-") => {
+                    gmind_comms::stream_shields_stdin(&cfg_path, &roster_path, &to).await
+                }
+                Some(path) if watch => {
+                    gmind_comms::watch_shields_file(&cfg_path, &roster_path, &to, &path).await
+                }
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading shield readings file {}", path.display()))?;
+                    gmind_comms::send_shields(&cfg_path, &roster_path, &to, text.trim()).await
+                }
+            }
+        }
         CommsCommand::Unshare { name, config, roster } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             gmind_comms::unshare_ship(&cfg_path, &roster_path, &name)?;

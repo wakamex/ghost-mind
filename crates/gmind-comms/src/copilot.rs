@@ -6,21 +6,27 @@
 //! danger and escapes of its own, for which it needs no relay.
 
 use crate::config::{CommsConfig, now_unix_ms};
-use crate::ship::{NOW, ORDER, ORDER_HOLDS_S, Post, Viewer, open, peer_called, sealed_for, ship_viewers};
+use crate::ship::{
+    NOW, ORDER, ORDER_HOLDS_S, Post, SHIELDS, SHIELDS_HOLDS_S, Viewer, open, peer_called, sealed_for, ship_viewers,
+};
 use crate::{connect_client, load_nostr_keys, load_roster, parse_nostr_pubkey, pubkey_to_npub};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use gmind_mission::ghost_world::atomic_write_file;
 use gmind_mission::{
     LintOptions, NewMission, PeerEntry, Right, SavedWork, StackFileEntry, add_to_stack, lint_mission, load_stack_file,
-    lock_stack_file, parse_mission_doc_file, parse_mission_doc_str, printable, sanitize_pack_name, take_off_stack,
+    lock_stack_file, parse_mission_doc_file, parse_mission_doc_str, parse_shield_readings, printable,
+    sanitize_pack_name, take_off_stack,
 };
-use nostr::prelude::{Event, Keys};
+use nostr::prelude::{Event, Keys, PublicKey};
 use nostr_sdk::prelude::{ClientNotification, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// How often the settings are read for who may fly.
@@ -149,6 +155,8 @@ pub struct Cockpit {
     pub status: PathBuf,
     /// The folder of the owner's missions.
     pub missions: PathBuf,
+    /// Where validated `ghost.shields.v1` readings pushed by co-pilots are atomically written.
+    pub shields_out: Option<PathBuf>,
     /// Whether the daemon writes a log. Without one nobody sees the ship, and nobody flies one that they cannot see.
     pub is_seen: bool,
 }
@@ -199,18 +207,27 @@ impl Cockpit {
         }
     }
 
-    /// Takes orders while anybody may give them and the relays stay the same.
+    /// Takes orders and target shield readings while anybody may give them and the relays stay the same.
     async fn listen(&self, tell: &impl Fn(&str, Value, &str)) -> Result<()> {
         let cfg = CommsConfig::load(&self.config)?;
         let keys = load_nostr_keys(&cfg.key_path)?;
         let ears = connect_client(&keys, &cfg.relays).await?;
         let mut heard = ears.notifications();
-        ears.subscribe(sealed_for(keys.public_key(), &[ORDER])).await?;
+        ears.subscribe(sealed_for(keys.public_key(), &[ORDER, SHIELDS])).await?;
         let mut next_look = Instant::now() + LOOK_EVERY;
+        let mut last_shields_ms = self
+            .shields_out
+            .as_deref()
+            .and_then(|out| std::fs::read_to_string(out).ok())
+            .and_then(|text| parse_shield_readings(&text).ok())
+            .map_or(0, |f| f.written_ms);
+        let mut shields_told: HashSet<String> = HashSet::new();
         loop {
             match tokio::time::timeout_at(next_look, heard.next()).await {
                 Ok(Some(ClientNotification::Event { event, .. })) => {
-                    if let Some(answer) = self.take(&cfg, &keys, &event) {
+                    if event.tags.identifier().as_deref() == Some(SHIELDS) {
+                        self.take_shields(&keys, &event, &mut last_shields_ms, &mut shields_told, tell);
+                    } else if let Some(answer) = self.take(&cfg, &keys, &event) {
                         let words = format!("{}'s order: {answer}", printable(&answer.from));
                         tell(ANSWER, json!(answer), &words);
                     }
@@ -229,6 +246,78 @@ impl Cockpit {
         }
         ears.shutdown().await;
         Ok(())
+    }
+
+    /// Validates and atomically writes a `ghost.shields.v1` snapshot pushed by an authorized co-pilot.
+    fn take_shields(
+        &self,
+        keys: &Keys,
+        event: &Event,
+        last_written_ms: &mut u64,
+        told: &mut HashSet<String>,
+        tell: &impl Fn(&str, Value, &str),
+    ) -> bool {
+        let Some(out) = &self.shields_out else {
+            return false;
+        };
+        let Ok(roster) = load_roster(&self.roster) else {
+            return false;
+        };
+        let Some((from, text)) = open(keys, &roster, event) else {
+            return false;
+        };
+        let Ok(key) = parse_nostr_pubkey(&from.npub) else {
+            return false;
+        };
+        let Some(pilot) = self.crew().into_iter().find(|viewer| viewer.key == key) else {
+            return false;
+        };
+        let Ok(npub) = pubkey_to_npub(&key) else {
+            return false;
+        };
+        let Ok(parsed) = parse_shield_readings(&text) else {
+            return false;
+        };
+        let oldest_allowed = now_unix_ms().saturating_sub(SHIELDS_HOLDS_S * 1_000);
+        if parsed.written_ms < oldest_allowed {
+            return false;
+        }
+        let disk_ms = std::fs::read_to_string(out)
+            .ok()
+            .and_then(|existing| parse_shield_readings(&existing).ok())
+            .map_or(0, |f| f.written_ms);
+        let watermark = (*last_written_ms).max(disk_ms);
+        if parsed.written_ms <= watermark {
+            *last_written_ms = watermark;
+            return false;
+        }
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            let words = format!("could not create directory for {}: {err}", out.display());
+            tell("shields_write_error", json!({"from": pilot.alias, "error": err.to_string()}), &words);
+            return false;
+        }
+        if let Err(err) = atomic_write_file(out, text.as_bytes()) {
+            let words = format!("could not write shield readings to {}: {err}", out.display());
+            tell("shields_write_error", json!({"from": pilot.alias, "error": err.to_string()}), &words);
+            return false;
+        }
+        *last_written_ms = parsed.written_ms;
+        if told.insert(npub) {
+            let words = format!(
+                "receiving shield readings from {} into {}",
+                printable(&pilot.alias),
+                out.display()
+            );
+            tell(
+                "shields_received",
+                json!({"from": pilot.alias, "written_ms": parsed.written_ms, "ships": parsed.ships.len()}),
+                &words,
+            );
+        }
+        true
     }
 
     /// Does what an order says. `None` for anything else: what somebody sent who may not fly, and an order that is not
@@ -315,6 +404,136 @@ fn is_new(path: &Path, npub: &str, at_ms: u64) -> Result<bool> {
     Ok(true)
 }
 
+/// Minimum pacing between two consecutive replaceable `shields` events so each gets a strictly
+/// newer `created_at` second on relays.
+const SHIELDS_SEND_PACE: Duration = Duration::from_millis(1_100);
+
+/// Persistent encrypted non-chat sender for `ghost.shields.v1` target shield readings.
+pub struct ShieldSender {
+    config: PathBuf,
+    roster: PathBuf,
+    targets: Vec<String>,
+    post: Option<Post>,
+    peers: Vec<(String, PublicKey)>,
+    last_sent: Option<Instant>,
+}
+
+impl ShieldSender {
+    pub fn new(config: PathBuf, roster: PathBuf, targets: Vec<String>) -> Result<Self> {
+        ensure!(!targets.is_empty(), "name at least one recipient with --to");
+        Ok(Self {
+            config,
+            roster,
+            targets,
+            post: None,
+            peers: Vec::new(),
+            last_sent: None,
+        })
+    }
+
+    /// Validates `text` as `ghost.shields.v1` and pushes it to every configured recipient over a
+    /// persistent relay connection (NIP-78 replaceable event, NIP-44 encrypted, outside chat limits).
+    pub async fn send(&mut self, text: &str) -> Result<()> {
+        parse_shield_readings(text)?;
+        if let Some(prev) = self.last_sent {
+            let elapsed = prev.elapsed();
+            if elapsed < SHIELDS_SEND_PACE {
+                tokio::time::sleep(SHIELDS_SEND_PACE - elapsed).await;
+            }
+        }
+        if !self.post.as_ref().is_some_and(Post::is_fresh) {
+            if let Some(old) = self.post.take() {
+                old.close().await;
+            }
+            let (cfg, roster) = (CommsConfig::load(&self.config)?, load_roster(&self.roster)?);
+            let mut peers = Vec::with_capacity(self.targets.len());
+            for name in &self.targets {
+                let peer = peer_called(&roster, name)?;
+                peers.push((peer.alias.clone(), parse_nostr_pubkey(&peer.npub)?));
+            }
+            let keys: Vec<PublicKey> = peers.iter().map(|(_, k)| *k).collect();
+            self.post = Some(Post::open(&cfg, keys).await?);
+            self.peers = peers;
+        }
+        let post = self.post.as_ref().expect("opened above");
+        let mut errors = Vec::new();
+        for (alias, key) in &self.peers {
+            if let Err(err) = post.send(alias, key, SHIELDS, text).await {
+                errors.push(format!("{alias}: {err:#}"));
+            }
+        }
+        if !errors.is_empty() {
+            if let Some(old) = self.post.take() {
+                old.close().await;
+            }
+            bail!("{}", errors.join("; "));
+        }
+        self.last_sent = Some(Instant::now());
+        Ok(())
+    }
+
+    pub async fn close(mut self) {
+        if let Some(old) = self.post.take() {
+            old.close().await;
+        }
+    }
+}
+
+/// Sends one `ghost.shields.v1` JSON payload to the named peers.
+pub async fn send_shields(config: &Path, roster: &Path, to: &[String], text: &str) -> Result<()> {
+    let mut sender = ShieldSender::new(config.to_path_buf(), roster.to_path_buf(), to.to_vec())?;
+    let res = sender.send(text).await;
+    sender.close().await;
+    res
+}
+
+/// Reads newline-delimited `ghost.shields.v1` JSON snapshots from stdin until EOF, coalescing to
+/// the latest line whenever snapshots arrive faster than [`SHIELDS_SEND_PACE`], and sends them over
+/// one persistent relay connection.
+pub async fn stream_shields_stdin(config: &Path, roster: &Path, to: &[String]) -> Result<()> {
+    let mut sender = ShieldSender::new(config.to_path_buf(), roster.to_path_buf(), to.to_vec())?;
+    let (tx, mut rx) = watch::channel::<Option<String>>(None);
+    let reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && tx.send(Some(trimmed.to_owned())).is_err() {
+                break;
+            }
+        }
+    });
+    while rx.changed().await.is_ok() {
+        let latest = rx.borrow_and_update().clone();
+        if let Some(text) = latest
+            && let Err(err) = sender.send(&text).await
+        {
+            eprintln!("gmind comms shields: send failed: {err:#}");
+        }
+    }
+    let _ = reader.await;
+    sender.close().await;
+    Ok(())
+}
+
+/// Watches `file` for changes and pushes each new `ghost.shields.v1` payload over one persistent
+/// relay connection.
+pub async fn watch_shields_file(config: &Path, roster: &Path, to: &[String], file: &Path) -> Result<()> {
+    let mut sender = ShieldSender::new(config.to_path_buf(), roster.to_path_buf(), to.to_vec())?;
+    let mut last_sent_text: Option<String> = None;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && last_sent_text.as_deref() != Some(trimmed) {
+                match sender.send(trimmed).await {
+                    Ok(()) => last_sent_text = Some(trimmed.to_owned()),
+                    Err(err) => eprintln!("gmind comms shields: send failed: {err:#}"),
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +578,7 @@ mod tests {
                 stack: folder.join("stack.toml"),
                 status: folder.join("status.json"),
                 missions: folder.join("missions"),
+                shields_out: Some(folder.join("shields.json")),
                 is_seen: true,
             };
             let crew = Self { alice, bob, cockpit, dir };
@@ -676,6 +896,97 @@ mod tests {
         tokio::time::timeout(3 * LOOK_EVERY, off).await.expect("off the stack within 3 s");
         assert!(gives(fly("after")).await.is_err() && crew.stack().is_empty());
         assert!(!takes.is_finished() && !shows.is_finished());
+        sink.flush();
+    }
+
+    #[tokio::test]
+    async fn co_pilot_pushes_shield_readings_over_non_chat_replaceable_events() {
+        let (_relay, url) = relay(LocalRelayBuilder::default).await;
+        let crew = Crew::with(&url).await;
+        let eve = Member::new(crew.dir.path(), "eve", &[&url]).await;
+        crew.alice.knows(&[("bob", &crew.bob), ("eve", &eve)]);
+        eve.knows(&[("Alice", &crew.alice)]);
+        for member in [&crew.alice, &crew.bob, &eve] {
+            member.publishes(&[], &[]).await;
+        }
+        let out_path = crew.cockpit.shields_out.clone().unwrap();
+        assert!(!out_path.exists());
+
+        let log = crew.cockpit.stack.with_file_name("watch.ndjson");
+        let sink = LogSink::spawn(&log, "daemon").unwrap();
+        let writes = sink.clone();
+        let tell = move |name: &str, record: Value, _: &str| writes.write("decision", name, record);
+        let takes = tokio::spawn(crew.cockpit.clone().take_orders(tell));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let now = now_unix_ms();
+        let first = json!({
+            "schema": "ghost.shields.v1",
+            "written_ms": now,
+            "ships": [{
+                "pilot_id": 42001,
+                "ship": "Assembly #9E-D754",
+                "item_id": null,
+                "shield": "raised",
+                "read_ms": now.saturating_sub(1_000),
+                "power_until_ms": now + 3_600_000
+            }]
+        })
+        .to_string();
+        send_shields(&crew.bob.config, &crew.bob.roster, &["alice".into()], &first).await.unwrap();
+
+        let arrived = async {
+            while !out_path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), arrived)
+            .await
+            .expect("shields.json written from authorized co-pilot");
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), first);
+
+        // Unauthorized peer (eve) cannot overwrite shields.json.
+        let spoof = json!({
+            "schema": "ghost.shields.v1",
+            "written_ms": now + 5_000,
+            "ships": []
+        })
+        .to_string();
+        send_shields(&eve.config, &eve.roster, &["alice".into()], &spoof).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), first);
+
+        // Older written_ms from bob (even after reconnect watermark reset) and snapshots older than SHIELDS_HOLDS_S are ignored.
+        let older = json!({"schema": "ghost.shields.v1", "written_ms": now - 100, "ships": []}).to_string();
+        let mut last = 0u64;
+        let mut told = HashSet::new();
+        let old_ev = crate::ship::seal(&crew.bob.keys(), &crew.alice.keys().public_key(), SHIELDS, &older).unwrap();
+        assert_eq!(old_ev.kind, crate::ship::REPORT);
+        assert_eq!(old_ev.tags.identifier().as_deref(), Some(SHIELDS));
+        assert!(!crew.cockpit.take_shields(&crew.alice.keys(), &old_ev, &mut last, &mut told, &|_, _, _| {}));
+
+        let stale = json!({"schema": "ghost.shields.v1", "written_ms": now.saturating_sub(200_000), "ships": []}).to_string();
+        let stale_ev = crate::ship::seal(&crew.bob.keys(), &crew.alice.keys().public_key(), SHIELDS, &stale).unwrap();
+        assert!(!crew.cockpit.take_shields(&crew.alice.keys(), &stale_ev, &mut 0u64, &mut told, &|_, _, _| {}));
+
+        let newer = json!({
+            "schema": "ghost.shields.v1",
+            "written_ms": now + 2_000,
+            "ships": [{
+                "pilot_id": 42001,
+                "ship": "Assembly #9E-D754",
+                "item_id": null,
+                "shield": "lowered",
+                "read_ms": now + 1_900,
+                "power_until_ms": now + 3_600_000
+            }]
+        })
+        .to_string();
+        let new_ev = crate::ship::seal(&crew.bob.keys(), &crew.alice.keys().public_key(), SHIELDS, &newer).unwrap();
+        assert!(crew.cockpit.take_shields(&crew.alice.keys(), &new_ev, &mut last, &mut told, &|_, _, _| {}));
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), newer);
+
+        takes.abort();
         sink.flush();
     }
 }

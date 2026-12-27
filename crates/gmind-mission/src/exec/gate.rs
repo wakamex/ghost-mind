@@ -927,6 +927,7 @@ mod tests {
             friend: false,
             attacks_from_afar: false,
             position: None,
+            target_shield: None,
         });
         signals.ingest(&json!({"event": "locked_by", "payload": {"ball_id": "npc-mycena"}}), None);
         signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "npc-mycena"}}), None);

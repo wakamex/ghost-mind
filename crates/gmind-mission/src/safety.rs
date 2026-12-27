@@ -14,6 +14,7 @@ use crate::group_fire::{self, Arms, Company, Exposure, Stronger};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::raid::{self, Raid, Target};
 use crate::resolve::{add, norm, normalize, object_ball_id, parse_vec3, place_told, scale, shades_behind, sub};
+use crate::shields::{ShieldFeed, TargetShieldReading};
 use crate::sightings::Sightings;
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
@@ -91,6 +92,8 @@ pub struct SafetyLimits {
     pub arms: Arc<Arms>,
     /// What other observers tell of the ships around, which completes what the game lists.
     pub sightings: Option<Arc<Sightings>>,
+    /// External `ghost.shields.v1` target shield readings feed, when configured or present beside `overlay.toml`.
+    pub shield_feed: Option<Arc<ShieldFeed>>,
     /// The pilot's own odds against other players and their ships, by which `when_attacked = "defend"` in the overlay
     /// fights back, and the ship leaves [stronger ones](Stronger) on sight.
     pub duel_policy: Option<Arc<DuelPolicy>>,
@@ -155,6 +158,7 @@ impl Default for SafetyLimits {
             parked_ok_limit: None,
             arms: Arc::default(),
             sightings: None,
+            shield_feed: None,
             duel_policy: None,
             leave_on_sight_above: 0.10,
             avoid_pilots: Vec::new(),
@@ -212,6 +216,9 @@ pub struct NearbyShipSummary {
     /// A told non-NPC hull with `pilot_id: null`, which nobody flies.
     #[serde(skip)]
     pub empty_hull: bool,
+    /// Resolved target shield reading from the local `ghost.shields.v1` feed, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_shield: Option<TargetShieldReading>,
 }
 
 impl NearbyShipSummary {
@@ -236,6 +243,7 @@ impl NearbyShipSummary {
             position: None,
             friend: false,
             empty_hull: is_empty_hull(entry),
+            target_shield: None,
         }
     }
 }
@@ -2007,7 +2015,9 @@ async fn see_surroundings(
     }
     see_who_attacks(client, &mut snap, limits);
     snap.left_only = !snap.aggressors.is_empty() && !left_attacks && snap.aggressors.iter().all(|who| limits.is_left(who));
+    populate_target_shields(&mut snap, limits);
     report_group_fire(client, &snap);
+    report_contact_shields(client, &snap, limits);
     Ok(snap)
 }
 
@@ -2275,6 +2285,79 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         record["verdict"] = json!(verdict);
         client.log_change("raid", &key, record);
     }
+}
+
+/// Attaches the latest `ghost.shields.v1` target shield reading (or `unknown`) to every visible
+/// player ship on `snapshot` whenever `limits.shield_feed` is configured.
+fn populate_target_shields(snapshot: &mut SafetySnapshot, limits: &SafetyLimits) {
+    let Some(feed) = &limits.shield_feed else {
+        return;
+    };
+    let now_ms = crate::daemon::now_ms();
+    let resolve = |ship: &mut NearbyShipSummary| {
+        if ship.npc || ship.empty_hull {
+            return;
+        }
+        ship.target_shield = Some(match ship.pilot_id {
+            Some(pid) => feed.lookup(pid, &ship.ship_name, now_ms),
+            None => TargetShieldReading::unknown(),
+        });
+    };
+    snapshot.all_players.iter_mut().for_each(resolve);
+    snapshot.nearby_players.iter_mut().for_each(resolve);
+    snapshot.friends.iter_mut().for_each(resolve);
+    snapshot.aggressors.iter_mut().for_each(resolve);
+}
+
+/// Logs `contact_shields` whenever the set of visible player ships, any player's shield state,
+/// or a 30 s freshness bucket changes so live telemetry and shared ship logs show every contact's
+/// shield status unasked.
+fn report_contact_shields(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    limits: &SafetyLimits,
+) {
+    if limits.shield_feed.is_none() {
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut players: Vec<&NearbyShipSummary> = Vec::new();
+    for ship in snapshot.all_players.iter().chain(&snapshot.friends) {
+        if ship.npc || ship.empty_hull {
+            continue;
+        }
+        if !ship.ball_id.is_empty() && !seen.insert(ship.ball_id.as_str()) {
+            continue;
+        }
+        players.push(ship);
+    }
+    players.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m).then_with(|| a.ball_id.cmp(&b.ball_id)));
+    if players.is_empty() {
+        client.log_change("contact_shields", "", json!({"players": []}));
+        return;
+    }
+    let mut key_parts = Vec::with_capacity(players.len());
+    let mut rows = Vec::with_capacity(players.len());
+    for ship in &players {
+        let reading = ship.target_shield.clone().unwrap_or_else(TargetShieldReading::unknown);
+        let bucket = reading.read_ms.map_or(0, |ms| ms / crate::shields::MAX_SHIELD_AGE_MS);
+        key_parts.push(format!("{}:{}:{}", ship.ball_id, reading.state.as_str(), bucket));
+        rows.push(json!({
+            "ball_id": ship.ball_id,
+            "pilot_id": ship.pilot_id,
+            "name": ship.name,
+            "ship": ship.ship_name,
+            "distance_m": ship.distance_m.round(),
+            "friend": ship.friend,
+            "shield": reading.state.as_str(),
+            "age_s": reading.age_s,
+            "power_left_s": reading.power_left_s,
+            "read_ms": reading.read_ms,
+            "power_until_ms": reading.power_until_ms,
+            "summary": reading.summary(),
+        }));
+    }
+    client.log_change("contact_shields", &key_parts.join(","), json!({"players": rows}));
 }
 
 /// The nearest that the ship a drill broke off from may be when the escape casts, as a cast holds ours still for 24 to
@@ -3162,6 +3245,7 @@ mod tests {
                 position: None,
                 friend: false,
                 empty_hull: false,
+                target_shield: None,
             })
             .collect();
         let near = snap.all_players.iter().filter(|p| p.distance_m <= 25_000.0);
@@ -3527,6 +3611,7 @@ mod tests {
             position: None,
             friend: false,
             empty_hull: false,
+            target_shield: None,
         };
 
         // Parked neutral at 31.8 km in verified shade (< 50 K): allowed (> 25 km).

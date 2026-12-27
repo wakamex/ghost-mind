@@ -30,6 +30,7 @@ pub mod resolve;
 pub mod runner;
 pub mod safety;
 mod session;
+pub mod shields;
 pub mod sightings;
 pub mod signature;
 pub mod stack;
@@ -124,6 +125,10 @@ pub use safety::{
     evaluate_preflight, player_refusal_reason, read_live_tick_batch, read_safety_snapshot,
 };
 pub use session::run_arbiter_daemon_session;
+pub use shields::{
+    MAX_SHIELD_AGE_MS, MAX_SHIELDS_FILE_BYTES, SHIELDS_FILE, SHIELDS_SCHEMA, ShieldEntry,
+    ShieldFeed, ShieldReadingsFile, ShieldState, TargetShieldReading, parse_shield_readings,
+};
 pub use telemetry::{LogSink, LoggingClient};
 pub use wire_replay::{
     FightReplayValidation, LensProgressionPoint, LiveWireProbeReport, PlayerVisit, WireBucket,

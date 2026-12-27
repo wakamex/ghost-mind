@@ -317,7 +317,11 @@ pub(crate) async fn cmd_daemon_shadow(
 /// Hands what the daemon logs to those to whom the owner shows the ship, and puts on its stack what those of them order
 /// who may fly it, whoever that is at the time.
 #[cfg(feature = "comms")]
-async fn serve_shares(cfg: &DaemonConfig, log: Option<(&Path, &LogSink)>) -> Result<()> {
+async fn serve_shares(
+    cfg: &DaemonConfig,
+    shields_out: Option<PathBuf>,
+    log: Option<(&Path, &LogSink)>,
+) -> Result<()> {
     let (config, roster) = comms_files(None, None)?;
     let cockpit = gmind_comms::Cockpit {
         config: config.clone(),
@@ -325,6 +329,7 @@ async fn serve_shares(cfg: &DaemonConfig, log: Option<(&Path, &LogSink)>) -> Res
         stack: cfg.stack_file.clone(),
         status: cfg.status_file.clone(),
         missions: default_missions_dir()?,
+        shields_out,
         is_seen: log.is_some(),
     };
     let sink = log.map(|(_, sink)| sink.clone());
@@ -362,6 +367,7 @@ pub(crate) async fn cmd_daemon_run(
     atlas: Option<PathBuf>,
     overlay_path: Option<PathBuf>,
     duel_policy_path: Option<PathBuf>,
+    shields_path: Option<PathBuf>,
     hook_specs: &[String],
     detour_hook_spec: Option<&str>,
     detour_hook_timeout_ms: u64,
@@ -391,6 +397,9 @@ pub(crate) async fn cmd_daemon_run(
     if let Some(dp) = duel_policy_path {
         cfg.duel_policy_path = Some(dp);
     }
+    if let Some(sp) = shields_path {
+        cfg.shields_path = Some(sp);
+    }
     cfg.render_off = render_off;
     for spec in hook_specs {
         cfg.hooks.push(PluginHook::parse_spec(spec)?);
@@ -411,7 +420,14 @@ pub(crate) async fn cmd_daemon_run(
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;
     #[cfg(feature = "comms")]
-    serve_shares(&cfg, log_path.zip(sink.as_ref())).await?;
+    {
+        let resolved_shields = ShieldFeed::resolve_path(
+            cfg.shields_path.as_deref(),
+            overlay.shields_path.as_deref(),
+            cfg.overlay_path.as_deref(),
+        );
+        serve_shares(&cfg, resolved_shields, log_path.zip(sink.as_ref())).await?;
+    }
 
     // Clear any stale one-shot binary-swap request left behind from a prior daemon instance so
     // a freshly started daemon never exits immediately on tick 1 (preserving `Park` holds).
@@ -455,6 +471,9 @@ pub(crate) async fn cmd_daemon_run(
                 };
                 options.limits.self_character_id = flown.character_id;
                 options.limits.sightings = sightings.clone();
+                if let Some(ref sp) = cfg.shields_path {
+                    options.limits.shield_feed = Some(Arc::new(ShieldFeed::new(sp.clone())));
+                }
                 let (signals, heartbeat) = (Arc::clone(&flown.signals), Arc::clone(&flown.heartbeat));
                 let session = run_arbiter_daemon_session(
                     &mut flown.client,

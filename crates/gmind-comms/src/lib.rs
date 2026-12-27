@@ -32,7 +32,9 @@ pub use config::{
     MAX_PLAINTEXT_BYTES, MAX_ROOM_PEERS, NIP59_LOOKBACK_SECS, Share, WakeDecision, WakeMode, WakePolicy,
     default_comms_config_path, default_gmind_config_dir, now_unix_secs,
 };
-pub use copilot::{Answer, Cockpit, Order, order_ship};
+pub use copilot::{
+    Answer, Cockpit, Order, ShieldSender, order_ship, send_shields, stream_shields_stdin, watch_shields_file,
+};
 pub use envelope::{
     InboxCursor, InboxRecord, MessageDirection, PerKeyRateLimiter, SeenRumors, append_inbox_record,
     dispatch_comms_hook, read_inbox_records, split_command_no_shell,

@@ -1591,6 +1591,7 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
             atlas_path: Some(run_dir.join("atlas.json")),
             overlay_path: None,
             duel_policy_path: None,
+            shields_path: None,
                 hooks: Vec::new(),
             detour_hook: None,
             render_off: false,
