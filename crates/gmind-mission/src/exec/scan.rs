@@ -444,16 +444,20 @@ pub async fn execute_cast_quote(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let mut args = serde_json::Map::new();
-    if let Some(sys) = system {
-        args.insert("solar_system_id".into(), json!(sys));
-    }
     if let Some([x, y, z]) = point {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let here = crate::resolve::parse_vec3(&ship["position"])
+            .ok_or_else(|| anyhow::anyhow!("ship position unavailable for cast_quote point distance"))?;
+        let dist = ghost_world::shapes::norm(ghost_world::shapes::sub([x, y, z], here));
+        args.insert("target_id".into(), json!(target_id.unwrap_or(0)));
         args.insert("x".into(), json!(x));
         args.insert("y".into(), json!(y));
         args.insert("z".into(), json!(z));
-    }
-    if let Some(tid) = target_id {
+        args.insert("distance".into(), json!(dist));
+    } else if let Some(tid) = target_id {
         args.insert("target_id".into(), json!(tid));
+    } else if let Some(sys) = system {
+        args.insert("target_id".into(), json!(sys));
     }
     if let Some(l) = lanterns {
         args.insert("lanterns".into(), json!(l));
@@ -1201,5 +1205,41 @@ mod tests {
         let report = run_mission(&mut jumped_game, &steps, &ship_only_opts).await.unwrap();
         assert!(!jumped_game.signals.is_cloaked(), "daemon must uncloak before ship-only scan_around");
         assert_eq!(report.steps[0].detail["scans_completed"], 10);
+    }
+
+    #[tokio::test]
+    async fn cast_quote_sends_target_id_for_system_and_distance_for_point() {
+        let mut mock = gmind_client::MockClient::new();
+        mock.set_default("get_ship_state", json!({"position": [1_000.0, 0.0, 0.0]}));
+        mock.set_default(
+            "get_cast_quote",
+            json!({"arrival": 0.99, "landing_spread": 1200.0}),
+        );
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let sys_detail = execute_cast_quote(&mut mock, Some(30_000_002), None, None, Some(3), &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(sys_detail["ok"], true);
+        assert_eq!(sys_detail["args"], json!({"target_id": 30_000_002, "lanterns": 3}));
+
+        let pt_detail = execute_cast_quote(
+            &mut mock,
+            None,
+            Some([1_000.0, 3_000.0, 4_000.0]),
+            None,
+            Some(3),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pt_detail["ok"], true);
+        assert_eq!(pt_detail["args"]["target_id"], 0);
+        assert_eq!(pt_detail["args"]["x"], 1_000.0);
+        assert_eq!(pt_detail["args"]["y"], 3_000.0);
+        assert_eq!(pt_detail["args"]["z"], 4_000.0);
+        assert_eq!(pt_detail["args"]["distance"], 5_000.0);
+        assert_eq!(pt_detail["args"]["lanterns"], 3);
     }
 }

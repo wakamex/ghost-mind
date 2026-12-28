@@ -2017,6 +2017,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if look.refused {
                 self.escape.note_leap_refused(now_ms());
             } else {
+                if look.blocked {
+                    self.escape.note_shade_leap_blocked(now_ms());
+                }
                 self.escape.has_fled |= flees && self.ship.leap.is_none();
             }
         }
@@ -4819,6 +4822,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.ship.leap = look.ongoing;
                     if look.refused {
                         self.escape.note_leap_refused(world.now_ms);
+                    } else if look.blocked {
+                        self.escape.note_shade_leap_blocked(world.now_ms);
                     }
                 }
             }
@@ -5146,6 +5151,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if look.refused {
             self.escape.note_leap_refused(now_ms());
         } else {
+            if look.blocked {
+                self.escape.note_shade_leap_blocked(now_ms());
+            }
             self.escape.has_fled |= flees && self.ship.leap.is_none();
         }
     }
@@ -5249,7 +5257,7 @@ async fn wait_for_tick(
         let due = [fight_due, leap_due, holds_due].into_iter().flatten().fold(tick_ends, Instant::min);
         let woken = signals.wait_or_timeout(due - Instant::now()).await;
         if woken || Instant::now() >= tick_ends {
-            return LeapLook { ongoing: leap_leg, refused: false };
+            return LeapLook { ongoing: leap_leg, refused: false, blocked: false };
         }
         let is_due = |due: Option<Instant>| due.is_some_and(|due| due <= Instant::now());
         if let Some((track, link)) = fight.as_mut() {
@@ -5294,6 +5302,8 @@ struct LeapLook {
     ongoing: Option<LeapUnderWay>,
     /// True when an escape Leap ended without ever engaging (so the daemon falls back to cast).
     refused: bool,
+    /// True when an escape Leap ended early because an obstacle stood in its path.
+    blocked: bool,
 }
 
 /// A Leap the daemon is flying.
@@ -5316,22 +5326,23 @@ impl LeapUnderWay {
     /// Engages or releases the Leap when a look is due. Returns `ongoing: None` once the leg is over.
     async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> LeapLook {
         if Instant::now() < self.due {
-            return LeapLook { ongoing: Some(self), refused: false };
+            return LeapLook { ongoing: Some(self), refused: false, blocked: false };
         }
         let state = self.leg.look(client).await;
         self.coasts = matches!(state, Ok(LegState::Coasting(_)));
         match state {
             Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {
                 self.due = Instant::now() + wait;
-                LeapLook { ongoing: Some(self), refused: false }
+                LeapLook { ongoing: Some(self), refused: false, blocked: false }
             }
             ended => {
                 if let Ok(LegState::Refused(err)) = &ended {
                     options.log_decision("leap_activate_error", json!({"error": format!("{err:#}")}));
                 }
                 let refused = ended.is_ok() && self.flees() && !self.leg.engaged();
+                let blocked = ended.is_ok() && self.flees() && self.leg.blocked();
                 self.leg.release(client).await;
-                LeapLook { ongoing: None, refused }
+                LeapLook { ongoing: None, refused, blocked }
             }
         }
     }

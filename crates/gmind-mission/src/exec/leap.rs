@@ -368,6 +368,11 @@ impl LeapLeg {
         self.engaged
     }
 
+    /// Whether the Leap ended early because an obstacle stood in its path (`leap_ends_elsewhere`).
+    pub(crate) fn blocked(&self) -> bool {
+        self.met.is_some()
+    }
+
     /// Whether the leg goes to where it was meant to pass.
     pub(crate) fn passes(&self) -> bool {
         self.reach.is_some()

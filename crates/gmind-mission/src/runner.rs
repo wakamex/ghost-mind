@@ -624,12 +624,24 @@ async fn execute_step_inner(
                 && let Ok(narrowed) = client
                     .call(
                         "list_nearby",
-                        json!({"distance": r, "skip_category_ids": [2, 25, 54]}),
+                        json!({"distance": r, "skip_category_ids": [2, 54]}),
                     )
                     .await
             {
                 collect_targets(&narrowed, &mut targets);
                 truncated = narrowed["truncated"] == true;
+            }
+            if targets.is_empty()
+                && truncated
+                && let Ok(no_rocks) = client
+                    .call(
+                        "list_nearby",
+                        json!({"distance": r, "skip_category_ids": [2, 25, 54]}),
+                    )
+                    .await
+            {
+                collect_targets(&no_rocks, &mut targets);
+                truncated = no_rocks["truncated"] == true;
             }
             if (targets.is_empty() || truncated)
                 && let Ok(ov) = client

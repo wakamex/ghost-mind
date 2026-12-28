@@ -2223,4 +2223,46 @@ async fn harmless_feral_hits_stay_on_travel_and_at_rest_while_players_and_unlist
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_hot_ship_near_shade_with_rock_in_the_way_flies_sublight_and_settles_without_leap_ping_pong() {
+    // Reproduce hot sunlit ship ~2.9 km from binary-star cooling shade (178.2 K behind a 200 m rock,
+    // 457.8 K in direct sun) with the rock directly between the ship and its shade point.
+    // Previously, dist >= 2,500 m engaged a short Leap (go_around=false) straight into the rock,
+    // aborting with leap_ends_elsewhere and ping-ponging across the 2.5 km boundary.
+    let ship_pos = [497_300.0, 0.0, 0.0];
+    let rock_pos = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(ship_pos, [500_000.0, 0.0, 9e4], 0.0);
+    (game.rock, game.rock_hull) = (Some((rock_pos, 200.0)), None);
+    (game.sun_k, game.sunny_k, game.shade_k) = (457.8, 466.0, 178.2);
+    game.ship.internal_k = 200.0;
+    let (_, log) = watch_game(&mut game, "hot_near_shade_sublight", 90, None).await;
+    assert_eq!(escapes(&log).len(), 1, "expected one clean shade escape, got {:?}", escapes(&log));
+    assert!(game.engaged.is_empty(), "short pure shade escape must stay sublight (0 Leaps), engaged: {:?}", game.engaged);
+    assert!(named(&log, "leap_ends_elsewhere").is_empty(), "must not trigger blocked Leap: {:?}", named(&log, "leap_ends_elsewhere"));
+    assert!(game.shaded(), "ship must end stopped in shade, ended at {:?}", game.position);
+    assert!(norm(game.velocity) < 1.0, "ship must come to rest in shade, vel={:?}", game.velocity);
+    let modes: Vec<_> = named(&log, "mode").iter().map(|m| m["to"].clone()).collect();
+    assert_eq!(modes.last(), Some(&json!("Rest")), "escape must resolve once cooled in shade: {modes:?}");
+
+    // Also verify > 6 km blocked-Leap backoff: if a long shade Leap hits an obstacle in front of the
+    // rock, Escape backs off Leaps for 60 s and completes the approach sublight instead of looping.
+    let far_ship = [492_000.0, 0.0, 0.0];
+    let mut far = LeapGame::new(far_ship, [500_000.0, 0.0, 9e4], 0.0);
+    (far.rock, far.rock_hull) = (Some((rock_pos, 200.0)), None);
+    (far.sun_k, far.sunny_k, far.shade_k) = (457.8, 466.0, 178.2);
+    far.ship.internal_k = 200.0;
+    let (_, far_log) = watch_game(&mut far, "hot_far_shade_blocked_leap_backoff", 180, None).await;
+    if far.engaged.len() >= 2 {
+        assert!(
+            far.engaged[1].0 - far.engaged[0].0 >= 60.0,
+            "must back off Leap for 60 s after blocked shade Leap, got {:?}",
+            far.engaged
+        );
+    }
+    assert!(far.shaded(), "ship must still settle in shade sublight after blocked Leap, ended at {:?}", far.position);
+    assert!(norm(far.velocity) < 1.0, "ship must rest in shade, vel={:?}", far.velocity);
+    let far_modes: Vec<_> = named(&far_log, "mode").iter().map(|m| m["to"].clone()).collect();
+    assert_eq!(far_modes.last(), Some(&json!("Rest")), "far escape must resolve in shade: {far_modes:?}");
+}
+
 

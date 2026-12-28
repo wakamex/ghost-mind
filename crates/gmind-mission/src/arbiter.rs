@@ -999,6 +999,9 @@ pub struct EscapeMode {
     pub cast_backoff_until_ms: u64,
     /// Until when its cast does not wait for a Leap to make room, because the last one did not start.
     pub leap_backoff_until_ms: u64,
+    /// Until when a pure non-combat shade escape stays sublight instead of retrying a Leap that
+    /// hit an obstacle (`leap_ends_elsewhere`).
+    pub shade_leap_backoff_until_ms: u64,
     /// Whether the ship Leaps on, because a player could have it in reach before a cast has taken it away.
     pub leaps_on: bool,
     /// Whether a player has attacked the ship. They can come after it when they have let go of it, so this escape goes on
@@ -1048,6 +1051,13 @@ impl EscapeMode {
     /// Records that its Leap did not start, so that for 15 s the ship casts from where it is.
     pub(crate) fn note_leap_refused(&mut self, now_ms: u64) {
         self.leap_backoff_until_ms = now_ms.saturating_add(15_000);
+    }
+
+    /// Records that a shade escape Leap ended early because an obstacle stood in its path, so for
+    /// 60 s pure non-combat shade escapes steer around the obstacle at sublight instead of
+    /// repeatedly firing blocked Leaps.
+    pub(crate) fn note_shade_leap_blocked(&mut self, now_ms: u64) {
+        self.shade_leap_backoff_until_ms = now_ms.saturating_add(60_000);
     }
 
     /// Whether the ship has to get away, or has not yet got away from a player who attacked it.
@@ -1677,9 +1687,25 @@ impl EscapeMode {
                         }
                     };
                     let dist = norm(sub(point, world.ws.rests()));
-                    // Under P0 emergency escape, engage Leap whenever fitted and cap >= 40 MJ
-                    // (or normal should_use_leap), never sublight crawling 50-250 km under fire.
-                    let emergency_leap = dist >= BACKUP_LEAP_MIN_DISTANCE_M
+                    // Under P0 emergency escape, engage Leap for long flights or combat breakaway;
+                    // for short pure non-combat shade hops (< 6 km, no aggressors), fly sublight
+                    // with go_around=true so a 2.5 km Leap never ping-pongs off obstacles, and
+                    // honor `shade_leap_backoff_until_ms` after a blocked shade Leap.
+                    const SHADE_ESCAPE_LEAP_MIN_M: f64 = 6_000.0;
+                    let pure_shade = !is_away_leg
+                        && !to_open_space
+                        && !self.leaps_on
+                        && !self.from_a_player
+                        && world.snap.aggressors.is_empty();
+                    let leap_min_m = if pure_shade {
+                        SHADE_ESCAPE_LEAP_MIN_M
+                    } else {
+                        BACKUP_LEAP_MIN_DISTANCE_M
+                    };
+                    let leap_backed_off =
+                        pure_shade && world.now_ms < self.shade_leap_backoff_until_ms;
+                    let emergency_leap = !leap_backed_off
+                        && dist >= leap_min_m
                         && world.fitted_leap_id.is_some()
                         && (should_use_leap(world, dist)
                             || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ);

@@ -121,6 +121,14 @@ pub(crate) async fn execute_laid_cast(
         _ => 0,
     };
     if looks == 0 || !comes_down(client, &goal, &from, last, looks, ctx).await? {
+        if client
+            .call("list_abilities", json!({}))
+            .await
+            .as_ref()
+            .is_ok_and(crate::exec::shield::is_up)
+        {
+            crate::exec::shield::execute_shield(client, false, ctx).await?;
+        }
         from = come_to_rest(client, ctx).await?;
         from = lay(client, &goal, from, along, ctx).await?;
         if !comes_down(client, &goal, &from, last, LOOKS, ctx).await? {
@@ -1005,5 +1013,26 @@ mod tests {
         assert!(format!("{err:#}").contains("No character is in session"), "{err:#}");
         assert!(game.time_s < 12.0, "after {:.1} s", game.time_s);
         assert_eq!(game.aborts, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_laid_cast_lowers_the_shield_when_safe_and_refuses_without_laying_torches_when_a_player_is_outside() {
+        // 1. Safe space with Displacement Shield raised: lowers shield, then lays Torches and jumps.
+        let mut game = ship();
+        game.shield = Some(crate::exec::leap_game::Shield::up());
+        cast(&mut game, NEXT, &[], &options()).await.unwrap();
+        assert!(!game.is_shielded(), "shield must be lowered before laying torches");
+        assert_eq!((game.system_id(), game.laid.torches), (SYS_B, 3));
+
+        // 2. Dangerous group outside while shielded: refuses via execute_shield without lowering the
+        // shield or wasting Torches.
+        let mut guarded = ship();
+        guarded.shield = Some(crate::exec::leap_game::Shield::up());
+        let beside = ghost_world::shapes::add(guarded.position, [0.0, 0.0, 5_000.0]);
+        guarded.players = vec![("Raider", beside, [0.0; 3])];
+        let err = cast(&mut guarded, NEXT, &[], &options()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the shield stays up"), "{err:#}");
+        assert!(guarded.is_shielded(), "shield must stay up when a threat is outside");
+        assert_eq!(guarded.laid.torches, 6, "no torches may be laid while shielded");
     }
 }

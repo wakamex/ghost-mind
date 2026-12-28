@@ -676,6 +676,8 @@ pub(crate) struct LeapGame {
     pub sunny_k: f64,
     /// Temperature outside in the sun.
     pub sun_k: f64,
+    /// Temperature outside in shade (2.7 K in single-star systems; higher in binary-star cooling shade).
+    pub shade_k: f64,
     /// Time and position of every Leap engagement and release.
     pub engaged: Vec<(f64, Vec3)>,
     /// When a flight key was first held.
@@ -1092,6 +1094,7 @@ impl LeapGame {
             tells_hull: true,
             sunny_k: 480.0,
             sun_k: 560.0,
+            shade_k: 2.7,
             keyed_s: None,
             engaged: Vec::new(),
             released: Vec::new(),
@@ -2692,7 +2695,7 @@ impl LeapGame {
                 "capacitor": self.capacitor_mj, "capacitor_capacity": 250.0, "power_output": self.generator_mw
             }),
             "get_temperature" if self.shaded() => {
-                json!({"external": 2.7, "internal": self.ship.internal_k, "overheat_at": 500.0})
+                json!({"external": self.shade_k, "internal": self.ship.internal_k, "overheat_at": 500.0})
             }
             "get_temperature" => json!({"external": self.sun_k, "internal": self.sunny_k, "overheat_at": 500.0}),
             "list_nearby" if args["mine"] == true => {

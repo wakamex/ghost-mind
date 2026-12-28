@@ -96,10 +96,13 @@ pub(crate) async fn seek_shade(
         json!({"external_k": snap.external_k, "shaded": snap.is_shaded(sunlit_k), "flights": flights})
     };
     let mut why = "the ship knows of none that it can go to".to_owned();
+    let mut saw_hot_sun = false;
     for flights in 0..MAX_FLIGHTS {
         let snap = ctx.look(client, DOING).await?;
+        saw_hot_sun |= !snap.is_shaded(sunlit_k);
+        let accept_k = if saw_hot_sun { sunlit_k } else { CRAFT_VERIFIED_SHADE_K };
         let mut shade = None;
-        if snap.external_k >= CRAFT_VERIFIED_SHADE_K {
+        if snap.external_k >= accept_k {
             shade = find_shade(client, &snap, radius_m, options).await;
             if shade.is_none() && flights == 0 {
                 // Just after a landing the bodies around the ship are not listed yet.
@@ -112,6 +115,13 @@ pub(crate) async fn seek_shade(
             }
         }
         let Some(Shade { point, behind }) = shade else { return Ok(rests(&snap, flights)) };
+        // Already sitting at the nearest shade point in cooling shade (< sunlit_k, e.g. binary-star
+        // shade behind a rock after Escape): stay put instead of leaving and blacklisting it.
+        if snap.is_shaded(sunlit_k)
+            && snap.position.is_some_and(|here| norm(sub(point, here)) <= SHADE_GAP_M + 150.0)
+        {
+            return Ok(rests(&snap, flights));
+        }
         let flown = if let Some(body) = behind {
             let place = compute_anti_sun_shade_point(client, &body, clearance_m).await?;
             fly_into_shade(client, place, clearance_m, SHADE_GAP_M, ctx).await
@@ -119,9 +129,13 @@ pub(crate) async fn seek_shade(
             fly_point(client, point, SHADE_GAP_M, ctx).await
         };
         why = match flown {
-            Ok(_) => {
-                let snap = settle(client, ctx).await?;
-                if snap.external_k < CRAFT_VERIFIED_SHADE_K {
+            Ok(ref detail) => {
+                if detail["external_k"].as_f64().is_some_and(|k| k >= sunlit_k) {
+                    saw_hot_sun = true;
+                }
+                let settle_k = if saw_hot_sun { sunlit_k } else { CRAFT_VERIFIED_SHADE_K };
+                let snap = settle(client, settle_k, ctx).await?;
+                if snap.external_k < settle_k {
                     return Ok(rests(&snap, flights + 1));
                 }
                 format!("it was {:.0} K where it should be", snap.external_k)
@@ -134,14 +148,18 @@ pub(crate) async fn seek_shade(
     Err(NoWay(format!("found no shade: {why}")).into())
 }
 
-/// Waits after a flight until the ship is in shade or at rest. The game calls a flight over while the ship still does up
-/// to 27 m/s.
-async fn settle(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<SafetySnapshot> {
+/// Waits after a flight until the ship is in shade (`external_k < accept_k`) or at rest. The game
+/// calls a flight over while the ship still does up to 27 m/s.
+async fn settle(
+    client: &mut impl GhostClient,
+    accept_k: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<SafetySnapshot> {
     let options = ctx.options;
     let mut patience = Patience::new(options.max_flight_polls, options.poll_interval);
     loop {
         let snap = ctx.look(client, DOING).await?;
-        let is_there = snap.external_k < CRAFT_VERIFIED_SHADE_K || snap.speed < 1.0;
+        let is_there = snap.external_k < accept_k || snap.speed < 1.0;
         if is_there || !patience.wait(client, &["came_to_rest"], SOON.min(options.poll_interval)).await {
             return Ok(snap);
         }
@@ -307,5 +325,26 @@ mod tests {
             let found = seek(&mut game, "", &options).await.unwrap();
             assert_eq!((&found["flights"], game.shaded()), (&json!(1), true), "{sun_k} K: {found}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hot_ship_settles_in_binary_star_cooling_shade_without_flying_back_into_sun() {
+        // Binary-star cooling shade: direct sun is 457.8 K, behind a rock external_k drops to
+        // 178.2 K (< sunlit_k 300 K, still > 50 K). Must accept it on the first flight, never
+        // blacklist it in no_shade, and stay put if `shade` runs again while already parked there.
+        let mut game = beside_rocks([2_000.0, -4_000.0]);
+        (game.sun_k, game.sunny_k, game.shade_k) = (457.8, 380.0, 178.2);
+        let options = RunOptions::default();
+        let found = seek(&mut game, "", &options).await.unwrap();
+        assert_eq!((&found["flights"], &found["shaded"]), (&json!(1), &json!(true)), "{found}");
+        assert!(game.shaded() && (game.position[2] - 2_000.0).abs() < 60.0, "{:?}", game.position);
+        let mut ws = WorldState::default();
+        options.no_shade.leave_out(game.system_id(), &mut ws);
+        assert!(ws.no_shade.is_empty(), "binary-star shade must not be blacklisted: {:?}", ws.no_shade);
+
+        // Running `shade` again while already stopped in that 178.2 K shade stays put (0 flights).
+        let stayed = seek(&mut game, "", &options).await.unwrap();
+        assert_eq!((&stayed["flights"], &stayed["shaded"]), (&json!(0), &json!(true)), "{stayed}");
+        assert!(game.shaded() && (game.position[2] - 2_000.0).abs() < 60.0, "{:?}", game.position);
     }
 }

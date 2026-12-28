@@ -1620,13 +1620,51 @@ async fn build_live_world_state_inner(
     // 4. Nearby solid occluders (list_nearby staggered; static rock geometry cached by ball_id).
     let nearby_val = if snapshot.position.is_some() {
         if refresh_nearby {
-            if let Ok(nearby) = client
+            if let Ok(mut nearby) = client
                 .call(
                     "list_nearby",
                     json!({"distance": 300_000.0, "skip_category_ids": [2]}),
                 )
                 .await
             {
+                // Static stations (such as Supply Station) are category 2 (Celestial / Large
+                // Collidable Object) so `skip_category_ids: [2]` excludes them; when sunlit, pull
+                // them from `list_overview` (zero scenery noise) and merge within 300 km before caching.
+                if snapshot.external_k >= CRAFT_VERIFIED_SHADE_K
+                    && let Ok(ov) = client
+                    .call("list_overview", json!({"query": "Station", "limit": 10}))
+                    .await
+                    && let Some(objs) = nearby["objects"].as_array_mut()
+                {
+                    for st in [&ov["objects"], &ov["entries"]]
+                        .into_iter()
+                        .filter_map(Value::as_array)
+                        .flatten()
+                    {
+                        let within = st["distance"].as_f64().is_some_and(|d| d <= 300_000.0);
+                        let is_station = st["type_name"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("Station"))
+                            || st["group_name"]
+                                .as_str()
+                                .is_some_and(|g| g.contains("Station"));
+                        let sid = st["ball_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| st["ball_id"].as_u64().map(|n| n.to_string()));
+                        if within
+                            && is_station
+                            && let Some(sid) = sid
+                            && !objs.iter().any(|o| {
+                                o["ball_id"].as_str() == Some(sid.as_str())
+                                    || o["ball_id"].as_u64().map(|n| n.to_string()).as_deref()
+                                        == Some(sid.as_str())
+                            })
+                        {
+                            objs.push(st.clone());
+                        }
+                    }
+                }
                 if let Some(c) = cache.as_deref_mut() {
                     c.record_nearby(nearby.clone());
                 }
@@ -1658,6 +1696,8 @@ async fn build_live_world_state_inner(
                 }
                 let is_solid = category.eq_ignore_ascii_case("Asteroid")
                     || category.eq_ignore_ascii_case("Structure")
+                    || group.contains("Station")
+                    || type_name.contains("Station")
                     || group.contains("Wreck")
                     || type_name.contains("Wreck");
                 if !is_solid {
@@ -4354,5 +4394,56 @@ tier = "hunter"
         p_limits.in_fight = true;
         rejudge_company(&mut p_snap, &p_limits);
         assert!(p_snap.stronger.is_empty(), "in_fight 50% threshold clears 25% attacker");
+    }
+
+    #[tokio::test]
+    async fn build_live_world_state_includes_supply_station_from_overview_as_occluder() {
+        let mut client = MockClient::new();
+        client.set_default("list_suns", json!({"suns": [{"position": [0.0, 0.0, 0.0]}]}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_abilities", json!({"modules": [], "ship_powered": true}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_overview",
+            json!({"objects": [{
+                "ball_id": "9001",
+                "type_name": "Supply Station",
+                "group_name": "Large Collidable Object",
+                "distance": 4_200.0
+            }]}),
+        );
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({
+                "distance": 4_200.0,
+                "centre_distance": 4_500.0,
+                "direction": [0.0, 0.0, 1.0]
+            }),
+        );
+        client.set_default("list_collision_shapes", json!({"shapes": []}));
+        client.set_default("list_cargo", json!({"containers": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 457.8, "internal": 460.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2_000.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let ws = build_live_world_state(&mut client, &snap, &[]).await;
+        let station = ws
+            .occluders
+            .iter()
+            .find(|o| o.ball_id == "9001")
+            .expect("Supply Station from list_overview must be included as a static occluder");
+        assert_eq!(station.name, "Supply Station");
+        assert!(!station.despawnable);
+        assert!((station.radius_m - 300.0).abs() < 1.0, "expected ~300 m radius, got {}", station.radius_m);
     }
 }
