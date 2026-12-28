@@ -4559,4 +4559,37 @@ async fn dynamic_hunt_picks_fairest_duel_odds_skips_protected_and_continues_to_n
         .await
         .unwrap();
     assert_eq!(out2["shots_fired"], json!(1), "ordered attack must not be blocked by never_attack or duel odds: {out2}");
+
+    // 3. Parked fairer candidate (seen immediately) must not starve a staggered flying second
+    //    candidate (seen 1.5 s later) when the parked candidate resets its sampling window.
+    let mut parked_fair = flying_at("p-parked-fair", "FairPilot", 42015, [0.0, 14_000.0, 0.0]);
+    parked_fair.velocity = [0.0, 0.0, 0.0];
+    let mut staggered_flying = flying_at("p-flying-tough", "ToughPilot", 42016, [15_000.0, 0.0, 0.0]);
+    staggered_flying.seen_s = Some(1.5);
+    let mut parked_overlay = LocalOverlay {
+        never_attack: Some(vec![]),
+        ..LocalOverlay::default()
+    };
+    parked_overlay.pilot_hours.insert("42015".into(), 50.0);
+    parked_overlay.pilot_hours.insert("42016".into(), 50.0);
+    let mut parked_opts = RunOptions::by(parked_overlay);
+    parked_opts.limits.duel_policy = Some(opts.limits.duel_policy.clone().unwrap());
+    parked_opts.limits.self_character_id = Some(OUR_PILOT);
+    let staggered_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "hunt_players": true,
+        "min_hours": 20.0,
+        "watch_s": 8.0,
+        "max_shots": 1,
+        "loot_kills": false
+    }))
+    .unwrap();
+    let mut game3 = range(&[]);
+    game3.npcs = vec![parked_fair, staggered_flying];
+    let out3 = game3
+        .share(async |mut link| execute_step(&mut link, &staggered_step, 0.0, &parked_opts).await)
+        .await
+        .unwrap();
+    assert_eq!(out3["pilot"], json!(42016), "parked fairer target must not starve staggered flying target: {out3}");
+    assert_eq!(out3["shots_fired"], json!(1), "{out3}");
 }

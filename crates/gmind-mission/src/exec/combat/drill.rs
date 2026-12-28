@@ -200,7 +200,10 @@ async fn pick_hunt_target(
 
     let min_hours = params.min_hours.unwrap_or(DEFAULT_HUNT_MIN_HOURS);
     let deadline = Instant::now() + params.watch;
-    let mut motion_tracks: std::collections::HashMap<String, (u64, Vec3, Instant)> =
+    // `(pilot_id, first_pos, first_at, confirmed_parked)`: once a candidate fails the 3 s motion
+    // check, `confirmed_parked` stays true across its re-sampling windows so a parked fairer target
+    // never starves a flying candidate behind it.
+    let mut motion_tracks: std::collections::HashMap<String, (u64, Vec3, Instant, bool)> =
         std::collections::HashMap::new();
     let mut scan_cone: usize = 0;
     let mut scan_unavailable = false;
@@ -399,7 +402,7 @@ async fn pick_hunt_target(
                     continue;
                 };
                 match motion_tracks.get(&cand.ball_id).copied() {
-                    Some((prev_pid, first_pos, first_at)) if prev_pid == cand.pid => {
+                    Some((prev_pid, first_pos, first_at, confirmed_parked)) if prev_pid == cand.pid => {
                         let dt = at.saturating_duration_since(first_at).as_secs_f64();
                         if dt >= HUNT_MOTION_SAMPLE.as_secs_f64() {
                             let moved_m = norm(sub(pos, first_pos));
@@ -436,14 +439,14 @@ async fn pick_hunt_target(
                                     json!({"pilot": cand.pid, "pilot_name": cand.pilot_name, "speed_mps": (speed_mps * 10.0).round() / 10.0, "reason": &detail}),
                                     format!("{}: {detail}", cand.who),
                                 );
-                                motion_tracks.insert(cand.ball_id.clone(), (cand.pid, pos, at));
+                                motion_tracks.insert(cand.ball_id.clone(), (cand.pid, pos, at, true));
                             }
-                        } else {
+                        } else if !confirmed_parked {
                             waiting_on_fairer = true;
                         }
                     }
                     _ => {
-                        motion_tracks.insert(cand.ball_id.clone(), (cand.pid, pos, at));
+                        motion_tracks.insert(cand.ball_id.clone(), (cand.pid, pos, at, false));
                         waiting_on_fairer = true;
                     }
                 }
@@ -1374,9 +1377,6 @@ async fn execute_hunt_players(
                 HuntPick::Picked { pilot_id, ball_id, moves } => {
                     let mut engage = look_params;
                     engage.pilot = Some(pilot_id);
-                    if !moves.is_empty() {
-                        engage.moves = None;
-                    }
                     let mut round_logged = false;
                     let round_res =
                         run_drill_engagement(client, engage, Some(ball_id.clone()), moves, ctx, &mut round_logged)
