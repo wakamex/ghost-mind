@@ -750,3 +750,163 @@ pub(crate) fn cmd_atlas(action: AtlasCommand) -> Result<()> {
         }
     }
 }
+
+fn parse_vec3_csv(raw: &str) -> Result<ghost_world::shapes::Vec3> {
+    let parts: Vec<f64> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("expected X,Y,Z coordinates, got \"{raw}\""))?;
+    if parts.len() != 3 || parts.iter().any(|v| !v.is_finite()) {
+        bail!("expected three finite X,Y,Z coordinates, got \"{raw}\"");
+    }
+    Ok([parts[0], parts[1], parts[2]])
+}
+
+fn load_exclude_centers(path: &std::path::Path, system: u64) -> Result<Vec<ghost_world::shapes::Vec3>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let mut out = Vec::new();
+    let push_pt = |out: &mut Vec<ghost_world::shapes::Vec3>, v: &serde_json::Value| {
+        if let Some(arr) = v.as_array()
+            && arr.len() == 3
+            && let (Some(x), Some(y), Some(z)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+        {
+            out.push([x, y, z]);
+        }
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_pt(&mut out, item);
+            if let Some(pos) = item.get("position").or_else(|| item.get("point")).or_else(|| item.get("centroid")) {
+                push_pt(&mut out, pos);
+            }
+        }
+    } else if let Some(sys) = val.get("systems").and_then(|s| s.get(system.to_string()))
+        && let Some(fields) = sys.get("wreck_fields").and_then(|f| f.as_array())
+    {
+        for field in fields {
+            if let Some(places) = field.get("places").and_then(|p| p.as_array()) {
+                for p in places {
+                    push_pt(&mut out, p);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_wreck_round(
+    system: u64,
+    atlas_path: Option<std::path::PathBuf>,
+    table_path: Option<std::path::PathBuf>,
+    without: Option<std::path::PathBuf>,
+    start: Option<String>,
+    return_to: Option<String>,
+    avoid_near: Vec<String>,
+    room_m3: f64,
+    drop: Vec<String>,
+    fuel_floor_kg: f64,
+    cast_over_m: f64,
+    out: Option<std::path::PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    let atlas_file = match atlas_path {
+        Some(p) => p,
+        None => default_atlas_path()?,
+    };
+    let atlas = ghost_world::Atlas::load(&atlas_file)?;
+    let table_file = table_path.unwrap_or_else(|| gmind_mission::wreck_table_beside(&atlas_file));
+    let mut fields = atlas
+        .systems
+        .get(&system)
+        .map(|s| s.wreck_fields.clone())
+        .unwrap_or_default();
+    if table_file.exists() {
+        let table_atlas = ghost_world::Atlas::load(&table_file)?;
+        if let Some(tsys) = table_atlas.systems.get(&system) {
+            for tf in &tsys.wreck_fields {
+                if !fields.iter().any(|f| tf.places.iter().any(|&p| f.is_at(p))) {
+                    fields.push(tf.clone());
+                }
+            }
+        }
+    }
+    if fields.is_empty() {
+        bail!("no known wreck fields for system {system} in {} or {}", atlas_file.display(), table_file.display());
+    }
+    if let Some(without_path) = without {
+        let excluded = load_exclude_centers(&without_path, system)?;
+        fields = gmind_mission::filter_wreck_fields(&fields, &excluded, gmind_mission::DEFAULT_AVOID_RADIUS_M);
+    }
+
+    let mut avoid_points: Vec<ghost_world::shapes::Vec3> = avoid_near
+        .iter()
+        .map(|s| parse_vec3_csv(s))
+        .collect::<Result<_>>()?;
+    let mut sun_positions = Vec::new();
+    if let Some(sys) = atlas.systems.get(&system) {
+        avoid_points.extend(sys.kill_zones.iter().map(|kz| kz.position));
+        sun_positions.extend(sys.stars.iter().copied());
+    }
+
+    let start_pos = match start {
+        Some(s) => parse_vec3_csv(&s)?,
+        None => fields.first().and_then(|f| f.places.first().copied()).unwrap_or([0.0; 3]),
+    };
+    let return_pt = return_to.as_deref().map(parse_vec3_csv).transpose()?;
+
+    let drop_goods = gmind_mission::DropGoods::try_from(drop)?;
+    let opts = gmind_mission::WreckRoundPlanOptions {
+        start_pos,
+        avoid_points,
+        room_m3,
+        return_to: return_pt,
+        drop: drop_goods,
+        cast_over_m,
+        fuel_floor_kg,
+        sun_positions,
+        ..gmind_mission::WreckRoundPlanOptions::default()
+    };
+    let plan = gmind_mission::plan_wreck_tour(&fields, &opts);
+    if plan.steps.is_empty() {
+        bail!("no safe wreck fields left for system {system} after applying avoid filters");
+    }
+
+    let mission_json = serde_json::to_string_pretty(&plan.steps)?;
+    if let Some(out_path) = &out {
+        std::fs::write(out_path, format!("{mission_json}\n"))
+            .with_context(|| format!("writing {}", out_path.display()))?;
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        let total_beacons: usize = plan.stops.iter().map(|s| s.beacon_count).sum();
+        println!(
+            "Wreck round for system {system}: {} stop(s), {total_beacons} place(s), {} cast hop(s) (~{:.0} kg D-Fuel)",
+            plan.stops.len(),
+            plan.total_hops,
+            plan.estimated_fuel_kg
+        );
+        for (i, stop) in plan.stops.iter().enumerate() {
+            println!(
+                "  stop {}: {} place(s) in {} lookout(s), transit {} hop(s), centroid [{:.0}, {:.0}, {:.0}]",
+                i + 1,
+                stop.beacon_count,
+                stop.lookouts.len(),
+                stop.transit_hops,
+                stop.centroid[0],
+                stop.centroid[1],
+                stop.centroid[2]
+            );
+        }
+        if let Some(out_path) = &out {
+            println!("Wrote mission steps to {}", out_path.display());
+        } else {
+            println!("{mission_json}");
+        }
+    }
+    Ok(())
+}

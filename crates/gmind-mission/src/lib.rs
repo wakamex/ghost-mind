@@ -75,7 +75,12 @@ pub use duel::{
 pub use exec::ExecContext;
 pub use exec::gate::{StackManifestCache, evaluate_step_safety};
 pub use exec::jump::most_casts;
-pub use exec::wreck_fields::wreck_table_beside;
+pub use exec::dock::DropGoods;
+pub use exec::wreck_fields::{
+    DEFAULT_AVOID_RADIUS_M, DEFAULT_MAX_SCAN_M, DEFAULT_SAFE_STANDOFF_M, TOUR_CAST_FUEL_KG,
+    WreckRoundPlan, WreckRoundPlanOptions, WreckRoundStop, cluster_lookouts, estimate_cast_hops,
+    filter_wreck_fields, plan_wreck_tour, wreck_table_beside,
+};
 pub use exec::nav::{
     DEFAULT_DETOUR_HOOK_TIMEOUT, DetourQuery, DetourReply, WaypointDetourHook, leap_resume_cap_mj,
 };

@@ -11,7 +11,7 @@ pub(crate) use daemon::{
     cmd_daemon_park, cmd_daemon_run, cmd_daemon_shadow, cmd_daemon_status, cmd_daemon_stop, cmd_daemon_swap,
     cmd_update, daemon_status_file,
 };
-pub(crate) use data::{cmd_atlas, cmd_overlay, cmd_replay, cmd_when, parse_hold};
+pub(crate) use data::{cmd_atlas, cmd_overlay, cmd_replay, cmd_when, cmd_wreck_round, parse_hold};
 pub(crate) use mission::{
     cmd_diff, cmd_explain, cmd_fmt, cmd_hash, cmd_keygen, cmd_lint, cmd_pack, cmd_plan, cmd_roster, cmd_run,
     cmd_sign, cmd_stack, cmd_verify,

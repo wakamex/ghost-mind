@@ -340,6 +340,49 @@ enum Command {
         action: AtlasCommand,
     },
 
+    /// Plan a multi-field `wreck_round` mission from local atlas and wreck-fields tables.
+    WreckRound {
+        /// Solar system ID to plan for.
+        #[arg(long)]
+        system: u64,
+        /// Optional path to `atlas.json` (defaults to the local atlas path).
+        #[arg(long)]
+        atlas: Option<PathBuf>,
+        /// Optional path to a shared `wreck-fields.json` table (defaults to `wreck-fields.json` beside the atlas).
+        #[arg(long)]
+        table: Option<PathBuf>,
+        /// Optional JSON file of excluded field centers / wreck-fields to skip (e.g. fields owned by other pilots).
+        #[arg(long)]
+        without: Option<PathBuf>,
+        /// Optional starting position `X,Y,Z` in metres.
+        #[arg(long)]
+        start: Option<String>,
+        /// Optional return position `X,Y,Z` in metres appended to the last stop.
+        #[arg(long = "return")]
+        return_to: Option<String>,
+        /// Optional `X,Y,Z` point(s) to avoid (repeatable; atlas kill zones are always avoided).
+        #[arg(long = "avoid-near")]
+        avoid_near: Vec<String>,
+        /// Minimum free cargo room (m3) to maintain during looting.
+        #[arg(long, default_value_t = 60.0)]
+        room: f64,
+        /// Bulk goods to drop when making room (repeatable).
+        #[arg(long)]
+        drop: Vec<String>,
+        /// Fuel floor (kg) passed to each `wreck_round` step.
+        #[arg(long = "fuel-floor-kg", default_value_t = 400.0)]
+        fuel_floor_kg: f64,
+        /// Distance (m) above which legs use cast instead of Leap.
+        #[arg(long = "cast-over-m", default_value_t = 370_000.0)]
+        cast_over_m: f64,
+        /// Write the generated mission steps JSON to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print the full plan JSON (steps + stops + fuel estimate) to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Run, inspect, or stop the long-running gmind daemon (client reconnect, live stack queue, guard, hooks).
     Daemon {
         #[command(subcommand)]
@@ -1601,6 +1644,35 @@ fn run() -> Result<()> {
         Command::Pack { action } => cmd_pack(action),
         Command::Overlay { action } => cmd_overlay(action),
         Command::Atlas { action } => cmd_atlas(action),
+        Command::WreckRound {
+            system,
+            atlas,
+            table,
+            without,
+            start,
+            return_to,
+            avoid_near,
+            room,
+            drop,
+            fuel_floor_kg,
+            cast_over_m,
+            out,
+            json: as_json,
+        } => cmd_wreck_round(
+            system,
+            atlas,
+            table,
+            without,
+            start,
+            return_to,
+            avoid_near,
+            room,
+            drop,
+            fuel_floor_kg,
+            cast_over_m,
+            out,
+            as_json,
+        ),
         Command::Daemon {
             action: DaemonCommand::Stop { control, reason, json: as_json },
         } => cmd_daemon_stop(control.as_deref(), &reason, as_json),
