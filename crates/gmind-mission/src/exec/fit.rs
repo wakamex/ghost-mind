@@ -21,6 +21,12 @@ const FIT_BUSY_RETRIES: usize = 6;
 /// Maximum `list_modules` confirmation polls after a fit change before timing out.
 const FIT_CONFIRM_POLLS: usize = 8;
 
+// Bounded short retries (<=500ms) while waiting for the server to commit module fit/online changes.
+#[allow(clippy::disallowed_methods)]
+async fn fit_delay(delay: Duration) {
+    tokio::time::sleep(delay).await;
+}
+
 fn is_fit_busy(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("change is already waiting") || msg.contains("already waiting")
@@ -37,7 +43,7 @@ async fn wait_for_module_change(
         if check(&mods) {
             return;
         }
-        tokio::time::sleep(delay).await;
+        fit_delay(delay).await;
     }
 }
 
@@ -59,7 +65,7 @@ async fn wait_for_section_change(
             return secs;
         }
         last = secs;
-        tokio::time::sleep(delay).await;
+        fit_delay(delay).await;
     }
     last
 }
@@ -77,7 +83,7 @@ async fn call_with_fit_retry(
         match client.call(command, order.clone()).await {
             Ok(res) => return Ok(res),
             Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
-                tokio::time::sleep(delay).await;
+                fit_delay(delay).await;
             }
             Err(err)
                 if is_cloak_refusal(
@@ -275,7 +281,7 @@ pub(crate) async fn execute_load_charge(
             match client.call("load_charge", order.clone()).await {
                 Ok(_) => break,
                 Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
-                    tokio::time::sleep(delay).await;
+                    fit_delay(delay).await;
                 }
                 Err(err) => return Err(err),
             }
@@ -317,7 +323,7 @@ pub(crate) async fn execute_set_module_online(
                 break;
             }
             Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
-                tokio::time::sleep(delay).await;
+                fit_delay(delay).await;
             }
             Err(err)
                 if is_cloak_refusal(
@@ -408,7 +414,7 @@ pub(crate) async fn execute_install(
                 break;
             }
             Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
-                tokio::time::sleep(delay).await;
+                fit_delay(delay).await;
             }
             Err(err)
                 if is_cloak_refusal(
@@ -468,7 +474,7 @@ pub(crate) async fn execute_install_exterior(
                 break;
             }
             Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
-                tokio::time::sleep(delay).await;
+                fit_delay(delay).await;
             }
             Err(err)
                 if is_cloak_refusal(
@@ -543,7 +549,7 @@ pub(crate) async fn execute_uninstall(
                 break;
             }
             Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
-                tokio::time::sleep(delay).await;
+                fit_delay(delay).await;
             }
             Err(err)
                 if is_cloak_refusal(
@@ -1023,7 +1029,7 @@ pub(crate) async fn execute_move_cargo(
                     break;
                 }
             }
-            tokio::time::sleep(delay).await;
+            fit_delay(delay).await;
         }
     }
     Ok(json!({

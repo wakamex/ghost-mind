@@ -27,6 +27,12 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
+// Periodic FOLLOW_STACK watcher tick inside tokio::select! alongside event/machine branches.
+#[allow(clippy::disallowed_methods)]
+async fn follow_stack_tick() {
+    sleep(FOLLOW_STACK).await;
+}
+
 /// The event that tells of a finished job.
 const JOB_READY: &str = "industry_job_ready";
 /// The event that tells of the end of a cast.
@@ -180,7 +186,7 @@ impl MachineWork<'_> {
                     continue;
                 }
                 () = is_due, if is_wanted => {}
-                () = sleep(FOLLOW_STACK) => {
+                () = follow_stack_tick() => {
                     let changes = stack.follow(state, failures, status, Some(flying), options);
                     operations.sync(&mut state.goals, options.log.as_ref(), false);
                     if !changes.is_empty() {

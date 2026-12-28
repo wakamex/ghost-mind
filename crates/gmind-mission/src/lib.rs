@@ -1,5 +1,7 @@
 //! Typed Ghost Protocol mission parser, linter, target resolver, safety check, and runner.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 /// Package version combined with short git SHA when built from a git checkout (e.g. `0.2.1+9e41fc3`).
 pub const BUILD_VERSION: &str = env!("GMIND_BUILD_VERSION");
 /// Short git SHA at compile time (with `-dirty` suffix if tracked files were modified), or `"unknown"`.

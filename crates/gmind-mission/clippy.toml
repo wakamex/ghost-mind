@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "tokio::time::sleep", reason = "use ctx.watch or event-driven polling; add #[allow(clippy::disallowed_methods)] with a reason only where a short bounded delay is genuinely required" },
+]

@@ -161,6 +161,8 @@ async fn plan_home_route_hops(
             let attempts = if pending { 3 } else { 2 };
             for attempt in 0..attempts {
                 if attempt > 0 && !poll_interval.is_zero() {
+                    // Bounded 250ms retry pause while waiting for get_route to populate after system load.
+                    #[allow(clippy::disallowed_methods)]
                     tokio::time::sleep(poll_interval.min(Duration::from_millis(250))).await;
                 }
                 if let Ok(r) = client.call("get_route", json!({})).await
@@ -422,6 +424,8 @@ async fn read_ready_fuel_kg(client: &mut impl GhostClient, poll_interval: Durati
     let mut cargo = Value::Null;
     for attempt in 0..2 {
         if attempt > 0 && !poll_interval.is_zero() {
+            // Bounded 1s retry pause for transient get_vitals/list_cargo batch failure at home.
+            #[allow(clippy::disallowed_methods)]
             tokio::time::sleep(Duration::from_secs(1).min(poll_interval)).await;
         }
         let asks = [("get_vitals", json!({})), ("list_cargo", json!({}))];
