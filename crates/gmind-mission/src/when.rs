@@ -237,7 +237,7 @@ impl When {
             }
             "arbiter" | "goal_error" | "mission_done" | "stack_skipped" | "goal_failed" | "goal_removed" => {
                 let goal = what["goal_id"].as_str()?;
-                if goal.starts_with("P0:") || goal.starts_with("P1:") {
+                if ghost_world::ship_log::is_daemon_act(goal) {
                     return None;
                 }
                 self.cut_ms = None;

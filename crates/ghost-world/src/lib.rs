@@ -13,6 +13,7 @@ pub mod leap;
 pub mod safety_filter;
 pub mod shadow;
 pub mod shapes;
+pub mod ship_log;
 pub mod steer;
 pub mod strategy;
 pub mod thermal;

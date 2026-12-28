@@ -899,7 +899,7 @@ struct Tick {
 
 /// Whether an order is the daemon's own, and not a goal's.
 fn is_own(goal_id: &str) -> bool {
-    goal_id.starts_with("P0:") || goal_id.starts_with("P1:")
+    ghost_world::ship_log::is_daemon_act(goal_id)
 }
 
 /// How long an order of the daemon's own waits when the game has refused the last one. An escape goes on trying,
