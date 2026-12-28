@@ -740,8 +740,12 @@ pub enum ProposedAction {
         nearest_atlas_cover_m: Option<f64>,
         /// Distance to second remembered Atlas cover (m), used for blind-arrival N-1 safety.
         second_atlas_cover_m: Option<f64>,
-        /// Expected sunlit external temperature at destination (K).
+        /// Expected external temperature at destination (K) for blind-arrival simulation.
         dest_external_k: f64,
+        /// True only when `dest_external_k` came explicitly from `get_cast_quote` rather than a
+        /// local origin fallback (so a ship escaping > 800 K heat is never blocked by its own
+        /// origin temperature when a quote omits destination temperature).
+        dest_external_k_known: bool,
     },
     /// Irreversible stargate `jump` (15 s transit).
     Jump,

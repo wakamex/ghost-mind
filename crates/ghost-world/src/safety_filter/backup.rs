@@ -791,12 +791,21 @@ pub(super) fn project_after_commit(
             nearest_atlas_cover_m,
             second_atlas_cover_m,
             dest_external_k,
+            dest_external_k_known,
         } => {
-            if *dest_external_k > EXTREME_HEAT_EXTERNAL_K {
+            if *dest_external_k_known
+                && dest_external_k.is_finite()
+                && *dest_external_k > EXTREME_HEAT_EXTERNAL_K
+            {
                 return Err(format!(
                     "cast destination is in extreme star heat ({dest_external_k:.0} K > {EXTREME_HEAT_EXTERNAL_K:.0} K)"
                 ));
             }
+            let projected_dest_k = if !*dest_external_k_known && *dest_external_k > EXTREME_HEAT_EXTERNAL_K {
+                state.sunlit_external_k.min(EXTREME_HEAT_EXTERNAL_K)
+            } else {
+                *dest_external_k
+            };
             if let Some(tp) = target_pos {
                 if point_in_kill_zone(*tp, &state.kill_zones) {
                     return Err("cast destination sits inside a 25 km player-kill zone".to_owned());
@@ -821,7 +830,7 @@ pub(super) fn project_after_commit(
             let leg = simulate_leap_leg(&state.ship_params, cover_dist_m, 1_500.0, 0.8, false);
             let escape_reserve = escape_leap_cap_reserve_mj(&state.ship_params);
             let cap_after_escape = state.cap_mj - leg.cap_used_mj;
-            if *dest_external_k >= state.overheat_at_k && cap_after_escape < escape_reserve * 0.5 {
+            if projected_dest_k >= state.overheat_at_k && cap_after_escape < escape_reserve * 0.5 {
                 return Err(format!(
                     "blind-arrival cast cap shortfall: {:.0} km worst-case shade Leap (spread {:.0} km) leaves {:.1} MJ",
                     cover_dist_m / 1_000.0,
@@ -844,7 +853,7 @@ pub(super) fn project_after_commit(
                 }
                 arrival_sim.step_segment(
                     dt,
-                    *dest_external_k,
+                    projected_dest_k,
                     cal.leap_heat_offset_k,
                     -state.ship_params.leap_cap_drain_mw,
                     0.0,

@@ -486,11 +486,13 @@ async fn execute_cast_depth(
     }
     let arrival = parsed_arrival;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
-    let dest_k = quote["external_k"]
+    let quoted_dest_k = quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
         .or_else(|| quote["temperature_k"].as_f64())
-        .unwrap_or(snap.external_k);
+        .filter(|k| k.is_finite());
+    let dest_k = quoted_dest_k.unwrap_or(snap.external_k);
+    let dest_k_known = quoted_dest_k.is_some();
 
     // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
     // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
@@ -520,7 +522,7 @@ async fn execute_cast_depth(
         .max(0.0) as u32;
     ensure_certified(
         "cast",
-        snap.certify_cast(dest_pos, spread, dest_k, salves, &options.overlay.avoid_zones),
+        snap.certify_cast(dest_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
     )?;
 
     let plot = match align_cast_plot(
@@ -552,7 +554,7 @@ async fn execute_cast_depth(
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
     ensure_certified(
         "cast_commit",
-        pre_commit.certify_cast(dest_pos, spread, dest_k, salves, &options.overlay.avoid_zones),
+        pre_commit.certify_cast(dest_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
     )?;
 
     let short_m = on_heap(|| commit_and_land_cast(client, &args, &label, &plot, options)).await?;

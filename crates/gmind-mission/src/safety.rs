@@ -1066,6 +1066,7 @@ impl SafetySnapshot {
         target_pos: Option<[f64; 3]>,
         landing_spread_m: f64,
         dest_external_k: f64,
+        dest_external_k_known: bool,
         thermal_salves: u32,
         avoid_zones: &[AvoidZone],
     ) -> SafetyDecision {
@@ -1078,6 +1079,7 @@ impl SafetySnapshot {
             nearest_atlas_cover_m: None,
             second_atlas_cover_m: None,
             dest_external_k,
+            dest_external_k_known,
         };
         evaluate_safety_filter(&ws, &action, &cal)
     }

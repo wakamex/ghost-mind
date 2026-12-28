@@ -154,16 +154,18 @@ async fn plan_cast(
     let quote = client.call("get_cast_quote", quote_args).await?;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
     let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
-    let dest_k = quote["external_k"]
+    let quoted_dest_k = quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
         .or_else(|| quote["temperature_k"].as_f64())
-        .unwrap_or(snap.external_k);
+        .filter(|k| k.is_finite());
+    let dest_k = quoted_dest_k.unwrap_or(snap.external_k);
+    let dest_k_known = quoted_dest_k.is_some();
     if quote["castable"] == false || arrival < 0.95 {
         bail!("cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}", quote["castable"]);
     }
     let salves = count_salves_in_cargo(client).await.unwrap_or(0);
-    ensure_certified("cast", snap.certify_cast(dest_pos, spread, dest_k, salves, &overlay.avoid_zones))?;
+    ensure_certified("cast", snap.certify_cast(dest_pos, spread, dest_k, dest_k_known, salves, &overlay.avoid_zones))?;
     Ok(json!({
         "action": "cast",
         "destination": label,

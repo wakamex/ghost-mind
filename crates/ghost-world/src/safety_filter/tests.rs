@@ -499,6 +499,7 @@ fn loss_regressions_psf_blocks_462km_cap_drop_and_life8_empty_cap_slingshot() {
             nearest_atlas_cover_m: Some(267_000.0),
             second_atlas_cover_m: Some(267_000.0),
             dest_external_k: 672.8,
+            dest_external_k_known: true,
         },
         &cal,
     );
@@ -1553,7 +1554,7 @@ fn a_ship_in_the_sun_without_shade_may_cast_away_hot() {
     st.ship_params.leap_speed_mps = 2_078.0;
     st.ship_params.cap_max_mj = 257.0;
     (st.external_k, st.internal_k, st.heat_grace, st.cap_mj, st.fuel_kg, st.thermal_salves) = (689.5, 680.0, 0.55, 257.0, 1_150.0, 11);
-    let cast = ProposedAction::CastCommit { target_pos: Some([-1.6e12, 0.0, 0.0]), landing_spread_m: 10.0, nearest_atlas_cover_m: None, second_atlas_cover_m: None, dest_external_k: 681.0 };
+    let cast = ProposedAction::CastCommit { target_pos: Some([-1.6e12, 0.0, 0.0]), landing_spread_m: 10.0, nearest_atlas_cover_m: None, second_atlas_cover_m: None, dest_external_k: 681.0, dest_external_k_known: true };
     let allowed = |st: &WorldState| matches!(evaluate_safety_filter(st, &cast, &cal), SafetyDecision::Allow { .. });
     assert!(allowed(&st), "{:?}", evaluate_safety_filter(&st, &cast, &cal));
     // (with a rock's shade in reach it cools there first)
@@ -1618,7 +1619,7 @@ fn a_cast_into_known_sunlight_needs_salves() {
     (st.external_k, st.internal_k, st.cap_mj, st.fuel_kg, st.thermal_salves) = (SHADOW_TEMP_K, 23.0, 257.0, 482.0, 17);
     let there = [-1.2e10, 0.0, 0.0];
     st.sunlit_empty_zones = vec![there];
-    let cast = ProposedAction::CastCommit { target_pos: Some(there), landing_spread_m: 10.0, nearest_atlas_cover_m: None, second_atlas_cover_m: None, dest_external_k: 672.8 };
+    let cast = ProposedAction::CastCommit { target_pos: Some(there), landing_spread_m: 10.0, nearest_atlas_cover_m: None, second_atlas_cover_m: None, dest_external_k: 672.8, dest_external_k_known: true };
     assert!(matches!(evaluate_safety_filter(&st, &cast, &cal), SafetyDecision::Allow { .. }), "{:?}", evaluate_safety_filter(&st, &cast, &cal));
     st.thermal_salves = 7;
     assert!(!matches!(evaluate_safety_filter(&st, &cast, &cal), SafetyDecision::Allow { .. }));
@@ -2328,9 +2329,28 @@ fn star_heat_1000k_opens_heat_immediately_and_cast_commit_rejects_extreme_star_h
         nearest_atlas_cover_m: None,
         second_atlas_cover_m: None,
         dest_external_k: 1_438.5,
+        dest_external_k_known: true,
     };
     assert!(
         !matches!(evaluate_safety_filter(&cold, &cast, &cal), SafetyDecision::Allow { .. }),
         "CastCommit must refuse star-heat destinations (> 800 K)"
+    );
+
+    // Escaping FROM > 800 K heat (star or hot cluster) when the quote omits destination temp
+    // (dest_external_k_known = false) must NOT be blocked by the ship's own origin heat.
+    let mut escaping = cold.clone();
+    escaping.external_k = 1_438.5;
+    escaping.internal_k = 320.0;
+    let cast_out = ProposedAction::CastCommit {
+        target_pos: Some([-1.6e12, 0.0, 0.0]),
+        landing_spread_m: 1_000.0,
+        nearest_atlas_cover_m: Some(10_000.0),
+        second_atlas_cover_m: Some(15_000.0),
+        dest_external_k: 1_438.5,
+        dest_external_k_known: false,
+    };
+    assert!(
+        matches!(evaluate_safety_filter(&escaping, &cast_out, &cal), SafetyDecision::Allow { .. }),
+        "ship in star heat must be allowed to cast out when quote omits dest_external_k"
     );
 }
