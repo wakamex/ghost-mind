@@ -61,10 +61,11 @@ use crate::exec::{ExecContext, Lookout};
 use crate::fuel::{BINGO_FUEL, compute_fuel_headroom};
 use crate::mission::Requirements;
 use crate::plan::{UNMET, what_is_lacking};
-use crate::raid::Raid;
+use crate::raid::{FeralFightInput, FeralProfile, Raid};
 use crate::resolve::{ResolvedModule, parse_vec3, resolve_modules};
 use crate::runner::{RunOptions, on_heap};
 use crate::safety::{NearbyShipSummary, SafetySnapshot, list_ships, npcs_in};
+use crate::slug_print::count_slugs_aboard;
 use crate::step::{ClearFerals, ModuleTarget, WreckLookout};
 use anyhow::{Context, Result};
 use ghost_world::atlas::{Atlas, FIELD_M, WreckVisit};
@@ -415,16 +416,26 @@ struct Round {
     low_fuel: Option<(String, String)>,
 }
 
+/// Error marker when a `wreck_round` without `combat` scope pauses cleanly so the daemon's
+/// autonomous `P0:feral_fight` defense can clear an approved feral pack before resuming the round.
+pub(crate) const YIELD_FERAL_FIGHT: &str = "yielding to autonomous feral defense";
+
 /// Outcome of judging (and optionally clearing) ferals listed at a wreck-round stop.
 enum FeralStop {
     Clear,
     Skip(String),
+    YieldToDaemon(String),
 }
 
 /// Outcome of flying to a lookout or wreck while watching `list_ships` for newly revealed feral packs.
 enum GoOutcome {
     Arrived,
     TurnedAway(String),
+    YieldToDaemon(String),
+}
+
+fn feral_yield_err(summary: &str) -> anyhow::Error {
+    Interrupted::new(format!("{YIELD_FERAL_FIGHT}: {summary}")).into()
 }
 
 /// Checks whether the fitted clearing weapons carry at least `needed` charges aboard when they
@@ -766,10 +777,13 @@ impl Round {
     }
 
     /// Takes back that the ship has been to a wreck, because it has turned away from it.
-    fn turn_away(&mut self, id: &str, wreck: Wreck) {
-        self.so_far.finds.new_wrecks -= usize::from(wreck.spawned);
-        self.so_far.finds.visited.pop();
-        self.so_far.to_visit.insert(id.to_owned(), wreck);
+    fn turn_away(&mut self, id: &str, wreck: Wreck, ctx: &mut ExecContext<'_>) {
+        ctx.emptied_containers.remove(id);
+        self.note(ctx, |so_far| {
+            so_far.finds.new_wrecks -= usize::from(wreck.spawned);
+            so_far.finds.visited.pop();
+            so_far.to_visit.insert(id.to_owned(), wreck);
+        });
     }
 
     /// Puts a wreck off, because raiders could kill the ship there or because it did not get there. One that was put off
@@ -951,10 +965,13 @@ impl Round {
 
     /// Judges ferals listed around `position`:
     /// - If none guard `position` and `raid` is not to be avoided, returns `FeralStop::Clear`.
-    /// - Without `self.clear`, skips any stop with listed guarding ferals or an avoidable `raid`.
-    /// - With `self.clear`, checks weapon, ammo, `max_shots`, and `Raid::assess_clear_of` survivability from
-    ///   standoff; if survivable, moves to standoff, clears via `execute_kite_drill`, and verifies `position`
-    ///   is clear afterwards before returning `FeralStop::Clear`.
+    /// - Without `self.clear`, checks `Raid::decide_ferals` using live hull, shell, heat, capacitor,
+    ///   slugs, and generator power headroom for fitted weapons; approved packs are cleared inline
+    ///   when `combat` scope is allowed, or yielded cleanly to the daemon's autonomous `P0:feral_fight`
+    ///   when supervised without `combat` scope. Unapproved packs or bad odds skip the stop.
+    /// - With `self.clear`, checks weapon, generator power headroom, ammo, `max_shots`, and
+    ///   `Raid::assess_clear_of` survivability from standoff; if survivable, moves to standoff, clears
+    ///   via `execute_kite_drill`, and verifies `position` is clear afterwards before returning `FeralStop::Clear`.
     async fn handle_ferals_at(
         &mut self,
         client: &mut impl GhostClient,
@@ -968,21 +985,250 @@ impl Round {
         if guarding.is_empty() && !raid.is_to_be_avoided() {
             return Ok(FeralStop::Clear);
         }
-        let Some(plan) = self.clear.clone() else {
-            let reason = if raid.is_to_be_avoided() {
-                raid.reason()
-            } else {
-                format!(
-                    "{} feral(s) listed at stop ({}) with no clearing drill configured",
-                    guarding.len(),
-                    summarize_ferals(&guarding)
-                )
-            };
-            ctx.options.log_decision(
-                "wreck_feral_skip",
-                json!({"label": label, "guarding": guarding.len(), "reason": reason}),
-            );
-            return Ok(FeralStop::Skip(reason));
+        let modules = client.call("list_modules", json!({})).await.unwrap_or_default();
+        let mut auto_decision: Option<crate::raid::FeralDecision> = None;
+        let plan = match self.clear.clone() {
+            Some(plan) => plan,
+            None => {
+                let player_threat = !snap.all_players.is_empty()
+                    || snap.aggressors.iter().any(|a| !a.npc)
+                    || !snap.stronger.is_empty()
+                    || snap.danger.as_ref().is_some_and(|d| d.must_leave());
+                let cloaked = ctx.options.signals.as_ref().is_some_and(|s| s.is_cloaked());
+                if guarding.is_empty() || player_threat || cloaked {
+                    let reason = if raid.is_to_be_avoided() {
+                        raid.reason()
+                    } else {
+                        format!(
+                            "{} feral(s) listed at stop ({}) with no clearing drill configured",
+                            guarding.len(),
+                            summarize_ferals(&guarding)
+                        )
+                    };
+                    ctx.options.log_decision(
+                        "wreck_feral_skip",
+                        json!({"label": label, "guarding": guarding.len(), "reason": reason}),
+                    );
+                    return Ok(FeralStop::Skip(reason));
+                }
+                let primary = crate::exec::gun_power::primary_weapon_kind_guns(&modules);
+                let (weapon_name, kind_weapons) = match primary {
+                    Some((name, guns)) => (Some(name), guns),
+                    None => (None, Vec::new()),
+                };
+                let powerable_guns = crate::exec::gun_power::powerable_gun_count(
+                    &modules,
+                    snap.power_output,
+                    snap.power_load,
+                    &kind_weapons,
+                );
+                let power_blocked = !kind_weapons.is_empty() && powerable_guns == 0;
+                let uses_slugs = kind_weapons.iter().any(|w| {
+                    w["type_name"]
+                        .as_str()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("railgun"))
+                        || w["charge"]["type_name"]
+                            .as_str()
+                            .is_some_and(|t| t.to_ascii_lowercase().contains("slug"))
+                });
+                let slugs_aboard = if uses_slugs {
+                    let cargo = client.call("list_cargo", json!({})).await.unwrap_or_default();
+                    Some(count_slugs_aboard(Some(&modules), &cargo).total as usize)
+                } else {
+                    None
+                };
+                let pref_m = guarding
+                    .iter()
+                    .map(|r| FeralProfile::of(&r.type_name).preferred_range_m)
+                    .fold(0.0_f64, f64::max)
+                    .clamp(5_000.0, DRILL_MAX_RANGE_M - 2_000.0);
+                let anchor = guarding
+                    .iter()
+                    .filter_map(|r| r.position)
+                    .min_by(|a, b| norm(sub(*a, here)).total_cmp(&norm(sub(*b, here))))
+                    .unwrap_or(position);
+                let anchor_dist = norm(sub(anchor, here));
+                let stop_point = if anchor_dist > DRILL_MAX_RANGE_M - 2_000.0 {
+                    add(anchor, scale(safe_unit_toward(anchor, here), pref_m))
+                } else {
+                    here
+                };
+                let span_m = norm(sub(stop_point, here));
+                let guarding_at_stop: Vec<NearbyShipSummary> = guarding
+                    .iter()
+                    .map(|r| {
+                        let least_m = (r.distance_m - span_m).abs();
+                        let distance_m = raiders_at
+                            .get(&r.ball_id)
+                            .map_or(least_m, |at| norm(sub(*at, stop_point)));
+                        NearbyShipSummary { distance_m, ..r.clone() }
+                    })
+                    .collect();
+                let target = crate::raid::Target { leap_out_mps: None, ..snap.as_target(&ctx.limits) };
+                let input = FeralFightInput {
+                    target,
+                    shell_points: snap.shell_points,
+                    internal_k: snap.internal_k,
+                    overheat_at_k: snap.overheat_at_k,
+                    cap_mj: snap.capacitor,
+                    guns: powerable_guns,
+                    power_blocked,
+                    slugs_aboard,
+                    in_fight: false,
+                    hull_drop_since_start: 0.0,
+                    ferals_killed_since_start: 0,
+                };
+                let decision = match Raid::decide_ferals(&guarding_at_stop, input) {
+                    Some(decision) if decision.fight => decision,
+                    other => {
+                        let reason = other.map(|d| d.reason).unwrap_or_else(|| {
+                            if raid.is_to_be_avoided() {
+                                raid.reason()
+                            } else {
+                                format!(
+                                    "{} feral(s) listed at stop ({}) with no clearing drill configured",
+                                    guarding.len(),
+                                    summarize_ferals(&guarding)
+                                )
+                            }
+                        });
+                        ctx.options.log_decision(
+                            "wreck_feral_skip",
+                            json!({"label": label, "guarding": guarding.len(), "reason": reason}),
+                        );
+                        return Ok(FeralStop::Skip(reason));
+                    }
+                };
+                let combat_allowed = ctx.options.allowed_scopes.is_empty()
+                    || ctx.options.allowed_scopes.iter().any(|s| s == "combat");
+                if !combat_allowed {
+                    if ctx.options.signals.is_none() {
+                        let reason = format!(
+                            "{} feral(s) listed ({}) and mission lacks combat scope",
+                            guarding.len(),
+                            summarize_ferals(&guarding)
+                        );
+                        ctx.options.log_decision(
+                            "wreck_feral_skip",
+                            json!({"label": label, "guarding": guarding.len(), "reason": reason}),
+                        );
+                        return Ok(FeralStop::Skip(reason));
+                    }
+                    let weapon_reach_m = weapon_name
+                        .as_deref()
+                        .and_then(ghost_world::wire::combat_weapon_range_m)
+                        .unwrap_or(DRILL_MAX_RANGE_M);
+                    let engage_m = decision
+                        .preferred_range_m
+                        .max(weapon_reach_m)
+                        .min(weapon_reach_m);
+                    let any_in_reach = guarding
+                        .iter()
+                        .any(|r| r.distance_m.is_finite() && r.distance_m <= engage_m);
+                    if !any_in_reach {
+                        if let Err(why) = ctx.options.check_destination(snap.solar_system_id, stop_point) {
+                            return Ok(FeralStop::Skip(format!("clearing standoff blocked: {why:#}")));
+                        }
+                        let casts = usize::from(span_m > self.cast_over_m);
+                        if casts > 0
+                            && let Some(why) = self.lacks_fuel(client, snap, casts, ctx).await
+                        {
+                            self.low_fuel = Some((label.to_owned(), why.clone()));
+                            return Ok(FeralStop::Skip(why));
+                        }
+                        if span_m > 2_000.0 {
+                            let listed: HashSet<String> = snap
+                                .npcs
+                                .iter()
+                                .chain(&snap.all_players)
+                                .map(|s| s.ball_id.clone())
+                                .collect();
+                            let expected: Vec<String> = guarding.iter().map(|r| r.type_name.clone()).collect();
+                            ctx.lookout = Some(Lookout { listed, expected });
+                            let moved = on_heap(|| self.go(client, [here, stop_point], None, ctx)).await;
+                            ctx.lookout = None;
+                            if let Err(err) = moved {
+                                let why = format!("{err:#}");
+                                if why.contains(BINGO_FUEL) {
+                                    self.low_fuel = Some((label.to_owned(), why.clone()));
+                                    return Ok(FeralStop::Skip(why));
+                                }
+                                if err.is::<NoWay>() {
+                                    return Ok(FeralStop::Skip(format!("cannot reach clearing standoff: {why}")));
+                                }
+                                return Err(err);
+                            }
+                            ctx.raiders_at = None;
+                            let arrived = ctx.look(client, "verifying ferals from standoff").await?;
+                            let arrived_mods = client.call("list_modules", json!({})).await.unwrap_or_default();
+                            let arrived_guns = crate::exec::gun_power::primary_weapon_kind_guns(&arrived_mods)
+                                .map(|(_, g)| g)
+                                .unwrap_or_default();
+                            let arrived_powerable = crate::exec::gun_power::powerable_gun_count(
+                                &arrived_mods,
+                                arrived.power_output,
+                                arrived.power_load,
+                                &arrived_guns,
+                            );
+                            let arrived_in_reach: Vec<NearbyShipSummary> = arrived
+                                .npcs
+                                .iter()
+                                .filter(|r| {
+                                    !crate::raid::is_peaceful(r)
+                                        && crate::raid::is_armed(r)
+                                        && r.distance_m.is_finite()
+                                        && r.distance_m <= engage_m
+                                })
+                                .cloned()
+                                .collect();
+                            let recheck = Raid::decide_ferals(
+                                &arrived_in_reach,
+                                FeralFightInput {
+                                    target: crate::raid::Target { leap_out_mps: None, ..arrived.as_target(&ctx.limits) },
+                                    shell_points: arrived.shell_points,
+                                    internal_k: arrived.internal_k,
+                                    overheat_at_k: arrived.overheat_at_k,
+                                    cap_mj: arrived.capacitor,
+                                    guns: arrived_powerable,
+                                    power_blocked: !arrived_guns.is_empty() && arrived_powerable == 0,
+                                    slugs_aboard,
+                                    in_fight: false,
+                                    hull_drop_since_start: 0.0,
+                                    ferals_killed_since_start: 0,
+                                },
+                            );
+                            if !recheck.as_ref().is_some_and(|d| d.fight) {
+                                let why = recheck
+                                    .map(|d| d.reason)
+                                    .unwrap_or_else(|| "no fightable ferals in reach at standoff".into());
+                                return Ok(FeralStop::Skip(why));
+                            }
+                        }
+                    }
+                    let _ = client.call("stop", json!({})).await;
+                    ctx.options.log_decision(
+                        "wreck_feral_yield",
+                        json!({
+                            "label": label,
+                            "raiders": guarding.len(),
+                            "guns": powerable_guns,
+                            "summary": decision.summary,
+                        }),
+                    );
+                    return Ok(FeralStop::YieldToDaemon(decision.summary));
+                }
+                let standoff_m = DEFAULT_CLEAR_STANDOFF_M
+                    .min(decision.preferred_range_m)
+                    .clamp(5_000.0, DRILL_MAX_RANGE_M - 2_000.0);
+                auto_decision = Some(decision);
+                ClearFerals {
+                    weapon: weapon_name.map(ModuleTarget::ByName),
+                    moves: None,
+                    max_range_m: Some(DRILL_MAX_RANGE_M),
+                    min_range_m: Some(standoff_m),
+                    max_shots: Some(DEFAULT_CLEAR_MAX_SHOTS),
+                }
+            }
         };
         if guarding.is_empty() {
             return Ok(FeralStop::Skip(raid.reason()));
@@ -1012,6 +1258,34 @@ impl Round {
                 )));
             }
         };
+        let root_mods = modules.get("result").unwrap_or(&modules);
+        let matched_mods: Vec<&Value> = root_mods["modules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| weapons.iter().any(|w| w.module_id == m["module_id"]))
+            .collect();
+        let powerable_guns = if matched_mods.is_empty() {
+            weapons.len()
+        } else {
+            crate::exec::gun_power::powerable_gun_count(
+                &modules,
+                snap.power_output,
+                snap.power_load,
+                &matched_mods,
+            )
+        };
+        if powerable_guns == 0 {
+            let reason = format!(
+                "clearing weapon(s) ({}) lack generator power headroom",
+                weapon_target.describe()
+            );
+            ctx.options.log_decision(
+                "wreck_clear_skip",
+                json!({"label": label, "reason": reason}),
+            );
+            return Ok(FeralStop::Skip(reason));
+        }
         if let Err(why) = check_clear_charges(client, &weapons, guarding.len()).await {
             return Ok(FeralStop::Skip(why));
         }
@@ -1044,7 +1318,7 @@ impl Round {
             })
             .collect();
         let target = crate::raid::Target { leap_out_mps: None, corruption: None, ..snap.as_target(&ctx.limits) };
-        let assessment = Raid::assess_clear_of(raiders_at_stop, target, weapons.len());
+        let assessment = Raid::assess_clear_of(raiders_at_stop, target, powerable_guns);
         if !assessment.survivable {
             ctx.options.log_decision(
                 "wreck_clear_skip",
@@ -1059,12 +1333,29 @@ impl Round {
             self.low_fuel = Some((label.to_owned(), why.clone()));
             return Ok(FeralStop::Skip(why));
         }
+        if let Some(decision) = &auto_decision {
+            ctx.options.log_decision(
+                "fight_or_leave",
+                json!({
+                    "kind": "feral",
+                    "choice": "fight",
+                    "source": "wreck_round",
+                    "who": decision.who,
+                    "count": decision.count,
+                    "reason": decision.reason,
+                    "summary": decision.summary,
+                    "expected_damage_if_fought": decision.expected_damage_if_fought.round(),
+                    "expected_clear_s": decision.expected_clear_s.round(),
+                }),
+            );
+            ctx.options.say(&decision.summary);
+        }
         ctx.options.log_decision(
             "wreck_clear_start",
             json!({
                 "label": label,
                 "raiders": guarding.len(),
-                "guns": weapons.len(),
+                "guns": powerable_guns,
                 "types": types,
                 "stop_point": stop_point,
                 "assessment": assessment,
@@ -1095,7 +1386,7 @@ impl Round {
             let arrived = ctx.look(client, "verifying ferals from clearing standoff").await?;
             let recheck_target =
                 crate::raid::Target { leap_out_mps: None, corruption: None, ..arrived.as_target(&ctx.limits) };
-            let recheck = Raid::assess_clear_of(arrived.npcs.clone(), recheck_target, weapons.len());
+            let recheck = Raid::assess_clear_of(arrived.npcs.clone(), recheck_target, powerable_guns);
             if !recheck.survivable {
                 ctx.options.log_decision(
                     "wreck_clear_abort",
@@ -1167,6 +1458,13 @@ impl Round {
             opportunistic: false,
             spar: None,
         };
+        let _ = crate::exec::gun_power::arm_drill_weapons(
+            client,
+            &weapons,
+            ctx.options,
+            "clearing ferals at wreck stop",
+        )
+        .await;
         let drill_res = on_heap(|| execute_kite_drill(client, &drill_params, ctx)).await;
         ctx.drills = false;
         match drill_res {
@@ -1234,12 +1532,16 @@ impl Round {
         if broke_m.is_some() {
             ctx.raiders_at = None;
             let landed = ctx.look(client, "checking ferals after cast").await?;
-            if let FeralStop::Skip(why) = self.handle_ferals_at(client, label, place, &landed, ctx).await? {
-                ctx.options.log_decision(
-                    "wreck_turn_away",
-                    json!({"label": label, "place": place, "stage": "post_cast", "reason": why}),
-                );
-                return Ok(GoOutcome::TurnedAway(why));
+            match self.handle_ferals_at(client, label, place, &landed, ctx).await? {
+                FeralStop::Clear => {}
+                FeralStop::Skip(why) => {
+                    ctx.options.log_decision(
+                        "wreck_turn_away",
+                        json!({"label": label, "place": place, "stage": "post_cast", "reason": why}),
+                    );
+                    return Ok(GoOutcome::TurnedAway(why));
+                }
+                FeralStop::YieldToDaemon(why) => return Ok(GoOutcome::YieldToDaemon(why)),
             }
             here = ctx.seen.as_ref().and_then(|s| s.position).unwrap_or(here);
         }
@@ -1270,12 +1572,16 @@ impl Round {
             ctx.raiders_at = None;
             let fresh = ctx.look(client, "checking newly listed ships on approach").await?;
             listed.extend(fresh.npcs.iter().chain(&fresh.all_players).map(|s| s.ball_id.clone()));
-            if let FeralStop::Skip(why) = self.handle_ferals_at(client, label, place, &fresh, ctx).await? {
-                ctx.options.log_decision(
-                    "wreck_turn_away",
-                    json!({"label": label, "place": place, "stage": "approach", "reason": why}),
-                );
-                return Ok(GoOutcome::TurnedAway(why));
+            match self.handle_ferals_at(client, label, place, &fresh, ctx).await? {
+                FeralStop::Clear => {}
+                FeralStop::Skip(why) => {
+                    ctx.options.log_decision(
+                        "wreck_turn_away",
+                        json!({"label": label, "place": place, "stage": "approach", "reason": why}),
+                    );
+                    return Ok(GoOutcome::TurnedAway(why));
+                }
+                FeralStop::YieldToDaemon(why) => return Ok(GoOutcome::YieldToDaemon(why)),
             }
         }
         let why = "approach repeatedly stopped by newly listed ships".to_owned();
@@ -1296,14 +1602,18 @@ impl Round {
         ctx: &mut ExecContext<'_>,
     ) -> Result<()> {
         let snap = ctx.look(client, "on a wreck round").await?;
-        if let FeralStop::Skip(why) = self.handle_ferals_at(client, name, lookout.point, &snap, ctx).await? {
-            if self.low_fuel.is_none() {
-                self.note(ctx, |so_far| {
-                    so_far.finds.left_out.push(format!("{name}: {why}"));
-                    so_far.leave();
-                });
+        match self.handle_ferals_at(client, name, lookout.point, &snap, ctx).await? {
+            FeralStop::Clear => {}
+            FeralStop::Skip(why) => {
+                if self.low_fuel.is_none() {
+                    self.note(ctx, |so_far| {
+                        so_far.finds.left_out.push(format!("{name}: {why}"));
+                        so_far.leave();
+                    });
+                }
+                return Ok(());
             }
-            return Ok(());
+            FeralStop::YieldToDaemon(why) => return Err(feral_yield_err(&why)),
         }
         let snap = ctx.seen.clone().unwrap_or(snap);
         let here = snap.position.unwrap_or(lookout.point);
@@ -1323,6 +1633,7 @@ impl Round {
                 }
                 return Ok(());
             }
+            Ok(GoOutcome::YieldToDaemon(why)) => return Err(feral_yield_err(&why)),
             Err(err) => {
                 self.leave_out(name, err, ctx)?;
                 if self.low_fuel.is_none() {
@@ -1333,14 +1644,18 @@ impl Round {
         }
         let landed = ctx.look(client, "on a wreck round").await?;
         let here = landed.position.unwrap_or(lookout.point);
-        if let FeralStop::Skip(why) = self.handle_ferals_at(client, name, here, &landed, ctx).await? {
-            if self.low_fuel.is_none() {
-                self.note(ctx, |so_far| {
-                    so_far.finds.left_out.push(format!("{name}: {why}"));
-                    so_far.leave();
-                });
+        match self.handle_ferals_at(client, name, here, &landed, ctx).await? {
+            FeralStop::Clear => {}
+            FeralStop::Skip(why) => {
+                if self.low_fuel.is_none() {
+                    self.note(ctx, |so_far| {
+                        so_far.finds.left_out.push(format!("{name}: {why}"));
+                        so_far.leave();
+                    });
+                }
+                return Ok(());
             }
-            return Ok(());
+            FeralStop::YieldToDaemon(why) => return Err(feral_yield_err(&why)),
         }
         let here = ctx.seen.as_ref().and_then(|s| s.position).unwrap_or(here);
         let at_ms = now_ms();
@@ -1367,11 +1682,15 @@ impl Round {
                 break;
             };
             let wreck_kind = self.so_far.to_visit[&id].kind.clone();
-            if let FeralStop::Skip(why) = self.handle_ferals_at(client, &wreck_kind, position, &snap, ctx).await? {
-                if self.low_fuel.is_none() {
-                    self.put_off(id, &why, true, ctx);
+            match self.handle_ferals_at(client, &wreck_kind, position, &snap, ctx).await? {
+                FeralStop::Clear => {}
+                FeralStop::Skip(why) => {
+                    if self.low_fuel.is_none() {
+                        self.put_off(id, &why, true, ctx);
+                    }
+                    continue;
                 }
-                continue;
+                FeralStop::YieldToDaemon(why) => return Err(feral_yield_err(&why)),
             }
             snap = ctx.seen.clone().unwrap_or(snap);
             let here = snap.position.unwrap_or(here);
@@ -1399,15 +1718,19 @@ impl Round {
             match on_heap(|| self.go_watching_ferals(client, here, position, Some((&id, other_s)), &wreck.kind, &snap, ctx)).await {
                 Ok(GoOutcome::Arrived) => {}
                 Ok(GoOutcome::TurnedAway(why)) => {
-                    self.turn_away(&id, wreck);
+                    self.turn_away(&id, wreck, ctx);
                     if self.low_fuel.is_none() {
                         self.put_off(id, &why, true, ctx);
                     }
                     continue;
                 }
+                Ok(GoOutcome::YieldToDaemon(why)) => {
+                    self.turn_away(&id, wreck, ctx);
+                    return Err(feral_yield_err(&why));
+                }
                 Err(err) => {
                     if err.is::<NoWay>() {
-                        self.turn_away(&id, wreck);
+                        self.turn_away(&id, wreck, ctx);
                         self.put_off(id, &format!("{err:#}"), false, ctx);
                     } else {
                         self.leave_out(&wreck.kind, err, ctx)?;
@@ -1419,12 +1742,19 @@ impl Round {
             if npcs_in(&list_ships(client).await.unwrap_or_default()).next().is_some() {
                 ctx.raiders_at = None;
                 let arrived = ctx.look(client, "checking ferals at wreck").await?;
-                if let FeralStop::Skip(why) = self.handle_ferals_at(client, &wreck.kind, position, &arrived, ctx).await? {
-                    self.turn_away(&id, wreck);
-                    if self.low_fuel.is_none() {
-                        self.put_off(id, &why, true, ctx);
+                match self.handle_ferals_at(client, &wreck.kind, position, &arrived, ctx).await? {
+                    FeralStop::Clear => {}
+                    FeralStop::Skip(why) => {
+                        self.turn_away(&id, wreck, ctx);
+                        if self.low_fuel.is_none() {
+                            self.put_off(id, &why, true, ctx);
+                        }
+                        continue;
                     }
-                    continue;
+                    FeralStop::YieldToDaemon(why) => {
+                        self.turn_away(&id, wreck, ctx);
+                        return Err(feral_yield_err(&why));
+                    }
                 }
             }
             self.loot(client, &id, &wreck, ctx).await?;
@@ -1836,6 +2166,98 @@ mod tests {
         assert_eq!(out["raider_skipped"], json!(0), "{out}");
         assert!(game.looted.contains(&"guarded"), "wreck must be looted after clearing: {out}");
         assert!(!drills_after, "ctx.drills must be reset after clearing drill ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wreck_round_without_clear_auto_clears_frail_mycena_and_skips_when_power_or_slugs_fail() {
+        let wreck_at = add(HERE, [0.0, 20_000.0, 0.0]);
+        let free_at = add(HERE, [0.0, -35_000.0, 0.0]);
+
+        // 1. Default wreck_round (clear: None) with offline Railgun, adequate power, and enough slugs
+        //    auto-clears 3 Frail Mycenas and loots the wreck instead of running away.
+        let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+        game.gun = Some(crate::exec::gun_game::Gun {
+            online_s: f64::INFINITY,
+            damage: 1_500.0,
+            loaded: 4,
+            spare: 36,
+            ..crate::exec::gun_game::Gun::default()
+        });
+        game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 36}]}));
+        game.wrecks = vec![("guarded", "Spawn Container", wreck_at)];
+        let offsets = [[-1_000.0, 0.0, 0.0], [1_000.0, 0.0, 0.0], [0.0, 0.0, 1_000.0]];
+        game.npcs = ["fm-1", "fm-2", "fm-3"]
+            .into_iter()
+            .zip(offsets)
+            .map(|(id, off)| {
+                let mut npc = crate::exec::gun_game::Npc::new(id, "Frail Mycena", add(wreck_at, off));
+                npc.seen_s = Some(0.0);
+                npc
+            })
+            .collect();
+        game.pass(5.0).await;
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let params = WreckRoundParams {
+            lookouts: Some(&[]),
+            return_to: Some(HERE),
+            room: None,
+            standoff_m: None,
+            refuel: Some(false),
+            fuel_floor_kg: None,
+            min_fd_per_min: None,
+            cast_over_m: None,
+            nearby_m: Some(160_000.0),
+            scanner_id: None,
+            clear: None,
+        };
+        let out = execute_wreck_round(&mut game, &params, &mut ctx).await.unwrap();
+        assert_eq!(out["ferals_cleared"], json!(3), "expected all 3 Frail Mycenas cleared: {out}");
+        assert_eq!(out["raider_skipped"], json!(0), "{out}");
+        assert!(game.looted.contains(&"guarded"), "wreck must be looted after auto-clearing: {out}");
+
+        // 2. Insufficient generator power (< 2.61 MW for offline Railgun) or too few slugs skips guarded
+        //    wreck and loots the free wreck (for both clear: None and explicit clear: Some).
+        for (case, with_clear, generator_mw, loaded, spare) in [
+            ("auto_no_power", false, 1.0, 4, 36),
+            ("auto_low_slugs", false, 16.6, 2, 4),
+            ("explicit_no_power", true, 1.0, 4, 36),
+        ] {
+            let mut g = LeapGame::new(HERE, [0.0; 3], 0.0);
+            g.generator_mw = generator_mw;
+            g.gun = Some(crate::exec::gun_game::Gun {
+                online_s: f64::INFINITY,
+                damage: 1_500.0,
+                loaded,
+                spare,
+                ..crate::exec::gun_game::Gun::default()
+            });
+            g.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": spare}]}));
+            g.wrecks = vec![
+                ("guarded", "Spawn Container", wreck_at),
+                ("free", "Spawn Container", free_at),
+            ];
+            g.raiders = vec![("Frail Mycena", wreck_at, [0.0; 3]); 3];
+            let opts = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let clear = with_clear.then(ClearFerals::default);
+            let params = WreckRoundParams {
+                lookouts: Some(&[]),
+                return_to: Some(HERE),
+                room: None,
+                standoff_m: None,
+                refuel: Some(false),
+                fuel_floor_kg: None,
+                min_fd_per_min: None,
+                cast_over_m: None,
+                nearby_m: Some(160_000.0),
+                scanner_id: None,
+                clear: clear.as_ref(),
+            };
+            let out = execute_wreck_round(&mut g, &params, &mut ctx).await.unwrap();
+            assert_eq!(g.looted, vec!["free"], "{case}: {out}");
+            assert_eq!(out["raider_skipped"], json!(1), "{case}: {out}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

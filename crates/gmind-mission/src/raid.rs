@@ -474,6 +474,8 @@ pub struct FeralFightInput {
     pub overheat_at_k: f64,
     pub cap_mj: f64,
     pub guns: usize,
+    /// True when combat weapons are fitted, but none can be powered within current generator headroom.
+    pub power_blocked: bool,
     /// Loaded + spare slugs aboard, or `None` if weapons use no charges.
     pub slugs_aboard: Option<usize>,
     /// Whether the ship is already mid-fight with this pack (relaxes entry cap to stay cap and enables hull-pace check).
@@ -1079,7 +1081,12 @@ impl Raid {
             ));
         }
         if input.guns == 0 {
-            return Some(leave("no combat weapon fitted".into(), 0.0, 0.0));
+            let why = if input.power_blocked {
+                "fitted combat weapon(s) lack generator power headroom"
+            } else {
+                "no combat weapon fitted"
+            };
+            return Some(leave(why.into(), 0.0, 0.0));
         }
         if input.target.corruption.is_some() && !input.target.is_immune {
             return Some(leave("active Corruption in pilot shell".into(), 0.0, 0.0));
@@ -1580,6 +1587,7 @@ mod tests {
             overheat_at_k: 500.0,
             cap_mj: 250.0,
             guns,
+            power_blocked: false,
             slugs_aboard: Some(60),
             in_fight: false,
             hull_drop_since_start: 0.0,

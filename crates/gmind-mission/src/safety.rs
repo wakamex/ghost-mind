@@ -789,6 +789,12 @@ pub struct SafetySnapshot {
     pub hull_damage: f64,
     pub capacitor: f64,
     pub capacitor_capacity: f64,
+    /// Generator power output (MW) reported by `get_vitals`, when known.
+    #[serde(skip)]
+    pub power_output: Option<f64>,
+    /// Current ship power load (MW) reported by `get_vitals`, when known.
+    #[serde(skip)]
+    pub power_load: Option<f64>,
     /// Fuel in the bays, in kg. `None` for a moment after the pilot has boarded the ship, until the game
     /// tells it.
     pub fuel: Option<f64>,
@@ -2655,6 +2661,8 @@ pub fn snapshot_from_values(
         hull_damage,
         capacitor: vitals["capacitor"].as_f64().unwrap_or(0.0),
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
+        power_output: vitals["power_output"].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+        power_load: vitals["power_load"].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
         fuel: tank_fuel_kg(vitals),
         fuel_capacity: tank_fuel_capacity_kg(vitals),
         fuel_missing_tank: missing_whole_tank(vitals),

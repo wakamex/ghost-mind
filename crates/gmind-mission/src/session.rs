@@ -861,7 +861,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.watch_gun(&mut tick).await;
             self.watch_feral_fight(&mut tick, is_parking);
             self.hold_if_stuck(&mut tick);
-            if !is_parking {
+            let feral_fighting = tick.orders.iter().any(|o| o.goal_id == "P0:feral_fight")
+                || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
+            if !is_parking && !feral_fighting {
                 self.check_requirements(&tick.world).await;
                 self.ask_goals(&mut tick);
             }
@@ -2310,21 +2312,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 && (ws.threats.under_active_fire || ws.threats.hull_damage_rose));
         let was_in_fight = self.ship.feral_fight.start_hull_left.is_some();
         let was_broken_off = self.ship.feral_fight.broken_off;
-        if !self.escape.active && !self.rests(snap.solar_system_id) && !was_in_fight && !was_broken_off
+        let in_auto_wreck_round = first_step(&self.state.goals, snap.solar_system_id)
+            .is_some_and(|s| matches!(s, Step::WreckRound { clear: None, .. }));
+        if !self.escape.active
+            && !self.rests(snap.solar_system_id)
+            && !in_auto_wreck_round
+            && !was_in_fight
+            && !was_broken_off
         {
             return (None, false);
         }
 
         let cached_modules = self.polls.cached_modules();
-        let weapons = cached_modules
-            .map(ghost_world::wire::weapons)
+        let primary_weapons = cached_modules
+            .and_then(crate::exec::gun_power::primary_weapon_kind_guns)
+            .map(|(_, guns)| guns)
             .unwrap_or_default();
-        let guns = if weapons.is_empty() && self.ship.fitted.weapon_id.is_some() {
+        let powerable_guns = match cached_modules {
+            Some(modules) if !primary_weapons.is_empty() => crate::exec::gun_power::powerable_gun_count(
+                modules,
+                snap.power_output,
+                snap.power_load,
+                &primary_weapons,
+            ),
+            _ => 0,
+        };
+        let power_blocked = !primary_weapons.is_empty() && powerable_guns == 0;
+        let guns = if primary_weapons.is_empty() && self.ship.fitted.weapon_id.is_some() {
             1
         } else {
-            weapons.len()
+            powerable_guns
         };
-        let uses_slugs = weapons.iter().any(|w| {
+        let uses_slugs = primary_weapons.iter().any(|w| {
             w["type_name"]
                 .as_str()
                 .is_some_and(|t| t.to_ascii_lowercase().contains("railgun"))
@@ -2378,6 +2397,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             overheat_at_k: snap.overheat_at_k,
             cap_mj: snap.capacitor,
             guns,
+            power_blocked,
             slugs_aboard,
             in_fight: was_in_fight,
             hull_drop_since_start,
@@ -3097,9 +3117,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Engages closing or attacking ferals when `assess_ferals` chose `fight` outside `EscapeMode`
     /// (for example while parked in shade when Frail Mycena close within engagement range).
     fn watch_feral_fight(&mut self, tick: &mut Tick, is_parking: bool) {
+        let in_auto_wreck_round = first_step(&self.state.goals, tick.world.snap.solar_system_id)
+            .is_some_and(|s| matches!(s, Step::WreckRound { clear: None, .. }));
         if self.escape.active
             || is_parking
-            || !self.rests(tick.world.snap.solar_system_id)
+            || (!self.rests(tick.world.snap.solar_system_id) && !in_auto_wreck_round)
             || tick.world.ws.docked
             || tick.world.is_held_still()
             || self.signals.is_cloaked()
@@ -3788,8 +3810,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn fail_goal(&mut self, goal_id: &str, error: &str, started_ms: u64, world: &ArbiterWorld) {
         // The next look at the stack file takes one off that is no longer in it, or has done so while its order was out.
         let is_removed = error.contains("removed from stack manifest");
+        let is_feral_yield = error.contains(crate::exec::wreck::YIELD_FERAL_FIGHT);
         let is_gone = is_removed || !self.state.goals.iter().any(|goal| goal.id == goal_id);
-        if is_gone || [stop_requested, swap_requested, park_requested].iter().any(|to| self.is_asked(*to).is_some()) {
+        if is_gone || is_feral_yield || [stop_requested, swap_requested, park_requested].iter().any(|to| self.is_asked(*to).is_some()) {
             return;
         }
 

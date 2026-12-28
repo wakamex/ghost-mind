@@ -386,6 +386,65 @@ pub(crate) async fn gun_switch(
     }
 }
 
+/// Returns the primary combat weapon kind name (longest-range fitted combat weapon, matching
+/// `switch_on` and `shoot_back`) and all fitted modules of that kind.
+pub(crate) fn primary_weapon_kind_guns(modules: &Value) -> Option<(String, Vec<&Value>)> {
+    let fitted = weapons(modules);
+    let kind = |gun: &Value| gun["type_name"].as_str().or_else(|| gun["name"].as_str()).map(str::to_owned);
+    let primary = kind(fitted.first()?)?;
+    let guns: Vec<&Value> = fitted
+        .into_iter()
+        .filter(|gun| kind(gun).as_deref() == Some(primary.as_str()))
+        .collect();
+    Some((primary, guns))
+}
+
+/// Counts how many combat weapons among `guns` are already online plus offline weapons that can be
+/// brought online inside the ship's remaining generator power headroom without tripping the breaker.
+/// Skips offline weapons with `power_switch == false` or a non-empty `offline_reason`. When neither
+/// `power_output` nor `power_draw` is reported (minimal mocks), treats switchable offline guns as
+/// powerable so offline mock tests stay compatible.
+pub(crate) fn powerable_gun_count(
+    modules: &Value,
+    power_output: Option<f64>,
+    power_load: Option<f64>,
+    guns: &[&Value],
+) -> usize {
+    let root = modules.get("result").unwrap_or(modules);
+    let online = root["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|module| module["online"] == true);
+    let draws = online
+        .filter_map(|module| module["power_draw"].as_f64().filter(|d| d.is_finite() && *d >= 0.0))
+        .fold(0.0, |sum, draw| sum + draw);
+    let mut used = power_load.map_or(draws, |load| load.max(draws));
+    let mut count = 0usize;
+    for gun in guns {
+        if gun["online"] == true {
+            count += 1;
+            continue;
+        }
+        if gun["power_switch"].as_bool() == Some(false) {
+            continue;
+        }
+        if gun["offline_reason"].as_str().is_some_and(|r| !r.trim().is_empty()) {
+            continue;
+        }
+        match (gun["power_draw"].as_f64().filter(|d| d.is_finite() && *d >= 0.0), power_output) {
+            (Some(needs), Some(output)) => {
+                if used + needs <= output {
+                    used += needs;
+                    count += 1;
+                }
+            }
+            _ => count += 1,
+        }
+    }
+    count
+}
+
 /// Picks which offline guns among `candidates` hold charges and fit inside the generator's remaining powergrid
 /// without tripping the main breaker, logging `gun_stays_off` for the first held gun.
 fn pick_fed_guns<'a>(

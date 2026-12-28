@@ -988,3 +988,129 @@ async fn autonomous_feral_fight_engages_frail_mycena_and_leaves_cairds_reporting
         named(&break_log, "mode")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn wreck_round_without_combat_scope_yields_to_daemon_feral_fight_then_loots_and_respects_power() {
+    // 1. Plain wreck_round (clear: None -> allowed_scopes has no "combat") encountering 3 Frail Mycenas
+    //    at 20 km with offline Railgun + slugs + sufficient power yields cleanly to P0:feral_fight,
+    //    kills all 3, and resumes wreck_round to loot the wreck with zero goal_errors and zero escapes.
+    let mut game = gun_off(f64::INFINITY);
+    game.players.clear();
+    let gun = game.gun.as_mut().unwrap();
+    gun.damage = 1_500.0;
+    gun.loaded = 4;
+    gun.spare = 36;
+    game.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 36}]}));
+    let wreck_at = add(game.position, [0.0, 20_000.0, 0.0]);
+    game.wrecks = vec![("guarded", "Spawn Container", wreck_at)];
+    let offsets = [[-1_000.0, 0.0, 0.0], [1_000.0, 0.0, 0.0], [0.0, 0.0, 1_000.0]];
+    game.npcs = ["fm-0", "fm-1", "fm-2"]
+        .into_iter()
+        .zip(offsets)
+        .map(|(id, off)| Npc {
+            seen_s: Some(-10.0),
+            ..Npc::new(id, "Frail Mycena", add(wreck_at, off))
+        })
+        .collect();
+    let mission = json!([{
+        "do": "wreck_round",
+        "lookouts": [],
+        "return_to": game.position,
+        "refuel": false,
+        "nearby_m": 160_000.0
+    }])
+    .to_string();
+    let log = watch_fight_by(&mut game, "wreck_round_feral_yield", "leave", 0.05, 3_600, 55, Some(&mission)).await;
+    assert!(
+        game.looted.contains(&"guarded"),
+        "wreck_round must resume and loot after P0:feral_fight clears 3 Frail Mycenas; shots={:?}, looted={:?}, arbiter={:?}, decisions={:?}",
+        game.gun.as_ref().unwrap().shots,
+        game.looted,
+        named(&log, "arbiter"),
+        named(&log, "fight_or_leave")
+    );
+    assert!(
+        named(&log, "goal_error").is_empty(),
+        "feral yield must not book goal_error: {:?}",
+        named(&log, "goal_error")
+    );
+    assert!(
+        escapes(&log).is_empty(),
+        "must fight 3 Frail Mycenas instead of escaping: {:?}",
+        escapes(&log)
+    );
+
+    // 2. Mid-approach spawn during plain wreck_round (no combat scope):
+    //    3 Frail Mycenas appear while Leaping to a wreck 100 km away -> wreck_round yields cleanly
+    //    via wreck_feral_yield, P0:feral_fight kills all 3, and wreck_round resumes and loots it.
+    let mut mid = gun_off(f64::INFINITY);
+    mid.players.clear();
+    let mid_gun = mid.gun.as_mut().unwrap();
+    mid_gun.damage = 1_500.0;
+    mid_gun.loaded = 4;
+    mid_gun.spare = 36;
+    mid.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 36}]}));
+    let far_wreck = add(mid.position, [0.0, 100_000.0, 0.0]);
+    mid.wrecks = vec![("mid-guarded", "Spawn Container", far_wreck)];
+    mid.later = vec![(14.0, |g| {
+        let base = add([500_000.0, 0.0, 0.0], [0.0, 100_000.0, 0.0]);
+        let offs = [[-1_000.0, 0.0, 0.0], [1_000.0, 0.0, 0.0], [0.0, 0.0, 1_000.0]];
+        g.npcs = ["fm-m0", "fm-m1", "fm-m2"]
+            .into_iter()
+            .zip(offs)
+            .map(|(id, off)| Npc { seen_s: Some(g.time_s - 5.0), ..Npc::new(id, "Frail Mycena", add(base, off)) })
+            .collect();
+    })];
+    let mid_mission = json!([{
+        "do": "wreck_round",
+        "lookouts": [],
+        "return_to": mid.position,
+        "refuel": false,
+        "nearby_m": 160_000.0
+    }])
+    .to_string();
+    let mid_log = watch_fight_by(&mut mid, "wreck_round_mid_feral_yield", "leave", 0.05, 3_600, 110, Some(&mid_mission)).await;
+    assert!(
+        !named(&mid_log, "wreck_feral_yield").is_empty(),
+        "expected wreck_round to yield mid-approach for P0:feral_fight: arbiter={:?}",
+        named(&mid_log, "arbiter")
+    );
+    assert!(
+        mid.looted.contains(&"mid-guarded"),
+        "wreck_round must resume and loot mid-approach wreck after P0:feral_fight clears 3 Frail Mycenas; shots={:?}, looted={:?}",
+        mid.gun.as_ref().unwrap().shots,
+        mid.looted
+    );
+    assert!(
+        named(&mid_log, "goal_error").is_empty(),
+        "mid-approach feral yield must not book goal_error: {:?}",
+        named(&mid_log, "goal_error")
+    );
+    assert!(escapes(&mid_log).is_empty(), "must stay and kill instead of escaping: {:?}", escapes(&mid_log));
+
+    // 3. Same 3 Frail Mycenas at rest with offline Railgun and generator power too low (1.0 MW < 2.61 MW):
+    //    assess_ferals must report generator power shortfall and refuse to fight.
+    let mut no_pwr = gun_off(f64::INFINITY);
+    no_pwr.generator_mw = 1.0;
+    no_pwr.players.clear();
+    no_pwr.gun.as_mut().unwrap().loaded = 4;
+    no_pwr.gun.as_mut().unwrap().spare = 36;
+    no_pwr.mock.set_default("list_cargo", json!({"items": [{"type_name": "Railgun Slug", "quantity": 36}]}));
+    no_pwr.npcs = ["fm-0", "fm-1", "fm-2"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| Npc {
+            seen_s: Some(-10.0),
+            ..Npc::new(id, "Frail Mycena", add(no_pwr.position, [0.0, 20_000.0 + 100.0 * i as f64, 0.0]))
+        })
+        .collect();
+    let no_pwr_log = watch_fight_by(&mut no_pwr, "auto_feral_no_power", "leave", 0.05, 3_600, 10, None).await;
+    let decisions = named(&no_pwr_log, "fight_or_leave");
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d["kind"] == "feral" && d["choice"] == "leave" && d["reason"].as_str().unwrap_or("").contains("generator power")),
+        "expected leave due to generator power headroom: {decisions:?}"
+    );
+    assert!(no_pwr.gun.as_ref().unwrap().shots.is_empty(), "must not fire when gun lacks power");
+}
