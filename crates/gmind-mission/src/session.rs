@@ -19,7 +19,7 @@ use crate::arbiter::{
     GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
     current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
-    goal_contains_craft, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_mission_completed,
+    goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_mission_completed,
     mark_one_shot_goal_completed,
     mission_to_active_goal, parse_industry_slots, partner, pilot_target_for, progress_of, retire, should_use_leap, spars_with,
     stands_raiders, want_ship,
@@ -317,6 +317,8 @@ struct Aboard {
     gun_switched: Option<(Instant, bool)>,
     /// State for autonomous feral fight-or-leave decisions and mid-fight hull-vs-kill pace tracking.
     feral_fight: FeralFightTrack,
+    /// True while the ship is winning an active defensive player duel under `when_attacked = defend|fight`.
+    in_duel: bool,
 }
 
 /// Tracks hull loss and kills during an autonomous feral fight so the daemon breaks off if hull
@@ -1191,6 +1193,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             {
                 limits.max_death_chance = limit;
             }
+            let peeked_armed_order = match self.stack.peek_goals(&self.state, &self.options) {
+                Some(goals) => want_ship(&goals, system).next().is_some_and(|g| is_armed_player_fight(&g.goal)),
+                None => first.is_some_and(|goal| is_armed_player_fight(&goal.goal)),
+            };
+            let armed_order = !self.escape.active
+                && (limits.pilot_target.is_some_and(|(_, unarmed)| !unarmed) || peeked_armed_order);
+            limits.in_fight = armed_order || (self.ship.in_duel && eff_when_attacked != WhenAttacked::Leave);
         }
         limits.breaks_off_from = self.state.breaks_off_from.clone();
         let (mut snap, extras) = match read_live_tick_batch(self.client, &limits, &mut self.polls).await {
@@ -1268,6 +1277,34 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let parked_ok = active_step_parked_ok(&self.state.goals, snap.solar_system_id);
         limits.parked_ok_limit = parked_ok;
+        // Tick-1 defensive duel promotion: when a calm ship with defend/fight policy is attacked while a
+        // 10%-50% newcomer (or 10%-50% attacker) is in view, evaluate company under PROBABLE_LOSS before
+        // ContactTracker and EscapeMode run so it stays in a winning fight without a 1-tick retreat lag.
+        if !limits.in_fight
+            && !is_left
+            && !self.escape.active
+            && self.active_when_attacked(snap.solar_system_id) != WhenAttacked::Leave
+            && (snap.aggressors.iter().any(|a| !a.npc)
+                || ws.threats.under_active_fire
+                || ws.threats.attacking_me
+                || ws.threats.hull_damage_rose
+                || self.lens_tracker.last_attacker_display().is_some())
+        {
+            let mut trial_limits = limits.clone();
+            trial_limits.in_fight = true;
+            let mut trial_snap = snap.clone();
+            crate::safety::rejudge_company(&mut trial_snap, &trial_limits);
+            let saved_draw = self.fight_draw.clone();
+            let trial_duel = self.assess_duel(&trial_snap, &ws);
+            if trial_duel.as_ref().is_some_and(|duel| duel.gate_pass) {
+                limits.in_fight = true;
+                snap.danger = trial_snap.danger;
+                snap.stronger = trial_snap.stronger;
+                self.ship.in_duel = true;
+            } else {
+                self.fight_draw = saved_draw;
+            }
+        }
         let log = self.options.log.as_ref();
         let _ = self.contacts.evaluate_tick(&snap, &limits, &self.options.overlay, &mut ws, log);
         self.see_raiders(&mut snap, &limits, is_attacked || ws.threats.hull_damage_rose).await;
@@ -1330,6 +1367,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let craft_held_reason =
             craft_player_hold(&snap, ws.docked, &self.options.overlay.avoid_pilots).map(|(_, reason)| reason.to_owned());
         let active_duel_assessment = self.assess_duel(&snap, &ws);
+        self.ship.in_duel = active_duel_assessment.as_ref().is_some_and(|duel| duel.gate_pass);
         let (active_feral_fight, feral_must_escape) = if active_duel_assessment.is_none() {
             self.assess_ferals(&snap, &ws, &limits)
         } else {
@@ -1747,6 +1785,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.when_attacked_override = self.active_when_attacked_override(solar_system_id);
         if let Some(limit) = self.active_max_death_chance_override(solar_system_id) {
             options.limits.max_death_chance = limit;
+        }
+        if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
+            let in_fight = match self.stack.peek_goals(&self.state, &self.options) {
+                Some(goals) => want_ship(&goals, solar_system_id)
+                    .next()
+                    .is_some_and(|g| is_armed_player_fight(&g.goal)),
+                None => want_ship(&self.state.goals, solar_system_id)
+                    .next()
+                    .is_some_and(|g| is_armed_player_fight(&g.goal)),
+            };
+            options.limits.in_fight |= in_fight;
         }
         options
     }

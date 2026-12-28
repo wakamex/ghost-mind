@@ -121,6 +121,10 @@ pub struct SafetyLimits {
     /// Maximum `group_fire` death chance tolerated before escaping (default `MAX_DEATH_CHANCE`, 0.10;
     /// raised up to `MAX_ORDER_DEATH_CHANCE`, 1.0, by `overlay.toml` or a `kite_drill` with `max_death_chance`).
     pub max_death_chance: f64,
+    /// True while the ship is actively in an armed player fight (ordered pilot attack, player hunt, or winning
+    /// defensive duel). While fighting, a non-attacking newcomer does not pull the ship out of its fight unless
+    /// they would probably beat us (`> 50%` loss in `duel_policy` or `> 50%` escape death chance in `group_fire`).
+    pub in_fight: bool,
 }
 
 impl SafetyLimits {
@@ -169,6 +173,7 @@ impl Default for SafetyLimits {
             breaks_off_from: None,
             pilot_target: None,
             max_death_chance: crate::group_fire::MAX_DEATH_CHANCE,
+            in_fight: false,
         }
     }
 }
@@ -222,6 +227,19 @@ pub struct NearbyShipSummary {
 }
 
 impl NearbyShipSummary {
+    /// Whether a fresh `ghost.shields.v1` reading shows this ship's Displacement Shield is raised and it is not
+    /// actively locking or attacking us. A shielded ship cannot move or fire weapons, so observed motion (> 5 m/s)
+    /// or depleted shield power (`<= 0 s`) overrides a lagging `Raised` feed reading.
+    pub(crate) fn is_shielded_non_aggressor(&self) -> bool {
+        !self.attacking_me
+            && !self.targeting_me
+            && !(self.speed_known && self.speed_mps > 5.0)
+            && self
+                .target_shield
+                .as_ref()
+                .is_some_and(|r| r.state.is_raised() && r.power_left_s.is_none_or(|s| s > 0.0))
+    }
+
     /// One entry of a reply to `list_ships`.
     pub(crate) fn read(entry: &Value) -> Self {
         let raw_speed = entry["speed"].as_f64().filter(|v| v.is_finite());
@@ -1868,11 +1886,19 @@ fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, lim
     }
     let told = attackers_told(client);
     let listed: HashSet<String> = snap.aggressors.iter().map(|who| who.ball_id.clone()).collect();
-    let has_let_go = |who: &&NearbyShipSummary| {
-        told.contains(&who.ball_id) && !listed.contains(&who.ball_id) && !limits.is_out_of_reach(who)
-    };
-    let let_go = snap.all_players.iter().filter(has_let_go).cloned();
-    snap.aggressors.extend(let_go.map(|who| NearbyShipSummary { targeting_me: true, ..who }));
+    let mut restored_shielded = false;
+    for who in &mut snap.all_players {
+        if told.contains(&who.ball_id) && !listed.contains(&who.ball_id) && !limits.is_out_of_reach(who) {
+            if who.target_shield.as_ref().is_some_and(|r| r.state.is_raised()) {
+                restored_shielded = true;
+            }
+            who.targeting_me = true;
+            snap.aggressors.push(who.clone());
+        }
+    }
+    if restored_shielded {
+        rejudge_company(snap, limits);
+    }
     /// Maximum displacement (m) within which a recently seen NPC raider still counts as part of
     /// the current fight after dropping out of `list_ships`. Beyond this (for example after a long
     /// Leap into empty space) an unlisted hit forces an escape.
@@ -2020,6 +2046,7 @@ async fn see_surroundings(
     client.set_harmless(snap.harmless(limits));
     know_tribe(client, &snap, limits).await;
     set_friends_apart(client, &mut snap, limits);
+    populate_target_shields(&mut snap, limits);
     if snap.all_players.iter().any(|ship| !ship.friend)
         && let Some(mut kept) = client.kept()
     {
@@ -2041,7 +2068,6 @@ async fn see_surroundings(
     }
     see_who_attacks(client, &mut snap, limits);
     snap.left_only = !snap.aggressors.is_empty() && !left_attacks && snap.aggressors.iter().all(|who| limits.is_left(who));
-    populate_target_shields(&mut snap, limits);
     report_group_fire(client, &snap);
     report_contact_shields(client, &snap, limits);
     Ok(snap)
@@ -2200,14 +2226,22 @@ pub(crate) fn judge_company(
     dock: &Value,
 ) {
     snapshot.leap_out_mps = leap_out_now(abilities, dock, snapshot.capacitor);
-    snapshot.danger = group_fire(snapshot, limits);
-    if !snapshot.cannot_move() {
-        snapshot.stronger = stronger_in_view(snapshot, limits);
-    }
+    rejudge_company(snapshot, limits);
     snapshot.judge_raiders(limits);
     if limits.indoors || ghost_world::wire::parse_fitted_modules(abilities).stranded {
         snapshot.strand();
     }
+}
+
+/// Recomputes `snapshot.danger` and `snapshot.stronger` under `limits` using the already-computed
+/// `snapshot.leap_out_mps` without making any additional RPCs.
+pub(crate) fn rejudge_company(snapshot: &mut SafetySnapshot, limits: &SafetyLimits) {
+    snapshot.danger = group_fire(snapshot, limits);
+    snapshot.stronger = if snapshot.cannot_move() {
+        Vec::new()
+    } else {
+        stronger_in_view(snapshot, limits)
+    };
 }
 
 /// The players in view against whose ships this one would lose a fight too often. Nobody when the odds are for a ship
@@ -2221,8 +2255,13 @@ pub(crate) fn stronger_in_view(snapshot: &SafetySnapshot, limits: &SafetyLimits)
 fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposure> {
     let leap_out_mps = snapshot.leap_out_mps.filter(|_| !limits.keep_distance)?;
     let hull_left = snapshot.hull_hp - snapshot.hull_damage;
+    let effective_max_death = if limits.in_fight {
+        limits.max_death_chance.max(group_fire::PROBABLE_LOSS)
+    } else {
+        limits.max_death_chance
+    };
     let danger = Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps)
-        .with_max_death_chance(limits.max_death_chance);
+        .with_max_death_chance(effective_max_death);
     Some(Exposure { held_s: group_fire::hold_left_s(snapshot.since_landing_s), ..danger })
 }
 
@@ -2699,6 +2738,12 @@ pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits)
         reasons.extend(danger.must_leave().then(|| danger.reason()));
         return reasons;
     }
+    // During an active fight, a non-attacking newcomer does not pull the ship off its target by passive
+    // clearance distance alone when the Leap model is briefly unavailable; only a probable loss (`stronger`)
+    // or an actual attacker (`aggressors`) does.
+    if limits.in_fight && !limits.keep_distance {
+        return reasons;
+    }
     let players = if snapshot.all_players.is_empty() {
         &snapshot.nearby_players
     } else {
@@ -2707,7 +2752,7 @@ pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits)
     if let Some(limit) = limits.parked_ok_limit {
         let within_clearance = players
             .iter()
-            .filter(|p| p.distance_m <= limits.player_clearance_m)
+            .filter(|p| !p.is_shielded_non_aggressor() && p.distance_m <= limits.player_clearance_m)
             .count();
         if within_clearance > limit {
             reasons.push(format!(
@@ -2716,7 +2761,7 @@ pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits)
             ));
         }
     }
-    for player in players {
+    for player in players.iter().filter(|p| !p.is_shielded_non_aggressor()) {
         if let Some(reason) = player_refusal_reason(player, limits) {
             reasons.push(reason);
         }
@@ -4176,5 +4221,93 @@ tier = "hunter"
         );
         assert!(cool.stands_raiders);
         assert!(cool.aggressors.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shielded_non_aggressor_rejects_moving_or_expired_power_and_see_who_attacks_marks_all_players() {
+        use crate::shields::{ShieldState, TargetShieldReading};
+        let raised = |power_left_s: Option<f64>| TargetShieldReading {
+            state: ShieldState::Raised,
+            age_s: Some(1.0),
+            power_left_s,
+            read_ms: Some(1_000),
+            power_until_ms: None,
+        };
+        let mut ship = NearbyShipSummary::read(&json!({
+            "ball_id": "200",
+            "pilot_name": "Bystander",
+            "npc": false,
+            "distance": 45_000.0,
+            "speed": 0.0
+        }));
+        ship.target_shield = Some(raised(Some(120.0)));
+        assert!(ship.is_shielded_non_aggressor());
+
+        // Moving (> 5 m/s) disproves a lagging Raised shield reading.
+        ship.speed_mps = 12.0;
+        assert!(!ship.is_shielded_non_aggressor());
+        ship.speed_mps = 0.0;
+
+        // Depleted shield power (<= 0 s) disproves a lagging Raised shield reading.
+        ship.target_shield = Some(raised(Some(0.0)));
+        assert!(!ship.is_shielded_non_aggressor());
+
+        // see_who_attacks restores a let-go attacker onto BOTH snap.aggressors and snap.all_players,
+        // clearing is_shielded_non_aggressor on snap.all_players and rejudging danger/stronger.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.landed_s = -1_000.0;
+        game.signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "200"}}), None);
+        let limits = SafetyLimits { stands_raiders: true, ..SafetyLimits::default() };
+        let mut snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2_000.0, "hull_damage": 0.0}),
+            &json!({"ships": [
+                {"ball_id": "200", "pilot_name": "Bystander", "npc": false, "distance": 20_000.0, "speed": 0.0}
+            ]}),
+            &limits,
+        );
+        snap.leap_out_mps = Some(4_000.0);
+        snap.all_players[0].target_shield = Some(raised(Some(120.0)));
+        rejudge_company(&mut snap, &limits);
+        assert!(snap.danger.as_ref().is_some_and(|d| d.attackers.is_empty()));
+
+        see_who_attacks(&mut game, &mut snap, &limits);
+        assert!(snap.all_players[0].targeting_me, "let-go attacker must be marked on all_players");
+        assert!(!snap.all_players[0].is_shielded_non_aggressor());
+        assert!(snap.aggressors.iter().any(|a| a.ball_id == "200"));
+        assert!(snap.danger.as_ref().is_some_and(|d| d.counts("200")), "rejudge_company must include restored attacker");
+
+        // Tick-1 defensive duel promotion: rejudge_company with in_fight = true clears a 25% stronger opponent
+        // while keeping a >50% stronger opponent.
+        let duel_policy: Arc<DuelPolicy> = Arc::new(
+            serde_json::from_value(json!({
+                "schema": "ghost.duel_policy.v1",
+                "us_hull_hp": 2000.0,
+                "ships": {
+                    "Moderate": { "pilot": "Moderate", "loss_as_flown": 0.25 },
+                    "Heavy": { "pilot": "Heavy", "loss_as_flown": 0.70 }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut p_limits = SafetyLimits { duel_policy: Some(duel_policy), ..SafetyLimits::default() };
+        let mut p_snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2_000.0, "hull_damage": 0.0}),
+            &json!({"ships": [
+                {"ball_id": "300", "pilot_name": "Moderate", "npc": false, "distance": 25_000.0, "speed": 0.0, "attacking_me": true}
+            ]}),
+            &p_limits,
+        );
+        p_snap.leap_out_mps = Some(4_000.0);
+        rejudge_company(&mut p_snap, &p_limits);
+        assert_eq!(p_snap.stronger.len(), 1, "peacetime 10% threshold flags 25% attacker");
+        p_limits.in_fight = true;
+        rejudge_company(&mut p_snap, &p_limits);
+        assert!(p_snap.stronger.is_empty(), "in_fight 50% threshold clears 25% attacker");
     }
 }

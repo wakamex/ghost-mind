@@ -1037,8 +1037,13 @@ pub async fn execute_kite_drill(
     params: &KiteDrillParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let prev_in_fight = ctx.limits.in_fight;
+    if (params.pilot.is_some() || params.hunt_players) && !params.unarmed {
+        ctx.limits.in_fight = true;
+    }
     let mut logged_summary = false;
     let res = execute_kite_drill_inner(client, params, ctx, &mut logged_summary).await;
+    ctx.limits.in_fight = prev_in_fight;
     if !logged_summary && let Some(ref sink) = ctx.options.log {
         let ended = match &res {
             Ok(val) => val["why"]
@@ -1306,6 +1311,7 @@ async fn execute_kite_drill_inner(
         }
         if so_far.get("breaks_off_from").is_none()
             && drill.held_for_shield.is_none()
+            && drill.shots > 0
             && !params.unarmed
             && ctx.limits.max_death_chance < 1.0
             && ctx.options.when_attacked() == crate::duel::WhenAttacked::Leave
@@ -2646,6 +2652,7 @@ impl Drill<'_> {
                 .filter(|p| {
                     !p.friend
                         && !p.empty_hull
+                        && !p.is_shielded_non_aggressor()
                         && target_id.as_deref() != Some(p.ball_id.as_str())
                 })
                 .cloned()
@@ -2672,6 +2679,14 @@ impl Drill<'_> {
                     let at_point = company.danger_up_to(point);
                     if at_point.must_leave() {
                         refusal = Some(format!("other players near approach point: {}", at_point.reason()));
+                    }
+                } else if ctx.limits.in_fight && !ctx.limits.keep_distance {
+                    if let Some(stronger) = snap
+                        .stronger
+                        .iter()
+                        .find(|s| other_players.iter().any(|p| p.ball_id == s.ball_id))
+                    {
+                        refusal = Some(format!("stronger newcomer near approach point: {}", stronger.reason()));
                     }
                 } else {
                     for p in &other_players {

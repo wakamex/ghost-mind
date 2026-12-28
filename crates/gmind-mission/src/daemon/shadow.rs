@@ -496,35 +496,45 @@ impl ContactTracker {
             let in_clearance = ship.distance_m <= limits.player_clearance_m;
             let counts = snap.danger.as_ref().is_some_and(|danger| danger.counts(&ship.ball_id));
             let stronger = snap.stronger.iter().find(|other| other.ball_id == ship.ball_id);
+            let attacks_us = ship.attacking_me || (ship.targeting_me && !(snap.left_only && limits.is_left(ship)));
             let on_sight = stronger.map(|other| PilotThreatAction::Evade { prefer_cast: true, reason: other.reason() });
-            let overlay_action = on_sight.unwrap_or_else(|| match &snap.danger {
-                None if !snap.stranded => overlay.evaluate_pilot_threat(&effective_ship, closing),
-                Some(danger)
-                    if self.leaving && danger.to_leave().any(|p| p.ball_id == ship.ball_id) =>
-                    PilotThreatAction::Evade {
-                    prefer_cast: false,
-                    reason: if danger.must_leave() {
-                        danger.reason()
-                    } else {
-                        "still leaving the players around the ship".into()
-                    },
-                },
-                _ if counts || in_clearance || tier_str != "unknown" => PilotThreatAction::Watch {
+            let overlay_action = if ship.is_shielded_non_aggressor() && !attacks_us {
+                PilotThreatAction::Watch {
                     reason: format!(
-                        "player \"{}\" sighted at {:.1} km, {}",
+                        "player \"{}\" sighted at {:.1} km with Displacement Shield raised",
                         ship.name,
                         ship.distance_m / 1000.0,
-                        if snap.stranded {
-                            "and nothing fitted could get the ship away"
-                        } else {
-                            "not enough to keep the ship from getting away"
-                        }
                     ),
-                },
-                _ => PilotThreatAction::Ignore,
-            });
+                }
+            } else {
+                on_sight.unwrap_or_else(|| match &snap.danger {
+                    None if !snap.stranded && !limits.in_fight => overlay.evaluate_pilot_threat(&effective_ship, closing),
+                    Some(danger)
+                        if self.leaving && danger.to_leave().any(|p| p.ball_id == ship.ball_id) =>
+                        PilotThreatAction::Evade {
+                        prefer_cast: false,
+                        reason: if danger.must_leave() {
+                            danger.reason()
+                        } else {
+                            "still leaving the players around the ship".into()
+                        },
+                    },
+                    _ if counts || in_clearance || tier_str != "unknown" => PilotThreatAction::Watch {
+                        reason: format!(
+                            "player \"{}\" sighted at {:.1} km, {}",
+                            ship.name,
+                            ship.distance_m / 1000.0,
+                            if snap.stranded {
+                                "and nothing fitted could get the ship away"
+                            } else {
+                                "not enough to keep the ship from getting away"
+                            }
+                        ),
+                    },
+                    _ => PilotThreatAction::Ignore,
+                })
+            };
 
-            let attacks_us = ship.attacking_me || (ship.targeting_me && !(snap.left_only && limits.is_left(ship)));
             let (level, action_taken, prefer_cast, reason, mark_hostile_evade) = match overlay_action
             {
                 PilotThreatAction::Evade {
@@ -569,7 +579,7 @@ impl ContactTracker {
                         let (who, km) = (&ship.name, ship.distance_m / 1000.0);
                         let why = format!("player \"{who}\" attacks from {km:.1} km, where no weapon reaches");
                         (ContactLevel::Watch, "watch", false, why, false)
-                    } else if in_clearance {
+                    } else if in_clearance && !limits.in_fight {
                         // FCU quad Cutting Laser lethality guard (~1.7-4.6 s TTK inside 12 km):
                         // any fast/closing unknown player inside clearance, or any unprofiled
                         // non-neutral unknown inside 15 km when parked_ok is not set, triggers

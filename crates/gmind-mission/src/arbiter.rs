@@ -907,6 +907,10 @@ pub struct EscapeMode {
     /// Whether a player has attacked the ship. They can come after it when they have let go of it, so this escape goes on
     /// until its cast.
     pub from_a_player: bool,
+    /// Specific player `ball_id`s that caused `from_a_player` (aggressors, stronger ships, or break-off target).
+    /// When non-empty, `is_hunted` only keeps escaping while one of those threats (or a new attacker / stronger
+    /// ship) is still in view, so a harmless or shielded bystander appearing later cannot prolong the escape.
+    pub fleeing_balls: HashSet<String>,
     /// Whether fight-back has stopped counting on its aimed gun until the escape ends: the gun was unpowered or
     /// out of slugs, or the capacitor short of a shot and a Leap away.
     pub gun_out: bool,
@@ -937,6 +941,7 @@ impl EscapeMode {
     pub fn note_cast_failed(&mut self, now_ms: u64) {
         self.cast_backoff_until_ms = now_ms.saturating_add(15_000);
         self.from_a_player = false;
+        self.fleeing_balls.clear();
     }
 
     /// Records that its Leap did not start, so that for 15 s the ship casts from where it is.
@@ -949,9 +954,21 @@ impl EscapeMode {
         self.is_hunted(world) || escape_needed(world, base_hull, limits)
     }
 
-    /// Whether a player who attacked the ship could still come after it, and a cast would end that.
+    /// Whether a player who threatened the ship could still come after it, and a cast would end that.
+    /// Non-attacking ships with a freshly raised Displacement Shield cannot chase or fire, and unrelated
+    /// non-stronger bystanders do not prolong an escape once the original threat is gone.
     fn is_hunted(&self, world: &ArbiterWorld) -> bool {
-        self.from_a_player && world.can_cast_away() && !world.snap.all_players.is_empty()
+        if !self.from_a_player || !world.can_cast_away() {
+            return false;
+        }
+        world.snap.all_players.iter().any(|ship| {
+            !ship.is_shielded_non_aggressor()
+                && (self.fleeing_balls.is_empty()
+                    || self.fleeing_balls.contains(&ship.ball_id)
+                    || ship.attacking_me
+                    || ship.targeting_me
+                    || world.snap.stronger.iter().any(|s| s.ball_id == ship.ball_id))
+        })
     }
 
     /// Lets the next look give its orders again, because the last ones were not carried out.
@@ -1201,7 +1218,28 @@ impl EscapeMode {
             };
             let stand_and_fight = certified_duel.is_some() || feral_fight.is_some();
             // The ship that stands and fights may go on where it is once the other has let go of it.
-            self.from_a_player |= is_attacked && !raiders_only && !stand_and_fight;
+            let newly_from_player = is_attacked && !raiders_only && !stand_and_fight;
+            self.from_a_player |= newly_from_player;
+            if self.from_a_player {
+                for agg in world.snap.aggressors.iter().filter(|a| !a.npc && !a.ball_id.is_empty()) {
+                    self.fleeing_balls.insert(agg.ball_id.clone());
+                }
+                for strong in &world.snap.stronger {
+                    if !strong.ball_id.is_empty() {
+                        self.fleeing_balls.insert(strong.ball_id.clone());
+                    }
+                }
+                if let Some(danger) = world.snap.danger.as_ref().filter(|d| d.must_leave()) {
+                    for attacker in danger.to_leave() {
+                        if !attacker.ball_id.is_empty() {
+                            self.fleeing_balls.insert(attacker.ball_id.clone());
+                        }
+                    }
+                }
+                if let Some(left) = options.limits.breaks_off_from.as_ref().filter(|id| !id.is_empty()) {
+                    self.fleeing_balls.insert(left.clone());
+                }
+            }
             let stays_in_shade = !is_hunted && stays_in_shade(&world.chain_state, &world.snap, &options.limits);
             // From its order until it takes the ship away, a cast holds it nearly still. So the ship Leaps on for as long
             // as a player could have it in reach by then, unless the sun would hurt it meanwhile.
@@ -1603,6 +1641,7 @@ impl EscapeMode {
                 self.last_escape_fly = None;
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
+                self.fleeing_balls.clear();
                 (self.gun_out, self.stepped_aside) = (false, false);
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
@@ -2168,6 +2207,35 @@ pub(crate) fn pilot_target_for(step: &Step, _options: &RunOptions) -> Option<(u6
         return None;
     };
     Some((*pilot_id, *unarmed == Some(true)))
+}
+
+/// Whether `goal` is currently executing or approaching an armed player attack (`kite_drill` with `pilot` or
+/// `hunt_players`, not `unarmed`).
+pub(crate) fn is_armed_player_fight(goal: &GoalKind) -> bool {
+    let is_armed_drill = |step: &Step| {
+        matches!(
+            step,
+            Step::KiteDrill { pilot: Some(_), unarmed, .. }
+                | Step::KiteDrill { hunt_players: Some(true), unarmed, .. }
+                if *unarmed != Some(true)
+        )
+    };
+    match goal {
+        GoalKind::DelegatedStep { step, .. } => is_armed_drill(step),
+        GoalKind::Sequence { steps, cursor } => {
+            if let Some(cur) = steps.get(*cursor)
+                && is_armed_player_fight(cur)
+            {
+                return true;
+            }
+            steps
+                .get(*cursor + 1..)
+                .into_iter()
+                .flatten()
+                .any(is_armed_player_fight)
+        }
+        _ => false,
+    }
 }
 
 /// Whether the step of the first goal that wants the ship keeps it inside a structure.
@@ -4106,6 +4174,44 @@ pub(crate) mod tests {
             escape.note_leap_refused(world.now_ms);
             assert_eq!(goes(&mut escape, &world, &laser).0, casts, "from {km} km");
         }
+    }
+
+    #[test]
+    fn shielded_or_unrelated_bystander_does_not_keep_escape_hunted_or_leaping_on() {
+        use crate::shields::{ShieldState, TargetShieldReading};
+
+        let raised = TargetShieldReading {
+            state: ShieldState::Raised,
+            read_ms: Some(1_000),
+            age_s: Some(1.0),
+            power_until_ms: None,
+            power_left_s: None,
+        };
+        let opts = RunOptions::default();
+
+        // 1. A non-attacking player at 47 km with Displacement Shield raised cannot prolong an escape or trigger
+        // "leap on, as a player could reach the ship before a cast ends (Inflight)".
+        let mut world = away_from_raider(47.0, 0.0, 250.0, false);
+        world.snap.all_players[0].target_shield = Some(raised);
+        let mut esc = EscapeMode { from_a_player: true, ..EscapeMode::default() };
+        assert_eq!(goes(&mut esc, &world, &opts), (false, None));
+
+        // 2. Once the original attacker (`raider-1`) is gone, an unrelated non-stronger bystander (`bystander-2`)
+        // with shield unknown at 47 km does not keep `is_hunted` true or prolong the escape.
+        let mut esc_specific = EscapeMode {
+            from_a_player: true,
+            fleeing_balls: HashSet::from(["raider-1".to_owned()]),
+            ..EscapeMode::default()
+        };
+        let mut world_bystander = away_from_raider(47.0, 0.0, 250.0, false);
+        world_bystander.snap.all_players[0].ball_id = "bystander-2".into();
+        world_bystander.ws.nearby_players[0].ball_id = "bystander-2".into();
+        assert_eq!(goes(&mut esc_specific, &world_bystander, &opts), (false, None));
+
+        // 3. If that bystander actually locks/attacks us, `is_hunted` and `leaps_on` engage immediately.
+        world_bystander.snap.all_players[0].targeting_me = true;
+        world_bystander.snap.aggressors = world_bystander.snap.all_players.clone();
+        assert_eq!(goes(&mut esc_specific, &world_bystander, &opts), (false, Some(1_900_000.0)));
     }
 
     #[test]

@@ -48,7 +48,12 @@ impl Stronger {
     /// nearest first.
     pub(crate) fn among(players: &[NearbyShipSummary], limits: &SafetyLimits) -> Vec<Self> {
         let Some(policy) = &limits.duel_policy else { return Vec::new() };
-        let ceiling = limits.leave_on_sight_above.max(limits.max_death_chance);
+        let base = if limits.in_fight {
+            PROBABLE_LOSS.max(limits.leave_on_sight_above)
+        } else {
+            limits.leave_on_sight_above
+        };
+        let ceiling = base.max(limits.max_death_chance);
         if ceiling >= 1.0 {
             return Vec::new();
         }
@@ -56,7 +61,11 @@ impl Stronger {
             let loss = policy.loss_to(&ship.ship_name, &ship.name).filter(|loss| *loss > ceiling)?;
             Some(Self { ball_id: ship.ball_id.clone(), name: ship.label().into(), distance_m: ship.distance_m, loss })
         };
-        let mut stronger: Vec<_> = players.iter().filter(|ship| !ship.friend).filter_map(odds).collect();
+        let mut stronger: Vec<_> = players
+            .iter()
+            .filter(|ship| !ship.friend && !ship.is_shielded_non_aggressor())
+            .filter_map(odds)
+            .collect();
         stronger.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         stronger
     }
@@ -85,6 +94,8 @@ const ATTACKER_START_S: f64 = 0.5;
 const LANDING_HOLD_S: f64 = 7.1;
 /// The ship leaves once its chance of dying, if they all attack, is above this.
 pub(crate) const MAX_DEATH_CHANCE: f64 = 0.10;
+/// Loss/death probability threshold above which a newcomer would probably beat us during an active fight.
+pub(crate) const PROBABLE_LOSS: f64 = 0.50;
 /// Highest `group_fire` death-chance limit a mission, order, or overlay may set (1.0 turns off leaving).
 pub(crate) const MAX_ORDER_DEATH_CHANCE: f64 = 1.0;
 /// Step of the damage distribution in hull points. Damage is rounded up to it.
@@ -253,7 +264,9 @@ impl Arms {
     /// In how many seconds the first of these `players` around a ship at `here` could have one at `place` in reach at the
     /// soonest, 0 when one has. A player without a position counts as being as near to it as they can be.
     pub(crate) fn first_comes_in_s(&self, players: &[NearbyShipSummary], here: Vec3, place: Vec3) -> f64 {
-        seen_from(players, here, place).iter().map(|player| self.comes_in_s(player)).fold(f64::INFINITY, f64::min)
+        let active: Vec<NearbyShipSummary> =
+            players.iter().filter(|player| !player.is_shielded_non_aggressor()).cloned().collect();
+        seen_from(&active, here, place).iter().map(|player| self.comes_in_s(player)).fold(f64::INFINITY, f64::min)
     }
 
     /// The weapons of `player`.
@@ -368,9 +381,11 @@ impl Shot<'_> {
     }
 }
 
-/// The weapons of each player, nearest first.
+/// The weapons of each player who can engage (excluding non-attacking ships with a freshly raised
+/// Displacement Shield), nearest first.
 fn weapons<'a>(players: &'a [NearbyShipSummary], arms: &'a Arms) -> Vec<Vec<Shot<'a>>> {
-    let mut nearest_first: Vec<&NearbyShipSummary> = players.iter().collect();
+    let mut nearest_first: Vec<&NearbyShipSummary> =
+        players.iter().filter(|player| !player.is_shielded_non_aggressor()).collect();
     nearest_first.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     nearest_first.into_iter().map(|player| arms.shots(player)).collect()
 }
@@ -986,5 +1001,78 @@ mod tests {
         assert_eq!(legacy_shots.len(), 1);
         assert_eq!(legacy_shots[0].likeliest(), 1.0);
         assert_eq!(arms.comes_in_s(&NearbyShipSummary { distance_m: 17_000.0, ..legacy }), 1.0);
+    }
+
+    #[test]
+    fn raised_shield_non_aggressor_is_excluded_and_in_fight_only_leaves_probable_losses() {
+        use crate::duel::DuelPolicy;
+        use crate::shields::{ShieldState, TargetShieldReading};
+
+        let arms: Arms = serde_json::from_str(ARMS).unwrap();
+        let raised = TargetShieldReading {
+            state: ShieldState::Raised,
+            read_ms: Some(1_000),
+            age_s: Some(1.0),
+            power_until_ms: None,
+            power_left_s: None,
+        };
+        let lowered = TargetShieldReading { state: ShieldState::Lowered, ..raised.clone() };
+
+        // 1. A non-attacking player with a fresh raised shield cannot fire or chase before a cast.
+        let mut quad = ships(&[("Quad", 10.0)]).remove(0);
+        quad.target_shield = Some(raised.clone());
+        let exp_shielded = Exposure::new(std::slice::from_ref(&quad), &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS));
+        assert!(exp_shielded.attackers.is_empty() && !exp_shielded.must_leave(), "{exp_shielded:?}");
+        assert_eq!(arms.first_comes_in_s(std::slice::from_ref(&quad), [0.0; 3], [0.0; 3]), f64::INFINITY);
+
+        // Once the same ship locks/attacks us, or lowers its shield, it counts immediately.
+        let mut quad_locking = quad.clone();
+        quad_locking.targeting_me = true;
+        assert!(Exposure::new(&[quad_locking], &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS)).must_leave());
+        let mut quad_lowered = quad.clone();
+        quad_lowered.target_shield = Some(lowered.clone());
+        assert!(Exposure::new(&[quad_lowered], &arms, 2_100.0, leap_out_mps(TWIN_BOOSTERS)).must_leave());
+
+        // 2. Stronger::among respects PROBABLE_LOSS (0.50) during an active fight and skips raised shields.
+        let policy: DuelPolicy = serde_json::from_str(
+            r#"{
+                "schema": "ghost.duel_policy.v1",
+                "valid_until_utc": "2099-01-01T00:00:00Z",
+                "us_hull_hp": 5000.0,
+                "ships": {
+                    "Moderate": {"pilot": "Moderate", "loss_as_flown": 0.35},
+                    "Dangerous": {"pilot": "Dangerous", "loss_as_flown": 0.65}
+                }
+            }"#,
+        )
+        .unwrap();
+        let moderate = NearbyShipSummary {
+            ball_id: "b-mod".into(),
+            name: "Moderate".into(),
+            ship_name: "Moderate".into(),
+            distance_m: 35_000.0,
+            ..Default::default()
+        };
+        let dangerous = NearbyShipSummary {
+            ball_id: "b-dan".into(),
+            name: "Dangerous".into(),
+            ship_name: "Dangerous".into(),
+            distance_m: 40_000.0,
+            ..Default::default()
+        };
+        let mut dangerous_shielded = dangerous.clone();
+        dangerous_shielded.target_shield = Some(raised);
+
+        let peace = SafetyLimits { duel_policy: Some(Arc::new(policy.clone())), ..SafetyLimits::default() };
+        let fight = SafetyLimits { in_fight: true, ..peace.clone() };
+
+        // Outside a fight: 35% loss > 10% leave_on_sight_above -> leaves.
+        assert_eq!(Stronger::among(std::slice::from_ref(&moderate), &peace).len(), 1);
+        // Inside a fight: 35% loss <= 50% -> stays in the fight!
+        assert!(Stronger::among(std::slice::from_ref(&moderate), &fight).is_empty());
+        // Inside a fight: 65% loss > 50% ("would probably beat us") -> leaves!
+        assert_eq!(Stronger::among(std::slice::from_ref(&dangerous), &fight).len(), 1);
+        // Even a 65% stronger ship with a fresh raised shield (and not attacking) does not force retreat.
+        assert!(Stronger::among(&[dangerous_shielded], &fight).is_empty());
     }
 }
