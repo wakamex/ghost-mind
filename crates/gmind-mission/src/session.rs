@@ -121,27 +121,73 @@ const CALLED_OFF: &str = "called off";
 const SAME_FLIGHT_M: f64 = 5.0;
 /// How often the loop looks for a repair unit that was left on. One that is told to stop still ends its run of up to 13 s.
 const STOP_REPAIR_TICKS: u64 = 16;
-/// Returns `true` when `error` is a transient refusal from a game session still finishing login
-/// (such as `WalletAddressMissing` right after reconnect/restart), so the goal waits with backoff
-/// without consuming its retry attempts.
+/// Initial backoff pause when the game refuses a goal with `WalletAddressMissing` after login.
+const SESSION_LOADING_MIN_PAUSE: Duration = Duration::from_secs(5);
+/// Maximum backoff pause while waiting for the session wallet to finish loading.
+const SESSION_LOADING_MAX_PAUSE: Duration = Duration::from_secs(30);
+/// Maximum time after the first `WalletAddressMissing` refusal before it counts as an ordinary failure.
+const SESSION_LOADING_GRACE: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy)]
+struct SessionLoadingWait {
+    first_seen: Instant,
+    retry_after: Instant,
+    next_pause: Duration,
+}
+
+impl SessionLoadingWait {
+    fn note(map: &mut HashMap<String, Self>, goal_id: &str, now: Instant) -> Option<Duration> {
+        let entry = map.entry(goal_id.to_owned()).or_insert(Self {
+            first_seen: now,
+            retry_after: now,
+            next_pause: SESSION_LOADING_MIN_PAUSE,
+        });
+        if now.saturating_duration_since(entry.first_seen) >= SESSION_LOADING_GRACE {
+            map.remove(goal_id);
+            return None;
+        }
+        let pause = entry.next_pause;
+        entry.retry_after = now + pause;
+        entry.next_pause = (pause * 2).min(SESSION_LOADING_MAX_PAUSE);
+        Some(pause)
+    }
+
+    fn remaining(map: &HashMap<String, Self>, goal_id: &str, now: Instant) -> Option<Duration> {
+        let wait = map.get(goal_id)?;
+        (now < wait.retry_after).then(|| wait.retry_after.saturating_duration_since(now))
+    }
+}
+
+/// Returns `true` when `error` is a transient `WalletAddressMissing` or `"still loading"` refusal
+/// from a game session still finishing login or system transition.
 fn is_session_loading_refusal(error: &str) -> bool {
-    let low = error.to_ascii_lowercase();
-    low.contains("walletaddressmissing")
-        || low.contains("session not ready")
-        || low.contains("character not loaded")
-        || low.contains("still loading")
+    error.contains("WalletAddressMissing") || error.to_ascii_lowercase().contains("still loading")
 }
 
 #[cfg(test)]
 mod session_loading_tests {
-    use super::is_session_loading_refusal;
+    use super::*;
 
-    #[test]
-    fn wallet_address_missing_is_treated_as_transient_session_loading() {
+    #[tokio::test(start_paused = true)]
+    async fn wallet_address_missing_pauses_5s_to_30s_recovers_and_expires_after_5m() {
         assert!(is_session_loading_refusal(
             "game_error (-32000): The game refused it (WalletAddressMissing); the same call fails again until the situation changes"
         ));
         assert!(!is_session_loading_refusal("game_error (-32000): invalid_params"));
+
+        let mut waits = HashMap::new();
+        let t0 = Instant::now();
+        // Attempt 1: 5s pause; held before 5s, ready at 5s.
+        assert_eq!(SessionLoadingWait::note(&mut waits, "hunt", t0), Some(Duration::from_secs(5)));
+        assert!(SessionLoadingWait::remaining(&waits, "hunt", t0 + Duration::from_secs(4)).is_some());
+        assert!(SessionLoadingWait::remaining(&waits, "hunt", t0 + Duration::from_secs(5)).is_none());
+        // Attempt 2..4: grows 10s -> 20s -> 30s cap.
+        assert_eq!(SessionLoadingWait::note(&mut waits, "hunt", t0 + Duration::from_secs(5)), Some(Duration::from_secs(10)));
+        assert_eq!(SessionLoadingWait::note(&mut waits, "hunt", t0 + Duration::from_secs(15)), Some(Duration::from_secs(20)));
+        assert_eq!(SessionLoadingWait::note(&mut waits, "hunt", t0 + Duration::from_secs(35)), Some(Duration::from_secs(30)));
+        // After 5 minutes of grace, returns None so fail_goal treats it as an ordinary failure.
+        assert_eq!(SessionLoadingWait::note(&mut waits, "hunt", t0 + Duration::from_secs(300)), None);
+        assert!(SessionLoadingWait::remaining(&waits, "hunt", t0 + Duration::from_secs(300)).is_none());
     }
 }
 
@@ -574,6 +620,8 @@ struct Aboard {
     machines_tick: u64,
     /// Which of the daemon's own orders the game has refused.
     refusals: Refusals,
+    /// Per-goal backoff while waiting for `WalletAddressMissing` to clear after login.
+    session_loading_waits: HashMap<String, SessionLoadingWait>,
     /// Cached mission craft recipes so stock fuel printing preserves their inputs.
     recipes: RecipeCache,
     fuel: FuelWatch,
@@ -3674,6 +3722,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (mut done, mut failed) = (Vec::new(), None);
         let mut is_first = true;
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
+            if let Some(rem) = SessionLoadingWait::remaining(&self.ship.session_loading_waits, &goal.id, Instant::now()) {
+                tick.held.push(format!(
+                    "{}: waiting {:.0}s for session wallet to load",
+                    goal.id,
+                    rem.as_secs_f64().ceil()
+                ));
+                is_first = false;
+                continue;
+            }
             if let Some((held_id, why)) = &tick.fuel_hold_goal
                 && held_id == &goal.id
             {
@@ -4147,11 +4204,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if is_gone || is_feral_yield || [stop_requested, swap_requested, park_requested].iter().any(|to| self.is_asked(*to).is_some()) {
             return;
         }
-        if is_session_loading_refusal(error) {
-            self.ship.refusals.note(goal_id);
+        if is_session_loading_refusal(error)
+            && let Some(pause) = SessionLoadingWait::note(&mut self.ship.session_loading_waits, goal_id, Instant::now())
+        {
             self.options.log_decision(
                 "goal_waits_for_session",
-                json!({"goal_id": goal_id, "error": error}),
+                json!({"goal_id": goal_id, "pause_s": pause.as_secs(), "error": error}),
             );
             return;
         }
