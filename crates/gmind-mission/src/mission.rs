@@ -1651,6 +1651,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 hunt_players,
                 min_hours,
                 hunt: None,
+                lookouts: None,
                 opportunistic,
                 max_death_chance,
                 spar: None,
@@ -2462,6 +2463,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             hunt_players,
             min_hours,
             hunt,
+            lookouts,
             opportunistic,
             max_death_chance,
             spar,
@@ -2477,6 +2479,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if hunt.is_some() {
                 bail!("cannot format a kite_drill hunt roster into portable plain text");
+            }
+            if lookouts.is_some() {
+                bail!("cannot format kite_drill lookouts into portable plain text");
             }
             if spar.is_some() {
                 bail!("cannot format a kite_drill spar into portable plain text");
@@ -3153,15 +3158,19 @@ pub(crate) fn describe_step(step: &Step) -> String {
         Step::KiteDrill { pilot: Some(id), .. } => {
             format!("Attack player pilot {id} with kite_drill (attack_player)")
         }
-        Step::KiteDrill { hunt_players: Some(true), min_hours, .. } => {
+        Step::KiteDrill { hunt_players: Some(true), min_hours, lookouts, .. } => {
             let min_h = min_hours.unwrap_or(0.0);
             let hours_clause = if min_h > 0.0 {
                 format!(">= {min_h:.0} h played, ")
             } else {
                 String::new()
             };
+            let spots = match lookouts {
+                Some(spots) => format!(" across {} lookout(s)", spots.len()),
+                None => String::new(),
+            };
             format!(
-                "Pick and attack one qualifying flying solo player ship ({hours_clause}not on never_attack) with kite_drill (attack_player)"
+                "Hunt qualifying player ships{spots} ({hours_clause}skip never_attack, pick fairest duel odds, attack, loot, continue) with kite_drill (attack_player)"
             )
         }
         Step::Call { command, .. } => format!("RAW CALL \"{command}\" (untyped)"),

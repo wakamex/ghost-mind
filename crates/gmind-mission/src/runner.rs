@@ -1012,6 +1012,7 @@ async fn execute_step_inner(
             hunt_players,
             min_hours,
             hunt,
+            lookouts,
             opportunistic,
             max_death_chance,
             spar,
@@ -1032,6 +1033,17 @@ async fn execute_step_inner(
                 if !types.is_empty() || !kills_wanted.is_empty() || frail_only.is_some() {
                     bail!("kite_drill with hunt_players cannot also set types, kills_wanted, or frail_only");
                 }
+                if let Some(spots) = lookouts {
+                    anyhow::ensure!(!spots.is_empty(), "kite_drill lookouts must not be empty when set");
+                    for (i, spot) in spots.iter().enumerate() {
+                        anyhow::ensure!(
+                            spot.point.iter().all(|c| c.is_finite()),
+                            "kite_drill lookouts[{i}].point must have finite coordinates"
+                        );
+                    }
+                }
+            } else if lookouts.is_some() {
+                bail!("kite_drill lookouts requires hunt_players: true");
             }
             if *opportunistic == Some(true)
                 && (pilot.is_none()
@@ -1089,7 +1101,11 @@ async fn execute_step_inner(
                 max_shots: max_shots.unwrap_or(5) as usize,
                 max_kills: *max_kills,
                 kills_wanted,
-                loot_kills: *loot_kills == Some(true),
+                loot_kills: loot_kills.unwrap_or(
+                    *hunt_players == Some(true)
+                        && (options.allowed_scopes.is_empty()
+                            || options.allowed_scopes.iter().any(|s| s == "cargo")),
+                ),
                 room_m3: room.unwrap_or(0.0),
                 min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                 max_range_m,
@@ -1116,6 +1132,7 @@ async fn execute_step_inner(
                 hunt_players: *hunt_players == Some(true),
                 min_hours: *min_hours,
                 hunt: hunt.as_deref(),
+                lookouts: lookouts.as_deref(),
                 opportunistic: *opportunistic == Some(true),
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,

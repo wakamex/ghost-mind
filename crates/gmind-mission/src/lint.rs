@@ -773,6 +773,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 hunt_players,
                 min_hours,
                 hunt,
+                lookouts,
                 opportunistic,
                 max_death_chance,
                 spar,
@@ -839,11 +840,38 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                             }
                         }
                     }
+                    if let Some(spots) = lookouts {
+                        if spots.is_empty() {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                step: Some(idx),
+                                code: "kite_drill_hunt".into(),
+                                message: "kite_drill lookouts must not be empty when set".into(),
+                            });
+                        }
+                        for (i, spot) in spots.iter().enumerate() {
+                            if !spot.point.iter().all(|c| c.is_finite()) {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    step: Some(idx),
+                                    code: "kite_drill_hunt".into(),
+                                    message: format!("kite_drill lookouts[{i}].point must have finite coordinates"),
+                                });
+                            }
+                        }
+                    }
                     diagnostics.push(Diagnostic {
                         severity: Severity::Warning,
                         step: Some(idx),
                         code: "elevated_action".into(),
                         message: "kite_drill with hunt_players uses elevated action attack_player".into(),
+                    });
+                } else if lookouts.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "kite_drill_hunt".into(),
+                        message: "kite_drill lookouts requires hunt_players: true".into(),
                     });
                 }
                 if *opportunistic == Some(true)

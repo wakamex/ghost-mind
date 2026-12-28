@@ -1163,6 +1163,7 @@ impl Round {
             hunt_players: false,
             min_hours: None,
             hunt: None,
+            lookouts: None,
             opportunistic: false,
             spar: None,
         };

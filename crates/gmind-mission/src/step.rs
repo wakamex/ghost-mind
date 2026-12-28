@@ -742,16 +742,16 @@ pub enum Step {
         /// The character number (`pilot_id` in `list_ships`) of one player to attack instead of NPC ships. Looked up by
         /// this number at every look and again right before every order to fire, never by a name; shoots at nobody else.
         /// Cannot stand beside `spar`, `types`, `kills_wanted`, or `frail_only`. Counts as the `attack_player` action in
-        /// `allow.actions`. Armed drills require `never_attack` in `overlay.toml`, refuse anyone on it, friends and tribe
-        /// members, and require a duel policy whose `openings` pass the policy `gate` against that ship from the present
-        /// distance, by which the drill flies unless it has `moves` of its own. Unarmed ones take nobody but a friend or
-        /// a member of the ship's tribe.
+        /// `allow.actions`. On armed ordered attacks, `never_attack`, friends/tribe, and the duel policy advise via
+        /// warnings without blocking the order (flying by the advised opening unless `moves` overrides it, or default
+        /// attack moves when no policy matches). Unarmed ones take nobody but a friend or a member of the ship's tribe.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pilot: Option<u64>,
-        /// Autonomously pick and attack one qualifying player ship in view by the standing hunt
-        /// rule: optional `min_hours` played (default 0 = off), not on `never_attack`, not a friend
-        /// or tribe member, not in `overlay.avoid_systems`, alone, really flying (moving in 3D),
-        /// and passing the duel policy gate when a policy is loaded. Counts as `attack_player`.
+        /// Autonomously hunt qualifying player ships: look via `list_ships` and directional scan
+        /// (optionally patrolling `lookouts`), skip `never_attack`, friends/tribe, raised shields,
+        /// and pilots below `min_hours`, pick the fairest target by duel odds, attack, loot kills
+        /// when cargo scope permits (unless `loot_kills: false`), and continue to the next look.
+        /// Counts as `attack_player`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hunt_players: Option<bool>,
         /// Optional minimum hours played required for `hunt_players` (default 0 = off; unknown
@@ -763,6 +763,11 @@ pub enum Step {
         /// local setup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hunt: Option<Box<HuntRoster>>,
+        /// Optional sequence of patrol lookouts to cast between during a `hunt_players` step.
+        /// At each lookout the ship looks (`list_ships` + scanner), engages qualifying targets by
+        /// fairest duel odds, loots kills, and moves on to the next look/lookout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lookouts: Option<Vec<WreckLookout>>,
         /// When set alongside `pilot` on an armed drill, if `pilot` is not in `list_ships`, runs a
         /// one-shot qualifying-target check in view (unshielded, solo, moving, not on
         /// `never_attack`, verified `duel_policy` good odds) and switches to that target instead of
@@ -1688,8 +1693,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, hunt?, opportunistic?, max_death_chance?, spar?",
-        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an attack on one player named by character number or picked by the standing hunt rule, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
+        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, hunt?, lookouts?, opportunistic?, max_death_chance?, spar?",
+        summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an ordered attack on one player (where odds and lists advise), a dynamic hunt loop across grid or lookouts picking the fairest target by duel odds and looting kills, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {
         kind: "weave",

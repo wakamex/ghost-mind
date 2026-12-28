@@ -3373,6 +3373,7 @@ fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_
         hunt_players: false,
         min_hours: None,
         hunt: None,
+        lookouts: None,
         opportunistic: false,
         spar: None,
     }
@@ -4442,4 +4443,120 @@ async fn opportunistic_pilot_drill_switches_only_to_verified_good_odds_unshielde
     let out4 = g4.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts4).await).await;
     let err4 = format!("{:#}", out4.unwrap_err());
     assert!(g4.gun.as_ref().unwrap().shots.is_empty() && err4.contains("kite_drill with pilot refused") && err4.contains("never_attack"), "{err4}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dynamic_hunt_picks_fairest_duel_odds_skips_protected_and_continues_to_next_look() {
+    let until_s = (now_ms() / 1_000).saturating_add(3_600);
+    let duel_policy = Arc::new(
+        crate::duel::DuelPolicy::from_json_str(
+            &json!({
+                "schema": "ghost.duel_policy.v1",
+                "valid_until_utc": format!("unix:{until_s}"),
+                "gate": {"min_p10_win": 0.50, "max_p90_lose": 0.25},
+                "strategies": {
+                    "safe_kite": ["otherwise: keep 14 km"],
+                    "risky_kite": ["otherwise: keep 14 km"]
+                },
+                "openings": {
+                    "ToughPilot": {
+                        "pilot": "ToughPilot",
+                        "opens": [{"max_range_m": 45_000.0, "ways": [
+                            {"way": "risky_kite", "kills": [0.65], "dies": [0.18], "retreat_hp_frac": 0.40}
+                        ]}]
+                    },
+                    "FairPilot": {
+                        "pilot": "FairPilot",
+                        "opens": [{"max_range_m": 45_000.0, "ways": [
+                            {"way": "safe_kite", "kills": [0.95], "dies": [0.02], "retreat_hp_frac": 0.40}
+                        ]}]
+                    },
+                    "BadOddsPilot": {
+                        "pilot": "BadOddsPilot",
+                        "opens": [{"max_range_m": 45_000.0, "ways": [
+                            {"way": "risky_kite", "kills": [0.20], "dies": [0.70], "retreat_hp_frac": 0.40}
+                        ]}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+
+    let flying_at = |id: &'static str, pilot: &'static str, pid: u64, offset: Vec3| {
+        let mut npc = Npc::player(id, pilot, pid, add(SHIP, offset));
+        npc.velocity = [0.0, 0.0, 40.0];
+        npc.hull = 200.0;
+        npc
+    };
+
+    // 1. Multiple strangers in view: 1 on sibling never-attack.json, 1 baby (< 20h), 1 tougher odds
+    //    (18% loss), and 1 fairest odds (2% loss, farther away than ToughPilot).
+    //    Hunt must skip protected and baby, pick FairPilot first despite being farther, kill it,
+    //    and go on to the next look to engage ToughPilot.
+    let mut overlay = LocalOverlay {
+        sibling_never_attack: vec![42010],
+        ..LocalOverlay::default()
+    };
+    overlay.pilot_hours.insert("42011".into(), 5.0);
+    overlay.pilot_hours.insert("42012".into(), 50.0);
+    overlay.pilot_hours.insert("42013".into(), 50.0);
+    let mut opts = RunOptions::by(overlay);
+    opts.limits.duel_policy = Some(duel_policy.clone());
+    opts.limits.self_character_id = Some(OUR_PILOT);
+
+    let hunt_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "hunt_players": true,
+        "min_hours": 20.0,
+        "watch_s": 5.0,
+        "max_shots": 4,
+        "max_kills": 2,
+        "loot_kills": false
+    }))
+    .unwrap();
+
+    let mut game = range(&[]);
+    game.npcs = vec![
+        flying_at("p-protected", "FairPilot", 42010, [-12_000.0, 0.0, 0.0]),
+        flying_at("p-baby", "FairPilot", 42011, [0.0, -12_500.0, 0.0]),
+        flying_at("p-tough", "ToughPilot", 42012, [13_000.0, 0.0, 0.0]),
+        flying_at("p-fair", "FairPilot", 42013, [0.0, 18_000.0, 0.0]),
+    ];
+    let out = game
+        .share(async |mut link| execute_step(&mut link, &hunt_step, 0.0, &opts).await)
+        .await
+        .unwrap();
+    let engagements = out["engagements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected multiple engagements, got: {out}"));
+    assert_eq!(engagements.len(), 2, "expected hunt to kill fairest then continue to second target: {out}");
+    assert_eq!(engagements[0]["pilot"], json!(42013), "fairest odds target (2% loss) must be picked first: {out}");
+    assert_eq!(engagements[1]["pilot"], json!(42012), "second look must engage remaining qualifying target: {out}");
+    assert_eq!(out["kills"], json!(2), "{out}");
+
+    // 2. Ordered attack (explicit pilot) on never_attack + bad duel odds advises without blocking.
+    let mut ordered_overlay = LocalOverlay {
+        never_attack: Some(vec![42014]),
+        ..LocalOverlay::default()
+    };
+    ordered_overlay.pilot_hours.insert("42014".into(), 1.0);
+    let mut ordered_opts = RunOptions::by(ordered_overlay);
+    ordered_opts.limits.duel_policy = Some(duel_policy);
+    ordered_opts.limits.self_character_id = Some(OUR_PILOT);
+    let ordered_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "pilot": 42014,
+        "watch_s": 5.0,
+        "max_shots": 1
+    }))
+    .unwrap();
+    let mut game2 = range(&[]);
+    game2.npcs = vec![flying_at("p-ordered", "BadOddsPilot", 42014, [0.0, 14_000.0, 0.0])];
+    let out2 = game2
+        .share(async |mut link| execute_step(&mut link, &ordered_step, 0.0, &ordered_opts).await)
+        .await
+        .unwrap();
+    assert_eq!(out2["shots_fired"], json!(1), "ordered attack must not be blocked by never_attack or duel odds: {out2}");
 }
