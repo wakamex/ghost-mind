@@ -2359,7 +2359,7 @@ mod tests {
             ];
             let opts = RunOptions { atlas: Some(atlas.clone()), ..RunOptions::default() };
             let m = crate::mission::parse_mission_doc_str(&raw).unwrap();
-            let sm = crate::stack::StackedMission { id: tag.into(), priority: 1, source: None, mission: m };
+            let sm = crate::stack::StackedMission { assignment_id: None, id: tag.into(), priority: 1, source: None, mission: m };
             let report = crate::runner::run_missions(&mut game, &[sm], None, &opts).await.unwrap();
             assert!(report.failed.is_empty(), "{tag}: {:?}", report.failed);
             assert_eq!(game.looted, vec!["good-w"], "{tag}: must skip avoided field and loot good field");

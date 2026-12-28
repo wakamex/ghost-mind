@@ -1330,6 +1330,9 @@ impl TravelLeg {
             // A Leap leg ends by itself, after up to 5 minutes.
             let mut is_woken = false;
             if self.leap.is_some() {
+                let _moving = ctx.options.log.as_ref().map(|log| crate::telemetry::Interval::new(
+                    log, crate::telemetry::Wait::NavigationProgress, json!({"until":"leap_end","timeout_ms":wait.min(ctx.look_due()).as_millis()})
+                ));
                 let event = client.wait_event(&[], wait.min(ctx.look_due())).await;
                 is_woken = event.is_ok_and(|event| event.is_some());
             } else if !patience.wait(client, &["came_to_rest", "collision"], wait).await {

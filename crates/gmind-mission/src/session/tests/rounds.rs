@@ -1541,6 +1541,7 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
             &crate::stack::StackFile {
                 format: 1,
                 missions: vec![crate::stack::StackFileEntry {
+                    assignment_id: None,
                     id: "survey-1".into(),
                     priority: 2,
                     path: survey_path.display().to_string(),

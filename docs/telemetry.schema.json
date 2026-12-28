@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ghost Mind watch record with operational telemetry v2",
+  "type": "object",
+  "required": [
+    "v", "schema_version", "kind", "name", "src", "seq", "ts_ms", "ts_us",
+    "producer_id", "boot_id", "stream_id", "session_id", "asset_id"
+  ],
+  "properties": {
+    "v": { "const": 1 },
+    "schema_version": { "const": 2 },
+    "kind": { "type": "string" },
+    "name": { "type": "string" },
+    "src": { "type": "string" },
+    "seq": { "type": "integer", "minimum": 1 },
+    "ts_ms": { "$ref": "#/$defs/count" },
+    "ts_us": { "$ref": "#/$defs/count" },
+    "game_time": { "type": "number" },
+    "producer_id": { "$ref": "#/$defs/id" },
+    "boot_id": { "$ref": "#/$defs/id" },
+    "stream_id": { "$ref": "#/$defs/id" },
+    "session_id": { "$ref": "#/$defs/id" },
+    "asset_id": { "type": ["string", "null"], "pattern": "^[0-9]+$" },
+    "mission": { "type": "string" },
+    "mission_execution_id": { "$ref": "#/$defs/id" },
+    "assignment_id": { "type": "string" },
+    "step_id": { "$ref": "#/$defs/id" },
+    "step_index": { "$ref": "#/$defs/count" },
+    "action_id": { "$ref": "#/$defs/id" },
+    "resource_slot": { "type": "object", "required": ["slot"] }
+  },
+  "dependentRequired": {
+    "step_id": ["step_index", "mission_execution_id"],
+    "mission_execution_id": ["mission", "assignment_id"]
+  },
+  "if": { "properties": { "kind": { "const": "operation" } } },
+  "then": {
+    "required": ["payload"],
+    "properties": { "payload": { "type": "object" } },
+    "allOf": [
+      {
+        "if": { "properties": { "name": { "pattern": "^mission_" } } },
+        "then": { "required": ["mission_execution_id"] }
+      },
+      {
+        "if": { "properties": { "name": { "pattern": "^step_" } } },
+        "then": { "required": ["step_id"] }
+      },
+      {
+        "if": { "properties": { "name": { "enum": ["action_started", "action_succeeded", "action_failed", "action_cancelled"] } } },
+        "then": { "required": ["action_id", "resource_slot"] }
+      },
+      {
+        "if": { "properties": { "name": { "enum": ["wait_entered", "wait_exited"] } } },
+        "then": { "properties": { "payload": { "required": ["reason"], "properties": { "reason": { "type": "string" } } } } }
+      },
+      {
+        "if": { "properties": { "name": { "const": "heartbeat" } } },
+        "then": { "properties": { "payload": { "$ref": "#/$defs/heartbeat" } } }
+      }
+    ]
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 1 },
+    "count": { "type": "integer", "minimum": 0 },
+    "heartbeat": {
+      "type": "object",
+      "required": [
+        "version", "pid", "connected", "controller_status", "controller_age_ms", "lease",
+        "last_observation_us", "last_action_us", "writer_last_success_ms", "writer_status",
+        "queue_depth", "dropped", "critical_dropped", "write_errors", "skipped_looks", "in_flight", "state"
+      ],
+      "properties": {
+        "connected": { "type": "boolean" },
+        "controller_status": { "type": "string" },
+        "writer_status": { "type": "string" },
+        "queue_depth": { "$ref": "#/$defs/count" },
+        "dropped": { "$ref": "#/$defs/count" },
+        "critical_dropped": { "$ref": "#/$defs/count" },
+        "write_errors": { "$ref": "#/$defs/count" },
+        "skipped_looks": { "$ref": "#/$defs/count" },
+        "in_flight": { "type": "array" },
+        "state": {
+          "type": "object",
+          "required": ["mode", "missions", "active_slots", "waiting_reason"],
+          "properties": {
+            "missions": { "type": "array", "items": { "required": ["mission_execution_id", "assignment_id"] } },
+            "active_slots": { "type": "array", "items": { "required": ["slot"] } }
+          }
+        }
+      }
+    }
+  }
+}

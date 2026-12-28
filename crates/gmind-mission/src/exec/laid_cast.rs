@@ -132,7 +132,6 @@ pub(crate) async fn execute_laid_cast(
     let landed = parse_cast_status(&status).context("malformed get_cast_status reply")?;
     let failure = landing_failure(client, &landed).await;
     emit_cast_completed_decision(
-        client,
         &goal.label,
         from.position,
         Some(from.solar_system_id),
@@ -140,8 +139,7 @@ pub(crate) async fn execute_laid_cast(
         to_system,
         landed.arrival_outcome.as_deref().unwrap_or("arrived"),
         options,
-    )
-    .await;
+    );
     if let Some(reason) = failure {
         bail!("cast landing failed for {}: {reason}", goal.label);
     }

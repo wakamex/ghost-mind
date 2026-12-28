@@ -112,6 +112,10 @@ impl EventSignals {
     /// Classifies a subscribed Ghost Protocol event JSON frame, updating lock-free threat/wakeup
     /// signals and forwarding the event verbatim to `LogSink` when present.
     pub fn ingest(&self, message: &Value, sink: Option<&LogSink>) {
+        self.ingest_at(crate::telemetry::now_us(), message, sink);
+    }
+
+    fn ingest_at(&self, observed_us: u64, message: &Value, sink: Option<&LogSink>) {
         let body = if message.get("params").is_some_and(Value::is_object) {
             &message["params"]
         } else {
@@ -130,30 +134,6 @@ impl EventSignals {
         let at_ms = game_time.map_or_else(now_ms, |s| (s * 1_000.0) as u64);
 
         self.events_received.fetch_add(1, Ordering::Relaxed);
-        if let Some(s) = sink {
-            s.write_event(event_name, payload.clone(), game_time);
-            if let Some(skills_ev) = classify_skills_pipe_event(event_name, &payload) {
-                s.write("decision", "skills_event", skills_ev);
-            }
-            if event_name == "game_message"
-                && let Some(combat_ev) = parse_combat_game_message(&payload)
-            {
-                s.write("decision", "combat_event", combat_ev);
-            }
-            if event_name == "scan_finished" {
-                s.write(
-                    "decision",
-                    "scan_event",
-                    json!({
-                        "source": "pipe1",
-                        "outcome": payload["outcome"],
-                        "reason": payload["reason"],
-                        "signatures": payload["signatures"],
-                    }),
-                );
-            }
-        }
-
         let mut urgent_wake = false;
         let mut combat = false;
         match event_name {
@@ -258,6 +238,29 @@ impl EventSignals {
         if urgent_wake || combat {
             self.wake.notify_one();
         }
+        if let Some(s) = sink {
+            s.event_at(observed_us, event_name, payload.clone(), game_time);
+            if let Some(skills_ev) = classify_skills_pipe_event(event_name, &payload) {
+                s.write("decision", "skills_event", skills_ev);
+            }
+            if event_name == "game_message"
+                && let Some(combat_ev) = parse_combat_game_message(&payload)
+            {
+                s.write("decision", "combat_event", combat_ev);
+            }
+            if event_name == "scan_finished" {
+                s.write(
+                    "decision",
+                    "scan_event",
+                    json!({
+                        "source": "pipe1",
+                        "outcome": payload["outcome"],
+                        "reason": payload["reason"],
+                        "signatures": payload["signatures"],
+                    }),
+                );
+            }
+        }
     }
 
     /// Wakes the owner loop immediately when a Pipe 1 event arrives, or returns after `timeout`.
@@ -345,6 +348,19 @@ impl EventSignals {
             *guard = None;
         }
         false
+    }
+
+    /// Receives game frames with the time of observation on the event connection.
+    pub async fn subscribe(self: &Arc<Self>, client: gmind_client::Client, sink: Option<LogSink>)
+        -> anyhow::Result<(Vec<String>, tokio::task::JoinHandle<()>)> {
+        let (names, mut messages) = client.map_events(None, |frame| (crate::telemetry::now_us(), frame)).await?;
+        let signals = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            while let Some((at, message)) = messages.recv().await {
+                signals.ingest_at(at, &message, sink.as_ref());
+            }
+        });
+        Ok((names, task))
     }
 
     /// Feeds the signals from the messages of a subscribed connection until it closes.

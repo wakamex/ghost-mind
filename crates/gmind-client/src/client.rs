@@ -106,6 +106,13 @@ impl Client {
         })
     }
 
+    /// Open a read-only companion asynchronously without borrowing the controller while connecting.
+    /// This client does not inherit writer control or a lease file.
+    pub fn observer(&self) -> impl Future<Output = Result<Self>> + use<> {
+        let (auth, endpoint) = (self.auth.clone(), self.endpoint.clone());
+        async move { Ok(Self { auth, ..Self::open(endpoint).await? }) }
+    }
+
     /// Sends a keepalive `ping` request.
     pub async fn ping(&mut self) -> Result<Value> {
         self.request("ping", json!({})).await
@@ -506,9 +513,18 @@ impl Client {
     ///
     /// One subscription occupies the connection, so open a separate `Client` for regular calls.
     pub async fn into_events(
-        mut self,
+        self,
         events: Option<Vec<String>>,
     ) -> Result<(Vec<String>, tokio::sync::mpsc::Receiver<Value>)> {
+        self.map_events(events, std::convert::identity).await
+    }
+
+    /// Stamp each notification immediately after decoding, before the subscriber queue can delay it.
+    pub async fn map_events<T: Send + 'static>(
+        mut self,
+        events: Option<Vec<String>>,
+        observe: impl Fn(Value) -> T + Send + 'static,
+    ) -> Result<(Vec<String>, tokio::sync::mpsc::Receiver<T>)> {
         let params = match events {
             Some(names) => json!({"events": names}),
             None => json!({}),
@@ -524,7 +540,7 @@ impl Client {
         let mut transport = self.transport.take().context(NO_CONNECTION)?;
         tokio::spawn(async move {
             while let Ok(message) = transport.read_json().await {
-                if message.get("id").is_none() && sender.send(message).await.is_err() {
+                if message.get("id").is_none() && sender.send(observe(message)).await.is_err() {
                     break;
                 }
             }

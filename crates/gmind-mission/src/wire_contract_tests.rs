@@ -695,6 +695,7 @@ async fn sunlit_goal_failed_seeks_shade_automatically_never_parks_sunlit() {
         &crate::stack::StackFile {
             format: 1,
             missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
                 id: "fail-sunlit".into(),
                 priority: 1,
                 path: bad_mission.to_string_lossy().into_owned(),

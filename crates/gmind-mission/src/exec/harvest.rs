@@ -66,11 +66,8 @@ pub fn another_cut_with_cap(
     }
 }
 
-async fn cargo_item_totals(client: &mut impl GhostClient) -> BTreeMap<String, (f64, f64, String)> {
+fn cargo_item_totals(cargo: &Value) -> BTreeMap<String, (f64, f64, String)> {
     let mut out: BTreeMap<String, (f64, f64, String)> = BTreeMap::new();
-    let Ok(cargo) = client.call("list_cargo", json!({})).await else {
-        return out;
-    };
     for item in cargo["items"].as_array().into_iter().flatten() {
         let Some(name) = item["type_name"].as_str() else {
             continue;
@@ -169,11 +166,7 @@ pub async fn require_lens(client: &mut impl GhostClient, laser_module_id: &Value
     Ok(())
 }
 
-async fn cargo_yield_worth(
-    client: &mut impl GhostClient,
-    yields: &BTreeMap<String, f64>,
-) -> Result<f64> {
-    let cargo = client.call("list_cargo", json!({})).await?;
+fn cargo_yield_worth(cargo: &Value, yields: &BTreeMap<String, f64>) -> f64 {
     let mut total = 0.0;
     for item in cargo["items"].as_array().into_iter().flatten() {
         if let Some(name) = item["type_name"].as_str() {
@@ -183,14 +176,13 @@ async fn cargo_yield_worth(
             }
         }
     }
-    Ok(total)
+    total
 }
 
 /// Whether a hold has room for one more unit of ore, which takes up 1 m3.
-async fn has_room(client: &mut impl GhostClient) -> Result<bool> {
-    let cargo = client.call("list_cargo", json!({})).await?;
+fn has_room(cargo: &Value) -> bool {
     let is_open = |hold: &Value| hold["dedicated"] != true && hold["free"].as_f64().is_none_or(|free| free >= 1.0);
-    Ok(cargo["containers"].as_array().is_none_or(|holds| holds.iter().any(is_open)))
+    cargo["containers"].as_array().is_none_or(|holds| holds.iter().any(is_open))
 }
 
 /// Where the ship last saw each rock from. The game lists only what the ship has a clear line to. Neither rocks
@@ -932,7 +924,7 @@ pub async fn execute_harvest(
 
     let started = Instant::now();
     let mut haul: Haul = ctx.options.progress.get();
-    let now = cargo_yield_worth(client, params.yields).await.unwrap_or(0.0);
+    let now = client.call("list_cargo", json!({})).await.map(|c| cargo_yield_worth(&c, params.yields)).unwrap_or(0.0);
     // Some of what was in the hold then can have been used since.
     let before = haul.before.map_or(now, |before| before.min(now));
     haul.before = Some(before);
@@ -965,7 +957,8 @@ pub async fn execute_harvest(
         {
             break;
         }
-        if !has_room(client).await? {
+        let before_cut = client.call("list_cargo", json!({})).await?;
+        if !has_room(&before_cut) {
             hold_full = Some("no hold has room for another unit of ore".to_owned());
             break;
         }
@@ -1159,7 +1152,7 @@ pub async fn execute_harvest(
             .unwrap_or(params.kind)
             .to_owned();
         let cargo_before_cut = if ctx.options.log.is_some() {
-            Some(cargo_item_totals(client).await)
+            Some(cargo_item_totals(&before_cut))
         } else {
             None
         };
@@ -1185,8 +1178,9 @@ pub async fn execute_harvest(
         let picked = pick_up(client, is_piece, &mut missed, ctx).await?;
         haul.pieces_taken += picked.pieces;
         hold_full = picked.hold_full;
-        if let (Some(sink), Some(before_map)) = (&ctx.options.log, cargo_before_cut) {
-            let after_map = cargo_item_totals(client).await;
+        let after_cut = client.call("list_cargo", json!({})).await.ok();
+        if let (Some(sink), Some(before_map), Some(cargo)) = (&ctx.options.log, cargo_before_cut, &after_cut) {
+            let after_map = cargo_item_totals(cargo);
             let mut ore_extracted: Vec<Value> = Vec::new();
             let mut ore_names: Vec<String> = Vec::new();
             let mut total_vol_m3 = 0.0;
@@ -1243,9 +1237,7 @@ pub async fn execute_harvest(
                 }),
             );
         }
-        let now_worth = cargo_yield_worth(client, params.yields)
-            .await
-            .unwrap_or(before);
+        let now_worth = after_cut.as_ref().map(|cargo| cargo_yield_worth(cargo, params.yields)).unwrap_or(before);
         gained = (now_worth - before).max(0.0);
         if is_debris(&target_obj) || picked.pieces == 0 {
             haul.spent.insert(ball_id);
@@ -1485,6 +1477,9 @@ pub async fn execute_extract(
                         .unwrap_or_default();
                     let cooled_s = beam["heat"]["release_in_s"].as_f64().unwrap_or(0.0);
                     let wait = Duration::try_from_secs_f64(cooled_s).unwrap_or(poll).max(SOON);
+                    let _cooling = ctx.options.log.as_ref().map(|log| crate::telemetry::Interval::new(
+                        log, crate::telemetry::Wait::ThermalRecovery, json!({"expected_duration_ms":wait.as_millis(),"until":"beam_ready"})
+                    ));
                     if ready.wait(client, &[], wait.min(poll)).await {
                         retries += 1;
                         crude = count_crude_matter(client).await.unwrap_or(crude);

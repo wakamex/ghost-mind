@@ -95,7 +95,7 @@ fn put_all_on_stack<M: AsRef<str>>(dir: &Path, missions: &[(&str, M)]) {
         let path = dir.join(format!("{id}.json"));
         std::fs::write(&path, declared(mission.as_ref())).unwrap();
         let (id, path) = (id.to_string(), path.display().to_string());
-        crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+        crate::stack::StackFileEntry { assignment_id: None, id, priority, path, params: BTreeMap::new() }
     };
     let stack = crate::stack::StackFile { format: 1, missions: (1..).zip(missions).map(entry).collect() };
     crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
@@ -177,6 +177,41 @@ async fn watch_session_from(
         let state = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
         (state, decisions(&log_path))
     })
+}
+
+fn operations(log_path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log_path).unwrap().lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|r| r["kind"] == "operation")
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn operational_wait_lifecycle_tracks_multiple_steps_and_new_execution_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut game, _) = game_at_rest();
+    let path = dir.path().join("watch.ndjson");
+    let wait = r#"[{"do":"wait","seconds":2},{"do":"wait","seconds":1}]"#;
+    for _ in 0..2 {
+        put_on_stack(dir.path(), wait);
+        watch_session(&mut game, dir.path(), 7, None).await.unwrap();
+        put_all_on_stack::<&str>(dir.path(), &[]);
+        watch_session(&mut game, dir.path(), 1, None).await.unwrap();
+    }
+    let rows = operations(&path);
+    let ids: Vec<_> = rows.iter().filter(|r| r["name"] == "mission_accepted").map(|r| &r["mission_execution_id"]).collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0],ids[1]);
+    for id in ids {
+        let events: Vec<_> = rows.iter().filter(|r| r["mission_execution_id"] == *id).collect();
+        let names: Vec<_> = events.iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["mission_accepted","mission_queued","mission_started",
+            "step_entered","step_waiting","wait_entered","wait_exited","step_completed",
+            "step_entered","step_waiting","wait_entered","wait_exited","step_completed","mission_completed"]);
+        assert_ne!(events[3]["step_id"],events[8]["step_id"]);
+        assert_eq!(events[4]["payload"]["expected_duration_ms"],2000);
+        assert_eq!(events[5]["payload"]["reason"],"planned_rest");
+    }
 }
 
 fn decisions(log_path: &Path) -> Vec<Value> {

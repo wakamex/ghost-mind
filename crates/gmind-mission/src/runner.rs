@@ -325,7 +325,7 @@ pub(crate) async fn run_mission(
     options: &RunOptions,
 ) -> Result<RunReport> {
     let mission = Mission::declaring(steps.to_vec());
-    let mission = StackedMission { id: "run".into(), priority: 1, source: None, mission };
+    let mission = StackedMission { assignment_id: None, id: "run".into(), priority: 1, source: None, mission };
     let report = run_missions(client, &[mission], None, options).await?;
     match report.failed.first() {
         Some(failed) => bail!("{}", failed.error),
@@ -413,6 +413,7 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
     let goal = mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &own)?;
     let has_fight_opts = mission.when_attacked.is_some() || mission.max_death_chance.is_some();
     Some(ActiveGoal {
+        assignment_id: mission.assignment_id.clone(),
         background: goal.background && !has_fight_opts,
         requires: mission.requires.clone(),
         allowed_scopes: mission.allowed_scopes.clone(),

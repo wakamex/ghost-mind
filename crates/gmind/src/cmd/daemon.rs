@@ -338,11 +338,12 @@ pub(crate) async fn cmd_daemon_shadow(
     let (inst1, event_client) = connect_authenticated(program, character, pid)
         .await
         .context("connecting shadow Pipe 1 (events)")?;
-    let (subscribed, messages) = event_client
-        .into_events(None)
+    sink.connected("shadow");
+    let (subscribed, event_task) = signals
+        .subscribe(event_client, Some(sink.clone()))
         .await
         .context("subscribing shadow Pipe 1 to game events")?;
-    let event_task = signals.listen(messages, Some(sink.clone()));
+
 
     // Pipe 2: dedicated read-only staggered 1 Hz poller (no writer lease).
     let (_inst2, poll_client) = connect_authenticated(program, character, pid)
@@ -505,8 +506,7 @@ pub(crate) async fn cmd_daemon_run(
     };
 
     let sink = log_path
-        .map(|p| LogSink::spawn(p, "gmind-daemon"))
-        .transpose()?;
+        .and_then(|p| LogSink::spawn(p, "gmind-daemon").ok());
     #[cfg(feature = "comms")]
     {
         let resolved_shields = ShieldFeed::resolve_path(
@@ -629,10 +629,9 @@ pub(crate) async fn cmd_daemon_run(
                     heartbeat,
                 );
                 let ended = session.await;
-                if let Some(sink) = &sink {
-                    sink.flush();
-                }
+                if ended.is_err() && let Some(sink) = &sink { sink.disconnected(); }
                 flown.close().await;
+                if ended.is_ok() && let Some(sink) = &sink { sink.flush(); }
                 ended
             }
             Err(err) => Err(err),

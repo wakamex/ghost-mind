@@ -598,7 +598,7 @@ async fn a_plan_refuses_more_than_a_run() {
         game.mock.set_default("list_modules", json!({"modules": modules}));
         let steps = json!([step]);
         let mission = Mission::declaring(parse_mission_str(&steps.to_string()).unwrap());
-        let mission = StackedMission { id: "print".into(), priority: 1, source: None, mission };
+        let mission = StackedMission { assignment_id: None, id: "print".into(), priority: 1, source: None, mission };
         let planned = Box::pin(build_plan(&mut game, &[mission], &RunOptions::default())).await.map(|_| ());
         let flown = run(&mut game, &steps, RunOptions::default()).await.map(|_| ());
         for (how, ended, refusal) in [("plan", planned, in_a_plan), ("run", flown, in_a_run)] {

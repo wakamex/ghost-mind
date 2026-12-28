@@ -14,6 +14,7 @@
 //! `gmind run` flies in the same loop ([`fly`]), so that an escape, a second try and each step are the same in both. It has
 //! none of the daemon's files and duties, and ends with its missions.
 
+use crate::telemetry::{Action, Look, Operations, Wait};
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, ESCAPE_POWER, EscapeMode, EscapeTick,
     GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
@@ -28,9 +29,9 @@ use crate::daemon::{
     AutoUpdateConfig, CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker, ContactTracker,
     DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonReport, DaemonStatus, EventSignals,
     LeaseHeartbeat, MIN_AUTO_UPDATE_INTERVAL_S, SWAP_RELAUNCH_EXIT_CODE, StagedAutoUpdate,
-    clear_control_file, dispatch_hooks, extract_system_security, is_incoming_combat_hit,
+    clear_control_file, dispatch_hooks, is_incoming_combat_hit,
     load_auto_update, now_ms, park_requested, passive_cast, spawn_detached_process, stop_requested,
-    summarize_scan_signatures, swap_request_full, swap_requested, write_daemon_status,
+    swap_request_full, swap_requested, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
@@ -252,6 +253,7 @@ pub(crate) async fn fly(
 
 /// The loop on one set of connections, and all that it keeps from tick to tick.
 struct Session<'a, G: GhostClient> {
+    operations: Operations,
     client: &'a mut G,
     /// The daemon's files, hooks and duties. Other flights have none.
     daemon: Option<&'a DaemonConfig>,
@@ -805,6 +807,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Until it starts again, a picture that somebody turns on is theirs.
         let has_stopped_drawing = options.instance_id.is_some() && state.stopped_drawing == options.instance_id;
         let mut session = Self {
+            operations: Operations::default(),
             client,
             daemon,
             tick_interval,
@@ -906,13 +909,26 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn run(&mut self) -> Result<DaemonReport> {
         let (under_way, signals, tick) = (Rc::clone(&self.under_way), Arc::clone(&self.signals), self.tick_interval);
         // Boxed, because the futures of a debug build overflow a small stack.
-        let ended = drive(Box::pin(self.go_on()), &under_way, &signals, tick).await;
+        let log = self.options.log.clone();
+        self.operations.sync(&mut self.state.goals, log.as_ref(), self.daemon.is_some());
+        let ended = {
+            let mut flight = Box::pin(self.go_on());
+            let owner = std::future::poll_fn(|cx| {
+                if let Some(log) = &log { log.pulse(); }
+                flight.as_mut().poll(cx)
+            });
+            drive(owner, &under_way, &signals, tick).await
+        };
         // Only the answer tells what a machine does now. After an error the next session looks after the ship first, and then
         // at the machine.
         let last = under_way.take().filter(|last| ended.is_ok() && is_for_machine(&last.order.win));
         if let Some(mut last) = last {
             let answer = last.answer().await;
             self.book(&last.order, &last.world, answer).await;
+        }
+        if self.daemon.is_some() {
+            let reason = if ended.is_err() { Wait::Disconnection } else { Wait::ManualOperatorHold };
+            self.operations.pause(&self.state.goals, reason);
         }
         ended
     }
@@ -948,6 +964,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.hold_if_stuck(&mut tick);
             let feral_fighting = tick.orders.iter().any(|o| o.goal_id == "P0:feral_fight")
                 || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
+            if self.options.log.is_some() {
+                self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
+                if feral_fighting || self.escape.active {
+                    self.operations.pause(&self.state.goals, Wait::SafetyIntervention);
+                } else if is_parking {
+                    self.operations.pause(&self.state.goals, Wait::ThermalRecovery);
+                }
+            }
             if !is_parking && !feral_fighting {
                 self.check_requirements(&tick.world).await;
                 self.ask_goals(&mut tick);
@@ -984,6 +1008,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Ends the missions that are left.
     fn give_up_all(&mut self, why: &str) {
         for goal in self.state.goals.drain(..) {
+            self.operations.cancel(&goal.id, why);
             if let Some(outcome) = &mut self.outcome {
                 outcome.give_up(&goal, why);
             }
@@ -1617,6 +1642,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             look => look?,
         };
+        if let (Some(log), Some(id)) = (&self.options.log, self.polls.ship_item_id()) {
+            log.ship(id);
+        }
         self.reconcile_duel_policy();
         if limits.spars_with.is_none()
             && let Some((pilot_id, _)) = limits.pilot_target
@@ -1669,7 +1697,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.state.stopped_drawing.clone_from(&self.options.instance_id);
             self.save();
         }
-        self.look_for_the_log(&snap).await;
+        self.look_for_the_log(&snap);
 
         let mut ws = self.world_state(&snap, &extras).await;
         if ws.docked || snap.speed >= 0.5 {
@@ -1679,6 +1707,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
         let changes = self.stack.follow(&mut self.state, &mut self.failures, &mut self.status, None, &self.options);
+        self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
         if let Some(outcome) = &mut self.outcome {
             outcome.reloads.extend(changes);
         }
@@ -1893,19 +1922,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         if !self.escape.active
             && let Some(jump) = jumps.last()
-            && options.log.is_some()
+            && let Some(log) = &options.log
         {
-            let map = self.client.call("get_map_info", json!({"system": ""})).await.ok();
-            let (name, security, status) = map.as_ref().map(extract_system_security).unwrap_or_default();
-            let what = json!({
-                "source": "passive",
-                "origin_system_id": jump.from,
-                "dest_system_id": jump.to,
-                "dest_system_name": name,
-                "dest_security": security,
-                "dest_status": status,
-            });
-            options.log_decision("gate_jump", what);
+            log.look(Look::Gate(json!({"source":"passive","origin_system_id":jump.from,"dest_system_id":jump.to})));
         }
         if let Some(landed_in) = self.signals.take_cast_arrived() {
             let (from, now) = ((was_in, self.ship.place), (snap.solar_system_id, snap.position));
@@ -1940,31 +1959,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             let scan_pos = snap.position.or_else(|| (was_in == Some(snap.solar_system_id)).then_some(self.ship.place).flatten());
             self.grid_look.note_scan(snap.solar_system_id, scan_pos);
-            if let Ok(found) = self.client.call("list_signatures", json!({})).await {
-                options.log_decision("scan_event", summarize_scan_signatures(&found));
-            }
+            if let Some(log) = &options.log { log.look(Look::Scan); }
         }
         self.state.note_exchange(snap.solar_system_id, options);
     }
 
     /// Looks at what only the log and those who follow it want to know: the overview, more often while the ship moves,
     /// and once a minute the character's skills, but not during an escape.
-    async fn look_for_the_log(&mut self, snap: &SafetySnapshot) {
-        if self.options.log.is_none() {
-            return;
-        }
+    fn look_for_the_log(&mut self, snap: &SafetySnapshot) {
+        let Some(log) = &self.options.log else { return };
         if let Some(look) = self.grid_look.maybe_record(snap, self.options.limits.self_character_id, Instant::now()) {
             self.options.log_decision("grid_look", look);
         }
         let period = if snap.speed >= CRAFT_PARKED_SPEED_MPS { 6 } else { 20 };
         if self.ticks == 1 || self.ticks.saturating_sub(self.overview_tick) >= period {
             self.overview_tick = self.ticks;
-            let _ = self.client.call("list_overview", json!({})).await;
+            log.look(Look::Overview);
         }
         let is_due = self.sheet_seen.is_none_or(|at| at.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL);
         if !self.escape.active && is_due {
             self.sheet_seen = Some(Instant::now());
-            self.read_character_sheet().await;
+            log.look(Look::Skills);
             if let Some(modules) = self.polls.cached_modules() {
                 for event in self.sheet_tracker.observe_modules(modules) {
                     self.options.log_decision("skills_event", event);
@@ -2653,29 +2668,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.logged.contact = Some(contact.to_owned());
         self.options.say(&format!("The ship is in danger, so getting away goes first: {reason}."));
         self.tell_hooks("contact_open", &json!({"contact": contact, "reason": reason}));
-        // A harvest that has not begun leaves no entry of its own about the site, so a look at it goes into the log now.
+        // Never wait for extra game reads before the first safety order.
         if self.options.log.is_some()
             && let Some((kind, range_m)) = pending_foreground_harvest_info(&self.state.goals)
-            && let Ok(mut replies) = self
-                .client
-                .call_batch(&[
-                    ("list_nearby", json!({"distance": range_m, "skip_category_ids": [2]})),
-                    ("list_overview", json!({"limit": 200})),
-                    ("list_signatures", json!({})),
-                ])
-                .await
         {
-            let mut last = || replies.pop().and_then(Result::ok);
-            let (signatures, overview, nearby) = (last(), last(), last());
-            let nearby = nearby.unwrap_or_else(|| json!({"objects": []}));
-            let site = summarize_harvest_site_snapshot(
-                &kind,
-                range_m,
-                &nearby,
-                overview.as_ref(),
-                signatures.as_ref(),
-                Some(contact),
-            );
+            let site = summarize_harvest_site_snapshot(&kind, range_m,
+                self.polls.cached_nearby.as_ref().unwrap_or(&Value::Null), None, None, Some(contact));
             self.options.log_decision("harvest_search", site);
         }
     }
@@ -2739,6 +2737,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let (dropped, kept): (Vec<_>, Vec<_>) = self.state.goals.drain(..).partition(is_dropped);
             self.state.goals = kept;
             for goal in dropped {
+                self.operations.fail(&goal.id, &why);
                 self.failures.remove(&goal.id);
                 self.status.last_event = Some(format!("goal_failed: {}", goal.id));
                 let payload = json!({
@@ -3723,6 +3722,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut is_first = true;
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
             if let Some(rem) = SessionLoadingWait::remaining(&self.ship.session_loading_waits, &goal.id, Instant::now()) {
+                self.operations.block(&goal.id, Wait::SchedulerDelay, json!({"requires":"loaded_session","expected_duration_ms":rem.as_millis()}));
                 tick.held.push(format!(
                     "{}: waiting {:.0}s for session wallet to load",
                     goal.id,
@@ -3734,6 +3734,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Some((held_id, why)) = &tick.fuel_hold_goal
                 && held_id == &goal.id
             {
+                self.operations.block(&goal.id, Wait::MissingResources, json!({"requires":"fuel"}));
                 tick.held.push(format!("{}: {why}", goal.id));
                 is_first = false;
                 continue;
@@ -3749,6 +3750,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             // The first mission has the ship also while it waits in the middle of its way, for a print or for charge,
             // because another one would leave the ship in another place.
             tick.world.ship_is_busy = goal.needs_ship() && first.as_ref() != Some(&goal.id);
+            let previous = goal.steps_done();
             let told = match &mut self.outcome {
                 Some(outcome) => {
                     let before = outcome.steps.len();
@@ -3760,8 +3762,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 None => goal.tick(&tick.world),
             };
+            let resting = matches!(told, GoalTick::Propose(_)) && goal.takes_up(&self.state.next_rounds, system);
+            self.operations.tick(goal, previous, &told, &tick.world);
             match told {
-                GoalTick::Propose(_) if goal.takes_up(&self.state.next_rounds, system) => {}
+                GoalTick::Propose(_) if resting => {}
                 GoalTick::Propose(mut orders) => tick.orders.append(&mut orders),
                 GoalTick::Done => done.push(idx),
                 GoalTick::Blocked(_) => {}
@@ -3815,10 +3819,25 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Orders need the lease, and the lease task to keep it. Without one the daemon starts a new session.
         let is_lost = self.heartbeat.is_lost() || (self.daemon.is_none() && !self.client.holds_lease());
         anyhow::ensure!(!is_lost, "the writer lease is no longer held");
+        let claims = self.options.log.as_ref().map(|_| tick.orders.iter()
+            .map(|order| (order.goal_id.clone(), order.resource.clone())).collect::<Vec<_>>());
         let mut winners = arbitrate(std::mem::take(&mut tick.orders), &tick.blocked_slots);
+        if let Some(claims) = claims {
+            for (id, slot) in claims {
+                if !winners.iter().any(|w| w.goal_id == id && w.resource == slot) {
+                    let owner = winners.iter().find(|w| w.resource == slot || slot.moves_ship() && w.resource.moves_ship());
+                    let safety = tick.blocked_slots.contains(&slot) || owner.is_some_and(|w| w.priority == 0);
+                    self.operations.block(&id, if safety {Wait::SafetyIntervention} else {Wait::SchedulerDelay},
+                        json!({"resource_slot":slot,"held_by":owner.map(|w|&w.goal_id)}));
+                }
+            }
+        }
         let mut held = std::mem::take(&mut tick.held);
         winners.retain(|win| {
             let why = self.why_to_wait(win, &tick.world);
+            if let Some(reason) = &why {
+                self.operations.block(&win.goal_id, Wait::SafetyIntervention, json!({"detail":reason}));
+            }
             held.extend(why.iter().map(|why| format!("{}: {why}", win.goal_id)));
             why.is_none()
         });
@@ -3828,6 +3847,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // One mission alone keeps it to its end.
         let mut under_way = self.daemon.is_none() || !winners.is_empty();
         if under_way && !self.claim_lease().await {
+            for win in &winners {
+                self.operations.block(&win.goal_id, Wait::WriterLease, json!({"requires":"writer_lease"}));
+            }
             winners.clear();
         }
         self.flown |= winners.iter().any(|win| matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
@@ -3841,6 +3863,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let not_beside = refuels(win) || is_to_fit || self.refused_beside.contains(&win.goal_id);
             (step_waits && takes_long(win), win.priority > 1 && !not_beside)
         });
+        if let Some(log) = &self.options.log {
+            let mining = self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true);
+            let repair = self.polls.cached_abilities().and_then(running_repair_unit).is_some();
+            self.operations.sample(log, self.logged.mode, &tick.world, self.logged.park, mining, repair);
+        }
         for win in winners {
             self.execute(win, &mut tick).await;
         }
@@ -3896,14 +3923,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The game's client would hold one to repair the hull back until then, and the loop with it.
         let is_repair = win.resource == ResourceSlot::RepairUnit;
         if self.is_order_out() && (takes_long || is_step || is_repair) {
+            self.operations.block(&win.goal_id, Wait::CommandResponse, json!({"until":"outstanding_order_answered"}));
             self.step_waits |= is_step && !takes_long;
             return;
         }
         // The game's client holds an order to fly back until such an order is answered, and a Leap has to be let go of on time.
         if takes_long && (self.ship.leap.is_some() || tick.is_out_of_date) {
+            self.operations.block(&win.goal_id, Wait::SchedulerDelay, json!({"until":"fresh_observation"}));
             return;
         }
         if self.has_to_wait(&win, &tick.world).await {
+            self.operations.block(&win.goal_id, Wait::NavigationProgress, json!({"until":"flight_end"}));
             return;
         }
         let moves_ship = !takes_long && (is_step || matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
@@ -3960,7 +3990,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.limits.parked_ok_limit = parked_ok;
         let kept = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
         options.progress = Arc::new(Progress::from(kept));
-        let order = Order::new(win, options);
+        let action = options.log.as_ref().map(|log| self.operations.begin(&win, log));
+        let order = Order::new(win, options, action);
         if takes_long && let Ok(client) = self.client.beside().await {
             self.under_way.replace(Some(UnderWay::new(order, &tick.world, tick.base_hull, client)));
             return;
@@ -3972,7 +4003,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Books what has come of an order that was given when the loop saw `world`.
     async fn book(&mut self, order: &Order, world: &ArbiterWorld, ended: Result<Value>) {
-        let Order { win, options, before, started_ms } = order;
+        let Order { win, options, before, started_ms, action } = order;
+        if let Some(action) = action { action.finish(&ended); }
         // These can have taken the ship anywhere.
         if matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::EscapeCast) {
             self.polls.forget_surroundings();
@@ -4038,7 +4070,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Sees an order through. A step of a goal can keep this loop for minutes, and the machines go on meanwhile.
-    async fn carry_out(&mut self, Order { win, options, .. }: &Order, tick: &mut Tick) -> Result<Value> {
+    async fn carry_out(&mut self, Order { win, options, action, .. }: &Order, tick: &mut Tick) -> Result<Value> {
         if let ShipCommand::ExecuteStep { step, .. } = &win.command
             && self.signals.is_cloaked()
             && step_needs_uncloaked(step)
@@ -4053,11 +4085,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The step has this connection to itself until it ends.
         let other = if is_of_goal { self.client.beside().await.ok() } else { None };
         let step = execute_arbiter_command(self.client, &tick.world, &win.command, tick.base_hull, options);
-        let step = Box::pin(step);
+        let step = Box::pin(Action::scope(action.clone(), step));
         if !is_of_goal {
             return step.await;
         }
         let work = MachineWork {
+            operations: &mut self.operations,
             state: &mut self.state,
             failures: &mut self.failures,
             slots: &mut self.ship.machines,
@@ -4207,6 +4240,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if is_session_loading_refusal(error)
             && let Some(pause) = SessionLoadingWait::note(&mut self.ship.session_loading_waits, goal_id, Instant::now())
         {
+            self.operations.block(goal_id, Wait::SchedulerDelay, json!({"requires":"loaded_session","expected_duration_ms":pause.as_millis()}));
             self.options.log_decision(
                 "goal_waits_for_session",
                 json!({"goal_id": goal_id, "pause_s": pause.as_secs(), "error": error}),
@@ -4254,6 +4288,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "is no longer in list_ships",
             ]);
         if !is_fatal && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
+            self.operations.retry(goal_id, error, attempts);
             return self.options.say(&format!("{goal_id}: this did not work and is tried again: {error}"));
         }
         if leave_lookout(&mut self.state.goals, goal_id, error, &self.options) {
@@ -4273,6 +4308,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.status.last_event = Some(format!("{what}: {goal_id}: {error}"));
         self.failures.remove(goal_id);
         if !comes_back && let Some(at) = self.state.goals.iter().position(|goal| goal.id == goal_id) {
+            self.operations.fail(goal_id, error);
             let dropped = self.state.goals.remove(at);
             if let Some(outcome) = &mut self.outcome {
                 outcome.give_up(&dropped, error);

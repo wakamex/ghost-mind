@@ -160,6 +160,7 @@ async fn the_fuel_mission_empties_the_printer_and_prints_two_batches() {
 
             let dir = temp_dir(&format!("fuel_{looks}_{}", name.len()));
             let entry = crate::stack::StackFileEntry {
+                assignment_id: None,
                 id: "fuel".into(),
                 priority: 2,
                 path: file.display().to_string(),
@@ -193,6 +194,7 @@ async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
             &crate::stack::StackFile {
                 format: 1,
                 missions: vec![crate::stack::StackFileEntry {
+                    assignment_id: Some("request-17".into()),
                     id: "fuel".into(),
                     priority: 2,
                     path: craft_path.display().to_string(),
@@ -213,6 +215,13 @@ async fn craft_goal_counts_only_the_batches_it_started_across_a_restart() {
 
         assert_eq!(game.collected, [leftover, 300, 300], "leftover {leftover}");
         assert_eq!((game.started, goals_done), (vec![300, 300], 1), "leftover {leftover}");
+        let rows = operations(&log_path);
+        let mission: Vec<_> = rows.iter().filter(|r|r["mission"] == "fuel").collect();
+        let accepted = mission.iter().find(|r|r["name"] == "mission_accepted").unwrap();
+        assert_eq!(accepted["assignment_id"], "request-17");
+        assert!(mission.iter().all(|r|r["mission_execution_id"] == accepted["mission_execution_id"]));
+        assert!(mission.iter().any(|r|r["name"] == "mission_restored"));
+        assert!(mission.iter().any(|r|r["name"] == "mission_completed"));
         let log = std::fs::read_to_string(&log_path).unwrap();
         let records = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
         let crafted: Vec<Value> = records
@@ -305,7 +314,7 @@ async fn a_step_added_during_a_flight_goes_right_after_it_and_the_mission_then_g
         let flights = points.iter().map(|point| json!({"do": "travel", "point": point, "gap": 100}));
         std::fs::write(&path, declared(&flights.collect::<Value>().to_string())).unwrap();
         let (id, path) = (id.to_owned(), path.display().to_string());
-        crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+        crate::stack::StackFileEntry { assignment_id: None, id, priority, path, params: BTreeMap::new() }
     };
     let stack = |missions| crate::stack::StackFile { format: 1, missions };
     let (home, far, side) = ([500_000.0, 0.0, 0.0], [503_000.0, 0.0, 0.0], [500_000.0, 0.0, 2_000.0]);
@@ -385,7 +394,7 @@ async fn a_batch_counts_for_the_mission_that_started_it() {
         print.as_object_mut().unwrap().extend(printer.as_object().unwrap().clone());
         std::fs::write(&path, declared(&json!(vec![print; batches]).to_string())).unwrap();
         let (id, path) = (id.to_owned(), path.display().to_string());
-        crate::stack::StackFileEntry { id, priority, path, params: BTreeMap::new() }
+        crate::stack::StackFileEntry { assignment_id: None, id, priority, path, params: BTreeMap::new() }
     };
     let stack = |missions| crate::stack::StackFile { format: 1, missions };
     let stack_path = dir.join("stack.toml");

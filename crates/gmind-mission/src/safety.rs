@@ -495,7 +495,7 @@ pub struct StaggeredPollCache {
     last_cargo_tick: Option<u64>,
     last_modules_tick: Option<u64>,
     object_event_pending: bool,
-    cached_nearby: Option<Value>,
+    pub(crate) cached_nearby: Option<Value>,
     cached_cargo: Option<Value>,
     cached_suns: Option<Vec<[f64; 3]>>,
     cached_modules: Option<Value>,

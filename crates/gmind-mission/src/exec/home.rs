@@ -616,6 +616,7 @@ mod tests {
                 &crate::stack::StackFile {
                     format: 1,
                     missions: vec![crate::stack::StackFileEntry {
+                        assignment_id: None,
                         id: id.into(),
                         priority: 1,
                         path: "trip.json".into(),

@@ -45,6 +45,9 @@ impl Default for StackFile {
 /// One mission reference inside a `StackFile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackFileEntry {
+    /// Opaque scheduler correlation. It never participates in priority, hashing or flight decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<String>,
     pub id: String,
     /// Explicit priority: 1 is highest (`P1` beats `P2`). Priority 0 is reserved for safety.
     pub priority: u32,
@@ -56,6 +59,7 @@ pub struct StackFileEntry {
 /// A mission to fly, alone or with others. One with a smaller `priority` goes before the others.
 #[derive(Debug, Clone)]
 pub struct StackedMission {
+    pub assignment_id: Option<String>,
     pub id: String,
     pub priority: u32,
     pub source: Option<String>,
@@ -68,7 +72,7 @@ impl StackedMission {
         let mission = parse_mission_doc_file(path, params)?;
         let stem = || path.file_stem().map(|stem| stem.to_string_lossy().into_owned());
         let id = mission.name.clone().or_else(stem).context("the mission has no name")?;
-        Ok(Self { id, priority, source: Some(path.display().to_string()), mission })
+        Ok(Self { assignment_id: None, id, priority, source: Some(path.display().to_string()), mission })
     }
 }
 
@@ -141,6 +145,8 @@ pub struct ResourceConflict {
 /// One of the missions that fly together, without its steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StackedMissionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<String>,
     pub id: String,
     pub priority: u32,
     pub mission_sha256: String,
@@ -220,7 +226,7 @@ pub fn add_to_stack(file: &Path, saved: &SavedWork, new: NewMission) -> Result<(
     // The daemon looks for it from the folder of the stack file.
     let is_there = file.parent().is_some_and(|folder| folder.join(&path).exists());
     let path = if is_there { path } else { std::path::absolute(&path)? }.display().to_string();
-    let mut entry = StackFileEntry { id, priority: priority.unwrap_or(1), path, params };
+    let mut entry = StackFileEntry { assignment_id: None, id, priority: priority.unwrap_or(1), path, params };
     let progress = |entry: &StackFileEntry| saved.progress(file, entry);
     if matches!(progress(&entry)?.state, StackedState::Ended | StackedState::Failed) {
         if is_named {
@@ -272,7 +278,7 @@ impl StackFileEntry {
 fn load_entry(stack: &Path, entry: &StackFileEntry) -> Result<StackedMission> {
     let loaded = StackedMission::from_file(&entry.file(stack), &entry.params, entry.priority);
     let loaded = loaded.with_context(|| format!("loading stacked mission \"{}\"", entry.id))?;
-    Ok(StackedMission { id: entry.id.clone(), ..loaded })
+    Ok(StackedMission { assignment_id: entry.assignment_id.clone(), id: entry.id.clone(), ..loaded })
 }
 
 /// What a mission on the stack does now.
@@ -551,6 +557,7 @@ pub(crate) fn merge_mission_stack(
     let mut summaries = Vec::with_capacity(ordered.len());
     for sm in &ordered {
         summaries.push(StackedMissionSummary {
+            assignment_id: sm.assignment_id.clone(),
             id: sm.id.clone(),
             priority: sm.priority,
             mission_sha256: mission_sha256(&sm.mission)?,
@@ -716,6 +723,7 @@ mod tests {
     /// Missions that are as urgent as they stand in the list, each with its steps in JSON.
     fn stack(missions: &[(&str, &[&str])]) -> Vec<StackedMission> {
         let stacked = |(priority, (id, steps)): (u32, &(&str, &[&str]))| StackedMission {
+            assignment_id: None,
             id: (*id).into(),
             priority,
             source: None,
@@ -816,6 +824,7 @@ mod tests {
         std::fs::write(&mission_path, mission_json).unwrap();
         let stack_path = dir.path().join("stack.toml");
         let entry = StackFileEntry {
+            assignment_id: None,
             id: "go-home-try".into(),
             priority: 2,
             path: "home.json".into(),

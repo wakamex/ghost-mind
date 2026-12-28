@@ -16,7 +16,7 @@ use tokio::time::MissedTickBehavior;
 /// What to do when the program that flies hangs.
 #[derive(Default)]
 pub(crate) struct DeadMan {
-    /// How long without a sign of life, from the program or in its log, until the lease is given back. Without it the
+    /// How long without a sign of life, from the program, until the lease is given back. Without it the
     /// lease is no longer renewed, and runs out.
     pub after: Option<Duration>,
     pub hooks: Vec<PluginHook>,
@@ -32,6 +32,7 @@ pub(crate) struct Connections {
     pub signals: Arc<EventSignals>,
     pub heartbeat: Arc<LeaseHeartbeat>,
     listener: Option<JoinHandle<()>>,
+    observer: Option<JoinHandle<()>>,
     keeper: JoinHandle<()>,
     ends: oneshot::Sender<()>,
 }
@@ -52,13 +53,20 @@ impl Connections {
         if claims {
             client.claim(controller_id, DAEMON_LEASE_TTL_S).await.context("claiming Ghost Protocol writer lease")?;
         }
-        let listener = match listener.into_events(None).await {
-            Ok((_, messages)) => Some(signals.listen(messages, log.clone())),
+        if let Some(log) = &log {
+            log.connected(controller_id);
+            if claims {
+                log.lease("held", controller_id);
+            }
+        }
+        let listener = match signals.subscribe(listener, log.clone()).await {
+            Ok((_, task)) => Some(task),
             Err(err) => {
                 eprintln!("no game events ({err:#}); waits run their full time");
                 None
             }
         };
+        let observer = log.as_ref().map(|log| log.observe_beside(&client));
         let (ends, ended) = oneshot::channel();
         let keeper = keep_lease(keeper, controller_id, Arc::clone(&heartbeat), log.clone(), dead_man, ended);
         Ok(Self {
@@ -68,6 +76,7 @@ impl Connections {
             signals,
             heartbeat,
             listener,
+            observer,
             keeper: tokio::spawn(keeper),
             ends,
         })
@@ -77,6 +86,9 @@ impl Connections {
     pub async fn close(self) {
         if let Some(listener) = self.listener {
             listener.abort();
+        }
+        if let Some(observer) = self.observer {
+            observer.abort();
         }
         let _ = self.ends.send(());
         let _ = self.keeper.await;
@@ -100,30 +112,46 @@ async fn keep_lease(
             _ = &mut ended => break,
             _ = interval.tick() => {}
         }
-        if let Some(limit) = dead_man.after {
-            let log_is_silent = log.as_ref().is_some_and(|log| log.last_write_age() >= limit);
-            if log_is_silent || !heartbeat.is_alive(limit) {
-                heartbeat.mark_lost();
-                let _ = client.release().await;
-                let reason = if log_is_silent { "watch_ndjson_silent" } else { "owner_loop_silent" };
-                let payload = json!({"reason": reason, "timeout_s": limit.as_secs()});
-                for hook in &dead_man.hooks {
-                    let _ = hook.invoke("deadman", &payload);
-                }
-                if let Some(cmd) = &dead_man.fallback_cmd {
-                    let _ = spawn_detached_command(cmd, "deadman", &payload);
-                }
-                return;
+        if let Some(limit) = dead_man.after
+            && !heartbeat.is_alive(limit)
+        {
+            heartbeat.mark_lost();
+            let _ = client.release().await;
+            if let Some(log) = &log {
+                log.lease("lost", controller_id);
             }
+            let payload = json!({"reason": "owner_loop_silent", "timeout_s": limit.as_secs()});
+            for hook in &dead_man.hooks {
+                let _ = hook.invoke("deadman", &payload);
+            }
+            if let Some(cmd) = &dead_man.fallback_cmd {
+                let _ = spawn_detached_command(cmd, "deadman", &payload);
+            }
+            return;
         }
         if !heartbeat.is_alive(LEASE_HEARTBEAT_MAX_AGE) {
             continue;
         }
         match client.keep_alive(controller_id, DAEMON_LEASE_TTL_S).await {
             Ok(false) => {}
-            Ok(true) => heartbeat.mark_reclaimed(),
-            Err(_) => return heartbeat.mark_lost(),
+            Ok(true) => {
+                heartbeat.mark_reclaimed();
+                if let Some(log) = &log {
+                    log.lease("lost", controller_id);
+                    log.lease("held", controller_id);
+                }
+            }
+            Err(_) => {
+                heartbeat.mark_lost();
+                if let Some(log) = &log {
+                    log.lease("lost", controller_id);
+                }
+                return;
+            }
         }
     }
-    let _ = client.release().await;
+    let released = client.release().await.is_ok();
+    if let Some(log) = &log {
+        log.lease(if released { "released" } else { "lost" }, controller_id);
+    }
 }

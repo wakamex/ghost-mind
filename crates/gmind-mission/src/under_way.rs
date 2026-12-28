@@ -26,6 +26,7 @@ use tokio::time::Instant;
 
 /// An order that has been given, and what it goes by.
 pub(crate) struct Order {
+    pub action: Option<crate::telemetry::Action>,
     pub win: CommandProposal,
     pub options: RunOptions,
     /// How far its goal had come before.
@@ -34,8 +35,8 @@ pub(crate) struct Order {
 }
 
 impl Order {
-    pub fn new(win: CommandProposal, options: RunOptions) -> Self {
-        Self { before: options.progress.value(), win, options, started_ms: now_ms() }
+    pub fn new(win: CommandProposal, options: RunOptions, action: Option<crate::telemetry::Action>) -> Self {
+        Self { action, before: options.progress.value(), win, options, started_ms: now_ms() }
     }
 }
 
@@ -55,6 +56,7 @@ impl UnderWay {
         let world = Rc::new(world.clone());
         let (command, options, seen) = (order.win.command.clone(), order.options.clone(), Rc::clone(&world));
         let goes_on = async move { execute_arbiter_command(&mut client, &seen, &command, base_hull, &options).await };
+        let goes_on = crate::telemetry::Action::scope(order.action.clone(), goes_on);
         Self { order, world, since: Instant::now(), goes_on: Box::pin(goes_on), answer: None }
     }
 
