@@ -4758,25 +4758,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.daemon.is_none() {
             return;
         }
-        // Do not blindly launch unstarted foreground missions queued behind a failed mission.
-        let mut dropped_queued: Vec<String> = Vec::new();
-        self.state.goals.retain(|g| {
-            let drop_it = !g.background && g.steps_done() == 0 && g.id != "bingo-home";
-            if drop_it {
-                dropped_queued.push(g.id.clone());
-            }
-            !drop_it
-        });
-        for qid in dropped_queued {
-            self.options.log_decision(
-                "queued_mission_dropped",
-                json!({
-                    "goal_id": qid,
-                    "triggered_by": goal_id,
-                    "reason": format!("preceding mission {goal_id} failed: {error}"),
-                }),
-            );
-        }
         if is_short_of_fuel {
             self.tell_hooks("bingo_fuel", &payload);
             self.queue_way_home(goal_id, error);

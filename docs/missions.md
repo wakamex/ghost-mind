@@ -257,7 +257,7 @@ By default, `gmind stack add` and `gmind comms fly` replace the currently flying
 - `gmind stack add stack.toml --next next-haul.json`
 - `gmind comms fly ALIAS next-haul.json --next`
 
-The queued mission is assigned the next priority number (`max + 1`) and starts automatically the moment the current mission finishes cleanly. If the preceding foreground mission fails fatally or is dropped by an escape, unstarted foreground missions queued behind it are not launched blindly; they are dropped with a `queued_mission_dropped` log record naming the failed or escaped predecessor (while background craft goals and `bingo-home` stay).
+The queued mission is assigned the next priority number (`max + 1`) and starts automatically the moment the current mission finishes. Queued missions are independent stack entries protected by their own `requires` and fuel/safety floors, so if the preceding mission fails, the queued mission still runs unless its own requirements or fuel/safety checks hold it (or it is removed from the stack).
 
 ### Can hand-overs (can_put and can_take)
 
