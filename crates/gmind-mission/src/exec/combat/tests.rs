@@ -3771,6 +3771,7 @@ async fn eyes_updates_target_velocity_directly_from_its_own_looks() {
 async fn track_invalidates_cached_coast_tau_s_when_ship_item_id_changes() {
     let mut game = range(&[[0.0, 14_000.0, 0.0]]);
     game.gun.as_mut().unwrap().online_s = 0.0;
+    game.velocity = [0.0, 0.0, 50.0];
     game.npcs = vec![Npc::player("p-1", "Raider", 42001, add(SHIP, [0.0, 14_000.0, 0.0]))];
     game.inertia_times = 1.0;
     let tau1_expected = game.mass_kg * 2.1 * 1.0 * 1e-6;
