@@ -1587,7 +1587,7 @@ impl EscapeMode {
             } else if self.is_leaping && (self.is_driven || !self.leaps_on) {
                 // Where the ship goes next shows from where the Leap has brought it.
                 self.last_escape_fly = None;
-            } else if self.rests_here && !self.leaps_on || stays_in_shade {
+            } else if (self.rests_here && !self.leaps_on && !is_hot(&world.snap, &options.limits)) || stays_in_shade {
                 // Nothing to do until the fight counts as over, or the ship has cooled down.
             } else if backup.is_some() || opens_range {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
@@ -1720,6 +1720,26 @@ impl EscapeMode {
                 }
             }
 
+            let no_move_escape = proposals.is_empty()
+                || proposals.iter().all(|p| matches!(p.command, ShipCommand::Stop));
+            let hot_in_sun_stuck = self.rests_here
+                && !self.leaps_on
+                && no_move_escape
+                && is_hot(&world.snap, &options.limits);
+            if hot_in_sun_stuck {
+                self.active = false;
+                self.rests_here = false;
+                self.last_escape_fly = None;
+                self.has_fled = false;
+                (self.from_someone, self.from_a_player) = (false, false);
+                self.fleeing_balls.clear();
+                (self.gun_out, self.stepped_aside) = (false, false);
+                let contact_label = self
+                    .last_contact
+                    .take()
+                    .unwrap_or_else(|| "Heat".into());
+                return EscapeTick::Resolved { drop_foreground: false, contact_label };
+            }
             return EscapeTick::Active {
                 proposals,
                 blocked_slots: blocked,
@@ -5041,5 +5061,51 @@ pub(crate) mod tests {
         assert_eq!(back.repeat, Some(rep));
         assert_eq!(back.rounds_done, 2);
         assert_eq!(back.repeat_gained, 360.0);
+    }
+
+    #[test]
+    fn hot_sunlit_hull_damaged_ship_never_stalls_in_escape() {
+        let opts = RunOptions { auto_escape: true, ..RunOptions::default() };
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [100_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 650.0, "internal": 462.5, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1_000.0, "hull_damage": 120.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+            &json!({"ships": []}),
+            &opts.limits,
+        );
+        let ws = snap.to_world_state(&[]);
+        let world = ArbiterWorld {
+            tick: 10,
+            now_ms: 10_000,
+            snap,
+            ws,
+            chain_state: ChainState::Open {
+                contact: SafetyContact::Cover,
+                plan: None,
+                reason: "in sunlight".into(),
+            },
+            industry: Default::default(),
+            fitted_leap_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
+            has_cast_gear: false,
+            craft_held_reason: None,
+            ship_is_busy: false,
+            active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
+        };
+        let mut esc = EscapeMode {
+            active: true,
+            rests_here: true,
+            ..EscapeMode::default()
+        };
+        let tick = esc.tick(&world, 0.0, &opts);
+        assert!(
+            matches!(tick, EscapeTick::Resolved { .. }),
+            "hot sunlit hull-damaged ship with rests_here and no escape proposals must resolve so shade orders can fly, got: {tick:?}"
+        );
     }
 }

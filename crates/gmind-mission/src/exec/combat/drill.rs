@@ -1697,7 +1697,14 @@ async fn execute_hunt_players(
                     }
                 }
             } else {
-                tokio::time::sleep(params.watch.min(Duration::from_secs(15))).await;
+                let pause = params.watch.min(Duration::from_secs(15));
+                ctx.watch(
+                    client,
+                    &["object_added", "ship_warped_in"],
+                    pause,
+                    "waiting for hunt target",
+                )
+                .await?;
             }
         }
     }
