@@ -133,8 +133,12 @@ pub(crate) async fn execute_can_put(
     }
 
     know_tribe_now(client, ctx.limits.self_character_id).await?;
-    let snap = ctx.look(client, "checking safety before can_put").await?;
+    let mut snap = ctx.look(client, "checking safety before can_put").await?;
     ensure!(snap.in_space, "can_put requires the ship to be in space");
+    if snap.speed >= CRAFT_PARKED_SPEED_MPS {
+        let _ = crate::exec::route::come_to_rest(client, ctx).await;
+        snap = ctx.look(client, "checking safety before can_put").await?;
+    }
     ensure!(
         snap.speed < CRAFT_PARKED_SPEED_MPS,
         "can_put requires the ship to be at rest (speed {:.1} m/s)",
