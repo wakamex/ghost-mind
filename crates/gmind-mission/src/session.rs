@@ -2522,7 +2522,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 format!("auto-refuel bays at rest (missing a tank; {fuel_kg:.0} kg in tanks, {cargo_kg:.0} kg in cargo)")
             };
             let step = Box::new(Step::Refuel { amount: None, fuel_type: None, floor_kg: None, to_kg: None });
-            ("P1:fuel_guard", ShipCommand::ExecuteStep { step, known_wrecks: Vec::new(), drill_reach_m: None, drill_standoff_m: None }, why)
+            ("P1:fuel_guard", ShipCommand::ExecuteStep { step, known_wrecks: Vec::new(), drill_reach_m: None, drill_standoff_m: None, has_following_drill: false, next_drill_pilot: None }, why)
         } else {
             return;
         };
@@ -2833,6 +2833,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     known_wrecks: Vec::new(),
                     drill_reach_m: None,
                     drill_standoff_m: None,
+                    has_following_drill: false,
+                    next_drill_pilot: None,
                 };
                 tick.orders.push(own_order(SHIELDING, ResourceSlot::ShipSystem, cmd, why));
             }
@@ -2862,6 +2864,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             known_wrecks: Vec::new(),
             drill_reach_m: None,
             drill_standoff_m: None,
+            has_following_drill: false,
+            next_drill_pilot: None,
         };
         tick.orders.push(own_order(
             SHIELDING,

@@ -4,7 +4,7 @@ use crate::daemon::extract_system_security;
 use crate::exec::ExecContext;
 use crate::exec::cast::execute_cast;
 use crate::exec::jump::execute_jump;
-use crate::exec::nav::travel_point_multihop;
+use crate::exec::nav::{MULTIHOP_LEAP_MIN_M, travel_point_fast, travel_point_multihop};
 use crate::exec::shade::seek_shade;
 use crate::resolve::{norm, resolve_stargate, sub};
 use crate::runner::RunOptions;
@@ -196,6 +196,17 @@ async fn plan_home_route_hops(
     )
 }
 
+/// Loose arrival radius (m) for `go_home` point legs during attack transit or when `shade = false`.
+const GO_HOME_TRANSIT_GAP_M: f64 = MULTIHOP_LEAP_MIN_M;
+
+fn pilot_listed(snap: &crate::safety::SafetySnapshot, pilot_id: u64) -> bool {
+    snap.all_players
+        .iter()
+        .chain(&snap.friends)
+        .chain(&snap.aggressors)
+        .any(|ship| ship.pilot_id == Some(pilot_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_go_home(
     client: &mut impl GhostClient,
@@ -322,8 +333,15 @@ pub(crate) async fn execute_go_home(
         );
     }
 
-    // Cast to home_point if far away, then settle into the exact coordinate.
-    if let Some(hp) = target_point {
+    // Cast to home_point if far away, then settle into the coordinate (loosely and stopping early
+    // on target sight when this `go_home` is an attack transit or `shade = false`).
+    let loose_transit = !shade || home_opts.has_following_drill;
+    let mut target_in_view = home_opts
+        .next_drill_pilot
+        .is_some_and(|pid| pilot_listed(&snap, pid));
+    if let Some(hp) = target_point
+        && !target_in_view
+    {
         let dist = snap
             .position
             .map(|p| norm(sub(hp, p)))
@@ -341,20 +359,34 @@ pub(crate) async fn execute_go_home(
             .await
             .context("go_home cast to home_point failed")?;
             snap = read_safety_snapshot(client, &home_opts.limits).await?;
+            target_in_view = home_opts
+                .next_drill_pilot
+                .is_some_and(|pid| pilot_listed(&snap, pid));
         }
         let post_dist = snap
             .position
             .map(|p| norm(sub(hp, p)))
             .unwrap_or(0.0);
-        if post_dist > 500.0 {
+        if !target_in_view && loose_transit {
+            if post_dist > GO_HOME_TRANSIT_GAP_M {
+                let mut ctx = ExecContext::new(baseline_hull_damage, &home_opts);
+                ctx.stop_on_pilot = home_opts.next_drill_pilot;
+                let _ = travel_point_fast(client, hp, GO_HOME_TRANSIT_GAP_M, &mut ctx).await?;
+                snap = read_safety_snapshot(client, &home_opts.limits).await?;
+                target_in_view = home_opts
+                    .next_drill_pilot
+                    .is_some_and(|pid| pilot_listed(&snap, pid));
+            }
+        } else if !target_in_view && post_dist > 500.0 {
             let mut ctx = ExecContext::new(baseline_hull_damage, &home_opts);
             let _ = travel_point_multihop(client, hp, 50.0, &mut ctx).await?;
             snap = read_safety_snapshot(client, &home_opts.limits).await?;
         }
     }
 
-    // Guarantee we end in verified shade when `shade = true` and still sunlit.
-    if shade && !snap.is_shaded(home_opts.limits.sunlit_k) {
+    // Guarantee we end in verified shade when `shade = true` and still sunlit (unless an upcoming
+    // attack target is already in view).
+    if shade && !target_in_view && !snap.is_shaded(home_opts.limits.sunlit_k) {
         let mut ctx = ExecContext::new(baseline_hull_damage, &home_opts);
         Box::pin(seek_shade(client, None, None, &mut ctx)).await?;
         snap = read_safety_snapshot(client, &home_opts.limits).await?;

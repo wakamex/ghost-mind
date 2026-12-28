@@ -125,6 +125,8 @@ pub struct ExecContext<'a> {
     pub observed_ship_samples: HashMap<String, ObservedShipSample>,
     /// What a flight that the step set out on looks out for, when the step asks for that.
     pub(crate) lookout: Option<Lookout>,
+    /// If set, multi-hop point travel stops short as soon as this player `pilot_id` appears in `list_ships`.
+    pub(crate) stop_on_pilot: Option<u64>,
     /// When the step last [read](Self::read) how the ship is.
     looked: Instant,
     /// What it read then.
@@ -151,6 +153,7 @@ impl<'a> ExecContext<'a> {
             drop: options.overlay.drop.clone(),
             observed_ship_samples: HashMap::new(),
             lookout: None,
+            stop_on_pilot: None,
             looked: Instant::now(),
             seen: None,
             raiders_at: None,
@@ -160,8 +163,18 @@ impl<'a> ExecContext<'a> {
     }
 
     /// Whether the game lists a ship in `snap` that it did not when the step set out on its flight, but an NPC ship of
-    /// a kind that the step expects.
+    /// a kind that the step expects, or the `stop_on_pilot` target that a transit step was looking for.
     pub(crate) fn sees_others(&self, snap: &SafetySnapshot) -> bool {
+        if let Some(pid) = self.stop_on_pilot
+            && snap
+                .all_players
+                .iter()
+                .chain(&snap.friends)
+                .chain(&snap.aggressors)
+                .any(|ship| ship.pilot_id == Some(pid))
+        {
+            return true;
+        }
         let Some(Lookout { listed, expected }) = &self.lookout else { return false };
         let is_expected = |ship: &&NearbyShipSummary| expected.iter().any(|kind| kind.eq_ignore_ascii_case(&ship.type_name));
         let npcs = snap.npcs.iter().filter(|ship| !(ship.npc && is_expected(ship)));

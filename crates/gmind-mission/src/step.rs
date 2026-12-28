@@ -1102,6 +1102,19 @@ impl Step {
         }
     }
 
+    /// Whether this step is an armed `kite_drill` (NPC or player attack).
+    pub(crate) fn is_attack_drill(&self) -> bool {
+        matches!(self, Step::KiteDrill { ship: None, .. })
+    }
+
+    /// The explicit player `pilot_id` targeted by a `kite_drill`, if any.
+    pub(crate) fn drill_pilot(&self) -> Option<u64> {
+        match self {
+            Step::KiteDrill { pilot: Some(id), .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Preferred standoff distance (m) for a `travel` to a ship right before a `kite_drill`.
     /// Uses the `moves` strategy's `keep` / `close to` distance when given (or midpoint above a
     /// `distance < X: leave` floor), otherwise the midpoint of `min_range_m` / `hop_trigger_m` and

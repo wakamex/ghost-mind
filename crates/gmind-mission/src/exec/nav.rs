@@ -218,6 +218,8 @@ pub const BACKTRACK_SHORTCUT_EDGE_M: f64 = 400.0;
 pub const BACKTRACK_FLY_TO_DISTANCE_M: f64 = 40.0;
 /// Minimum distance (m) at which multi-hop Leap flight activates the Leap drive.
 pub const MULTIHOP_LEAP_MIN_M: f64 = 12_000.0;
+/// Minimum leg distance (m) for a fast short-burst Leap during attack approach or transit.
+pub const DRILL_LEAP_MIN_M: f64 = 4_000.0;
 /// Farthest point a ship flies to: about 5 minutes at 7 km/s. Another place in the system is far
 /// beyond this and needs a cast.
 pub const TRAVEL_MAX_M: f64 = 2_000_000.0;
@@ -852,6 +854,53 @@ pub(crate) async fn travel_near(
     Ok(())
 }
 
+/// Brings a ship into drill standoff (`standoff_m`) of a listed target ship using timed Leaps
+/// (down to `DRILL_LEAP_MIN_M`) and returns immediately without a sublight crawl toward a stale
+/// point coordinate.
+pub(crate) async fn travel_near_for_drill(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    standoff_m: f64,
+    in_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let way = client.call("get_direction", json!({"ball_id": ball_id})).await.unwrap_or_default();
+    let dist_m = way["distance"].as_f64().unwrap_or(0.0);
+    let need_m = dist_m - in_m;
+    let left_m = dist_m - standoff_m;
+    if need_m >= DRILL_LEAP_MIN_M && left_m >= DRILL_LEAP_MIN_M {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+        let line = parse_vec3(&way["direction"]).context("get_direction missing direction")?;
+        let front = add(here, scale(line, left_m));
+        let band_m = (in_m - standoff_m).clamp(1_000.0, 2_500.0);
+        let style = TravelStyle {
+            min_leap_m: DRILL_LEAP_MIN_M,
+            leap_into: true,
+            leap_only: true,
+        };
+        travel_styled(client, &spot(front), band_m, None, None, style, ctx).await?;
+    }
+    Ok(())
+}
+
+/// Fast multi-hop point travel (such as attack transit in `go_home`): uses `LeapLeg::into`
+/// with a reach sphere of `gap_m` (no 2 km stop-short crawl) and short-burst Leaps down to
+/// `DRILL_LEAP_MIN_M`.
+pub(crate) async fn travel_point_fast(
+    client: &mut impl GhostClient,
+    destination: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let style = TravelStyle {
+        min_leap_m: DRILL_LEAP_MIN_M,
+        leap_into: true,
+        leap_only: false,
+    };
+    travel_styled(client, &spot(destination), gap_m, None, None, style, ctx).await
+}
+
 /// Flies to a place in the shade of an object, past the object when that is in the way.
 pub(crate) async fn fly_into_shade(
     client: &mut impl GhostClient,
@@ -957,6 +1006,23 @@ async fn leap_near(client: &mut impl GhostClient, place: Vec3, ctx: &mut ExecCon
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct TravelStyle {
+    min_leap_m: f64,
+    leap_into: bool,
+    leap_only: bool,
+}
+
+impl Default for TravelStyle {
+    fn default() -> Self {
+        Self {
+            min_leap_m: MULTIHOP_LEAP_MIN_M,
+            leap_into: false,
+            leap_only: false,
+        }
+    }
+}
+
 /// Goes to within `gap_m` of the surface of `to` as [`travel_point_multihop`] says, past the body that it is
 /// `around`. With a `pass`, a Leap goes beside `to` where the way is known to be clear.
 async fn travel(
@@ -965,6 +1031,18 @@ async fn travel(
     gap_m: f64,
     pass: Option<Pass<'_>>,
     around: Option<&Sphere>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    travel_styled(client, to, gap_m, pass, around, TravelStyle::default(), ctx).await
+}
+
+async fn travel_styled(
+    client: &mut impl GhostClient,
+    to: &Sphere,
+    gap_m: f64,
+    pass: Option<Pass<'_>>,
+    around: Option<&Sphere>,
+    style: TravelStyle,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let sunlit_k = ctx.limits.sunlit_k;
@@ -1102,9 +1180,10 @@ async fn travel(
 
         // A long leg goes by Leap when the ship has one online and the capacitor covers the distance.
         let mut leap_id: Option<Value> = None;
+        let mut leap_speed_mps: Option<f64> = None;
         let mut recharging_for_mps: Option<f64> = None;
         let mut can_brake = false;
-        if beside.is_some() || leap_m >= MULTIHOP_LEAP_MIN_M {
+        if beside.is_some() || leap_m >= style.min_leap_m {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
@@ -1116,6 +1195,7 @@ async fn travel(
             if ws.ship_params.has_online_leap {
                 if capacitor_missing_mj(&snap, leap_m, leap_mps, ctx.options) <= 0.0 {
                     leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
+                    leap_speed_mps = Some(leap_mps);
                     // The ship keeps the charge that an escape needs, even if it gets none on the way.
                     let left_mj = snap.capacitor - LEAP_MJ_PER_S * leap_m / leap_mps - BRAKE_MJ;
                     can_brake = left_mj >= ESCAPE_LEAP_MIN_CAP_MJ;
@@ -1127,8 +1207,15 @@ async fn travel(
             if leap_id.is_none() {
                 log_sublight_leg(ctx.options, &snap, leg_target, why_not);
             }
-        } else if norm(sub(leg_target, here)) >= MULTIHOP_LEAP_MIN_M {
+        } else if norm(sub(leg_target, here)) >= style.min_leap_m {
             log_sublight_leg(ctx.options, &snap, leg_target, "no room to Leap past what is in the way");
+        }
+
+        if style.leap_only && leap_id.is_none() {
+            let _ = client.call("stop", json!({})).await;
+            let mut done = report(&snap, hops.saturating_sub(1), leaps_used, dist);
+            done["stopped_short"] = json!(false);
+            return Ok(done);
         }
 
         let use_leap = leap_id.is_some();
@@ -1150,6 +1237,11 @@ async fn travel(
                 let body = pass.and_then(|pass| pass.ball_id).filter(|_| can_brake).map(str::to_owned);
                 Some(LeapLeg::resting(client, id, aim, reach, body, ctx.options).await)
             }
+            (Some(id), None) if style.leap_into => {
+                let mps = leap_speed_mps.unwrap_or(7_000.0);
+                let reach = Sphere { center: leg_target, radius: gap_m.max(1_500.0) };
+                Some(LeapLeg::into(client, id, leg_target, mps, ctx.options).await.with_reach(reach))
+            }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
             (None, _) => None,
         };
@@ -1160,8 +1252,15 @@ async fn travel(
             Some(ref leap) => leap.tau_s,
             None => coast_tau_s(client).await,
         };
-        let to = to.clone();
-        let mut leg = TravelLeg { leap, target: leg_target, to, gap_m, recharging_for_mps, tau_s };
+        let mut leg = TravelLeg {
+            leap,
+            target: leg_target,
+            to: to.clone(),
+            gap_m,
+            leap_only: style.leap_only,
+            recharging_for_mps,
+            tau_s,
+        };
         let flown = leg.fly(client, snap, ctx).await;
         if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
@@ -1173,6 +1272,14 @@ async fn travel(
             }
         }
         flown?;
+        if style.leap_only && (met.is_some() || leg.leap.is_none()) {
+            let snap = ctx.read(client).await?;
+            let here = snap.position.unwrap_or(to.center);
+            let dist = norm(sub(to.center, here)) - to.radius;
+            let mut done = report(&snap, hops, leaps_used, dist);
+            done["stopped_short"] = json!(met.is_some());
+            return Ok(done);
+        }
     }
 }
 
@@ -1183,6 +1290,8 @@ struct TravelLeg {
     /// Where the travel leads.
     to: Sphere,
     gap_m: f64,
+    /// Never fall back to a sublight crawl toward `target` if the Leap is refused.
+    leap_only: bool,
     /// Leap speed to resume at once the capacitor covers the distance left.
     recharging_for_mps: Option<f64>,
     tau_s: f64,
@@ -1263,6 +1372,10 @@ impl TravelLeg {
                         self.leap = None;
                         wait = poll;
                         log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
+                        if self.leap_only {
+                            let _ = client.call("stop", json!({})).await;
+                            return Ok(());
+                        }
                     }
                     LegState::Flying(next) | LegState::Coasting(next) => wait = next.min(poll),
                     // Goods that are still on their way mostly do not come once the ship is out of reach.

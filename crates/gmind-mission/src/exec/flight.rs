@@ -4,7 +4,7 @@ use crate::exec::ExecContext;
 use crate::exec::dock::{docked, undock};
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near};
+use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near, travel_near_for_drill};
 use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
 use crate::exec::shell::look_after;
 use crate::resolve::{add, norm, object_ball_id, parse_vec3, scale, sub};
@@ -285,27 +285,28 @@ pub(crate) async fn fly_into_drill_reach(
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     let in_m = (reach_m - INSIDE_REACH_M).max(gap_m);
     let listed_before = listed_distance_m(client, ball_id).await;
-    let leap_gap_m = if listed_before.is_some() {
-        match standoff_m {
+    if let Some(distance_m) = listed_before.filter(|distance_m| *distance_m <= in_m) {
+        let record = json!({"target_ball_id": ball_id, "distance_m": distance_m.round(), "reach_m": reach_m});
+        options.log_decision("travel_in_drill_reach", record);
+        return read_safety_snapshot(client, &options.limits).await;
+    }
+    if listed_before.is_some() {
+        let leap_gap_m = match standoff_m {
             Some(hold_m) => hold_m.clamp(gap_m, in_m),
             None if !explicit_gap => (reach_m - 4_000.0).max(reach_m * 0.75).clamp(gap_m, in_m),
             None => gap_m,
-        }
+        };
+        Box::pin(travel_near_for_drill(client, ball_id, leap_gap_m, in_m, &mut ctx)).await?;
     } else {
-        gap_m
-    };
-    Box::pin(travel_near(client, ball_id, leap_gap_m, &mut ctx)).await?;
+        Box::pin(travel_near(client, ball_id, gap_m, &mut ctx)).await?;
+    }
     let listed_m = listed_distance_m(client, ball_id).await;
     if let Some(distance_m) = listed_m.filter(|distance_m| *distance_m <= in_m) {
         let record = json!({"target_ball_id": ball_id, "distance_m": distance_m.round(), "reach_m": reach_m});
         options.log_decision("travel_in_drill_reach", record);
         return read_safety_snapshot(client, &options.limits).await;
     }
-    let to_m = if listed_m.is_some() {
-        standoff_m.map_or(in_m, |hold_m| hold_m.clamp(gap_m, in_m))
-    } else {
-        gap_m
-    };
+    let to_m = if listed_m.is_some() { in_m } else { gap_m };
     let arrival = steer_to_object(client, ball_id, to_m, baseline_hull_damage, options).await?;
     ensure_arrived(client).await?;
     Ok(arrival)

@@ -323,6 +323,12 @@ impl LeapLeg {
         Self { stop_short_m: 0.0, spare_s: 0.0, leap_mps: Some(leap_mps), ..leg }
     }
 
+    /// Ends the leg as soon as the coasting ship comes into `reach` and will rest inside it.
+    pub(crate) fn with_reach(mut self, reach: Sphere) -> Self {
+        self.reach = Some(reach);
+        self
+    }
+
     /// A leg that comes to rest at `target`, as exactly as releases take effect. A late one runs on along the
     /// line, so the line has to pass beside whatever is there. The leg is over before that when the coasting ship
     /// comes into `reach`. A ship brakes only `beside` an object, which has to show in its looks.
@@ -647,6 +653,7 @@ impl LeapLeg {
     /// gets there sooner that way. The first Leap, due to end in `left_s`, has to be held for that much longer, because
     /// both move the place where the ship would come to rest at the same pace.
     fn brake_s(&self, position: Vec3, speed: f64, leap_mps: f64, left_s: f64) -> Option<f64> {
+        self.beside.as_ref()?;
         let reach = self.reach.as_ref()?;
         let way = sub(self.target, position);
         let slow_mps = (norm(way) - way_into(reach, position, way)) / self.tau_s;

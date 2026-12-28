@@ -185,6 +185,12 @@ pub enum ShipCommand {
         /// Preferred standoff distance (m) of the `kite_drill` that comes after the step.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drill_standoff_m: Option<f64>,
+        /// Whether an armed `kite_drill` appears later in the same mission (attack transit mode).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_following_drill: bool,
+        /// Explicit player `pilot_id` targeted by a later `kite_drill` in the same mission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_drill_pilot: Option<u64>,
     },
 }
 
@@ -805,6 +811,8 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     known_wrecks: next.as_ref().map(|next| next.known.clone()).unwrap_or_default(),
                     drill_reach_m: None,
                     drill_standoff_m: None,
+                    has_following_drill: false,
+                    next_drill_pilot: None,
                 },
                 reason,
             }])
@@ -816,7 +824,8 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         *cursor += 1;
                     }
                     mut other => {
-                        // A travel before a drill is over once its target is within the drill's reach.
+                        // A travel before a drill is over once its target is within the drill's reach;
+                        // a transit step (such as go_home) before a later drill ends loosely / on target sight.
                         let then = steps.get(*cursor + 1);
                         let is_step = matches!(steps[*cursor], GoalKind::DelegatedStep { .. });
                         if let (true, GoalTick::Propose(proposals)) = (is_step, &mut other) {
@@ -826,10 +835,32 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                                 }
                                 _ => (None, None),
                             };
+                            let (mut later_drill, mut later_pilot) = (false, None);
+                            for later in &steps[*cursor + 1..] {
+                                if let GoalKind::DelegatedStep { step, .. } = later {
+                                    if step.is_attack_drill() {
+                                        later_drill = true;
+                                    }
+                                    if later_pilot.is_none() {
+                                        later_pilot = step.drill_pilot();
+                                    }
+                                }
+                            }
                             for proposal in proposals {
-                                if let ShipCommand::ExecuteStep { drill_reach_m, drill_standoff_m, .. } = &mut proposal.command {
+                                if let ShipCommand::ExecuteStep {
+                                    drill_reach_m,
+                                    drill_standoff_m,
+                                    has_following_drill,
+                                    next_drill_pilot,
+                                    ..
+                                } = &mut proposal.command
+                                {
                                     *drill_reach_m = reach_m;
                                     *drill_standoff_m = standoff_m;
+                                    *has_following_drill |= later_drill;
+                                    if next_drill_pilot.is_none() {
+                                        *next_drill_pilot = later_pilot;
+                                    }
                                 }
                             }
                         }
@@ -2030,10 +2061,29 @@ pub(crate) async fn execute_arbiter_command(
                 .await;
             client.call("activate_module", json!({"module_id": weapon_module_id})).await
         }
-        ShipCommand::ExecuteStep { step, known_wrecks, drill_reach_m, drill_standoff_m } => {
-            let (known_wrecks, drill_reach_m, drill_standoff_m) =
-                (known_wrecks.clone(), *drill_reach_m, *drill_standoff_m);
-            let options = RunOptions { known_wrecks, drill_reach_m, drill_standoff_m, ..options.clone() };
+        ShipCommand::ExecuteStep {
+            step,
+            known_wrecks,
+            drill_reach_m,
+            drill_standoff_m,
+            has_following_drill,
+            next_drill_pilot,
+        } => {
+            let (known_wrecks, drill_reach_m, drill_standoff_m, has_following_drill, next_drill_pilot) = (
+                known_wrecks.clone(),
+                *drill_reach_m,
+                *drill_standoff_m,
+                *has_following_drill,
+                *next_drill_pilot,
+            );
+            let options = RunOptions {
+                known_wrecks,
+                drill_reach_m,
+                drill_standoff_m,
+                has_following_drill,
+                next_drill_pilot,
+                ..options.clone()
+            };
             fly_step(client, step, baseline_hull_damage, options).await
         }
     }

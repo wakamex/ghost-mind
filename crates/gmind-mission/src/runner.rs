@@ -148,6 +148,10 @@ pub struct RunOptions {
     pub drill_reach_m: Option<f64>,
     /// Preferred standoff distance (m) of the `kite_drill` that comes after the step under way.
     pub drill_standoff_m: Option<f64>,
+    /// Whether an armed `kite_drill` follows later in the same mission (attack transit mode).
+    pub has_following_drill: bool,
+    /// Explicit player `pilot_id` targeted by a later `kite_drill` in the same mission.
+    pub next_drill_pilot: Option<u64>,
     /// How far the step under way has come, shared by its tries.
     pub progress: Arc<Progress>,
     /// Where fight-back has seen the ship it shoots at, shared in the same way.
@@ -196,6 +200,8 @@ impl Default for RunOptions {
             known_wrecks: Vec::new(),
             drill_reach_m: None,
             drill_standoff_m: None,
+            has_following_drill: false,
+            next_drill_pilot: None,
             progress: Arc::default(),
             fight_track: Arc::default(),
             gun_power: Arc::default(),
@@ -432,6 +438,8 @@ pub(crate) async fn run_steps(
         options.limits.indoors = step.is_indoors();
         options.drill_reach_m = steps.get(idx + 1).and_then(|next| next.step.drill_reach_m());
         options.drill_standoff_m = steps.get(idx + 1).and_then(|next| next.step.drill_standoff_m());
+        options.has_following_drill = steps[idx + 1..].iter().any(|next| next.step.is_attack_drill());
+        options.next_drill_pilot = steps[idx + 1..].iter().find_map(|next| next.step.drill_pilot());
         let detail = Box::pin(execute_step(client, step, preflight.hull_damage, &options)).await?;
         let stop_mission = detail["stop_mission"] == true;
         let (mission, step, status) = (String::new(), step.kind().into(), "ok".into());
@@ -1312,11 +1320,13 @@ pub(crate) mod tests {
             let _ = run_steps(&mut game, &parse_mission_str(&steps).unwrap(), &RunOptions::default()).await;
             flown.push((norm(sub(ROCK, game.position)), game.flown_from.len()));
         }
-        // From 60 km the Leap ends near 10 km, and before a drill no flight on the engines follows it. From 21 km the ship
-        // goes on its engines all the way: to 10 km alone, and to 500 m inside the reach before a drill.
+        // From 60 km the Leap ends inside the drill's 20 km reach with no sublight crawl after it (1 flight leg vs 3
+        // alone). From 21 km the ship is only 1.5 km outside reach, so it closes to 500 m inside reach on engines.
         let [(alone_m, alone), (drilled_m, drilled), (near_m, _), (near_drilled_m, _)] = flown[..] else { panic!() };
-        assert!((9_900.0..10_200.0).contains(&alone_m) && (9_900.0..10_200.0).contains(&drilled_m), "{flown:?}");
-        assert_eq!(drilled + 1, alone, "{flown:?}");
+        assert!((9_900.0..10_200.0).contains(&alone_m), "{flown:?}");
+        assert!((9_900.0..19_500.0).contains(&drilled_m), "{flown:?}");
+        assert_eq!(drilled, 1, "travel before drill must not crawl on engines after Leap: {flown:?}");
+        assert!(alone > drilled, "{flown:?}");
         assert!((9_900.0..10_100.0).contains(&near_m) && (19_400.0..19_600.0).contains(&near_drilled_m), "{flown:?}");
         // A rock is no ship, and a travel to it goes all the way also before a drill.
         let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
@@ -1333,22 +1343,22 @@ pub(crate) mod tests {
             (
                 "moves keep 40 km with leave < 30 km",
                 r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "moves": ["when distance < 30 km: leave", "otherwise: keep 40 km"]}"#,
-                38_500.0..=41_500.0,
+                37_500.0..=44_500.0,
             ),
             (
                 "moves leave floor only (< 30 km)",
                 r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "moves": ["when distance < 30 km: leave", "otherwise: hold"]}"#,
-                35_500.0..=39_000.0,
+                34_500.0..=41_500.0,
             ),
             (
                 "min_range_m 25 km without moves",
                 r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "min_range_m": 25000.0}"#,
-                33_500.0..=36_500.0,
+                32_500.0..=39_500.0,
             ),
             (
                 "no gap and no moves still stays inside firing range instead of 500 m",
                 r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0}"#,
-                39_500.0..=42_500.0,
+                38_500.0..=44_500.0,
             ),
         ];
         for (label, drill, expected_m) in cases {
@@ -1363,6 +1373,69 @@ pub(crate) mod tests {
                 "{label}: expected arrival in {expected_m:?}, got {dist_m:.0} m"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attack_travel_leaps_into_standoff_without_sublight_crawl_from_55km_and_49km() {
+        let travel = r#"{"do": "travel", "target": "4242"}"#;
+        let drill = r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "moves": ["when distance < 30 km: leave", "otherwise: keep 40 km"]}"#;
+        let steps = parse_mission_str(&format!("[{travel}, {drill}]")).unwrap();
+        for from_m in [55_000.0, 49_000.0] {
+            let mut game = LeapGame::new([ROCK[0] - from_m, 0.0, 0.0], ROCK, 0.0);
+            let feral = Npc { seen_s: Some(-10.0), ..Npc::new("4242", "Frail Mycena", ROCK) };
+            (game.npcs, game.sunny_k) = (vec![feral], 200.0);
+            let opts = RunOptions {
+                drill_reach_m: steps[1].step.drill_reach_m(),
+                drill_standoff_m: steps[1].step.drill_standoff_m(),
+                ..RunOptions::default()
+            };
+            execute_step(&mut game, &steps[0].step, 0.0, &opts).await.unwrap();
+            let dist_m = norm(sub(ROCK, game.position));
+            assert!(
+                (37_000.0..=44_500.0).contains(&dist_m),
+                "from {from_m:.0} m: landed at {dist_m:.0} m"
+            );
+            assert!(
+                game.time_s < 25.0,
+                "from {from_m:.0} m: expected fast Leap without sublight crawl, took {:.1} s",
+                game.time_s
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_home_before_attack_drill_ends_loosely_and_stops_when_target_pilot_is_listed() {
+        // 1. go_home with a following drill ends loosely (~12 km) after a fast Leap instead of crawling 60 s to 50 m.
+        let dest = [ROCK[0] + 24_000.0, 0.0, 0.0];
+        let mut game = LeapGame::new(ROCK, dest, 0.0);
+        game.sunny_k = 20.0;
+        let step = Step::GoHome {
+            system_id: Some(30_000_001),
+            system_name: None,
+            point: Some(dest),
+            refuel: false,
+            shade: true,
+            if_below_kg: None,
+        };
+        let opts = RunOptions { has_following_drill: true, ..RunOptions::default() };
+        execute_step(&mut game, &step, 0.0, &opts).await.unwrap();
+        let left_m = norm(sub(dest, game.position));
+        assert!(left_m <= 13_000.0, "expected loose arrival within ~12 km, left {left_m:.0} m");
+        assert!(game.time_s < 25.0, "expected no 60 s sublight crawl, took {:.1} s", game.time_s);
+
+        // 2. When the upcoming kite_drill's target pilot is already listed, go_home returns immediately without flying the point leg.
+        let mut game = LeapGame::new(ROCK, dest, 0.0);
+        game.sunny_k = 20.0;
+        game.players = vec![("TargetPilot", [ROCK[0] + 60_000.0, 0.0, 0.0], [0.0; 3])];
+        let target_pid = crate::exec::leap_game::pilot_id("TargetPilot");
+        let opts = RunOptions {
+            has_following_drill: true,
+            next_drill_pilot: Some(target_pid),
+            ..RunOptions::default()
+        };
+        execute_step(&mut game, &step, 0.0, &opts).await.unwrap();
+        assert_eq!(game.position, ROCK, "go_home must not spend time flying to point when target pilot is already listed");
+        assert!(game.time_s < 5.0, "took {:.1} s", game.time_s);
     }
 
     #[tokio::test(start_paused = true)]
