@@ -7,10 +7,11 @@ use crate::exec::ExecContext;
 use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
 use crate::exec::pace::{Patience, Trend};
 use crate::resolve::{find_cargo_item, resolve_module, resolve_module_for_online};
-use crate::step::{ExteriorSpot, ModuleTarget};
+use crate::step::{ExteriorSpot, InteriorSpot, ModuleTarget};
 use anyhow::{Context, Result, bail};
-use gmind_client::GhostClient;
+use gmind_client::{GameError, GhostClient};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// How many looks in a row may find no more power than before until a wait for it is over.
@@ -38,6 +39,61 @@ async fn wait_for_module_change(
         }
         tokio::time::sleep(delay).await;
     }
+}
+
+async fn sections(client: &mut impl GhostClient) -> Result<Vec<Value>> {
+    let listed = client.call("list_sections", json!({})).await?;
+    Ok(listed["sections"].as_array().cloned().unwrap_or_default())
+}
+
+async fn wait_for_section_change(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    check: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(250));
+    let mut last = Vec::new();
+    for _ in 0..FIT_CONFIRM_POLLS {
+        let Ok(secs) = sections(client).await else { return last };
+        if check(&secs) {
+            return secs;
+        }
+        last = secs;
+        tokio::time::sleep(delay).await;
+    }
+    last
+}
+
+/// Calls a fitting or section RPC with busy-change retries and one cloak-break retry.
+async fn call_with_fit_retry(
+    client: &mut impl GhostClient,
+    command: &str,
+    order: Value,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let started = tokio::time::Instant::now();
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
+    for attempt in 0..=FIT_BUSY_RETRIES {
+        match client.call(command, order.clone()).await {
+            Ok(res) => return Ok(res),
+            Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                tokio::time::sleep(delay).await;
+            }
+            Err(err)
+                if is_cloak_refusal(
+                    client,
+                    Some(&format!("{err:#}")),
+                    started.elapsed().min(Duration::from_secs(12)),
+                )
+                .is_some()
+                    && break_cloak(client, ctx, &format!("{command} refused while cloaked")).await? =>
+            {
+                return client.call(command, order).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("fit retry loop always returns")
 }
 
 fn count_fitted_type(mods: &[Value], module_type: &str) -> usize {
@@ -185,24 +241,50 @@ pub(crate) async fn execute_rename_ship(client: &mut impl GhostClient, name: &st
     Ok(json!({"name": name}))
 }
 
-/// Executes `Step::Install`.
+/// Executes `Step::Install` from cargo or directly from a finished printer/assembler job via negative `module_id`.
 pub(crate) async fn execute_install(
     client: &mut impl GhostClient,
-    module_type: &str,
+    module_type: Option<&str>,
+    from_module: Option<&ModuleTarget>,
+    section_id: Option<u64>,
+    want_spot: Option<&InteriorSpot>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     ensure_uncloaked(client, ctx, "install").await?;
-    let item_id = in_the_hold(client, module_type).await?;
-    wait_for_power(client, &item_id, ctx).await?;
+    let direct = from_module.is_some();
+    let item_id = match from_module {
+        Some(builder) => {
+            let resolved = resolve_module(client, builder).await?;
+            let builder_id = resolved
+                .module_id
+                .as_i64()
+                .context("builder module_id must be an integer for direct install")?;
+            json!(-builder_id)
+        }
+        None => {
+            let wanted = module_type
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .context("install step requires type or from_module")?;
+            let id = in_the_hold(client, wanted).await?;
+            wait_for_power(client, &id, ctx).await?;
+            id
+        }
+    };
+    let label = module_type
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("finished job output");
+    let target_section = want_spot.map(|s| s.section_id).or(section_id);
     let before_count = modules(client)
         .await
         .ok()
-        .map(|m| (m.len(), count_fitted_type(&m, module_type)));
+        .map(|m| (m.len(), module_type.map(|t| count_fitted_type(&m, t))));
     let started = tokio::time::Instant::now();
     let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
     let mut fitted = None;
     for attempt in 0..=FIT_BUSY_RETRIES {
-        match fit_inside(client, &item_id).await {
+        match fit_inside_at(client, &item_id, target_section, want_spot, !direct).await {
             Ok(res) => {
                 fitted = res;
                 break;
@@ -219,23 +301,28 @@ pub(crate) async fn execute_install(
                 .is_some()
                     && break_cloak(client, ctx, "install refused while cloaked").await? =>
             {
-                fitted = fit_inside(client, &item_id).await?;
+                fitted = fit_inside_at(client, &item_id, target_section, want_spot, !direct).await?;
                 break;
             }
             Err(err) => return Err(err),
         }
     }
-    let result = fitted
-        .with_context(|| format!("no interior fit spot available for \"{module_type}\""))?;
-    if let Some((before_total, before)) = before_count {
+    let (spot, result) = fitted.with_context(|| match want_spot {
+        Some(want) => format!(
+            "requested interior fit spot (section_id={}, level={}, x={}, y={}, rotation={:?}) is not among the game's listed fit spots for \"{label}\"",
+            want.section_id, want.level, want.x, want.y, want.rotation
+        ),
+        None => format!("no interior fit spot available for \"{label}\""),
+    })?;
+    if let Some((before_total, before_typed)) = before_count {
         wait_for_module_change(client, ctx, |mods| {
             mods.len() > before_total
-                || count_fitted_type(mods, module_type) > before
-                || mods.iter().any(|m| m["module_id"] == item_id)
+                || before_typed.is_some_and(|n| module_type.is_some_and(|t| count_fitted_type(mods, t) > n))
+                || (!direct && mods.iter().any(|m| m["module_id"] == item_id))
         })
         .await;
     }
-    Ok(json!({"type": module_type, "result": result}))
+    Ok(json!({"type": module_type, "item_id": item_id, "spot": spot, "result": result}))
 }
 
 /// Executes `Step::InstallExterior`.
@@ -362,19 +449,634 @@ pub(crate) async fn execute_uninstall(
     Ok(json!({"type": resolved.type_name, "module_id": resolved.module_id, "result": result}))
 }
 
+/// Executes `Step::MoveModule`: moves a fitted interior module to another section or exact listed spot.
+pub(crate) async fn execute_move_module(
+    client: &mut impl GhostClient,
+    module: &ModuleTarget,
+    section_id: Option<u64>,
+    want_spot: Option<&InteriorSpot>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "move_module").await?;
+    let target_section = want_spot
+        .map(|s| s.section_id)
+        .or(section_id)
+        .context("move_module requires section_id or spot")?;
+    let resolved = resolve_module(client, module).await?;
+    let spot = find_interior_spot(client, &resolved.module_id, Some(target_section), want_spot)
+        .await?
+        .with_context(|| match want_spot {
+            Some(want) => format!(
+                "requested interior spot (section_id={}, level={}, x={}, y={}, rotation={:?}) is not among listed fit spots for \"{}\"",
+                want.section_id, want.level, want.x, want.y, want.rotation, resolved.type_name
+            ),
+            None => format!(
+                "no interior fit spot available on section {target_section} for \"{}\"",
+                resolved.type_name
+            ),
+        })?;
+    let mut order = json!({
+        "module_id": resolved.module_id,
+        "section_id": spot["section_id"],
+        "level": spot["level"],
+        "rotation": spot["rotation"],
+        "x": spot["x"],
+        "y": spot["y"],
+    });
+    if let Some(tx) = spot["tip_x"].as_i64().filter(|&v| v != 0) {
+        order["tip_x"] = json!(tx);
+    }
+    if let Some(ty) = spot["tip_y"].as_i64().filter(|&v| v != 0) {
+        order["tip_y"] = json!(ty);
+    }
+    let result = call_with_fit_retry(client, "move_module", order, ctx).await?;
+    wait_for_module_change(client, ctx, |mods| {
+        mods.iter().any(|m| {
+            m["module_id"] == resolved.module_id
+                && m["placement"]["section_id"] == spot["section_id"]
+                && m["placement"]["level"] == spot["level"]
+                && m["placement"]["x"] == spot["x"]
+                && m["placement"]["y"] == spot["y"]
+        })
+    })
+    .await;
+    Ok(json!({
+        "module_id": resolved.module_id,
+        "type": resolved.type_name,
+        "spot": spot,
+        "result": result,
+    }))
+}
+
+/// Executes `Step::DeliverSection`: lists free delivery ports on the builder, picks a valid pose, delivers, and waits for `list_sections`.
+pub(crate) async fn execute_deliver_section(
+    client: &mut impl GhostClient,
+    builder: &ModuleTarget,
+    section_id: Option<u64>,
+    connector_id: Option<u64>,
+    item_connector: Option<i64>,
+    rotation: Option<i64>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "deliver_section").await?;
+    let resolved = resolve_module(client, builder).await?;
+    let before_secs = sections(client).await.unwrap_or_default();
+    let before_ids: HashSet<u64> = before_secs
+        .iter()
+        .filter_map(|s| s["section_id"].as_u64())
+        .collect();
+    let root_id = before_secs
+        .iter()
+        .find(|s| s["root"] == true)
+        .and_then(|s| s["section_id"].as_u64());
+
+    let listed = client
+        .call("list_deliver_ports", json!({"module_id": resolved.module_id}))
+        .await
+        .context("list_deliver_ports failed")?;
+    let ports = listed["ports"].as_array().cloned().unwrap_or_default();
+    if ports.is_empty() {
+        bail!("list_deliver_ports returned no free delivery ports for {}", builder.describe());
+    }
+
+    let port_sec = |p: &Value| p["port"][0].as_u64();
+    let port_conn = |p: &Value| p["port"][1].as_u64();
+    let matching_pose = |p: &Value| -> Option<Value> {
+        p["fits"]
+            .as_array()?
+            .iter()
+            .find(|pose| {
+                item_connector.is_none_or(|ic| pose["item_connector"].as_i64() == Some(ic))
+                    && rotation.is_none_or(|r| pose["rotation"].as_i64() == Some(r))
+            })
+            .cloned()
+    };
+
+    let mut candidates: Vec<&Value> = ports
+        .iter()
+        .filter(|p| section_id.is_none_or(|sid| port_sec(p) == Some(sid)))
+        .filter(|p| connector_id.is_none_or(|cid| port_conn(p) == Some(cid)))
+        .collect();
+    if section_id.is_none()
+        && let Some(root) = root_id
+    {
+        let on_root: Vec<&Value> = candidates.iter().copied().filter(|p| port_sec(p) == Some(root)).collect();
+        if !on_root.is_empty() {
+            candidates = on_root;
+        }
+    }
+
+    let (chosen_port, chosen_pose) = candidates
+        .into_iter()
+        .find_map(|p| matching_pose(p).map(|pose| (p, pose)))
+        .with_context(|| {
+            format!(
+                "no listed delivery port/pose matches section_id={section_id:?}, connector_id={connector_id:?}, item_connector={item_connector:?}, rotation={rotation:?}"
+            )
+        })?;
+
+    let port_pair = chosen_port["port"].clone();
+    let ic = chosen_pose["item_connector"].clone();
+    let rot = chosen_pose["rotation"].clone();
+    let order = json!({
+        "module_id": resolved.module_id,
+        "port": port_pair,
+        "item_connector": ic,
+        "rotation": rot,
+    });
+    let result = call_with_fit_retry(client, "deliver_section", order, ctx).await?;
+    let after_secs = wait_for_section_change(client, ctx, |secs| {
+        secs.iter()
+            .filter_map(|s| s["section_id"].as_u64())
+            .any(|id| !before_ids.contains(&id))
+    })
+    .await;
+    let new_section_id = after_secs
+        .iter()
+        .filter_map(|s| s["section_id"].as_u64())
+        .find(|id| !before_ids.contains(id));
+
+    Ok(json!({
+        "builder_id": resolved.module_id,
+        "port": port_pair,
+        "item_connector": ic,
+        "rotation": rot,
+        "new_section_id": new_section_id,
+        "result": result,
+    }))
+}
+
+fn extract_section_ids(items: &[Value]) -> Vec<u64> {
+    items
+        .iter()
+        .filter_map(|v| {
+            v.as_u64()
+                .or_else(|| v["section_id"].as_u64())
+                .or_else(|| v["id"].as_u64())
+        })
+        .collect()
+}
+
+/// Executes `Step::DetachSection`: ALWAYS runs `confirm: false` dry run first, checks leaving sections/groups/links, then commits `confirm: true`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_detach_section(
+    client: &mut impl GhostClient,
+    section_id: u64,
+    connector_id: u64,
+    expected_sections_leaving: Option<usize>,
+    expected_section_ids: &[u64],
+    allow_groups_lost: bool,
+    allow_links_cut: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "detach_section").await?;
+    if expected_sections_leaving.is_none() && expected_section_ids.is_empty() {
+        bail!("detach_section requires expected_sections_leaving or expected_section_ids");
+    }
+    if expected_sections_leaving == Some(0) {
+        bail!("detach_section expected_sections_leaving must be at least 1");
+    }
+
+    let before_count = sections(client).await.map(|s| s.len()).unwrap_or(0);
+    let dry_args = json!({
+        "section_id": section_id,
+        "connector_id": connector_id,
+        "confirm": false,
+    });
+    let preview = match client.call("detach_section", dry_args).await {
+        Ok(val) if val.get("sections_leaving").and_then(Value::as_array).is_some() => val,
+        Ok(val) => bail!("detach_section dry run returned unexpected payload without sections_leaving: {val}"),
+        Err(err) => {
+            let preview_data = err.chain().find_map(|cause| {
+                let ge = cause.downcast_ref::<GameError>()?;
+                let has_preview = ge.reason == "confirm_needed"
+                    || ge.data["reason"].as_str() == Some("confirm_needed")
+                    || ge.data.get("sections_leaving").and_then(Value::as_array).is_some()
+                    || ge.data["details"].get("sections_leaving").and_then(Value::as_array).is_some();
+                if !has_preview {
+                    return None;
+                }
+                if ge.data.get("sections_leaving").is_some() {
+                    Some(ge.data.clone())
+                } else {
+                    Some(ge.data["details"].clone())
+                }
+            });
+            match preview_data {
+                Some(data) => data,
+                None => return Err(err.context("detach_section dry run failed")),
+            }
+        }
+    };
+
+    let leaving_raw = preview["sections_leaving"]
+        .as_array()
+        .context("detach_section dry run missing sections_leaving array")?;
+    let leaving_ids = extract_section_ids(leaving_raw);
+    let groups_lost = preview["groups_lost"].as_array().cloned().unwrap_or_default();
+    let links_cut = preview["links_cut"].as_array().cloned().unwrap_or_default();
+
+    if let Some(want_n) = expected_sections_leaving
+        && leaving_raw.len() != want_n
+    {
+        bail!(
+            "detach_section dry run aborted: expected {want_n} section(s) leaving, got {} ({leaving_ids:?})",
+            leaving_raw.len()
+        );
+    }
+    if !expected_section_ids.is_empty() {
+        let want_set: HashSet<u64> = expected_section_ids.iter().copied().collect();
+        let got_set: HashSet<u64> = leaving_ids.iter().copied().collect();
+        if got_set != want_set {
+            bail!(
+                "detach_section dry run aborted: expected section IDs {expected_section_ids:?}, got {leaving_ids:?}"
+            );
+        }
+    }
+    if !allow_groups_lost && !groups_lost.is_empty() {
+        bail!("detach_section dry run aborted: groups_lost is non-empty ({groups_lost:?})");
+    }
+    if !allow_links_cut && !links_cut.is_empty() {
+        bail!("detach_section dry run aborted: links_cut is non-empty ({links_cut:?})");
+    }
+
+    let confirm_args = json!({
+        "section_id": section_id,
+        "connector_id": connector_id,
+        "confirm": true,
+    });
+    let result = call_with_fit_retry(client, "detach_section", confirm_args, ctx).await?;
+    if before_count > 0 {
+        let leaving_set: HashSet<u64> = leaving_ids.iter().copied().collect();
+        wait_for_section_change(client, ctx, |secs| {
+            secs.len() < before_count
+                || (!leaving_set.is_empty()
+                    && secs
+                        .iter()
+                        .filter_map(|s| s["section_id"].as_u64())
+                        .all(|id| !leaving_set.contains(&id)))
+        })
+        .await;
+    }
+
+    Ok(json!({
+        "section_id": section_id,
+        "connector_id": connector_id,
+        "sections_leaving": leaving_raw,
+        "groups_lost": groups_lost,
+        "links_cut": links_cut,
+        "result": result,
+    }))
+}
+
+/// Executes `Step::LinkModules`.
+pub(crate) async fn execute_link_modules(
+    client: &mut impl GhostClient,
+    source: &ModuleTarget,
+    target: &ModuleTarget,
+    swap_off: Option<&ModuleTarget>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "link_modules").await?;
+    let src = resolve_module(client, source).await?;
+    let dst = resolve_module(client, target).await?;
+    let mut order = json!({
+        "source_id": src.module_id,
+        "target_id": dst.module_id,
+    });
+    if let Some(old) = swap_off {
+        let resolved_old = resolve_module(client, old).await?;
+        order["swap_off"] = resolved_old.module_id;
+    }
+    let result = call_with_fit_retry(client, "link_modules", order, ctx).await?;
+    Ok(json!({
+        "source_id": src.module_id,
+        "target_id": dst.module_id,
+        "result": result,
+    }))
+}
+
+/// Executes `Step::UnlinkModules`.
+pub(crate) async fn execute_unlink_modules(
+    client: &mut impl GhostClient,
+    source: &ModuleTarget,
+    target: &ModuleTarget,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "unlink_modules").await?;
+    let src = resolve_module(client, source).await?;
+    let dst = resolve_module(client, target).await?;
+    let order = json!({
+        "source_id": src.module_id,
+        "target_id": dst.module_id,
+    });
+    let result = call_with_fit_retry(client, "unlink_modules", order, ctx).await?;
+    Ok(json!({
+        "source_id": src.module_id,
+        "target_id": dst.module_id,
+        "result": result,
+    }))
+}
+
+/// Executes `Step::MoveCargo`: moves a stack (or partial quantity) into a target ship container via `move_to_container`.
+pub(crate) async fn execute_move_cargo(
+    client: &mut impl GhostClient,
+    item_type: Option<&str>,
+    item_id: Option<u64>,
+    container_id: Option<u64>,
+    container_name: Option<&str>,
+    quantity: Option<f64>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "move_cargo").await?;
+    if let Some(q) = quantity
+        && (!q.is_finite() || q <= 0.0)
+    {
+        bail!("move_cargo quantity must be finite and above 0");
+    }
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let containers = cargo["containers"].as_array().cloned().unwrap_or_default();
+    let dest_id = match (container_id, container_name.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(id), _) => id,
+        (None, Some(name)) => {
+            let exact = containers.iter().find(|c| {
+                c["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            });
+            let found = exact.or_else(|| {
+                let needle = name.to_ascii_lowercase();
+                containers.iter().find(|c| {
+                    c["name"]
+                        .as_str()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                })
+            });
+            found
+                .and_then(|c| c["container_id"].as_u64().or_else(|| c["item_id"].as_u64()))
+                .with_context(|| format!("no ship container matching \"{name}\" in list_cargo"))?
+        }
+        (None, None) => bail!("move_cargo requires container_id or container"),
+    };
+
+    let items = cargo["items"].as_array().cloned().unwrap_or_default();
+    let src_id = match (item_id, item_type.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(id), _) => {
+            if let Some(it) = items.iter().find(|i| i["item_id"].as_u64() == Some(id))
+                && it["container_id"].as_u64() == Some(dest_id)
+            {
+                return Ok(json!({"item_id": id, "container_id": dest_id, "moved": false, "already_there": true}));
+            }
+            id
+        }
+        (None, Some(ty)) => {
+            let matching: Vec<&Value> = items
+                .iter()
+                .filter(|i| {
+                    i["type_name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(ty))
+                })
+                .collect();
+            if matching.is_empty() {
+                bail!("no \"{ty}\" found in cargo");
+            }
+            let outside: Vec<&Value> = matching
+                .into_iter()
+                .filter(|i| i["container_id"].as_u64() != Some(dest_id))
+                .collect();
+            if outside.is_empty() {
+                return Ok(json!({"type": ty, "container_id": dest_id, "moved": false, "already_there": true}));
+            }
+            let picked = if let Some(need) = quantity {
+                outside
+                    .iter()
+                    .copied()
+                    .find(|i| i["quantity"].as_f64().unwrap_or(0.0) >= need)
+                    .or_else(|| {
+                        outside
+                            .iter()
+                            .copied()
+                            .max_by(|a, b| {
+                                a["quantity"]
+                                    .as_f64()
+                                    .unwrap_or(0.0)
+                                    .total_cmp(&b["quantity"].as_f64().unwrap_or(0.0))
+                            })
+                    })
+            } else {
+                outside.iter().copied().max_by(|a, b| {
+                    a["quantity"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .total_cmp(&b["quantity"].as_f64().unwrap_or(0.0))
+                })
+            };
+            picked
+                .and_then(|i| i["item_id"].as_u64())
+                .with_context(|| format!("matched cargo stack for \"{ty}\" has no integer item_id"))?
+        }
+        (None, None) => bail!("move_cargo requires type or item_id"),
+    };
+
+    let mut order = json!({
+        "item_id": src_id,
+        "container_id": dest_id,
+    });
+    if let Some(q) = quantity {
+        order["quantity"] = json!(q);
+    }
+    let result = call_with_fit_retry(client, "move_to_container", order, ctx).await?;
+    if result["pending"] == true {
+        let delay = ctx.options.poll_interval.min(Duration::from_millis(250));
+        for _ in 0..FIT_CONFIRM_POLLS {
+            if let Ok(now) = client.call("list_cargo", json!({})).await {
+                let moved = now["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|i| i["item_id"].as_u64() == Some(src_id) && i["container_id"].as_u64() == Some(dest_id))
+                    || !now["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|i| i["item_id"].as_u64() == Some(src_id));
+                if moved {
+                    break;
+                }
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+    Ok(json!({
+        "item_id": src_id,
+        "container_id": dest_id,
+        "moved": true,
+        "result": result,
+    }))
+}
+
+/// Executes `Step::MergeSection`: ALWAYS inspects `get_merge_preview` for exterior ceiling and load safety before calling `merge_section`.
+pub(crate) async fn execute_merge_section(
+    client: &mut impl GhostClient,
+    ball_id: Option<&str>,
+    max_exterior: Option<u64>,
+    allow_overloaded: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure_uncloaked(client, ctx, "merge_section").await?;
+    let before_count = sections(client).await.map(|s| s.len()).unwrap_or(0);
+    let mut args = json!({});
+    if let Some(bid) = ball_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args["ball_id"] = crate::resolve::ball_id_json_value(bid);
+    }
+
+    let preview = client
+        .call("get_merge_preview", args.clone())
+        .await
+        .context("get_merge_preview failed")?;
+
+    if preview["mergeable"] == false {
+        let why = preview["refusal_text"]
+            .as_str()
+            .or_else(|| preview["refusal"].as_str())
+            .unwrap_or("merge preview marked not mergeable");
+        bail!("merge_section aborted by get_merge_preview: {why}");
+    }
+    if let Some(refusal) = preview["refusal"].as_str().filter(|s| !s.is_empty()) {
+        let text = preview["refusal_text"].as_str().unwrap_or(refusal);
+        bail!("merge_section aborted by get_merge_preview: {refusal} ({text})");
+    }
+    if preview["blockers"]
+        .as_array()
+        .is_some_and(|b| !b.is_empty())
+    {
+        bail!("merge_section aborted by get_merge_preview blockers: {}", preview["blockers"]);
+    }
+
+    let ext_obj = if preview["exterior_modules"].is_object() {
+        &preview["exterior_modules"]
+    } else {
+        &preview["exterior"]
+    };
+    let ext_after = ext_obj["after"].as_u64();
+    let ext_limit = ext_obj["limit"].as_u64();
+    let cap = max_exterior
+        .unwrap_or(15)
+        .min(ext_limit.unwrap_or(u64::MAX));
+    if let Some(after) = ext_after
+        && after > cap
+    {
+        bail!("merge_section aborted: exterior modules after merge ({after}) exceed limit ({cap})");
+    }
+
+    let mut load_marks: Vec<&str> = Vec::new();
+    if let Some(mark) = preview["load_mark"].as_str().filter(|s| !s.is_empty()) {
+        load_marks.push(mark);
+    }
+    for sec in preview["sections"].as_array().into_iter().flatten() {
+        if let Some(mark) = sec["load_mark"].as_str().filter(|s| !s.is_empty()) {
+            load_marks.push(mark);
+        }
+    }
+    for mark in load_marks {
+        let lower = mark.to_ascii_lowercase();
+        if lower.contains("critical") {
+            bail!("merge_section aborted: merge preview reports critical load ({mark})");
+        }
+        if !allow_overloaded && lower.contains("overloaded") {
+            bail!("merge_section aborted: merge preview reports overloaded load ({mark})");
+        }
+    }
+
+    let result = call_with_fit_retry(client, "merge_section", args, ctx).await?;
+    if before_count > 0 {
+        wait_for_section_change(client, ctx, |secs| secs.len() > before_count).await;
+    }
+
+    Ok(json!({
+        "preview": preview,
+        "result": result,
+    }))
+}
+
 async fn in_the_hold(client: &mut impl GhostClient, module_type: &str) -> Result<Value> {
     let item_id = find_cargo_item(client, module_type).await?;
     item_id.with_context(|| format!("no \"{module_type}\" found in cargo"))
 }
 
-/// Fits an item of the hold into the first place for it inside the ship. `None` when there is none.
-pub(crate) async fn fit_inside(client: &mut impl GhostClient, item_id: &Value) -> Result<Option<Value>> {
-    check_power(client, item_id).await?;
-    let spots = client.call("list_fit_spots", json!({"item_id": item_id})).await?;
-    let Some(spot) = spots["spots"].get(0) else {
+/// Finds a matching interior placement spot via `list_fit_spots`, paging when looking for an exact spot.
+async fn find_interior_spot(
+    client: &mut impl GhostClient,
+    item_id: &Value,
+    section_id: Option<u64>,
+    want_spot: Option<&InteriorSpot>,
+) -> Result<Option<Value>> {
+    let tipped = want_spot.is_some_and(|w| {
+        w.tip_x.unwrap_or(0) != 0 || w.tip_y.unwrap_or(0) != 0
+    });
+    let matches_want = |spot: &Value, want: &InteriorSpot| {
+        spot["section_id"].as_u64() == Some(want.section_id)
+            && spot["level"].as_i64() == Some(want.level)
+            && spot["x"].as_i64() == Some(want.x)
+            && spot["y"].as_i64() == Some(want.y)
+            && want.rotation.is_none_or(|r| spot["rotation"].as_i64() == Some(r))
+            && spot["tip_x"].as_i64().unwrap_or(0) == want.tip_x.unwrap_or(0)
+            && spot["tip_y"].as_i64().unwrap_or(0) == want.tip_y.unwrap_or(0)
+    };
+
+    let mut offset: usize = 0;
+    while offset < 6_000 {
+        let mut order = json!({"item_id": item_id});
+        if let Some(sid) = section_id {
+            order["section_id"] = json!(sid);
+        }
+        if let Some(want) = want_spot {
+            order["level"] = json!(want.level);
+        }
+        if tipped {
+            order["tipped"] = json!(true);
+        }
+        if offset > 0 {
+            order["offset"] = json!(offset);
+        }
+        let page = client.call("list_fit_spots", order).await?;
+        let listed = page["spots"].as_array().cloned().unwrap_or_default();
+        let count = listed.len();
+        let truncated = page["truncated"].as_bool();
+        match want_spot {
+            Some(want) => {
+                if let Some(found) = listed.into_iter().find(|spot| matches_want(spot, want)) {
+                    return Ok(Some(found));
+                }
+            }
+            None => {
+                return Ok(listed.into_iter().next());
+            }
+        }
+        if count == 0 || truncated == Some(false) || (truncated.is_none() && count < 60) {
+            break;
+        }
+        offset = offset.saturating_add(count);
+    }
+    Ok(None)
+}
+
+/// Fits an interior item (cargo stack or negative builder `module_id`) onto an optional section/spot.
+pub(crate) async fn fit_inside_at(
+    client: &mut impl GhostClient,
+    item_id: &Value,
+    section_id: Option<u64>,
+    want_spot: Option<&InteriorSpot>,
+    verify_power: bool,
+) -> Result<Option<(Value, Value)>> {
+    if verify_power {
+        check_power(client, item_id).await?;
+    }
+    let Some(spot) = find_interior_spot(client, item_id, section_id, want_spot).await? else {
         return Ok(None);
     };
-    let order = json!({
+    let mut order = json!({
         "item_id": item_id,
         "section_id": spot["section_id"],
         "level": spot["level"],
@@ -382,7 +1084,19 @@ pub(crate) async fn fit_inside(client: &mut impl GhostClient, item_id: &Value) -
         "x": spot["x"],
         "y": spot["y"],
     });
-    client.call("install_module", order).await.map(Some)
+    if let Some(tx) = spot["tip_x"].as_i64().filter(|&v| v != 0) {
+        order["tip_x"] = json!(tx);
+    }
+    if let Some(ty) = spot["tip_y"].as_i64().filter(|&v| v != 0) {
+        order["tip_y"] = json!(ty);
+    }
+    let reply = client.call("install_module", order).await?;
+    Ok(Some((spot, reply)))
+}
+
+/// Fits an item of the hold into the first place for it inside the ship. `None` when there is none.
+pub(crate) async fn fit_inside(client: &mut impl GhostClient, item_id: &Value) -> Result<Option<Value>> {
+    Ok(fit_inside_at(client, item_id, None, None, true).await?.map(|(_, reply)| reply))
 }
 
 /// Fits an item of the hold onto the outside of the ship, at `want_spot` when one is given (must
@@ -764,5 +1478,435 @@ mod tests {
             .unwrap();
         let last = client.history().iter().rfind(|c| c.command == "set_module_online").unwrap();
         assert_eq!(last.arguments, json!({"module_id": 10, "online": true}));
+    }
+
+    #[tokio::test]
+    async fn install_direct_from_builder_and_exact_interior_spot() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 501, "type_name": "Assembler", "group_name": "Industry", "online": true, "power_draw": 0.05}
+            ]}),
+        );
+        client.set_default(
+            "list_fit_spots",
+            json!({"spots": [
+                {"section_id": 302, "level": 0, "x": -2, "y": -5, "rotation": 0}
+            ]}),
+        );
+        client.push_error(
+            "install_module",
+            GameError::new(-32000, "busy", "busy: A change is already waiting"),
+        );
+        client.push_reply("install_module", json!({"fitted": false, "pending": true}));
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let spot = InteriorSpot {
+            section_id: 302,
+            level: 0,
+            x: -2,
+            y: -5,
+            rotation: Some(0),
+            tip_x: None,
+            tip_y: None,
+        };
+        let out = execute_install(
+            &mut client,
+            Some("Ore Hold"),
+            Some(&ModuleTarget::ByName("Assembler".into())),
+            None,
+            Some(&spot),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["item_id"], json!(-501));
+        assert!(!client.history().iter().any(|c| c.command == "show_info"));
+        let install_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "install_module")
+            .collect();
+        assert_eq!(install_calls.len(), 2, "expected one busy retry");
+        assert_eq!(install_calls[1].arguments["item_id"], -501);
+        assert_eq!(install_calls[1].arguments["section_id"], 302);
+        assert_eq!(install_calls[1].arguments["x"], -2);
+        assert_eq!(install_calls[1].arguments["y"], -5);
+
+        // Unlisted interior spot is refused without calling install_module.
+        let before = client.history().iter().filter(|c| c.command == "install_module").count();
+        let bad = InteriorSpot {
+            section_id: 302,
+            level: 0,
+            x: 9,
+            y: 9,
+            rotation: Some(0),
+            tip_x: None,
+            tip_y: None,
+        };
+        let err = execute_install(
+            &mut client,
+            Some("Ore Hold"),
+            Some(&ModuleTarget::ByName("Assembler".into())),
+            None,
+            Some(&bad),
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not among the game's listed fit spots"), "{err}");
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "install_module").count(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn move_module_retries_busy_and_confirms_placement() {
+        let mut client = MockClient::new();
+        client.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 601, "type_name": "Fuel Bay", "group_name": "Fuel", "online": true, "placement": {"section_id": 101, "level": 3, "x": 3, "y": 0}}
+            ]}),
+        );
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 601, "type_name": "Fuel Bay", "group_name": "Fuel", "online": true, "placement": {"section_id": 202, "level": 0, "x": -2, "y": -2}}
+            ]}),
+        );
+        client.set_default(
+            "list_fit_spots",
+            json!({"spots": [
+                {"section_id": 202, "level": 0, "x": -2, "y": -2, "rotation": 0}
+            ]}),
+        );
+        client.push_error(
+            "move_module",
+            GameError::new(-32000, "busy", "busy: A change is already waiting"),
+        );
+        client.push_reply("move_module", json!({"pending": true}));
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let spot = InteriorSpot {
+            section_id: 202,
+            level: 0,
+            x: -2,
+            y: -2,
+            rotation: Some(0),
+            tip_x: None,
+            tip_y: None,
+        };
+        let out = execute_move_module(&mut client, &ModuleTarget::ById(601), None, Some(&spot), &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["module_id"], 601);
+        let calls: Vec<_> = client.history().iter().filter(|c| c.command == "move_module").collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].arguments["section_id"], 202);
+        assert_eq!(calls[1].arguments["x"], -2);
+    }
+
+    #[tokio::test]
+    async fn deliver_section_prefers_root_and_returns_new_section_id() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 502, "type_name": "Assembler", "group_name": "Industry", "online": true}
+            ]}),
+        );
+        client.push_reply(
+            "list_sections",
+            json!({"sections": [
+                {"section_id": 100, "root": false, "free_connectors": [4]},
+                {"section_id": 200, "root": true, "free_connectors": [2]}
+            ]}),
+        );
+        client.set_default(
+            "list_sections",
+            json!({"sections": [
+                {"section_id": 100, "root": false, "free_connectors": [4]},
+                {"section_id": 200, "root": true, "free_connectors": []},
+                {"section_id": 300, "root": false, "free_connectors": [5, 6]}
+            ]}),
+        );
+        client.set_default(
+            "list_deliver_ports",
+            json!({"ports": [
+                {"port": [100, 4], "fits": [{"item_connector": 1, "rotation": 0}]},
+                {"port": [200, 2], "fits": [{"item_connector": 1, "rotation": 90}]}
+            ]}),
+        );
+        client.set_default("deliver_section", json!({"ok": true}));
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        let out = execute_deliver_section(
+            &mut client,
+            &ModuleTarget::ByName("Assembler".into()),
+            None,
+            None,
+            None,
+            None,
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["port"], json!([200, 2]));
+        assert_eq!(out["rotation"], 90);
+        assert_eq!(out["new_section_id"], 300);
+    }
+
+    #[tokio::test]
+    async fn detach_section_enforces_dry_run_guards_before_confirm() {
+        let confirm_err = |data: Value| {
+            let mut ge = GameError::new(-32000, "confirm_needed", "confirm detach");
+            ge.data = data;
+            ge
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // 1. Mismatched section count aborts without confirm:true.
+        let mut client = MockClient::new();
+        client.set_default("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}, {"section_id": 301}]}));
+        client.push_error(
+            "detach_section",
+            confirm_err(json!({"sections_leaving": [300, 301], "groups_lost": [], "links_cut": []})),
+        );
+        let err = execute_detach_section(&mut client, 200, 2, Some(1), &[], false, false, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expected 1 section(s) leaving, got 2"), "{err}");
+        assert!(
+            !client
+                .history()
+                .iter()
+                .any(|c| c.command == "detach_section" && c.arguments["confirm"] == true)
+        );
+
+        // 2. Non-empty groups_lost aborts when allow_groups_lost is false.
+        let mut client = MockClient::new();
+        client.set_default("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}]}));
+        client.push_error(
+            "detach_section",
+            confirm_err(json!({"sections_leaving": [300], "groups_lost": ["Fuel"], "links_cut": []})),
+        );
+        let err = execute_detach_section(&mut client, 200, 2, Some(1), &[300], false, false, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("groups_lost is non-empty"), "{err}");
+        assert_eq!(client.history().iter().filter(|c| c.command == "detach_section").count(), 1);
+
+        // 3. Non-empty links_cut aborts when allow_links_cut is false.
+        let mut client = MockClient::new();
+        client.set_default("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}]}));
+        client.push_error(
+            "detach_section",
+            confirm_err(json!({"sections_leaving": [300], "groups_lost": [], "links_cut": [{"source": 1, "target": 2}]})),
+        );
+        let err = execute_detach_section(&mut client, 200, 2, Some(1), &[300], false, false, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("links_cut is non-empty"), "{err}");
+        assert_eq!(client.history().iter().filter(|c| c.command == "detach_section").count(), 1);
+
+        // 4. Clean dry run proceeds to confirm:true and waits for section count drop.
+        let mut client = MockClient::new();
+        client.push_reply("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}, {"section_id": 301}]}));
+        client.set_default("list_sections", json!({"sections": [{"section_id": 200}]}));
+        client.push_error(
+            "detach_section",
+            confirm_err(json!({"sections_leaving": [300, 301], "groups_lost": [], "links_cut": []})),
+        );
+        client.push_reply("detach_section", json!({"detached": true}));
+        let out = execute_detach_section(&mut client, 200, 2, Some(2), &[300, 301], false, false, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["sections_leaving"], json!([300, 301]));
+        let calls: Vec<_> = client.history().iter().filter(|c| c.command == "detach_section").collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments["confirm"], false);
+        assert_eq!(calls[1].arguments["confirm"], true);
+    }
+
+    #[tokio::test]
+    async fn link_unlink_and_move_cargo_work() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 701, "type_name": "Handling Room", "group_name": "Weapon", "online": true},
+                {"module_id": 702, "type_name": "Cutting Laser", "group_name": "Weapon", "online": true},
+                {"module_id": 703, "type_name": "Railgun", "group_name": "Weapon", "online": false}
+            ]}),
+        );
+        client.set_default("link_modules", json!({"linked": true}));
+        client.set_default("unlink_modules", json!({"unlinked": true}));
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 801, "name": "Cargo Hold #A"},
+                    {"container_id": 802, "name": "Cargo Hold #B"}
+                ],
+                "items": [
+                    {"item_id": 901, "type_name": "Thruster", "quantity": 2.0, "container_id": 801},
+                    {"item_id": 902, "type_name": "M-Lens", "quantity": 1.0, "container_id": 802}
+                ]
+            }),
+        );
+        client.set_default("move_to_container", json!({"moved": 1.0, "container_id": 802}));
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        execute_link_modules(
+            &mut client,
+            &ModuleTarget::ByName("Handling Room".into()),
+            &ModuleTarget::ByName("Cutting Laser".into()),
+            Some(&ModuleTarget::ById(703)),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        let link_call = client.history().iter().rfind(|c| c.command == "link_modules").unwrap();
+        assert_eq!(link_call.arguments, json!({"source_id": 701, "target_id": 702, "swap_off": 703}));
+
+        execute_unlink_modules(
+            &mut client,
+            &ModuleTarget::ById(701),
+            &ModuleTarget::ById(702),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        let unlink_call = client.history().iter().rfind(|c| c.command == "unlink_modules").unwrap();
+        assert_eq!(unlink_call.arguments, json!({"source_id": 701, "target_id": 702}));
+
+        let moved = execute_move_cargo(
+            &mut client,
+            Some("Thruster"),
+            None,
+            None,
+            Some("Cargo Hold #B"),
+            Some(1.0),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved["moved"], true);
+        let mc = client.history().iter().rfind(|c| c.command == "move_to_container").unwrap();
+        assert_eq!(mc.arguments, json!({"item_id": 901, "container_id": 802, "quantity": 1.0}));
+
+        // Already in target container is a no-op without calling move_to_container again.
+        let before = client.history().iter().filter(|c| c.command == "move_to_container").count();
+        let same = execute_move_cargo(
+            &mut client,
+            Some("M-Lens"),
+            None,
+            Some(802),
+            None,
+            None,
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same["already_there"], true);
+        assert_eq!(client.history().iter().filter(|c| c.command == "move_to_container").count(), before);
+    }
+
+    #[tokio::test]
+    async fn merge_section_enforces_preview_exterior_and_load_guards() {
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // 1. Exterior count > 15 aborts without calling merge_section.
+        let mut client = MockClient::new();
+        client.set_default("list_sections", json!({"sections": [{"section_id": 100}]}));
+        client.set_default(
+            "get_merge_preview",
+            json!({"mergeable": true, "exterior_modules": {"now": 10, "after": 16, "limit": 15}, "sections": []}),
+        );
+        let err = execute_merge_section(&mut client, None, None, false, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceed limit (15)"), "{err}");
+        assert!(!client.history().iter().any(|c| c.command == "merge_section"));
+
+        // 2. Critical load aborts even with allow_overloaded=true.
+        let mut client = MockClient::new();
+        client.set_default("list_sections", json!({"sections": [{"section_id": 100}]}));
+        client.set_default(
+            "get_merge_preview",
+            json!({"mergeable": true, "exterior_modules": {"now": 8, "after": 10, "limit": 15}, "sections": [{"section_id": 100, "load_mark": "Critical"}]}),
+        );
+        let err = execute_merge_section(&mut client, None, None, true, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("critical load"), "{err}");
+        assert!(!client.history().iter().any(|c| c.command == "merge_section"));
+
+        // 3. Clean preview proceeds to merge_section.
+        let mut client = MockClient::new();
+        client.push_reply("list_sections", json!({"sections": [{"section_id": 100}]}));
+        client.set_default("list_sections", json!({"sections": [{"section_id": 100}, {"section_id": 200}]}));
+        client.set_default(
+            "get_merge_preview",
+            json!({"mergeable": true, "exterior_modules": {"now": 8, "after": 10, "limit": 15}, "sections": [{"section_id": 100, "load_mark": ""}]}),
+        );
+        client.set_default("merge_section", json!({"merged": true}));
+        let out = execute_merge_section(&mut client, None, None, false, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["result"]["merged"], true);
+        assert!(client.history().iter().any(|c| c.command == "merge_section"));
+    }
+
+    #[test]
+    fn shipbuilding_steps_lint_validation() {
+        use crate::lint::{LintOptions, Severity, lint_mission};
+        use crate::mission::parse_mission_doc_str;
+
+        let valid = r#"{
+            "format": 1,
+            "name": "section-assembly",
+            "allow": { "scopes": ["observe", "cargo", "ship"] },
+            "steps": [
+                { "do": "deliver_section", "module": "Assembler", "section_id": 200 },
+                { "do": "install", "type": "Cargo Hold", "from_module": "Assembler", "spot": { "section_id": 300, "level": 0, "x": -2, "y": -5, "rotation": 0 } },
+                { "do": "move_module", "module": "Fuel Bay", "spot": { "section_id": 300, "level": 0, "x": 2, "y": -5, "rotation": 90 } },
+                { "do": "move_cargo", "type": "Thruster", "container_id": 802 },
+                { "do": "link_modules", "source": "Handling Room", "target": "Cutting Laser" },
+                { "do": "unlink_modules", "source": "Handling Room", "target": "Cutting Laser" },
+                { "do": "detach_section", "section_id": 200, "connector_id": 2, "expected_sections_leaving": 1 },
+                { "do": "merge_section", "max_exterior": 15 }
+            ]
+        }"#;
+        let doc = parse_mission_doc_str(valid).unwrap();
+        let report = lint_mission(&doc, LintOptions { strict: true });
+        assert!(
+            report.diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "unexpected strict lint errors: {:?}",
+            report.diagnostics
+        );
+
+        let missing_expect = parse_mission_doc_str(
+            r#"{"format": 1, "name": "bad-detach", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "detach_section", "section_id": 200, "connector_id": 2}]}"#,
+        )
+        .unwrap();
+        let r = lint_mission(&missing_expect, LintOptions { strict: true });
+        assert!(r.diagnostics.iter().any(|d| d.code == "detach_missing_expectation"));
+
+        let bad_rot = parse_mission_doc_str(
+            r#"{"format": 1, "name": "bad-rot", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "move_module", "module": "Fuel Bay", "spot": {"section_id": 300, "level": 0, "x": 0, "y": 0, "rotation": 45}}]}"#,
+        )
+        .unwrap();
+        let r = lint_mission(&bad_rot, LintOptions { strict: true });
+        assert!(r.diagnostics.iter().any(|d| d.code == "invalid_spot_rotation"));
     }
 }

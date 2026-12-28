@@ -450,9 +450,34 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
             let label = fuel_type.as_deref().unwrap_or("fuel").to_ascii_lowercase();
             claims.push(ResourceClaim::Material(format!("fuel:{label}")));
         }
-        Step::Install { module_type }
-        | Step::InstallExterior { module_type, .. } => {
+        Step::Install {
+            module_type,
+            from_module,
+            ..
+        } => {
+            if let Some(module_type) = module_type {
+                claims.push(ResourceClaim::Material(format!("module:{}", module_type.to_ascii_lowercase())));
+            }
+            if let Some(builder) = from_module {
+                claims.push(ResourceClaim::Machine(builder.describe().to_ascii_lowercase()));
+            }
+        }
+        Step::InstallExterior { module_type, .. } => {
             claims.push(ResourceClaim::Material(format!("module:{}", module_type.to_ascii_lowercase())));
+        }
+        Step::MoveModule { module, .. } => {
+            claims.push(ResourceClaim::Machine(module.describe().to_ascii_lowercase()));
+        }
+        Step::DeliverSection { module, .. } => {
+            claims.push(ResourceClaim::Machine(module.describe().to_ascii_lowercase()));
+            claims.push(ResourceClaim::Hull);
+        }
+        Step::LinkModules { source, target, .. } | Step::UnlinkModules { source, target } => {
+            claims.push(ResourceClaim::Machine(source.describe().to_ascii_lowercase()));
+            claims.push(ResourceClaim::Machine(target.describe().to_ascii_lowercase()));
+        }
+        Step::DetachSection { .. } | Step::MergeSection { .. } | Step::MoveCargo { .. } => {
+            claims.push(ResourceClaim::Hull);
         }
         Step::Uninstall { module_type, module_id } => {
             if let Some(module_type) = module_type {

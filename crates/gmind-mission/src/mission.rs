@@ -1023,7 +1023,10 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 bail!("install requires one module type");
             }
             Ok(Step::Install {
-                module_type: tokens[1].clone(),
+                module_type: Some(tokens[1].clone()),
+                from_module: None,
+                section_id: None,
+                spot: None,
             })
         }
         "install_exterior" => {
@@ -2149,7 +2152,18 @@ fn format_plain_step(step: &Step) -> Result<String> {
                 if *online { "online" } else { "offline" }
             ))
         }
-        Step::Install { module_type } => Ok(format!("install \"{module_type}\"")),
+        Step::Install {
+            module_type,
+            from_module,
+            section_id,
+            spot,
+        } => {
+            if from_module.is_some() || section_id.is_some() || spot.is_some() {
+                bail!("cannot format install with from_module, section_id, or spot into portable plain text");
+            }
+            let name = module_type.as_deref().context("install requires type")?;
+            Ok(format!("install \"{name}\""))
+        }
         Step::InstallExterior {
             module_type,
             facing,
@@ -2163,6 +2177,13 @@ fn format_plain_step(step: &Step) -> Result<String> {
                 None => Ok(format!("install_exterior \"{module_type}\"")),
             }
         }
+        Step::MoveModule { .. } => bail!("cannot format move_module into portable plain text"),
+        Step::DeliverSection { .. } => bail!("cannot format deliver_section into portable plain text"),
+        Step::DetachSection { .. } => bail!("cannot format detach_section into portable plain text"),
+        Step::LinkModules { .. } => bail!("cannot format link_modules into portable plain text"),
+        Step::UnlinkModules { .. } => bail!("cannot format unlink_modules into portable plain text"),
+        Step::MoveCargo { .. } => bail!("cannot format move_cargo into portable plain text"),
+        Step::MergeSection { .. } => bail!("cannot format merge_section into portable plain text"),
         Step::Uninstall {
             module_type,
             module_id,
@@ -2861,9 +2882,14 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
             "switches the power or modules of another ship".into(),
         ),
         (
-            has(|step| step.rights().contains(&Right::Jettison) && !matches!(step, Step::CanPut { .. })),
+            has(|step| matches!(step, Step::DetachSection { .. } | Step::MergeSection { .. })),
+            "detaches or merges hull sections".into(),
+        ),
+        (
+            has(|step| step.rights().contains(&Right::Jettison) && !matches!(step, Step::CanPut { .. } | Step::MoveCargo { .. })),
             "throws cheap goods out of a full hold".into(),
         ),
+        (has(|step| matches!(step, Step::MoveCargo { .. })), "moves cargo between containers on the ship".into()),
         (hands_over, "puts named goods into a jettison can in space".into()),
         (
             has(|step| matches!(
@@ -2993,7 +3019,27 @@ pub(crate) fn describe_step(step: &Step) -> String {
             target.describe(),
             if *online { "online" } else { "offline" }
         ),
-        Step::Install { module_type } => format!("Install interior module \"{module_type}\""),
+        Step::Install {
+            module_type,
+            from_module,
+            section_id,
+            spot,
+        } => {
+            let what = match (module_type, from_module) {
+                (Some(t), Some(b)) => format!("interior module \"{t}\" directly from {}", b.describe()),
+                (Some(t), None) => format!("interior module \"{t}\""),
+                (None, Some(b)) => format!("finished output directly from {}", b.describe()),
+                (None, None) => "interior module".into(),
+            };
+            match (spot, section_id) {
+                (Some(s), _) => format!(
+                    "Install {what} at section {} level {} ({}, {}) rotation {:?}",
+                    s.section_id, s.level, s.x, s.y, s.rotation
+                ),
+                (None, Some(sec)) => format!("Install {what} onto section {sec}"),
+                (None, None) => format!("Install {what}"),
+            }
+        }
         Step::InstallExterior {
             module_type,
             facing,
@@ -3008,6 +3054,80 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 facing
             ),
         },
+        Step::MoveModule {
+            module,
+            section_id,
+            spot,
+        } => match (spot, section_id) {
+            (Some(s), _) => format!(
+                "Move {} to section {} level {} ({}, {}) rotation {:?}",
+                module.describe(),
+                s.section_id,
+                s.level,
+                s.x,
+                s.y,
+                s.rotation
+            ),
+            (None, Some(sec)) => format!("Move {} onto section {sec}", module.describe()),
+            (None, None) => format!("Move {}", module.describe()),
+        },
+        Step::DeliverSection {
+            module,
+            section_id,
+            connector_id,
+            ..
+        } => format!(
+            "Deliver completed Section from {} (section {:?}, connector {:?})",
+            module.describe(),
+            section_id,
+            connector_id
+        ),
+        Step::DetachSection {
+            section_id,
+            connector_id,
+            expected_sections_leaving,
+            expected_section_ids,
+            ..
+        } => format!(
+            "Dry-run and detach joint ({section_id}, {connector_id}) expecting {:?} section(s) {:?}",
+            expected_sections_leaving, expected_section_ids
+        ),
+        Step::LinkModules {
+            source,
+            target,
+            swap_off,
+        } => match swap_off {
+            Some(old) => format!(
+                "Link {} to {} (swapping off {})",
+                source.describe(),
+                target.describe(),
+                old.describe()
+            ),
+            None => format!("Link {} to {}", source.describe(), target.describe()),
+        },
+        Step::UnlinkModules { source, target } => {
+            format!("Unlink {} from {}", source.describe(), target.describe())
+        }
+        Step::MoveCargo {
+            item_type,
+            item_id,
+            container_id,
+            container,
+            quantity,
+        } => format!(
+            "Move cargo (type {:?}, item_id {:?}, qty {:?}) into container (id {:?}, name {:?})",
+            item_type, item_id, quantity, container_id, container
+        ),
+        Step::MergeSection {
+            ball_id,
+            max_exterior,
+            allow_overloaded,
+        } => format!(
+            "Preview and merge docked Section (ball_id {:?}, max_exterior {}, allow_overloaded {})",
+            ball_id,
+            max_exterior.unwrap_or(15),
+            allow_overloaded
+        ),
         Step::Uninstall {
             module_type,
             module_id,

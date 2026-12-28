@@ -389,6 +389,32 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::Install {
+                module_type,
+                from_module,
+                spot,
+                ..
+            } => {
+                if from_module.is_none() && module_type.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "install_missing_source".into(),
+                        message: "install step requires type or from_module".into(),
+                    });
+                }
+                if let Some(spot) = spot
+                    && let Some(rot) = spot.rotation
+                    && !matches!(rot, 0 | 90 | 180 | 270)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_spot_rotation".into(),
+                        message: format!("install spot rotation must be 0, 90, 180, or 270, got {rot}"),
+                    });
+                }
+            }
             Step::InstallExterior { spot: Some(spot), .. } => {
                 if let Some(rot) = spot.rotation
                     && !(0..=3).contains(&rot)
@@ -398,6 +424,96 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         step: Some(idx),
                         code: "invalid_spot_rotation".into(),
                         message: format!("install_exterior spot rotation must be in 0..=3, got {rot}"),
+                    });
+                }
+            }
+            Step::MoveModule {
+                section_id,
+                spot,
+                ..
+            } => {
+                if section_id.is_none() && spot.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "move_module_missing_destination".into(),
+                        message: "move_module requires section_id or spot".into(),
+                    });
+                }
+                if let Some(spot) = spot
+                    && let Some(rot) = spot.rotation
+                    && !matches!(rot, 0 | 90 | 180 | 270)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_spot_rotation".into(),
+                        message: format!("move_module spot rotation must be 0, 90, 180, or 270, got {rot}"),
+                    });
+                }
+            }
+            Step::DeliverSection { rotation: Some(rot), .. } => {
+                if !matches!(rot, 0 | 90 | 180 | 270) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_spot_rotation".into(),
+                        message: format!("deliver_section rotation must be 0, 90, 180, or 270, got {rot}"),
+                    });
+                }
+            }
+            Step::DetachSection {
+                expected_sections_leaving,
+                expected_section_ids,
+                ..
+            } => {
+                if expected_sections_leaving.is_none() && expected_section_ids.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "detach_missing_expectation".into(),
+                        message: "detach_section requires expected_sections_leaving or expected_section_ids so dry-run guards cannot be bypassed".into(),
+                    });
+                } else if *expected_sections_leaving == Some(0) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "detach_zero_expected".into(),
+                        message: "detach_section expected_sections_leaving must be at least 1".into(),
+                    });
+                }
+            }
+            Step::MoveCargo {
+                item_type,
+                item_id,
+                container_id,
+                container,
+                quantity,
+            } => {
+                if item_id.is_none() && item_type.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "move_cargo_missing_item".into(),
+                        message: "move_cargo requires type or item_id".into(),
+                    });
+                }
+                if container_id.is_none() && container.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "move_cargo_missing_container".into(),
+                        message: "move_cargo requires container_id or container".into(),
+                    });
+                }
+                if let Some(q) = quantity
+                    && (!q.is_finite() || *q <= 0.0)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_quantity".into(),
+                        message: "move_cargo quantity must be finite and above 0".into(),
                     });
                 }
             }

@@ -101,6 +101,22 @@ pub struct ExteriorSpot {
     pub rotation: Option<i64>,
 }
 
+/// Exact interior placement spot (`list_fit_spots`, `install_module`, `move_module`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InteriorSpot {
+    pub section_id: u64,
+    pub level: i64,
+    pub x: i64,
+    pub y: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_x: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_y: Option<i64>,
+}
+
 /// Target matching a fitted ship module resolved by type name (for example `"Emergency Printer"` or `"Leap"`),
 /// or by legacy numeric `module_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -358,8 +374,15 @@ pub enum Step {
         online: bool,
     },
     Install {
-        #[serde(rename = "type")]
-        module_type: String,
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        module_type: Option<String>,
+        /// Direct install from a finished printer/assembler job via negative `module_id` (no `collect_output`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_module: Option<ModuleTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<InteriorSpot>,
     },
     InstallExterior {
         #[serde(rename = "type")]
@@ -368,6 +391,74 @@ pub enum Step {
         facing: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spot: Option<ExteriorSpot>,
+    },
+    MoveModule {
+        module: ModuleTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<InteriorSpot>,
+    },
+    DeliverSection {
+        /// Builder module holding the finished Section job.
+        module: ModuleTarget,
+        /// Target section to attach onto; defaults to the root section when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connector_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_connector: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation: Option<i64>,
+    },
+    DetachSection {
+        section_id: u64,
+        connector_id: u64,
+        /// Expected number of sections leaving in the `confirm: false` dry run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sections_leaving: Option<usize>,
+        /// Expected exact section IDs leaving in the `confirm: false` dry run.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expected_section_ids: Vec<u64>,
+        #[serde(default)]
+        allow_groups_lost: bool,
+        #[serde(default)]
+        allow_links_cut: bool,
+    },
+    LinkModules {
+        source: ModuleTarget,
+        target: ModuleTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swap_off: Option<ModuleTarget>,
+    },
+    UnlinkModules {
+        source: ModuleTarget,
+        target: ModuleTarget,
+    },
+    MoveCargo {
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        item_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        quantity: Option<f64>,
+    },
+    MergeSection {
+        /// Optional docked target ball_id when docked to multiple assemblies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ball_id: Option<String>,
+        /// Maximum exterior module count allowed after merge (defaults to 15).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_exterior: Option<u64>,
+        /// Allow overloaded (non-critical) load marks in the merge preview.
+        #[serde(default)]
+        allow_overloaded: bool,
     },
     Uninstall {
         #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
@@ -981,6 +1072,19 @@ impl Step {
             }
             Step::Install { .. } => base("install", OBS_SHIP, ShipSystem),
             Step::InstallExterior { .. } => base("install_exterior", OBS_SHIP, ShipSystem),
+            Step::MoveModule { .. } => base("move_module", OBS_SHIP, ShipSystem),
+            Step::DeliverSection { .. } => base("deliver_section", OBS_SHIP, ShipSystem),
+            Step::DetachSection { .. } => {
+                StepSpec { rights: OTHER_SHIPS, ..base("detach_section", OBS_SHIP, HullMotion) }
+            }
+            Step::LinkModules { .. } => base("link_modules", OBS_SHIP, ShipSystem),
+            Step::UnlinkModules { .. } => base("unlink_modules", OBS_SHIP, ShipSystem),
+            Step::MoveCargo { .. } => {
+                StepSpec { rights: JETTISON, ..base("move_cargo", OBS_CARGO, CargoTransfer) }
+            }
+            Step::MergeSection { .. } => {
+                StepSpec { rights: OTHER_SHIPS, ..base("merge_section", OBS_SHIP, HullMotion) }
+            }
             Step::Uninstall { .. } => base("uninstall", OBS_SHIP, ShipSystem),
             Step::SetModuleOnline { .. } => base("set_module_online", OBS_SHIP, ShipSystem),
             Step::RenameShip { .. } => base("rename_ship", OBS_SHIP, ShipSystem),
@@ -1599,14 +1703,56 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "install",
         executable: true,
-        fields: "type",
-        summary: "Fit an interior module from cargo by type name",
+        fields: "type?, from_module?, section_id?, spot?",
+        summary: "Fit an interior module from cargo or directly from a finished printer/assembler job (via negative module_id) onto an optional section or exact listed fit spot",
     },
     StepDoc {
         kind: "install_exterior",
         executable: true,
         fields: "type, facing?, spot?",
         summary: "Fit an exterior module from cargo by type name on an optional hull facing or exact listed fit spot",
+    },
+    StepDoc {
+        kind: "move_module",
+        executable: true,
+        fields: "module, section_id?, spot?",
+        summary: "Move a fitted interior module to another section or exact listed fit spot",
+    },
+    StepDoc {
+        kind: "deliver_section",
+        executable: true,
+        fields: "module, section_id?, connector_id?, item_connector?, rotation?",
+        summary: "Deliver a completed Section from a builder onto a free ship port and wait for list_sections confirmation",
+    },
+    StepDoc {
+        kind: "detach_section",
+        executable: true,
+        fields: "section_id, connector_id, expected_sections_leaving?, expected_section_ids?, allow_groups_lost?, allow_links_cut?",
+        summary: "Run a mandatory confirm:false detach dry run, verify leaving sections/groups/links, then detach with confirm:true",
+    },
+    StepDoc {
+        kind: "link_modules",
+        executable: true,
+        fields: "source, target, swap_off?",
+        summary: "Link two fitted modules (optionally swapping off an existing link on a full target)",
+    },
+    StepDoc {
+        kind: "unlink_modules",
+        executable: true,
+        fields: "source, target",
+        summary: "Unlink two linked fitted modules",
+    },
+    StepDoc {
+        kind: "move_cargo",
+        executable: true,
+        fields: "type?, item_id?, container_id?, container?, quantity?",
+        summary: "Move a cargo stack (or partial quantity) into a target container on the ship",
+    },
+    StepDoc {
+        kind: "merge_section",
+        executable: true,
+        fields: "ball_id?, max_exterior?, allow_overloaded?",
+        summary: "Inspect get_merge_preview for exterior limit and load safety, then merge the docked Section or Assembly",
     },
     StepDoc {
         kind: "uninstall",
@@ -1837,7 +1983,9 @@ fn parse_step(item: &Value) -> Result<MissionStep> {
     if let Some(kind) = item["do"].as_str() {
         item.as_object().into_iter().flatten().try_for_each(|(field, _)| refuse_old_field(kind, field))?;
     }
-    if let Some(id) = item["target"].as_str().filter(|id| id.parse::<u64>().is_err()) {
+    if !matches!(item["do"].as_str(), Some("link_modules" | "unlink_modules"))
+        && let Some(id) = item["target"].as_str().filter(|id| id.parse::<u64>().is_err())
+    {
         let named = format!(r#"{{"type": {id:?}}} or {{"assembly": {id:?}}}"#);
         bail!("{id:?} is no ball id, which is a number: name the target as {named}");
     }
@@ -2014,6 +2162,10 @@ mod tests {
                 {"do": "kite_drill", "unarmed": true, "ship": "Bench"},
                 {"do": "duo_cast", "role": "carry", "partner": "Wing", "point": [1.0, 2.0, 3.0]},
                 {"do": "duo_cast", "role": "ride", "partner": "Lead", "point": [1.0, 2.0, 3.0]},
+                {"do": "move_module", "module": "Fuel Bay", "section_id": 1001},
+                {"do": "deliver_section", "module": "Assembler"},
+                {"do": "link_modules", "source": "Handling Room", "target": "Cutting Laser"},
+                {"do": "unlink_modules", "source": "Handling Room", "target": "Cutting Laser"},
             ])),
             (&[Right::LeaveSystem], json!([
                 {"do": "laid_cast", "system": "SYS-B"},
@@ -2023,8 +2175,10 @@ mod tests {
             (&[Right::OtherShips], json!([
                 {"do": "board_ship", "target": hull}, {"do": "set_assembly_power", "target": hull},
                 {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
+                {"do": "detach_section", "section_id": 1001, "connector_id": 2, "expected_sections_leaving": 1},
+                {"do": "merge_section"},
             ])),
-            (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "can_put", "items": {"Water": 50}}, {"do": "wreck_round"}, {"do": "acquire", "item": "Displacement Shield", "loot": true}])),
+            (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "can_put", "items": {"Water": 50}}, {"do": "move_cargo", "type": "Thruster", "container_id": 5001}, {"do": "wreck_round"}, {"do": "acquire", "item": "Displacement Shield", "loot": true}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
             (&[Right::Jettison, Right::Fire], json!([{"do": "kite_drill", "loot_kills": true}])),
             (&[Right::Fire, Right::AttackPlayer], json!([
@@ -2129,6 +2283,13 @@ mod tests {
             {"do": "uninstall", "type": "Thruster"},
             {"do": "set_module_online", "module": "Thruster", "online": true},
             {"do": "rename_ship", "name": "Scout"},
+            {"do": "move_module", "module": "Fuel Bay", "section_id": 1001},
+            {"do": "deliver_section", "module": "Assembler"},
+            {"do": "detach_section", "section_id": 1001, "connector_id": 2, "expected_sections_leaving": 1},
+            {"do": "link_modules", "source": "Handling Room", "target": "Cutting Laser"},
+            {"do": "unlink_modules", "source": "Handling Room", "target": "Cutting Laser"},
+            {"do": "move_cargo", "type": "Thruster", "container_id": 5001},
+            {"do": "merge_section"},
             {"do": "shield", "up": true},
             {"do": "craft", "recipe_id": 1},
             {"do": "finish_orders"},

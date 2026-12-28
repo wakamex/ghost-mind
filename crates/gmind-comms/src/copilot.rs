@@ -1305,7 +1305,7 @@ mod tests {
             .unwrap();
         assert_eq!(flies.as_deref(), Some("step-can_put-201"));
 
-        // 3. board_ship requires Right::OtherShips even with a live ball_id.
+        // 3. board_ship, detach_section, and merge_section require Right::OtherShips.
         let board = r#"{"do": "board_ship", "target": "9000000000000000001"}"#;
         let denied = cockpit
             .carry_out(&pilot(vec![]), &npub, Given { at_ms: 300, order: Order::Step(board.into()) })
@@ -1314,6 +1314,36 @@ mod tests {
         assert!(denied.contains("other-ships"), "{denied}");
         assert!(cockpit
             .carry_out(&pilot(vec![Right::OtherShips]), &npub, Given { at_ms: 301, order: Order::Step(board.into()) })
+            .is_ok());
+
+        let detach = r#"{"do": "detach_section", "section_id": 200, "connector_id": 2, "expected_sections_leaving": 1}"#;
+        let denied = cockpit
+            .carry_out(&pilot(vec![]), &npub, Given { at_ms: 310, order: Order::Step(detach.into()) })
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("other-ships"), "{denied}");
+        assert!(cockpit
+            .carry_out(&pilot(vec![Right::OtherShips]), &npub, Given { at_ms: 311, order: Order::Step(detach.into()) })
+            .is_ok());
+
+        let merge = r#"{"do": "merge_section"}"#;
+        let denied = cockpit
+            .carry_out(&pilot(vec![]), &npub, Given { at_ms: 320, order: Order::Step(merge.into()) })
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("other-ships"), "{denied}");
+        assert!(cockpit
+            .carry_out(&pilot(vec![Right::OtherShips]), &npub, Given { at_ms: 321, order: Order::Step(merge.into()) })
+            .is_ok());
+
+        let move_cargo = r#"{"do": "move_cargo", "type": "Thruster", "container_id": 802}"#;
+        let denied = cockpit
+            .carry_out(&pilot(vec![]), &npub, Given { at_ms: 330, order: Order::Step(move_cargo.into()) })
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("jettison"), "{denied}");
+        assert!(cockpit
+            .carry_out(&pilot(vec![Right::Jettison]), &npub, Given { at_ms: 331, order: Order::Step(move_cargo.into()) })
             .is_ok());
 
         // 4. Raw call steps and multi-step payloads are still strictly refused.

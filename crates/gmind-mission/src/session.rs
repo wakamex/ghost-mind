@@ -925,6 +925,13 @@ fn step_needs_uncloaked(step: &Step) -> bool {
             | Step::SetModuleOnline { .. }
             | Step::Install { .. }
             | Step::InstallExterior { .. }
+            | Step::MoveModule { .. }
+            | Step::DeliverSection { .. }
+            | Step::DetachSection { .. }
+            | Step::LinkModules { .. }
+            | Step::UnlinkModules { .. }
+            | Step::MoveCargo { .. }
+            | Step::MergeSection { .. }
             | Step::Uninstall { .. }
             | Step::Shield { up: true }
     )
@@ -951,6 +958,10 @@ fn step_needs_shield_down(step: &Step) -> bool {
             | Step::Refuel { .. }
             | Step::Install { .. }
             | Step::InstallExterior { .. }
+            | Step::MoveModule { .. }
+            | Step::LinkModules { .. }
+            | Step::UnlinkModules { .. }
+            | Step::MoveCargo { .. }
             | Step::Uninstall { .. }
             | Step::SetModuleOnline { .. }
             | Step::RenameShip { .. }

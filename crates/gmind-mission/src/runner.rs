@@ -11,8 +11,9 @@ use crate::exec::combat::FightTrack;
 use crate::exec::craft::is_no_active_job_error;
 use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, see_emptied, undock};
 use crate::exec::fit::{
-    execute_install, execute_install_exterior, execute_rename_ship, execute_set_module_online,
-    execute_uninstall,
+    execute_deliver_section, execute_detach_section, execute_install, execute_install_exterior,
+    execute_link_modules, execute_merge_section, execute_move_cargo, execute_move_module,
+    execute_rename_ship, execute_set_module_online, execute_uninstall, execute_unlink_modules,
 };
 use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded};
 use crate::exec::gun_power::GunPower;
@@ -773,9 +774,24 @@ async fn execute_step_inner(
             ))
             .await?
         }
-        Step::Install { module_type } => {
+        Step::Install {
+            module_type,
+            from_module,
+            section_id,
+            spot,
+        } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| execute_install(client, module_type, &mut ctx)).await?
+            on_heap(|| {
+                execute_install(
+                    client,
+                    module_type.as_deref(),
+                    from_module.as_ref(),
+                    *section_id,
+                    spot.as_ref(),
+                    &mut ctx,
+                )
+            })
+            .await?
         }
         Step::InstallExterior {
             module_type,
@@ -784,6 +800,108 @@ async fn execute_step_inner(
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             on_heap(|| execute_install_exterior(client, module_type, facing.as_deref(), spot.as_ref(), &mut ctx)).await?
+        }
+        Step::MoveModule {
+            module,
+            section_id,
+            spot,
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| execute_move_module(client, module, *section_id, spot.as_ref(), &mut ctx)).await?
+        }
+        Step::DeliverSection {
+            module,
+            section_id,
+            connector_id,
+            item_connector,
+            rotation,
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| {
+                execute_deliver_section(
+                    client,
+                    module,
+                    *section_id,
+                    *connector_id,
+                    *item_connector,
+                    *rotation,
+                    &mut ctx,
+                )
+            })
+            .await?
+        }
+        Step::DetachSection {
+            section_id,
+            connector_id,
+            expected_sections_leaving,
+            expected_section_ids,
+            allow_groups_lost,
+            allow_links_cut,
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| {
+                execute_detach_section(
+                    client,
+                    *section_id,
+                    *connector_id,
+                    *expected_sections_leaving,
+                    expected_section_ids,
+                    *allow_groups_lost,
+                    *allow_links_cut,
+                    &mut ctx,
+                )
+            })
+            .await?
+        }
+        Step::LinkModules {
+            source,
+            target,
+            swap_off,
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| execute_link_modules(client, source, target, swap_off.as_ref(), &mut ctx)).await?
+        }
+        Step::UnlinkModules { source, target } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| execute_unlink_modules(client, source, target, &mut ctx)).await?
+        }
+        Step::MoveCargo {
+            item_type,
+            item_id,
+            container_id,
+            container,
+            quantity,
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| {
+                execute_move_cargo(
+                    client,
+                    item_type.as_deref(),
+                    *item_id,
+                    *container_id,
+                    container.as_deref(),
+                    *quantity,
+                    &mut ctx,
+                )
+            })
+            .await?
+        }
+        Step::MergeSection {
+            ball_id,
+            max_exterior,
+            allow_overloaded,
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| {
+                execute_merge_section(
+                    client,
+                    ball_id.as_deref(),
+                    *max_exterior,
+                    *allow_overloaded,
+                    &mut ctx,
+                )
+            })
+            .await?
         }
         Step::Uninstall {
             module_type,
