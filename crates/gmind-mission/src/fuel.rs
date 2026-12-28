@@ -665,8 +665,7 @@ pub fn estimate_goal_trip_fuel_kg(
             | Step::DuoCast { .. }
             | Step::StaticCast { .. }
             | Step::Backtrack { .. }
-            | Step::WreckRound { .. }
-            | Step::KiteDrill { .. } => {
+            | Step::WreckRound { .. } => {
                 outbound_casts = outbound_casts.saturating_add(1);
             }
             Step::Jump { .. } => {

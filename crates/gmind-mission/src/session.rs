@@ -596,8 +596,9 @@ struct FuelWatch {
     was_below_bingo: Option<bool>,
     /// Whether it was below the reserve, and too low for the way home or a cast.
     was_low: [bool; 2],
-    /// Last emitted `fuel_unsolved` reason so the hook fires once per distinct blocker.
-    unsolved_reason: Option<String>,
+    /// Last emitted `fuel_unsolved` stable key (material + blocker kind) so the hook fires once
+    /// per distinct blocker without re-firing when fuel mass changes slightly.
+    unsolved_key: Option<String>,
     /// Backoff timestamps after a failed resupply mission per material kind `[electrolysis, combustible]`.
     resupply_failed_at: [Option<Instant>; 2],
 }
@@ -619,8 +620,9 @@ struct Tick {
     headroom: Option<FuelHeadroom>,
     /// Whether the daemon wants the Emergency Printer for fuel.
     wants_fuel: bool,
-    /// Outbound goal held for pre-departure fuel printing, refueling, or material resupply.
-    fuel_hold_goal: Option<String>,
+    /// Outbound goal held for pre-departure fuel printing, refueling, or material resupply,
+    /// paired with a short reason including the fuel shortfall.
+    fuel_hold_goal: Option<(String, String)>,
     orders: Vec<CommandProposal>,
     /// The goals that have to wait until they may go on, each with the reason.
     held: Vec<String>,
@@ -2845,14 +2847,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
         (fuel_kg < full_target && cap_kg - fuel_kg >= MIN_LOADABLE_FUEL_STACK_KG).then_some(full_target)
     }
 
-    /// Returns the total trip fuel requirement (kg) for the first queued outbound mission when
-    /// bingo fuel is enforced, or `None` if no outbound mission is queued.
+    /// Returns the total trip fuel requirement (kg) for the first not-yet-started outbound mission
+    /// when bingo fuel is enforced, or `None` if no such outbound mission is queued.
     fn pre_departure_fuel_target(&self, snap: &SafetySnapshot, headroom: &FuelHeadroom) -> Option<f64> {
         let policy = &self.options.overlay.fuel;
         if !policy.bingo_enforced() {
             return None;
         }
-        let first = want_ship(&self.state.goals, snap.solar_system_id).next()?;
+        let first = want_ship(&self.state.goals, snap.solar_system_id)
+            .next()
+            .filter(|g| g.steps_done() == 0)?;
         let trip_kg = estimate_goal_trip_fuel_kg(first, policy, headroom);
         (trip_kg > 0.0).then_some(trip_kg)
     }
@@ -2872,20 +2876,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
-    /// Emits `fuel_unsolved` once per distinct blocker reason so external alarms can listen to a
-    /// single event instead of fixed fuel floors.
+    /// Emits `fuel_unsolved` once per distinct stable blocker key so external alarms can listen to
+    /// a single event instead of fixed fuel floors without re-firing on small kg changes.
     fn emit_fuel_unsolved(
         &mut self,
         headroom: &FuelHeadroom,
         target_kg: f64,
         missing: Option<FuelMaterialKind>,
         goal_id: Option<&str>,
+        dedup_key: String,
         reason: String,
     ) {
-        if self.ship.fuel.unsolved_reason.as_deref() == Some(reason.as_str()) {
+        if self.ship.fuel.unsolved_key.as_deref() == Some(dedup_key.as_str()) {
             return;
         }
-        self.ship.fuel.unsolved_reason = Some(reason.clone());
+        self.ship.fuel.unsolved_key = Some(dedup_key);
         let payload = json!({
             "reason": reason,
             "missing_material": missing.map(FuelMaterialKind::as_str),
@@ -2930,6 +2935,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mission = match loaded {
             Ok(Some(mission)) => mission,
             Ok(None) => {
+                let dedup_key = format!("{}:no_mission", kind.as_str());
                 let reason = format!(
                     "can't get fuel: {} is low (total {:.0} kg < target {:.0} kg) and no {}_mission is configured",
                     kind.label(),
@@ -2937,12 +2943,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     target_kg,
                     kind.as_str(),
                 );
-                self.emit_fuel_unsolved(headroom, target_kg, Some(kind), blocked_goal, reason);
+                self.emit_fuel_unsolved(headroom, target_kg, Some(kind), blocked_goal, dedup_key, reason);
                 return false;
             }
             Err(err) => {
+                let dedup_key = format!("{}:load_error", kind.as_str());
                 let reason = format!("can't get fuel: failed to load {}_mission: {err:#}", kind.as_str());
-                self.emit_fuel_unsolved(headroom, target_kg, Some(kind), blocked_goal, reason);
+                self.emit_fuel_unsolved(headroom, target_kg, Some(kind), blocked_goal, dedup_key, reason);
                 return false;
             }
         };
@@ -2984,11 +2991,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let system = tick.world.snap.solar_system_id;
             let policy = self.options.overlay.fuel.clone();
 
-            // 1. Pre-departure whole-trip fuel check for the first outbound mission.
+            // 1. Pre-departure whole-trip fuel check for the first not-yet-started outbound mission.
             let first_outbound = (!tick.world.ws.docked && policy.bingo_enforced())
                 .then(|| {
                     want_ship(&self.state.goals, system)
                         .next()
+                        .filter(|g| g.steps_done() == 0)
                         .map(|g| (g.id.clone(), g.priority, estimate_goal_trip_fuel_kg(g, &policy, &headroom)))
                         .filter(|(_, _, kg)| *kg > 0.0)
                 })
@@ -3006,17 +3014,28 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             Some(&goal_id),
                         )
                     });
-                    // Hold at home (or while a resupply mission is queued) so the ship fills up
-                    // before leaving. Away from home with no resupply path, let bingo-fuel refuse
-                    // the outbound cast and queue `bingo-home`.
-                    if queued || headroom.return_casts == 0 {
-                        tick.fuel_hold_goal = Some(goal_id);
+                    // Only hold while a resupply mission is actually queued/active; without a
+                    // configured resupply path, let normal bingo-fuel handling proceed.
+                    if queued {
+                        let why = format!(
+                            "waiting for pre-departure fuel resupply (total {:.0} kg < trip {:.0} kg)",
+                            headroom.total_fuel_kg, trip_kg
+                        );
+                        tick.fuel_hold_goal = Some((goal_id, why));
                     }
                 } else if headroom.ready_fuel_kg < trip_kg {
-                    tick.fuel_hold_goal = Some(goal_id);
+                    let why = format!(
+                        "waiting for pre-departure fuel print (ready {:.0} kg < trip {:.0} kg)",
+                        headroom.ready_fuel_kg, trip_kg
+                    );
+                    tick.fuel_hold_goal = Some((goal_id, why));
                     pre_departure_target = Some(trip_kg);
                 } else if headroom.bay_fuel_kg < tank_need && headroom.cargo_dfuel_kg >= MIN_LOADABLE_FUEL_STACK_KG {
-                    tick.fuel_hold_goal = Some(goal_id);
+                    let why = format!(
+                        "waiting for pre-departure refuel (tanks {:.0} kg < {:.0} kg)",
+                        headroom.bay_fuel_kg, tank_need
+                    );
+                    tick.fuel_hold_goal = Some((goal_id, why));
                     refuel_for_departure = true;
                 }
             }
@@ -3034,7 +3053,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.queue_fuel_resupply(shortage, 2, &headroom, resupply_target, None);
                 }
             } else if tick.fuel_hold_goal.is_none() {
-                self.ship.fuel.unsolved_reason = None;
+                self.ship.fuel.unsolved_key = None;
                 self.ship.fuel.resupply_failed_at = [None, None];
             }
 
@@ -3552,8 +3571,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (mut done, mut failed) = (Vec::new(), None);
         let mut is_first = true;
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
-            if tick.fuel_hold_goal.as_deref() == Some(goal.id.as_str()) {
-                tick.held.push(format!("{}: waiting for pre-departure fuel fill-up", goal.id));
+            if let Some((held_id, why)) = &tick.fuel_hold_goal
+                && held_id == &goal.id
+            {
+                tick.held.push(format!("{}: {why}", goal.id));
                 is_first = false;
                 continue;
             }
@@ -4132,8 +4153,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     .effective_reserve_kg()
                     .max(self.options.overlay.fuel.effective_keep_ready_kg().unwrap_or(0.0))
                     .max(headroom.bingo_floor_kg);
+                let dedup_key = format!("{}:resupply_failed", kind.as_str());
                 let reason = format!("can't get fuel: {} resupply failed: {error}", kind.as_str());
-                self.emit_fuel_unsolved(&headroom, target_kg, Some(kind), None, reason);
+                self.emit_fuel_unsolved(&headroom, target_kg, Some(kind), None, dedup_key, reason);
             }
         }
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
