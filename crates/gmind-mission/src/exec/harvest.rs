@@ -943,6 +943,7 @@ pub async fn execute_harvest(
     let mut used_up: Vec<Rock> = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
     let rocks_seen = &ctx.options.rocks_seen;
+    let mut last_cut_why: Option<String> = None;
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
     let search_range_m = params
@@ -1249,6 +1250,21 @@ pub async fn execute_harvest(
         if is_debris(&target_obj) || picked.pieces == 0 {
             haul.spent.insert(ball_id);
         }
+        if picked.pieces == 0 {
+            last_cut_why = Some(if cut.used_up {
+                "rock depleted".to_owned()
+            } else if !missed.is_empty() {
+                format!("missed {} piece(s)", missed.len())
+            } else if cut.seconds < 1.0 {
+                format!("laser ran {:.1}s (nothing cut)", cut.seconds)
+            } else {
+                format!(
+                    "no matching regolith dropped in {:.1}s cut (rock may not yield {})",
+                    cut.seconds,
+                    params.yields.keys().cloned().collect::<Vec<_>>().join("/")
+                )
+            });
+        }
         haul.seconds = (earlier + started.elapsed()).as_secs_f64();
         ctx.options.progress.set(&haul);
         if gained >= params.stock || hold_full.is_some() {
@@ -1294,8 +1310,11 @@ pub async fn execute_harvest(
         );
     }
     if params.stock > 0.0 && !params.yields.is_empty() && gained <= 0.0 {
+        let why_note = last_cut_why
+            .as_deref()
+            .map_or_else(String::new, |w| format!(": {w}"));
         bail!(
-            "harvest of \"{}\" yielded 0 wanted stock after {cuts} cut(s) (target {:.1})",
+            "harvest of \"{}\" yielded 0 wanted stock after {cuts} cut(s) (target {:.1}){why_note}",
             params.kind,
             params.stock
         );
