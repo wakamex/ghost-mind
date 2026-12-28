@@ -1519,6 +1519,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut pilot = None;
             let mut hunt_players = None;
             let mut min_hours = None;
+            let mut opportunistic = None;
             let mut max_death_chance = None;
             for tok in &tokens[1..] {
                 if let Some(v) = tok.strip_prefix("weapon=") {
@@ -1607,6 +1608,10 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     hunt_players = Some(v.parse().context("invalid hunt_players boolean")?);
                 } else if let Some(v) = tok.strip_prefix("min_hours=") {
                     min_hours = Some(v.parse().context("invalid min_hours")?);
+                } else if tok == "opportunistic" {
+                    opportunistic = Some(true);
+                } else if let Some(v) = tok.strip_prefix("opportunistic=") {
+                    opportunistic = Some(v.parse().context("invalid opportunistic boolean")?);
                 } else if let Some(v) = tok.strip_prefix("max_death_chance=") {
                     max_death_chance = Some(v.parse().context("invalid max_death_chance")?);
                 } else {
@@ -1646,6 +1651,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 hunt_players,
                 min_hours,
                 hunt: None,
+                opportunistic,
                 max_death_chance,
                 spar: None,
             };
@@ -2456,6 +2462,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             hunt_players,
             min_hours,
             hunt,
+            opportunistic,
             max_death_chance,
             spar,
         } => {
@@ -2464,6 +2471,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if pilot.is_some() {
                 bail!("cannot format a kite_drill against a pilot into portable plain text");
+            }
+            if *opportunistic == Some(true) {
+                bail!("cannot format an opportunistic kite_drill into portable plain text");
             }
             if hunt.is_some() {
                 bail!("cannot format a kite_drill hunt roster into portable plain text");
@@ -3136,6 +3146,9 @@ pub(crate) fn describe_step(step: &Step) -> String {
         }
         Step::KiteDrill { pilot: Some(id), unarmed: Some(true), .. } => {
             format!("Unarmed kite_drill rehearsal against player pilot {id}")
+        }
+        Step::KiteDrill { pilot: Some(id), opportunistic: Some(true), .. } => {
+            format!("Attack player pilot {id} (or qualifying unshielded target in view if gone) with kite_drill (attack_player)")
         }
         Step::KiteDrill { pilot: Some(id), .. } => {
             format!("Attack player pilot {id} with kite_drill (attack_player)")

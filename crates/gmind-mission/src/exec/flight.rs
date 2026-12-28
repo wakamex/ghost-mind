@@ -301,6 +301,10 @@ pub(crate) async fn fly_into_drill_reach(
         Box::pin(travel_near(client, ball_id, gap_m, &mut ctx)).await?;
     }
     let listed_m = listed_distance_m(client, ball_id).await;
+    if listed_before.is_some() && listed_m.is_none() {
+        let _ = client.call("stop", json!({})).await;
+        anyhow::bail!("target ship {ball_id} is no longer in list_ships");
+    }
     if let Some(distance_m) = listed_m.filter(|distance_m| *distance_m <= in_m) {
         let record = json!({"target_ball_id": ball_id, "distance_m": distance_m.round(), "reach_m": reach_m});
         options.log_decision("travel_in_drill_reach", record);

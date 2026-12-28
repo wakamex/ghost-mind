@@ -728,6 +728,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 hunt_players,
                 min_hours,
                 hunt,
+                opportunistic,
                 max_death_chance,
                 spar,
                 moves,
@@ -799,13 +800,54 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         code: "elevated_action".into(),
                         message: "kite_drill with hunt_players uses elevated action attack_player".into(),
                     });
+                }
+                if *opportunistic == Some(true)
+                    && (pilot.is_none()
+                        || *unarmed == Some(true)
+                        || *hunt_players == Some(true)
+                        || spar.is_some()
+                        || ship.is_some())
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "kite_drill_opportunistic".into(),
+                        message: "kite_drill opportunistic requires an armed kite_drill with pilot".into(),
+                    });
+                }
+                let uses_hunt_filters = *hunt_players == Some(true) || *opportunistic == Some(true);
+                if uses_hunt_filters {
+                    if *hunt_players != Some(true) {
+                        if let Some(h) = *min_hours
+                            && (!h.is_finite() || h < 0.0)
+                        {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                step: Some(idx),
+                                code: "kite_drill_hunt".into(),
+                                message: format!("kite_drill min_hours must be finite and >= 0, got {h}"),
+                            });
+                        }
+                        if let Some(roster) = hunt {
+                            for (who, &hours) in &roster.pilot_hours {
+                                if !hours.is_finite() || hours < 0.0 {
+                                    diagnostics.push(Diagnostic {
+                                        severity: Severity::Error,
+                                        step: Some(idx),
+                                        code: "kite_drill_hunt".into(),
+                                        message: format!("kite_drill hunt.pilot_hours[{who:?}] must be finite and >= 0, got {hours}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 } else {
                     if min_hours.is_some() {
                         diagnostics.push(Diagnostic {
                             severity: Severity::Error,
                             step: Some(idx),
                             code: "kite_drill_hunt".into(),
-                            message: "kite_drill min_hours requires hunt_players: true".into(),
+                            message: "kite_drill min_hours requires hunt_players: true or opportunistic: true".into(),
                         });
                     }
                     if hunt.is_some() {
@@ -813,7 +855,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                             severity: Severity::Error,
                             step: Some(idx),
                             code: "kite_drill_hunt".into(),
-                            message: "kite_drill hunt requires hunt_players: true".into(),
+                            message: "kite_drill hunt requires hunt_players: true or opportunistic: true".into(),
                         });
                     }
                 }
@@ -1404,5 +1446,27 @@ mod tests {
             LintOptions { strict: true },
         );
         assert_eq!(ok.error_count(), 0, "{:?}", ok.diagnostics);
+    }
+
+    #[test]
+    fn lint_validates_kite_drill_opportunistic() {
+        let ok = lint_str(
+            r#"[{"do": "kite_drill", "pilot": 42001, "opportunistic": true, "min_hours": 20.0}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(ok.error_count(), 0, "{:?}", ok.diagnostics);
+
+        for bad in [
+            r#"[{"do": "kite_drill", "opportunistic": true}]"#,
+            r#"[{"do": "kite_drill", "pilot": 42001, "unarmed": true, "opportunistic": true}]"#,
+            r#"[{"do": "kite_drill", "hunt_players": true, "opportunistic": true}]"#,
+        ] {
+            let report = lint_str(bad, LintOptions { strict: true });
+            assert!(
+                report.diagnostics.iter().any(|d| d.code == "kite_drill_opportunistic"),
+                "{bad}: {:?}",
+                report.diagnostics
+            );
+        }
     }
 }

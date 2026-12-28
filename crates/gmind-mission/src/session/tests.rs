@@ -418,3 +418,110 @@ fn grid_look_emits_periodically_on_player_enter_leave_and_scan_changes() {
     assert_eq!(jumped["system"], SYS_B);
     assert_eq!(jumped["scanned"], false);
 }
+
+#[test]
+fn opportunity_tracker_raises_unshielded_good_odds_targets_and_deduplicates() {
+    use crate::duel::DuelPolicy;
+    use crate::shields::{ShieldState, TargetShieldReading};
+
+    let now = Instant::now();
+    let now_s = crate::daemon::now_ms() / 1_000;
+    let until_s = now_s + 3_600;
+    let raw_policy = json!({
+        "schema": "ghost.duel_policy.v1",
+        "valid_until_utc": format!("unix:{until_s}"),
+        "strategies": { "kite": ["otherwise: keep 35 km, circle"] },
+        "openings": {
+            "HullA": {
+                "pilot": "PilotA",
+                "opens": [
+                    {
+                        "max_range_m": 60_000.0,
+                        "ways": [
+                            { "way": "kite", "kills": [1.0, 0.98, 0.95], "dies": [0.0, 0.0, 0.0], "retreat_hp_frac": 0.40 }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    let policy = DuelPolicy::from_json_str(&raw_policy.to_string()).unwrap();
+    let mut overlay = LocalOverlay { never_attack: Some(vec![700]), ..LocalOverlay::default() };
+    let limits = SafetyLimits { self_character_id: Some(1), ..SafetyLimits::default() };
+
+    let mk_player = |ball: &str, pid: u64, name: &str, ship_name: &str, shield: Option<ShieldState>| {
+        let mut s = NearbyShipSummary::read(&json!({
+            "ball_id": ball,
+            "pilot_id": pid,
+            "pilot_name": name,
+            "name": ship_name,
+            "npc": false,
+            "distance": 24_000.0,
+            "speed": 2.0
+        }));
+        s.target_shield = shield.map(|state| TargetShieldReading {
+            state,
+            power_left_s: Some(300.0),
+            age_s: Some(1.0),
+            read_ms: Some(now_s * 1_000),
+            power_until_ms: Some((now_s + 300) * 1_000),
+        });
+        s
+    };
+    let mk_snap = |players: Vec<NearbyShipSummary>| {
+        let mut snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 30_000_001, "ball_id": "self-ball", "position": [0.0, 0.0, 0.0]}),
+            &json!({"internal": 290.0, "external": 100.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1000.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &limits,
+        );
+        snap.all_players = players;
+        snap
+    };
+
+    let mut tracker = OpportunityTracker::default();
+    let now_ms = now_s * 1_000;
+
+    // 1. Shielded target is skipped.
+    let shielded = mk_snap(vec![mk_player("b1", 500, "PilotA", "HullA", Some(ShieldState::Raised))]);
+    assert!(tracker.observe(&shielded, &limits, Some(&policy), &overlay, None, false, now_ms, now).is_empty());
+
+    // 2. Unshielded qualifying target emits once and deduplicates on the next tick.
+    let unshielded = mk_snap(vec![mk_player("b1", 500, "PilotA", "HullA", Some(ShieldState::Lowered))]);
+    let first = tracker.observe(&unshielded, &limits, Some(&policy), &overlay, None, false, now_ms, now);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0["pilot_id"], 500);
+    assert_eq!(first[0].0["other_players"], 0);
+    assert!(first[0].1.contains("target opportunity: PilotA (500)"));
+    assert!(
+        tracker
+            .observe(&unshielded, &limits, Some(&policy), &overlay, None, false, now_ms, now + Duration::from_secs(5))
+            .is_empty()
+    );
+
+    // 3. Target leaves and returns -> emits again immediately.
+    let empty = mk_snap(vec![]);
+    assert!(tracker.observe(&empty, &limits, Some(&policy), &overlay, None, false, now_ms, now + Duration::from_secs(10)).is_empty());
+    let returned = tracker.observe(&unshielded, &limits, Some(&policy), &overlay, None, false, now_ms, now + Duration::from_secs(12));
+    assert_eq!(returned.len(), 1);
+
+    // 4. Already drilling active_pilot, never_attack, or stronger ship in view suppresses emission.
+    tracker.clear();
+    assert!(tracker.observe(&unshielded, &limits, Some(&policy), &overlay, Some(500), false, now_ms, now).is_empty());
+    let protected = mk_snap(vec![mk_player("b2", 700, "PilotA", "HullA", Some(ShieldState::Lowered))]);
+    assert!(tracker.observe(&protected, &limits, Some(&policy), &overlay, None, false, now_ms, now).is_empty());
+    let mut with_stronger = unshielded.clone();
+    with_stronger.stronger.push(crate::group_fire::Stronger {
+        ball_id: "b9".into(),
+        name: "BigShip".into(),
+        distance_m: 30_000.0,
+        loss: 0.90,
+    });
+    assert!(tracker.observe(&with_stronger, &limits, Some(&policy), &overlay, None, false, now_ms, now).is_empty());
+
+    // 5. Avoid system suppresses emission.
+    overlay.avoid_systems.push(30_000_001);
+    assert!(tracker.observe(&unshielded, &limits, Some(&policy), &overlay, None, false, now_ms, now).is_empty());
+}

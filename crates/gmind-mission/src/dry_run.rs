@@ -439,6 +439,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             hunt_players,
             min_hours,
             hunt,
+            opportunistic,
             max_death_chance,
             spar,
             ..
@@ -455,6 +456,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "launch_s": launch_s.unwrap_or(crate::exec::combat::LAUNCH_S),
                 "alternate_launch_s": alternate_launch_s,
                 "unarmed": *unarmed == Some(true),
+                "opportunistic": *opportunistic == Some(true),
                 // A drill that moves fires at any speed unless the step says otherwise.
                 "max_ship_mps": max_ship_mps.or(moves.is_none().then_some(crate::exec::combat::CRUISE_MPS)),
                 "cross_mps": cross_mps,

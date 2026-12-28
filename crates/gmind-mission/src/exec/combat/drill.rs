@@ -128,6 +128,7 @@ async fn pick_hunt_target(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
     ctx: &mut ExecContext<'_>,
+    require_policy: bool,
 ) -> Result<HuntPick> {
     let mut skips: Vec<String> = Vec::new();
     let mut record_skip = |options: &RunOptions, payload: Value, summary: String| {
@@ -255,7 +256,7 @@ async fn pick_hunt_target(
                 .shield_feed
                 .as_ref()
                 .map(|feed| feed.lookup_fresh(pid, ship_name, now_ms()))
-                .filter(|reading| reading.state.is_raised())
+                .filter(|reading| reading.state.is_raised() && reading.power_left_s.is_none_or(|s| s > 0.0))
             {
                 let detail = format!("target shield is {}", reading.summary());
                 record_skip(
@@ -297,6 +298,7 @@ async fn pick_hunt_target(
                             Ok((way, lines)) => Ok((way.way.clone(), lines)),
                             Err(why) => Err(format!("{why:#}")),
                         },
+                        None if require_policy => Err("no verified duel policy loaded for opportunistic switch".to_owned()),
                         None if !range_m.is_finite() || range_m > reach_limit_m => Err(format!(
                             "target distance {range_m:.0} m is outside hunt reach {reach_limit_m:.0} m"
                         )),
@@ -702,6 +704,8 @@ pub struct KiteDrillParams<'a> {
     pub min_hours: Option<f64>,
     /// Optional per-order hunt roster (`pilot_hours`, `creche_systems`, `never_attack`) merged with overlay.
     pub hunt: Option<&'a crate::step::HuntRoster>,
+    /// When `pilot` is not in `list_ships` on an armed drill, switch to a qualifying solo target in view with verified duel-policy odds.
+    pub opportunistic: bool,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
     pub spar: Option<SparParams<'a>>,
 }
@@ -1142,7 +1146,7 @@ async fn execute_kite_drill_inner(
 ) -> Result<Value> {
     let mut params = params.clone();
     let (initial_pilot_ship, opens) = if params.hunt_players && params.pilot.is_none() {
-        match pick_hunt_target(client, &params, ctx).await? {
+        match pick_hunt_target(client, &params, ctx, false).await? {
             HuntPick::Picked { pilot_id, ball_id, moves } => {
                 params.pilot = Some(pilot_id);
                 (Some(ball_id), moves)
@@ -1161,7 +1165,44 @@ async fn execute_kite_drill_inner(
         }
     } else {
         match params.pilot {
-            Some(pilot_id) => preflight_pilot(client, &params, pilot_id, ctx).await?,
+            Some(pilot_id) => match preflight_pilot(client, &params, pilot_id, ctx).await {
+                Ok(found) => found,
+                Err(err)
+                    if params.opportunistic
+                        && !params.unarmed
+                        && format!("{err:#}").contains("is not in list_ships") =>
+                {
+                    let mut fallback = params.clone();
+                    fallback.pilot = None;
+                    fallback.hunt_players = true;
+                    fallback.watch = Duration::ZERO;
+                    match pick_hunt_target(client, &fallback, ctx, true).await? {
+                        HuntPick::Picked { pilot_id: new_pid, ball_id, moves } => {
+                            ctx.options.log_decision(
+                                "target_switch",
+                                json!({
+                                    "original_pilot": pilot_id,
+                                    "new_pilot": new_pid,
+                                    "ball_id": ball_id,
+                                    "reason": "original target not in list_ships; switched to qualifying target in view",
+                                }),
+                            );
+                            ctx.options.say(&format!(
+                                "target switch: pilot {pilot_id} gone; engaging pilot {new_pid} in view"
+                            ));
+                            params.pilot = Some(new_pid);
+                            if !moves.is_empty() {
+                                params.moves = None;
+                            }
+                            (Some(ball_id), moves)
+                        }
+                        HuntPick::None { why, .. } => {
+                            bail!("{err:#} (opportunistic fallback found no qualifying target: {why})");
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            },
             None => (None, Vec::new()),
         }
     };

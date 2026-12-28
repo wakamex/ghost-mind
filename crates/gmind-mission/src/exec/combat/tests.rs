@@ -3373,6 +3373,7 @@ fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_
         hunt_players: false,
         min_hours: None,
         hunt: None,
+        opportunistic: false,
         spar: None,
     }
 }
@@ -4343,4 +4344,102 @@ async fn stale_in_flight_slugs_do_not_corrupt_spot_blocks_and_proved_spot_probes
         1,
         "stale Spot-0 slugs must not burn Spot 1 into a second go_round"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn opportunistic_pilot_drill_switches_only_to_verified_good_odds_unshielded_solo_target() {
+    use crate::shields::ShieldFeed;
+
+    let flying_bystander = |id: &'static str, name: &'static str, pid: u64| {
+        let mut npc = Npc::player(id, name, pid, add(SHIP, [0.0, 18_000.0, 0.0]));
+        npc.velocity = [35.0, 0.0, 0.0];
+        npc
+    };
+    let good_policy = pilot_policy("TargetPilot", 0.0, 3_600);
+    let make_opts = |never: Option<Vec<u64>>, policy: Option<Arc<crate::duel::DuelPolicy>>, shield_feed: Option<Arc<ShieldFeed>>| {
+        let mut overlay = LocalOverlay { never_attack: never, ..LocalOverlay::default() };
+        overlay.pilot_hours.insert("42002".into(), 50.0);
+        let mut opts = RunOptions::by(overlay);
+        opts.limits.duel_policy = policy;
+        opts.limits.shield_feed = shield_feed;
+        opts.limits.self_character_id = Some(OUR_PILOT);
+        opts
+    };
+
+    let step_json = json!({
+        "weapon": "Railgun",
+        "pilot": 42001,
+        "opportunistic": true,
+        "min_hours": 20.0,
+        "max_shots": 1,
+        "max_range_m": 45_000.0
+    });
+
+    // 1. Primary pilot 42001 is gone, TargetPilot (42002) is flying solo, unshielded, with good duel policy -> switches and fires!
+    let mut g1 = range(&[]);
+    g1.npcs = vec![flying_bystander("p-2", "TargetPilot", 42002)];
+    let (out1, shots1, log1) = drill_and_log(&mut g1, step_json.clone(), make_opts(Some(vec![]), Some(good_policy.clone()), None)).await;
+    let out1 = out1.expect("opportunistic drill should engage qualifying bystander");
+    assert_eq!(shots1.len(), 1, "should fire 1 shot at switched target: {out1}");
+    assert_eq!(shots1[0]["target_ball_id"], "p-2");
+    let switches = decisions(&log1, "target_switch");
+    assert_eq!(switches.len(), 1, "expected target_switch decision: {log1:?}");
+    assert_eq!(switches[0]["original_pilot"], 42001);
+    assert_eq!(switches[0]["new_pilot"], 42002);
+
+    let fail_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "weapon": "Railgun",
+        "pilot": 42001,
+        "opportunistic": true,
+        "min_hours": 20.0,
+        "max_shots": 1,
+        "max_range_m": 45_000.0
+    }))
+    .unwrap();
+
+    // 2. Without a duel policy, opportunistic switch refuses (requires verified good odds).
+    let mut g2 = range(&[]);
+    g2.npcs = vec![flying_bystander("p-2", "TargetPilot", 42002)];
+    let opts2 = make_opts(Some(vec![]), None, None);
+    let out2 = g2.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts2).await).await;
+    let err2 = format!("{:#}", out2.unwrap_err());
+    assert!(g2.gun.as_ref().unwrap().shots.is_empty() && err2.contains("kite_drill with pilot refused") && err2.contains("duel policy"), "{err2}");
+
+    // 3. Shielded bystander is refused (even when flying, as soon as the fresh shield feed says raised).
+    let dir = tempfile::tempdir().unwrap();
+    let shields_path = dir.path().join("shields.json");
+    // Account for simulated scan_until_target time before opportunistic fallback checks the feed.
+    let fresh_ms = crate::daemon::now_ms() + 120_000;
+    std::fs::write(
+        &shields_path,
+        json!({
+            "schema": "ghost.shields.v1",
+            "written_ms": fresh_ms,
+            "ships": [{
+                "pilot_id": 42002,
+                "ship": "TargetPilot",
+                "shield": "raised",
+                "read_ms": fresh_ms,
+                "power_until_ms": fresh_ms + 300_000
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let feed = Arc::new(ShieldFeed::new(shields_path));
+    let mut g3 = range(&[]);
+    g3.npcs = vec![flying_bystander("p-2", "TargetPilot", 42002)];
+    let opts3 = make_opts(Some(vec![]), Some(good_policy.clone()), Some(feed));
+    let out3 = g3.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts3).await).await;
+    let err3 = format!("{:#}", out3.unwrap_err());
+    assert!(g3.gun.as_ref().unwrap().shots.is_empty() && err3.contains("kite_drill with pilot refused") && err3.contains("shield"), "{err3}");
+
+    // 4. Bystander on never_attack is refused.
+    let mut g4 = range(&[]);
+    g4.npcs = vec![flying_bystander("p-2", "TargetPilot", 42002)];
+    let opts4 = make_opts(Some(vec![42002]), Some(good_policy), None);
+    let out4 = g4.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts4).await).await;
+    let err4 = format!("{:#}", out4.unwrap_err());
+    assert!(g4.gun.as_ref().unwrap().shots.is_empty() && err4.contains("kite_drill with pilot refused") && err4.contains("never_attack"), "{err4}");
 }

@@ -1163,6 +1163,7 @@ impl Round {
             hunt_players: false,
             min_hours: None,
             hunt: None,
+            opportunistic: false,
             spar: None,
         };
         let drill_res = on_heap(|| execute_kite_drill(client, &drill_params, ctx)).await;

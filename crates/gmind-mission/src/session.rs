@@ -226,6 +226,7 @@ struct Session<'a, G: GhostClient> {
     sheet_seen: Option<Instant>,
     overview_tick: u64,
     grid_look: GridLookTracker,
+    opportunities: OpportunityTracker,
     /// Whether the client is still to be told not to draw the game world.
     stops_drawing: bool,
 
@@ -353,6 +354,142 @@ impl GridLookTracker {
             "scanned": scanned,
             "ships": ships,
         }))
+    }
+}
+
+/// Minimum interval before re-announcing the same still-present qualifying target opportunity.
+const OPPORTUNITY_REPEAT_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Tracks valid unshielded good-odds player targets in view so the pilot/co-pilot is alerted once
+/// per presence without spamming on every tick.
+#[derive(Default)]
+struct OpportunityTracker {
+    seen: HashMap<String, (u64, Instant)>,
+}
+
+impl OpportunityTracker {
+    fn clear(&mut self) {
+        self.seen.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        snap: &SafetySnapshot,
+        limits: &SafetyLimits,
+        policy: Option<&DuelPolicy>,
+        overlay: &crate::overlay::LocalOverlay,
+        active_pilot: Option<u64>,
+        in_duel: bool,
+        now_ms: u64,
+        now: Instant,
+    ) -> Vec<(Value, String)> {
+        if !snap.in_space
+            || snap.solar_system_id == 0
+            || snap.danger.is_some()
+            || !snap.stronger.is_empty()
+            || overlay.avoid_systems.contains(&snap.solar_system_id)
+        {
+            self.seen.clear();
+            return Vec::new();
+        }
+        let Some(policy) = policy else {
+            self.seen.clear();
+            return Vec::new();
+        };
+        let hull_frac = if snap.hull_hp > 0.0 {
+            ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let non_friend_players: Vec<&crate::safety::NearbyShipSummary> = snap
+            .all_players
+            .iter()
+            .filter(|ship| {
+                !ship.npc
+                    && !ship.empty_hull
+                    && !ship.friend
+                    && ship.pilot_id != limits.self_character_id
+                    && snap.ship_ball_id.as_deref() != Some(ship.ball_id.as_str())
+            })
+            .collect();
+        let total_non_friends = non_friend_players.len();
+        let mut qualifying_balls: HashSet<String> = HashSet::new();
+        let mut out: Vec<(Value, String)> = Vec::new();
+        for ship in non_friend_players {
+            let Some(pid) = ship.pilot_id.filter(|&id| id != 0) else {
+                continue;
+            };
+            if ship.ball_id.is_empty()
+                || !ship.distance_m.is_finite()
+                || limits.is_partner(ship)
+                || overlay.is_never_attack(pid)
+                || (!ship.name.is_empty()
+                    && limits
+                        .avoid_pilots
+                        .iter()
+                        .any(|avoid| avoid.eq_ignore_ascii_case(&ship.name)))
+                || ship.is_shielded_non_aggressor()
+                || active_pilot == Some(pid)
+                || (in_duel && ship.attacking_me)
+            {
+                continue;
+            }
+            let Ok((opening, _lines)) = policy.attack(now_ms, &ship.ship_name, &ship.name, ship.distance_m) else {
+                continue;
+            };
+            if hull_frac <= opening.retreat_hp_frac {
+                continue;
+            }
+            qualifying_balls.insert(ship.ball_id.clone());
+            let already_fresh = self.seen.get(&ship.ball_id).is_some_and(|&(sys, at)| {
+                sys == snap.solar_system_id && now.saturating_duration_since(at) < OPPORTUNITY_REPEAT_INTERVAL
+            });
+            if already_fresh {
+                continue;
+            }
+            self.seen.insert(ship.ball_id.clone(), (snap.solar_system_id, now));
+            let shield_str = ship
+                .target_shield
+                .as_ref()
+                .map_or_else(|| "unknown".to_owned(), |r| r.summary());
+            let other_players = total_non_friends.saturating_sub(1);
+            let company = if other_players == 0 {
+                "solo".to_owned()
+            } else {
+                format!("+{other_players} other player(s) in view")
+            };
+            let label = if !ship.name.is_empty() {
+                format!("{} ({pid})", ship.name)
+            } else {
+                format!("pilot {pid}")
+            };
+            let summary = format!(
+                "target opportunity: {label} in {} at {:.1} km, shield {shield_str}, {company}, way {} (hull {:.0}%)",
+                ship.ship_name,
+                ship.distance_m / 1_000.0,
+                opening.way,
+                hull_frac * 100.0
+            );
+            let payload = json!({
+                "pilot_id": pid,
+                "pilot_name": ship.name,
+                "ship": ship.ship_name,
+                "ball_id": ship.ball_id,
+                "system_id": snap.solar_system_id,
+                "distance_m": ship.distance_m.round(),
+                "shield": shield_str,
+                "other_players": other_players,
+                "way": opening.way,
+                "kills": opening.kills,
+                "dies": opening.dies,
+                "retreat_hp_frac": opening.retreat_hp_frac,
+                "summary": summary,
+            });
+            out.push((payload, summary));
+        }
+        self.seen.retain(|ball_id, _| qualifying_balls.contains(ball_id));
+        out
     }
 }
 
@@ -617,6 +754,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             sheet_seen: None,
             overview_tick: 0,
             grid_look: GridLookTracker::default(),
+            opportunities: OpportunityTracker::default(),
             stops_drawing: daemon.is_some_and(|daemon| daemon.render_off) && !has_stopped_drawing,
             ship: Aboard::default(),
             fight_link: None,
@@ -1415,6 +1553,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if extras.new_ship {
             self.ship = Aboard::default();
             self.grid_look.clear_scan();
+            self.opportunities.clear();
             self.state.pending_refine_drop.clear();
             self.state.drop_after_refine.clear();
             self.signals.clear_cloak();
@@ -1497,6 +1636,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let log = self.options.log.as_ref();
         let _ = self.contacts.evaluate_tick(&snap, &limits, &self.options.overlay, &mut ws, log);
+        let active_pilot = match first_step(&self.state.goals, snap.solar_system_id) {
+            Some(Step::KiteDrill { pilot: Some(pid), unarmed, .. }) if *unarmed != Some(true) => Some(*pid),
+            _ => None,
+        };
+        for (payload, summary) in self.opportunities.observe(
+            &snap,
+            &limits,
+            self.limits.duel_policy.as_deref(),
+            &self.options.overlay,
+            active_pilot,
+            self.ship.in_duel,
+            now_ms(),
+            Instant::now(),
+        ) {
+            self.options.log_decision("target_opportunity", payload);
+            self.options.say(&summary);
+        }
         self.see_raiders(&mut snap, &limits, is_attacked || ws.threats.hull_damage_rose).await;
         mark_raid(self.client, &mut ws, &snap);
         leap_from_left(&mut ws, &snap, &limits);
@@ -3656,6 +3812,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 LEFT_BEHIND,
                 "kite_drill with pilot refused",
                 "changed ship",
+                "no assembly ",
+                "no ship_item_id ",
+                "could not locate ball_id",
+                "is no longer in list_ships",
             ]);
         if !is_fatal && !repeats && attempts < MAX_GOAL_CONSECUTIVE_FAILURES {
             return self.options.say(&format!("{goal_id}: this did not work and is tried again: {error}"));

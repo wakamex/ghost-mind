@@ -1012,6 +1012,7 @@ async fn execute_step_inner(
             hunt_players,
             min_hours,
             hunt,
+            opportunistic,
             max_death_chance,
             spar,
         } => {
@@ -1031,6 +1032,17 @@ async fn execute_step_inner(
                 if !types.is_empty() || !kills_wanted.is_empty() || frail_only.is_some() {
                     bail!("kite_drill with hunt_players cannot also set types, kills_wanted, or frail_only");
                 }
+            }
+            if *opportunistic == Some(true)
+                && (pilot.is_none()
+                    || *unarmed == Some(true)
+                    || *hunt_players == Some(true)
+                    || spar.is_some()
+                    || ship.is_some())
+            {
+                bail!("kite_drill opportunistic requires an armed kite_drill with pilot");
+            }
+            if *hunt_players == Some(true) || *opportunistic == Some(true) {
                 if let Some(h) = *min_hours
                     && (!h.is_finite() || h < 0.0)
                 {
@@ -1045,10 +1057,10 @@ async fn execute_step_inner(
                 }
             } else {
                 if min_hours.is_some() {
-                    bail!("kite_drill min_hours requires hunt_players: true");
+                    bail!("kite_drill min_hours requires hunt_players: true or opportunistic: true");
                 }
                 if hunt.is_some() {
-                    bail!("kite_drill hunt requires hunt_players: true");
+                    bail!("kite_drill hunt requires hunt_players: true or opportunistic: true");
                 }
             }
             if let Some(pilot_id) = *pilot {
@@ -1104,6 +1116,7 @@ async fn execute_step_inner(
                 hunt_players: *hunt_players == Some(true),
                 min_hours: *min_hours,
                 hunt: hunt.as_deref(),
+                opportunistic: *opportunistic == Some(true),
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,
                     pilot: &spar.pilot,

@@ -763,6 +763,12 @@ pub enum Step {
         /// local setup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hunt: Option<Box<HuntRoster>>,
+        /// When set alongside `pilot` on an armed drill, if `pilot` is not in `list_ships`, runs a
+        /// one-shot qualifying-target check in view (unshielded, solo, moving, not on
+        /// `never_attack`, verified `duel_policy` good odds) and switches to that target instead of
+        /// ending immediately.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opportunistic: Option<bool>,
         /// Optional `group_fire` death-chance limit for this drill (0.0 to 1.0; default 0.10; 1.0 turns off leaving).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("minimum" = 0, "maximum" = 1.0))]
