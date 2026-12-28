@@ -430,6 +430,56 @@ where
     Ok(false)
 }
 
+/// Maximum range (m) for `Step::Look` (`list_nearby`).
+pub const MAX_LOOK_RANGE_M: f64 = 500_000.0;
+
+/// Executes `Step::Look`: queries `list_nearby` up to `range_m` (default and max 500 km) without
+/// moving the ship, sorts objects by distance, logs a shared `look_around` decision, and returns
+/// the list.
+pub async fn execute_look(
+    client: &mut impl GhostClient,
+    range_m: Option<f64>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let range = range_m
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .unwrap_or(MAX_LOOK_RANGE_M)
+        .min(MAX_LOOK_RANGE_M);
+    let nearby = client
+        .call("list_nearby", json!({"distance": range}))
+        .await?;
+    let mut objects: Vec<Value> = nearby["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|obj| {
+            let dist = obj["distance"]
+                .as_f64()
+                .or_else(|| obj["distance_m"].as_f64())
+                .unwrap_or(0.0);
+            json!({
+                "ball_id": obj["ball_id"],
+                "type_name": obj["type_name"],
+                "name": obj["name"],
+                "group_name": obj["group_name"],
+                "distance_m": dist.round(),
+            })
+        })
+        .collect();
+    objects.sort_by(|a, b| {
+        let da = a["distance_m"].as_f64().unwrap_or(f64::INFINITY);
+        let db = b["distance_m"].as_f64().unwrap_or(f64::INFINITY);
+        da.total_cmp(&db)
+    });
+    let detail = json!({
+        "range_m": range,
+        "count": objects.len(),
+        "objects": objects,
+    });
+    ctx.options.log_decision("look_around", detail.clone());
+    Ok(detail)
+}
+
 /// Executes `Step::ScanAround`: verifies scanner + gravity sensor, sweeps 10 overlapping 45-degree
 /// cones covering the full 3D sphere, and keeps every player ship seen with name, owner, distance,
 /// and unit direction.

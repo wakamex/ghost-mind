@@ -2481,6 +2481,10 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
+        Step::Look { range_m } => Ok(match range_m {
+            Some(r) => format!("look range_m={r}"),
+            None => "look".into(),
+        }),
         Step::Backtrack { distance, log_path } => {
             if log_path.is_some() {
                 bail!("cannot format local backtrack log_path into portable plain text");

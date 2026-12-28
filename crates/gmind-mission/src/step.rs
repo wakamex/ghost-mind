@@ -573,6 +573,13 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scanner_id: Option<u64>,
     },
+    /// Lists nearby objects up to `range_m` (default and max 500 km) without moving the ship,
+    /// returning each object's type, name, ball_id, and distance and logging a shared `look_around`
+    /// decision.
+    Look {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range_m: Option<f64>,
+    },
     Backtrack {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distance: Option<f64>,
@@ -1133,6 +1140,7 @@ impl Step {
             Step::ScoutSystem { refuel: Some(true), .. } => base("scout_system", OBS_SHIP, HullMotion),
             Step::ScoutSystem { .. } => base("scout_system", OBS, HullMotion),
             Step::ScanAround { .. } => base("scan_around", OBS_SHIP, HullMotion),
+            Step::Look { .. } => base("look", OBS, ShipSystem),
             Step::Backtrack { .. } => base("backtrack", OBS_NAV, HullMotion),
             Step::CrecheExit {} => StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) },
             Step::Recharge { .. } => StepSpec { background: true, ..base("recharge", OBS, HullMotion) },
@@ -1870,6 +1878,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Sweep 10 overlapping 45-degree directional scans covering the full sphere at a stop and record every player ship seen with name, owner, distance, and direction",
     },
     StepDoc {
+        kind: "look",
+        executable: true,
+        fields: "range_m?",
+        summary: "List nearby objects up to range_m (default/max 500 km) with distances without moving the ship",
+    },
+    StepDoc {
         kind: "backtrack",
         executable: true,
         fields: "distance?, log_path?",
@@ -2188,6 +2202,7 @@ mod tests {
                 {"do": "rename_ship", "name": "Wren"}, {"do": "craft", "module": "Printer", "recipe_id": 1},
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
                 {"do": "scan_around"},
+            {"do": "look", "range_m": 500000}, {"do": "look"},
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
                 {"do": "acquire", "item": "Control Frame"},
                 {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
@@ -2333,6 +2348,7 @@ mod tests {
             {"do": "jump", "gate_to": "SYS-B"},
             {"do": "scout_system"},
             {"do": "scan_around"},
+            {"do": "look", "range_m": 500000},
             {"do": "backtrack"},
             {"do": "creche_exit"},
             {"do": "recharge", "to": 100.0},

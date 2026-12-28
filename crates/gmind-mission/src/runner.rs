@@ -1037,6 +1037,10 @@ async fn execute_step_inner(
             on_heap(|| crate::exec::scan::execute_scan_around(client, *scanner_id, &mut ctx))
                 .await?
         }
+        Step::Look { range_m } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| crate::exec::scan::execute_look(client, *range_m, &mut ctx)).await?
+        }
         Step::Backtrack { distance, log_path } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::nav::execute_backtrack(

@@ -538,7 +538,8 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         | Step::StaticCast { .. }
         | Step::Acquire { .. }
         | Step::Harvest { .. }
-        | Step::ScanAround { .. } => {
+        | Step::ScanAround { .. }
+        | Step::Look { .. } => {
             claims.push(ResourceClaim::Hull);
             claims.push(ResourceClaim::Capacitor);
         }

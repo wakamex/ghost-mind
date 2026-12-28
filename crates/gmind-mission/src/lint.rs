@@ -59,6 +59,7 @@ fn works_where_it_is(step: &Step) -> Option<&'static str> {
             | Step::Acquire { .. }
             | Step::Harvest { .. }
             | Step::ScanAround { .. }
+            | Step::Look { .. }
     );
     (finds || works).then(|| step.kind())
 }
@@ -815,6 +816,9 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         message: "scan_around uses a numeric scanner_id; without it the step finds the scanner itself".into(),
                     });
                 }
+            }
+            Step::Look { range_m: Some(r) } => {
+                check_positive(*r, idx, "range_m", &mut diagnostics);
             }
             Step::LootNearby { keep, drop, .. } => {
                 for good in drop.iter() {
