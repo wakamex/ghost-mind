@@ -490,12 +490,30 @@ struct Relays {
 }
 
 impl Relays {
-    /// Tries each of these relays, skipping any currently in active cooldown backoff in `relay_health.json`.
+    /// Tries each of these relays, skipping any currently in active cooldown backoff in `relay_health.json`,
+    /// and persists refusal backoff for any newly rejecting relays.
     async fn reach_for_cfg(cfg: &CommsConfig, keys: &Keys, relays: &[RelayUrl]) -> Result<Self> {
+        Self::reach_for_cfg_inner(cfg, keys, relays, true).await
+    }
+
+    /// Read-only variant of [`Self::reach_for_cfg`] for audit commands: honors existing cooldown backoff
+    /// in `relay_health.json` without writing any files on disk.
+    async fn reach_for_cfg_readonly(cfg: &CommsConfig, keys: &Keys, relays: &[RelayUrl]) -> Result<Self> {
+        Self::reach_for_cfg_inner(cfg, keys, relays, false).await
+    }
+
+    async fn reach_for_cfg_inner(
+        cfg: &CommsConfig,
+        keys: &Keys,
+        relays: &[RelayUrl],
+        record_errors: bool,
+    ) -> Result<Self> {
         let backoff = relay_health::active_backoff_map(cfg, now_unix_secs());
         let mut reached = Self { client: client_for(keys), down: BTreeMap::new() };
         reached.add_with_backoff(relays, &backoff).await?;
-        relay_health::record_relay_errors(cfg, &reached.down);
+        if record_errors {
+            relay_health::record_relay_errors(cfg, &reached.down, true);
+        }
         if reached.client.relays().await.is_empty() {
             bail!("no relay can be reached: {}", with_reasons(&reached.down));
         }
@@ -633,7 +651,7 @@ async fn way_to(cfg: &CommsConfig, keys: &Keys, receivers: &[PublicKey]) -> Resu
     let listed = lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default());
     let theirs: Vec<Vec<RelayUrl>> = listed.collect();
     relays.add_with_backoff(theirs.iter().flatten(), &backoff).await?;
-    relay_health::record_relay_errors(cfg, &relays.down);
+    relay_health::record_relay_errors(cfg, &relays.down, true);
     Ok(Way { relays, ours, theirs, list_created_at, silent })
 }
 
@@ -1357,7 +1375,7 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncRe
     let seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
     let told = relays.untold(&keys, &seen).await;
     relays.client.disconnect().await;
-    relay_health::record_relay_errors(&cfg, &told.not_synced);
+    relay_health::record_relay_errors(&cfg, &told.not_synced, false);
     let added = record(&cfg, &cfg.inbox_path, &people, &keys.public_key(), told.rumors, told.synced)?.len();
     let tribe_not_told = tribe.err().map(|why| format!("{why:#}"));
     Ok(SyncReport { added, not_synced: told.not_synced, tribe_not_told })

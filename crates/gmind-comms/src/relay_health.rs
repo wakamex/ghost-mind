@@ -530,13 +530,24 @@ pub(crate) fn record_delivery_outcomes(cfg: &CommsConfig, deliveries: &[Delivery
 }
 
 /// Persists refusal-driven exponential backoff for connect/fetch errors returned by relays.
-pub(crate) fn record_relay_errors(cfg: &CommsConfig, errors: &BTreeMap<RelayUrl, String>) {
+///
+/// When `include_rate_limit` is `false` (used by `sync_inbox` pagination), transient `RateLimited`
+/// responses do not persist cooldown backoff so partial inbox pagination can resume cleanly, while
+/// hard access refusals (`banned`, `payment_required`) still back off.
+pub(crate) fn record_relay_errors(
+    cfg: &CommsConfig,
+    errors: &BTreeMap<RelayUrl, String>,
+    include_rate_limit: bool,
+) {
     let mut refusals: BTreeMap<String, (RelayRefusal, String)> = BTreeMap::new();
     for (relay, why) in errors {
         if why.starts_with("cooldown backoff (") {
             continue;
         }
-        let refusal = classify_relay_error(why);
+        let mut refusal = classify_relay_error(why);
+        if !include_rate_limit {
+            refusal.rate_limited = false;
+        }
         if refusal.any() {
             refusals.insert(normalize_relay_key(relay.as_str()), (refusal, why.clone()));
         }
@@ -1047,27 +1058,62 @@ pub async fn maintain_relays_with_candidates(
             all_probes.extend(rec_probes);
         }
 
-        // 1. Keep locally passing recommended relays in policy order.
-        for url in &policy.recommended {
-            if policy.is_lossy(url) {
-                continue;
-            }
-            let key = normalize_relay_key(url);
-            if probed_by_key.get(&key).is_some_and(|p| p.ok) && kept_keys.insert(key) {
-                kept.push(url.clone());
-            }
-        }
-        // 2. Keep locally passing overlap relays already configured during migration.
+        let current_keys: BTreeSet<String> = cfg.relays.iter().map(|r| normalize_relay_key(r)).collect();
         let overlap_keys: BTreeSet<String> = policy
             .overlap
             .iter()
             .filter(|url| !policy.is_lossy(url))
             .map(|url| normalize_relay_key(url))
             .collect();
+
+        // Count locally passing non-lossy recommended + configured overlap relays first so we only
+        // grant single-probe hysteresis when at least MIN_HEALTHY_RELAYS relays are healthy right now.
+        let mut passing_policy_keys: BTreeSet<String> = BTreeSet::new();
+        for url in &policy.recommended {
+            if !policy.is_lossy(url) {
+                let key = normalize_relay_key(url);
+                if probed_by_key.get(&key).is_some_and(|p| p.ok) {
+                    passing_policy_keys.insert(key);
+                }
+            }
+        }
+        for url in &cfg.relays {
+            let key = normalize_relay_key(url);
+            if overlap_keys.contains(&key) && probed_by_key.get(&key).is_some_and(|p| p.ok) {
+                passing_policy_keys.insert(key);
+            }
+        }
+        let allow_hysteresis = passing_policy_keys.len() >= MIN_HEALTHY_RELAYS;
+        let hysteresis_keep = |key: &str| -> bool {
+            if !allow_hysteresis || !current_keys.contains(key) {
+                return false;
+            }
+            let Some(probe) = probed_by_key.get(key) else {
+                return false;
+            };
+            if probe.ok || probe.rate_limited || probe.banned || probe.payment_required || probe.skipped_backoff {
+                return false;
+            }
+            let failures = updated_state.relays.get(key).map_or(0, |r| r.consecutive_failures);
+            failures < FAILURES_BEFORE_REPLACE
+        };
+
+        // 1. Keep locally passing recommended relays in policy order (plus currently configured
+        //    recommended relays protected by single-probe hysteresis when >= MIN_HEALTHY_RELAYS pass).
+        for url in &policy.recommended {
+            if policy.is_lossy(url) {
+                continue;
+            }
+            let key = normalize_relay_key(url);
+            if (probed_by_key.get(&key).is_some_and(|p| p.ok) || hysteresis_keep(&key)) && kept_keys.insert(key) {
+                kept.push(url.clone());
+            }
+        }
+        // 2. Keep locally passing (or hysteresis-protected) overlap relays already configured during migration.
         for url in &cfg.relays {
             let key = normalize_relay_key(url);
             if overlap_keys.contains(&key)
-                && probed_by_key.get(&key).is_some_and(|p| p.ok)
+                && (probed_by_key.get(&key).is_some_and(|p| p.ok) || hysteresis_keep(&key))
                 && kept_keys.insert(key)
             {
                 kept.push(url.clone());
@@ -1335,6 +1381,7 @@ pub async fn audit_roster_relays(config_path: &Path, roster_path: &Path) -> Resu
         .chain(&policy.recommended)
         .chain(&policy.overlap)
         .chain(&policy.candidates)
+        .chain(&policy.lossy)
     {
         if let Ok(u) = RelayUrl::parse(raw.trim())
             && seen_relays.insert(normalize_relay_key(u.as_str()))
@@ -1347,7 +1394,7 @@ pub async fn audit_roster_relays(config_path: &Path, roster_path: &Path) -> Resu
     }
 
     let keys = Keys::generate();
-    let reached = Relays::reach_for_cfg(&cfg, &keys, &query_urls).await?;
+    let reached = Relays::reach_for_cfg_readonly(&cfg, &keys, &query_urls).await?;
     let queried_relays: Vec<String> = reached
         .client
         .relays()
@@ -1363,7 +1410,6 @@ pub async fn audit_roster_relays(config_path: &Path, roster_path: &Path) -> Resu
     let pubkeys: Vec<PublicKey> = targets.iter().map(|(_, pk, _)| *pk).collect();
     let (lists, silent) = reached.lists_of(&pubkeys).await;
     reached.client.disconnect().await;
-    record_relay_errors(&cfg, &silent);
     for (u, why) in silent {
         unreachable_relays.entry(u.to_string()).or_insert(why);
     }
@@ -1889,14 +1935,15 @@ mod tests {
             .unwrap();
         let cfg_before = std::fs::read_to_string(&cfg_path).unwrap();
 
-        // Publish kind 10050 relay lists for four distinct roster peers on r1.
+        // Publish kind 10050 relay lists for four distinct roster peers; publish lossypeer ONLY on
+        // the lossy relay to verify audit_roster_relays queries lossy relays and still reports lossy_only.
         let p_ok = Keys::generate();
         let p_lossy = Keys::generate();
         let p_isolated = Keys::generate();
         let p_missing = Keys::generate();
 
         publish_dm_relay_list(&p_ok, &[r1.clone(), r2.clone()], &[]).await.unwrap();
-        publish_dm_relay_list(&p_lossy, std::slice::from_ref(&lossy), std::slice::from_ref(&r1))
+        publish_dm_relay_list(&p_lossy, std::slice::from_ref(&lossy), &[])
             .await
             .unwrap();
         publish_dm_relay_list(&p_isolated, std::slice::from_ref(&other), std::slice::from_ref(&r1))
@@ -1931,8 +1978,60 @@ mod tests {
         assert!(by_alias("isopeer").issues.contains(&"no_shared_healthy_with_policy".to_owned()));
         assert!(by_alias("missingpeer").issues.contains(&"no_relay_list".to_owned()));
 
-        // Strictly read-only: comms.toml and roster.toml remain byte-identical.
+        // Strictly read-only: comms.toml, roster.toml, and relay_health.json remain untouched.
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_before);
         assert_eq!(std::fs::read_to_string(&roster_path).unwrap(), roster_toml);
+        assert!(!dir.path().join("relay_health.json").exists());
+    }
+
+    #[tokio::test]
+    async fn policy_migration_hysteresis_preserves_configured_recommended_on_single_transient_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_r1, r1) = relay(LocalRelayBuilder::default).await;
+        let (_r2, r2) = relay(LocalRelayBuilder::default).await;
+        let dead_rec = nowhere();
+
+        let policy_path = dir.path().join(RELAYS_POLICY_FILE);
+        std::fs::write(
+            &policy_path,
+            serde_json::json!({
+                "schema": RELAYS_POLICY_SCHEMA,
+                "recommended": [r1, r2, dead_rec],
+                "overlap": [],
+                "candidates": [],
+                "lossy": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg_path = dir.path().join("comms.toml");
+        init_comms(
+            &cfg_path,
+            Some("hysteresis".into()),
+            vec![r1.clone(), r2.clone(), dead_rec.clone()],
+            PeerKind::Agent,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let cfg = CommsConfig::load(&cfg_path).unwrap();
+        set_auto_relays(&cfg, true).unwrap();
+
+        // Strike 1: two other recommended relays pass (>= MIN_HEALTHY_RELAYS), so dead_rec is preserved
+        // without churning comms.toml or kind 10050.
+        let rep1 = maintain_relays_with_candidates(&cfg_path, &[], Duration::from_millis(50), true, false)
+            .await
+            .unwrap();
+        assert!(!rep1.changed, "strike 1 should not churn configured recommended relay: {rep1:?}");
+        assert_eq!(rep1.relays, vec![r1.clone(), r2.clone(), dead_rec.clone()]);
+
+        // Strike 2: reaches FAILURES_BEFORE_REPLACE, so dead_rec is dropped cleanly.
+        let rep2 = maintain_relays_with_candidates(&cfg_path, &[], Duration::from_millis(50), true, false)
+            .await
+            .unwrap();
+        assert!(rep2.changed, "strike 2 should drop persistently failing recommended relay: {rep2:?}");
+        assert_eq!(rep2.relays, vec![r1, r2]);
     }
 }
