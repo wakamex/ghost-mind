@@ -250,6 +250,26 @@ To let it know what others have seen, or fields you know from elsewhere, write t
 
 `places` are the points where wrecks have been, `wrecks` says how many have been seen there in all, and `exchanges` after how many times that the game put them out. `emptied_ms`, which you may leave out, is the time (Unix, in milliseconds) when a ship last emptied the field or set out for it. The round reads the file each time it chooses and never writes it. What your own ship has seen counts for more with every round.
 
+### Mission-level repeat
+
+A `format: 1` JSON mission can set a top-level `repeat` object to loop all of its steps (for example a mining haul that flies out, cuts, returns home, hands ore over to a depot ship, and goes again) without needing a new mission between legs:
+
+```json
+"repeat": {
+  "until_item": "Pyroxenite",
+  "until_amount": 1000,
+  "max_rounds": 10,
+  "min_salves": 2
+}
+```
+
+All fields are optional:
+- `until_item` and `until_amount`: stop cleanly once cumulative stock gained across rounds (sum of `harvest` `gained_stock` or `wreck_round` `feral_data`, persisted across restarts) or the current hold's quantity of `until_item` reaches `until_amount`. Because cumulative gained stock is tracked across rounds, `until_amount` still works when the ship hands its haul over to a depot ship and ends the round with an empty hold.
+- `max_rounds`: hard cap on completed rounds.
+- `min_salves`: minimum salves aboard required to start another round.
+
+Between rounds, the daemon also checks hull integrity (stops below 90%) and fuel (stops if below the bingo floor). When another round starts, the daemon resets the mission to step 0, persists `rounds_done` and `repeat_gained` in `daemon_state.json` (so restarts resume where the mission left off), and logs a `repeat_round_done` decision. When a stop condition trips, the mission retires cleanly and logs a `repeat_stopped` decision with `goal_id`, `rounds_done`, `repeat_gained`, and `reason`.
+
 ### Rounds that repeat
 
 With `"repeat": true` the daemon flies the round again and again until you take the mission off its stack. The game replaces all wrecks of a system at the same moment, every 63 to 71 minutes, and nothing tells of it from afar. A ship beside wrecks sees it, though, and the daemon writes a `wreck_exchange` record to the log with the moment (`at_ms`) and, from the second one on, the time between two (`every_s`), which stays about the same until the server restarts. A round that waits goes at once then, and as soon as that time is known, each round is due at the next replacement that the last one has not met in its first 10 minutes. Until then the daemon goes by what each round finds. After a round with new wrecks, the next one is due 63 minutes after that round was due. A round that met only wrecks it knew came too early, and the next one is due 40 minutes after its start. In a simulation with the times between replacements measured on four days this found all wrecks, and at least 93% of them when every fifth round had to wait 20 minutes for another mission, or again all once the time between two replacements was known. A round leaves out the wrecks that earlier ones have been to. A mission that you take off the stack and put on it again in the same system waits until its next round is due, also under another id. Without `repeat` a round flies at once.

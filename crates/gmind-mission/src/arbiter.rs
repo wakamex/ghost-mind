@@ -539,6 +539,10 @@ pub struct ActiveGoal {
     /// Completed rounds for a repeating mission (persisted across daemon restarts).
     #[serde(default)]
     pub rounds_done: usize,
+    /// Cumulative stock gained across rounds (sum of harvest `gained_stock` / wreck `feral_data`),
+    /// persisted across daemon restarts so `until_amount` works even when ore is handed off to a depot.
+    #[serde(default)]
+    pub repeat_gained: f64,
     pub goal: GoalKind,
 }
 
@@ -547,6 +551,7 @@ pub struct ActiveGoal {
 pub fn check_repeat_continue(
     repeat: &crate::mission::MissionRepeat,
     rounds_done: usize,
+    repeat_gained: f64,
     cargo_items: &[serde_json::Value],
     hull_frac: f64,
     below_bingo_fuel: bool,
@@ -557,19 +562,27 @@ pub fn check_repeat_continue(
     {
         return Err(format!("repeat max_rounds ({max_rounds}) reached"));
     }
-    if let (Some(item), Some(target)) = (&repeat.until_item, repeat.until_amount) {
-        let have: f64 = cargo_items
-            .iter()
-            .filter(|it| {
-                it["type_name"]
-                    .as_str()
-                    .or_else(|| it["name"].as_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(item))
-            })
-            .map(|it| it["quantity"].as_f64().unwrap_or(0.0))
-            .sum();
-        if have >= target {
-            return Err(format!("repeat target reached: {have:.0}/{target:.0} {item}"));
+    if let Some(target) = repeat.until_amount {
+        if repeat_gained >= target {
+            let label = repeat.until_item.as_deref().unwrap_or("stock");
+            return Err(format!(
+                "repeat target reached: {repeat_gained:.0}/{target:.0} {label} gained"
+            ));
+        }
+        if let Some(item) = &repeat.until_item {
+            let have: f64 = cargo_items
+                .iter()
+                .filter(|it| {
+                    it["type_name"]
+                        .as_str()
+                        .or_else(|| it["name"].as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(item))
+                })
+                .map(|it| it["quantity"].as_f64().unwrap_or(0.0))
+                .sum();
+            if have >= target {
+                return Err(format!("repeat target reached: {have:.0}/{target:.0} {item}"));
+            }
         }
     }
     if below_bingo_fuel {
@@ -2013,6 +2026,7 @@ pub fn mission_to_active_goal(
         avoid_zones: Vec::new(),
         repeat: None,
         rounds_done: 0,
+        repeat_gained: 0.0,
         goal,
     })
 }
@@ -3105,6 +3119,7 @@ pub(crate) mod tests {
             avoid_zones: Vec::new(),
             repeat: None,
             rounds_done: 0,
+            repeat_gained: 0.0,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
@@ -4993,22 +5008,29 @@ pub(crate) mod tests {
         let cargo_done = vec![json!({"type_name": "Pyroxene", "quantity": 550.0})];
 
         // Continues when below target and healthy.
-        assert_eq!(check_repeat_continue(&rep, 1, &cargo_low, 1.0, false, 4), Ok(()));
-        // Stops when target reached.
-        assert!(check_repeat_continue(&rep, 1, &cargo_done, 1.0, false, 4).unwrap_err().contains("target reached"));
+        assert_eq!(check_repeat_continue(&rep, 1, 180.0, &cargo_low, 1.0, false, 4), Ok(()));
+        // Stops when cumulative gained stock reaches target even if cargo was handed off (empty hold).
+        assert!(
+            check_repeat_continue(&rep, 2, 520.0, &[], 1.0, false, 4)
+                .unwrap_err()
+                .contains("target reached")
+        );
+        // Stops when target reached in cargo.
+        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_done, 1.0, false, 4).unwrap_err().contains("target reached"));
         // Stops when max_rounds reached.
-        assert!(check_repeat_continue(&rep, 5, &cargo_low, 1.0, false, 4).unwrap_err().contains("max_rounds"));
+        assert!(check_repeat_continue(&rep, 5, 0.0, &cargo_low, 1.0, false, 4).unwrap_err().contains("max_rounds"));
         // Stops on low fuel.
-        assert!(check_repeat_continue(&rep, 1, &cargo_low, 1.0, true, 4).unwrap_err().contains("low fuel"));
+        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_low, 1.0, true, 4).unwrap_err().contains("low fuel"));
         // Stops on hull damage.
-        assert!(check_repeat_continue(&rep, 1, &cargo_low, 0.75, false, 4).unwrap_err().contains("hull damaged"));
+        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_low, 0.75, false, 4).unwrap_err().contains("hull damaged"));
         // Stops on low salves.
-        assert!(check_repeat_continue(&rep, 1, &cargo_low, 1.0, false, 1).unwrap_err().contains("low salves"));
+        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_low, 1.0, false, 1).unwrap_err().contains("low salves"));
 
-        // Sequence resets cleanly for the next round and ActiveGoal persists repeat + rounds_done.
+        // Sequence resets cleanly for the next round and ActiveGoal persists repeat + rounds_done + repeat_gained.
         let mut goal = goal_of(r#"[{"do": "wait", "seconds": 1}, {"do": "shade"}]"#);
         goal.repeat = Some(rep.clone());
         goal.rounds_done = 2;
+        goal.repeat_gained = 360.0;
         if let GoalKind::Sequence { cursor, .. } = &mut goal.goal {
             *cursor = 2;
         }
@@ -5018,5 +5040,6 @@ pub(crate) mod tests {
         let back: ActiveGoal = serde_json::from_str(&raw).unwrap();
         assert_eq!(back.repeat, Some(rep));
         assert_eq!(back.rounds_done, 2);
+        assert_eq!(back.repeat_gained, 360.0);
     }
 }

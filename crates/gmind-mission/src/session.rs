@@ -4112,9 +4112,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             for idx in done.into_iter().rev() {
                 if let Some(rep) = self.state.goals[idx].repeat.clone() {
                     let next_round = self.state.goals[idx].rounds_done + 1;
+                    let repeat_gained = self.state.goals[idx].repeat_gained;
                     match crate::arbiter::check_repeat_continue(
                         &rep,
                         next_round,
+                        repeat_gained,
                         items,
                         hull_frac,
                         below_bingo,
@@ -4129,6 +4131,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 json!({
                                     "goal_id": goal.id,
                                     "rounds_done": next_round,
+                                    "repeat_gained": repeat_gained,
                                 }),
                             );
                             continue;
@@ -4140,6 +4143,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 json!({
                                     "goal_id": goal_id,
                                     "rounds_done": next_round,
+                                    "repeat_gained": repeat_gained,
                                     "reason": reason,
                                 }),
                             );
@@ -4555,7 +4559,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::ExecuteStep { .. } if found["stop_mission"] == true => {
                 mark_mission_completed(&mut self.state.goals, &win.goal_id);
             }
-            ShipCommand::ExecuteStep { .. } => mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id),
+            ShipCommand::ExecuteStep { .. } => {
+                let gained = found["gained_stock"]
+                    .as_f64()
+                    .or_else(|| found["feral_data"].as_f64())
+                    .unwrap_or(0.0);
+                if gained > 0.0 {
+                    for goal in self.state.goals.iter_mut().filter(|g| g.id == win.goal_id) {
+                        goal.repeat_gained += gained;
+                    }
+                }
+                mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id);
+            }
             _ => {}
         }
     }
