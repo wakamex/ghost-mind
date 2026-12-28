@@ -416,9 +416,12 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
         };
     }
     if !quote.castable {
-        let wait_s = quote.cooldown_s.max(quote.wait_after_s);
-        if wait_s > 0.0 {
-            return CastQuoteVerdict::WaitCooldown { seconds: wait_s };
+        // Only `cooldown_s` is an active pre-cast cooldown; `wait_after_s` is the post-cast settle
+        // duration incurred after casting and must not mask the real refusal reason.
+        if quote.cooldown_s > 0.0 {
+            return CastQuoteVerdict::WaitCooldown {
+                seconds: quote.cooldown_s,
+            };
         }
         if let Some(t) = quote.temperature_k
             && t + quote.heat_k > quote.heat_limit_k
@@ -1103,6 +1106,24 @@ mod tests {
         assert_eq!(
             evaluate_cast_quote(&cd, 0.95),
             CastQuoteVerdict::WaitCooldown { seconds: 14.5 }
+        );
+
+        // `wait_after_s` is the post-cast wait duration, NOT an active pre-cast cooldown: an
+        // uncastable quote with `cooldown_s == 0` and `wait_after_s > 0` must surface its real
+        // refusal reason instead of looping on `WaitCooldown`.
+        let post_wait_only = parse_cast_quote(&json!({
+            "castable": false,
+            "arrival": 1.0,
+            "cooldown_s": 0.0,
+            "wait_after_s": 19.86,
+            "why_not": "insufficient cast reach"
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_cast_quote(&post_wait_only, 0.95),
+            CastQuoteVerdict::Refused {
+                reason: "insufficient cast reach".to_owned(),
+            }
         );
 
         let low = parse_cast_quote(&json!({
