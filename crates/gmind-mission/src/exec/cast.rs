@@ -414,6 +414,7 @@ async fn execute_cast_depth(
                         split_depth,
                         going_home,
                         max_split_depth,
+                        false,
                     )
                 })
                 .await
@@ -498,6 +499,7 @@ async fn execute_cast_depth(
                             split_depth,
                             going_home,
                             max_split_depth,
+                            false,
                         )
                     })
                     .await;
@@ -629,6 +631,7 @@ async fn execute_cast_depth(
                         split_depth,
                         going_home,
                         max_split_depth,
+                        true,
                     )
                 })
                 .await
@@ -734,14 +737,21 @@ fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: Option<f64>) -> R
     Ok(())
 }
 
-/// Quote + plotted break risk for a candidate point hop. `get_cast_quote` can report `arrival: 1.0`
-/// on open-space hops while `cast_plot` reveals passage break probability; probing both catches
-/// bad waypoints before committing leg 1.
-async fn probe_point_hop_quote(client: &mut impl GhostClient, here: Vec3, to: Vec3) -> Result<CastQuote> {
+/// Quote (and, when `probe_with_plot` is true, plotted break risk) for a candidate point hop.
+/// `get_cast_quote` can report `arrival: 1.0` on open-space hops while `cast_plot` reveals
+/// passage break probability; probing `cast_plot` when splitting after a plot refusal catches bad
+/// waypoints before committing leg 1 without adding extra plots when `get_cast_quote` already
+/// reports the risk.
+async fn probe_point_hop_quote(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    to: Vec3,
+    probe_with_plot: bool,
+) -> Result<CastQuote> {
     let args = hop(here, to);
     let quote_val = client.call("get_cast_quote", args.clone()).await?;
     let parsed = parse_cast_quote(&quote_val).context("malformed midpoint get_cast_quote reply")?;
-    if parsed.may_break() || !parsed.castable {
+    if !probe_with_plot || parsed.may_break() || !parsed.castable {
         return Ok(parsed);
     }
     if let Ok(plot) = client.call("cast_plot", args).await {
@@ -986,6 +996,7 @@ async fn execute_split_point_hop(
     split_depth: u8,
     going_home: bool,
     max_depth: u8,
+    probe_with_plot: bool,
 ) -> Result<Value> {
     let orig_risk = quote_risk(orig_quote);
     let is_last_split = split_depth + 1 >= max_depth;
@@ -996,7 +1007,7 @@ async fn execute_split_point_hop(
     let mid = add(here, scale(way, 0.5));
 
     // 1. Straight midpoint (best total distance and lowest fuel when distance/scatter is the cause).
-    let mid_parsed = probe_point_hop_quote(client, here, mid).await?;
+    let mid_parsed = probe_point_hop_quote(client, here, mid, probe_with_plot).await?;
     let mid_risk = quote_risk(&mid_parsed);
     let mut chosen: Option<(Vec3, CastQuote, bool)> = if options.check_destination(snap.solar_system_id, mid).is_ok()
         && candidate_hop_usable(&mid_parsed, orig_risk, is_last_split)
@@ -1023,7 +1034,7 @@ async fn execute_split_point_hop(
                 if options.check_destination(snap.solar_system_id, via).is_err() {
                     continue;
                 }
-                if let Ok(q) = probe_point_hop_quote(client, here, via).await
+                if let Ok(q) = probe_point_hop_quote(client, here, via, probe_with_plot).await
                     && candidate_hop_usable(&q, orig_risk, is_last_split)
                 {
                     chosen = Some((via, q, true));
@@ -1045,7 +1056,7 @@ async fn execute_split_point_hop(
             if options.check_destination(snap.solar_system_id, via).is_err() {
                 continue;
             }
-            if let Ok(q) = probe_point_hop_quote(client, here, via).await
+            if let Ok(q) = probe_point_hop_quote(client, here, via, probe_with_plot).await
                 && candidate_hop_usable(&q, orig_risk, is_last_split)
             {
                 chosen = Some((via, q, false));

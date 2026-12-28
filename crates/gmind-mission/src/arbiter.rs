@@ -4622,7 +4622,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mission_that_needs_more_than_it_declares_neither_joins_the_goals_nor_stays_among_them() {
-        use crate::stack::StackedState::{Ended, Machines};
+        use crate::stack::StackedState::{Failed, Machines};
         let mut stack = SharedStack::new("undeclared");
         stack.add("prints", &prints(1));
         let bare = SharedStack::FLIGHT;
@@ -4636,6 +4636,7 @@ pub(crate) mod tests {
                     let sha = mission_sha256(&mission).unwrap();
                     stack.state.goals.extend(mission_to_active_goal(id, 1, &sha, &mission.steps));
                     stack.state.completed_missions.clear();
+                    stack.state.failed_missions.clear();
                     stack.watch = StackWatch::new(stack.path());
                 }
                 stack.add_file(id, &format!("{id}.json"));
@@ -4644,7 +4645,7 @@ pub(crate) mod tests {
                 let told = stack.status.last_event.clone().unwrap();
                 assert!(told.starts_with(&format!("goal_failed: {id}: ")) && told.contains(why), "{told}");
                 let listed: Vec<_> = stack.list().into_iter().map(|(id, state, ..)| (id, state)).collect();
-                assert!(listed.contains(&(id.to_owned(), Ended)), "{listed:?}");
+                assert!(listed.contains(&(id.to_owned(), Failed)), "{listed:?}");
                 assert!(listed.contains(&("prints".to_owned(), Machines)), "{listed:?}");
             }
         }
