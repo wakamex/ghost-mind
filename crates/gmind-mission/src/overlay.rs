@@ -335,6 +335,16 @@ pub struct LocalOverlay {
     /// Optional minimum hours played required for overlay-driven `opportunistic_attack` targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opportunistic_min_hours: Option<f64>,
+    /// Explicit per-pilot baby classification (`"42001" = true|false`, e.g. from dossier archetype).
+    /// Pilots marked `true` are never attacked by `opportunistic_attack`; when this map is
+    /// non-empty (or `opportunistic_require_known_adult` is true), unknown/missing pilots are
+    /// also refused rather than guessing from hours.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pilot_is_baby: BTreeMap<String, bool>,
+    /// When `true`, `opportunistic_attack` requires an explicit `pilot_is_baby[pid] == false`
+    /// entry (refusing both `true` and unknown/missing pilots).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opportunistic_require_known_adult: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_systems: Vec<u64>,
     /// Legacy field kept for backward compatibility with existing `overlay.toml` files; ignored
@@ -511,6 +521,21 @@ impl LocalOverlay {
         base.avoid_pilots = self.avoid_pilots.clone();
         base.pilot_profiles = self.pilot_profiles.clone();
         base
+    }
+
+    /// Suffix for a pilot's baby classification: `" (baby)"` when `true`, `""` when confirmed
+    /// adult (`false`), and `" (baby?)"` when unclassified/missing.
+    pub fn pilot_baby_tag(&self, pilot_id: u64) -> &'static str {
+        match self.pilot_is_baby.get(&pilot_id.to_string()).copied() {
+            Some(true) => " (baby)",
+            Some(false) => "",
+            None => " (baby?)",
+        }
+    }
+
+    /// Formats a pilot label with its baby classification suffix (`" (baby)"`, `""`, or `" (baby?)"`).
+    pub fn format_pilot_with_baby(&self, name: &str, pilot_id: u64) -> String {
+        format!("{name}{}", self.pilot_baby_tag(pilot_id))
     }
 
     /// Checks whether a candidate 3D destination falls inside a forbidden system or avoid zone.

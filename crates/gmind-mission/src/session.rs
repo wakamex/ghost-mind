@@ -282,7 +282,18 @@ mod session_loading_tests {
         overlay.pilot_hours.insert("42001".into(), 25.0);
         assert!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000).is_some());
 
-        // 5. hull_frac <= retreat_hp_frac (0.4) skipped.
+        // 5. Explicit pilot_is_baby gating: baby == true refused, unknown refused when active, baby == false allowed.
+        overlay.opportunistic_require_known_adult = true;
+        assert_eq!(overlay.format_pilot_with_baby("Alpha", 42001), "Alpha (baby?)");
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+        overlay.pilot_is_baby.insert("42001".into(), true);
+        assert_eq!(overlay.format_pilot_with_baby("Alpha", 42001), "Alpha (baby)");
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+        overlay.pilot_is_baby.insert("42001".into(), false);
+        assert_eq!(overlay.format_pilot_with_baby("Alpha", 42001), "Alpha");
+        assert!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000).is_some());
+
+        // 6. hull_frac <= retreat_hp_frac (0.4) skipped.
         snap.hull_damage = 650.0;
         assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
         snap.hull_damage = 0.0;
@@ -326,6 +337,15 @@ fn pick_opportunistic_target(
         }
         strangers += 1;
         if overlay.is_never_attack(pid) {
+            continue;
+        }
+        let baby_flag = overlay.pilot_is_baby.get(&pid.to_string()).copied();
+        if baby_flag == Some(true) {
+            continue;
+        }
+        if (overlay.opportunistic_require_known_adult || !overlay.pilot_is_baby.is_empty())
+            && baby_flag != Some(false)
+        {
             continue;
         }
         if let Some(min_h) = overlay.opportunistic_min_hours.filter(|&h| h > 0.0) {
@@ -3747,7 +3767,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         ) else {
             return;
         };
-        let why = format!("opportunistic attack on pilot {pid} ({ship_name}, {:.0} m)", range_m);
+        let pilot_label = self.options.overlay.format_pilot_with_baby(&format!("pilot {pid}"), pid);
+        let why = format!("opportunistic attack on {pilot_label} ({ship_name}, {:.0} m)", range_m);
         self.options.log_decision(
             "opportunistic_attack",
             json!({"pilot_id": pid, "ship": ship_name, "range_m": range_m.round(), "reason": &why}),
