@@ -1160,7 +1160,7 @@ impl EscapeMode {
             let thermal_safe_for_duel =
                 world.ws.internal_k < world.snap.overheat_at_k - 60.0 && !strain_contact;
             let fights_back = options.when_attacked() != WhenAttacked::Leave;
-            let has_never = options.overlay.never_attack.as_ref().is_some_and(|ids| !ids.is_empty());
+            let has_never = options.overlay.has_any_never_attack();
             let blocked_target = |ball_id: &str| {
                 let mut ships = world.snap.all_players.iter().chain(&world.snap.aggressors);
                 match ships.find(|ship| ship.ball_id == ball_id) {
@@ -2064,7 +2064,7 @@ pub(crate) async fn execute_arbiter_command(
             target_ball_id,
             weapon_module_id,
         } => {
-            let has_never = options.overlay.never_attack.as_ref().is_some_and(|ids| !ids.is_empty());
+            let has_never = options.overlay.has_any_never_attack();
             let snap_ship = world
                 .snap
                 .all_players
@@ -2089,7 +2089,9 @@ pub(crate) async fn execute_arbiter_command(
             }
             let ships = client.call("list_ships", json!({})).await?;
             let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
-            if let Some(why) = crate::safety::fire_back_refusal(listed, target_ball_id, options.overlay.never_attack.as_deref()) {
+            let all_never = options.overlay.all_never_attack_ids();
+            let never_slice = (!all_never.is_empty()).then_some(all_never.as_slice());
+            if let Some(why) = crate::safety::fire_back_refusal(listed, target_ball_id, never_slice) {
                 anyhow::bail!("{why}");
             }
             let _ = client

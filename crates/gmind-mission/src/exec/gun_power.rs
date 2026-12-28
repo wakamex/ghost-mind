@@ -198,7 +198,7 @@ fn feral(snap: &SafetySnapshot, options: &RunOptions) -> Option<String> {
 fn fightable_player(snap: &SafetySnapshot, options: &RunOptions, skip_pilot: Option<u64>) -> Option<String> {
     let rule = options.when_attacked();
     let policy = options.limits.duel_policy.as_deref();
-    let never_attack = options.overlay.never_attack.as_deref().unwrap_or(&[]);
+    let never_attack = options.overlay.all_never_attack_ids();
     let now = now_ms();
     let hull_frac = if snap.hull_hp > 0.0 {
         ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)

@@ -66,7 +66,7 @@ pub(crate) const SHIELDS: &str = "shields";
 const STATE: [&str; 6] =
     ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 65] = [
+const NEWS: [&str; 67] = [
     "arbiter",
     "attacked_by",
     "auto_update_staged",
@@ -94,6 +94,7 @@ const NEWS: [&str; 65] = [
     "drill_shield_hold",
     "drill_shot",
     "drill_summary",
+    "duel_policy_mismatch",
     "fetch_error",
     "fetch_ok",
     "fight_or_leave",
@@ -116,6 +117,7 @@ const NEWS: [&str; 65] = [
     "mission_done",
     "mode",
     "module_empty",
+    "never_attack_refused",
     "not_emptied",
     "not_home",
     "raid",

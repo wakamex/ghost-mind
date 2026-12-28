@@ -453,6 +453,13 @@ pub struct DuelPolicy {
     pub valid_until_utc: Option<String>,
     #[serde(default)]
     pub us_pilot: Option<String>,
+    /// Persistent `ship_item_id` of the ship this duel table was solved for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub us_ship_item_id: Option<u64>,
+    /// Canonical sorted multiset of all fitted module type names (including generators and fuel
+    /// bays) that this duel table was solved for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub us_fit_modules: Option<Vec<String>>,
     #[serde(default)]
     pub us_hull_hp: f64,
     #[serde(default)]
@@ -487,6 +494,84 @@ pub struct DuelPolicy {
 }
 
 impl DuelPolicy {
+    /// Extracts the canonical sorted multiset of all fitted module type names (including
+    /// generators and fuel bays) from a `list_modules` JSON payload.
+    pub fn canonical_fit_modules(modules_json: &Value) -> Vec<String> {
+        let mut names: Vec<String> = modules_json["modules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                m["type_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| m["name"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_owned)
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Whether this duel table carries ship/fit identity labels that must match the flown ship.
+    pub fn has_identity_labels(&self) -> bool {
+        self.us_ship_item_id.is_some() || self.us_fit_modules.is_some()
+    }
+
+    /// Verifies that this duel table's `us_ship_item_id` and `us_fit_modules` (when present) match
+    /// the live ship and fitted modules. Returns `Some(reason)` on mismatch and `None` when the
+    /// table matches (or carries neither label for backward compatibility).
+    pub fn identity_mismatch(
+        &self,
+        ship_item_id: Option<u64>,
+        fit_modules: Option<&[String]>,
+    ) -> Option<String> {
+        if let Some(expected_ship) = self.us_ship_item_id {
+            match ship_item_id {
+                Some(actual) if actual == expected_ship => {}
+                Some(actual) => {
+                    return Some(format!(
+                        "duel policy ship_item_id mismatch: table is for {expected_ship}, flying {actual}"
+                    ));
+                }
+                None => {
+                    return Some(format!(
+                        "duel policy ship_item_id mismatch: table is for {expected_ship}, current ship_item_id unknown"
+                    ));
+                }
+            }
+        }
+        if let Some(expected_fit) = &self.us_fit_modules {
+            let Some(actual_fit) = fit_modules else {
+                return Some(
+                    "duel policy fit mismatch: table specifies us_fit_modules, current modules unknown"
+                        .to_owned(),
+                );
+            };
+            let mut want: Vec<&str> = expected_fit
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut have: Vec<&str> = actual_fit
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            want.sort_unstable();
+            have.sort_unstable();
+            if want != have {
+                return Some(format!(
+                    "duel policy fit mismatch: table has {} fitted module(s), ship has {} fitted module(s) with different composition",
+                    want.len(),
+                    have.len()
+                ));
+            }
+        }
+        None
+    }
+
     /// Loads and validates a `ghost.duel_policy.v1` JSON file from disk.
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -1702,5 +1787,40 @@ mod tests {
             assert!(said.contains(why), "{said}");
         }
         assert!(policy.attack(1_000_000, "Hull A", "Raider", 10_000.0).unwrap_err().to_string().contains("expired"));
+    }
+
+    #[test]
+    fn duel_policy_identity_check_matches_ship_item_id_and_full_fit_multiset() {
+        let policy = DuelPolicy::from_json_str(&json!({
+            "schema": DUEL_POLICY_SCHEMA,
+            "us_ship_item_id": 77_001,
+            "us_fit_modules": ["Railgun", "Generator", "Fuel Bay", "Railgun", "Leap"],
+        }).to_string()).unwrap();
+        assert!(policy.has_identity_labels());
+
+        let live_modules = json!({"modules": [
+            {"type_name": "Leap"},
+            {"type_name": "Railgun"},
+            {"type_name": "Fuel Bay"},
+            {"type_name": "Railgun"},
+            {"type_name": "Generator"},
+        ]});
+        let fit = DuelPolicy::canonical_fit_modules(&live_modules);
+        assert_eq!(fit, vec!["Fuel Bay", "Generator", "Leap", "Railgun", "Railgun"]);
+        assert_eq!(policy.identity_mismatch(Some(77_001), Some(&fit)), None);
+
+        // Wrong ship_item_id -> mismatch.
+        let ship_err = policy.identity_mismatch(Some(77_002), Some(&fit)).unwrap();
+        assert!(ship_err.contains("ship_item_id mismatch"), "{ship_err}");
+
+        // Refit changed module multiset (one Railgun swapped out) -> mismatch.
+        let refit = vec!["Fuel Bay".into(), "Generator".into(), "Leap".into(), "Railgun".into()];
+        let fit_err = policy.identity_mismatch(Some(77_001), Some(&refit)).unwrap();
+        assert!(fit_err.contains("fit mismatch"), "{fit_err}");
+
+        // Legacy table with neither label -> always matches.
+        let legacy = DuelPolicy::from_json_str(&json!({"schema": DUEL_POLICY_SCHEMA}).to_string()).unwrap();
+        assert!(!legacy.has_identity_labels());
+        assert_eq!(legacy.identity_mismatch(None, None), None);
     }
 }

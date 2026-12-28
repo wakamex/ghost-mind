@@ -157,7 +157,7 @@ async fn pick_hunt_target(
         return Ok(finish_none(ctx.options, skips));
     }
     let is_never_attack = |pid: u64| {
-        overlay_never.is_some_and(|list| list.contains(&pid))
+        ctx.options.overlay.is_never_attack(pid)
             || step_never.is_some_and(|list| list.contains(&pid))
     };
 
@@ -186,6 +186,7 @@ async fn pick_hunt_target(
     let mut scan_cone: usize = 0;
     let mut scan_unavailable = false;
     let mut last_scan_sweep: Option<Instant> = None;
+    let mut verified_duel_policy: Option<Option<&crate::duel::DuelPolicy>> = None;
 
     loop {
         let snap = ctx.look(client, "checking hunt area").await?;
@@ -278,8 +279,16 @@ async fn pick_hunt_target(
                     motion_track = None;
                 } else {
                     let reach_limit_m = params.max_range_m.max(params.move_up_m);
-                    let has_duel_table = ctx.options.limits.duel_policy.is_some();
-                    let policy_pick = match ctx.options.limits.duel_policy.as_deref() {
+                    let active_policy = match verified_duel_policy {
+                        Some(cached) => cached,
+                        None => {
+                            let resolved = verify_drill_duel_policy(client, ctx.options, &mut Vec::new()).await;
+                            verified_duel_policy = Some(resolved);
+                            resolved
+                        }
+                    };
+                    let has_duel_table = active_policy.is_some();
+                    let policy_pick = match active_policy {
                         Some(policy) => match policy.attack(now_ms(), ship_name, pilot_name, range_m) {
                             Ok((way, _lines)) if hull_frac <= way.retreat_hp_frac => Err(format!(
                                 "hull fraction {hull_frac:.2} is at or below retreat threshold {:.2}",
@@ -504,12 +513,11 @@ pub(super) async fn preflight_pilot(
     }
 
     let mut warnings: Vec<String> = Vec::new();
-    match &ctx.options.overlay.never_attack {
-        None => warnings.push("never_attack is not set in overlay.toml".to_owned()),
-        Some(never_attack) if never_attack.contains(&pilot_id) => {
-            warnings.push(format!("pilot {pilot_id} is on never_attack"));
-        }
-        Some(_) => {}
+    if ctx.options.overlay.never_attack.is_none() {
+        warnings.push("never_attack is not set in overlay.toml".to_owned());
+    }
+    if ctx.options.overlay.is_never_attack(pilot_id) {
+        warnings.push(format!("pilot {pilot_id} is on never_attack"));
     }
     if me.is_none() {
         warnings.push("the character number of the ship's own pilot is not known".to_owned());
@@ -535,7 +543,8 @@ pub(super) async fn preflight_pilot(
     }
     let text = |key: &str| ship[key].as_str().unwrap_or_default();
     let range_m = ship["distance"].as_f64().unwrap_or(0.0);
-    let (way_name, kills, dies, lines, used_default) = match ctx.options.limits.duel_policy.as_deref() {
+    let active_policy = verify_drill_duel_policy(client, ctx.options, &mut warnings).await;
+    let (way_name, kills, dies, lines, used_default) = match active_policy {
         Some(policy) => {
             let (picked, policy_warnings) = policy.advise_attack(now_ms(), text("name"), text("pilot_name"), range_m);
             warnings.extend(policy_warnings);
@@ -545,7 +554,9 @@ pub(super) async fn preflight_pilot(
             }
         }
         None => {
-            warnings.push("no duel policy loaded; using default attack moves and 40% hull retreat".to_owned());
+            if !warnings.iter().any(|w| w.contains("duel policy")) {
+                warnings.push("no duel policy loaded; using default attack moves and 40% hull retreat".to_owned());
+            }
             ("default".to_owned(), Vec::new(), Vec::new(), default_pilot_attack_moves(params.max_range_m), true)
         }
     };
@@ -563,6 +574,50 @@ pub(super) async fn preflight_pilot(
     });
     ctx.options.log_decision("drill_opens", opens);
     Ok((ball_id_text(&ship["ball_id"]), lines))
+}
+
+async fn verify_drill_duel_policy<'a>(
+    client: &mut impl GhostClient,
+    options: &'a RunOptions,
+    warnings: &mut Vec<String>,
+) -> Option<&'a crate::duel::DuelPolicy> {
+    let policy = options.limits.duel_policy.as_deref()?;
+    if !policy.has_identity_labels() {
+        return Some(policy);
+    }
+    let ship_item_id = if policy.us_ship_item_id.is_some() {
+        client
+            .call("get_ship_state", json!({}))
+            .await
+            .ok()
+            .and_then(|s| s["ship_item_id"].as_u64())
+    } else {
+        None
+    };
+    let fit_modules = if policy.us_fit_modules.is_some() {
+        client
+            .call("list_modules", json!({}))
+            .await
+            .ok()
+            .map(|m| crate::duel::DuelPolicy::canonical_fit_modules(&m))
+    } else {
+        None
+    };
+    if let Some(reason) = policy.identity_mismatch(ship_item_id, fit_modules.as_deref()) {
+        options.log_decision(
+            "duel_policy_mismatch",
+            json!({
+                "reason": reason,
+                "table_ship_item_id": policy.us_ship_item_id,
+                "current_ship_item_id": ship_item_id,
+                "table_modules": policy.us_fit_modules.as_ref().map(Vec::len),
+                "current_modules": fit_modules.as_ref().map(Vec::len),
+            }),
+        );
+        warnings.push(format!("{reason}; falling back to default moves"));
+        return None;
+    }
+    Some(policy)
 }
 
 fn log_pilot_advisory(options: &RunOptions, pilot_id: u64, ship: &str, pilot_name: &str, warnings: &[String]) {

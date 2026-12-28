@@ -23,6 +23,9 @@ use std::time::SystemTime;
 
 /// File beside the overlay file that says what other players shoot with. See [`Arms`].
 pub const WEAPONS_FILE: &str = "gmind-weapons.json";
+/// Optional sibling JSON file beside `overlay.toml` holding additional character IDs that gmind
+/// must never shoot at (additive union only; never written back to `overlay.toml`).
+pub const NEVER_ATTACK_FILE: &str = "never-attack.json";
 /// Default refresh interval (seconds) for a `[[fetch]]` entry in `overlay.toml`.
 pub const DEFAULT_FETCH_INTERVAL_S: u64 = 300;
 /// Minimum allowed refresh interval (seconds) for a `[[fetch]]` entry in `overlay.toml`.
@@ -336,15 +339,20 @@ pub struct LocalOverlay {
     /// Ways through the creches, by the type name of their structure (`[creches."Old Creche"]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub creches: BTreeMap<String, CrechePlan>,
+    /// Additional character IDs loaded from optional sibling [`NEVER_ATTACK_FILE`].
+    /// Additive union only; skipped by serde so `save_overlay_to` never writes it into `overlay.toml`.
+    #[serde(skip)]
+    pub sibling_never_attack: Vec<u64>,
     /// From the [`WEAPONS_FILE`] beside the overlay file.
     #[serde(skip)]
     pub arms: Arc<Arms>,
     /// Resolved local `ghost.shields.v1` target shield readings feed (`None` on `LocalOverlay::default()`).
     #[serde(skip)]
     pub shield_feed: Option<Arc<ShieldFeed>>,
-    /// When the two files were last written as of loading them, so that a later change is seen.
+    /// When `overlay.toml`, [`WEAPONS_FILE`], and [`NEVER_ATTACK_FILE`] were last written as of
+    /// loading them, so that a later change to any of the three is seen.
     #[serde(skip)]
-    pub written: Option<(SystemTime, Option<SystemTime>)>,
+    pub written: Option<(SystemTime, Option<SystemTime>, Option<SystemTime>)>,
 }
 
 fn is_leave(rule: &WhenAttacked) -> bool {
@@ -380,9 +388,42 @@ pub(crate) fn avoided(zones: &[AvoidZone], solar_system_id: u64, point: [f64; 3]
 }
 
 impl LocalOverlay {
-    /// Whether `pilot_id` is listed in `never_attack`.
+    /// Whether `pilot_id` is listed in `never_attack` or sibling [`NEVER_ATTACK_FILE`].
     pub fn is_never_attack(&self, pilot_id: u64) -> bool {
-        self.never_attack.as_ref().is_some_and(|ids| ids.contains(&pilot_id))
+        self.never_attack
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&pilot_id))
+            || self.sibling_never_attack.contains(&pilot_id)
+    }
+
+    /// Whether any pilot ID is protected by `overlay.never_attack` or sibling [`NEVER_ATTACK_FILE`].
+    pub fn has_any_never_attack(&self) -> bool {
+        self.never_attack
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+            || !self.sibling_never_attack.is_empty()
+    }
+
+    /// Sorted, deduplicated union of `overlay.never_attack` and sibling [`NEVER_ATTACK_FILE`].
+    pub fn all_never_attack_ids(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self
+            .never_attack
+            .iter()
+            .flatten()
+            .chain(&self.sibling_never_attack)
+            .copied()
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Effective `never_attack` list preserving the `None` (unset) vs `Some(...)` distinction on
+    /// `overlay.toml`: sibling [`NEVER_ATTACK_FILE`] only adds to an already-set list and never
+    /// turns `None` into `Some`.
+    pub fn effective_never_attack(&self) -> Option<Vec<u64>> {
+        self.never_attack.as_ref()?;
+        Some(self.all_never_attack_ids())
     }
 
     /// Hours played for `pilot_id` (or matching `pilot_name` in `pilot_profiles`), if known.
@@ -681,22 +722,80 @@ pub fn default_overlay_path() -> Result<PathBuf> {
     }
 }
 
-/// When the overlay at `path` and the [`WEAPONS_FILE`] beside it were last written, or `None` without an
-/// overlay.
-pub(crate) fn overlay_written(path: &Path) -> Option<(SystemTime, Option<SystemTime>)> {
-    let written = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
-    Some((written(path)?, written(&path.with_file_name(WEAPONS_FILE))))
+/// Parses optional sibling [`NEVER_ATTACK_FILE`] JSON (character IDs only).
+/// Accepts either a top-level JSON array `[42001, 42002]` or a JSON object with a
+/// `"character_ids"` or `"never_attack"` array of positive integer IDs.
+pub fn parse_never_attack_json(raw: &str) -> Result<Vec<u64>> {
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .context("parsing never-attack.json as JSON")?;
+    let arr = if let Some(list) = val.as_array() {
+        list
+    } else if let Some(list) = val.get("character_ids").and_then(serde_json::Value::as_array) {
+        list
+    } else if let Some(list) = val.get("never_attack").and_then(serde_json::Value::as_array) {
+        list
+    } else {
+        anyhow::bail!(
+            "never-attack.json must be a JSON array of character IDs or an object with \"character_ids\""
+        );
+    };
+    let mut ids = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let id = item
+            .as_u64()
+            .or_else(|| item.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .filter(|&id| id > 0)
+            .with_context(|| format!("never-attack.json entry {idx} is not a positive character ID: {item}"))?;
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
-/// Loads the local overlay from `path` (TOML or JSON) and the [`WEAPONS_FILE`] beside it. Returns
-/// `Default` when missing.
-pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
+/// Loads optional sibling [`NEVER_ATTACK_FILE`] from `path`, returning an empty list when absent.
+pub fn load_never_attack_file(path: &Path) -> Result<Vec<u64>> {
     if !path.exists() {
-        return Ok(LocalOverlay {
-            shield_feed: ShieldFeed::resolve_path(None, None, Some(path))
-                .map(|p| Arc::new(ShieldFeed::new(p))),
-            ..LocalOverlay::default()
-        });
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {NEVER_ATTACK_FILE} at {}", path.display()))?;
+    parse_never_attack_json(&raw)
+        .with_context(|| format!("loading {NEVER_ATTACK_FILE} from {}", path.display()))
+}
+
+/// When the overlay at `path`, [`WEAPONS_FILE`], and [`NEVER_ATTACK_FILE`] beside it were last
+/// written, or `None` without an overlay.
+pub(crate) fn overlay_written(path: &Path) -> Option<(SystemTime, Option<SystemTime>, Option<SystemTime>)> {
+    let written = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
+    Some((
+        written(path)?,
+        written(&path.with_file_name(WEAPONS_FILE)),
+        written(&path.with_file_name(NEVER_ATTACK_FILE)),
+    ))
+}
+
+/// Loads `overlay.toml`, [`WEAPONS_FILE`], and [`NEVER_ATTACK_FILE`], keeping `last_good_sibling`
+/// and returning its error message if [`NEVER_ATTACK_FILE`] fails to parse during hot-reload.
+pub(crate) fn load_overlay_preserving_never_attack(
+    path: &Path,
+    last_good_sibling: &[u64],
+) -> Result<(LocalOverlay, Option<String>)> {
+    let never_path = path.with_file_name(NEVER_ATTACK_FILE);
+    if !path.exists() {
+        let (sibling_never_attack, never_err) = match load_never_attack_file(&never_path) {
+            Ok(ids) => (ids, None),
+            Err(err) => (last_good_sibling.to_vec(), Some(format!("{err:#}"))),
+        };
+        return Ok((
+            LocalOverlay {
+                sibling_never_attack,
+                shield_feed: ShieldFeed::resolve_path(None, None, Some(path))
+                    .map(|p| Arc::new(ShieldFeed::new(p))),
+                ..LocalOverlay::default()
+            },
+            never_err,
+        ));
     }
     let written = overlay_written(path);
     let text = std::fs::read_to_string(path)
@@ -713,9 +812,24 @@ pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
         }
     }
     overlay.arms = Arc::new(Arms::load(&path.with_file_name(WEAPONS_FILE))?);
+    let (sibling_never_attack, never_err) = match load_never_attack_file(&never_path) {
+        Ok(ids) => (ids, None),
+        Err(err) => (last_good_sibling.to_vec(), Some(format!("{err:#}"))),
+    };
+    overlay.sibling_never_attack = sibling_never_attack;
     overlay.shield_feed = ShieldFeed::resolve_path(None, overlay.shields_path.as_deref(), Some(path))
         .map(|p| Arc::new(ShieldFeed::new(p)));
     overlay.written = written;
+    Ok((overlay, never_err))
+}
+
+/// Loads the local overlay from `path` (TOML or JSON), [`WEAPONS_FILE`], and optional
+/// [`NEVER_ATTACK_FILE`] beside it. Returns `Default` when missing.
+pub fn load_overlay_from(path: &Path) -> Result<LocalOverlay> {
+    let (overlay, never_err) = load_overlay_preserving_never_attack(path, &[])?;
+    if let Some(err) = never_err {
+        anyhow::bail!("{err}");
+    }
     Ok(overlay)
 }
 
@@ -1092,5 +1206,45 @@ file = "wreck-fields.json"
             assert!(loaded.avoid_systems.contains(&(30_000_000 + i)));
         }
         assert!(path.with_file_name("overlay.toml.lock").exists());
+    }
+
+    #[test]
+    fn sibling_never_attack_unions_without_weakening_none_or_writing_back_and_preserves_last_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let ov_path = dir.path().join("overlay.toml");
+        let na_path = dir.path().join(NEVER_ATTACK_FILE);
+
+        // 1. When overlay.never_attack is None, sibling never-attack.json still protects listed
+        // IDs via is_never_attack / all_never_attack_ids, but never turns effective_never_attack
+        // from None into Some.
+        std::fs::write(&ov_path, "avoid_systems = []\n").unwrap();
+        std::fs::write(&na_path, "[42002, 42001, 42002]").unwrap();
+        let ov = load_overlay_from(&ov_path).unwrap();
+        assert_eq!(ov.never_attack, None);
+        assert_eq!(ov.effective_never_attack(), None);
+        assert_eq!(ov.sibling_never_attack, vec![42001, 42002]);
+        assert!(ov.is_never_attack(42001) && ov.is_never_attack(42002) && !ov.is_never_attack(42099));
+        assert!(ov.has_any_never_attack());
+
+        // 2. Saving overlay.toml never writes sibling IDs back into overlay.toml.
+        save_overlay_to(&ov_path, &ov).unwrap();
+        let saved_raw = std::fs::read_to_string(&ov_path).unwrap();
+        assert!(!saved_raw.contains("42001"), "sibling IDs leaked into overlay.toml: {saved_raw}");
+
+        // 3. When overlay.never_attack is Some([42003]), effective_never_attack unions both.
+        std::fs::write(&ov_path, "never_attack = [42003]\n").unwrap();
+        std::fs::write(&na_path, r#"{"character_ids": [42001, "42002"]}"#).unwrap();
+        let ov2 = load_overlay_from(&ov_path).unwrap();
+        assert_eq!(ov2.effective_never_attack(), Some(vec![42001, 42002, 42003]));
+        assert!(overlay_written(&ov_path).is_some());
+
+        // 4. Parse error on never-attack.json preserves last_good_sibling on hot-reload.
+        std::fs::write(&na_path, "{broken json").unwrap();
+        assert!(load_overlay_from(&ov_path).is_err());
+        let (preserved, err) =
+            load_overlay_preserving_never_attack(&ov_path, &ov2.sibling_never_attack).unwrap();
+        assert!(err.is_some());
+        assert_eq!(preserved.sibling_never_attack, vec![42001, 42002]);
+        assert_eq!(preserved.effective_never_attack(), Some(vec![42001, 42002, 42003]));
     }
 }

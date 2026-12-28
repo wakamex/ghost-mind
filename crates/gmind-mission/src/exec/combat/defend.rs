@@ -316,7 +316,9 @@ pub(crate) async fn shoot_back(
         if matches!(why.as_deref(), None | Some("empty")) && checked_ships.is_none() {
             let mut ships = client.call("list_ships", json!({})).await?;
             let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
-            if let Some(why) = fire_back_refusal(listed, target, options.overlay.never_attack.as_deref()) {
+            let all_never = options.overlay.all_never_attack_ids();
+            let never_slice = (!all_never.is_empty()).then_some(all_never.as_slice());
+            if let Some(why) = fire_back_refusal(listed, target, never_slice) {
                 bail!("{why}");
             }
             recall(client, &mut ships);

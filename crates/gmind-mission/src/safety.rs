@@ -501,6 +501,17 @@ impl StaggeredPollCache {
         self.cached_modules.as_ref()
     }
 
+    /// Returns the last observed persistent `ship_item_id` from `get_ship_state`, if known.
+    pub fn ship_item_id(&self) -> Option<u64> {
+        self.ship_item_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_ship_fit(&mut self, ship_item_id: u64, modules: Value) {
+        self.ship_item_id = Some(ship_item_id);
+        self.cached_modules = Some(modules);
+    }
+
     /// Returns the last reply to `list_abilities`, until something may have changed it.
     pub(crate) fn cached_abilities(&self) -> Option<&Value> {
         self.cached_abilities.as_ref()

@@ -243,3 +243,79 @@ async fn watch_mission_at_10_s(game: &mut LeapGame, tag: &str, steps: Value) -> 
     let _ = std::fs::remove_dir_all(&dir);
     log
 }
+
+#[tokio::test]
+async fn reconcile_duel_policy_replaces_active_policy_on_hot_reload() {
+    let dir = temp_dir("duel_policy_hot_reload");
+    let overlay_path = dir.join("overlay.toml");
+    std::fs::write(&overlay_path, "").unwrap();
+    let cfg = DaemonConfig {
+        stack_file: dir.join("stack.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(dir.join("atlas.json")),
+        overlay_path: Some(overlay_path),
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::from_secs(1),
+        max_ticks: 1,
+    };
+    let mut client = MockClient::new();
+    let opts = RunOptions::default();
+    let stack = StackWatch::new(cfg.stack_file.clone());
+    let mut session = Session::begin(
+        &mut client,
+        Some(&cfg),
+        stack,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await;
+
+    // 1. Legacy (unlabeled) policy hot-reload replaces v1 with v2.
+    let v1: Arc<DuelPolicy> = Arc::new(serde_json::from_value(json!({ "schema": "ghost.duel_policy.v1", "us_hull_hp": 2000.0 })).unwrap());
+    let v2: Arc<DuelPolicy> = Arc::new(serde_json::from_value(json!({ "schema": "ghost.duel_policy.v1", "us_hull_hp": 2500.0 })).unwrap());
+    session.loaded_duel_policy = Some(Arc::clone(&v1));
+    session.reconcile_duel_policy();
+    assert!(Arc::ptr_eq(session.limits.duel_policy.as_ref().unwrap(), &v1));
+    session.loaded_duel_policy = Some(Arc::clone(&v2));
+    session.reconcile_duel_policy();
+    assert!(Arc::ptr_eq(session.limits.duel_policy.as_ref().unwrap(), &v2));
+
+    // 2. Identity-labeled policy hot-reload replaces v1 with v2 when live ship/modules match.
+    session.polls.set_test_ship_fit(
+        100_001,
+        json!({ "modules": [{ "type_name": "Railgun" }, { "type_name": "Generator" }] }),
+    );
+    let id_v1: Arc<DuelPolicy> = Arc::new(
+        serde_json::from_value(json!({
+            "schema": "ghost.duel_policy.v1",
+            "us_hull_hp": 2000.0,
+            "us_ship_item_id": 100_001,
+            "us_fit_modules": ["Generator", "Railgun"]
+        }))
+        .unwrap(),
+    );
+    let id_v2: Arc<DuelPolicy> = Arc::new(
+        serde_json::from_value(json!({
+            "schema": "ghost.duel_policy.v1",
+            "us_hull_hp": 2200.0,
+            "us_ship_item_id": 100_001,
+            "us_fit_modules": ["Generator", "Railgun"]
+        }))
+        .unwrap(),
+    );
+    session.loaded_duel_policy = Some(Arc::clone(&id_v1));
+    session.reconcile_duel_policy();
+    assert!(Arc::ptr_eq(session.limits.duel_policy.as_ref().unwrap(), &id_v1));
+    session.loaded_duel_policy = Some(Arc::clone(&id_v2));
+    session.reconcile_duel_policy();
+    assert!(Arc::ptr_eq(session.limits.duel_policy.as_ref().unwrap(), &id_v2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1044,6 +1044,7 @@ pub fn replay_wire_logs(
         overlay: Arc::new(LocalOverlay {
             when_attacked: config.when_attacked,
             never_attack: config.overlay.never_attack.clone(),
+            sibling_never_attack: config.overlay.sibling_never_attack.clone(),
             ..LocalOverlay::default()
         }),
         ..RunOptions::default()
@@ -1630,10 +1631,10 @@ pub fn replay_wire_logs(
 
                     lens_tracker.prune_stale(tick_now);
                     let (policy, rule) = (config.duel_policy.as_deref(), config.when_attacked);
-                    let never_attack = config.overlay.never_attack.as_deref().unwrap_or(&[]);
+                    let never_attack = config.overlay.all_never_attack_ids();
                     let is_judged = policy.is_some() || rule == WhenAttacked::Fight;
                     let active_duel_assessment = is_judged
-                        .then(|| assess_live_duel(policy, rule, tick_now, &snap, &ws, &lens_tracker, never_attack))
+                        .then(|| assess_live_duel(policy, rule, tick_now, &snap, &ws, &lens_tracker, &never_attack))
                         .flatten();
                     if let Some(ref duel) = active_duel_assessment {
                         fight_active = true;

@@ -65,7 +65,9 @@ use crate::slug_print::{
 use crate::guard::{close_armed_attacker_needs_leap_first, should_cast_out_of_heat};
 use crate::machines::{MachineWork, needs_only_a_machine};
 use crate::mission::{Requirements, mission_sha256};
-use crate::overlay::{load_overlay_from, overlay_written};
+#[cfg(test)]
+use crate::overlay::load_overlay_from;
+use crate::overlay::overlay_written;
 use crate::plan::{UNMET, check_requirements, what_is_lacking};
 use crate::raid::{
     AUTO_FIGHT_LEAVE_HULL_FRAC, FeralDecision, FeralFightInput, FeralProfile, Raid, is_armed,
@@ -197,6 +199,10 @@ struct Session<'a, G: GhostClient> {
 
     duel_policy_path: Option<PathBuf>,
     duel_policy_written: Option<SystemTime>,
+    /// Raw `DuelPolicy` loaded from disk before ship/fit identity verification.
+    loaded_duel_policy: Option<Arc<DuelPolicy>>,
+    /// Deduplication key for `duel_policy_mismatch` decision logs.
+    duel_mismatch_key: Option<String>,
 
     state: ArbiterState,
     stack: StackWatch,
@@ -494,6 +500,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None },
             duel_policy_path: None,
             duel_policy_written: None,
+            loaded_duel_policy: None,
+            duel_mismatch_key: None,
             state,
             stack,
             failures: HashMap::new(),
@@ -538,7 +546,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && let Ok(policy) = DuelPolicy::load(path)
         {
             session.duel_policy_written = std::fs::metadata(path).and_then(|file| file.modified()).ok();
-            session.limits.duel_policy = Some(Arc::new(policy));
+            let policy = Arc::new(policy);
+            session.loaded_duel_policy = Some(policy.clone());
+            // Tables carrying ship/fit identity labels stay inactive until verified against the
+            // first live ship_item_id + list_modules poll.
+            if !policy.has_identity_labels() {
+                session.limits.duel_policy = Some(policy);
+            }
             session.apply_overlay();
         }
         if let Some(sink) = &session.options.log {
@@ -793,12 +807,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if tick.world.snap.raid.as_ref().is_some_and(|r| r.must_leave()) {
             return Some("dangerous raiders in view".into());
         }
-        let never_attack = self.options.overlay.never_attack.as_deref().unwrap_or(&[]);
         if let Some(ship) = tick.world.snap.all_players.iter().find(|ship| {
             !ship.npc
                 && !ship.empty_hull
                 && !ship.friend
-                && !ship.pilot_id.is_some_and(|pid| never_attack.contains(&pid))
+                && !ship.pilot_id.is_some_and(|pid| self.options.overlay.is_never_attack(pid))
         }) {
             return Some(format!("non-trusted player \"{}\" in view", ship.label()));
         }
@@ -1056,14 +1069,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && let written @ Some(_) = overlay_written(path)
             && self.options.overlay.written != written
         {
-            let read = load_overlay_from(path).and_then(|overlay| overlay.fuel.load_home_mission().map(|_| overlay));
+            let last_good = self.options.overlay.sibling_never_attack.clone();
+            let read = crate::overlay::load_overlay_preserving_never_attack(path, &last_good)
+                .and_then(|(overlay, never_err)| overlay.fuel.load_home_mission().map(|_| (overlay, never_err)));
             match read {
-                Ok(overlay) => {
+                Ok((overlay, never_err)) => {
+                    if let Some(err) = never_err {
+                        self.options.log_decision(
+                            "never_attack_refused",
+                            json!({"error": err, "kept_ids": overlay.sibling_never_attack.len()}),
+                        );
+                    }
                     let what = json!({
                         "avoid_zones": overlay.avoid_zones.len(),
                         "avoid_pilots": overlay.avoid_pilots.len(),
                         "pilot_profiles": overlay.pilot_profiles.len(),
                         "known_weapons": overlay.arms.known_pilots(),
+                        "sibling_never_attack": overlay.sibling_never_attack.len(),
                         "creches": overlay.creches.keys().collect::<Vec<_>>(),
                         "when_attacked": overlay.when_attacked,
                         "shield_at_rest": overlay.shield_at_rest,
@@ -1094,15 +1116,75 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let what = json!({
                         "schema": policy.schema,
                         "valid_until_utc": policy.valid_until_utc,
+                        "us_ship_item_id": policy.us_ship_item_id,
+                        "us_fit_modules": policy.us_fit_modules.as_ref().map(Vec::len),
                         "pilots": policy.pilots.len(),
                         "ships": policy.ships.len(),
                     });
                     self.options.log_decision("duel_policy_reloaded", what);
                     self.log_left_out(&policy);
-                    self.limits.duel_policy = Some(Arc::new(policy));
-                    self.apply_overlay();
+                    self.loaded_duel_policy = Some(Arc::new(policy));
+                    self.duel_mismatch_key = None;
+                    self.reconcile_duel_policy();
                 }
                 Err(error) => self.options.log_decision("duel_policy_refused", json!({"error": format!("{error:#}")})),
+            }
+        }
+    }
+
+    /// Reconciles `loaded_duel_policy` against the flown ship's `ship_item_id` and cached
+    /// `list_modules` fit. On mismatch, logs `duel_policy_mismatch` once and treats the table as
+    /// absent (`limits.duel_policy = None`).
+    fn reconcile_duel_policy(&mut self) {
+        let Some(policy) = self.loaded_duel_policy.clone() else {
+            return;
+        };
+        if !policy.has_identity_labels() {
+            if !self.limits.duel_policy.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &policy)) {
+                self.limits.duel_policy = Some(policy);
+                self.apply_overlay();
+            }
+            self.duel_mismatch_key = None;
+            return;
+        }
+        let ship_item_id = self.polls.ship_item_id();
+        let fit_modules = self.polls.cached_modules().map(DuelPolicy::canonical_fit_modules);
+        // Wait until live ship/modules telemetry has been observed before declaring a mismatch.
+        if (policy.us_ship_item_id.is_some() && ship_item_id.is_none())
+            || (policy.us_fit_modules.is_some() && fit_modules.is_none())
+        {
+            if self.limits.duel_policy.is_some() {
+                self.limits.duel_policy = None;
+                self.apply_overlay();
+            }
+            return;
+        }
+        match policy.identity_mismatch(ship_item_id, fit_modules.as_deref()) {
+            Some(reason) => {
+                if self.limits.duel_policy.is_some() {
+                    self.limits.duel_policy = None;
+                    self.apply_overlay();
+                }
+                if self.duel_mismatch_key.as_deref() != Some(reason.as_str()) {
+                    self.duel_mismatch_key = Some(reason.clone());
+                    self.options.log_decision(
+                        "duel_policy_mismatch",
+                        json!({
+                            "reason": reason,
+                            "table_ship_item_id": policy.us_ship_item_id,
+                            "current_ship_item_id": ship_item_id,
+                            "table_modules": policy.us_fit_modules.as_ref().map(Vec::len),
+                            "current_modules": fit_modules.as_ref().map(Vec::len),
+                        }),
+                    );
+                }
+            }
+            None => {
+                self.duel_mismatch_key = None;
+                if !self.limits.duel_policy.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &policy)) {
+                    self.limits.duel_policy = Some(policy);
+                    self.apply_overlay();
+                }
             }
         }
     }
@@ -1209,6 +1291,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             look => look?,
         };
+        self.reconcile_duel_policy();
         if limits.spars_with.is_none()
             && let Some((pilot_id, _)) = limits.pilot_target
             && let Some(ship) = snap.friends.iter().find(|ship| ship.pilot_id == Some(pilot_id))
@@ -1806,8 +1889,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return None;
         }
         let policy = self.options.limits.duel_policy.as_deref();
-        let never_attack = self.options.overlay.never_attack.as_deref().unwrap_or(&[]);
-        let Some(mut duel) = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker, never_attack) else {
+        let never_attack = self.options.overlay.all_never_attack_ids();
+        let Some(mut duel) = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker, &never_attack) else {
             self.fight_draw = None;
             return None;
         };
