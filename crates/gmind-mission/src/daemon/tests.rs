@@ -895,7 +895,7 @@ fn relaunch_args_with_character_pins_missing_selector_and_preserves_explicit_one
         .collect();
     assert_eq!(
         relaunch_args_with_character(&base, Some("Pilot One")),
-        vec!["--character", "Pilot One", "daemon", "run", "--stack", "s.toml"]
+        vec!["daemon", "run", "--stack", "s.toml", "--character", "Pilot One"]
     );
     let with_char: Vec<String> = ["--character", "Other", "daemon", "run"]
         .into_iter()

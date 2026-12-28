@@ -362,9 +362,9 @@ pub(crate) fn relaunch_args_with_character(
         return launch_args.to_vec();
     };
     let mut out = Vec::with_capacity(launch_args.len() + 2);
+    out.extend_from_slice(launch_args);
     out.push("--character".to_owned());
     out.push(ch.to_owned());
-    out.extend_from_slice(launch_args);
     out
 }
 

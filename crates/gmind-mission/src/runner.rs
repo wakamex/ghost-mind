@@ -596,28 +596,9 @@ async fn execute_step_inner(
             let nearby = client
                 .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
                 .await?;
-            let mut targets: Vec<String> = nearby["objects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|o| {
-                    o["type_name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(object_type))
-                })
-                .filter_map(|o| {
-                    o["ball_id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
-                })
-                .collect();
-            if (targets.is_empty() || nearby["truncated"] == true)
-                && let Ok(ov) = client
-                    .call("list_overview", json!({"query": object_type, "limit": 200}))
-                    .await
-            {
-                for o in [&ov["objects"], &ov["entries"]]
+            let mut targets: Vec<String> = Vec::new();
+            let collect_targets = |reply: &Value, targets: &mut Vec<String>| {
+                for o in [&reply["objects"], &reply["entries"]]
                     .into_iter()
                     .filter_map(Value::as_array)
                     .flatten()
@@ -636,6 +617,26 @@ async fn execute_step_inner(
                         targets.push(id);
                     }
                 }
+            };
+            collect_targets(&nearby, &mut targets);
+            let mut truncated = nearby["truncated"] == true;
+            if truncated
+                && let Ok(narrowed) = client
+                    .call(
+                        "list_nearby",
+                        json!({"distance": r, "skip_category_ids": [2, 25, 54]}),
+                    )
+                    .await
+            {
+                collect_targets(&narrowed, &mut targets);
+                truncated = narrowed["truncated"] == true;
+            }
+            if (targets.is_empty() || truncated)
+                && let Ok(ov) = client
+                    .call("list_overview", json!({"query": object_type, "limit": 200}))
+                    .await
+            {
+                collect_targets(&ov, &mut targets);
             }
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;

@@ -584,22 +584,19 @@ fn ball_id(object: &Value) -> Option<String> {
     object["ball_id"].as_str().map(str::to_owned)
 }
 
-/// The objects of a type around the ship, nearest first. Falls back to `list_overview` filtered
-/// by `query` when `list_nearby` is truncated at its 100-object cap (e.g. crowded creche decor) or
-/// returns no matches.
+/// The objects of a type around the ship, nearest first. When `list_nearby` hits its 100-object
+/// cap (`truncated: true`) or returns no matches, retries with scenery categories skipped
+/// (`[2, 25, 54]` - celestials, asteroids, lights; plus `category_ids: [6]` for `Assembly`) before
+/// falling back to `list_overview` filtered by `query`.
 async fn nearby(client: &mut impl GhostClient, type_name: &str, reach_m: f64) -> Result<Vec<Value>> {
     // The pipes and decks of a creche would fill the list.
-    let around = json!({"distance": reach_m, "skip_category_ids": [2]});
-    let listed = client.call("list_nearby", around).await?;
-    let objects = listed["objects"].as_array().into_iter().flatten();
-    let mut found: Vec<Value> = objects.filter(|object| object["type_name"] == type_name).cloned().collect();
-    if (found.is_empty() || listed["truncated"] == true)
-        && let Ok(ov) = client
-            .call("list_overview", json!({"query": type_name, "limit": 200}))
-            .await
-    {
-        let mut seen: HashSet<String> = found.iter().filter_map(ball_id).collect();
-        for object in [&ov["objects"], &ov["entries"]]
+    let listed = client
+        .call("list_nearby", json!({"distance": reach_m, "skip_category_ids": [2]}))
+        .await?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut found: Vec<Value> = Vec::new();
+    let collect = |reply: &Value, seen: &mut HashSet<String>, found: &mut Vec<Value>| {
+        for object in [&reply["objects"], &reply["entries"]]
             .into_iter()
             .filter_map(Value::as_array)
             .flatten()
@@ -612,6 +609,35 @@ async fn nearby(client: &mut impl GhostClient, type_name: &str, reach_m: f64) ->
                 found.push(object.clone());
             }
         }
+    };
+    collect(&listed, &mut seen, &mut found);
+    let mut truncated = listed["truncated"] == true;
+    if truncated
+        && let Ok(narrowed) = client
+            .call(
+                "list_nearby",
+                json!({"distance": reach_m, "skip_category_ids": [2, 25, 54]}),
+            )
+            .await
+    {
+        collect(&narrowed, &mut seen, &mut found);
+        truncated = narrowed["truncated"] == true;
+    }
+    if truncated
+        && type_name == "Assembly"
+        && let Ok(ships) = client
+            .call("list_nearby", json!({"distance": reach_m, "category_ids": [6]}))
+            .await
+    {
+        collect(&ships, &mut seen, &mut found);
+        truncated = ships["truncated"] == true;
+    }
+    if (found.is_empty() || truncated)
+        && let Ok(ov) = client
+            .call("list_overview", json!({"query": type_name, "limit": 200}))
+            .await
+    {
+        collect(&ov, &mut seen, &mut found);
     }
     let away_m = |object: &Value| object["distance"].as_f64().unwrap_or(f64::MAX);
     found.sort_by(|a, b| away_m(a).total_cmp(&away_m(b)));
@@ -982,27 +1008,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nearby_falls_back_to_list_overview_when_list_nearby_is_truncated() {
+    async fn nearby_retries_list_nearby_with_scenery_skipped_and_overview_when_truncated() {
         let mut client = gmind_client::MockClient::new();
-        client.set_default(
+        // Call 1 (skip [2]): crowded by lights/asteroids -> truncated=true, no match.
+        client.push_reply(
             "list_nearby",
             json!({
-                "objects": [{"ball_id": "1", "type_name": "Decor Pipe", "distance": 120.0}],
+                "objects": [{"ball_id": "1", "type_name": "Creche Light", "distance": 120.0}],
                 "truncated": true
             }),
         );
-        client.set_default(
-            "list_overview",
+        // Call 2 (skip [2, 25, 54]): finds non-HUD object cleanly with truncated=false.
+        client.push_reply(
+            "list_nearby",
             json!({
-                "objects": [
-                    {"ball_id": "9001", "type_name": "Assembly", "owner_name": "Keeper", "distance": 1_500.0},
-                    {"ball_id": "9002", "type_name": "Assembly", "owner_name": "Keeper", "distance": 45_000.0}
-                ]
+                "objects": [{"ball_id": "9001", "type_name": "Mummified Corpse", "distance": 492_000.0}],
+                "truncated": false
             }),
         );
-        let found = nearby(&mut client, "Assembly", 30_000.0).await.unwrap();
+        let found = nearby(&mut client, "Mummified Corpse", 600_000.0).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["ball_id"], "9001");
+        assert_eq!(
+            client.history()[1].arguments["skip_category_ids"],
+            json!([2, 25, 54])
+        );
+
+        // Also falls back to category_ids=[6] / list_overview for Assembly when still truncated.
+        let mut client2 = gmind_client::MockClient::new();
+        client2.push_reply("list_nearby", json!({"objects": [], "truncated": true}));
+        client2.push_reply("list_nearby", json!({"objects": [], "truncated": true}));
+        client2.push_reply(
+            "list_nearby",
+            json!({
+                "objects": [{"ball_id": "9002", "type_name": "Assembly", "owner_name": "Keeper", "distance": 1_500.0}],
+                "truncated": false
+            }),
+        );
+        let found2 = nearby(&mut client2, "Assembly", 30_000.0).await.unwrap();
+        assert_eq!(found2.len(), 1);
+        assert_eq!(found2[0]["ball_id"], "9002");
+        assert_eq!(client2.history()[2].arguments["category_ids"], json!([6]));
     }
 
     #[cfg(unix)]
