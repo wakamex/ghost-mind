@@ -1673,7 +1673,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.options.log_decision("duel_policy_reloaded", what);
                     self.log_left_out(&policy);
                     self.loaded_duel_policy = Some(Arc::new(policy));
-                    self.duel_mismatch_key = None;
+                    if !self
+                        .duel_mismatch_key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("other_hull:"))
+                    {
+                        self.duel_mismatch_key = None;
+                    }
                     self.reconcile_duel_policy();
                 }
                 Err(error) => self.options.log_decision("duel_policy_refused", json!({"error": format!("{error:#}")})),
@@ -1705,6 +1711,26 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if self.limits.duel_policy.is_some() {
                 self.limits.duel_policy = None;
                 self.apply_overlay();
+            }
+            return;
+        }
+        if let (Some(table_id), Some(cur_id)) = (policy.us_ship_item_id, ship_item_id)
+            && table_id != cur_id
+        {
+            if self.limits.duel_policy.is_some() {
+                self.limits.duel_policy = None;
+                self.apply_overlay();
+            }
+            let key = format!("other_hull:{table_id}:{cur_id}");
+            if self.duel_mismatch_key.as_deref() != Some(key.as_str()) {
+                self.duel_mismatch_key = Some(key);
+                self.options.log_decision(
+                    "duel_policy_other_hull",
+                    json!({
+                        "table_ship_item_id": table_id,
+                        "current_ship_item_id": cur_id,
+                    }),
+                );
             }
             return;
         }

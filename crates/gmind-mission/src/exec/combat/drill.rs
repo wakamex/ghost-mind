@@ -794,8 +794,13 @@ async fn verify_drill_duel_policy<'a>(
         None
     };
     if let Some(reason) = policy.identity_mismatch(ship_item_id, fit_modules.as_deref()) {
+        let is_other_hull = matches!(
+            (policy.us_ship_item_id, ship_item_id),
+            (Some(t), Some(c)) if t != c
+        );
+        let event = if is_other_hull { "duel_policy_other_hull" } else { "duel_policy_mismatch" };
         options.log_decision(
-            "duel_policy_mismatch",
+            event,
             json!({
                 "reason": reason,
                 "table_ship_item_id": policy.us_ship_item_id,
