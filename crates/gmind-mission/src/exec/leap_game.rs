@@ -805,6 +805,8 @@ pub(crate) struct LeapGame {
     pub fired_hot: usize,
     /// Loose pieces of ore, with their units and places, and how many a cut has broken off.
     pub loose: Vec<(String, f64, Vec3)>,
+    /// Extra objects returned by `list_nearby` (for example nearby structures in tests).
+    pub extra_nearby: Vec<Value>,
     pub broken_off: usize,
     /// The piece on the harpoon, and since when. Every one that was, in order.
     reel: Option<(String, f64)>,
@@ -1172,6 +1174,7 @@ impl LeapGame {
             fuel_unknown_s: f64::NEG_INFINITY,
             strange_modules: 0,
             loose: Vec::new(),
+            extra_nearby: Vec::new(),
             broken_off: 0,
             reel: None,
             taken: Vec::new(),
@@ -2721,8 +2724,8 @@ impl LeapGame {
                     "distance": norm(sub(*place, self.position))
                 }));
                 let within_m = args["distance"].as_f64().unwrap();
-                let near = rocks.chain(pieces).chain(locus);
-                let near = near.filter(|o| o["distance"].as_f64().unwrap() <= within_m);
+                let near = rocks.chain(pieces).chain(locus).chain(self.extra_nearby.iter().cloned());
+                let near = near.filter(|o| o["distance"].as_f64().unwrap_or(0.0) <= within_m);
                 json!({"objects": near.collect::<Vec<_>>()})
             }
             "list_overview" => {

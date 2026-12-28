@@ -385,6 +385,10 @@ pub struct ShipOdds {
     pub loss_as_flown: f64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// How the ship may open a fight with one player's ship, by the distance between them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Openings {
@@ -392,6 +396,16 @@ pub struct Openings {
     pub pilot: String,
     /// By rising `max_range_m`; the last entry also holds beyond its distance.
     pub opens: Vec<OpeningsFrom>,
+    /// True when the ship is a basic hull that cannot cast and its pilot has no reported kill and
+    /// no better ship. Skipped by autonomous `hunt_players` and gun pre-arming; advisory only for
+    /// explicitly ordered attacks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub baby: bool,
+    /// True when the pilot looks newly spawned (cannot cast, no reported kills, lightly armed).
+    /// Skipped by autonomous `hunt_players` when near a Creche structure; advisory only for
+    /// explicitly ordered attacks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub new_spawn: bool,
 }
 
 /// The ways to open a fight from up to `max_range_m`, from the safest to the one that wins most. None: leave them alone.
@@ -645,6 +659,9 @@ impl DuelPolicy {
         if normalize_attacker_name(&openings.pilot) != normalize_attacker_name(pilot) {
             bail!("the duel policy knows {ship:?} with {:?} aboard, not {pilot:?}", openings.pilot);
         }
+        if openings.baby {
+            bail!("ship {ship:?} is a basic non-casting ship (baby)");
+        }
         let from = openings.opens.iter().find(|from| range_m <= from.max_range_m).or(openings.opens.last());
         let ways = from.map_or(&[][..], |from| &from.ways);
         let wins = |way: &Opening| {
@@ -686,10 +703,20 @@ impl DuelPolicy {
         Ok((way, lines))
     }
 
+    /// Whether the duel policy marks `(ship, pilot)` as a newly spawned player who should be left
+    /// alone while near a Creche structure.
+    pub fn is_new_spawn(&self, ship: &str, pilot: &str) -> bool {
+        self.openings.get(ship).is_some_and(|openings| {
+            openings.new_spawn
+                && normalize_attacker_name(&openings.pilot) == normalize_attacker_name(pilot)
+        })
+    }
+
     /// Advisory attack lookup for an explicitly ordered pilot attack: never refuses on expiry,
-    /// pilot mismatch, or gate odds. Collects every objection in the returned warning list and
-    /// still returns the best flyable strategy when one exists (preferring a gate-passing way,
-    /// falling back to the best available flyable way for that ship at `range_m`).
+    /// pilot mismatch, baby/new_spawn flags, or gate odds. Collects every objection in the
+    /// returned warning list and still returns the best flyable strategy when one exists
+    /// (preferring a gate-passing way, falling back to the best available flyable way for that
+    /// ship at `range_m`).
     pub fn advise_attack(
         &self,
         now_ms: u64,
@@ -710,6 +737,12 @@ impl DuelPolicy {
                 "the duel policy knows {ship:?} with {:?} aboard, not {pilot:?}",
                 openings.pilot
             ));
+        }
+        if openings.baby {
+            warnings.push(format!("ship {ship:?} is marked as a basic non-casting ship (baby)"));
+        }
+        if openings.new_spawn {
+            warnings.push(format!("ship {ship:?} is marked as a new spawn (leave alone near a Creche)"));
         }
         let from = openings.opens.iter().find(|from| range_m <= from.max_range_m).or(openings.opens.last());
         let ways = from.map_or(&[][..], |from| &from.ways);
@@ -1822,5 +1855,41 @@ mod tests {
         let legacy = DuelPolicy::from_json_str(&json!({"schema": DUEL_POLICY_SCHEMA}).to_string()).unwrap();
         assert!(!legacy.has_identity_labels());
         assert_eq!(legacy.identity_mismatch(None, None), None);
+    }
+
+    #[test]
+    fn openings_baby_and_new_spawn_flags_gate_attack_and_advise_only_on_ordered() {
+        let way = json!({"way": "hold", "retreat_hp_frac": 0.4, "kills": [1.0, 1.0, 1.0], "dies": [0.0, 0.0, 0.0]});
+        let policy = DuelPolicy::from_json_str(&json!({
+            "schema": DUEL_POLICY_SCHEMA,
+            "valid_until_utc": "unix:1000",
+            "strategies": {"hold": ["otherwise: hold"]},
+            "openings": {
+                "Starter Hull": {"pilot": "Starter", "baby": true, "opens": [{"max_range_m": 45_000.0, "ways": [way]}]},
+                "Fresh Hull": {"pilot": "Fresh", "new_spawn": true, "opens": [{"max_range_m": 45_000.0, "ways": [way]}]},
+                "Fighter Hull": {"pilot": "Fighter", "opens": [{"max_range_m": 45_000.0, "ways": [way]}]}
+            }
+        }).to_string()).unwrap();
+
+        // Baby hull is refused by autonomous attack(), while ordered advise_attack warns without blocking.
+        let err = policy.attack(500_000, "Starter Hull", "Starter", 15_000.0).unwrap_err().to_string();
+        assert!(err.contains("baby"), "{err}");
+        let (advised, warnings) = policy.advise_attack(500_000, "Starter Hull", "Starter", 15_000.0);
+        assert!(advised.is_some(), "ordered attack must still get flyable way");
+        assert!(warnings.iter().any(|w| w.contains("baby")), "{warnings:?}");
+
+        // new_spawn is reported by is_new_spawn (pilot-matched) and warned on ordered attack.
+        assert!(policy.is_new_spawn("Fresh Hull", "Fresh"));
+        assert!(!policy.is_new_spawn("Fresh Hull", "Other"));
+        assert!(!policy.is_new_spawn("Fighter Hull", "Fighter"));
+        assert!(policy.attack(500_000, "Fresh Hull", "Fresh", 15_000.0).is_ok());
+        let (advised_fresh, fresh_warnings) = policy.advise_attack(500_000, "Fresh Hull", "Fresh", 15_000.0);
+        assert!(advised_fresh.is_some());
+        assert!(fresh_warnings.iter().any(|w| w.contains("new spawn")), "{fresh_warnings:?}");
+
+        // Legacy entry omitting both flags defaults to false and attacks normally.
+        assert!(!policy.openings["Fighter Hull"].baby);
+        assert!(!policy.openings["Fighter Hull"].new_spawn);
+        assert!(policy.attack(500_000, "Fighter Hull", "Fighter", 15_000.0).is_ok());
     }
 }

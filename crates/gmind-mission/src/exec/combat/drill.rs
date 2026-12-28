@@ -58,8 +58,12 @@ pub(super) fn wrong_pilot(
     Some(format!("kite_drill with pilot refused: pilot {pilot_id} {why}"))
 }
 
-/// Default minimum hours played required for `kite_drill` with `hunt_players = true` (0 = off).
+/// Default minimum hours played required for `kite_drill` with `hunt_players = true` (0 = off;
+/// hours played protect nobody by default).
 pub(crate) const DEFAULT_HUNT_MIN_HOURS: f64 = 0.0;
+/// Radius (m) within which a nearby Creche structure protects a `new_spawn` candidate in
+/// `hunt_players` (never checked for non-`new_spawn` targets).
+const HUNT_CRECHE_NEARBY_M: f64 = 300_000.0;
 /// Time window (s) over which a candidate ship must move in 3D to count as really flying.
 const HUNT_MOTION_SAMPLE: Duration = Duration::from_secs(3);
 /// Minimum average 3D speed (m/s) across `HUNT_MOTION_SAMPLE` to count as really flying.
@@ -68,6 +72,52 @@ const HUNT_MIN_SPEED_MPS: f64 = 5.0;
 const HUNT_MIN_MOVED_M: f64 = 15.0;
 /// Minimum seconds between self-scans when a drill or hunt watches an empty grid.
 const DRILL_RESCAN_MIN: Duration = Duration::from_secs(30);
+
+/// Checks whether a Creche structure is within `HUNT_CRECHE_NEARBY_M` of our ship.
+/// Called lazily only when a `hunt_players` candidate is marked `new_spawn` in the duel policy so
+/// normal grids and veterans/Creche campers incur zero extra RPCs and are never excluded by a Creche.
+async fn nearby_creche_structure(
+    client: &mut impl GhostClient,
+    overlay: &crate::overlay::LocalOverlay,
+) -> Option<String> {
+    let nearby = match client.call("list_nearby", json!({"distance": HUNT_CRECHE_NEARBY_M})).await {
+        Ok(nearby) => nearby,
+        Err(_) => return Some("unknown (could not check nearby Creche structures)".to_owned()),
+    };
+    for obj in nearby["objects"].as_array().into_iter().flatten() {
+        if obj["distance"].as_f64().is_some_and(|d| d > HUNT_CRECHE_NEARBY_M) {
+            continue;
+        }
+        let name = obj["name"].as_str().unwrap_or("");
+        let type_name = obj["type_name"].as_str().unwrap_or("");
+        let group_name = obj["group_name"].as_str().unwrap_or("");
+        let name_lc = name.to_ascii_lowercase();
+        let type_lc = type_name.to_ascii_lowercase();
+        let group_lc = group_name.to_ascii_lowercase();
+        let is_creche = name_lc.contains("creche")
+            || type_lc.contains("creche")
+            || group_lc.contains("creche")
+            || name_lc.contains("keeper's assembly")
+            || type_lc.contains("keeper's assembly")
+            || group_lc.contains("keeper's assembly")
+            || overlay.creches.keys().any(|k| {
+                k.eq_ignore_ascii_case(name)
+                    || k.eq_ignore_ascii_case(type_name)
+                    || k.eq_ignore_ascii_case(group_name)
+            });
+        if is_creche {
+            let label = if !type_name.is_empty() {
+                type_name
+            } else if !name.is_empty() {
+                name
+            } else {
+                group_name
+            };
+            return Some(label.to_owned());
+        }
+    }
+    None
+}
 
 async fn sample_world_position(client: &mut impl GhostClient, ball_id: &str) -> Option<(Vec3, Instant)> {
     let asks = [("get_ship_state", json!({})), ("get_direction", json!({"ball_id": ball_id}))];
@@ -120,7 +170,9 @@ enum HuntPick {
 /// Autonomously selects the fairest qualifying player ship in view:
 /// skips `never_attack` (union of `overlay.toml`, sibling `never-attack.json`, and per-order
 /// `hunt.never_attack`), friends/tribe, raised shields (with power left), `overlay.avoid_systems`,
-/// pilots below `min_hours` (default 0 = off), parked ships (< 5 m/s / 15 m over 3 s in 3D), and
+/// basic non-casting starter ships (`openings.baby` or absent from `openings`), `openings.new_spawn`
+/// players while near a Creche structure, explicit `min_hours` when set above 0 (default 0 = off,
+/// so hours played protect nobody by default), parked ships (< 5 m/s / 15 m over 3 s in 3D), and
 /// ships failing the duel policy gate. When a duel policy is loaded and multiple strangers are in
 /// view, ranks all qualifying candidates by fairest duel odds (lowest worst-case loss, highest
 /// worst-case win, then nearest range) instead of rejecting the whole grid. Without a duel policy,
@@ -275,6 +327,7 @@ async fn pick_hunt_target(
             motion_tracks.clear();
         } else if !strangers.is_empty() {
             let reach_limit_m = params.max_range_m.max(params.move_up_m);
+            let mut nearby_creche_cache: Option<Option<String>> = None;
             for (pid, ship) in &strangers {
                 let pid = *pid;
                 let pilot_name = ship["pilot_name"].as_str().unwrap_or("");
@@ -363,6 +416,25 @@ async fn pick_hunt_target(
                         );
                     }
                     Ok((way_name, moves, max_loss, min_win)) if !ball_id.is_empty() => {
+                        if active_policy.is_some_and(|policy| policy.is_new_spawn(ship_name, pilot_name)) {
+                            let creche_hit = match &nearby_creche_cache {
+                                Some(cached) => cached.as_deref(),
+                                None => {
+                                    let found = nearby_creche_structure(client, &ctx.options.overlay).await;
+                                    nearby_creche_cache = Some(found);
+                                    nearby_creche_cache.as_ref().and_then(|v| v.as_deref())
+                                }
+                            };
+                            if let Some(label) = creche_hit {
+                                let detail = format!("new spawn near Creche structure \"{label}\"");
+                                record_skip(
+                                    ctx.options,
+                                    json!({"pilot": pid, "pilot_name": pilot_name, "ship": ship_name, "creche": label, "reason": &detail}),
+                                    format!("{who}: {detail}"),
+                                );
+                                continue;
+                            }
+                        }
                         candidates.push(HuntCandidate {
                             pid,
                             pilot_name: pilot_name.to_owned(),

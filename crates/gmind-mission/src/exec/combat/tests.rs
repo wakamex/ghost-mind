@@ -4593,3 +4593,119 @@ async fn dynamic_hunt_picks_fairest_duel_odds_skips_protected_and_continues_to_n
     assert_eq!(out3["pilot"], json!(42016), "parked fairer target must not starve staggered flying target: {out3}");
     assert_eq!(out3["shots_fired"], json!(1), "{out3}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn kite_drill_hunt_default_skips_babies_and_creche_new_spawns_without_hour_floors() {
+    let way = json!({"way": "hold", "retreat_hp_frac": 0.4, "kills": [1.0, 1.0, 1.0], "dies": [0.0, 0.0, 0.0]});
+    let duel_policy = Arc::new(
+        crate::duel::DuelPolicy::from_json_str(
+            &json!({
+                "schema": crate::duel::DUEL_POLICY_SCHEMA,
+                "valid_until_utc": "unix:9999999999",
+                "strategies": {"hold": ["otherwise: hold"]},
+                "openings": {
+                    "BabyPilot": {"pilot": "BabyPilot", "baby": true, "opens": [{"max_range_m": 45_000.0, "ways": [way]}]},
+                    "NewSpawn": {"pilot": "NewSpawn", "new_spawn": true, "opens": [{"max_range_m": 45_000.0, "ways": [way]}]},
+                    "Veteran": {"pilot": "Veteran", "opens": [{"max_range_m": 45_000.0, "ways": [way]}]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+
+    let flying_at = |id: &'static str, name: &'static str, pid: u64, off: Vec3| {
+        let mut npc = Npc::player(id, name, pid, add(SHIP, off));
+        npc.velocity = [40.0, 0.0, 0.0];
+        npc
+    };
+    let make_opts = || {
+        // No pilot_hours populated and no min_hours on the step: hours played protect nobody by default.
+        let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+        let mut opts = RunOptions::by(overlay);
+        opts.limits.duel_policy = Some(duel_policy.clone());
+        opts.limits.self_character_id = Some(OUR_PILOT);
+        opts
+    };
+    let hunt_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "hunt_players": true,
+        "watch_s": 5.0,
+        "max_shots": 1,
+        "loot_kills": false
+    }))
+    .unwrap();
+
+    // 1. Baby (openings.baby = true) and brand-new spawn (absent from openings) are skipped even
+    //    with default min_hours = 0 and unknown hours, while Veteran (0 recorded hours) is engaged.
+    let mut game1 = range(&[]);
+    game1.npcs = vec![
+        flying_at("p-baby", "BabyPilot", 42020, [-12_000.0, 0.0, 0.0]),
+        flying_at("p-unseen", "JustSpawned", 42021, [0.0, -13_000.0, 0.0]),
+        flying_at("p-vet", "Veteran", 42022, [0.0, 16_000.0, 0.0]),
+    ];
+    let out1 = game1
+        .share(async |mut link| execute_step(&mut link, &hunt_step, 0.0, &make_opts()).await)
+        .await
+        .unwrap();
+    assert_eq!(out1["pilot"], json!(42022), "must skip baby and unseen spawn and pick Veteran: {out1}");
+    assert_eq!(out1["shots_fired"], json!(1), "{out1}");
+    assert!(
+        !game1.calls.contains_key("list_nearby"),
+        "baby/veteran grid must not call list_nearby: {:?}",
+        game1.calls
+    );
+
+    // 2. new_spawn near a Creche structure is skipped; the same new_spawn away from any Creche is engaged.
+    let creche_obj = json!({"ball_id": "creche-1", "name": "Creche 01", "type_name": "Creche 01", "distance": 45_000.0});
+    let mut game2_at_creche = range(&[]);
+    game2_at_creche.extra_nearby.push(creche_obj.clone());
+    game2_at_creche.npcs = vec![flying_at("p-new", "NewSpawn", 42023, [0.0, 14_000.0, 0.0])];
+    let out2a = game2_at_creche
+        .share(async |mut link| execute_step(&mut link, &hunt_step, 0.0, &make_opts()).await)
+        .await
+        .unwrap();
+    assert_eq!(out2a["shots_fired"], json!(0), "new_spawn near Creche must be skipped: {out2a}");
+    assert!(out2a["why"].as_str().unwrap_or("").contains("Creche"), "{out2a}");
+
+    let mut game2_open_space = range(&[]);
+    game2_open_space.npcs = vec![flying_at("p-new", "NewSpawn", 42023, [0.0, 14_000.0, 0.0])];
+    let out2b = game2_open_space
+        .share(async |mut link| execute_step(&mut link, &hunt_step, 0.0, &make_opts()).await)
+        .await
+        .unwrap();
+    assert_eq!(out2b["shots_fired"], json!(1), "new_spawn away from Creche must be engaged: {out2b}");
+    assert_eq!(out2b["pilot"], json!(42023), "{out2b}");
+
+    // 3. Veteran / Creche camper right beside a Creche structure is still engaged with zero list_nearby calls.
+    let mut game3_camper = range(&[]);
+    game3_camper.extra_nearby.push(creche_obj);
+    game3_camper.npcs = vec![flying_at("p-vet", "Veteran", 42022, [0.0, 14_000.0, 0.0])];
+    let out3 = game3_camper
+        .share(async |mut link| execute_step(&mut link, &hunt_step, 0.0, &make_opts()).await)
+        .await
+        .unwrap();
+    assert_eq!(out3["shots_fired"], json!(1), "Creche structure must not protect a non-new_spawn target: {out3}");
+    assert!(
+        !game3_camper.calls.contains_key("list_nearby"),
+        "non-new_spawn target must not trigger list_nearby: {:?}",
+        game3_camper.calls
+    );
+
+    // 4. Ordered attack (explicit pilot) on a baby still fires and logs pilot_attack_advisory.
+    let mut game4 = range(&[]);
+    game4.npcs = vec![flying_at("p-baby", "BabyPilot", 42020, [0.0, 14_000.0, 0.0])];
+    let (out4, _shots, log4) = drill_and_log(
+        &mut game4,
+        json!({"pilot": 42020, "watch_s": 5.0, "max_shots": 1}),
+        make_opts(),
+    )
+    .await;
+    let out4 = out4.unwrap();
+    assert_eq!(out4["shots_fired"], json!(1), "ordered attack must advise, not block, on baby: {out4}");
+    let adv = decisions(&log4, "pilot_attack_advisory");
+    assert!(
+        adv.iter().any(|p| p.to_string().contains("baby")),
+        "expected baby advisory warning, got: {adv:?}"
+    );
+}
