@@ -327,6 +327,14 @@ pub struct LocalOverlay {
     /// `kite_drill` with `hunt_players = true` to enforce the minimum hours-played floor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pilot_hours: BTreeMap<String, f64>,
+    /// Opt-in overlay setting: when `true`, the daemon automatically engages qualifying solo
+    /// on-grid player targets of opportunity (`P0:opportunistic_attack`, `loot_kills: true`)
+    /// during any mission and resumes the mission afterwards. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opportunistic_attack: bool,
+    /// Optional minimum hours played required for overlay-driven `opportunistic_attack` targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opportunistic_min_hours: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_systems: Vec<u64>,
     /// Legacy field kept for backward compatibility with existing `overlay.toml` files; ignored

@@ -191,6 +191,66 @@ mod session_loading_tests {
     }
 }
 
+/// Pure selector for overlay-driven `P0:opportunistic_attack`: picks the best qualifying solo
+/// on-grid player target who passes ROE (`never_attack`, friends/tribe, `opportunistic_min_hours`,
+/// unshielded, `avoid_systems`) and `duel_policy` good odds. Returns `None` if `opportunistic_attack`
+/// is disabled, more than one non-friend player is on grid, or no player qualifies.
+fn pick_opportunistic_target(
+    snap: &SafetySnapshot,
+    overlay: &crate::overlay::LocalOverlay,
+    policy: &crate::duel::DuelPolicy,
+    self_character_id: Option<u64>,
+    at_ms: u64,
+) -> Option<(u64, String, f64)> {
+    if !overlay.opportunistic_attack || overlay.avoid_systems.contains(&snap.solar_system_id) {
+        return None;
+    }
+    let hull_frac = if snap.hull_hp > 0.0 {
+        ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut strangers = 0usize;
+    let mut best: Option<(f64, f64, f64, u64, String)> = None;
+    for ship in &snap.all_players {
+        let Some(pid) = ship.pilot_id else {
+            strangers += 1;
+            continue;
+        };
+        if self_character_id == Some(pid) {
+            continue;
+        }
+        strangers += 1;
+        if overlay.is_never_attack(pid) {
+            continue;
+        }
+        if let Some(min_h) = overlay.opportunistic_min_hours.filter(|&h| h > 0.0) {
+            let hours = overlay.pilot_hours.get(&pid.to_string()).copied();
+            if !hours.is_some_and(|h| h >= min_h) {
+                continue;
+            }
+        }
+        let Ok((way, _)) = policy.attack(at_ms, &ship.ship_name, &ship.name, ship.distance_m) else {
+            continue;
+        };
+        if hull_frac <= way.retreat_hp_frac {
+            continue;
+        }
+        let max_loss = way.dies.iter().copied().fold(0.0_f64, f64::max);
+        let min_win = way.kills.iter().copied().fold(1.0_f64, f64::min);
+        let better = best.as_ref().is_none_or(|(bl, bw, br, _, _)| {
+            (max_loss, -min_win, ship.distance_m) < (*bl, -*bw, *br)
+        });
+        if better {
+            best = Some((max_loss, min_win, ship.distance_m, pid, ship.ship_name.clone()));
+        }
+    }
+    if strangers > 1 {
+        return None;
+    }
+    best.map(|(_, _, range_m, pid, ship_name)| (pid, ship_name, range_m))
+}
+
 /// The goal ids of some orders of the daemon's own.
 const PARKING: &str = "P1:park";
 const HOLDING: &str = "P1:hold";
@@ -945,6 +1005,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.watch_hull(&mut tick);
             self.watch_gun(&mut tick).await;
             self.watch_feral_fight(&mut tick, is_parking);
+            self.watch_opportunistic_attack(&mut tick, is_parking);
             self.hold_if_stuck(&mut tick);
             let feral_fighting = tick.orders.iter().any(|o| o.goal_id == "P0:feral_fight")
                 || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
@@ -3531,6 +3592,102 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 weapon_module_id: weapon_id.clone(),
             },
             reason: feral.summary.clone(),
+        });
+    }
+
+    /// Overlay-driven target-of-opportunity engagement (`P0:opportunistic_attack`): when
+    /// `overlay.opportunistic_attack` is `true`, engages a qualifying solo on-grid player who
+    /// passes ROE (never_attack, friends/tribe, min_hours, unshielded) and `duel_policy` good
+    /// odds, loots the kill (`loot_kills: true`), and resumes the interrupted mission afterwards.
+    fn watch_opportunistic_attack(&mut self, tick: &mut Tick, is_parking: bool) {
+        if self.daemon.is_none()
+            || !self.options.overlay.opportunistic_attack
+            || self.escape.active
+            || is_parking
+            || tick.world.ws.docked
+            || tick.world.is_held_still()
+            || self.signals.is_cloaked()
+            || tick.headroom.as_ref().is_some_and(|h| h.below_bingo)
+            || tick.world.fitted_weapon_id.is_none()
+        {
+            return;
+        }
+        let (Some(modules), Some(cargo)) = (self.polls.cached_modules(), self.polls.cached_cargo()) else {
+            return;
+        };
+        if count_slugs_aboard(Some(modules), cargo).total == 0 {
+            return;
+        }
+        let Some(policy) = self.limits.duel_policy.as_deref() else {
+            return;
+        };
+        let Some((pid, ship_name, range_m)) = pick_opportunistic_target(
+            &tick.world.snap,
+            &self.options.overlay,
+            policy,
+            self.options.limits.self_character_id,
+            now_ms(),
+        ) else {
+            return;
+        };
+        let why = format!("opportunistic attack on pilot {pid} ({ship_name}, {:.0} m)", range_m);
+        self.options.log_decision(
+            "opportunistic_attack",
+            json!({"pilot_id": pid, "ship": ship_name, "range_m": range_m.round(), "reason": &why}),
+        );
+        let step = Box::new(Step::KiteDrill {
+            weapon: None,
+            types: Vec::new(),
+            ship: None,
+            frail_only: None,
+            target_ball_id: None,
+            max_shots: None,
+            max_kills: Some(1),
+            kills_wanted: std::collections::BTreeMap::new(),
+            loot_kills: Some(true),
+            room: None,
+            min_range_m: None,
+            max_range_m: None,
+            move_up_m: None,
+            hop_trigger_m: None,
+            watch_s: Some(10.0),
+            leap_backoff: None,
+            slug_speed_mps: None,
+            abort_other_m: None,
+            break_on_lock: None,
+            follow_lead: None,
+            alternate_follow_lead: None,
+            launch_s: None,
+            alternate_launch_s: None,
+            unarmed: None,
+            max_ship_mps: None,
+            cross_mps: None,
+            moves: None,
+            offline_after: false,
+            pilot: Some(pid),
+            hunt_players: None,
+            min_hours: self.options.overlay.opportunistic_min_hours,
+            hunt: None,
+            lookouts: None,
+            repeat: None,
+            between_wrecks: None,
+            opportunistic: None,
+            max_death_chance: None,
+            spar: None,
+        });
+        tick.orders.push(CommandProposal {
+            priority: 0,
+            goal_id: "P0:opportunistic_attack".into(),
+            resource: ResourceSlot::HullMotion,
+            command: ShipCommand::ExecuteStep {
+                step,
+                known_wrecks: Vec::new(),
+                drill_reach_m: None,
+                drill_standoff_m: None,
+                has_following_drill: false,
+                next_drill_pilot: None,
+            },
+            reason: why,
         });
     }
 
