@@ -119,22 +119,36 @@ pub fn parse_live_recipes(listed: &Value, machine: &str) -> Vec<LiveRecipe> {
     let mut out = Vec::new();
     for recipe in listed["recipes"].as_array().into_iter().flatten() {
         let Some(recipe_id) = recipe["recipe_id"].as_u64() else { continue };
-        let output_name = recipe["output_name"]
-            .as_str()
-            .or_else(|| recipe["name"].as_str())
-            .or_else(|| recipe["output"]["type_name"].as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        if output_name.is_empty() {
+        let mut outputs: Vec<(String, f64)> = Vec::new();
+        if let Some(arr) = recipe["outputs"].as_array() {
+            for o in arr {
+                if let Some(tn) = o["type_name"].as_str().or_else(|| o["name"].as_str()) {
+                    let qty = o["quantity"].as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+                    outputs.push((tn.trim().to_owned(), qty));
+                }
+            }
+        }
+        if outputs.is_empty() {
+            let output_name = recipe["output_name"]
+                .as_str()
+                .or_else(|| recipe["name"].as_str())
+                .or_else(|| recipe["output"]["type_name"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if !output_name.is_empty() {
+                let output_qty = recipe["output_qty"]
+                    .as_f64()
+                    .or_else(|| recipe["output_quantity"].as_f64())
+                    .or_else(|| recipe["output"]["quantity"].as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0);
+                outputs.push((output_name, output_qty));
+            }
+        }
+        if outputs.is_empty() {
             continue;
         }
-        let output_qty = recipe["output_qty"]
-            .as_f64()
-            .or_else(|| recipe["output_quantity"].as_f64())
-            .or_else(|| recipe["output"]["quantity"].as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0);
         let mut inputs = Vec::new();
         for inp in recipe["inputs_per_run"].as_array().into_iter().flatten() {
             let per_run = inp["per_run"]
@@ -176,13 +190,15 @@ pub fn parse_live_recipes(listed: &Value, machine: &str) -> Vec<LiveRecipe> {
                 inputs.push(LiveRecipeInput { name, per_run, accepts });
             }
         }
-        out.push(LiveRecipe {
-            recipe_id,
-            output_name,
-            output_qty,
-            machine: machine.to_owned(),
-            inputs,
-        });
+        for (output_name, output_qty) in outputs {
+            out.push(LiveRecipe {
+                recipe_id,
+                output_name,
+                output_qty,
+                machine: machine.to_owned(),
+                inputs: inputs.clone(),
+            });
+        }
     }
     out
 }
@@ -245,12 +261,17 @@ fn take_from_hold(held: &mut BTreeMap<String, f64>, name: &str, amount: f64) -> 
     used
 }
 
+fn is_laser_debris(material: &str) -> bool {
+    material.eq_ignore_ascii_case("Salvageable Debris") || material.eq_ignore_ascii_case("Debris")
+}
+
 fn is_from_rock(material: &str) -> bool {
-    chemistry_data().regoliths.iter().any(|reg| {
-        reg.yields
-            .iter()
-            .any(|(m, kg)| *kg > 0.0 && m.eq_ignore_ascii_case(material))
-    })
+    is_laser_debris(material)
+        || chemistry_data().regoliths.iter().any(|reg| {
+            reg.yields
+                .iter()
+                .any(|(m, kg)| *kg > 0.0 && m.eq_ignore_ascii_case(material))
+        })
 }
 
 fn expand_bom(
@@ -302,10 +323,22 @@ fn expand_bom(
     }
 }
 
-/// Ranks mineable regoliths (and their asteroids) from `chemistry.json` by how much of `needs`
-/// each unit of regolith yields.
+/// Ranks mineable regoliths (and their asteroids) from `chemistry.json` plus laser-cuttable
+/// `Salvageable Debris` by how much of `needs` each unit yields.
 pub fn rank_rocks_for_materials(needs: &[MaterialNeed]) -> Vec<RockRank> {
     let mut ranked = Vec::new();
+    for need in needs {
+        if need.missing_kg > 0.0 && is_laser_debris(&need.material) {
+            ranked.push(RockRank {
+                regolith_name: need.material.clone(),
+                asteroids: vec!["Debris".to_owned()],
+                refine_recipe_id: 158,
+                covered_materials: vec![need.material.clone()],
+                total_useful_kg_per_unit: 1.0,
+                units_needed: need.missing_kg.ceil(),
+            });
+        }
+    }
     for reg in &chemistry_data().regoliths {
         let mut covered = Vec::new();
         let mut total_useful = 0.0_f64;
@@ -513,5 +546,30 @@ mod tests {
         let brine = plan.missing_materials.iter().find(|m| m.material == "Brine").unwrap();
         assert!((brine.missing_kg - 5.0).abs() < 1e-6);
         assert_eq!(plan.craft_chain.last().unwrap().recipe_id, 342);
+    }
+
+    #[test]
+    fn processor_r158_salvageable_debris_solves_control_frames_by_laser_without_looting() {
+        let processor_recipes = json!({
+            "recipes": [{
+                "recipe_id": 158,
+                "outputs": [
+                    {"type_name": "Control Frame", "quantity": 3.0},
+                    {"type_name": "Organics", "quantity": 1089.0},
+                    {"type_name": "Silica", "quantity": 831.0},
+                    {"type_name": "Nickel-iron", "quantity": 604.0},
+                    {"type_name": "Copper", "quantity": 392.0}
+                ],
+                "inputs_per_run": [
+                    {"type_name": "Salvageable Debris", "per_run": 10.0}
+                ]
+            }]
+        });
+        let recipes = parse_live_recipes(&processor_recipes, "Emergency Processor");
+        let plan = plan_item_bom("Control Frame", 3, &recipes, &BTreeMap::new()).expect("Control Frame via r158");
+        assert!(plan.solvable_from_rock, "Salvageable Debris is cut with laser, no loot right needed");
+        assert!(plan.unsolvable_materials.is_empty());
+        assert_eq!(plan.craft_chain[0].recipe_id, 158);
+        assert!(plan.recommended_rocks.iter().any(|r| r.regolith_name == "Salvageable Debris"));
     }
 }

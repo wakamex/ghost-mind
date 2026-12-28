@@ -43,7 +43,11 @@ async fn load_live_recipes(client: &mut impl GhostClient) -> Result<(Vec<LiveRec
             continue;
         }
         let name = module["name"].as_str().unwrap_or("");
-        if !name.eq_ignore_ascii_case("Emergency Printer") && !name.eq_ignore_ascii_case("Printer") {
+        if !name.eq_ignore_ascii_case("Emergency Printer")
+            && !name.eq_ignore_ascii_case("Printer")
+            && !name.eq_ignore_ascii_case("Emergency Processor")
+            && !name.eq_ignore_ascii_case("Processor")
+        {
             continue;
         }
         let Ok(listed) = client.call("list_recipes", json!({"module_id": module["module_id"]})).await else {
@@ -306,7 +310,7 @@ pub async fn execute_acquire(
                     max_cuts: Some(3),
                     cut_s: Some(15),
                     max_rock_s: None,
-                    search_range_m: None,
+                    search_range_m: Some(150_000.0),
                     require_clear_exit: None,
                 };
                 match execute_harvest(client, &harvest_params, ctx).await {
