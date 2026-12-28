@@ -1580,7 +1580,7 @@ async fn a_mission_that_failed_aboard_a_ship_that_cannot_move_holds_up_no_other(
     let (stack, next) = (dir.join("stack.toml"), dir.join("next.json"));
     std::fs::write(&next, declared(r#"[{"do": "call", "command": "stop"}]"#)).unwrap();
     let path = next.display().to_string();
-    let entry = crate::stack::StackFileEntry { id: "next".into(), priority: 1, path, params: BTreeMap::new() };
+    let entry = crate::stack::StackFileEntry { assignment_id: None, id: "next".into(), priority: 1, path, params: BTreeMap::new() };
     let second = crate::stack::StackFile { format: 1, missions: vec![entry] };
     game.then = Some((20.0, Box::new(move || crate::stack::save_stack_file(&stack, &second).unwrap())));
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
@@ -1998,7 +1998,7 @@ async fn what_a_partner_did_until_the_first_look_after_the_spar_is_no_attack_and
             command: ShipCommand::Stop,
             reason: String::new(),
         };
-        let order = Order::new(win, RunOptions::default());
+        let order = Order::new(win, RunOptions::default(), None);
         let world = session.observe().await.unwrap().unwrap().world;
         PARTNER_HITS(session.client);
         order.options.progress.set(&json!({"spars_with": "Partner"}));

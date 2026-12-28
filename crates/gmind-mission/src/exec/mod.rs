@@ -87,7 +87,12 @@ impl Progress {
     }
 
     pub(crate) fn set(&self, so_far: &impl Serialize) {
-        *self.0.lock().expect("nothing panics while holding it") = json!(so_far);
+        let value = json!(so_far);
+        let mut previous = self.0.lock().expect("nothing panics while holding it");
+        if *previous != value {
+            crate::telemetry::Action::progress(&value);
+            *previous = value;
+        }
     }
 
     pub(crate) fn value(&self) -> Value {

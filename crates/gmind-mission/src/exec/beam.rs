@@ -232,7 +232,12 @@ impl Beam<'_> {
     async fn has_free_line(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
         let look = up_to(SHIP_LOOK, ctx.options.poll_interval);
         let mut patience = Patience::new(SHIP_LOOKS, look);
+        let mut blocked = None;
         while let Some(who) = near_the_beam(client, &self.snap, self.target(self.aim)).await {
+            if let Some(log) = &ctx.options.log {
+                blocked.get_or_insert_with(|| crate::telemetry::Interval::new(log, crate::telemetry::Wait::AnotherAsset,
+                    json!({"until":"beam_line_clear","timeout_ms":look.as_millis()*SHIP_LOOKS as u128})));
+            }
             if !patience.wait(client, &[], look).await {
                 self.blocked_by = Some(who);
                 return Ok(false);
@@ -334,6 +339,9 @@ impl Beam<'_> {
                 }
                 refused = Some(err);
             }
+            let _cooldown = ctx.options.log.as_ref().map(|log| crate::telemetry::Interval::new(
+                log, crate::telemetry::Wait::Cooldown, json!({"until":"laser_ready","retry":refused.is_some()})
+            ));
             // No event tells when the laser is ready.
             if !patience.wait(client, &[], SOON.min(poll)).await {
                 let err = refused.unwrap_or_else(|| anyhow!("the laser stays on cooldown"));

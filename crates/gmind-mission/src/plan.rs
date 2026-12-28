@@ -867,7 +867,7 @@ mod tests {
 
     /// A mission that flies alone.
     fn alone(mission: &str) -> [StackedMission; 1] {
-        [StackedMission { id: "only".into(), priority: 1, source: None, mission: parse_mission_doc_str(mission).unwrap() }]
+        [StackedMission { assignment_id: None, id: "only".into(), priority: 1, source: None, mission: parse_mission_doc_str(mission).unwrap() }]
     }
 
     fn seed_space(client: &mut MockClient) {
@@ -1033,7 +1033,7 @@ mod tests {
         let mission = |id: &str, requires: &str, step: &str| {
             let text = format!("mission \"{id}\"\nallow scopes observe, nav, ship\n{requires}\n---\n{step}\n");
             let mission = parse_mission_doc_str(&text).unwrap();
-            StackedMission { id: id.into(), priority: 1, source: None, mission }
+            StackedMission { assignment_id: None, id: id.into(), priority: 1, source: None, mission }
         };
         let shade = "travel category:Asteroid shade";
         let options = RunOptions::default();

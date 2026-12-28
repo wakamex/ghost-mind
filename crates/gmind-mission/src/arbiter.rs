@@ -474,6 +474,11 @@ pub enum GoalKind {
 /// One prioritized active goal tracked by the arbiter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveGoal {
+    /// Optional correlation retained across daemon reconnects and supervised restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<String>,
     pub id: String,
     pub priority: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1918,6 +1923,8 @@ pub fn mission_to_active_goal(
     let parked_ok = steps.iter().enumerate().filter_map(|(at, ms)| Some((at, ms.risk.parked_ok? as usize)));
     let parked_ok: BTreeMap<_, _> = parked_ok.collect();
     Some(ActiveGoal {
+        execution_id: None,
+        assignment_id: None,
         id: mission_id.to_owned(),
         priority: goal_priority(priority),
         mission_sha256: Some(mission_sha.to_owned()),
@@ -1937,6 +1944,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps)?;
     let has_fight_opts = sm.mission.when_attacked.is_some() || sm.mission.max_death_chance.is_some();
     Some(ActiveGoal {
+        assignment_id: sm.assignment_id.clone(),
         background: goal.background && !has_fight_opts,
         requires: sm.mission.requires.clone(),
         allowed_scopes: sm
@@ -2573,7 +2581,12 @@ impl StackWatch {
                     goal.background = false;
                 }
             } else {
-                state.goals.extend(stacked_goal(&sm, sha));
+                if let Some(mut goal) = stacked_goal(&sm, sha) {
+                    if options.log.is_some() {
+                        goal.execution_id = Some(crate::telemetry::unique_id());
+                    }
+                    state.goals.push(goal);
+                }
                 note("added", &sm.id, Some(sm.priority), format!("{} step(s)", sm.mission.steps.len()));
             }
         }
@@ -2999,6 +3012,8 @@ pub(crate) mod tests {
         let path = dir.join("daemon_state.json");
         let mut st = ArbiterState::default();
         st.goals.push(ActiveGoal {
+            execution_id: None,
+            assignment_id: None,
             id: "salves".into(),
             priority: 2,
             mission_sha256: Some("abc123".into()),
@@ -3147,7 +3162,7 @@ pub(crate) mod tests {
     }
 
     /// A cool ship in shade.
-    fn ship_at_rest() -> SafetySnapshot {
+    pub(crate) fn ship_at_rest() -> SafetySnapshot {
         let ship = json!({"in_space": true, "ball_id": "self-1", "position": [10_000.0, 0.0, 0.0], "speed": 0.0});
         let temperature = json!({"external": 3.0, "internal": 40.0, "overheat_at": 500.0});
         let shell = json!({"shell_points": 2.0, "shell_points_cap": 100.0});
@@ -3416,7 +3431,7 @@ pub(crate) mod tests {
     }
 
     /// What a daemon without modules sees when it looks at `snap`.
-    fn world_of(snap: SafetySnapshot) -> ArbiterWorld {
+    pub(crate) fn world_of(snap: SafetySnapshot) -> ArbiterWorld {
         let ws = snap.to_world_state(&[]);
         let chain_state = chain(&ws, &RiskEnvelope::default(), &SafetyCalibration::default());
         ArbiterWorld {
@@ -4585,7 +4600,7 @@ pub(crate) mod tests {
             let (path, saved) = (self.path(), self.saved());
             let mut stack = crate::stack::load_stack_file(&path).unwrap();
             let entry =
-                crate::stack::StackFileEntry { id: id.into(), priority: 0, path: file.into(), params: BTreeMap::new() };
+                crate::stack::StackFileEntry { assignment_id: None, id: id.into(), priority: 0, path: file.into(), params: BTreeMap::new() };
             stack.share(entry, |entry| saved.progress(&path, entry)).unwrap();
             crate::stack::save_stack_file(&path, &stack).unwrap();
             let options = RunOptions::default();

@@ -458,6 +458,9 @@ async fn execute_cast_depth(
                     options
                         .poll_interval
                         .clamp(Duration::from_millis(1), Duration::from_secs(2));
+                let _cooldown = options.log.as_ref().map(|log| crate::telemetry::Interval::new(
+                    log, crate::telemetry::Wait::Cooldown, json!({"expected_duration_ms":wait_total.as_millis(),"until":"cast_quote_ready"})
+                ));
                 let mut waited = Duration::ZERO;
                 while waited < wait_total {
                     check_signals(client, options, &options.limits, "cast cooldown wait", false).await?;
@@ -1772,14 +1775,7 @@ async fn commit_and_land_cast(
     let target_id = args["target_id"].as_u64().filter(|&id| id > 0);
     let goal = args["x"].is_number().then(|| ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap_or(f64::NAN)));
     let commit_res = client.call("cast_commit", json!({})).await?;
-    let (origin_pos, origin_sys) = if options.log.is_some() {
-        match client.call("get_ship_state", json!({})).await {
-            Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
-    };
+    let (origin_pos, origin_sys) = options.log.as_ref().map(|log| log.last_position()).unwrap_or_default();
 
     let commit_pending = commit_res["pending"] == true;
     let poll_wait = options.poll_interval.min(Duration::from_secs(2));
@@ -1854,7 +1850,6 @@ async fn commit_and_land_cast(
             surroundings_listed(client, options).await;
             let short_m = short_of_goal(client, &parsed, planned_distance_m, label).await?;
             emit_cast_completed_decision(
-                client,
                 label,
                 origin_pos,
                 origin_sys,
@@ -1862,8 +1857,7 @@ async fn commit_and_land_cast(
                 target_id,
                 parsed.arrival_outcome.as_deref().unwrap_or("arrived"),
                 options,
-            )
-            .await;
+            );
             return Ok(short_m);
         }
         if !saw_active_charge
@@ -1904,8 +1898,7 @@ pub(crate) async fn surroundings_listed(client: &mut impl GhostClient, options: 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn emit_cast_completed_decision(
-    client: &mut impl GhostClient,
+pub(crate) fn emit_cast_completed_decision(
     label: &str,
     origin_pos: Option<[f64; 3]>,
     origin_sys: Option<u64>,
@@ -1917,10 +1910,7 @@ pub(crate) async fn emit_cast_completed_decision(
     let Some(ref sink) = options.log else {
         return;
     };
-    let (dest_pos, dest_sys) = match client.call("get_ship_state", json!({})).await {
-        Ok(st) => (parse_vec3(&st["position"]), st["solar_system_id"].as_u64()),
-        Err(_) => (None, None),
-    };
+    let (dest_pos, dest_sys) = sink.last_position();
     let measured_m = match (origin_pos, dest_pos) {
         (Some(a), Some(b)) if origin_sys.is_none() || origin_sys == dest_sys => {
             let d = norm(sub(b, a));

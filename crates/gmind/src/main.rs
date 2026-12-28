@@ -1430,8 +1430,8 @@ enum DaemonCommand {
         /// cores where only programs play. Needs the `ui` scope; a refusal is only logged.
         #[arg(long = "render-off")]
         render_off: bool,
-        /// Dead-man silence timeout in seconds (default 20 s; 0 disables): if the owner loop or
-        /// watch.ndjson goes silent for this long, Pipe 2 proactively releases the writer lease
+        /// Dead-man silence timeout in seconds (default 20 s; 0 disables): if the owner loop
+        /// goes silent for this long, Pipe 2 proactively releases the writer lease
         /// and launches `--fallback-cmd` so a standby guard can take over with no gap.
         #[arg(long = "deadman-timeout-s", default_value_t = DEFAULT_DEADMAN_TIMEOUT_S)]
         deadman_timeout_s: u64,
@@ -2109,7 +2109,7 @@ async fn fly(
     log_path: Option<&Path>,
     flight: impl AsyncFnOnce(&mut LoggingClient<Client>, &RunOptions) -> Result<RunReport>,
 ) -> Result<RunReport> {
-    let log = log_path.map(|path| LogSink::spawn(path, "gmind-run")).transpose()?;
+    let log = log_path.and_then(|path| LogSink::spawn(path, "gmind-run").ok());
     let claims = !options.dry_run;
     let mut flown = Connections::open(connected, "gmind-cli", claims, log.clone(), DeadMan::default()).await?;
     let (signals, heartbeat) = (Some(Arc::clone(&flown.signals)), Arc::clone(&flown.heartbeat));
@@ -2117,6 +2117,7 @@ async fn fly(
     options.limits.self_character_id = flown.character_id;
     let ended = flown.heartbeat.beat_while(flight(&mut flown.client, &options)).await;
     flown.close().await;
+    if let Some(log) = options.log { log.flush(); }
     ended
 }
 

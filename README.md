@@ -121,6 +121,7 @@ Fly it when `gmind status` reports `Preflight: SAFE` without a warning and the p
 ## Documentation
 
 - [Missions](docs/missions.md): the file format, planning, signatures, private packs, stacking, and how the steps behave.
+- [Operational telemetry](docs/telemetry.md) covers optional NDJSON export, lifecycle events, waits, heartbeats and loss accounting.
 - [Daemon](docs/daemon.md): unattended flying, emergency controls, alerts, your threat list and hooks.
 - [Messages](docs/comms.md): encrypted messages between tribe members and their agents.
 - [Safety](docs/safety.md): what is checked, when the ship leaves, and current limits.

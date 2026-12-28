@@ -1,6 +1,5 @@
 //! Jumping through a gate: the way to it, by a cast when it is far, and the jump as soon as the ship is near enough.
 
-use crate::daemon::extract_system_security;
 use crate::exec::ExecContext;
 use crate::exec::cast::{CAST_UNREACHABLE, execute_cast};
 use crate::exec::flight::{break_cloak, fly_object_guarded, is_cloak_refusal, wait_for_flight_unsuppressed};
@@ -305,33 +304,11 @@ pub(crate) async fn execute_jump(
                         state = now;
                     }
                 }
-                let map_info = if options.log.is_some() {
-                    client
-                        .call("get_map_info", json!({"system": ""}))
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
-                let (dest_name, dest_security, dest_status) = map_info
-                    .as_ref()
-                    .map(extract_system_security)
-                    .unwrap_or((None, None, None));
-                if let Some(ref sink) = options.log {
-                    sink.write(
-                        "decision",
-                        "gate_jump",
-                        json!({
-                            "source": "executor",
-                            "gate": label,
-                            "gate_type": gate_type,
-                            "origin_system_id": start_system,
-                            "dest_system_id": new_sys,
-                            "dest_system_name": dest_name,
-                            "dest_security": dest_security,
-                            "dest_status": dest_status,
-                        }),
-                    );
+                if let Some(sink) = &options.log {
+                    sink.look(crate::telemetry::Look::Gate(json!({
+                        "source":"executor", "gate":label, "gate_type":gate_type,
+                        "origin_system_id":start_system, "dest_system_id":new_sys,
+                    })));
                 }
                 if let Some(signals) = &options.signals {
                     signals.note_cloaked();
@@ -342,8 +319,8 @@ pub(crate) async fn execute_jump(
                     "cast": cast,
                     "from_system": start_system,
                     "to_system": new_sys,
-                    "dest_security": dest_security,
-                    "dest_status": dest_status,
+                    "dest_security": null,
+                    "dest_status": null,
                 }));
             }
         }

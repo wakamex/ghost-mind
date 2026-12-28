@@ -38,6 +38,7 @@ const FOLLOW_STACK: Duration = Duration::from_secs(1);
 
 /// The goals and the machines while a step has the ship.
 pub(crate) struct MachineWork<'a> {
+    pub operations: &'a mut crate::telemetry::Operations,
     pub state: &'a mut ArbiterState,
     pub failures: &'a mut HashMap<String, GoalFailure>,
     pub slots: &'a mut HashMap<String, IndustrySlot>,
@@ -82,7 +83,7 @@ impl MachineWork<'_> {
     /// or loses meanwhile counts at once, but for the step's own goal.
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
-            state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, daemon, recipes, refusals,
+            operations, state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, daemon, recipes, refusals,
             options, signals, stacks,
         } = self;
         let mut step = pin!(step);
@@ -136,7 +137,8 @@ impl MachineWork<'_> {
                     continue;
                 }
                 answer = answer => {
-                    let Some(UnderWay { order: Order { win, .. }, .. }) = under_way.take() else { continue };
+                    let Some(UnderWay { order: Order { win, action, .. }, .. }) = under_way.take() else { continue };
+                    if let Some(action) = action { action.finish(&answer); }
                     match answer {
                         Ok(found) => {
                             if let Some(outcome) = &mut outcome {
@@ -168,6 +170,7 @@ impl MachineWork<'_> {
                                     continue;
                                 }
                             } else {
+                                operations.retry(&win.goal_id, &text, 1);
                                 refused.insert(win.goal_id, Instant::now());
                             }
                         }
@@ -179,6 +182,7 @@ impl MachineWork<'_> {
                 () = is_due, if is_wanted => {}
                 () = sleep(FOLLOW_STACK) => {
                     let changes = stack.follow(state, failures, status, Some(flying), options);
+                    operations.sync(&mut state.goals, options.log.as_ref(), false);
                     if !changes.is_empty() {
                         look_at = Instant::now();
                     }
@@ -243,10 +247,12 @@ impl MachineWork<'_> {
                 }
             }
             for (idx, goal) in state.goals.iter_mut().enumerate() {
+                let previous = goal.steps_done();
                 let told = match &mut outcome {
                     Some(outcome) => outcome.tick(goal, &world),
                     None => goal.tick(&world),
                 };
+                if goal.id != flying { operations.tick(goal, previous, &told, &world); }
                 match told {
                     GoalTick::Propose(wanted) => {
                         if refused.get(&goal.id).is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
@@ -260,6 +266,9 @@ impl MachineWork<'_> {
             if !finished.is_empty() {
                 done.extend(finished.into_iter().rev().map(|idx| retire(state, idx, status, options)));
                 let _ = state.save();
+            }
+            if let Some(log) = &options.log {
+                operations.snapshot(log, "Mission", &world, None);
             }
             let mut held = Vec::new();
             let win = arbitrate(orders, &HashSet::new()).into_iter().find(|win| {
@@ -275,7 +284,8 @@ impl MachineWork<'_> {
             // A Leap can have begun since.
             if !signals.needs_answers() {
                 log_order(&state.goals, &win, options);
-                under_way = Some(UnderWay::new(Order::new(win, options.clone()), &world, 0.0, client));
+                let action = options.log.as_ref().map(|log| operations.begin(&win, log));
+                under_way = Some(UnderWay::new(Order::new(win, options.clone(), action), &world, 0.0, client));
             }
         };
         Flown { step: ended, refused: refused.into_keys().collect(), done, under_way }

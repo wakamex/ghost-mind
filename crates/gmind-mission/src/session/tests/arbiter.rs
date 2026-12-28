@@ -94,12 +94,14 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
             format: 1,
             missions: vec![
                 crate::stack::StackFileEntry {
+                    assignment_id: None,
                     id: "fg-travel".into(),
                     priority: 2,
                     path: travel_path.display().to_string(),
                     params: BTreeMap::new(),
                 },
                 crate::stack::StackFileEntry {
+                    assignment_id: None,
                     id: "bg-craft".into(),
                     priority: 1,
                     path: craft_path.display().to_string(),
@@ -177,12 +179,15 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
     };
     let signals = EventSignals::new();
     let heartbeat = LeaseHeartbeat::new();
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
     // Tick 1: both bg-craft (`start_job`) AND fg-travel (`fly_to`) fire on the SAME tick!
     // Tick 2: simulate Pipe 1 `industry_job_ready` -> collects craft while continuing travel!
     let rep = run_arbiter_daemon_session(
         &mut client,
         &cfg,
         &RunOptions {
+            log: Some(sink.clone()),
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         },
@@ -212,6 +217,7 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
         &mut client,
         &cfg2,
         &RunOptions {
+            log: Some(sink.clone()),
             poll_interval: Duration::ZERO,
             ..RunOptions::default()
         },
@@ -223,6 +229,20 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
     .unwrap();
     assert_eq!(rep2.guard_escapes, 1, "Pipe 1 combat hit must trigger P0 safety escape");
 
+    sink.flush();
+    let rows = operations(&log_path);
+    let started = |slot:&str| rows.iter().any(|r| r["name"]=="action_started" && r["resource_slot"]["slot"]==slot);
+    assert!(started("printer") && started("hull_motion"));
+    // The mocked ship never moves. Both travel attempts finish before the hit in session two.
+    let travel: Vec<_> = rows.iter().filter(|r| r["mission"]=="fg-travel").collect();
+    let attempts: Vec<_> = travel.iter().filter(|r|r["name"]=="action_started").collect();
+    assert_eq!(attempts.len(),2);
+    assert_ne!(attempts[0]["action_id"], attempts[1]["action_id"]);
+    assert_eq!(attempts[0]["step_id"], attempts[1]["step_id"]);
+    assert!(travel.iter().any(|r|r["name"]=="action_retry_scheduled"));
+    assert!(travel.iter().any(|r|r["name"]=="step_resumed"));
+    assert!(rows.iter().any(|r|r["name"]=="resource_contended" && r["mission"]=="bg-craft"));
+    assert!(!rows.iter().any(|r| r["name"]=="mission_preempted_by_safety" && r["mission"]=="bg-craft"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -337,6 +357,7 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
         &crate::stack::StackFile {
             format: 1,
             missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
                 id: "salves".into(),
                 priority: 2,
                 path: craft_path.display().to_string(),
@@ -422,11 +443,16 @@ async fn arbiter_emits_mode_transitions_craft_decisions_beam_overview_and_reload
     drop(sink);
 
     let body = std::fs::read_to_string(&log_path).unwrap();
-    assert!(body.contains("\"args\":{\"module_id\":55},\"kind\":\"poll\",\"name\":\"get_beam_state\""), "{body}");
-    let job = format!("\"args\":{{\"item_ids\":{stacks},\"module_id\":11,\"recipe_id\":77,\"runs\":1}},\"kind\":\"poll\",\"name\":\"start_job\"");
-    assert!(body.contains(&job), "{body}");
-    assert!(body.contains("\"args\":{\"module_id\":11},\"kind\":\"poll\",\"name\":\"collect_output\""), "{body}");
-    assert!(body.contains("\"name\":\"list_overview\""), "{body}");
+    let records: Vec<Value> = body.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let poll = |name: &str, args: Value| records.iter().any(|v| v["kind"] == "poll" && v["name"] == name && v["args"] == args);
+    assert!(poll("get_beam_state", json!({"module_id":55})));
+    assert!(poll("start_job", json!({"item_ids":stacks,"module_id":11,"recipe_id":77,"runs":1})));
+    assert!(poll("collect_output", json!({"module_id":11})));
+    let accepted = records.iter().find(|r| r["name"] == "command_accepted" && r["payload"]["command"] == "start_job").unwrap();
+    let finished = records.iter().find(|r| r["name"] == "step_completed" && r["step_id"] == accepted["step_id"]).unwrap();
+    assert!(accepted["seq"].as_u64().unwrap() < finished["seq"].as_u64().unwrap());
+    assert!(records.iter().any(|r| r["name"]=="collect_output" && r["step_id"] == accepted["step_id"] && r["action_id"] != accepted["action_id"]));
+    assert!(!body.contains("\"name\":\"list_overview\""), "passive reads must not run on the controller");
     assert!(body.contains("\"from\":\"Rest\",\"to\":\"Mission\""), "{body}");
     assert!(body.contains("\"kind\":\"decision\",\"name\":\"craft_started\""), "{body}");
     assert!(body.contains("\"kind\":\"decision\",\"name\":\"crafted\""), "{body}");
@@ -456,6 +482,7 @@ async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
         &crate::stack::StackFile {
             format: 1,
             missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
                 id: "far-trip".into(),
                 priority: 1,
                 path: travel_path.display().to_string(),
@@ -651,12 +678,14 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
             format: 1,
             missions: vec![
                 crate::stack::StackFileEntry {
+                    assignment_id: None,
                     id: "bad-cast".into(),
                     priority: 1,
                     path: bad_cast.display().to_string(),
                     params: BTreeMap::new(),
                 },
                 crate::stack::StackFileEntry {
+                    assignment_id: None,
                     id: "long-route".into(),
                     priority: 2,
                     path: keep_travel.display().to_string(),
@@ -777,6 +806,11 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
         "emptying stack.toml must remove active goals from daemon_state.json"
     );
     sink.flush();
+    let rows = operations(&log_path);
+    for name in ["action_failed", "step_failed", "mission_failed"] {
+        assert!(rows.iter().any(|r| r["mission"]=="bad-cast" && r["name"]==name),"{name}");
+    }
+    assert!(rows.iter().any(|r|r["mission"]=="long-route" && r["name"]=="mission_cancelled"));
     let reason = "removed from stack manifest";
     assert_eq!(removals(), [json!({"goal_id": "long-route", "reason": reason})]);
 
@@ -903,6 +937,7 @@ async fn bingo_fuel_refuses_outbound_cast_and_auto_queues_configured_home_missio
         &crate::stack::StackFile {
             format: 1,
             missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
                 id: "survey-1".into(),
                 priority: 2,
                 path: survey_path.display().to_string(),
@@ -1010,6 +1045,7 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
         &crate::stack::StackFile {
             format: 1,
             missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
                 id: "survey-hot-site".into(),
                 priority: 1,
                 path: harvest_path.display().to_string(),
@@ -1097,6 +1133,7 @@ async fn escape_resolved_drop_foreground_emits_goal_failed_and_logs_sunlit_harve
     drop(sink);
 
     let body = std::fs::read_to_string(&log_path).unwrap();
+    assert!(operations(&log_path).iter().any(|r|r["name"]=="mission_preempted_by_safety"));
     assert!(body.contains("\"name\":\"harvest_search\""), "sunlit heat escape must still log harvest_search: {body}");
     assert!(body.contains("\"Grist\":1"), "{body}");
     assert!(body.contains("\"name\":\"goal_failed\""), "displaced foreground goal must emit goal_failed: {body}");
@@ -1121,6 +1158,7 @@ async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
         &crate::stack::StackFile {
             format: 1,
             missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
                 id: "survey-away".into(),
                 priority: 2,
                 path: survey_path.display().to_string(),

@@ -1173,7 +1173,7 @@ async fn a_drill_ends_at_its_next_look_once_another_mission_that_needs_the_ship_
     for (id, step) in missions {
         std::fs::write(dir.path().join(format!("{id}.json")), declared(&format!("[{step}]"))).unwrap();
     }
-    let entry = |id: &str| StackFileEntry { id: id.into(), priority: 1, path: format!("{id}.json"), params: BTreeMap::new() };
+    let entry = |id: &str| StackFileEntry { assignment_id: None, id: id.into(), priority: 1, path: format!("{id}.json"), params: BTreeMap::new() };
     let save = |ids: &[&str]| save_stack_file(&stack, &StackFile { format: 1, missions: ids.iter().map(|id| entry(id)).collect() });
     save(&["drill"]).unwrap();
     let options = RunOptions { stack_file: Some(stack.clone()), active_goal_id: Some("drill".into()), ..RunOptions::default() };

@@ -13,7 +13,7 @@ use std::time::Duration;
 /// How long to wait for the answer to `asked`, a command or another method. The game's catalog gives most
 /// commands 10 s (`max_duration_s`), and its prompt for a pairing stays open for 60 s. The answer that it ran
 /// out of time takes a moment more.
-pub(crate) fn time_limit(asked: &str) -> Duration {
+pub fn time_limit(asked: &str) -> Duration {
     let seconds = match asked {
         "lock_target" => 12,
         "load_turret" => 15,

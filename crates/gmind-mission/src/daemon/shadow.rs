@@ -828,6 +828,7 @@ pub async fn run_shadow_session(
             poll_cache.invalidate_modules();
         }
 
+        sink.pulse();
         let (snap, extras) = read_live_tick_batch(client, &limits, &mut poll_cache).await?;
         // Nothing read from one ship holds for another.
         if extras.new_ship {
