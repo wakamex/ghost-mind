@@ -83,6 +83,9 @@ pub struct RunOptions {
     /// Safety thresholds checked before and during execution, as `overlay` has [tightened](LocalOverlay::tighten_limits)
     /// them.
     pub limits: SafetyLimits,
+    /// Connected game client process ID (from registry), used in `client_stuck` alerts so external
+    /// recovery targets only this profile's client when multiple accounts run.
+    pub client_pid: Option<u64>,
     /// Last jettison can `ball_id` put out by `Step::CanPut` in this mission, used by `Step::CanTake`
     /// when `ball_id` is omitted.
     pub last_can_ball_id: Arc<std::sync::Mutex<Option<String>>>,
@@ -175,6 +178,7 @@ impl Default for RunOptions {
             auto_resume: true,
             overlay: Arc::default(),
             limits: SafetyLimits::default(),
+            client_pid: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
@@ -1476,7 +1480,8 @@ pub(crate) mod tests {
             &steps,
             &RunOptions {
                 dry_run: false,
-                last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
+                client_pid: None,
+            last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_millis(500),
                 ..RunOptions::default()
             },

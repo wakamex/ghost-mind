@@ -612,6 +612,7 @@ pub(crate) async fn cmd_daemon_run(
                     detour_hook: cfg.detour_hook.clone(),
                     messenger: messenger(),
                     instance_id: flown.instance_id.clone(),
+                    client_pid: flown.client_pid,
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;

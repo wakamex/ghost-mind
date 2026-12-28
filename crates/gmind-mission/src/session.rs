@@ -161,6 +161,36 @@ impl SessionLoadingWait {
 
 /// Returns `true` when `error` is a transient `WalletAddressMissing` or `"still loading"` refusal
 /// from a game session still finishing login or system transition.
+/// Whether it is safe for an external watchdog (such as ghub) to restart a stuck game client:
+/// requires not escaping, ship speed < 1.0 m/s, not charging a cast, and zero aggressors/locks.
+/// Mode may be `Mission` when a goal is blocked waiting for the lease without flying the ship.
+pub(crate) fn client_stuck_safe_to_restart(
+    escape_active: bool,
+    snap: &SafetySnapshot,
+    cast_charging: bool,
+    signals_under_threat: bool,
+) -> bool {
+    !escape_active
+        && snap.speed < 1.0
+        && !cast_charging
+        && !signals_under_threat
+        && snap.aggressors.is_empty()
+        && snap.all_players.iter().all(|p| !p.attacking_me && !p.targeting_me)
+        && snap.npcs.iter().all(|n| !n.attacking_me && !n.targeting_me)
+}
+
+/// Decides whether `claim_lease` should emit (or re-emit every 30 s) a `client_stuck` alert once
+/// `control_draining` has persisted for at least 60 s.
+pub(crate) fn should_emit_client_stuck(
+    draining_since: Instant,
+    last_alert: Option<Instant>,
+    now: Instant,
+) -> bool {
+    let elapsed = now.saturating_duration_since(draining_since);
+    elapsed >= Duration::from_secs(60)
+        && last_alert.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
+}
+
 fn is_session_loading_refusal(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     error.contains("WalletAddressMissing")
@@ -309,6 +339,157 @@ mod session_loading_tests {
         second.pilot_id = Some(42002);
         snap.all_players.push(second);
         assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_stuck_reemits_every_30s_checks_safe_to_restart_and_clears_on_recovery() {
+        let base_snap = || {
+            crate::safety::snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+                &json!({"external": 250.0, "internal": 280.0, "overheat_at": 500.0}),
+                &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 1_000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+                &json!({"ships": []}),
+                &SafetyLimits::default(),
+            )
+        };
+        // 1. safe_to_restart truth table: true when not escaping, speed < 1.0, not cast-charging,
+        //    and zero aggressors/locks (including Mission mode when a goal is blocked on the lease).
+        let safe = base_snap();
+        assert!(client_stuck_safe_to_restart(false, &safe, false, false));
+        assert!(!client_stuck_safe_to_restart(true, &safe, false, false));
+        assert!(!client_stuck_safe_to_restart(false, &safe, true, false));
+        assert!(!client_stuck_safe_to_restart(false, &safe, false, true));
+        let mut moving = base_snap();
+        moving.speed = 2.5;
+        assert!(!client_stuck_safe_to_restart(false, &moving, false, false));
+        let mut locked = base_snap();
+        locked.all_players.push(crate::safety::NearbyShipSummary {
+            ball_id: "hostile-1".into(),
+            name: "Raider".into(),
+            ship_name: "Raider".into(),
+            type_name: "Assembly".into(),
+            distance_m: 10_000.0,
+            npc: false,
+            empty_hull: false,
+            friend: false,
+            tribe_member: false,
+            attacking_me: false,
+            targeting_me: true,
+            speed_mps: 0.0,
+            speed_known: false,
+            attacks_from_afar: false,
+            position: None,
+            pilot_id: Some(99),
+            target_shield: None,
+        });
+        assert!(!client_stuck_safe_to_restart(false, &locked, false, false));
+        let mut attacked = base_snap();
+        attacked.aggressors.push(locked.all_players[0].clone());
+        assert!(!client_stuck_safe_to_restart(false, &attacked, false, false));
+
+        // 2. End-to-end Session::claim_lease: re-emits client_stuck every 30 s after 60 s with
+        //    safe_to_restart=true even in Mission mode when a goal is blocked waiting for the lease
+        //    with the ship safely at rest, flips to false when moving/escaping, and clears on recovery.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let log = crate::telemetry::LogSink::spawn(&log_path, "test-stuck").unwrap();
+        let mut client = gmind_client::MockClient::new();
+        client.set_holds_lease(false);
+        client.set_default("list_prompts", json!({"prompts": [{"title": "Set Quantity"}]}));
+        let draining = || {
+            gmind_client::GameError::new(
+                -32001,
+                "control_draining",
+                "An earlier mutation is still finishing",
+            )
+        };
+        for _ in 0..5 {
+            client.push_error("try_claim", draining());
+        }
+        // 6th call succeeds (recovery after Escape / restart), 7th stays recovered.
+        let options = RunOptions {
+            log: Some(log),
+            client_pid: Some(42424),
+            ..RunOptions::default()
+        };
+        let signals = Arc::new(EventSignals::default());
+        let heartbeat = Arc::new(LeaseHeartbeat::default());
+        let mut session = Session::begin(
+            &mut client,
+            None,
+            StackWatch::new(dir.path().join("stack.toml")),
+            &options,
+            0,
+            signals,
+            heartbeat,
+        )
+        .await;
+        let steps = crate::step::parse_mission_str(r#"[{"do": "shield", "up": true}]"#).unwrap();
+        session.state.goals.push(
+            crate::arbiter::mission_to_active_goal("blocked-goal", 1, "sha", &steps).unwrap(),
+        );
+        let world = ArbiterWorld {
+            tick: 1,
+            now_ms: 0,
+            snap: base_snap(),
+            ws: ghost_world::safety_filter::WorldState::default(),
+            chain_state: ghost_world::safety_filter::ChainState::Open {
+                contact: ghost_world::safety_filter::SafetyContact::Cover,
+                plan: None,
+                reason: "test".into(),
+            },
+            industry: HashMap::new(),
+            fitted_leap_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
+            has_cast_gear: false,
+            craft_held_reason: None,
+            ship_is_busy: false,
+            active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
+        };
+        assert_eq!(session.current_mode(&world), "Mission");
+        // t = 0: first control_draining sets lease_draining_since, no alert yet.
+        assert!(!session.claim_lease(&world).await);
+        // t = 59s: still < 60s, no alert yet.
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!session.claim_lease(&world).await);
+        // t = 60s: emits first client_stuck in Mission mode with ship at rest -> safe_to_restart=true, client_pid=42424.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!session.claim_lease(&world).await);
+        // t = 75s: < 30s since last alert, suppressed.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(!session.claim_lease(&world).await);
+        // t = 90s: 30s since last alert, re-emits client_stuck (now with moving ship -> safe_to_restart=false).
+        let mut moving_world = world.clone();
+        moving_world.snap.speed = 12.0;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(!session.claim_lease(&moving_world).await);
+        // t = 105s: claim_lease succeeds -> clears lease_draining_since and stops emitting.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(session.claim_lease(&world).await);
+        assert!(session.lease_draining_since.is_none());
+        assert!(session.lease_draining_last_alert.is_none());
+        // t = 150s: still recovered, calling claim_lease emits no further client_stuck.
+        tokio::time::advance(Duration::from_secs(45)).await;
+        assert!(session.claim_lease(&world).await);
+        options.log.as_ref().unwrap().flush();
+
+        let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|v: &Value| v["kind"] == "decision" && v["name"] == "client_stuck")
+            .collect();
+        assert_eq!(lines.len(), 2, "expected exactly 2 client_stuck alerts (at 60s and 90s), got {lines:?}");
+        assert_eq!(lines[0]["payload"]["safe_to_restart"], true);
+        assert_eq!(lines[0]["payload"]["client_pid"], 42424);
+        assert_eq!(lines[0]["payload"]["prompts"], json!(["Set Quantity"]));
+        assert_eq!(lines[1]["payload"]["safe_to_restart"], false);
+        assert_eq!(lines[1]["payload"]["client_pid"], 42424);
     }
 }
 
@@ -465,10 +646,11 @@ struct Session<'a, G: GhostClient> {
     loaded_duel_policy: Option<Arc<DuelPolicy>>,
     /// Deduplication key for `duel_policy_mismatch` decision logs.
     duel_mismatch_key: Option<String>,
-    /// When `claim_lease` first saw `control_draining`, used to emit a one-time `client_stuck`
-    /// alert if the game client stays stuck on an unfinished mutation for over 60 s.
+    /// When `claim_lease` first saw `control_draining`, plus timestamps of the last `client_stuck`
+    /// alert (re-emitted every 30 s after 60 s) and last recovery probe (every ~15 s while stuck).
     lease_draining_since: Option<Instant>,
-    lease_draining_alerted: bool,
+    lease_draining_last_alert: Option<Instant>,
+    lease_draining_last_probe: Option<Instant>,
 
     state: ArbiterState,
     stack: StackWatch,
@@ -1036,7 +1218,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             loaded_duel_policy: None,
             duel_mismatch_key: None,
             lease_draining_since: None,
-            lease_draining_alerted: false,
+            lease_draining_last_alert: None,
+            lease_draining_last_probe: None,
             state,
             stack,
             failures: HashMap::new(),
@@ -4260,11 +4443,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.client.log_change("held", &what, json!({"goals": held}));
         // One mission alone keeps it to its end.
         let mut under_way = self.daemon.is_none() || !winners.is_empty();
-        if under_way && !self.claim_lease().await {
+        if under_way && !self.claim_lease(&tick.world).await {
             for win in &winners {
                 self.operations.block(&win.goal_id, Wait::WriterLease, json!({"requires":"writer_lease"}));
             }
             winners.clear();
+        } else if !under_way
+            && self.lease_draining_since.is_some()
+            && self
+                .lease_draining_last_probe
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+        {
+            self.lease_draining_last_probe = Some(Instant::now());
+            let _ = self.claim_lease(&tick.world).await;
         }
         self.flown |= winners.iter().any(|win| matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
 
@@ -4315,10 +4506,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Claims the lease unless it is held. While another program has it, that one acts on the ship, and the next look
     /// decides anew.
-    async fn claim_lease(&mut self) -> bool {
+    async fn claim_lease(&mut self, world: &ArbiterWorld) -> bool {
         if self.client.holds_lease() {
             self.lease_draining_since = None;
-            self.lease_draining_alerted = false;
+            self.lease_draining_last_alert = None;
+            self.lease_draining_last_probe = None;
             return true;
         }
         let refused = self.client.try_claim(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await.err();
@@ -4326,14 +4518,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.client.log_change("lease", &why, json!({"claimed": why.is_empty(), "error": why}));
         if why.is_empty() {
             self.lease_draining_since = None;
-            self.lease_draining_alerted = false;
+            self.lease_draining_last_alert = None;
+            self.lease_draining_last_probe = None;
             return true;
         }
         if why.contains("control_draining") {
-            let since = *self.lease_draining_since.get_or_insert_with(Instant::now);
-            let elapsed_s = since.elapsed().as_secs();
-            if elapsed_s >= 60 && !self.lease_draining_alerted {
-                self.lease_draining_alerted = true;
+            let now = Instant::now();
+            let since = *self.lease_draining_since.get_or_insert(now);
+            if should_emit_client_stuck(since, self.lease_draining_last_alert, now) {
+                self.lease_draining_last_alert = Some(now);
+                let elapsed_s = now.saturating_duration_since(since).as_secs();
                 let prompts: Vec<String> = self
                     .client
                     .call("list_prompts", json!({}))
@@ -4350,19 +4544,31 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             .map(str::to_owned)
                     })
                     .collect();
+                let signals_under_threat = self.signals.locked_by.load(std::sync::atomic::Ordering::Acquire)
+                    || self.signals.attacked_by.load(std::sync::atomic::Ordering::Acquire)
+                    || self.signals.incoming_combat_hit.load(std::sync::atomic::Ordering::Acquire);
+                let safe_to_restart = client_stuck_safe_to_restart(
+                    self.escape.active,
+                    &world.snap,
+                    self.cast_plotted || world.ws.cast_plotted || world.ws.leaping,
+                    signals_under_threat,
+                );
                 self.options.log_decision(
                     "client_stuck",
                     json!({
-                        "reason": "control_draining persisted > 60s: the game client is stuck on an unfinished mutation; a person has to close the open window or restart the game client",
+                        "reason": "control_draining persisted > 60s: the game client is stuck on an unfinished mutation; a person or ghub watchdog has to close the open window or restart the game client",
                         "elapsed_s": elapsed_s,
                         "error": why,
                         "prompts": prompts,
+                        "safe_to_restart": safe_to_restart,
+                        "client_pid": self.options.client_pid,
                     }),
                 );
             }
         } else {
             self.lease_draining_since = None;
-            self.lease_draining_alerted = false;
+            self.lease_draining_last_alert = None;
+            self.lease_draining_last_probe = None;
         }
         self.status.last_event = Some(format!("waiting to act: {why}"));
         self.escape.forget_orders();

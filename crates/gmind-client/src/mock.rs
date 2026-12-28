@@ -362,6 +362,13 @@ impl GhostClient for MockClient {
     }
 
     async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+        if let Some(queue) = self.queued.get_mut("try_claim")
+            && let Some(item) = queue.pop_front()
+        {
+            let reply = item.map_err(|e| anyhow!(e))?;
+            self.holds_lease = true;
+            return Ok(reply);
+        }
         self.holds_lease = true;
         Ok(json!({"ok": true}))
     }
