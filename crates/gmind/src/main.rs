@@ -628,6 +628,9 @@ enum StackCommand {
         /// they are.
         #[arg(long)]
         priority: Option<u32>,
+        /// Queue this flying mission next in line after the currently running mission instead of replacing it.
+        #[arg(long)]
+        next: bool,
         /// Optional short mission identifier (defaults to the mission's name or its file stem).
         #[arg(long)]
         id: Option<String>,
@@ -1093,6 +1096,9 @@ enum CommsCommand {
         /// Wait until the remote ship reports `mission_done` or `goal_failed` for the queued mission/step.
         #[arg(long, conflicts_with = "stop")]
         wait: bool,
+        /// Queue this flying mission next in line after the currently running mission instead of replacing it.
+        #[arg(long, conflicts_with_all = ["stop", "step"])]
+        next: bool,
         /// Timeout in seconds when `--wait` is set (default 120).
         #[arg(long = "wait-timeout-s", default_value_t = 120, requires = "wait")]
         wait_timeout_s: u64,

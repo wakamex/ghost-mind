@@ -47,6 +47,8 @@ const ANSWER: &str = "copilot_order";
 pub enum Order {
     /// To fly the mission in this text.
     Fly(String),
+    /// Queue the mission in this text next in line after the currently running mission.
+    FlyNext(String),
     /// To execute one typed step immediately without writing a mission file (allows live numeric object/module IDs
     /// while still enforcing strict consent, declared scopes, and safety limits).
     Step(String),
@@ -136,7 +138,7 @@ pub async fn order_ship_waiting(
 ) -> Result<(Answer, Option<StepResult>)> {
     let at_ms = now_unix_ms();
     match &order {
-        Order::Fly(text) => {
+        Order::Fly(text) | Order::FlyNext(text) => {
             rights_for(text)?;
         }
         Order::Step(step_input) => {
@@ -576,14 +578,18 @@ impl Cockpit {
 
     /// Returns the id of the mission that is on the stack for it, and the ids that are off the stack.
     fn carry_out(&self, pilot: &Viewer, npub: &str, given: Given) -> Result<(Option<String>, Vec<String>)> {
-        let (text, needed) = match given.order {
+        let (text, needed, queue_next) = match given.order {
             Order::Fly(text) => {
                 let needed = rights_for(&text)?;
-                (text, needed)
+                (text, needed, false)
+            }
+            Order::FlyNext(text) => {
+                let needed = rights_for(&text)?;
+                (text, needed, true)
             }
             Order::Step(step_input) => {
                 let (mission_json, needed, _strict) = prepare_step_order(&step_input, given.at_ms)?;
-                (mission_json, needed)
+                (mission_json, needed, false)
             }
             Order::Stop(id) => {
                 let gone = take_off_stack(&self.stack, |entry| id.as_ref().is_none_or(|id| *id == entry.id))?;
@@ -602,7 +608,11 @@ impl Cockpit {
             .with_context(|| format!("saving {}", path.display()))?;
         let _locked = lock_stack_file(&self.stack)?;
         let saved = SavedWork::load(&self.status)?;
-        let (id, gone) = add_to_stack(&self.stack, &saved, NewMission { path, ..NewMission::default() })?;
+        let (id, gone) = add_to_stack(
+            &self.stack,
+            &saved,
+            NewMission { path, queue_next, ..NewMission::default() },
+        )?;
         Ok((Some(id), gone))
     }
 }

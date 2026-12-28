@@ -212,12 +212,15 @@ pub struct NewMission {
     pub params: BTreeMap<String, String>,
     /// Whether it takes the place of the mission that was in the same file before.
     pub renews_file: bool,
+    /// When `true`, queues this flying mission next in line after the currently running mission
+    /// instead of replacing it.
+    pub queue_next: bool,
 }
 
 /// Puts a mission on the stack in this file, for which the caller holds [`lock_stack_file`]. `saved` is what the daemon
 /// that flies the stack has saved. Returns the id that the mission has there, and the ids that are off the stack now.
 pub fn add_to_stack(file: &Path, saved: &SavedWork, new: NewMission) -> Result<(String, Vec<String>)> {
-    let NewMission { path, id, priority, params, renews_file } = new;
+    let NewMission { path, id, priority, params, renews_file, queue_next } = new;
     let is_named = id.is_some();
     let loaded = parse_mission_doc_file(&path, &params)?;
     loaded.check_allow().with_context(|| format!("not put on the stack: {}", path.display()))?;
@@ -245,6 +248,8 @@ pub fn add_to_stack(file: &Path, saved: &SavedWork, new: NewMission) -> Result<(
         stack.missions.retain(|m| m.id != id);
         stack.missions.push(entry);
         stack.missions.sort_by_key(|m| m.priority);
+    } else if queue_next {
+        stack.queue_next(entry, progress)?;
     } else {
         stack.share(entry, progress)?;
     }
@@ -389,6 +394,32 @@ impl StackFile {
     /// the one that flies now. A round that repeats takes the place of the other round, and one that only works the
     /// machines comes after all others. What has ended goes off the list. `progress` tells how far the daemon is with
     /// an entry.
+    /// Queues `new` next in line after any active/queued missions instead of replacing the
+    /// currently flying mission.
+    pub fn queue_next(
+        &mut self,
+        mut new: StackFileEntry,
+        progress: impl Fn(&StackFileEntry) -> Result<StackProgress>,
+    ) -> Result<()> {
+        let mut kept = Vec::new();
+        self.missions.sort_by_key(|entry| entry.priority);
+        for entry in &self.missions {
+            let other = progress(entry)?;
+            if matches!(other.state, StackedState::Ended | StackedState::Failed) {
+                continue;
+            }
+            if entry.id != new.id {
+                kept.push(entry.clone());
+            }
+        }
+        let last = kept.iter().map(|entry| entry.priority).max().unwrap_or(0);
+        new.priority = last.saturating_add(1).max(1);
+        kept.push(new);
+        kept.sort_by_key(|entry| entry.priority);
+        self.missions = kept;
+        Ok(())
+    }
+
     pub fn share(
         &mut self,
         mut new: StackFileEntry,

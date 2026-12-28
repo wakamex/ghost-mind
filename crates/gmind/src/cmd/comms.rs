@@ -677,6 +677,7 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             step,
             stop,
             wait,
+            next,
             wait_timeout_s,
             config,
             roster,
@@ -696,10 +697,15 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 gmind_comms::order_step(&cfg_path, &roster_path, &name, &step_text, wait_dur).await?
             } else {
                 let order = match mission {
-                    Some(path) => gmind_comms::Order::Fly(
-                        std::fs::read_to_string(&path)
-                            .with_context(|| format!("reading mission file {}", path.display()))?,
-                    ),
+                    Some(path) => {
+                        let text = std::fs::read_to_string(&path)
+                            .with_context(|| format!("reading mission file {}", path.display()))?;
+                        if next {
+                            gmind_comms::Order::FlyNext(text)
+                        } else {
+                            gmind_comms::Order::Fly(text)
+                        }
+                    }
                     None => gmind_comms::Order::Stop(stop.flatten()),
                 };
                 gmind_comms::order_ship_waiting(&cfg_path, &roster_path, &name, order, wait_dur).await?

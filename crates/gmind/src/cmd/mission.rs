@@ -685,7 +685,7 @@ pub(crate) fn cmd_stack(action: StackCommand) -> Result<()> {
         }
         StackCommand::Apply(_) => bail!("`gmind stack apply` is now `gmind run`, which flies a saved plan too"),
         StackCommand::Run(_) => bail!("`gmind stack run` is now `gmind run`, which takes a stack.toml too"),
-        StackCommand::Add { file, priority, id, params, steps, status, json: as_json, mission } => {
+        StackCommand::Add { file, priority, next, id, params, steps, status, json: as_json, mission } => {
             if priority == Some(0) {
                 bail!("priority 0 is reserved for safety; use 1 or higher");
             }
@@ -701,7 +701,7 @@ pub(crate) fn cmd_stack(action: StackCommand) -> Result<()> {
             let params = parse_cli_params(&params)?;
             let saved = SavedWork::load(&daemon_status_file(status)?)?;
             // Steps by hand take the place of the last ones, which were in the same file.
-            let new = NewMission { path, id, priority, params, renews_file: !steps.is_empty() };
+            let new = NewMission { path, id, priority, params, renews_file: !steps.is_empty(), queue_next: next };
             let (id, gone) = add_to_stack(&file, &saved, new)?;
             let stack = load_stack_file(&file)?;
             if as_json {

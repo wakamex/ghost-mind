@@ -3942,6 +3942,7 @@ kite_drill pilot=$pilot max_shots=6
             priority: Some(1),
             params: overrides,
             renews_file: false,
+            queue_next: false,
         };
         crate::stack::add_to_stack(&stack_path, &crate::stack::SavedWork::default(), new).unwrap();
         let stacked = crate::stack::load_stacked_missions_from_file(&stack_path).unwrap();
