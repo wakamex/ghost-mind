@@ -922,9 +922,22 @@ pub async fn execute_harvest(
         None
     };
 
+    let effective_yields: BTreeMap<String, f64> = if !params.yields.is_empty() {
+        params.yields.clone()
+    } else {
+        ghost_world::chemistry::regoliths_for_asteroid(params.kind)
+            .into_iter()
+            .map(|name| (name, 1.0))
+            .collect()
+    };
+
     let started = Instant::now();
     let mut haul: Haul = ctx.options.progress.get();
-    let now = client.call("list_cargo", json!({})).await.map(|c| cargo_yield_worth(&c, params.yields)).unwrap_or(0.0);
+    let now = client
+        .call("list_cargo", json!({}))
+        .await
+        .map(|c| cargo_yield_worth(&c, &effective_yields))
+        .unwrap_or(0.0);
     // Some of what was in the hold then can have been used since.
     let before = haul.before.map_or(now, |before| before.min(now));
     haul.before = Some(before);
@@ -936,6 +949,7 @@ pub async fn execute_harvest(
     let mut left_out: Vec<String> = Vec::new();
     let rocks_seen = &ctx.options.rocks_seen;
     let mut last_cut_why: Option<String> = None;
+    let mut dropped_other_ore: Vec<String> = Vec::new();
     let mut last_ball_id = String::new();
     let cut_duration = params.cut_s.unwrap_or(DEFAULT_CUT_S).max(1);
     let search_range_m = params
@@ -1173,7 +1187,13 @@ pub async fn execute_harvest(
 
         let is_piece = |object: &Value| {
             parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
-                && object["type_name"].as_str().is_some_and(|name| params.yields.contains_key(name))
+                && object["type_name"].as_str().is_some_and(|name| {
+                    if !effective_yields.is_empty() {
+                        effective_yields.contains_key(name)
+                    } else {
+                        ghost_world::chemistry::is_known_regolith(name)
+                    }
+                })
         };
         let picked = pick_up(client, is_piece, &mut missed, ctx).await?;
         haul.pieces_taken += picked.pieces;
@@ -1237,13 +1257,49 @@ pub async fn execute_harvest(
                 }),
             );
         }
-        let now_worth = after_cut.as_ref().map(|cargo| cargo_yield_worth(cargo, params.yields)).unwrap_or(before);
+        let now_worth = if !effective_yields.is_empty() {
+            after_cut
+                .as_ref()
+                .map(|cargo| cargo_yield_worth(cargo, &effective_yields))
+                .unwrap_or(before)
+        } else {
+            before + picked.pieces as f64
+        };
         gained = (now_worth - before).max(0.0);
         if is_debris(&target_obj) || picked.pieces == 0 {
-            haul.spent.insert(ball_id);
+            haul.spent.insert(ball_id.clone());
         }
         if picked.pieces == 0 {
-            last_cut_why = Some(if cut.used_up {
+            let mut other_dropped: Vec<String> = Vec::new();
+            if !effective_yields.is_empty()
+                && let Ok(nearby) = client.call("list_nearby", json!({})).await
+                && let Some(objs) = nearby["objects"].as_array()
+            {
+                for obj in objs {
+                    if parse_id_string(&obj["ball_id"]).as_deref() == Some(ball_id.as_str()) {
+                        continue;
+                    }
+                    if let Some(name) = obj["type_name"].as_str()
+                        && !effective_yields.contains_key(name)
+                        && ghost_world::chemistry::is_known_regolith(name)
+                        && !other_dropped.iter().any(|existing| existing == name)
+                    {
+                        other_dropped.push(name.to_owned());
+                    }
+                }
+            }
+            for name in &other_dropped {
+                if !dropped_other_ore.iter().any(|existing| existing == name) {
+                    dropped_other_ore.push(name.clone());
+                }
+            }
+            last_cut_why = Some(if !other_dropped.is_empty() {
+                format!(
+                    "dropped other ore: {} (not in yields {})",
+                    other_dropped.join(", "),
+                    effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
+                )
+            } else if cut.used_up {
                 "rock depleted".to_owned()
             } else if !missed.is_empty() {
                 format!("missed {} piece(s)", missed.len())
@@ -1253,7 +1309,7 @@ pub async fn execute_harvest(
                 format!(
                     "no matching regolith dropped in {:.1}s cut (rock may not yield {})",
                     cut.seconds,
-                    params.yields.keys().cloned().collect::<Vec<_>>().join("/")
+                    effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
                 )
             });
         }
@@ -1301,7 +1357,7 @@ pub async fn execute_harvest(
             last_scan_summary.signatures_seen,
         );
     }
-    if params.stock > 0.0 && !params.yields.is_empty() && gained <= 0.0 {
+    if params.stock > 0.0 && gained <= 0.0 {
         let why_note = last_cut_why
             .as_deref()
             .map_or_else(String::new, |w| format!(": {w}"));
@@ -1321,6 +1377,7 @@ pub async fn execute_harvest(
         "gained_stock": gained,
         "target_stock": params.stock,
         "hold_full": hold_full,
+        "dropped_other_ore": dropped_other_ore,
     }))
 }
 
@@ -2416,5 +2473,102 @@ mod tests {
 
         drop(sink);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn harvest_infers_yields_from_rock_kind_and_reports_other_dropped_ore() {
+        // 1. Empty yields on Ingot automatically infers Bloom from chemistry.json and picks it up.
+        let mut client = gmind_client::MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+        );
+        client.set_default("list_charges", json!({"loaded": {"type_name": "M-Lens"}, "available": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default("start_mining", json!({"ok": true}));
+        client.set_default("stop_mining", json!({"ok": true}));
+        client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0]}));
+        client.set_default("stop", json!({"ok": true}));
+        client.set_default("take", json!({"ok": true}));
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "100", "type_name": "Ingot", "group_name": "Asteroid", "distance": 1_200.0}]}),
+        );
+        client.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "101", "type_name": "Bloom", "group_name": "Ore", "distance": 100.0}]}),
+        );
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.push_reply("list_cargo", json!({"items": []}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Bloom", "quantity": 1.0, "volume_m3": 10.0, "unit": "units"}]}),
+        );
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let empty_yields = BTreeMap::new();
+        let out = execute_harvest(
+            &mut client,
+            &HarvestParams {
+                target: None,
+                kind: "Ingot",
+                stock: 1.0,
+                yields: &empty_yields,
+                max_cuts: Some(1),
+                cut_s: Some(1),
+                max_rock_s: Some(10),
+                search_range_m: None,
+                require_clear_exit: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("empty yields on Ingot should infer Bloom and succeed");
+        assert!(out["gained_stock"].as_f64().unwrap_or(0.0) >= 1.0, "{out}");
+
+        // 2. When Bloom drops while yields only asks for Basalt, the error names Bloom.
+        let mut client2 = gmind_client::MockClient::new();
+        seed_clean(&mut client2);
+        client2.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+        );
+        client2.set_default("list_charges", json!({"loaded": {"type_name": "M-Lens"}, "available": []}));
+        client2.set_default("list_overview", json!({"objects": []}));
+        client2.set_default("start_mining", json!({"ok": true}));
+        client2.set_default("stop_mining", json!({"ok": true}));
+        client2.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "100", "type_name": "Ingot", "group_name": "Asteroid", "distance": 1_200.0}]}),
+        );
+        client2.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "101", "type_name": "Bloom", "group_name": "Ore", "distance": 900.0}]}),
+        );
+        client2.set_default("list_cargo", json!({"items": []}));
+        let opts2 = fast_opts();
+        let mut ctx2 = ExecContext::new(0.0, &opts2);
+        let wrong_yields = BTreeMap::from([("Basalt".to_owned(), 1.0)]);
+        let err = execute_harvest(
+            &mut client2,
+            &HarvestParams {
+                target: None,
+                kind: "Ingot",
+                stock: 1.0,
+                yields: &wrong_yields,
+                max_cuts: Some(1),
+                cut_s: Some(1),
+                max_rock_s: Some(10),
+                search_range_m: None,
+                require_clear_exit: None,
+            },
+            &mut ctx2,
+        )
+        .await
+        .expect_err("wrong yields must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("dropped other ore: Bloom"), "{msg}");
     }
 }

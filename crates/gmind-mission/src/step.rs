@@ -647,6 +647,7 @@ pub enum Step {
         target: Option<Target>,
         #[schemars(extend("exclusiveMinimum" = 0))]
         stock: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         yields: BTreeMap<String, f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_cuts: Option<usize>,

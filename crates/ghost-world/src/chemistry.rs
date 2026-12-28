@@ -93,6 +93,38 @@ pub fn chemistry_data() -> &'static ChemistryData {
     })
 }
 
+/// Returns the known regolith/ore names that a given asteroid kind (e.g. `"Ingot"`, `"Bone"`,
+/// `"Debris"`) yields according to `chemistry.json`. Empty if the kind is not in the table.
+pub fn regoliths_for_asteroid(kind: &str) -> Vec<String> {
+    let needle = kind.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if needle.contains("debris") {
+        return vec!["Salvageable Debris".to_owned()];
+    }
+    let mut out = Vec::new();
+    for reg in &chemistry_data().regoliths {
+        let matches = reg.asteroids.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            al == needle || needle.contains(&al)
+        });
+        if matches && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&reg.name)) {
+            out.push(reg.name.clone());
+        }
+    }
+    out
+}
+
+/// Returns true if `name` is a known mineable regolith in `chemistry.json` or `Salvageable Debris`.
+pub fn is_known_regolith(name: &str) -> bool {
+    let needle = name.trim();
+    if needle.eq_ignore_ascii_case("Salvageable Debris") {
+        return true;
+    }
+    chemistry_data().regoliths.iter().any(|r| r.name.eq_ignore_ascii_case(needle))
+}
+
 /// One input slot parsed from a live `list_recipes` response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveRecipeInput {

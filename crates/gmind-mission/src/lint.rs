@@ -727,19 +727,31 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
             }
             Step::Harvest {
+                kind,
                 target,
                 stock,
                 yields,
                 ..
             } => {
                 check_positive(*stock, idx, "stock", &mut diagnostics);
-                if yields.is_empty() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "harvest_empty_yields".into(),
-                        message: "harvest step requires a non-empty yields map".into(),
-                    });
+                if !yields.is_empty() {
+                    let known = ghost_world::chemistry::regoliths_for_asteroid(kind);
+                    if !known.is_empty()
+                        && !yields
+                            .keys()
+                            .any(|y| known.iter().any(|k| k.eq_ignore_ascii_case(y)))
+                    {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "harvest_yields_mismatch".into(),
+                            message: format!(
+                                "harvest kind \"{kind}\" is known to yield {}, none of which is in yields ({})",
+                                known.join(", "),
+                                yields.keys().cloned().collect::<Vec<_>>().join(", ")
+                            ),
+                        });
+                    }
                 }
                 if target.as_ref().is_some_and(|t| t.is_hardcoded_id()) {
                     diagnostics.push(Diagnostic {
@@ -1688,5 +1700,34 @@ mod tests {
                 report.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn lint_harvest_yields_allows_empty_and_catches_wrong_ore_for_rock_kind() {
+        // Empty yields is valid (inferred from rock kind / chemistry.json at runtime).
+        let empty = lint_str(
+            r#"[{"do": "harvest", "kind": "Ingot", "stock": 1}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(empty.error_count(), 0, "{:?}", empty.diagnostics);
+
+        // Correct yields for Ingot (Bloom) passes.
+        let right = lint_str(
+            r#"[{"do": "harvest", "kind": "Ingot", "stock": 1, "yields": {"Bloom": 1}}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(right.error_count(), 0, "{:?}", right.diagnostics);
+
+        // Wrong yields for Ingot (Inkstone is not yielded by Ingot) fails before launch and names Bloom.
+        let wrong = lint_str(
+            r#"[{"do": "harvest", "kind": "Ingot", "stock": 1, "yields": {"Inkstone": 1}}]"#,
+            LintOptions { strict: true },
+        );
+        let diag = wrong
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "harvest_yields_mismatch")
+            .expect("expected harvest_yields_mismatch diagnostic");
+        assert!(diag.message.contains("Bloom"), "{}", diag.message);
     }
 }

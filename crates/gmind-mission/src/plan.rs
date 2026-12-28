@@ -570,8 +570,23 @@ async fn resolve_step(
             kind,
             target,
             stock,
+            yields,
             ..
         } => {
+            if !yields.is_empty() {
+                let known = ghost_world::chemistry::regoliths_for_asteroid(kind);
+                if !known.is_empty()
+                    && !yields
+                        .keys()
+                        .any(|y| known.iter().any(|k| k.eq_ignore_ascii_case(y)))
+                {
+                    anyhow::bail!(
+                        "harvest kind \"{kind}\" is known to yield {}, none of which is in yields ({})",
+                        known.join(", "),
+                        yields.keys().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
+            }
             let miner = resolve_mining_module(client).await?;
             let rock = match target {
                 Some(t) => resolve_target(client, t).await?,
