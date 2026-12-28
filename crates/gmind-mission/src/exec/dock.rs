@@ -437,9 +437,36 @@ pub async fn make_loot_room(
     Ok(thrown.is_ok())
 }
 
+fn max_free_hold_m3(cargo: &Value) -> Option<f64> {
+    cargo["containers"]
+        .as_array()?
+        .iter()
+        .filter(|hold| hold["dedicated"] != true)
+        .filter_map(|hold| hold["free"].as_f64())
+        .reduce(f64::max)
+}
+
+fn container_total_m3(container: &Value) -> Option<f64> {
+    let items = container["items"].as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut saw_vol = false;
+    for item in items {
+        if let Some(v) = item["volume"].as_f64().or_else(|| item["volume_m3"].as_f64()) {
+            sum += v.max(0.0);
+            saw_vol = true;
+        }
+    }
+    saw_vol.then_some(sum)
+}
+
 /// Loots `target`, for which `min_room_m3` have to be free. Ends any post-gate-jump cloak first
-/// (and retries once if the server refuses due to cloaking). When the loot does not fit, it makes
-/// more room and tries once again. Returns the game's answer.
+/// (and retries once if the server refuses due to cloaking). Before calling `loot`, checks
+/// whether the container fits in free cargo space so the game never opens a quantity prompt; when
+/// a stack does not fit whole even after `make_loot_room`, takes only what fits via
+/// `take_from_container` (or skips and logs `loot_skipped_oversize` if nothing fits).
 pub async fn loot_with_room(
     client: &mut impl GhostClient,
     target: &str,
@@ -448,6 +475,76 @@ pub async fn loot_with_room(
 ) -> Result<Result<Value>> {
     ensure_uncloaked(client, ctx, "looting").await?;
     make_loot_room(client, min_room_m3, SPARE_ROOM * min_room_m3, false, ctx).await?;
+
+    // Guard against opening the game's quantity prompt when a container stack does not fit whole.
+    if let Ok(container) = client
+        .call("list_container", json!({"ball_id": ball_id_json_value(target)}))
+        .await
+        && let Some(need_m3) = container_total_m3(&container)
+        && let Ok(cargo) = client.call("list_cargo", json!({})).await
+        && let Some(mut free_m3) = max_free_hold_m3(&cargo)
+        && need_m3 > free_m3
+    {
+        if make_loot_room(client, need_m3, SPARE_ROOM * need_m3, false, ctx).await?
+            && let Ok(cargo2) = client.call("list_cargo", json!({})).await
+            && let Some(f2) = max_free_hold_m3(&cargo2)
+        {
+            free_m3 = f2;
+        }
+        if need_m3 > free_m3 {
+            let mut taken: Vec<Value> = Vec::new();
+            for item in container["items"].as_array().into_iter().flatten() {
+                let Some(item_id) = item["item_id"].as_u64() else {
+                    continue;
+                };
+                let qty = item["quantity"].as_f64().unwrap_or(0.0);
+                let vol = item["volume"]
+                    .as_f64()
+                    .or_else(|| item["volume_m3"].as_f64())
+                    .unwrap_or(0.0);
+                if qty <= 0.0 || vol <= 0.0 || free_m3 <= 0.0 {
+                    continue;
+                }
+                let take_qty = if vol <= free_m3 {
+                    qty
+                } else {
+                    let unit_vol = vol / qty;
+                    let fit = (free_m3 / unit_vol).floor();
+                    if fit < 1.0 {
+                        continue;
+                    }
+                    fit.min(qty)
+                };
+                let args = json!({
+                    "ball_id": ball_id_json_value(target),
+                    "item_id": item_id,
+                    "quantity": take_qty,
+                });
+                if let Ok(Ok(_)) = ctx.order(client, "take_from_container", args, "looting").await {
+                    let used = vol * (take_qty / qty);
+                    free_m3 = (free_m3 - used).max(0.0);
+                    taken.push(json!({"item_id": item_id, "quantity": take_qty}));
+                }
+            }
+            if taken.is_empty() {
+                ctx.options.log_decision(
+                    "loot_skipped_oversize",
+                    json!({
+                        "ball_id": target,
+                        "container_m3": need_m3,
+                        "free_m3": free_m3,
+                    }),
+                );
+            }
+            return Ok(Ok(json!({
+                "ball_id": target,
+                "partial": true,
+                "taken": taken,
+                "free_m3": free_m3,
+            })));
+        }
+    }
+
     let loot = json!({"ball_id": target});
     let loot_started = Instant::now();
     let mut looted = ctx.order(client, "loot", loot.clone(), "looting").await?;
@@ -2051,5 +2148,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("cloaking"), "expected cloak refusal error, got: {err:#}");
+    }
+
+    #[tokio::test]
+    async fn loot_with_room_never_calls_loot_when_stack_exceeds_free_space() {
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 712.0, "free": 26.0, "dedicated": false}],
+                "items": []
+            }),
+        );
+        client.set_default(
+            "list_container",
+            json!({
+                "items": [{"item_id": 501, "type_name": "Silica", "quantity": 100.0, "volume": 100.0}]
+            }),
+        );
+        client.set_default("take_from_container", json!({"ok": true}));
+
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = loot_with_room(&mut client, "9001", 10.0, &mut ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["partial"], true);
+        assert_eq!(res["taken"][0]["quantity"], 26.0);
+        assert!(
+            !client.history().iter().any(|c| c.command == "loot"),
+            "must never call loot when container exceeds free cargo space"
+        );
+        let takes: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "take_from_container")
+            .collect();
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].arguments["quantity"], 26.0);
     }
 }
