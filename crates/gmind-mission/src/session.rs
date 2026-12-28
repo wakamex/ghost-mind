@@ -1461,12 +1461,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let parked_ok = active_step_parked_ok(&self.state.goals, snap.solar_system_id);
         limits.parked_ok_limit = parked_ok;
-        // Tick-1 defensive duel promotion: when a calm ship with defend/fight policy is attacked while a
-        // 10%-50% newcomer (or 10%-50% attacker) is in view, evaluate company under PROBABLE_LOSS before
+        // Tick-1 defensive duel promotion: when a calm ship with defend/fight policy is attacked by an
+        // opponent we would fight (not itself stronger than peacetime leave_on_sight_above) while a
+        // 10%-50% non-attacking newcomer is in view, evaluate company under PROBABLE_LOSS before
         // ContactTracker and EscapeMode run so it stays in a winning fight without a 1-tick retreat lag.
+        let attacker_is_stronger = snap.stronger.iter().any(|s| {
+            snap.aggressors.iter().any(|a| !a.npc && a.ball_id == s.ball_id)
+                || self.lens_tracker.was_hit_by(&s.name)
+        });
         if !limits.in_fight
             && !is_left
             && !self.escape.active
+            && !attacker_is_stronger
             && self.active_when_attacked(snap.solar_system_id) != WhenAttacked::Leave
             && (snap.aggressors.iter().any(|a| !a.npc)
                 || ws.threats.under_active_fire

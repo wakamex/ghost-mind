@@ -1364,9 +1364,14 @@ async fn execute_kite_drill_inner(
         if let Some(map) = so_far.as_object_mut() {
             map.remove("spars_with");
         }
+        let ship_changed = drill.pilot_ended.as_deref().is_some_and(|s| s.contains("changed ship"))
+            || match &ended {
+                Ok(why) => why.contains("changed ship"),
+                Err(e) => format!("{e:#}").contains("changed ship"),
+            };
         if so_far.get("breaks_off_from").is_none()
             && drill.held_for_shield.is_none()
-            && drill.shots > 0
+            && (drill.shots > 0 || ship_changed)
             && !params.unarmed
             && ctx.limits.max_death_chance < 1.0
             && ctx.options.when_attacked() == crate::duel::WhenAttacked::Leave
