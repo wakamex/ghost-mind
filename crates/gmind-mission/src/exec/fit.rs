@@ -22,7 +22,7 @@ const FIT_CONFIRM_POLLS: usize = 8;
 
 fn is_fit_busy(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
-    msg.contains("busy") || msg.contains("change is already waiting") || msg.contains("already waiting")
+    msg.contains("change is already waiting") || msg.contains("already waiting")
 }
 
 async fn wait_for_module_change(
