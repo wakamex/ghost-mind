@@ -250,6 +250,15 @@ To let it know what others have seen, or fields you know from elsewhere, write t
 
 `places` are the points where wrecks have been, `wrecks` says how many have been seen there in all, and `exchanges` after how many times that the game put them out. `emptied_ms`, which you may leave out, is the time (Unix, in milliseconds) when a ship last emptied the field or set out for it. The round reads the file each time it chooses and never writes it. What your own ship has seen counts for more with every round.
 
+### Can hand-overs (can_put and can_take)
+
+Two steps handle jetcan transfers between ships in one mission without scripts or fixed sleeps:
+
+- `can_put`: merges split stacks of the requested items (`stack_all`, watching stack count until stable), checks that no non-friend ship is in view, and jettisons the requested items in one order, recording the new container's `ball_id` for the rest of the mission. Set `require_friend: false` when handing off to an unpiloted depot ship of your own.
+- `can_take`: loots a jettison can and waits for its goods to arrive in cargo. When `ball_id` is omitted, it takes the can put out by the preceding `can_put` in the same mission. If the can exceeds free cargo space, it reuses `loot_with_room` (`make_loot_room` + `take_from_container`) so the game's quantity dialog never opens.
+
+A complete one-pilot hand-over to an unpiloted depot ship is four steps: `board_ship` (if needed), `can_put`, `board_ship` (depot), `can_take` (no `ball_id`).
+
 ### Mission-level repeat
 
 A `format: 1` JSON mission can set a top-level `repeat` object to loop all of its steps (for example a mining haul that flies out, cuts, returns home, hands ore over to a depot ship, and goes again) without needing a new mission between legs:

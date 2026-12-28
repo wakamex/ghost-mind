@@ -288,19 +288,20 @@ impl fmt::Display for CanAmount {
     }
 }
 
-fn deserialize_ball_id<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+fn deserialize_optional_ball_id<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum RawBallId {
+    enum RawOptBallId {
         Str(String),
         Num(u64),
     }
-    match RawBallId::deserialize(deserializer)? {
-        RawBallId::Str(s) => Ok(s),
-        RawBallId::Num(n) => Ok(n.to_string()),
+    match Option::<RawOptBallId>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(RawOptBallId::Str(s)) => Ok(Some(s)),
+        Some(RawOptBallId::Num(n)) => Ok(Some(n.to_string())),
     }
 }
 
@@ -618,8 +619,8 @@ pub enum Step {
     /// Loot all goods from a jettisoned Cargo Container identified by `ball_id` and wait for them
     /// to appear in cargo. Logs decision `can_take` with what came aboard.
     CanTake {
-        #[serde(deserialize_with = "deserialize_ball_id")]
-        ball_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_ball_id")]
+        ball_id: Option<String>,
     },
     /// Dynamically acquire a named item from the hold and reachable rocks/crafts (starter-ship bootstrap).
     Acquire {
@@ -1417,12 +1418,14 @@ impl Step {
                 Ok(())
             }
             Step::CanTake { ball_id } => {
-                let parsed: u64 = ball_id
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("can_take ball_id \"{ball_id}\" must be a positive integer"))?;
-                if parsed == 0 {
-                    bail!("can_take ball_id must be positive");
+                if let Some(ball_id) = ball_id {
+                    let parsed: u64 = ball_id
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("can_take ball_id \"{ball_id}\" must be a positive integer"))?;
+                    if parsed == 0 {
+                        bail!("can_take ball_id must be positive");
+                    }
                 }
                 Ok(())
             }

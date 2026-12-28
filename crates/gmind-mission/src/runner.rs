@@ -83,6 +83,9 @@ pub struct RunOptions {
     /// Safety thresholds checked before and during execution, as `overlay` has [tightened](LocalOverlay::tighten_limits)
     /// them.
     pub limits: SafetyLimits,
+    /// Last jettison can `ball_id` put out by `Step::CanPut` in this mission, used by `Step::CanTake`
+    /// when `ball_id` is omitted.
+    pub last_can_ball_id: Arc<std::sync::Mutex<Option<String>>>,
     /// Poll interval while waiting for guided flight or wait steps.
     pub poll_interval: Duration,
     /// Maximum poll iterations for one guided flight leg before timing out.
@@ -172,6 +175,7 @@ impl Default for RunOptions {
             auto_resume: true,
             overlay: Arc::default(),
             limits: SafetyLimits::default(),
+            last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
             log: None,
@@ -707,7 +711,7 @@ async fn execute_step_inner(
         Step::CanTake { ball_id } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;
-            on_heap(|| execute_can_take(client, ball_id, &mut ctx)).await?
+            on_heap(|| execute_can_take(client, ball_id.as_deref(), &mut ctx)).await?
         }
         Step::Travel {
             target: None,
@@ -1459,7 +1463,8 @@ pub(crate) mod tests {
             &steps,
             &RunOptions {
                 dry_run: false,
-                poll_interval: Duration::from_millis(500),
+                last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
+            poll_interval: Duration::from_millis(500),
                 ..RunOptions::default()
             },
         )

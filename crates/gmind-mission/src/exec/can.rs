@@ -191,7 +191,24 @@ pub(crate) async fn execute_can_put(
         "nothing jettisoned: no friendly ship within {CAN_REACH_M:.0} m to take the can"
     );
 
-    let hold = parse_stacks(&client.call("list_cargo", json!({})).await?)?;
+    let mut hold = parse_stacks(&client.call("list_cargo", json!({})).await?)?;
+    let has_split_requested = items.keys().any(|want| {
+        hold.iter().filter(|s| s.type_name == *want).count() > 1
+    });
+    if has_split_requested && client.call("stack_all", json!({})).await.is_ok() {
+        let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
+        let mut prev_count = hold.len();
+        for _ in 0..6 {
+            ctx.watch(client, &[], look, "waiting for stack_all to settle").await?;
+            let next = parse_stacks(&client.call("list_cargo", json!({})).await?)?;
+            let next_count = next.len();
+            hold = next;
+            if next_count == prev_count {
+                break;
+            }
+            prev_count = next_count;
+        }
+    }
     let mut by_type: BTreeMap<String, Vec<CargoStack>> = BTreeMap::new();
     for stack in hold {
         by_type.entry(stack.type_name.clone()).or_default().push(stack);
@@ -250,6 +267,9 @@ pub(crate) async fn execute_can_put(
             .filter(|(id, _)| !before.contains(id))
             .min_by(|a, b| a.1.total_cmp(&b.1))
         {
+            if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
+                *guard = Some(ball_id.clone());
+            }
             let detail = json!({"ball_id": ball_id, "items": placed});
             ctx.options.log_decision("can_put", detail.clone());
             return Ok(detail);
@@ -261,14 +281,24 @@ pub(crate) async fn execute_can_put(
     bail!("jettisoned goods, but no new Cargo Container appeared in list_nearby after {CAN_LOOKS} looks")
 }
 
-/// Executes `Step::CanTake`: loots a named container and waits for all its items to arrive in cargo.
+/// Executes `Step::CanTake`: loots a named container (or the last can put out by `can_put` in
+/// this mission when `ball_id` is omitted) and waits for all its items to arrive in cargo.
 pub(crate) async fn execute_can_take(
     client: &mut impl GhostClient,
-    ball_id: &str,
+    ball_id: Option<&str>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let can_id: u64 = ball_id
-        .trim()
+    let resolved_id: String = match ball_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => id.to_owned(),
+        None => ctx
+            .options
+            .last_can_ball_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .context("can_take without ball_id requires a preceding can_put in this mission")?,
+    };
+    let can_id: u64 = resolved_id
         .parse()
         .context("can_take ball_id must be a positive integer")?;
     ensure!(can_id > 0, "can_take ball_id must be positive");
@@ -658,7 +688,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let res = execute_can_take(&mut game, "777001", &mut ctx).await.unwrap();
+        let res = execute_can_take(&mut game, Some("777001"), &mut ctx).await.unwrap();
         drop(ctx);
         if let Some(sink) = opts.log.as_ref() {
             sink.flush();
@@ -678,7 +708,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts2);
-        let err = execute_can_take(&mut game, "777001", &mut ctx).await.unwrap_err().to_string();
+        let err = execute_can_take(&mut game, Some("777001"), &mut ctx).await.unwrap_err().to_string();
         assert!(err.contains("hold is full"), "{err}");
     }
 }

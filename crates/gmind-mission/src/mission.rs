@@ -1199,7 +1199,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 .strip_prefix("ball_id=")
                 .unwrap_or(tokens[1].as_str())
                 .to_owned();
-            let step = Step::CanTake { ball_id };
+            let step = Step::CanTake { ball_id: Some(ball_id) };
             step.validate_can()?;
             Ok(step)
         }
@@ -2294,7 +2294,8 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
-        Step::CanTake { ball_id } => Ok(format!("can_take {ball_id}")),
+        Step::CanTake { ball_id: Some(ball_id) } => Ok(format!("can_take {ball_id}")),
+        Step::CanTake { ball_id: None } => Ok("can_take".into()),
         Step::Cast {
             gate_to,
             point,
@@ -3219,7 +3220,12 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 format!("Put {list} into a jettison can at rest beside a friendly ship")
             }
         }
-        Step::CanTake { ball_id } => format!("Loot jettison can {ball_id} and wait for goods to arrive in cargo"),
+        Step::CanTake { ball_id: Some(ball_id) } => {
+            format!("Loot jettison can {ball_id} and wait for goods to arrive in cargo")
+        }
+        Step::CanTake { ball_id: None } => {
+            "Loot the jettison can put out by this mission and wait for goods to arrive in cargo".into()
+        }
         Step::WreckRound { drop, clear, avoid_zones, .. }
             if !drop.is_empty() || clear.is_some() || !avoid_zones.is_empty() =>
         {
@@ -4076,7 +4082,7 @@ can_take 9000000000000000001
             r#"{"format":1,"allow":{"scopes":["observe","cargo"],"actions":["can_take"]},"steps":[{"do":"can_take","ball_id":777001}]}"#,
         )
         .unwrap();
-        assert_eq!(numeric.steps[0].step, Step::CanTake { ball_id: "777001".into() });
+        assert_eq!(numeric.steps[0].step, Step::CanTake { ball_id: Some("777001".into()) });
 
         // explain_mission must not claim "hands over nothing" when can_put is present.
         let explained = explain_mission(&m, &LocalOverlay::default()).unwrap();
