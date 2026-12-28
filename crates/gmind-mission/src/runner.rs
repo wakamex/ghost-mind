@@ -596,7 +596,7 @@ async fn execute_step_inner(
             let nearby = client
                 .call("list_nearby", json!({"distance": r, "skip_category_ids": [2]}))
                 .await?;
-            let targets: Vec<String> = nearby["objects"]
+            let mut targets: Vec<String> = nearby["objects"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -612,6 +612,31 @@ async fn execute_step_inner(
                         .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
                 })
                 .collect();
+            if (targets.is_empty() || nearby["truncated"] == true)
+                && let Ok(ov) = client
+                    .call("list_overview", json!({"query": object_type, "limit": 200}))
+                    .await
+            {
+                for o in [&ov["objects"], &ov["entries"]]
+                    .into_iter()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                {
+                    let within = o["distance"].as_f64().is_none_or(|d| d <= r);
+                    if within
+                        && o["type_name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(object_type))
+                        && let Some(id) = o["ball_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| o["ball_id"].as_u64().map(|n| n.to_string()))
+                        && !targets.contains(&id)
+                    {
+                        targets.push(id);
+                    }
+                }
+            }
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;
             let mut left = None;

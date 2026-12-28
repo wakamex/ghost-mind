@@ -118,6 +118,17 @@ async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> 
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
     let mut names = Vec::new();
     for hull in around.samples.iter().filter_map(|sample| sample["objects"].get(0)) {
+        // Ignore nearby large objects (e.g. Salvageable Wreckage in open space) whose bounding
+        // sphere does not enclose the ship (`gap > 0`).
+        let hull_id = ball_id(hull);
+        let outside = hull_id.as_deref().is_some_and(|id| {
+            around.objects.iter().any(|o| {
+                ball_id(o).as_deref() == Some(id) && o["gap"].as_f64().is_some_and(|g| g > 0.0)
+            })
+        });
+        if outside {
+            continue;
+        }
         let name = hull["type_name"].as_str().unwrap_or_default();
         names.push(name);
         let Some(plan) = ctx.options.overlay.creches.get(name).cloned().or_else(|| known_way(name)) else { continue };
@@ -126,6 +137,9 @@ async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> 
             Some(ways) => Ok(ways),
             None => unknown_ways(client, format!("the hull of {name} is not the one that the known way is for")).await,
         };
+    }
+    if names.is_empty() {
+        return Ok(Ways::default());
     }
     let why = format!("no way through {} is known", names.join(", "));
     unknown_ways(client, why).await
@@ -193,7 +207,8 @@ impl<'a> Way<'a> {
 
     /// Flies to the next point, and returns false when there is none. A ship that starts in the middle goes
     /// to the end of the leg that it is on. When it is on none, it tries one point after the other, the
-    /// nearest first, because a deck can stand in between.
+    /// nearest first, because a deck can stand in between. When a detour hook is configured, it plans
+    /// through `fly_by` first instead of flying straight with `fly_on` into walls or pipes.
     async fn go_on(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
         let tries = match self.next {
             Some(next) => (next..self.points.len()).take(1).collect(),
@@ -203,10 +218,12 @@ impl<'a> Way<'a> {
             return Ok(false);
         };
         let mut reached = None;
-        for point in tries.into_iter().filter(|_| self.is_flown) {
-            if fly_on(client, self.points[point], ctx).await? {
-                reached = Some(point);
-                break;
+        if ctx.options.detour_hook.is_none() {
+            for point in tries.into_iter().filter(|_| self.is_flown) {
+                if fly_on(client, self.points[point], ctx).await? {
+                    reached = Some(point);
+                    break;
+                }
             }
         }
         if reached.is_none() {
@@ -567,13 +584,35 @@ fn ball_id(object: &Value) -> Option<String> {
     object["ball_id"].as_str().map(str::to_owned)
 }
 
-/// The objects of a type around the ship, nearest first.
+/// The objects of a type around the ship, nearest first. Falls back to `list_overview` filtered
+/// by `query` when `list_nearby` is truncated at its 100-object cap (e.g. crowded creche decor) or
+/// returns no matches.
 async fn nearby(client: &mut impl GhostClient, type_name: &str, reach_m: f64) -> Result<Vec<Value>> {
     // The pipes and decks of a creche would fill the list.
     let around = json!({"distance": reach_m, "skip_category_ids": [2]});
     let listed = client.call("list_nearby", around).await?;
     let objects = listed["objects"].as_array().into_iter().flatten();
     let mut found: Vec<Value> = objects.filter(|object| object["type_name"] == type_name).cloned().collect();
+    if (found.is_empty() || listed["truncated"] == true)
+        && let Ok(ov) = client
+            .call("list_overview", json!({"query": type_name, "limit": 200}))
+            .await
+    {
+        let mut seen: HashSet<String> = found.iter().filter_map(ball_id).collect();
+        for object in [&ov["objects"], &ov["entries"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+        {
+            let within = object["distance"].as_f64().is_none_or(|d| d <= reach_m);
+            if within
+                && object["type_name"] == type_name
+                && ball_id(object).is_none_or(|id| seen.insert(id))
+            {
+                found.push(object.clone());
+            }
+        }
+    }
     let away_m = |object: &Value| object["distance"].as_f64().unwrap_or(f64::MAX);
     found.sort_by(|a, b| away_m(a).total_cmp(&away_m(b)));
     Ok(found)
@@ -908,5 +947,121 @@ mod tests {
             Box::pin(run_mission(&mut game, &steps, &options())).await.unwrap();
             assert!(is_out(&game), "{is_fitted}");
         }
+    }
+
+    #[tokio::test]
+    async fn find_ways_treats_outside_wreckage_as_already_out_of_creche() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_collision_objects",
+            json!({
+                "objects": [
+                    {"ball_id": "10", "type_name": "Dungeon Decor", "boxes": 0, "pieces": 2128, "gap": 0.0},
+                    {"ball_id": "20", "type_name": "Salvageable Wreckage", "boxes": 9, "pieces": 253, "gap": 848.0}
+                ]
+            }),
+        );
+        client.set_default(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "20", "type_name": "Salvageable Wreckage", "boxes": []}]}),
+        );
+        let opts = options();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let ways = find_ways(&mut client, &mut ctx).await.unwrap();
+        assert!(ways.unknown.is_none(), "outside wreckage should not set unknown: {:?}", ways.unknown);
+        assert!(ways.out.is_empty());
+        leave(&mut client, &ways, &mut ctx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nearby_falls_back_to_list_overview_when_list_nearby_is_truncated() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "list_nearby",
+            json!({
+                "objects": [{"ball_id": "1", "type_name": "Decor Pipe", "distance": 120.0}],
+                "truncated": true
+            }),
+        );
+        client.set_default(
+            "list_overview",
+            json!({
+                "objects": [
+                    {"ball_id": "9001", "type_name": "Assembly", "owner_name": "Keeper", "distance": 1_500.0},
+                    {"ball_id": "9002", "type_name": "Assembly", "owner_name": "Keeper", "distance": 45_000.0}
+                ]
+            }),
+        );
+        let found = nearby(&mut client, "Assembly", 30_000.0).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["ball_id"], "9001");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn creche_exit_queries_detour_hook_before_flying_on_known_way() {
+        let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
+        game.ship.wall = |_, _| false;
+        let first_way_in = there(WAY_IN[0]);
+        let detour_wp = add(first_way_in, [0.0, 200.0, 0.0]);
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let reply = serde_json::to_string(&crate::DetourReply::RockPath {
+            waypoints: vec![detour_wp, first_way_in],
+        })
+        .unwrap();
+        // Echo the first reply on query 1, then Clear on subsequent queries.
+        let clear = serde_json::to_string(&crate::DetourReply::Clear).unwrap();
+        let script = format!(
+            "cd {} && cat >> asked && echo >> asked && if [ $(wc -l < asked) -eq 1 ]; then printf '%s\\n' '{}'; else printf '%s\\n' '{}'; fi",
+            dir.path().display(),
+            reply,
+            clear
+        );
+        let hook = crate::WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), script],
+            timeout: Duration::from_secs(5),
+        };
+        let opts = RunOptions {
+            detour_hook: Some(hook),
+            ..options()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let ways = find_ways(&mut game, &mut ctx).await.unwrap();
+        assert!(ways.unknown.is_none(), "expected known creche way");
+        let mut way = Way::new(&ways.into, &ways);
+        assert!(way.go_on(&mut game, &mut ctx).await.unwrap());
+        let queries = std::fs::read_to_string(&asked).unwrap_or_default();
+        assert!(
+            !queries.trim().is_empty(),
+            "detour hook must be queried before flying on a known creche way"
+        );
+        assert_eq!(
+            game.ship.flown_from.len(),
+            2,
+            "expected exactly the 2 hook-planned legs (no prior blind fly_on leg), got {:?}",
+            game.ship.flown_from
+        );
+        // Leg 0 flew to the hook's detour waypoint (so leg 1 starts there), and the ship ended at way_in[0].
+        assert!(
+            norm(sub(game.ship.flown_from[1].1, detour_wp)) <= 40.0,
+            "leg 1 started at {:?} instead of detour waypoint {:?}",
+            game.ship.flown_from[1].1,
+            detour_wp
+        );
+        assert!(
+            norm(sub(game.ship.position, first_way_in)) <= 125.0,
+            "ship ended at {:?} instead of {:?}",
+            game.ship.position,
+            first_way_in
+        );
     }
 }
