@@ -534,6 +534,9 @@ mod tests {
         ]);
         let res = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap();
         drop(ctx);
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
         drop(opts);
         assert_eq!(res["ball_id"], "777001");
         let sum = |stacks: &[(u64, String, f64)], name: &str| {
@@ -640,6 +643,9 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &opts);
         let res = execute_can_take(&mut game, "777001", &mut ctx).await.unwrap();
         drop(ctx);
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
         drop(opts);
         assert_eq!(res["ball_id"], "777001");
         assert_eq!(res["taken"]["Water"], 130.0);
