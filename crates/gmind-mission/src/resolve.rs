@@ -484,7 +484,7 @@ pub async fn resolve_stargate(
     })
 }
 
-fn normalize_gate_name(raw: &str) -> String {
+pub(crate) fn normalize_gate_name(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("stargate (")
         && let Some(inner) = rest.strip_suffix(')')

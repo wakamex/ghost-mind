@@ -20,7 +20,7 @@ use crate::exec::wreck::{DEFAULT_CAST_OVER_M, own_objects};
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::group_fire::chance_to_die_by;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
-use crate::resolve::{add, count_cargo_qty, norm, parse_vec3, resolve_stargate, scale, sub};
+use crate::resolve::{add, count_cargo_qty, norm, normalize_gate_name, parse_vec3, resolve_stargate, scale, sub};
 use crate::runner::{POINT_GAP_M, RunOptions, on_heap};
 use crate::safety::{
     SafetyLimits, SafetySnapshot, count_with, ensure_certified,
@@ -174,6 +174,7 @@ pub(crate) async fn cast_near(
                 options,
                 0,
                 false,
+                None,
             ))
             .await
         };
@@ -213,7 +214,7 @@ pub(crate) async fn cast_near(
             options.log_decision("cast_way_blocked", json!({"via": place, "by": "landing"}));
             let (landing, hull_damage, depth) = (Some(place), baseline_hull_damage, MAX_HOME_POINT_HOP_SPLIT_DEPTH);
             let cast = on_heap(|| {
-                execute_cast_depth(client, None, landing, None, do_refuel, hull_damage, options, depth, false)
+                execute_cast_depth(client, None, landing, None, do_refuel, hull_damage, options, depth, false, None)
             });
             let mut cast = cast.await?;
             cast["beside"] = json!(place);
@@ -294,15 +295,16 @@ async fn execute_cast_depth(
     options: &RunOptions,
     split_depth: u8,
     force_going_home: bool,
+    forced_max_split: Option<u8>,
 ) -> Result<Value> {
     let snap = read_safety_snapshot(client, &options.limits).await?;
     let here = snap.position.unwrap_or([0.0; 3]);
-    let (args, dest_pos, hop_dist, label) = if let Some(g) = gate_to {
+    let (args, dest_pos, resolved_tid, hop_dist, label) = if let Some(g) = gate_to {
         let gate = resolve_stargate(client, g).await?;
         let tid = gate
             .target_id
             .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
-        (json!({"target_id": tid}), None, 0.0, format!("gate_to:{g}"))
+        (json!({"target_id": tid}), None, Some(tid), 0.0, format!("gate_to:{g}"))
     } else if let Some(p) = point {
         let dist = norm(sub(p, here));
         if let Some(there) = already_there("point", dist, options) {
@@ -312,20 +314,20 @@ async fn execute_cast_depth(
         if dist < MULTIHOP_LEAP_MIN_M && options.along.is_empty() {
             return on_heap(|| fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)).await;
         }
-        (hop(here, p), Some(p), dist, "point".to_owned())
+        (hop(here, p), Some(p), None, dist, "point".to_owned())
     } else if let Some(tid) = target_id {
-        (json!({"target_id": tid}), None, 0.0, format!("target_id:{tid}"))
+        (json!({"target_id": tid}), None, Some(tid), 0.0, format!("target_id:{tid}"))
     } else {
         bail!("cast requires gate_to, point, or target_id");
     };
     let going_home = force_going_home
         || options.exempt_from_bingo
         || options.overlay.fuel.is_at_home_point(snap.solar_system_id, dest_pos);
-    let max_split_depth = if going_home {
+    let max_split_depth = forced_max_split.unwrap_or(if going_home || gate_to.is_some() {
         MAX_HOME_POINT_HOP_SPLIT_DEPTH
     } else {
         MAX_POINT_HOP_SPLIT_DEPTH
-    };
+    });
 
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     if do_refuel {
@@ -345,7 +347,18 @@ async fn execute_cast_depth(
         let _ = client.call("cast_abort", json!({})).await;
         let hull_damage = ctx.baseline_hull_damage;
         let slower = on_heap(|| {
-            execute_cast_depth(client, gate_to, point, target_id, do_refuel, hull_damage, options, split_depth, going_home)
+            execute_cast_depth(
+                client,
+                gate_to,
+                point,
+                target_id,
+                do_refuel,
+                hull_damage,
+                options,
+                split_depth,
+                going_home,
+                Some(max_split_depth),
+            )
         });
         return slower.await;
     }
@@ -359,6 +372,7 @@ async fn execute_cast_depth(
     let mut parsed_arrival = 1.0_f64;
     let mut parsed_fuel_kg: Option<f64> = None;
     let mut quote_ready = false;
+    let mut tried_online_emitters = false;
     for attempt in 0..12 {
         quote = client.call("get_cast_quote", args.clone()).await?;
         let parsed = parse_cast_quote(&quote).context("malformed get_cast_quote reply")?;
@@ -368,10 +382,55 @@ async fn execute_cast_depth(
         }
         let distance_m = quoted_m.unwrap_or(hop_dist);
         let breaks_in_reach =
-            parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
+            parsed.castable && parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
         if breaks_in_reach {
-            // Something is on this line, and a stop half way would be on it as well.
-            return Err(no_way(client, here, dest_pos, &label, Some(&parsed)).await);
+            // Something is on this line; check whether it sits right beside the ship first.
+            let split_target = match dest_pos {
+                Some(p) => Some(p),
+                None if gate_to.is_some() => {
+                    resolve_target_position(client, here, gate_to, resolved_tid, &args, quoted_m).await
+                }
+                None => None,
+            };
+            let err = no_way(client, here, split_target, &label, Some(&parsed)).await;
+            if !err.to_string().contains(CAST_WAY_BLOCKED)
+                && gate_to.is_some()
+                && split_depth < max_split_depth
+                && let Some(p) = split_target
+            {
+                match on_heap(|| {
+                    execute_split_point_hop(
+                        client,
+                        here,
+                        p,
+                        gate_to,
+                        target_id,
+                        &label,
+                        &parsed,
+                        &snap,
+                        do_refuel,
+                        baseline_hull_damage,
+                        options,
+                        split_depth,
+                        going_home,
+                        max_split_depth,
+                    )
+                })
+                .await
+                {
+                    Ok(done) => return Ok(done),
+                    Err(split_err)
+                        if split_err.is::<Interrupted>()
+                            || split_err.to_string().contains(CAST_UNREACHABLE) =>
+                    {
+                        return Err(split_err);
+                    }
+                    Err(split_err) => {
+                        return Err(NoWay(format!("{err:#} ({split_err:#})")).into());
+                    }
+                }
+            }
+            return Err(err);
         }
         let verdict = if dest_pos.is_some() {
             evaluate_hop_quote(&parsed, 0.95, false)
@@ -416,25 +475,48 @@ async fn execute_cast_depth(
             }
             CastQuoteVerdict::LowArrivalRisk { .. }
             | CastQuoteVerdict::MissRisk { caustics: false, .. }
-                if dest_pos.is_some() && split_depth < max_split_depth =>
+                if split_depth < max_split_depth =>
             {
-                let p = dest_pos.expect("checked is_some");
-                return on_heap(|| {
-                    execute_split_point_hop(
-                        client,
-                        here,
-                        p,
-                        &label,
-                        &parsed,
-                        &snap,
-                        do_refuel,
-                        baseline_hull_damage,
-                        options,
-                        split_depth,
-                        going_home,
-                    )
-                })
-                .await;
+                let split_target = match dest_pos {
+                    Some(p) => Some(p),
+                    None => resolve_target_position(client, here, gate_to, resolved_tid, &args, quoted_m).await,
+                };
+                if let Some(p) = split_target {
+                    return on_heap(|| {
+                        execute_split_point_hop(
+                            client,
+                            here,
+                            p,
+                            gate_to,
+                            target_id,
+                            &label,
+                            &parsed,
+                            &snap,
+                            do_refuel,
+                            baseline_hull_damage,
+                            options,
+                            split_depth,
+                            going_home,
+                            max_split_depth,
+                        )
+                    })
+                    .await;
+                }
+                bail!("cast quote refused for {label}: {verdict:?}");
+            }
+            CastQuoteVerdict::Refused { ref reason }
+                if reason.to_ascii_lowercase().contains("does not fit inside its own field") =>
+            {
+                let (onlined, detail) =
+                    try_online_cast_emitters(client, &label, !tried_online_emitters && attempt < 11, options).await;
+                if onlined {
+                    tried_online_emitters = true;
+                    if !options.poll_interval.is_zero() {
+                        let _ = wait_for(client, &[], options.poll_interval.min(Duration::from_secs(1))).await;
+                    }
+                    continue;
+                }
+                bail!("cast quote refused for {label}: {verdict:?}{detail}");
             }
             other => {
                 bail!("cast quote refused for {label}: {other:?}");
@@ -508,21 +590,36 @@ async fn execute_cast_depth(
             return Err(break_off(client, &context, &reasons).await);
         }
         CastAlignOutcome::Refused(why, plot_quote) if why.is::<NoWay>() => {
-            let err = no_way(client, here, dest_pos, &label, plot_quote.as_deref()).await;
+            let quoted_m = plot_quote
+                .as_deref()
+                .map(|q| q.distance_m)
+                .filter(|d| d.is_finite() && *d > 0.0);
+            let split_target = match dest_pos {
+                Some(p) => Some(p),
+                None if split_depth < max_split_depth => {
+                    resolve_target_position(client, here, gate_to, resolved_tid, &args, quoted_m).await
+                }
+                None => None,
+            };
+            let err = no_way(client, here, split_target, &label, plot_quote.as_deref()).await;
+            let eff_dist = quoted_m.unwrap_or(hop_dist);
             // If blocked right beside the ship (`CAST_WAY_BLOCKED`), let `cast_near` Leap aside in
             // one cast. Only when the first 15 km..15 Gm is clear and `cast_plot` reports a break
             // past `min_reach_m` (or partial arrival) do we split or dogleg around the middle.
             if !err.to_string().contains(CAST_WAY_BLOCKED)
-                && let (Some(p), Some(pq)) = (dest_pos, plot_quote.as_deref())
+                && let (Some(p), Some(pq)) = (split_target, plot_quote.as_deref())
                 && split_depth < max_split_depth
-                && (pq.min_reach_m.is_some_and(|reach| hop_dist >= reach)
-                    || (pq.arrival > 0.0 && pq.arrival < 0.95))
+                && (pq.min_reach_m.is_some_and(|reach| eff_dist >= reach)
+                    || (pq.arrival > 0.0 && pq.arrival < 0.95)
+                    || gate_to.is_some())
             {
                 match on_heap(|| {
                     execute_split_point_hop(
                         client,
                         here,
                         p,
+                        gate_to,
+                        target_id,
                         &label,
                         pq,
                         &snap,
@@ -531,6 +628,7 @@ async fn execute_cast_depth(
                         options,
                         split_depth,
                         going_home,
+                        max_split_depth,
                     )
                 })
                 .await
@@ -687,14 +785,198 @@ fn candidate_hop_usable(
     }
 }
 
-/// Splits a long or mid-way-blocked point hop into two (recursively up to four) clear legs via a
-/// straight midpoint, a perpendicular dogleg around a mid-way obstacle, or (when going home) a
-/// shorter step fraction toward `to`.
+/// Resolves a 3D world position for a `gate_to` or `target_id` cast so long or mid-way-blocked
+/// gate casts can split or dogleg through an intermediate open-space point just like `go_home`.
+async fn resolve_target_position(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    gate_to: Option<&str>,
+    target_id: Option<u64>,
+    args: &Value,
+    quoted_distance_m: Option<f64>,
+) -> Option<Vec3> {
+    let want_gate = gate_to.map(normalize_gate_name);
+    if let Ok(lm) = client.call("list_landmarks", json!({})).await {
+        for entry in lm["landmarks"].as_array().into_iter().flatten() {
+            let id_match = target_id.is_some()
+                && entry["item_id"]
+                    .as_u64()
+                    .or_else(|| entry["item_id"].as_str().and_then(|s| s.parse().ok()))
+                    == target_id;
+            let name_match = want_gate.as_deref().is_some_and(|want| {
+                entry["kind"]
+                    .as_str()
+                    .is_none_or(|k| k.eq_ignore_ascii_case("stargate") || k.is_empty())
+                    && entry["name"]
+                        .as_str()
+                        .is_some_and(|n| normalize_gate_name(n) == want)
+            });
+            if (id_match || name_match)
+                && let Some(pos) = parse_vec3(&entry["position"])
+            {
+                return Some(pos);
+            }
+        }
+    }
+    if let Ok(plot) = client.call("cast_plot", args.clone()).await {
+        let _ = client.call("cast_abort", json!({})).await;
+        if let Some(dir) = parse_vec3(&plot["plot"]["direction"]).and_then(normalize)
+            && let Some(dist) = plot["plot"]["quote"]["distance"]
+                .as_f64()
+                .or(quoted_distance_m)
+                .filter(|d| d.is_finite() && *d >= MULTIHOP_LEAP_MIN_M)
+        {
+            return Some(add(here, scale(dir, dist)));
+        }
+    }
+    None
+}
+
+fn is_cast_emitter_module(module: &Value) -> bool {
+    let group = module["group_name"].as_str().unwrap_or("");
+    let kind = module["type_name"].as_str().unwrap_or("");
+    group.eq_ignore_ascii_case("Cast Torch")
+        || group.eq_ignore_ascii_case("Cast Controller")
+        || kind.eq_ignore_ascii_case("Cast Torch")
+        || kind.eq_ignore_ascii_case("Torchlighter")
+}
+
+/// Diagnoses `"Your ship does not fit inside its own field"` cast refusals and, when permitted by
+/// `allowed_scopes` and spare ship power, brings offline Cast Torch / Cast Controller modules
+/// online so the quote can be retried cleanly. Never touches unrelated modules.
+async fn try_online_cast_emitters(
+    client: &mut impl GhostClient,
+    label: &str,
+    allow_online: bool,
+    options: &RunOptions,
+) -> (bool, String) {
+    let Ok(modules_val) = client.call("list_modules", json!({})).await else {
+        return (false, String::new());
+    };
+    let emitters: Vec<&Value> = modules_val["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| is_cast_emitter_module(m))
+        .collect();
+    if emitters.is_empty() {
+        return (
+            false,
+            " (no Cast Torch or Cast Controller modules found in list_modules)".to_owned(),
+        );
+    }
+    let total = emitters.len();
+    let online_count = emitters
+        .iter()
+        .filter(|m| m["online"].as_bool() == Some(true))
+        .count();
+    let offline: Vec<&Value> = emitters
+        .iter()
+        .copied()
+        .filter(|m| m["online"].as_bool() != Some(true))
+        .collect();
+    if offline.is_empty() {
+        return (
+            false,
+            format!(
+                " (all {total} fitted cast emitter module(s) are already online; ship hull/mass exceeds cast field size)"
+            ),
+        );
+    }
+    let can_switch = allow_online
+        && (options.allowed_scopes.is_empty()
+            || options.allowed_scopes.iter().any(|s| s == "ship"));
+    if !can_switch {
+        return (
+            false,
+            format!(
+                " ({} of {total} cast emitter module(s) offline; bring offline Cast Torch online via set_module_online)",
+                offline.len()
+            ),
+        );
+    }
+
+    let spare_mw = client
+        .call("get_vitals", json!({}))
+        .await
+        .ok()
+        .and_then(|v| {
+            let out = v["power_output"].as_f64()?;
+            let load = v["power_load"].as_f64()?;
+            (out.is_finite() && load.is_finite()).then_some((out - load).max(0.0))
+        });
+    let mut remaining_mw = spare_mw;
+    let mut brought_online = Vec::new();
+    let mut blocked_reasons = Vec::new();
+    for m in &offline {
+        let mid = &m["module_id"];
+        if mid.is_null() {
+            continue;
+        }
+        let kind = m["type_name"].as_str().unwrap_or("Cast Torch");
+        if m["power_switch"].as_bool() == Some(false) {
+            blocked_reasons.push(format!("{kind} {mid}: power_switch off"));
+            continue;
+        }
+        if let Some(why) = m["offline_reason"].as_str().filter(|s| !s.trim().is_empty()) {
+            blocked_reasons.push(format!("{kind} {mid}: {why}"));
+            continue;
+        }
+        let draw_mw = m["power_draw"].as_f64().filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(0.0);
+        if let Some(spare) = remaining_mw
+            && draw_mw > spare + 1e-6
+        {
+            blocked_reasons.push(format!("{kind} {mid}: needs {draw_mw:.2} MW, spare {spare:.2} MW"));
+            continue;
+        }
+        match client
+            .call("set_module_online", json!({"module_id": mid, "online": true}))
+            .await
+        {
+            Ok(_) => {
+                if let Some(spare) = remaining_mw.as_mut() {
+                    *spare = (*spare - draw_mw).max(0.0);
+                }
+                brought_online.push(json!({"module_id": mid, "type_name": kind}));
+            }
+            Err(err) => {
+                blocked_reasons.push(format!("{kind} {mid}: {err:#}"));
+            }
+        }
+    }
+    if !brought_online.is_empty() {
+        options.log_decision(
+            "cast_online_emitters",
+            json!({
+                "destination": label,
+                "online_before": online_count,
+                "total": total,
+                "brought_online": brought_online,
+            }),
+        );
+        return (true, String::new());
+    }
+    let why_suffix = if blocked_reasons.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", blocked_reasons.join("; "))
+    };
+    (
+        false,
+        format!(" ({} of {total} cast emitter module(s) offline{why_suffix})", offline.len()),
+    )
+}
+
+/// Splits a long or mid-way-blocked point or gate hop into two (recursively up to four) clear legs
+/// via a straight midpoint, a perpendicular dogleg around a mid-way obstacle, or (when going home
+/// or casting to a Stargate) a shorter step fraction toward `to`.
 #[allow(clippy::too_many_arguments)]
 async fn execute_split_point_hop(
     client: &mut impl GhostClient,
     here: Vec3,
     to: Vec3,
+    final_gate_to: Option<&str>,
+    final_target_id: Option<u64>,
     label: &str,
     orig_quote: &CastQuote,
     snap: &SafetySnapshot,
@@ -703,14 +985,11 @@ async fn execute_split_point_hop(
     options: &RunOptions,
     split_depth: u8,
     going_home: bool,
+    max_depth: u8,
 ) -> Result<Value> {
     let orig_risk = quote_risk(orig_quote);
-    let max_depth = if going_home {
-        MAX_HOME_POINT_HOP_SPLIT_DEPTH
-    } else {
-        MAX_POINT_HOP_SPLIT_DEPTH
-    };
     let is_last_split = split_depth + 1 >= max_depth;
+    let allow_short_steps = going_home || final_gate_to.is_some();
     let way = sub(to, here);
     let dist = norm(way);
     let line = normalize(way).context("cannot split zero-length cast")?;
@@ -754,9 +1033,9 @@ async fn execute_split_point_hop(
         }
     }
 
-    // 3. When going home, also try shorter step fractions (1/3, 1/4) so a ship stranded past
-    //    2x clear hop reach still walks home cleanly in 3-4 clear hops.
-    if chosen.is_none() && going_home {
+    // 3. When going home or casting to a Stargate, also try shorter step fractions (1/3, 1/4) so a
+    //    ship stranded past 2x clear hop reach still walks cleanly in 3-4 clear hops.
+    if chosen.is_none() && allow_short_steps {
         for frac in [1.0 / 3.0, 0.25] {
             let step_m = dist * frac;
             if step_m < MULTIHOP_LEAP_MIN_M {
@@ -821,21 +1100,38 @@ async fn execute_split_point_hop(
             options,
             split_depth + 1,
             going_home,
+            Some(max_depth),
         )
     })
     .await?;
     let leg2 = on_heap(|| {
-        execute_cast_depth(
-            client,
-            None,
-            Some(to),
-            None,
-            do_refuel,
-            baseline_hull_damage,
-            options,
-            split_depth + 1,
-            going_home,
-        )
+        if final_gate_to.is_some() || final_target_id.is_some() {
+            execute_cast_depth(
+                client,
+                final_gate_to,
+                None,
+                final_target_id,
+                do_refuel,
+                baseline_hull_damage,
+                options,
+                split_depth + 1,
+                going_home,
+                Some(max_depth),
+            )
+        } else {
+            execute_cast_depth(
+                client,
+                None,
+                Some(to),
+                None,
+                do_refuel,
+                baseline_hull_damage,
+                options,
+                split_depth + 1,
+                going_home,
+                Some(max_depth),
+            )
+        }
     })
     .await
     .map_err(|error| {
@@ -2998,5 +3294,276 @@ mod tests {
         })).unwrap();
         let detail = cast_block_detail([-50.0e9, 2.0e9, 0.0], Some([50.0e9, 2.0e9, 0.0]), Some(&q));
         assert!(detail.contains("arrival 35%") && detail.contains("break 65%") && detail.contains("line passes 2.0 Gm from star"), "{detail}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gate_cast_splits_and_doglegs_and_field_fit_onlines_offline_cast_torch() {
+        struct GateCastClient {
+            pos: Vec3,
+            gate_pos: Vec3,
+            blocker: Option<(Vec3, f64)>,
+            plotted_to: Option<Vec3>,
+            second_torch_online: bool,
+            onlined_ids: Vec<u64>,
+            casts: Vec<Vec3>,
+            gate_landed: bool,
+        }
+
+        impl GateCastClient {
+            fn target_of(&self, args: &Value) -> (Vec3, bool) {
+                if args["target_id"].as_u64() == Some(60000001) {
+                    (self.gate_pos, true)
+                } else {
+                    (
+                        [
+                            args["x"].as_f64().unwrap_or(0.0),
+                            args["y"].as_f64().unwrap_or(0.0),
+                            args["z"].as_f64().unwrap_or(0.0),
+                        ],
+                        false,
+                    )
+                }
+            }
+
+            fn quote_for(&self, to: Vec3) -> Value {
+                if !self.second_torch_online {
+                    return json!({
+                        "arrival": 0.0,
+                        "castable": false,
+                        "cooldown_s": 0.0,
+                        "distance": norm(sub(to, self.pos)),
+                        "why_not": "Your ship does not fit inside its own field"
+                    });
+                }
+                let d = norm(sub(to, self.pos));
+                let hit_blocker = self.blocker.is_some_and(|(c, r)| {
+                    let way = sub(to, self.pos);
+                    let len_sq = dot(way, way);
+                    if len_sq <= 1.0 {
+                        return false;
+                    }
+                    let t = (dot(sub(c, self.pos), way) / len_sq).clamp(0.0, 1.0);
+                    let closest = add(self.pos, scale(way, t));
+                    norm(sub(closest, c)) < r
+                });
+                let (arrival, brk) = if hit_blocker {
+                    (0.0, Some(1.0))
+                } else if d > 150.0e9 {
+                    (3.76e-5, Some(1.0 - 3.76e-5))
+                } else if d > 85.0e9 {
+                    (0.61, Some(0.39))
+                } else {
+                    (1.0, None)
+                };
+                json!({
+                    "arrival": arrival,
+                    "break_chance": brk,
+                    "break_warning": brk.is_some_and(|b| b > 0.1),
+                    "castable": true,
+                    "cooldown_s": 0.0,
+                    "distance": d,
+                    "fuel_kg": 66.0,
+                    "fuel_held_kg": 1100.0,
+                    "fuel_short": false,
+                    "heat_k": 0.1,
+                    "heat_limit_k": 800.0,
+                    "landing_spread": 2_000.0,
+                    "limit": "charge",
+                    "payload_kg": 3_000_000.0,
+                    "reaches": {"charge": 3.0e17, "fathom": 348_000_000.0},
+                    "temperature_k": 40.0,
+                    "external_k": 2.7
+                })
+            }
+        }
+
+        impl GhostClient for GateCastClient {
+            type Beside = MockClient;
+
+            async fn beside(&self) -> Result<MockClient> {
+                Ok(MockClient::new())
+            }
+
+            fn holds_lease(&self) -> bool {
+                true
+            }
+
+            async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+                Ok(json!({"claimed": true}))
+            }
+
+            async fn release(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> Result<Option<Value>> {
+                Ok(None)
+            }
+
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                None
+            }
+
+            fn since_landing(&self) -> Option<Duration> {
+                None
+            }
+
+            fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+                None
+            }
+
+            fn set_harmless(&self, _ids: std::collections::HashSet<String>) {}
+
+            fn is_in_front(&self) -> Option<bool> {
+                Some(true)
+            }
+
+            async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+                match command {
+                    "get_ship_state" => Ok(json!({
+                        "in_space": true, "solar_system_id": 30000001, "position": self.pos,
+                        "velocity": [0.0, 0.0, 0.0], "speed": 0.0, "ball_id": "100", "radius": 28.0
+                    })),
+                    "get_vitals" => Ok(json!({
+                        "hull_hp": 5000.0, "hull_damage": 0.0,
+                        "capacitor": 600.0, "capacitor_capacity": 600.0, "fuel": 1100.0,
+                        "fuel_capacity": 1400.0, "power_output": 17.1, "power_load": 0.5
+                    })),
+                    "get_temperature" => Ok(json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0})),
+                    "get_shell_status" => Ok(json!({"condition": "Nominal", "effects": []})),
+                    "list_ships" => Ok(json!({"ships": []})),
+                    "list_cargo" => Ok(json!({"items": [{"type_name": "Thermal Salve", "quantity": 6.0}]})),
+                    "get_ship_stats" => Ok(json!({"mass": 3_000_000.0, "max_speed": 80.0, "agility": 1.0})),
+                    "list_abilities" => Ok(json!({"ship_powered": true, "modules": [{"module_id": 10, "name": "Leap", "type_name": "Leap", "online": true, "available": true}]})),
+                    "list_overview" => Ok(json!({"objects": [{"ball_id": "7001", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (SYS-B)", "distance": norm(sub(self.gate_pos, self.pos))}]})),
+                    "list_landmarks" => Ok(json!({"landmarks": [{"kind": "Stargate", "item_id": 60000001, "name": "Stargate (SYS-B)", "position": self.gate_pos}]})),
+                    "list_modules" => Ok(json!({"modules": [
+                        {"module_id": 201, "type_name": "Torchlighter", "group_name": "Cast Controller", "online": true, "power_switch": true, "power_draw": 0.1},
+                        {"module_id": 202, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true, "power_switch": true, "power_draw": 0.1},
+                        {"module_id": 203, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": self.second_torch_online, "power_switch": true, "power_draw": 0.1},
+                        {"module_id": 204, "type_name": "Utility Sensor", "group_name": "Utility", "online": false, "power_switch": true, "power_draw": 0.1}
+                    ]})),
+                    "set_module_online" => {
+                        let mid = args["module_id"].as_u64().unwrap();
+                        assert_eq!(mid, 203, "must only online offline Cast Torch, never unrelated module {mid}");
+                        self.second_torch_online = true;
+                        self.onlined_ids.push(mid);
+                        Ok(json!({"online": true}))
+                    }
+                    "get_cast_quote" => {
+                        let (to, _) = self.target_of(&args);
+                        Ok(self.quote_for(to))
+                    }
+                    "cast_plot" => {
+                        let (to, _) = self.target_of(&args);
+                        self.plotted_to = Some(to);
+                        let q = self.quote_for(to);
+                        let dir = normalize(sub(to, self.pos)).unwrap_or([1.0, 0.0, 0.0]);
+                        Ok(json!({"plotted": true, "aligning": true, "plot": {"direction": dir, "circle_rad": 0.26, "quote": q}}))
+                    }
+                    "cast_abort" => {
+                        self.plotted_to = None;
+                        Ok(json!({"aborted": true}))
+                    }
+                    "get_cast_status" => {
+                        if let Some(to) = self.plotted_to {
+                            let q = self.quote_for(to);
+                            let dir = normalize(sub(to, self.pos)).unwrap_or([1.0, 0.0, 0.0]);
+                            Ok(json!({"plotted": true, "charging": false, "plot": {"aligned": true, "off_rad": 0.0, "direction": dir, "quote": q}, "arrival": null}))
+                        } else {
+                            Ok(json!({"plotted": false, "charging": false, "plot": null, "arrival": {"outcome": "arrived", "off_m": 0.0}}))
+                        }
+                    }
+                    "cast_commit" => {
+                        let to = self.plotted_to.take().expect("commit without plot");
+                        self.pos = to;
+                        self.casts.push(to);
+                        if norm(sub(to, self.gate_pos)) < 1.0 {
+                            self.gate_landed = true;
+                        }
+                        Ok(json!({"committed": true, "pending": false, "charge_s": 1.0}))
+                    }
+                    other => bail!("unexpected command {other}"),
+                }
+            }
+        }
+
+        let gate_pos = [-80.0e9, 120.0e9, 20.0e9];
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+
+        // Case 1: 200 Gm gate_to cast with arrival=3.76e-5 splits recursively into clear legs and lands at gate.
+        let mut c1 = GateCastClient {
+            pos: add(gate_pos, [-200.0e9, 0.0, 0.0]),
+            gate_pos,
+            blocker: None,
+            plotted_to: None,
+            second_torch_online: true,
+            onlined_ids: Vec::new(),
+            casts: Vec::new(),
+            gate_landed: false,
+        };
+        let out1 = execute_cast(&mut c1, Some("SYS-B"), None, None, false, 0.0, &opts)
+            .await
+            .expect("200 Gm gate cast should split into clear legs");
+        assert!(c1.gate_landed && c1.casts.len() >= 3 && c1.casts.len() <= 4, "casts={:?}", c1.casts);
+        assert_eq!(out1["split"], true);
+
+        // Case 2: 120 Gm gate_to cast blocked mid-way by a 20 Gm body doglegs around it and lands at gate.
+        let mid = add(gate_pos, [-60.0e9, 0.0, 0.0]);
+        let mut c2 = GateCastClient {
+            pos: add(gate_pos, [-120.0e9, 0.0, 0.0]),
+            gate_pos,
+            blocker: Some((mid, 20.0e9)),
+            plotted_to: None,
+            second_torch_online: true,
+            onlined_ids: Vec::new(),
+            casts: Vec::new(),
+            gate_landed: false,
+        };
+        let out2 = execute_cast(&mut c2, Some("SYS-B"), None, None, false, 0.0, &opts)
+            .await
+            .expect("mid-way blocked gate cast should dogleg around blocker");
+        assert!(c2.gate_landed && c2.casts.len() == 2, "casts={:?}", c2.casts);
+        assert_eq!(out2["dogleg"], true);
+
+        // Case 3: field-fit refusal with offline Cast Torch brings only the offline Cast Torch online and succeeds.
+        let mut c3 = GateCastClient {
+            pos: add(gate_pos, [-50.0e9, 0.0, 0.0]),
+            gate_pos,
+            blocker: None,
+            plotted_to: None,
+            second_torch_online: false,
+            onlined_ids: Vec::new(),
+            casts: Vec::new(),
+            gate_landed: false,
+        };
+        execute_cast(&mut c3, Some("SYS-B"), None, None, false, 0.0, &opts)
+            .await
+            .expect("offline Cast Torch should be brought online to resolve field-fit refusal");
+        assert_eq!(c3.onlined_ids, vec![203]);
+        assert!(c3.gate_landed);
+
+        // Case 4: without ship scope, field-fit refusal does not touch modules and explains offline Cast Torch clearly.
+        let mut c4 = GateCastClient {
+            pos: add(gate_pos, [-50.0e9, 0.0, 0.0]),
+            gate_pos,
+            blocker: None,
+            plotted_to: None,
+            second_torch_online: false,
+            onlined_ids: Vec::new(),
+            casts: Vec::new(),
+            gate_landed: false,
+        };
+        let nav_only = RunOptions {
+            poll_interval: Duration::ZERO,
+            allowed_scopes: vec!["observe".into(), "nav".into()],
+            ..RunOptions::default()
+        };
+        let err = execute_cast(&mut c4, Some("SYS-B"), None, None, false, 0.0, &nav_only)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(c4.onlined_ids.is_empty(), "must not online modules without ship scope");
+        assert!(err.contains("1 of 3 cast emitter module(s) offline"), "{err}");
     }
 }
