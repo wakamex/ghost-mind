@@ -13,6 +13,7 @@ jobs:
   check-linux:
     name: release-eligible / check (ubuntu-24.04)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,6 +27,7 @@ jobs:
   check-windows:
     name: release-eligible / check (windows-2025)
     runs-on: windows-2025
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,6 +41,7 @@ jobs:
   check-macos:
     name: release-eligible / check (macos-15)
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,10 +75,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir assets
-          for build in builds/*; do
-            (cd "$build" && sha256sum --check --strict SHA256SUMS)
-            mv "$build"/gmind-edge-* assets/
-          done
+          found=0
+          while IFS= read -r -d '' sums; do
+            dir="$(dirname "$sums")"
+            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
+            mv "$dir"/gmind-edge-* assets/
+            found=$((found + 1))
+          done < <(find builds -name SHA256SUMS -print0)
+          test "$found" -gt 0
           cd assets
           ls -1 gmind-edge-*-x86_64-pc-windows-msvc.zip > /dev/null
           sha256sum -- * > SHA256SUMS

@@ -3857,14 +3857,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             self.state.remember(dropped);
         }
-        if self.state.goals.is_empty()
-            && world.snap.in_space
-            && !world.ws.docked
-            && !world.snap.is_shaded(self.options.limits.sunlit_k)
-            && world.snap.external_k >= world.snap.overheat_at_k
-        {
-            self.escape.leave_sunlight = true;
-        }
         self.save();
         if way_home(&self.state.goals).is_some() {
             return;
@@ -3893,6 +3885,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
             self.seek_shade = Some(format!("post-failure shade seek ({goal_id})"));
+            if self.state.goals.is_empty()
+                && world.snap.in_space
+                && !world.ws.docked
+                && world.snap.external_k >= world.snap.overheat_at_k
+            {
+                self.escape.leave_sunlight = true;
+            }
         }
     }
 

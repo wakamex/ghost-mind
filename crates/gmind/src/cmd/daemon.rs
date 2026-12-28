@@ -564,7 +564,8 @@ pub(crate) async fn cmd_daemon_run(
         // daemon (even from a different binary or --status path) never flies the same ship.
         let opened = match connect().await {
             Ok((inst, client)) => {
-                let game_lock_path = gmind_mission::daemon_game_lock_path(inst.pid)?;
+                let endpoint = inst.endpoint.to_string();
+                let game_lock_path = gmind_mission::daemon_game_lock_path(inst.pid, &endpoint)?;
                 match gmind_mission::DaemonInstanceLock::acquire(
                     &game_lock_path,
                     Some(inst.pid),

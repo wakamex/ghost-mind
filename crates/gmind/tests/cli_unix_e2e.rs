@@ -915,6 +915,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
         while Instant::now() < deadline && game.claims() < 1 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        assert!(game.claims() >= 1, "daemon never claimed initial control before watchdog test");
         // The loop reads its control file on every round, and reading from a pipe waits for its writer to end.
         let pipe = home.join("control");
         assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());

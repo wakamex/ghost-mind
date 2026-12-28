@@ -758,9 +758,19 @@ pub fn canonical_daemon_lock_dir() -> Result<PathBuf> {
     }
 }
 
-/// Canonical lock file guarding a specific running game client PID against duplicate daemons.
-pub fn daemon_game_lock_path(game_pid: u64) -> Result<PathBuf> {
-    Ok(canonical_daemon_lock_dir()?.join(format!("daemon-game-{game_pid}.lock")))
+/// Canonical lock file guarding a specific running game client instance (`pid` + IPC `endpoint`)
+/// against duplicate daemons, while keeping parallel test servers sharing one test process PID on
+/// distinct sockets isolated from one another.
+pub fn daemon_game_lock_path(game_pid: u64, endpoint: &str) -> Result<PathBuf> {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let normalized = endpoint.trim();
+    for byte in normalized.bytes() {
+        #[cfg(windows)]
+        let byte = byte.to_ascii_lowercase();
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Ok(canonical_daemon_lock_dir()?.join(format!("daemon-game-{game_pid}-{hash:016x}.lock")))
 }
 
 /// Lock file guarding a daemon's `status_file` against duplicate daemons sharing the same config.
@@ -876,5 +886,11 @@ mod lock_tests {
             .unwrap()
             .expect("acquire after drop must succeed");
         drop(reacquired);
+
+        let a1 = daemon_game_lock_path(4242, "/tmp/a.sock").unwrap();
+        let a2 = daemon_game_lock_path(4242, "/tmp/a.sock").unwrap();
+        let b1 = daemon_game_lock_path(4242, "/tmp/b.sock").unwrap();
+        assert_eq!(a1, a2, "same pid + endpoint must serialize on one lock file");
+        assert_ne!(a1, b1, "same pid on distinct endpoints must not collide");
     }
 }
