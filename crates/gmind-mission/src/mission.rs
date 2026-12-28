@@ -1370,6 +1370,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 max_rock_s,
                 search_range_m,
                 require_clear_exit: None,
+                drop: None,
             })
         }
         "craft" => {

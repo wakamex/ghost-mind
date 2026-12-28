@@ -659,6 +659,10 @@ pub enum Step {
         search_range_m: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         require_clear_exit: Option<Vec<Value>>,
+        /// When `true`, enables onboard `P1:refine` of mined ore and `P1:drop` of by-products
+        /// (respecting `keep` floors). Requires `Right::Jettison`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop: Option<bool>,
     },
     Extract {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1141,6 +1145,9 @@ impl Step {
             Step::Acquire { loot, .. } => {
                 let rights = if *loot == Some(true) { JETTISON } else { NONE };
                 StepSpec { rights, ..base("acquire", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
+            }
+            Step::Harvest { drop: Some(true), .. } => {
+                StepSpec { rights: JETTISON, ..base("harvest", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
             }
             Step::Harvest { .. } => base("harvest", OBS_NAV_CARGO_IND_SHIP, HullMotion),
             Step::Extract { .. } => {
@@ -1879,7 +1886,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock, yields, target?, max_cuts?, cut_s?, max_rock_s?, search_range_m?, require_clear_exit?",
+        fields: "kind, stock, yields?, target?, max_cuts?, cut_s?, max_rock_s?, search_range_m?, require_clear_exit?, drop?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {

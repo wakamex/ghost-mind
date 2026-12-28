@@ -5,7 +5,9 @@
 //! cast takes it along, while it recharges, and at rest. During a step [`MachineWork`](crate::machines::MachineWork)
 //! gives them, and the daemon's loop between two steps.
 
-use crate::arbiter::{ActiveGoal, ArbiterState, CommandProposal, IndustryJobState, IndustrySlot, ShipCommand};
+use crate::arbiter::{
+    ActiveGoal, ArbiterState, CommandProposal, GoalKind, IndustryJobState, IndustrySlot, ShipCommand,
+};
 use crate::machines::LOOK_AGAIN;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -30,19 +32,52 @@ pub(crate) fn refining(
     hold: &Value,
 ) -> Vec<CommandProposal> {
     let throws_out = state.goals.iter().any(ActiveGoal::throws_out);
+    let refines_ore = state.goals.iter().any(|g| {
+        g.throws_out()
+            && g.steps().iter().any(|s| {
+                matches!(
+                    s,
+                    GoalKind::DelegatedStep { step, .. }
+                        if matches!(step.as_ref(), crate::step::Step::Harvest { drop: Some(true), .. })
+                )
+            })
+    });
     let mut orders = Vec::new();
     for (machine_key, slot) in processors(slots) {
         let (command, reason) = match slot.state {
-            IndustryJobState::Ready if is_own(state, machine_key, slot) || throws_out && is_salvage(slot) => {
+            IndustryJobState::Ready
+                if is_own(state, machine_key, slot)
+                    || (throws_out && is_salvage(slot))
+                    || (refines_ore && is_regolith_recipe(slot)) =>
+            {
                 let recipe_id = slot.recipe_id.unwrap_or_default();
                 let take_out = ShipCommand::CollectCraft { machine_key: machine_key.into(), recipe_id, fit: false };
-                (take_out, format!("take out what recipe {recipe_id} has made of Debris"))
+                (take_out, format!("take out what recipe {recipe_id} has refined"))
             }
             IndustryJobState::Idle if throws_out => {
-                let Some((name, recipe_id, runs)) = SALVAGE.iter().find_map(|(name, recipe_id, a_run)| {
-                    let runs = (pieces(hold, name) / a_run).floor().min(MOST_RUNS);
-                    (runs >= 1.0).then_some((name, *recipe_id, runs as u32))
-                }) else {
+                let Some((name, recipe_id, runs)) = SALVAGE
+                    .iter()
+                    .find_map(|(name, recipe_id, a_run)| {
+                        let runs = (pieces(hold, name) / a_run).floor().min(MOST_RUNS);
+                        (runs >= 1.0).then_some((*name, *recipe_id, runs as u32))
+                    })
+                    .or_else(|| {
+                        if !refines_ore {
+                            return None;
+                        }
+                        ghost_world::chemistry::chemistry_data()
+                            .regoliths
+                            .iter()
+                            .find_map(|reg| {
+                                let runs = pieces(hold, &reg.name).floor().min(MOST_RUNS);
+                                (runs >= 1.0).then_some((
+                                    reg.name.as_str(),
+                                    reg.refine_recipe_id,
+                                    runs as u32,
+                                ))
+                            })
+                    })
+                else {
                     continue;
                 };
                 let (machine_key, keep) = (machine_key.into(), Vec::new());
@@ -75,10 +110,17 @@ fn is_salvage(slot: &IndustrySlot) -> bool {
     SALVAGE.iter().any(|(_, recipe_id, _)| slot.recipe_id == Some(*recipe_id))
 }
 
+fn is_regolith_recipe(slot: &IndustrySlot) -> bool {
+    ghost_world::chemistry::chemistry_data()
+        .regoliths
+        .iter()
+        .any(|reg| slot.recipe_id == Some(reg.refine_recipe_id))
+}
+
 fn is_own(state: &ArbiterState, machine_key: &str, slot: &IndustrySlot) -> bool {
     let is_put_in = state.active_jobs.get(machine_key) == slot.recipe_id.as_ref()
         && state.active_job_owners.get(machine_key).is_none_or(|owner| owner == REFINING);
-    is_salvage(slot) && slot.state != IndustryJobState::Idle && is_put_in
+    (is_salvage(slot) || is_regolith_recipe(slot)) && slot.state != IndustryJobState::Idle && is_put_in
 }
 
 fn pieces(hold: &Value, name: &str) -> f64 {
@@ -115,6 +157,27 @@ mod tests {
 
     fn processor(job: Value) -> Value {
         json!({"module_id": 7, "name": "Emergency Processor", "kind": "processor", "online": true, "job": job})
+    }
+
+    #[test]
+    fn mined_ore_is_refined_when_harvest_has_drop_and_refused_without_jettison_right() {
+        let idle = || processor(Value::Null);
+        let harvest_no_drop = r#"[{"do": "harvest", "kind": "Spar", "stock": 10}]"#;
+        let harvest_with_drop = r#"[{"do": "harvest", "kind": "Spar", "stock": 10, "drop": true}]"#;
+
+        // Without drop: true, harvest does not require Right::Jettison and P1:refine does not start.
+        assert!(ordered(idle(), &[("Pyroxenite", 5.0)], harvest_no_drop, false).is_empty());
+
+        // With drop: true, harvest requires Right::Jettison and P1:refine refines Pyroxenite (r16) in whole runs.
+        let orders = ordered(idle(), &[("Pyroxenite", 25.0)], harvest_with_drop, false);
+        assert_eq!(orders.len(), 1, "{orders:?}");
+        assert!(
+            matches!(
+                &orders[0].command,
+                ShipCommand::StartCraft { recipe_id, runs: 10, .. } if *recipe_id > 0
+            ),
+            "{orders:?}"
+        );
     }
 
     #[test]
