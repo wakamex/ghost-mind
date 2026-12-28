@@ -162,7 +162,11 @@ impl SessionLoadingWait {
 /// Returns `true` when `error` is a transient `WalletAddressMissing` or `"still loading"` refusal
 /// from a game session still finishing login or system transition.
 fn is_session_loading_refusal(error: &str) -> bool {
-    error.contains("WalletAddressMissing") || error.to_ascii_lowercase().contains("still loading")
+    let lower = error.to_ascii_lowercase();
+    error.contains("WalletAddressMissing")
+        || lower.contains("still loading")
+        || lower.contains("performsessionchangeinprogress")
+        || lower.contains("session change in progress")
 }
 
 #[cfg(test)]
@@ -171,6 +175,7 @@ mod session_loading_tests {
 
     #[tokio::test(start_paused = true)]
     async fn wallet_address_missing_pauses_5s_to_30s_recovers_and_expires_after_5m() {
+        assert!(is_session_loading_refusal("PerformSessionChangeInProgress"));
         assert!(is_session_loading_refusal(
             "game_error (-32000): The game refused it (WalletAddressMissing); the same call fails again until the situation changes"
         ));
