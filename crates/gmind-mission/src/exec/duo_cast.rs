@@ -11,6 +11,8 @@ use crate::exec::leap::COASTED_MPS;
 use crate::exec::pace::up_to;
 use crate::exec::route::come_to_rest;
 use crate::exec::shield;
+use crate::fuel::{FuelHeadroom, check_bingo_fuel_for_cast};
+use crate::overlay::SharedCastPolicy;
 use crate::resolve::{norm, object_ball_id, parse_vec3, resolve_stargate, sub};
 use crate::runner::{RunOptions, on_heap};
 use crate::safety::list_ships;
@@ -746,4 +748,234 @@ duo_cast ride partner=\"Lead\" gate_to \"SYS-B\"
         ensure_shield_down(&mut unshielded, "ride", &mut ctx).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(1), "unshielded ship must not stall");
     }
+
+    fn intent(ship: &str, depart_at_ms: u64, mass_t: f64, solo_cast_kg: f64, total_fuel_kg: f64, bingo_floor_kg: f64) -> CastIntent {
+        CastIntent {
+            ship: ship.to_owned(),
+            solar_system_id: 30001,
+            next_system_id: 30002,
+            depart_at_ms,
+            mass_t,
+            solo_cast_kg,
+            headroom: FuelHeadroom {
+                bay_fuel_kg: total_fuel_kg,
+                cargo_dfuel_kg: 0.0,
+                producible_dfuel_kg: 0.0,
+                total_fuel_kg,
+                return_casts: 1,
+                per_cast_kg: solo_cast_kg,
+                trip_home_kg: bingo_floor_kg * 0.5,
+                escape_reserve_kg: bingo_floor_kg * 0.5,
+                bingo_floor_kg,
+                ..FuelHeadroom::default()
+            },
+            in_combat_or_escape: false,
+            cloaked: false,
+            shielded: false,
+            aborted: false,
+        }
+    }
+
+    #[test]
+    fn shared_cast_enforces_economic_gate_bingo_rotation_and_rider_fallback() {
+        let mut policy = SharedCastPolicy {
+            enabled: true,
+            departure_window_s: 60,
+            max_wait_s: 90,
+            min_fuel_saved_kg: 50.0,
+            max_detour_hops: 0,
+        };
+
+        // 1. Economic gate: carrier carries 2 ships (combined 400 t -> carrier_cast_kg = 200 kg vs 220 kg solo sum = 20 kg saved < 50 kg).
+        let a_low_save = intent("Alpha", 10_000, 200.0, 100.0, 1_000.0, 300.0);
+        let b_low_save = intent("Beta", 20_000, 200.0, 120.0, 1_000.0, 300.0);
+        assert!(plan_shared_cast(&[a_low_save.clone(), b_low_save.clone()], &policy, "next").is_none());
+
+        // With higher solo cost on Beta (200 kg -> 300 kg solo sum vs 200 kg carrier = 100 kg saved >= 50 kg), plan forms.
+        let mut b_good = b_low_save;
+        b_good.solo_cast_kg = 200.0;
+        let plan = plan_shared_cast(&[a_low_save.clone(), b_good.clone()], &policy, "next").unwrap();
+        assert_eq!(plan.carrier, "Alpha");
+        assert_eq!(plan.riders, vec!["Beta".to_owned()]);
+        assert!(plan.estimated_fuel_saved_kg >= 50.0);
+
+        // 2. Combined-mass carrier bingo-fuel refusal: Alpha passes solo (450 - 100 = 350 >= 300),
+        //    but fails combined-mass cast (450 - 200 = 250 < 300), so Beta must not pick Alpha and
+        //    when Beta is shielded, no carrier is eligible.
+        let mut a_tight = a_low_save;
+        a_tight.headroom.total_fuel_kg = 450.0;
+        a_tight.headroom.bay_fuel_kg = 450.0;
+        let mut b_shielded = b_good.clone();
+        b_shielded.shielded = true;
+        assert!(plan_shared_cast(&[a_tight, b_shielded], &policy, "next").is_none());
+
+        // 3. 2-hop carrier rotation: Hop 1 picks Alpha (higher fuel margin: 1200 vs 900);
+        //    after deducting hop 1 carrier fuel (400 kg) from Alpha (now 800 vs 900), Hop 2 rotates to Beta.
+        let mut hop1_a = intent("Alpha", 10_000, 200.0, 150.0, 1_200.0, 300.0);
+        let hop1_b = intent("Beta", 25_000, 200.0, 220.0, 900.0, 300.0);
+        let p1 = plan_shared_cast(&[hop1_a.clone(), hop1_b.clone()], &policy, "hop1").unwrap();
+        assert_eq!(p1.carrier, "Alpha");
+        hop1_a.headroom.total_fuel_kg -= p1.carrier_cast_kg;
+        hop1_a.headroom.bay_fuel_kg = hop1_a.headroom.total_fuel_kg;
+        // On hop 2 both have same efficiency (100 kg solo each on 200 t + 100 t rider = 150 kg vs 220 kg).
+        let hop2_a = intent("Alpha", 80_000, 100.0, 110.0, hop1_a.headroom.total_fuel_kg, 300.0);
+        let hop2_b = intent("Beta", 90_000, 200.0, 110.0, hop1_b.headroom.total_fuel_kg, 300.0);
+        let p2 = plan_shared_cast(&[hop2_a, hop2_b], &policy, "hop2").unwrap();
+        assert_eq!(p2.carrier, "Beta");
+
+        // 4. Rider solo fallback on carrier abort, combat/escape, or max_wait_s timeout.
+        let mut carrier = intent("Alpha", 10_000, 200.0, 100.0, 1_000.0, 300.0);
+        assert_eq!(
+            resolve_rider_action(Some(&carrier), 30, &policy),
+            RiderAction::RideWith { carrier: "Alpha".to_owned() }
+        );
+        assert!(matches!(
+            resolve_rider_action(Some(&carrier), 90, &policy),
+            RiderAction::SoloFallback { .. }
+        ));
+        carrier.aborted = true;
+        assert!(matches!(
+            resolve_rider_action(Some(&carrier), 10, &policy),
+            RiderAction::SoloFallback { .. }
+        ));
+        carrier.aborted = false;
+        carrier.in_combat_or_escape = true;
+        assert!(matches!(
+            resolve_rider_action(Some(&carrier), 10, &policy),
+            RiderAction::SoloFallback { .. }
+        ));
+        policy.enabled = false;
+        assert!(plan_shared_cast(&[b_good], &policy, "next").is_none());
+    }
+}
+
+/// Short-lived rendezvous/intent message exchanged via `gmind-comms` for N-ship shared casting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CastIntent {
+    pub ship: String,
+    pub solar_system_id: u64,
+    pub next_system_id: u64,
+    pub depart_at_ms: u64,
+    pub mass_t: f64,
+    pub solo_cast_kg: f64,
+    pub headroom: FuelHeadroom,
+    pub in_combat_or_escape: bool,
+    pub cloaked: bool,
+    pub shielded: bool,
+    pub aborted: bool,
+}
+
+/// Planned N-ship shared cast for one hop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedCastPlan {
+    pub carrier: String,
+    pub riders: Vec<String>,
+    pub combined_mass_t: f64,
+    pub carrier_cast_kg: f64,
+    pub estimated_fuel_saved_kg: f64,
+    pub wait_s: u64,
+}
+
+/// Action for a rider waiting on a planned shared cast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RiderAction {
+    RideWith { carrier: String },
+    SoloFallback { reason: String },
+}
+
+/// Plans an opportunistic N-ship shared cast for friendly ships in the same system heading to the
+/// same next hop (`max_detour_hops == 0`) within `policy.departure_window_s`.
+///
+/// Enforces combined-mass bingo-fuel safety (`check_bingo_fuel_for_cast`) on the carrier, skips
+/// any ship that is in combat/escape, cloaked, shielded, or aborted, requires
+/// `estimated_fuel_saved_kg >= policy.min_fuel_saved_kg`, and selects the eligible carrier with
+/// the highest post-cast fuel margin (naturally rotating carriers across multi-hop chains).
+pub fn plan_shared_cast(
+    intents: &[CastIntent],
+    policy: &SharedCastPolicy,
+    destination_label: &str,
+) -> Option<SharedCastPlan> {
+    if !policy.enabled || intents.len() < 2 {
+        return None;
+    }
+    let eligible: Vec<&CastIntent> = intents
+        .iter()
+        .filter(|i| !i.aborted && !i.in_combat_or_escape && !i.cloaked && !i.shielded)
+        .collect();
+    if eligible.len() < 2 {
+        return None;
+    }
+    let sys = eligible[0].solar_system_id;
+    let next = eligible[0].next_system_id;
+    if eligible.iter().any(|i| i.solar_system_id != sys || i.next_system_id != next) {
+        return None;
+    }
+    let min_depart = eligible.iter().map(|i| i.depart_at_ms).min()?;
+    let max_depart = eligible.iter().map(|i| i.depart_at_ms).max()?;
+    let spread_s = (max_depart.saturating_sub(min_depart)).div_ceil(1000);
+    if spread_s > policy.departure_window_s || spread_s > policy.max_wait_s {
+        return None;
+    }
+
+    let combined_mass_t: f64 = eligible.iter().map(|i| i.mass_t.max(1.0)).sum();
+    let solo_sum_kg: f64 = eligible.iter().map(|i| i.solo_cast_kg.max(0.0)).sum();
+
+    let mut best: Option<(f64, SharedCastPlan)> = None;
+    for carrier in &eligible {
+        let carrier_cast_kg =
+            carrier.solo_cast_kg.max(0.0) * (combined_mass_t / carrier.mass_t.max(1.0));
+        if check_bingo_fuel_for_cast(&carrier.headroom, carrier_cast_kg, destination_label).is_err() {
+            continue;
+        }
+        let saved_kg = solo_sum_kg - carrier_cast_kg;
+        if saved_kg < policy.min_fuel_saved_kg {
+            continue;
+        }
+        let margin_kg =
+            carrier.headroom.total_fuel_kg - carrier_cast_kg - carrier.headroom.bingo_floor_kg;
+        let riders: Vec<String> = eligible
+            .iter()
+            .filter(|i| i.ship != carrier.ship)
+            .map(|i| i.ship.clone())
+            .collect();
+        let plan = SharedCastPlan {
+            carrier: carrier.ship.clone(),
+            riders,
+            combined_mass_t,
+            carrier_cast_kg,
+            estimated_fuel_saved_kg: saved_kg,
+            wait_s: spread_s,
+        };
+        if best.as_ref().is_none_or(|(bm, _)| margin_kg > *bm) {
+            best = Some((margin_kg, plan));
+        }
+    }
+    best.map(|(_, plan)| plan)
+}
+
+/// Hard anti-stall fallback for riders waiting on a shared cast: immediately falls back to solo
+/// cast if `waited_s >= policy.max_wait_s` or the carrier aborts, flees/fights, cloaks, or shields.
+pub fn resolve_rider_action(
+    carrier_intent: Option<&CastIntent>,
+    waited_s: u64,
+    policy: &SharedCastPolicy,
+) -> RiderAction {
+    if waited_s >= policy.max_wait_s {
+        return RiderAction::SoloFallback {
+            reason: format!("rendezvous wait reached max_wait_s ({} s)", policy.max_wait_s),
+        };
+    }
+    let Some(carrier) = carrier_intent else {
+        return RiderAction::SoloFallback { reason: "carrier intent missing".to_owned() };
+    };
+    if carrier.aborted {
+        return RiderAction::SoloFallback { reason: "carrier aborted shared cast".to_owned() };
+    }
+    if carrier.in_combat_or_escape {
+        return RiderAction::SoloFallback { reason: "carrier entered combat or escape".to_owned() };
+    }
+    if carrier.cloaked || carrier.shielded {
+        return RiderAction::SoloFallback { reason: "carrier cloaked or raised shield".to_owned() };
+    }
+    RiderAction::RideWith { carrier: carrier.ship.clone() }
 }

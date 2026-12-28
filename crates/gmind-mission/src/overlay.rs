@@ -125,6 +125,51 @@ pub fn resolve_overlay_relative(raw: &str, overlay_path: Option<&Path>) -> PathB
     p
 }
 
+/// Parameterized policy for N-ship opportunistic shared/chain casting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SharedCastPolicy {
+    /// Opt-in toggle for opportunistic N-ship shared casting (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Maximum departure time spread (seconds) for matching friendly ships (default 60 s).
+    #[serde(default = "default_shared_cast_departure_window_s")]
+    pub departure_window_s: u64,
+    /// Hard cap on rendezvous wait (seconds) before riders fall back to solo cast (default 90 s).
+    #[serde(default = "default_shared_cast_max_wait_s")]
+    pub max_wait_s: u64,
+    /// Minimum estimated combined fuel saved (kg) required to form a shared cast (default 50 kg).
+    #[serde(default = "default_shared_cast_min_fuel_saved_kg")]
+    pub min_fuel_saved_kg: f64,
+    /// Maximum allowed detour hops (v1 keeps 0: same destination or shared next hop).
+    #[serde(default)]
+    pub max_detour_hops: u32,
+}
+
+fn default_shared_cast_departure_window_s() -> u64 {
+    60
+}
+
+fn default_shared_cast_max_wait_s() -> u64 {
+    90
+}
+
+fn default_shared_cast_min_fuel_saved_kg() -> f64 {
+    50.0
+}
+
+impl Default for SharedCastPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            departure_window_s: default_shared_cast_departure_window_s(),
+            max_wait_s: default_shared_cast_max_wait_s(),
+            min_fuel_saved_kg: default_shared_cast_min_fuel_saved_kg(),
+            max_detour_hops: 0,
+        }
+    }
+}
+
 /// One private avoid zone (for example a known hostile camp or kill zone), or a place that stops slugs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -335,6 +380,9 @@ pub struct LocalOverlay {
     /// Optional minimum hours played required for overlay-driven `opportunistic_attack` targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opportunistic_min_hours: Option<f64>,
+    /// Parameterized policy for N-ship opportunistic shared/chain casting.
+    #[serde(default)]
+    pub shared_cast: SharedCastPolicy,
     /// Explicit per-pilot baby classification (`"42001" = true|false`, e.g. from dossier archetype).
     /// Pilots marked `true` are never attacked by `opportunistic_attack`; when this map is
     /// non-empty (or `opportunistic_require_known_adult` is true), unknown/missing pilots are

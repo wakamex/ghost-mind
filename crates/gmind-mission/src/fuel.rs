@@ -417,7 +417,7 @@ impl FuelMaterialKind {
 }
 
 /// Full fuel & production headroom accounting computed from live fuel bays and `list_cargo`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FuelHeadroom {
     pub bay_fuel_kg: f64,
     pub cargo_dfuel_kg: f64,
