@@ -932,4 +932,34 @@ mod tests {
         stack.follow(&mut state, &mut failures, &mut status, None, &opts);
         assert!(state.failed_missions.is_empty());
     }
+
+    #[test]
+    fn queue_next_keeps_running_flying_mission_and_assigns_next_priority() {
+        let mk = |id: &str, priority: u32| StackFileEntry {
+            assignment_id: None,
+            id: id.into(),
+            priority,
+            path: format!("{id}.json"),
+            params: BTreeMap::new(),
+        };
+        let mut stack = StackFile { format: 1, missions: vec![mk("haul-1", 1)] };
+        let flying = |entry: &StackFileEntry| {
+            Ok(StackProgress {
+                id: entry.id.clone(),
+                priority: entry.priority,
+                state: StackedState::Flies,
+                steps: 2,
+                steps_left: Vec::new(),
+                repeats: false,
+                due_ms: None,
+                error: None,
+            })
+        };
+        stack.queue_next(mk("haul-2", 1), flying).unwrap();
+        assert_eq!(stack.missions.len(), 2);
+        assert_eq!(stack.missions[0].id, "haul-1");
+        assert_eq!(stack.missions[0].priority, 1);
+        assert_eq!(stack.missions[1].id, "haul-2");
+        assert_eq!(stack.missions[1].priority, 2);
+    }
 }

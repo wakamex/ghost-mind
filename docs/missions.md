@@ -250,6 +250,15 @@ To let it know what others have seen, or fields you know from elsewhere, write t
 
 `places` are the points where wrecks have been, `wrecks` says how many have been seen there in all, and `exchanges` after how many times that the game put them out. `emptied_ms`, which you may leave out, is the time (Unix, in milliseconds) when a ship last emptied the field or set out for it. The round reads the file each time it chooses and never writes it. What your own ship has seen counts for more with every round.
 
+### Queueing the next flying mission (`--next`)
+
+By default, `gmind stack add` and `gmind comms fly` replace the currently flying mission. Pass `--next` to queue a flying mission next in line after the one under way:
+
+- `gmind stack add stack.toml --next next-haul.json`
+- `gmind comms fly ALIAS next-haul.json --next`
+
+The queued mission is assigned the next priority number (`max + 1`) and starts automatically the moment the current mission finishes cleanly. If the preceding foreground mission fails fatally or is dropped by an escape, unstarted foreground missions queued behind it are not launched blindly; they are dropped with a `queued_mission_dropped` log record naming the failed or escaped predecessor (while background craft goals and `bingo-home` stay).
+
 ### Can hand-overs (can_put and can_take)
 
 Two steps handle jetcan transfers between ships in one mission without scripts or fixed sleeps:
