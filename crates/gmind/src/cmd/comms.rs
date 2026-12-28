@@ -666,7 +666,7 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 let flies = if viewer.fly.is_some() { " and flies" } else { "" };
                 let also: Vec<&str> = viewer.fly.iter().flatten().map(|right| right.as_str()).collect();
                 let also = if also.is_empty() { String::new() } else { format!(", and may also: {}", also.join(", ")) };
-                println!("{} sees{flies} your ship until {} (UTC){also}.", viewer.alias, viewer.until());
+                println!("{} sees{flies} your ship until {} (UTC){also}.", viewer.alias, viewer.until_utc());
             }
             println!("They do while `gmind daemon run --log FILE` runs. End it with `gmind comms unshare NAME`.");
             Ok(())
@@ -859,7 +859,7 @@ fn viewers_json(viewers: &[gmind_comms::Viewer]) -> Result<Vec<Value>> {
             "alias": viewer.alias,
             "npub": viewer.npub()?,
             "until_s": viewer.until_s,
-            "until_utc": viewer.until(),
+            "until_utc": viewer.until_utc(),
             "fly": viewer.fly.is_some(),
             "rights": rights,
         }));

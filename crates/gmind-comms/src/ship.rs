@@ -59,6 +59,7 @@ const LISTS: [&str; 3] = ["list_cargo", "list_modules", "list_sections"];
 /// Everything else comes together in one report.
 pub(crate) const NOW: &str = "now";
 const START: &str = "start";
+const SHARE: &str = "share";
 /// What somebody who may fly the ship wants it to do goes the other way.
 pub(crate) const ORDER: &str = "order";
 /// External target shield readings pushed by an authorized co-pilot.
@@ -151,6 +152,73 @@ pub struct Viewer {
     pub fly: Option<Vec<Right>>,
 }
 
+/// Formats a Unix timestamp in seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_utc_timestamp(secs: u64) -> String {
+    let day = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    format!("{}T{hour:02}:{min:02}:{sec:02}Z", civil_date(day))
+}
+
+/// Share access metadata reported to a viewer in a watched ship's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShipAccess {
+    /// Until when the viewer's access holds, in seconds since 1970.
+    pub until_s: u64,
+    /// Human-readable UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub until_utc: String,
+    /// `None` if view-only; `Some(rights)` if allowed to fly the ship with those extra rights.
+    pub fly: Option<Vec<Right>>,
+    /// Timestamp (ms since 1970) when the owner's daemon observed this grant.
+    pub observed_at_ms: u64,
+}
+
+impl ShipAccess {
+    /// Parses a `kind == "meta", name == "share"` record line from a watched ship's log.
+    pub fn from_record_line(line: &str) -> Option<Self> {
+        let record: Value = serde_json::from_str(line).ok()?;
+        if record["kind"].as_str()? != "meta" || record["name"].as_str()? != SHARE {
+            return None;
+        }
+        let observed_at_ms = record["ts_ms"].as_u64()?;
+        let payload = record.get("payload")?;
+        let until_s = payload["until_s"].as_u64()?;
+        let until_utc = payload["until_utc"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_utc_timestamp(until_s));
+        let fly = match payload.get("fly") {
+            Some(Value::Array(items)) => {
+                let mut rights = Vec::with_capacity(items.len());
+                for item in items {
+                    let right: Right = serde_json::from_value(item.clone()).ok()?;
+                    rights.push(right);
+                }
+                Some(rights)
+            }
+            Some(Value::Null) | None => None,
+            _ => return None,
+        };
+        Some(Self { until_s, until_utc, fly, observed_at_ms })
+    }
+}
+
+/// Returns the latest reported share access from a watched ship's `.ndjson` log.
+pub fn latest_ship_access(log_path: &Path) -> Result<Option<ShipAccess>> {
+    if !log_path.exists() {
+        return Ok(None);
+    }
+    let mut latest = None;
+    for line in LogLines::new(log_path) {
+        if let Some(access) = ShipAccess::from_record_line(&line) {
+            latest = Some(access);
+        }
+    }
+    Ok(latest)
+}
+
 impl Viewer {
     /// The day (UTC) on which that ends.
     pub fn until(&self) -> String {
@@ -160,6 +228,33 @@ impl Viewer {
     /// Bech32 npub of this viewer.
     pub fn npub(&self) -> Result<String> {
         pubkey_to_npub(&self.key)
+    }
+
+    /// The exact UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) on which that ends.
+    pub fn until_utc(&self) -> String {
+        format_utc_timestamp(self.until_s)
+    }
+
+    /// Builds the synthetic `meta`/`share` record line sent to this viewer.
+    fn share_record(&self, ts_ms: u64, seq: u64) -> String {
+        let fly: Value = match &self.fly {
+            Some(rights) => Value::Array(rights.iter().map(|r| Value::String(r.as_str().to_owned())).collect()),
+            None => Value::Null,
+        };
+        serde_json::json!({
+            "v": 1,
+            "seq": seq,
+            "ts_ms": ts_ms,
+            "src": "gmind-comms",
+            "kind": "meta",
+            "name": SHARE,
+            "payload": {
+                "until_s": self.until_s,
+                "until_utc": self.until_utc(),
+                "fly": fly,
+            }
+        })
+        .to_string()
     }
 
     /// Whether they may fly the ship, and with missions that do this.
@@ -389,6 +484,7 @@ impl ReceivedRecord {
         }
         let topic = match record["kind"].as_str()? {
             "meta" if name == START => START.to_owned(),
+            "meta" if name == SHARE => SHARE.to_owned(),
             "poll" if record.get("result").is_none() => return None,
             "poll" if STATE.contains(&name) => NOW.to_owned(),
             "poll" => name.to_owned(),
@@ -561,15 +657,49 @@ impl Post {
     }
 }
 
+/// The last grant observed for a viewer and the `(ts_ms, seq)` stamped on its `share` record.
+struct GrantStamp {
+    until_s: u64,
+    fly: Option<Vec<Right>>,
+    ts_ms: u64,
+    seq: u64,
+}
+
 /// Hands the ship's news to those who see it.
 #[derive(Default)]
 struct Sender {
     post: Option<Post>,
     /// What each of them has got of each topic, if it went well, and when.
     sent: HashMap<(PublicKey, &'static str), (Option<u64>, Instant)>,
+    /// The last grant observed for each viewer, and the `(ts_ms, seq)` stamped on its `share` record.
+    grants: HashMap<PublicKey, GrantStamp>,
 }
 
 impl Sender {
+    /// Returns the `(ts_ms, seq)` stamp for `viewer`'s current grant, advancing it only when `until_s` or `fly` changes.
+    fn grant_stamp(grants: &mut HashMap<PublicKey, GrantStamp>, viewer: &Viewer) -> (u64, u64) {
+        let now_ms = now_unix_secs() * 1_000;
+        match grants.get_mut(&viewer.key) {
+            Some(stamp) if stamp.until_s == viewer.until_s && stamp.fly == viewer.fly => (stamp.ts_ms, stamp.seq),
+            Some(stamp) => {
+                let next_ts = now_ms.max(stamp.ts_ms);
+                let next_seq = if next_ts == stamp.ts_ms { stamp.seq + 1 } else { 0 };
+                stamp.until_s = viewer.until_s;
+                stamp.fly = viewer.fly.clone();
+                stamp.ts_ms = next_ts;
+                stamp.seq = next_seq;
+                (next_ts, next_seq)
+            }
+            None => {
+                grants.insert(
+                    viewer.key,
+                    GrantStamp { until_s: viewer.until_s, fly: viewer.fly.clone(), ts_ms: now_ms, seq: 0 },
+                );
+                (now_ms, 0)
+            }
+        }
+    }
+
     /// Sends each of them what is new for them, and tells how that went. A list waits for `list_waits` after its last
     /// report.
     async fn send(
@@ -580,6 +710,7 @@ impl Sender {
         list_waits: Duration,
     ) -> Vec<(String, Result<()>)> {
         self.sent.retain(|(key, _), _| viewers.iter().any(|viewer| viewer.key == *key));
+        self.grants.retain(|key, _| viewers.iter().any(|viewer| viewer.key == *key));
         if viewers.is_empty() || !self.post.as_ref().is_some_and(|post| post.leads_to(viewers)) {
             if let Some(old) = self.post.take() {
                 old.close().await;
@@ -600,7 +731,19 @@ impl Sender {
         for viewer in viewers {
             let mut all = Ok(());
             for topic in [NOW].into_iter().chain(LISTS) {
-                let Some((content, text)) = ship.report(topic) else { continue };
+                let Some((base_content, mut text)) = ship.report(topic) else { continue };
+                let content = if topic == NOW {
+                    let (ts_ms, seq) = Self::grant_stamp(&mut self.grants, viewer);
+                    let share_line = viewer.share_record(ts_ms, seq);
+                    text.push('\n');
+                    text.push_str(&share_line);
+                    let mut h = DefaultHasher::new();
+                    base_content.hash(&mut h);
+                    share_line.hash(&mut h);
+                    h.finish()
+                } else {
+                    base_content
+                };
                 let waits = if topic == NOW { Duration::ZERO } else { list_waits };
                 let last = self.sent.get(&(viewer.key, topic));
                 if last.is_some_and(|(told, when)| *told == Some(content) || when.elapsed() < waits) {
@@ -714,6 +857,8 @@ struct ShipLog {
     log: DayLog,
     /// How far each topic is written down.
     newest: HashMap<String, (u64, u64)>,
+    /// Last `(until_s, fly)` grant written, so owner daemon restarts do not duplicate unchanged share records.
+    last_share: Option<(u64, Option<Vec<Right>>)>,
 }
 
 impl ShipLogs {
@@ -734,10 +879,24 @@ impl ShipLogs {
         };
         for record in report.lines().filter_map(ReceivedRecord::of) {
             let is_start = record.topic == START;
+            let is_share = record.topic == SHARE;
             let newest = ship.newest.entry(record.topic).or_default();
             if record.at > *newest {
-                ship.log.write(&record.line, record.at.0, is_start)?;
                 *newest = record.at;
+                if is_share
+                    && let Some(access) = ShipAccess::from_record_line(&record.line)
+                {
+                    let grant = (access.until_s, access.fly.clone());
+                    if ship.last_share.as_ref() == Some(&grant) {
+                        continue;
+                    }
+                    ship.last_share = Some(grant);
+                    ship.log.write(&record.line, record.at.0, false)?;
+                    let mode = if access.fly.is_some() { "see+fly" } else { "see" };
+                    eprintln!("gmind comms watch: {alias}'s ship access ({mode}) until {}", access.until_utc);
+                } else {
+                    ship.log.write(&record.line, record.at.0, is_start)?;
+                }
             }
         }
         Ok(())
@@ -749,11 +908,17 @@ impl ShipLog {
     fn open(path: PathBuf) -> Result<Self> {
         let log = DayLog::open(path.clone()).with_context(|| format!("opening the log {}", path.display()))?;
         let mut newest: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut last_share = None;
         for record in LogLines::new(&path).filter_map(|line| ReceivedRecord::of(&line)) {
+            if record.topic == SHARE
+                && let Some(access) = ShipAccess::from_record_line(&record.line)
+            {
+                last_share = Some((access.until_s, access.fly));
+            }
             let at = newest.entry(record.topic).or_default();
             *at = record.at.max(*at);
         }
-        Ok(Self { log, newest })
+        Ok(Self { log, newest, last_share })
     }
 }
 
@@ -888,7 +1053,11 @@ mod tests {
         bob.knows(&[("Alice", &alice)]);
         bob.publishes(&[], &[]).await;
         let seen = CommsConfig::load(&bob.config).unwrap().inbox_path.with_file_name("ships").join("Alice.ndjson");
-        let has = |records: &[String]| std::fs::read_to_string(&seen).is_ok_and(|log| log.lines().eq(records));
+        let has = |records: &[String]| {
+            std::fs::read_to_string(&seen).is_ok_and(|log| {
+                log.lines().filter(|line| ShipAccess::from_record_line(line).is_none()).eq(records)
+            })
+        };
 
         let watcher = watches(&bob);
         let daemon = Daemon::of(&alice).await;
@@ -934,7 +1103,12 @@ mod tests {
 
         // A watcher that starts again gets the last reports again, and writes down only what is new.
         watcher.abort();
-        expected = std::fs::read_to_string(&seen).unwrap().lines().map(str::to_owned).collect();
+        expected = std::fs::read_to_string(&seen)
+            .unwrap()
+            .lines()
+            .filter(|line| ShipAccess::from_record_line(line).is_none())
+            .map(str::to_owned)
+            .collect();
         let watcher = watches(&bob);
         daemon.logs(&[record(32, "poll", "get_ship_state", "gone")]);
         expected.push(record(32, "poll", "get_ship_state", "gone"));
@@ -1227,5 +1401,93 @@ mod tests {
             written,
             [report[0].clone(), future_decision, future_event, future_list].join("\n") + "\n"
         );
+    }
+
+    #[test]
+    fn share_record_roundtrips_and_ship_logs_track_latest_access() {
+        let key = Keys::generate().public_key();
+        let view_only = Viewer { alias: "bob".into(), key, until_s: 1_800_000_000, fly: None };
+        assert_eq!(view_only.until_utc(), "2027-01-15T08:00:00Z");
+        let line1 = view_only.share_record(1_799_900_000_000, 0);
+        let line1_restarted = view_only.share_record(1_799_900_000_500, 0);
+        let parsed1 = ShipAccess::from_record_line(&line1).unwrap();
+        assert_eq!(parsed1.until_s, 1_800_000_000);
+        assert_eq!(parsed1.until_utc, "2027-01-15T08:00:00Z");
+        assert_eq!(parsed1.fly, None);
+        assert_eq!(parsed1.observed_at_ms, 1_799_900_000_000);
+
+        let can_fly = Viewer {
+            alias: "bob".into(),
+            key,
+            until_s: 1_800_086_400,
+            fly: Some(vec![Right::OtherShips]),
+        };
+        let line2 = can_fly.share_record(1_799_900_001_000, 0);
+        let parsed2 = ShipAccess::from_record_line(&line2).unwrap();
+        assert_eq!(parsed2.until_s, 1_800_086_400);
+        assert_eq!(parsed2.until_utc, "2027-01-16T08:00:00Z");
+        assert_eq!(parsed2.fly, Some(vec![Right::OtherShips]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox.ndjson");
+        let ship_log = dir.path().join("ships").join("alice.ndjson");
+        let mut logs = ShipLogs::beside(&inbox);
+        logs.take("alice", &line1).unwrap();
+        // Repeating the same stamp is deduplicated.
+        logs.take("alice", &line1).unwrap();
+        // Owner daemon restart with a newer stamp but unchanged grant is also deduplicated.
+        logs.take("alice", &line1_restarted).unwrap();
+        let mut reopened = ShipLogs::beside(&inbox);
+        reopened.take("alice", &view_only.share_record(1_799_900_000_900, 0)).unwrap();
+        assert_eq!(std::fs::read_to_string(&ship_log).unwrap().lines().count(), 1);
+        assert_eq!(latest_ship_access(&ship_log).unwrap(), Some(parsed1));
+
+        // Extending the share with a newer stamp writes a new line and updates latest_ship_access.
+        reopened.take("alice", &line2).unwrap();
+        assert_eq!(std::fs::read_to_string(&ship_log).unwrap().lines().count(), 2);
+        assert_eq!(latest_ship_access(&ship_log).unwrap(), Some(parsed2));
+    }
+
+    #[tokio::test]
+    async fn viewer_sees_share_expiry_and_receives_extension_without_new_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_relay, url) = relay(LocalRelayBuilder::default).await;
+        let alice = Member::new(dir.path(), "alice", &[&url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&url]).await;
+        alice.knows(&[("bob", &bob)]);
+        bob.knows(&[("alice", &alice)]);
+        bob.publishes(&[], &[]).await;
+
+        share_ship(&alice.config, &alice.roster, "bob", 1, None).unwrap();
+        let initial_until = ship_viewers(&alice.config, &alice.roster).unwrap()[0].until_s;
+
+        let daemon = Daemon::of(&alice).await;
+        let watch = watches(&bob);
+        daemon.logs(&[record(1, "poll", "get_vitals", "whole")]);
+
+        let bob_ship_log = CommsConfig::load(&bob.config).unwrap().inbox_path.with_file_name("ships").join("alice.ndjson");
+        until("bob receives initial share access", || {
+            latest_ship_access(&bob_ship_log)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.until_s == initial_until && a.fly.is_none())
+        })
+        .await;
+
+        // Extend the share and grant fly permission WITHOUT logging any new telemetry.
+        share_ship(&alice.config, &alice.roster, "bob", 3, Some(vec![Right::OtherShips])).unwrap();
+        let extended_until = ship_viewers(&alice.config, &alice.roster).unwrap()[0].until_s;
+        assert!(extended_until > initial_until);
+
+        until("bob receives extended share access", || {
+            latest_ship_access(&bob_ship_log)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.until_s == extended_until && a.fly == Some(vec![Right::OtherShips]))
+        })
+        .await;
+
+        daemon.shows.abort();
+        watch.abort();
     }
 }
