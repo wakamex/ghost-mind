@@ -569,34 +569,77 @@ pub fn emergency_generator_c_fuel_conflict(modules: &Value, policy: &FuelPolicy)
         .map(|m| m["module_id"].clone())
 }
 
-/// On a dual-reactor hull with both an online `C-Reactor` and an offline `D-Reactor`, returns
-/// `Some((c_reactor_module_id, d_reactor_module_id))` when sustained combat or rising internal
-/// temperature (`internal_k >= 450 K` in combat or `>= 600 K` anytime) warrants flipping to
-/// `D-Reactor` to avoid the 800 K cast lock on high-inefficiency C-Fuel.
-pub fn dual_reactor_combat_switch(
+/// One safe single-step reactor transition on a dual-reactor hull. Always brings the target
+/// reactor online before taking the previous reactor offline so the ship is never unpowered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReactorFlip {
+    BringOnline(Value),
+    TakeOffline(Value),
+}
+
+/// Returns `true` when `modules` contains a fitted D-Reactor.
+pub fn has_d_reactor(modules: &Value) -> bool {
+    modules["modules"]
+        .as_array()
+        .is_some_and(|list| {
+            list.iter().any(|m| {
+                m["name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("d-reactor"))
+            })
+        })
+}
+
+/// Computes the next safe reactor switch step on a dual-reactor hull (`C-Reactor` + `D-Reactor`).
+///
+/// - Switches to `D-Reactor` when `guns_online || in_combat || internal_k >= 450.0`.
+/// - Switches back to `C-Reactor` once `!guns_online && !in_combat && internal_k < 380.0`.
+/// - Always brings the target reactor online BEFORE taking the other offline (never both off).
+pub fn dual_reactor_step(
     modules: &Value,
     internal_k: f64,
     in_combat: bool,
-) -> Option<(Value, Value)> {
-    let needs_flip = (in_combat && internal_k >= 450.0) || internal_k >= 600.0;
-    if !needs_flip {
-        return None;
-    }
+    guns_online: bool,
+) -> Option<ReactorFlip> {
     let list = modules["modules"].as_array()?;
-    let online_c = list.iter().find(|m| {
-        m["online"] == true
-            && (m["type_id"].as_u64() == Some(TYPE_ID_C_REACTOR)
-                || m["name"]
-                    .as_str()
-                    .is_some_and(|n| n.to_ascii_lowercase().contains("c-reactor")))
-    })?;
-    let offline_d = list.iter().find(|m| {
-        m["online"] == false
-            && m["name"]
+    let c_mod = list.iter().find(|m| {
+        m["type_id"].as_u64() == Some(TYPE_ID_C_REACTOR)
+            || m["name"]
                 .as_str()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("d-reactor"))
+                .is_some_and(|n| n.to_ascii_lowercase().contains("c-reactor"))
     })?;
-    Some((online_c["module_id"].clone(), offline_d["module_id"].clone()))
+    let d_mod = list.iter().find(|m| {
+        m["name"]
+            .as_str()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("d-reactor"))
+    })?;
+    let c_online = c_mod["online"] == true;
+    let d_online = d_mod["online"] == true;
+    let c_id = c_mod["module_id"].clone();
+    let d_id = d_mod["module_id"].clone();
+
+    let want_d = guns_online || in_combat || internal_k >= 450.0;
+    let want_c = !guns_online && !in_combat && internal_k < 380.0;
+
+    if want_d {
+        if !d_online {
+            Some(ReactorFlip::BringOnline(d_id))
+        } else if c_online {
+            Some(ReactorFlip::TakeOffline(c_id))
+        } else {
+            None
+        }
+    } else if want_c {
+        if !c_online {
+            Some(ReactorFlip::BringOnline(c_id))
+        } else if d_online {
+            Some(ReactorFlip::TakeOffline(d_id))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 fn is_oxidiser_item(item: &Value) -> bool {
@@ -1102,7 +1145,20 @@ mod tests {
             {"module_id": 30, "type_id": 98998, "name": "D-Reactor", "online": false},
         ]});
         assert_eq!(emergency_generator_c_fuel_conflict(&mods, &pol), Some(json!(20)));
-        assert_eq!(dual_reactor_combat_switch(&mods, 460.0, true), Some((json!(10), json!(30))));
-        assert_eq!(dual_reactor_combat_switch(&mods, 350.0, true), None);
+        // Safe 2-step flip to D-Reactor when guns go online or hull heats >= 450 K (never both off):
+        assert_eq!(dual_reactor_step(&mods, 460.0, true, true), Some(ReactorFlip::BringOnline(json!(30))));
+        let both_on = json!({"modules": [
+            {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": true},
+            {"module_id": 30, "type_id": 98998, "name": "D-Reactor", "online": true},
+        ]});
+        assert_eq!(dual_reactor_step(&both_on, 460.0, true, true), Some(ReactorFlip::TakeOffline(json!(10))));
+        let d_only = json!({"modules": [
+            {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": false},
+            {"module_id": 30, "type_id": 98998, "name": "D-Reactor", "online": true},
+        ]});
+        // Hysteresis: stays on D-Reactor at 410 K, flips back to C-Reactor once cooled < 380 K and out of combat:
+        assert_eq!(dual_reactor_step(&d_only, 410.0, false, false), None);
+        assert_eq!(dual_reactor_step(&d_only, 350.0, false, false), Some(ReactorFlip::BringOnline(json!(10))));
+        assert_eq!(dual_reactor_step(&both_on, 350.0, false, false), Some(ReactorFlip::TakeOffline(json!(30))));
     }
 }

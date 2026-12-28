@@ -55,8 +55,9 @@ use crate::exec::wreck_clock::chance_of_exchange;
 use crate::exec::wreck_fields::wreck_table_beside;
 use crate::friends::Partner;
 use crate::fuel::{
-    BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelMaterialKind, MIN_LOADABLE_FUEL_STACK_KG, TANK_FULL_FRAC,
-    compute_fuel_headroom_for_family, emergency_generator_c_fuel_conflict, estimate_goal_trip_fuel_kg,
+    BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelMaterialKind, MIN_LOADABLE_FUEL_STACK_KG, ReactorFlip,
+    TANK_FULL_FRAC, compute_fuel_headroom_for_family, dual_reactor_step, emergency_generator_c_fuel_conflict,
+    estimate_goal_trip_fuel_kg, has_d_reactor,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
 use crate::slug_print::{
@@ -2079,13 +2080,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (fuel_kg, cargo) = snap.fuel.zip(self.polls.cached_cargo())?;
         let casts = policy.estimate_return_casts(snap.solar_system_id, snap.position, false);
         let (per_cast_kg, reserve_kg) = (policy.effective_per_cast_kg(), policy.effective_escape_reserve_kg());
+        let c_fuel_only = policy.uses_c_fuel()
+            && !self.polls.cached_modules().is_some_and(has_d_reactor);
         Some(compute_fuel_headroom_for_family(
             fuel_kg,
             Some(cargo),
             per_cast_kg,
             casts,
             reserve_kg,
-            policy.uses_c_fuel(),
+            c_fuel_only,
         ))
     }
 
@@ -3051,21 +3054,59 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
             }
 
-            // 2. Background material resupply while resting, even when the tank is still full
-            // (skipped on C-Fuel hulls where r300 D-Fuel is unburnable).
-            if let Some(modules) = self.polls.cached_modules()
-                && let Some(eg_id) = emergency_generator_c_fuel_conflict(modules, &policy)
-            {
-                self.options.log_decision(
-                    "emergency_generator_c_fuel_guard",
-                    json!({"module_id": eg_id, "reason": "Emergency Generator (95318) is online with C-Reactor/C-Fuel"}),
-                );
+            // 2. Emergency Generator (95318) offline guard & dual-reactor combat/heat switching.
+            if let Some(modules) = self.polls.cached_modules() {
+                if let Some(eg_id) = emergency_generator_c_fuel_conflict(modules, &policy) {
+                    let why = "Emergency Generator (95318) is online with C-Reactor/C-Fuel; switching offline".to_owned();
+                    self.options.log_decision(
+                        "emergency_generator_c_fuel_guard",
+                        json!({"module_id": &eg_id, "reason": &why}),
+                    );
+                    tick.orders.push(CommandProposal {
+                        priority: 0,
+                        goal_id: "P0:eg_guard".into(),
+                        resource: ResourceSlot::ShipSystem,
+                        command: ShipCommand::SwitchGun { module_ids: vec![eg_id], online: false },
+                        reason: why,
+                    });
+                } else {
+                    let guns_online = ghost_world::wire::weapons(modules).iter().any(|w| w["online"] == true);
+                    let in_combat = !tick.world.snap.aggressors.is_empty() || self.ship.in_duel;
+                    if let Some(flip) = dual_reactor_step(modules, tick.world.snap.internal_k, in_combat, guns_online) {
+                        let (module_id, online, why) = match flip {
+                            ReactorFlip::BringOnline(id) => (
+                                id,
+                                true,
+                                format!("dual-reactor switch: bring reactor online (internal {:.0} K, combat={in_combat}, guns={guns_online})", tick.world.snap.internal_k),
+                            ),
+                            ReactorFlip::TakeOffline(id) => (
+                                id,
+                                false,
+                                format!("dual-reactor switch: take previous reactor offline (internal {:.0} K, combat={in_combat}, guns={guns_online})", tick.world.snap.internal_k),
+                            ),
+                        };
+                        self.options.log_decision(
+                            "dual_reactor_switch",
+                            json!({"module_id": &module_id, "online": online, "internal_k": tick.world.snap.internal_k, "in_combat": in_combat, "guns_online": guns_online}),
+                        );
+                        tick.orders.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:reactor".into(),
+                            resource: ResourceSlot::ShipSystem,
+                            command: ShipCommand::SwitchGun { module_ids: vec![module_id], online },
+                            reason: why,
+                        });
+                    }
+                }
             }
+            // Background material resupply while resting (skipped on C-Reactor-only hulls).
+            let c_fuel_only = policy.uses_c_fuel()
+                && !self.polls.cached_modules().is_some_and(has_d_reactor);
             let resupply_target = policy
                 .effective_reserve_kg()
                 .max(policy.effective_keep_ready_kg().unwrap_or(0.0))
                 .max(headroom.bingo_floor_kg);
-            if !policy.uses_c_fuel()
+            if !c_fuel_only
                 && let Some(shortage) = headroom.material_shortage(resupply_target)
             {
                 if !tick.world.ws.docked
