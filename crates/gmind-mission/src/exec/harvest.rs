@@ -1206,6 +1206,7 @@ pub async fn execute_harvest(
                         && ghost_world::chemistry::is_known_regolith(name)
                 })
         };
+        let missed_before: HashSet<String> = missed.keys().cloned().collect();
         let mut picked = if !effective_yields.is_empty() {
             pick_up(client, is_wanted_piece, &mut missed, ctx).await?
         } else {
@@ -1251,6 +1252,10 @@ pub async fn execute_harvest(
                     }));
                 }
             }
+            let cut_missed: BTreeMap<&String, &String> = missed
+                .iter()
+                .filter(|(id, _)| !missed_before.contains(*id))
+                .collect();
             sink.write(
                 "decision",
                 "mining_cycle",
@@ -1272,7 +1277,7 @@ pub async fn execute_harvest(
                     "waited_s": cut.waited_s,
                     "used_up": cut.used_up,
                     "pieces_taken": picked.pieces,
-                    "pieces_missed": missed,
+                    "pieces_missed": cut_missed,
                     "hold_full": hold_full,
                 }),
             );

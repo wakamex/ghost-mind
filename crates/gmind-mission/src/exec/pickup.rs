@@ -23,6 +23,10 @@ const REACH_M: f64 = 2_400.0;
 /// Time between looks at a piece on its way, and how many there are at most, which is some 30 s.
 const REEL_LOOK: Duration = Duration::from_millis(500);
 const REEL_LOOKS: usize = 50;
+/// How long to keep checking `list_cargo` after `get_direction` reports the piece gone from space:
+/// the server removes the loose ball from space ~25-750 ms before the inventory update arrives.
+const CARGO_SETTLE_LOOK: Duration = Duration::from_millis(250);
+const CARGO_SETTLE_LOOKS: usize = 6;
 
 /// What came aboard of one piece, and why not all of it did.
 #[derive(Debug, PartialEq)]
@@ -66,22 +70,38 @@ pub(crate) async fn reel_in(
     }
     let look = up_to(REEL_LOOK, ctx.options.poll_interval);
     let mut patience = Patience::new(REEL_LOOKS, look);
+    let settle_look = up_to(CARGO_SETTLE_LOOK, ctx.options.poll_interval);
+    let mut gone_since: Option<Patience> = None;
     loop {
-        let news = ctx.watch(client, &["prompt_opened"], look, "reeling in a piece").await?.unwrap_or_default();
+        let step = if gone_since.is_some() { settle_look } else { look };
+        let news = ctx.watch(client, &["prompt_opened"], step, "reeling in a piece").await?.unwrap_or_default();
         let text = |field: &str| news["payload"][field].as_str().unwrap_or("");
         let full = Some(text("prompt_id")).filter(|id| is_full_hold_error(id));
-        // The hold after the piece: one that is gone has come aboard by then.
-        let is_gone = match client.call("get_direction", json!({"ball_id": ball_id})).await {
-            Ok(_) => false,
-            Err(err) if err.to_string().contains("No object") => true,
-            Err(err) => return Err(err),
+        // The hold after the piece: one that is gone has come aboard by then, or arrives in
+        // `list_cargo` a few hundred milliseconds later.
+        let is_gone = if gone_since.is_some() {
+            true
+        } else {
+            match client.call("get_direction", json!({"ball_id": ball_id})).await {
+                Ok(_) => false,
+                Err(err) if err.to_string().contains("No object") => true,
+                Err(err) => return Err(err),
+            }
         };
         let units = (count_cargo_qty(client, type_name).await? - before).max(0.0);
         let left = if let Some(id) = full {
             let _ = client.call("answer_prompt", json!({"prompt_id": id, "option": "ok"})).await;
             Some(format!("{id}: {}", text("text")))
         } else if is_gone {
-            (units <= 0.0).then(|| "it was gone, and the hold had gained nothing".to_owned())
+            if units > 0.0 {
+                None
+            } else {
+                let settle = gone_since.get_or_insert_with(|| Patience::new(CARGO_SETTLE_LOOKS, settle_look));
+                if settle.lasts(settle_look) {
+                    continue;
+                }
+                Some("it was gone, and the hold had gained nothing".to_owned())
+            }
         } else if patience.lasts(look) {
             continue;
         } else if units > 0.0 {
@@ -395,6 +415,23 @@ mod tests {
             assert!(picked.hold_full.as_deref().is_some_and(|full| full.contains(why)), "{:?}", picked.hold_full);
             assert!(!game.full_box, "left the box open");
         }
+    }
+
+    #[tokio::test]
+    async fn a_piece_whose_cargo_updates_after_disappearing_from_space_still_counts() {
+        let mut client = MockClient::new();
+        client.set_default("take", json!({"issued": true}));
+        // Initial before count (10), check right when No object arrives (10), first settle check (10),
+        // second settle check (22 -> +12 arrived after inventory lag).
+        client.push_reply("list_cargo", json!({"items": [{"type_name": "Pyroxenite", "quantity": 10.0}]}));
+        client.push_reply("list_cargo", json!({"items": [{"type_name": "Pyroxenite", "quantity": 10.0}]}));
+        client.push_reply("list_cargo", json!({"items": [{"type_name": "Pyroxenite", "quantity": 10.0}]}));
+        client.set_default("list_cargo", json!({"items": [{"type_name": "Pyroxenite", "quantity": 22.0}]}));
+        client.push_error("get_direction", GameError::new(-32000, "unknown_object", "No object piece-1 near your ship"));
+        let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &options);
+        let reeled = reel_in(&mut client, "piece-1", "Pyroxenite", &mut ctx).await.unwrap();
+        assert_eq!(reeled, Reeled { units: 12.0, left: None });
     }
 
     #[tokio::test]
