@@ -2292,3 +2292,45 @@ fn hot_site_2301_utc_dropped_mission_in_sunlight_must_fly_to_shade_never_stuck()
         other => panic!("sunlit ship with low cap & high shell must never be stuck/None, got {other:?}"),
     }
 }
+
+#[test]
+fn star_heat_1000k_opens_heat_immediately_and_cast_commit_rejects_extreme_star_heat() {
+    let cal = SafetyCalibration::default();
+    let star_hot = WorldState {
+        external_k: 1_438.5,
+        sunlit_external_k: 1_438.5,
+        internal_k: 216.0,
+        heat_grace: 0.0,
+        thermal_salves: 20,
+        fuel_kg: 1_400.0,
+        ..Default::default()
+    };
+    assert!(
+        matches!(
+            chain(&star_hot, &RiskEnvelope::default(), &cal),
+            ChainState::Open { contact: SafetyContact::Heat, .. }
+        ),
+        "star heat (>= 1,000 K) must open Heat immediately even while internal is cool"
+    );
+
+    // CastCommit must refuse destinations in extreme star heat (> 800 K) even when cold inside with many salves.
+    let mut cold = WorldState::default();
+    cold.ship_params.has_online_leap = true;
+    cold.ship_params.leap_speed_mps = 4_000.0;
+    cold.ship_params.cap_max_mj = 765.0;
+    cold.cap_mj = 765.0;
+    cold.external_k = SHADOW_TEMP_K;
+    cold.internal_k = 35.0;
+    cold.thermal_salves = 25;
+    let cast = ProposedAction::CastCommit {
+        target_pos: Some([2.0e9, 0.0, -9.0e8]),
+        landing_spread_m: 1_000.0,
+        nearest_atlas_cover_m: None,
+        second_atlas_cover_m: None,
+        dest_external_k: 1_438.5,
+    };
+    assert!(
+        !matches!(evaluate_safety_filter(&cold, &cast, &cal), SafetyDecision::Allow { .. }),
+        "CastCommit must refuse star-heat destinations (> 800 K)"
+    );
+}

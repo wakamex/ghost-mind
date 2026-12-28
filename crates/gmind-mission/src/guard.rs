@@ -547,7 +547,18 @@ async fn execute_escape_cast(
 /// Checks whether a parsed cast quote is clean and safe to commit (ready verdict under
 /// `evaluate_hop_quote` / `evaluate_cast_quote`, no miss/Caustics/system-edge risk, and landing
 /// spread <= 500 km).
+fn quote_dest_temp(quote: &Value) -> Option<f64> {
+    quote["external_k"]
+        .as_f64()
+        .or_else(|| quote["destination_external_k"].as_f64())
+        .or_else(|| quote["temperature_k"].as_f64())
+        .filter(|t| t.is_finite())
+}
+
 fn quote_is_clean(quote: &Value, is_point_hop: bool) -> bool {
+    if quote_dest_temp(quote).is_some_and(|t| t > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K) {
+        return false;
+    }
     let Some(parsed) = ghost_world::cast::parse_cast_quote(quote) else {
         return false;
     };
@@ -786,11 +797,15 @@ pub async fn cast_away(
             if d < MIN_OFFGRID_CAST_M {
                 return None;
             }
+            let kind = t["kind"].as_str().unwrap_or("");
+            if kind.eq_ignore_ascii_case("star") || kind.eq_ignore_ascii_case("sun") {
+                return None;
+            }
             let id = t["target_id"]
                 .as_u64()
                 .or_else(|| t["target_id"].as_str()?.parse().ok())?;
             let name = t["name"].as_str().unwrap_or("target").to_owned();
-            let is_site = t["kind"] == "site";
+            let is_site = kind == "site";
             let tier = match (is_site, d > FAR_M) {
                 (false, true) => 0,
                 (false, false) => 1,
@@ -801,7 +816,7 @@ pub async fn cast_away(
         })
         .collect();
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
-    let mut sunlit_fallback: Option<(u64, String)> = None;
+    let mut sunlit_fallback: Option<(f64, u64, String)> = None;
     for (_, _, id, name) in candidates {
         let req = json!({"target_id": id});
         let mut quote = client
@@ -819,13 +834,11 @@ pub async fn cast_away(
             quote = client.call("get_cast_quote", req.clone()).await.unwrap_or_default();
         }
         if quote_is_clean(&quote, false) {
-            let dest_temp = quote["external_k"]
-                .as_f64()
-                .or_else(|| quote["destination_external_k"].as_f64())
-                .or_else(|| quote["temperature_k"].as_f64());
+            let dest_temp = quote_dest_temp(&quote);
             if dest_temp.is_some_and(|t| t >= ghost_world::SHADOW_TEMP_K) {
-                if sunlit_fallback.is_none() {
-                    sunlit_fallback = Some((id, name));
+                let t = dest_temp.unwrap_or(f64::INFINITY);
+                if sunlit_fallback.as_ref().is_none_or(|(best_t, _, _)| t < *best_t) {
+                    sunlit_fallback = Some((t, id, name));
                 }
                 continue;
             }
@@ -833,7 +846,7 @@ pub async fn cast_away(
             return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
         }
     }
-    if let Some((id, name)) = sunlit_fallback {
+    if let Some((_, id, name)) = sunlit_fallback {
         execute_escape_cast(client, json!({"target_id": id}), options).await?;
         return Ok(format!("CastAway to \"{name}\" (target_id {id})"));
     }
@@ -1217,5 +1230,33 @@ mod tests {
         assert_eq!(second.recent(), vec![[200_000.0, 0.0, 0.0]]);
         assert_eq!(first.recent(), vec![[100_000.0, 0.0, 0.0]]);
         assert_ne!(first.next_seed(), first.next_seed());
+    }
+
+    #[test]
+    fn quote_is_clean_rejects_extreme_star_heat_destinations() {
+        let hot_quote = json!({
+            "castable": true,
+            "arrival": 1.0,
+            "landing_spread": 100.0,
+            "external_k": 1_438.5
+        });
+        assert!(!quote_is_clean(&hot_quote, false));
+        assert!(!quote_is_clean(&hot_quote, true));
+
+        let warm_quote = json!({
+            "castable": true,
+            "arrival": 1.0,
+            "landing_spread": 100.0,
+            "destination_external_k": 550.0
+        });
+        assert!(quote_is_clean(&warm_quote, false));
+
+        let cold_quote = json!({
+            "castable": true,
+            "arrival": 1.0,
+            "landing_spread": 100.0,
+            "external_k": 25.0
+        });
+        assert!(quote_is_clean(&cold_quote, false));
     }
 }

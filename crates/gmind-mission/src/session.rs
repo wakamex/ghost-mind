@@ -1818,6 +1818,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             options.log_decision("cast_completed", passive_cast(from, landed_in, now));
             self.ship.rested_in_shade = false;
         }
+        if self.signals.take_cast_off_target()
+            && snap.in_space
+            && !snap.is_shaded(self.options.limits.sunlit_k)
+            && snap.external_k >= snap.overheat_at_k
+        {
+            self.escape.leave_sunlight = true;
+        }
         self.ship.place = snap.position.or(self.ship.place);
         if let Some((damage_before, at)) = self.ship.hull_damage.replace((snap.hull_damage, Instant::now()))
             && snap.hull_damage + 0.05 < damage_before
@@ -2471,6 +2478,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         self.escape.goal_flies_on =
             want_ship(&self.state.goals, world.snap.solar_system_id).any(|goal| flies_on(&goal.goal));
+        if world.ws.docked
+            || world.snap.is_shaded(self.options.limits.sunlit_k)
+            || world.snap.cannot_move()
+            || !self.state.goals.is_empty()
+        {
+            self.escape.leave_sunlight = false;
+        }
         let real_attack = tick.is_attacked || (!world.snap.aggressors.is_empty() && !world.snap.left_only);
         if real_attack || world.ws.threats.leap_first {
             self.escape.has_fled = false;
@@ -3842,6 +3856,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 outcome.give_up(&dropped, error);
             }
             self.state.remember(dropped);
+        }
+        if self.state.goals.is_empty()
+            && world.snap.in_space
+            && !world.ws.docked
+            && !world.snap.is_shaded(self.options.limits.sunlit_k)
+            && world.snap.external_k >= world.snap.overheat_at_k
+        {
+            self.escape.leave_sunlight = true;
         }
         self.save();
         if way_home(&self.state.goals).is_some() {

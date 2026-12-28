@@ -792,6 +792,11 @@ pub(super) fn project_after_commit(
             second_atlas_cover_m,
             dest_external_k,
         } => {
+            if *dest_external_k > EXTREME_HEAT_EXTERNAL_K {
+                return Err(format!(
+                    "cast destination is in extreme star heat ({dest_external_k:.0} K > {EXTREME_HEAT_EXTERNAL_K:.0} K)"
+                ));
+            }
             if let Some(tp) = target_pos {
                 if point_in_kill_zone(*tp, &state.kill_zones) {
                     return Err("cast destination sits inside a 25 km player-kill zone".to_owned());

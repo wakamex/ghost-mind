@@ -486,7 +486,11 @@ async fn execute_cast_depth(
     }
     let arrival = parsed_arrival;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
-    let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
+    let dest_k = quote["external_k"]
+        .as_f64()
+        .or_else(|| quote["destination_external_k"].as_f64())
+        .or_else(|| quote["temperature_k"].as_f64())
+        .unwrap_or(snap.external_k);
 
     // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
     // + producible D-Fuel can cover this cast plus trip home from the landing point plus one

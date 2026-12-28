@@ -154,7 +154,11 @@ async fn plan_cast(
     let quote = client.call("get_cast_quote", quote_args).await?;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
     let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
-    let dest_k = quote["external_k"].as_f64().unwrap_or(snap.external_k);
+    let dest_k = quote["external_k"]
+        .as_f64()
+        .or_else(|| quote["destination_external_k"].as_f64())
+        .or_else(|| quote["temperature_k"].as_f64())
+        .unwrap_or(snap.external_k);
     if quote["castable"] == false || arrival < 0.95 {
         bail!("cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}", quote["castable"]);
     }

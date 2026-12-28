@@ -116,6 +116,10 @@ pub const COLD_SPACE_ESCAPE_FAR_M: f64 = 250_000.0;
 pub const RIFT_STRAIN_CLEAR_M: f64 = 100_000.0;
 /// External temperature (K) above which the ship faces rapid cast lockout (> 800 K internal).
 pub const EXTREME_HEAT_EXTERNAL_K: f64 = 800.0;
+/// External temperature (K) at or above which the ship is in star-level heat and must cast away
+/// immediately regardless of current internal temperature before internal heat climbs past the
+/// 800 K cast limit during align and charge.
+pub const STAR_HEAT_EXTERNAL_K: f64 = 1_000.0;
 /// Internal temperature (K) at which extreme external heat (> 800 K) opens Contact 1 (`Heat`)
 /// immediately without waiting for `heat_grace` so the ship casts away before the 800 K cast limit.
 pub const EXTREME_HEAT_CAST_INTERNAL_K: f64 = 500.0;

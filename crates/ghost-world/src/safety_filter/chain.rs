@@ -232,6 +232,27 @@ pub fn chain(
         }
     }
 
+    // Star-level external heat (>= 1,000 K): open Heat immediately regardless of current internal
+    // temperature so the ship casts away at once before align/charge pushes internal heat past the
+    // 800 K cast limit.
+    if !world.docked && world.external_k >= STAR_HEAT_EXTERNAL_K {
+        let mut hot_world = world.clone();
+        hot_world.heat_grace = hot_world.heat_grace.max(0.8);
+        let plan = plan_from_decision(evaluate_safety_filter(
+            &hot_world,
+            &ProposedAction::PreemptibleStep { target_pos: None },
+            cal,
+        ));
+        return ChainState::Open {
+            contact: SafetyContact::Heat,
+            plan,
+            reason: format!(
+                "star heat ({:.0} K outside >= {:.0} K): cast away immediately",
+                world.external_k, STAR_HEAT_EXTERNAL_K
+            ),
+        };
+    }
+
     // Extreme external heat (> 800 K) with internal > 500 K: open Heat immediately without
     // waiting for heat_grace so the ship casts away before internal temperature passes the
     // 800 K cast limit (2026-12-20 12:35 UTC: 924 K Stone Cluster hit 753 K inside).

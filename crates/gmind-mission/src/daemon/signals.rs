@@ -40,6 +40,8 @@ pub struct EventSignals {
     cast_to: AtomicU64,
     /// The same for the owner loop, until it takes it.
     cast_arrived: Mutex<Option<u64>>,
+    /// Set when the last `cast_arrived` event reported `outcome: "off_target"`.
+    cast_off_target: AtomicBool,
     /// Deadline while the ship is known to be under a post-gate-jump cloak.
     cloaked_until: Mutex<Option<Instant>>,
     /// Every event, for the client whose waits inside a step end when theirs arrives.
@@ -221,6 +223,9 @@ impl EventSignals {
                 if let Ok(mut arrived) = self.cast_arrived.lock() {
                     *arrived = Some(landed_in);
                 }
+                if payload["outcome"].as_str() == Some("off_target") {
+                    self.cast_off_target.store(true, Ordering::Release);
+                }
                 if cast_got_away(&payload) {
                     self.clear_cloak();
                     // Whoever hit or locked the ship before the cast is not where it is now.
@@ -293,6 +298,11 @@ impl EventSignals {
     /// The system a cast has come down in since the last call, 0 when the game did not say.
     pub fn take_cast_arrived(&self) -> Option<u64> {
         self.cast_arrived.lock().ok().and_then(|mut arrived| arrived.take())
+    }
+
+    /// Whether a `cast_arrived` event with `outcome: "off_target"` arrived since the last call.
+    pub fn take_cast_off_target(&self) -> bool {
+        self.cast_off_target.swap(false, Ordering::AcqRel)
     }
 
     /// The last exchange of the wrecks around the ship that [`Self::take_exchange`] has not told of yet.

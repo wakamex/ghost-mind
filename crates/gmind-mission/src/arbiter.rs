@@ -931,6 +931,9 @@ pub struct EscapeMode {
     pub rests_here: bool,
     /// Whether a goal waits for the end of the escape to fly on from wherever the ship is then.
     pub goal_flies_on: bool,
+    /// Set when an `off_target` cast or failed order left the ship in overheating sunlight so it
+    /// seeks shade or casts away immediately instead of waiting to overheat.
+    pub leave_sunlight: bool,
 }
 
 /// The goal id of an escape's order to give the ship its power back.
@@ -941,6 +944,7 @@ impl EscapeMode {
     pub fn note_cast_failed(&mut self, now_ms: u64) {
         self.cast_backoff_until_ms = now_ms.saturating_add(15_000);
         self.from_a_player = false;
+        self.leave_sunlight = false;
         self.fleeing_balls.clear();
     }
 
@@ -951,7 +955,20 @@ impl EscapeMode {
 
     /// Whether the ship has to get away, or has not yet got away from a player who attacked it.
     pub(crate) fn is_needed(&self, world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) -> bool {
-        self.is_hunted(world) || escape_needed(world, base_hull, limits)
+        if self.is_hunted(world) || escape_needed(world, base_hull, limits) {
+            return true;
+        }
+        // When an off_target cast or failed order left the ship in overheating sunlight (>= overheat_at_k),
+        // leave immediately instead of waiting for internal temperature to climb toward overheat_at_k.
+        self.leave_sunlight
+            && world.snap.in_space
+            && !world.ws.docked
+            && !world.snap.cannot_move()
+            && !self.rests_here
+            && !world.snap.is_shaded(limits.sunlit_k)
+            && world.snap.external_k >= world.snap.overheat_at_k
+            && (should_cast_for_escape(&world.ws, None, world.has_cast_gear, false)
+                || (world.snap.all_players.is_empty() && leads_to_shade(&world.chain_state)))
     }
 
     /// Whether a player who threatened the ship could still come after it, and a cast would end that.
@@ -1080,7 +1097,13 @@ impl EscapeMode {
                     "Inflight".into(),
                     match is_attacked {
                         true => "it has been attacked".into(),
-                        false => format!("it is {:.0} K hot inside, in the sun", world.snap.internal_k),
+                        false if is_hot(&world.snap, &options.limits) => {
+                            format!("it is {:.0} K hot inside, in the sun", world.snap.internal_k)
+                        }
+                        false => format!(
+                            "idle in {:.0} K sunlight (overheat at {:.0} K)",
+                            world.snap.external_k, world.snap.overheat_at_k
+                        ),
                     },
                     Some(best_backup.clone()),
                     is_attacked,
@@ -4743,5 +4766,57 @@ pub(crate) mod tests {
         state.save().unwrap();
         assert_eq!(ArbiterState::load(&file).unwrap().breaks_off_from, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_ship_in_overheating_sunlight_escapes_immediately_without_waiting_for_internal_overheat() {
+        let opts = RunOptions { auto_escape: true, ..RunOptions::default() };
+        let make_world = |external_k: f64, internal_k: f64| {
+            let snap = crate::safety::snapshot_from_values(
+                &json!({"in_space": true, "ball_id": "self", "position": [1.0e11, 0.0, 0.0]}),
+                &json!({"external": external_k, "internal": internal_k, "overheat_at": 500.0}),
+                &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+                &json!({"hull_hp": 2_000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+                &json!({"ships": []}),
+                &opts.limits,
+            );
+            let ws = snap.to_world_state(&[]);
+            ArbiterWorld {
+                tick: 1,
+                now_ms: 1_000,
+                snap,
+                ws,
+                chain_state: ChainState::Open {
+                    contact: SafetyContact::Cover,
+                    plan: None,
+                    reason: "no cover in sunlight".into(),
+                },
+                industry: Default::default(),
+                fitted_leap_id: None,
+                fitted_weapon_id: None,
+                fitted_weapon_range_m: 0.0,
+                fitted_weapon_aimed: false,
+                has_cast_gear: true,
+                craft_held_reason: None,
+                ship_is_busy: false,
+                active_duel_assessment: None,
+                active_feral_fight: None,
+                feral_must_escape: false,
+            }
+        };
+
+        // 1. After an off_target cast or failed order in 650 K overheating sunlight (cool 150 K inside), escape immediately.
+        let hot = make_world(650.0, 150.0);
+        let mut leave_esc = EscapeMode { leave_sunlight: true, ..EscapeMode::default() };
+        assert!(matches!(leave_esc.tick(&hot, 0.0, &opts), EscapeTick::Active { .. }));
+
+        // 2. Without leave_sunlight at 650 K outside / 150 K inside, stays Nominal until hot.
+        let mut normal_esc = EscapeMode { leave_sunlight: false, ..EscapeMode::default() };
+        assert!(matches!(normal_esc.tick(&hot, 0.0, &opts), EscapeTick::Nominal));
+
+        // 3. In 300 K mild sunlight (< overheat_at 500 K), stays Nominal even with leave_sunlight.
+        let mild = make_world(300.0, 150.0);
+        let mut mild_esc = EscapeMode { leave_sunlight: true, ..EscapeMode::default() };
+        assert!(matches!(mild_esc.tick(&mild, 0.0, &opts), EscapeTick::Nominal));
     }
 }
