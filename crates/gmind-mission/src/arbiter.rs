@@ -1722,9 +1722,14 @@ impl EscapeMode {
 
             let no_move_escape = proposals.is_empty()
                 || proposals.iter().all(|p| matches!(p.command, ShipCommand::Stop));
+            let pure_sunlight_cover = matches!(
+                world.chain_state,
+                ChainState::Open { contact: SafetyContact::Cover, plan: None, .. }
+            ) && world.snap.aggressors.is_empty();
             let hot_in_sun_stuck = self.rests_here
                 && !self.leaps_on
                 && no_move_escape
+                && pure_sunlight_cover
                 && is_hot(&world.snap, &options.limits);
             if hot_in_sun_stuck {
                 self.active = false;
