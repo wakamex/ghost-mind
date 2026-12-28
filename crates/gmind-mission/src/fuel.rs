@@ -4,7 +4,9 @@
 //! All personal home coordinates, system IDs, and return-home mission paths stay in local
 //! `overlay.toml` under `[fuel]` so the public crate remains completely generic.
 
+use crate::arbiter::{ActiveGoal, GoalKind};
 use crate::mission::{Mission, parse_mission_doc_file};
+use crate::step::Step;
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, norm, sub};
 use serde::{Deserialize, Serialize};
@@ -88,6 +90,16 @@ pub struct FuelPolicy {
     /// and `home_point`) or a local mission file path (`.json` / `.gmind`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_mission: Option<String>,
+    /// Optional local mission file path (`.json` / `.gmind`) queued automatically when Electrolysis
+    /// material (Water, Carbon Dioxide, or Magnetite) runs low while ready + producible fuel is
+    /// below reserve or a departing mission's trip requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrolysis_mission: Option<String>,
+    /// Optional local mission file path (`.json` / `.gmind`) queued automatically when Combustible
+    /// material (Organics or Light Volatiles) runs low while ready + producible fuel is below
+    /// reserve or a departing mission's trip requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combustible_mission: Option<String>,
     /// Estimated casts needed to return home from an away solar system (default 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_casts_from_away: Option<u32>,
@@ -213,13 +225,36 @@ impl FuelPolicy {
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("route"))
     }
 
+    fn load_policy_mission(path: Option<&str>, label: &str) -> Result<Option<Mission>> {
+        let Some(path) = path else { return Ok(None) };
+        let mission = parse_mission_doc_file(Path::new(path), &BTreeMap::new());
+        let mission = mission.and_then(|mission| mission.check_allow().map(|()| mission));
+        mission.map(Some).with_context(|| format!("the {label} {path}"))
+    }
+
     /// The mission of the file that the policy names for the way home. Fails when nothing may fly it, so whoever takes up
     /// the policy asks for it at once and not only when the fuel runs short.
     pub fn load_home_mission(&self) -> Result<Option<Mission>> {
-        let Some(path) = self.home_mission.as_deref().filter(|_| !self.uses_route_home()) else { return Ok(None) };
-        let mission = parse_mission_doc_file(Path::new(path), &BTreeMap::new());
-        let mission = mission.and_then(|mission| mission.check_allow().map(|()| mission));
-        mission.map(Some).with_context(|| format!("the home mission {path}"))
+        let path = self.home_mission.as_deref().filter(|_| !self.uses_route_home());
+        Self::load_policy_mission(path, "home mission")
+    }
+
+    /// The mission of the file that the policy names for fetching Electrolysis material (Water / Carbon Dioxide / Magnetite).
+    pub fn load_electrolysis_mission(&self) -> Result<Option<Mission>> {
+        Self::load_policy_mission(self.electrolysis_mission.as_deref(), "electrolysis mission")
+    }
+
+    /// The mission of the file that the policy names for fetching Combustible material (Organics / Light Volatiles).
+    pub fn load_combustible_mission(&self) -> Result<Option<Mission>> {
+        Self::load_policy_mission(self.combustible_mission.as_deref(), "combustible mission")
+    }
+
+    /// Validates every local mission file referenced by this fuel policy.
+    pub fn validate_missions(&self) -> Result<()> {
+        self.load_home_mission()?;
+        self.load_electrolysis_mission()?;
+        self.load_combustible_mission()?;
+        Ok(())
     }
 
     /// True when bingo-fuel enforcement is active (explicitly enabled, or any home setting is
@@ -313,6 +348,39 @@ impl PreemptivePrintAction {
     }
 }
 
+/// Which fuel-synthesis input material class is limiting production below a target fuel mass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuelMaterialKind {
+    /// Electrolysis carrier (`Water`, `Carbon Dioxide`, or `Magnetite`) for `r73` Oxidiser.
+    Electrolysis,
+    /// Combustible carrier (`Organics` or `Light Volatiles`) for `r300` Field Fuel.
+    Combustible,
+}
+
+impl FuelMaterialKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Electrolysis => "electrolysis",
+            Self::Combustible => "combustible",
+        }
+    }
+
+    pub fn goal_id(self) -> &'static str {
+        match self {
+            Self::Electrolysis => "fuel-resupply-electrolysis",
+            Self::Combustible => "fuel-resupply-combustible",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Electrolysis => "electrolysis material (Water/Carbon Dioxide/Magnetite)",
+            Self::Combustible => "combustible material (Organics/Light Volatiles)",
+        }
+    }
+}
+
 /// Full fuel & production headroom accounting computed from live fuel bays and `list_cargo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuelHeadroom {
@@ -326,6 +394,8 @@ pub struct FuelHeadroom {
     pub electrolysis_by_type: BTreeMap<String, f64>,
     pub direct_r300_runs: u32,
     pub producible_oxidiser_runs: u32,
+    pub combustible_total_runs: u32,
+    pub total_oxidiser_runs: u32,
     pub total_r300_runs: u32,
     pub producible_direct_dfuel_kg: f64,
     pub producible_dfuel_kg: f64,
@@ -346,6 +416,31 @@ pub struct FuelHeadroom {
 }
 
 impl FuelHeadroom {
+    /// Returns which input material class (`Electrolysis` or `Combustible`) is limiting
+    /// `total_fuel_kg` below `target_kg`, or `None` when `total_fuel_kg >= target_kg`.
+    pub fn material_shortage(&self, target_kg: f64) -> Option<FuelMaterialKind> {
+        if !target_kg.is_finite() || self.total_fuel_kg >= target_kg {
+            return None;
+        }
+        let needed_r300 = ((target_kg - self.ready_fuel_kg).max(0.0) / FIELD_FUEL_OUTPUT_KG_PER_RUN)
+            .ceil()
+            .max(1.0) as u32;
+        let short_ox = self.total_oxidiser_runs < needed_r300;
+        let short_comb = self.combustible_total_runs < needed_r300;
+        match (short_ox, short_comb) {
+            (true, true) => {
+                if self.total_oxidiser_runs <= self.combustible_total_runs {
+                    Some(FuelMaterialKind::Electrolysis)
+                } else {
+                    Some(FuelMaterialKind::Combustible)
+                }
+            }
+            (true, false) => Some(FuelMaterialKind::Electrolysis),
+            (false, true) => Some(FuelMaterialKind::Combustible),
+            (false, false) => None,
+        }
+    }
+
     /// Recommends the next Emergency Printer job (`r300` Field Fuel, or one `r73` Oxidiser run when
     /// Oxidiser is below one `r300` run) to bring ready fuel up to `target_kg`.
     pub fn print_up_to(&self, target_kg: f64) -> Option<PreemptivePrintAction> {
@@ -517,6 +612,8 @@ pub fn compute_fuel_headroom(
         electrolysis_by_type,
         direct_r300_runs,
         producible_oxidiser_runs: electrolysis_total_runs,
+        combustible_total_runs,
+        total_oxidiser_runs,
         total_r300_runs,
         producible_direct_dfuel_kg,
         producible_dfuel_kg,
@@ -537,6 +634,64 @@ pub fn compute_fuel_headroom(
     };
     headroom.recommended_print = headroom.print_up_to(preemptive_trigger_kg);
     headroom
+}
+
+/// Goal IDs for daemon-managed fuel/return missions that must never be held back by pre-departure
+/// fuel gating.
+pub fn is_fuel_management_goal(goal_id: &str) -> bool {
+    goal_id == "bingo-home"
+        || goal_id == FuelMaterialKind::Electrolysis.goal_id()
+        || goal_id == FuelMaterialKind::Combustible.goal_id()
+}
+
+/// Estimates the total D-Fuel (kg) required for `goal` to complete its remaining outbound casts,
+/// return home, and keep `headroom.escape_reserve_kg`. Returns `0.0` for non-outbound goals
+/// (such as `bingo-home`, fuel resupply missions, or craft/wait/go_home-only goals).
+pub fn estimate_goal_trip_fuel_kg(
+    goal: &ActiveGoal,
+    policy: &FuelPolicy,
+    headroom: &FuelHeadroom,
+) -> f64 {
+    if is_fuel_management_goal(&goal.id) {
+        return 0.0;
+    }
+    let mut outbound_casts = 0u32;
+    let mut leaves_system = false;
+    for step in goal.steps().iter().skip(goal.steps_done()) {
+        let GoalKind::DelegatedStep { step, .. } = step else { continue };
+        match step.as_ref() {
+            Step::Cast { .. }
+            | Step::LaidCast { .. }
+            | Step::DuoCast { .. }
+            | Step::StaticCast { .. }
+            | Step::Backtrack { .. }
+            | Step::WreckRound { .. }
+            | Step::KiteDrill { .. } => {
+                outbound_casts = outbound_casts.saturating_add(1);
+            }
+            Step::Jump { .. } => {
+                outbound_casts = outbound_casts.saturating_add(1);
+                leaves_system = true;
+            }
+            Step::Route { .. } | Step::ScoutSystem { .. } => {
+                outbound_casts = outbound_casts.saturating_add(2);
+                leaves_system = true;
+            }
+            _ => {}
+        }
+    }
+    if outbound_casts == 0 {
+        return 0.0;
+    }
+    let in_home = policy.return_casts_in_home.unwrap_or(DEFAULT_HOME_RETURN_CASTS_IN_HOME);
+    let away = policy.return_casts_from_away.unwrap_or(DEFAULT_HOME_RETURN_CASTS_AWAY);
+    let return_casts = if leaves_system {
+        away.max(headroom.return_casts)
+    } else {
+        headroom.return_casts.max(in_home)
+    };
+    f64::from(outbound_casts.saturating_add(return_casts)) * headroom.per_cast_kg
+        + headroom.escape_reserve_kg
 }
 
 /// How the reason begins why a cast is refused that would leave too little fuel for the way home.
@@ -757,5 +912,51 @@ mod tests {
         assert_eq!(pol.estimate_return_casts(30_000_001, Some([500_000.0, 0.0, 0.0]), false), 1);
         assert_eq!(pol.estimate_return_casts(30_000_001, Some([500_000.0, 0.0, 0.0]), true), 4);
         assert_eq!(pol.estimate_return_casts(30_000_002, Some([0.0, 0.0, 0.0]), false), 4);
+    }
+
+    #[test]
+    fn material_shortage_detects_missing_water_even_with_full_tank() {
+        // Full 1,500 kg tank, 600 kg Organics, 0 Water / 0 Oxidiser -> total = 1,500 kg < 2,000 kg reserve.
+        let no_water = json!({"items": [{"type_name": "Organics", "quantity": 600.0}]});
+        let hr_water = compute_fuel_headroom(1_500.0, Some(&no_water), 170.0, 0, 200.0);
+        assert_eq!(hr_water.material_shortage(2_000.0), Some(FuelMaterialKind::Electrolysis));
+
+        // Full 1,500 kg tank, 2,500 kg Water, 0 Organics -> total = 1,500 kg < 2,000 kg reserve.
+        let no_org = json!({"items": [{"type_name": "Water", "quantity": 2_500.0}]});
+        let hr_org = compute_fuel_headroom(1_500.0, Some(&no_org), 170.0, 0, 200.0);
+        assert_eq!(hr_org.material_shortage(2_000.0), Some(FuelMaterialKind::Combustible));
+
+        // Enough of both -> total >= 2,000 kg -> no shortage.
+        let plenty = json!({"items": [
+            {"type_name": "Organics", "quantity": 600.0},
+            {"type_name": "Water", "quantity": 1_200.0},
+        ]});
+        let hr_ok = compute_fuel_headroom(1_500.0, Some(&plenty), 170.0, 0, 200.0);
+        assert_eq!(hr_ok.material_shortage(2_000.0), None);
+    }
+
+    #[test]
+    fn estimate_goal_trip_fuel_kg_accounts_for_outbound_return_and_escape_reserve() {
+        use crate::arbiter::tests::goal_of;
+        let pol = FuelPolicy {
+            home_system_id: Some(30_000_001),
+            return_casts_in_home: Some(1),
+            return_casts_from_away: Some(4),
+            per_cast_fuel_kg: Some(170.0),
+            escape_reserve_kg: Some(200.0),
+            ..FuelPolicy::default()
+        };
+        let hr = compute_fuel_headroom(566.0, None, 170.0, 0, 200.0);
+
+        // Outbound jump + cast away from home: (1 + 1 + 4) * 170 + 200 = 1,220 kg (> 566 kg aboard).
+        let away = goal_of(r#"[{"do": "jump", "target": {"type": "Gate-A"}}, {"do": "cast", "point": [1000000.0, 0.0, 0.0]}]"#);
+        assert_eq!(estimate_goal_trip_fuel_kg(&away, &pol, &hr), 1_220.0);
+
+        // Non-outbound missions (go_home, craft, resupply) are never gated.
+        let home = goal_of(r#"[{"do": "go_home"}]"#);
+        assert_eq!(estimate_goal_trip_fuel_kg(&home, &pol, &hr), 0.0);
+        let mut resupply = away.clone();
+        resupply.id = FuelMaterialKind::Electrolysis.goal_id().into();
+        assert_eq!(estimate_goal_trip_fuel_kg(&resupply, &pol, &hr), 0.0);
     }
 }

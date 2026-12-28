@@ -55,8 +55,8 @@ use crate::exec::wreck_clock::chance_of_exchange;
 use crate::exec::wreck_fields::wreck_table_beside;
 use crate::friends::Partner;
 use crate::fuel::{
-    BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, MIN_LOADABLE_FUEL_STACK_KG, TANK_FULL_FRAC,
-    compute_fuel_headroom,
+    BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelMaterialKind, MIN_LOADABLE_FUEL_STACK_KG, TANK_FULL_FRAC,
+    compute_fuel_headroom, estimate_goal_trip_fuel_kg,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
 use crate::slug_print::{
@@ -587,12 +587,19 @@ struct Fitted {
 }
 
 /// What the daemon has done about the fuel.
+/// Cooldown after a failed fuel-resupply mission before retrying automatically.
+const FUEL_RESUPPLY_RETRY_BACKOFF: Duration = Duration::from_secs(600);
+
 #[derive(Default)]
 struct FuelWatch {
     logged: Option<Instant>,
     was_below_bingo: Option<bool>,
     /// Whether it was below the reserve, and too low for the way home or a cast.
     was_low: [bool; 2],
+    /// Last emitted `fuel_unsolved` reason so the hook fires once per distinct blocker.
+    unsolved_reason: Option<String>,
+    /// Backoff timestamps after a failed resupply mission per material kind `[electrolysis, combustible]`.
+    resupply_failed_at: [Option<Instant>; 2],
 }
 
 /// Last reported low-slug condition so `slugs_low` notifies on entry and blocker changes without spamming.
@@ -612,6 +619,8 @@ struct Tick {
     headroom: Option<FuelHeadroom>,
     /// Whether the daemon wants the Emergency Printer for fuel.
     wants_fuel: bool,
+    /// Outbound goal held for pre-departure fuel printing, refueling, or material resupply.
+    fuel_hold_goal: Option<String>,
     orders: Vec<CommandProposal>,
     /// The goals that have to wait until they may go on, each with the reason.
     held: Vec<String>,
@@ -1312,7 +1321,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             let last_good = self.options.overlay.sibling_never_attack.clone();
             let read = crate::overlay::load_overlay_preserving_never_attack(path, &last_good)
-                .and_then(|(overlay, never_err)| overlay.fuel.load_home_mission().map(|_| (overlay, never_err)));
+                .and_then(|(overlay, never_err)| overlay.fuel.validate_missions().map(|_| (overlay, never_err)));
             match read {
                 Ok((overlay, never_err)) => {
                     if let Some(err) = never_err {
@@ -1674,8 +1683,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .fuel
                 .effective_keep_ready_kg()
                 .is_some_and(|keep_kg| headroom.as_ref().is_some_and(|fuel| fuel.print_up_to(keep_kg).is_some()));
+        let pre_departure_fuel = prints_fuel
+            && headroom.as_ref().is_some_and(|hr| {
+                self.pre_departure_fuel_target(&snap, hr)
+                    .is_some_and(|target| hr.ready_fuel_kg < target)
+            });
         let own_fuel = prints_fuel && is_own_print(&self.state, &self.ship.machines);
-        let wants_fuel = urgent_fuel;
+        let wants_fuel = urgent_fuel || pre_departure_fuel;
         let home_tank_target = self.home_tank_target_kg(&snap, ws.docked);
         let home_fuel = prints_fuel
             && home_tank_target
@@ -1689,11 +1703,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             });
         let own_slugs = self.daemon.is_some() && is_own_slug_print(&self.state, &self.ship.machines);
         self.look_at_machines(
-            urgent_fuel || stock_fuel || home_fuel || own_fuel || slugs_below || own_slugs,
+            urgent_fuel || pre_departure_fuel || stock_fuel || home_fuel || own_fuel || slugs_below || own_slugs,
             snap.solar_system_id,
         )
         .await;
-        if (urgent_fuel || stock_fuel || home_fuel || slugs_below)
+        if (urgent_fuel || pre_departure_fuel || stock_fuel || home_fuel || slugs_below)
             && !self.is_order_out()
             && let Some(cargo) = self.polls.cached_cargo()
         {
@@ -1756,6 +1770,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             envelope,
             headroom,
             wants_fuel,
+            fuel_hold_goal: None,
             orders: Vec::new(),
             held: Vec::new(),
             blocked_slots: HashSet::new(),
@@ -2830,16 +2845,199 @@ impl<'a, G: GhostClient> Session<'a, G> {
         (fuel_kg < full_target && cap_kg - fuel_kg >= MIN_LOADABLE_FUEL_STACK_KG).then_some(full_target)
     }
 
+    /// Returns the total trip fuel requirement (kg) for the first queued outbound mission when
+    /// bingo fuel is enforced, or `None` if no outbound mission is queued.
+    fn pre_departure_fuel_target(&self, snap: &SafetySnapshot, headroom: &FuelHeadroom) -> Option<f64> {
+        let policy = &self.options.overlay.fuel;
+        if !policy.bingo_enforced() {
+            return None;
+        }
+        let first = want_ship(&self.state.goals, snap.solar_system_id).next()?;
+        let trip_kg = estimate_goal_trip_fuel_kg(first, policy, headroom);
+        (trip_kg > 0.0).then_some(trip_kg)
+    }
+
+    fn has_fuel_resupply_or_home_goal(&self) -> bool {
+        self.state.goals.iter().any(|goal| {
+            goal.id == "bingo-home"
+                || goal.id == FuelMaterialKind::Electrolysis.goal_id()
+                || goal.id == FuelMaterialKind::Combustible.goal_id()
+        })
+    }
+
+    fn resupply_backoff_idx(kind: FuelMaterialKind) -> usize {
+        match kind {
+            FuelMaterialKind::Electrolysis => 0,
+            FuelMaterialKind::Combustible => 1,
+        }
+    }
+
+    /// Emits `fuel_unsolved` once per distinct blocker reason so external alarms can listen to a
+    /// single event instead of fixed fuel floors.
+    fn emit_fuel_unsolved(
+        &mut self,
+        headroom: &FuelHeadroom,
+        target_kg: f64,
+        missing: Option<FuelMaterialKind>,
+        goal_id: Option<&str>,
+        reason: String,
+    ) {
+        if self.ship.fuel.unsolved_reason.as_deref() == Some(reason.as_str()) {
+            return;
+        }
+        self.ship.fuel.unsolved_reason = Some(reason.clone());
+        let payload = json!({
+            "reason": reason,
+            "missing_material": missing.map(FuelMaterialKind::as_str),
+            "bay_fuel_kg": headroom.bay_fuel_kg,
+            "cargo_fuel_kg": headroom.cargo_dfuel_kg,
+            "ready_fuel_kg": headroom.ready_fuel_kg,
+            "producible_dfuel_kg": headroom.producible_dfuel_kg,
+            "total_fuel_kg": headroom.total_fuel_kg,
+            "target_kg": target_kg,
+            "bingo_floor_kg": headroom.bingo_floor_kg,
+            "goal_id": goal_id,
+        });
+        self.options.log_decision("fuel_unsolved", payload.clone());
+        self.tell_hooks("fuel_unsolved", &payload);
+        self.options.say(&reason);
+    }
+
+    /// Attempts to queue the configured local resupply mission for `kind`. Returns `true` if
+    /// queued (or already queued), or `false` if no mission is configured, invalid, or backed off
+    /// after a recent failure (emitting `fuel_unsolved` with the reason).
+    fn queue_fuel_resupply(
+        &mut self,
+        kind: FuelMaterialKind,
+        priority: u32,
+        headroom: &FuelHeadroom,
+        target_kg: f64,
+        blocked_goal: Option<&str>,
+    ) -> bool {
+        let goal_id = kind.goal_id();
+        if self.state.goals.iter().any(|goal| goal.id == goal_id) {
+            return true;
+        }
+        let idx = Self::resupply_backoff_idx(kind);
+        if self.ship.fuel.resupply_failed_at[idx].is_some_and(|at| at.elapsed() < FUEL_RESUPPLY_RETRY_BACKOFF) {
+            return false;
+        }
+        let policy = &self.options.overlay.fuel;
+        let (path_opt, loaded) = match kind {
+            FuelMaterialKind::Electrolysis => (policy.electrolysis_mission.clone(), policy.load_electrolysis_mission()),
+            FuelMaterialKind::Combustible => (policy.combustible_mission.clone(), policy.load_combustible_mission()),
+        };
+        let mission = match loaded {
+            Ok(Some(mission)) => mission,
+            Ok(None) => {
+                let reason = format!(
+                    "can't get fuel: {} is low (total {:.0} kg < target {:.0} kg) and no {}_mission is configured",
+                    kind.label(),
+                    headroom.total_fuel_kg,
+                    target_kg,
+                    kind.as_str(),
+                );
+                self.emit_fuel_unsolved(headroom, target_kg, Some(kind), blocked_goal, reason);
+                return false;
+            }
+            Err(err) => {
+                let reason = format!("can't get fuel: failed to load {}_mission: {err:#}", kind.as_str());
+                self.emit_fuel_unsolved(headroom, target_kg, Some(kind), blocked_goal, reason);
+                return false;
+            }
+        };
+        let sha = mission_sha256(&mission).unwrap_or_default();
+        let Some(goal) = mission_to_active_goal(goal_id, priority, &sha, &mission.steps) else {
+            return false;
+        };
+        let path = path_opt.unwrap_or_default();
+        self.state.goals.push(goal);
+        self.state.goals.sort_by_key(|goal| goal.priority);
+        self.save();
+        self.status.last_event = Some(format!("fuel_resupply_queued: {goal_id}"));
+        self.options.log_decision(
+            "fuel_resupply_queued",
+            json!({
+                "goal_id": goal_id,
+                "material": kind.as_str(),
+                "mission": path,
+                "total_fuel_kg": headroom.total_fuel_kg,
+                "target_kg": target_kg,
+                "blocked_goal": blocked_goal,
+            }),
+        );
+        true
+    }
+
     /// Watches the fuel outside of an escape: brings back the ship's power, refuels from the hold, tells when it gets
-    /// short, and prints more in the background before it does (and until the tank is full while waiting at home,
-    /// yielding non-urgent prints to active slug prints). `gmind run` leaves that to its mission.
+    /// short, holds outbound missions that fall short of their whole-trip fuel budget to fill up first, fetches low
+    /// fuel materials while resting, and prints more in the background before fuel runs short.
     fn watch_fuel(&mut self, tick: &mut Tick, slug_print_active: bool) {
         let is_watched = self.daemon.is_some() && !self.escape.active;
         let Some(fuel_kg) = tick.world.snap.fuel.filter(|_| is_watched) else { return };
         let home_tank_target = self.home_tank_target_kg(&tick.world.snap, tick.world.ws.docked);
-        self.refuel(fuel_kg, home_tank_target, tick);
+        let mut pre_departure_target: Option<f64> = None;
+        let mut refuel_for_departure = false;
+
         if let Some(headroom) = tick.headroom.clone() {
             self.log_headroom(&headroom);
+            let system = tick.world.snap.solar_system_id;
+            let policy = self.options.overlay.fuel.clone();
+
+            // 1. Pre-departure whole-trip fuel check for the first outbound mission.
+            let first_outbound = (!tick.world.ws.docked && policy.bingo_enforced())
+                .then(|| {
+                    want_ship(&self.state.goals, system)
+                        .next()
+                        .map(|g| (g.id.clone(), g.priority, estimate_goal_trip_fuel_kg(g, &policy, &headroom)))
+                        .filter(|(_, _, kg)| *kg > 0.0)
+                })
+                .flatten();
+            if let Some((goal_id, goal_prio, trip_kg)) = first_outbound {
+                let tank_cap = tick.world.snap.fuel_capacity.filter(|c| c.is_finite() && *c > 0.0);
+                let tank_need = tank_cap.map_or(trip_kg, |cap| trip_kg.min(cap * TANK_FULL_FRAC));
+                if headroom.total_fuel_kg < trip_kg {
+                    let queued = headroom.material_shortage(trip_kg).is_some_and(|shortage| {
+                        self.queue_fuel_resupply(
+                            shortage,
+                            u32::from(goal_prio.saturating_sub(1).max(1)),
+                            &headroom,
+                            trip_kg,
+                            Some(&goal_id),
+                        )
+                    });
+                    // Hold at home (or while a resupply mission is queued) so the ship fills up
+                    // before leaving. Away from home with no resupply path, let bingo-fuel refuse
+                    // the outbound cast and queue `bingo-home`.
+                    if queued || headroom.return_casts == 0 {
+                        tick.fuel_hold_goal = Some(goal_id);
+                    }
+                } else if headroom.ready_fuel_kg < trip_kg {
+                    tick.fuel_hold_goal = Some(goal_id);
+                    pre_departure_target = Some(trip_kg);
+                } else if headroom.bay_fuel_kg < tank_need && headroom.cargo_dfuel_kg >= MIN_LOADABLE_FUEL_STACK_KG {
+                    tick.fuel_hold_goal = Some(goal_id);
+                    refuel_for_departure = true;
+                }
+            }
+
+            // 2. Background material resupply while resting, even when the tank is still full.
+            let resupply_target = policy
+                .effective_reserve_kg()
+                .max(policy.effective_keep_ready_kg().unwrap_or(0.0))
+                .max(headroom.bingo_floor_kg);
+            if let Some(shortage) = headroom.material_shortage(resupply_target) {
+                if !tick.world.ws.docked
+                    && self.rests(system)
+                    && !self.has_fuel_resupply_or_home_goal()
+                {
+                    self.queue_fuel_resupply(shortage, 2, &headroom, resupply_target, None);
+                }
+            } else if tick.fuel_hold_goal.is_none() {
+                self.ship.fuel.unsolved_reason = None;
+                self.ship.fuel.resupply_failed_at = [None, None];
+            }
+
             if !tick.world.ws.docked
                 && !self.signals.is_cloaked()
                 && let Some(cargo) = self.polls.cached_cargo()
@@ -2853,12 +3051,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     &self.ship.recipes,
                     false,
                     home_tank_target,
+                    pre_departure_target,
                     slug_print_active,
                 )
             {
                 tick.orders.push(order);
             }
         }
+        self.refuel(fuel_kg, home_tank_target, refuel_for_departure, tick);
     }
 
     /// Watches the Railgun Slug floor (`[slugs].min_slugs`) outside escapes: notifies `slugs_low`
@@ -2938,11 +3138,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         yields_fuel
     }
 
-    fn refuel(&mut self, fuel_kg: f64, home_tank_target: Option<f64>, tick: &mut Tick) {
+    fn refuel(&mut self, fuel_kg: f64, home_tank_target: Option<f64>, refuel_for_departure: bool, tick: &mut Tick) {
         let rest_top_up = (self.options.overlay.fuel.effective_keep_ready_kg().is_some()
             && self.rests(tick.world.snap.solar_system_id)
             && tick.world.snap.fuel_missing_tank)
-            || home_tank_target.is_some();
+            || home_tank_target.is_some()
+            || refuel_for_departure;
         let cargo_kg = self.polls.cached_cargo_fuel_kg().filter(|&kg| {
             (kg > 0.0 && fuel_kg < FUEL_GUARD_LOW_KG) || (rest_top_up && kg >= MIN_LOADABLE_FUEL_STACK_KG)
         });
@@ -2952,6 +3153,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         } else if let Some(cargo_kg) = cargo_kg {
             let why = if fuel_kg < FUEL_GUARD_LOW_KG {
                 format!("auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)")
+            } else if refuel_for_departure {
+                format!("pre-departure refuel bays ({fuel_kg:.0} kg in tanks, {cargo_kg:.0} kg in cargo)")
             } else if let Some(cap_kg) = home_tank_target {
                 format!("auto-refuel bays at home until full ({fuel_kg:.0}/{cap_kg:.0} kg in tanks, {cargo_kg:.0} kg in cargo)")
             } else {
@@ -3349,6 +3552,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (mut done, mut failed) = (Vec::new(), None);
         let mut is_first = true;
         for (idx, goal) in self.state.goals.iter_mut().enumerate() {
+            if tick.fuel_hold_goal.as_deref() == Some(goal.id.as_str()) {
+                tick.held.push(format!("{}: waiting for pre-departure fuel fill-up", goal.id));
+                is_first = false;
+                continue;
+            }
             // Do not advance or launch ship-using goals during an escape or while waiting to leave a broken-off target.
             // A ship held still behind its Displacement Shield still asks its goal so `shield down` logs why it waits.
             if (self.escape.active && !tick.world.is_held_still() || self.state.breaks_off_from.is_some())
@@ -3906,6 +4114,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if is_short_of_fuel {
             self.tell_hooks("bingo_fuel", &payload);
             self.queue_way_home(goal_id, error);
+        }
+        let failed_resupply = if goal_id == FuelMaterialKind::Electrolysis.goal_id() {
+            Some(FuelMaterialKind::Electrolysis)
+        } else if goal_id == FuelMaterialKind::Combustible.goal_id() {
+            Some(FuelMaterialKind::Combustible)
+        } else {
+            None
+        };
+        if let Some(kind) = failed_resupply {
+            self.ship.fuel.resupply_failed_at[Self::resupply_backoff_idx(kind)] = Some(Instant::now());
+            if let Some(headroom) = self.fuel_headroom(&world.snap) {
+                let target_kg = self
+                    .options
+                    .overlay
+                    .fuel
+                    .effective_reserve_kg()
+                    .max(self.options.overlay.fuel.effective_keep_ready_kg().unwrap_or(0.0))
+                    .max(headroom.bingo_floor_kg);
+                let reason = format!("can't get fuel: {} resupply failed: {error}", kind.as_str());
+                self.emit_fuel_unsolved(&headroom, target_kg, Some(kind), None, reason);
+            }
         }
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
             self.seek_shade = Some(format!("post-failure shade seek ({goal_id})"));

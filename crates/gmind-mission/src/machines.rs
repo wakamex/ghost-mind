@@ -233,7 +233,7 @@ impl MachineWork<'_> {
                     casts,
                     policy.effective_escape_reserve_kg(),
                 );
-                if let Some(order) = fuel_printing(state, slots, fuel_kg, &hold, &headroom, policy, recipes, true, None, false) {
+                if let Some(order) = fuel_printing(state, slots, fuel_kg, &hold, &headroom, policy, recipes, true, None, None, false) {
                     if !matches!(order.command, ShipCommand::CollectCraft { .. }) {
                         refusals.forget_room(FUEL_PRINT);
                     }
