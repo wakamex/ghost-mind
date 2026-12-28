@@ -543,7 +543,7 @@ async fn execute_cast_depth(
                         return Err(split_err);
                     }
                     Err(split_err) => {
-                        return Err(anyhow!("{err:#} ({split_err:#})"));
+                        return Err(NoWay(format!("{err:#} ({split_err:#})")).into());
                     }
                 }
             }
@@ -842,7 +842,12 @@ async fn execute_split_point_hop(
         if error.is::<Interrupted>() {
             return error;
         }
-        anyhow::anyhow!("{CAST_UNREACHABLE} after midpoint split for {label}: {error:#}")
+        let msg = format!("{CAST_UNREACHABLE} after midpoint split for {label}: {error:#}");
+        if error.is::<NoWay>() {
+            NoWay(msg).into()
+        } else {
+            anyhow::anyhow!(msg)
+        }
     })?;
     let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
     Ok(json!({
