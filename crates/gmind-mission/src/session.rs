@@ -4327,12 +4327,29 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let elapsed_s = since.elapsed().as_secs();
             if elapsed_s >= 60 && !self.lease_draining_alerted {
                 self.lease_draining_alerted = true;
+                let prompts: Vec<String> = self
+                    .client
+                    .call("list_prompts", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["prompts"].as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|p| {
+                        p["title"]
+                            .as_str()
+                            .or_else(|| p["name"].as_str())
+                            .or_else(|| p["message"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect();
                 self.options.log_decision(
                     "client_stuck",
                     json!({
                         "reason": "control_draining persisted > 60s: the game client is stuck on an unfinished mutation; a person has to close the open window or restart the game client",
                         "elapsed_s": elapsed_s,
                         "error": why,
+                        "prompts": prompts,
                     }),
                 );
             }
