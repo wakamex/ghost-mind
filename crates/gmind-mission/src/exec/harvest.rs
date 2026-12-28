@@ -1188,11 +1188,8 @@ pub async fn execute_harvest(
         let is_piece = |object: &Value| {
             parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
                 && object["type_name"].as_str().is_some_and(|name| {
-                    if !effective_yields.is_empty() {
-                        effective_yields.contains_key(name)
-                    } else {
-                        ghost_world::chemistry::is_known_regolith(name)
-                    }
+                    effective_yields.contains_key(name)
+                        || ghost_world::chemistry::is_known_regolith(name)
                 })
         };
         let picked = pick_up(client, is_piece, &mut missed, ctx).await?;
@@ -1269,24 +1266,36 @@ pub async fn execute_harvest(
         if is_debris(&target_obj) || picked.pieces == 0 {
             haul.spent.insert(ball_id.clone());
         }
-        if picked.pieces == 0 {
+        if gained <= 0.0 {
             let mut other_dropped: Vec<String> = Vec::new();
-            if !effective_yields.is_empty()
-                && let Ok(nearby) = client
+            if !effective_yields.is_empty() {
+                if let Some(cargo) = &after_cut {
+                    let after_map = cargo_item_totals(cargo);
+                    for name in after_map.keys() {
+                        if !effective_yields.contains_key(name)
+                            && ghost_world::chemistry::is_known_regolith(name)
+                            && !other_dropped.iter().any(|existing| existing == name)
+                        {
+                            other_dropped.push(name.clone());
+                        }
+                    }
+                }
+                if let Ok(nearby) = client
                     .call("list_nearby", json!({"distance": search_range_m}))
                     .await
-                && let Some(objs) = nearby["objects"].as_array()
-            {
-                for obj in objs {
-                    if parse_id_string(&obj["ball_id"]).as_deref() == Some(ball_id.as_str()) {
-                        continue;
-                    }
-                    if let Some(name) = obj["type_name"].as_str()
-                        && !effective_yields.contains_key(name)
-                        && ghost_world::chemistry::is_known_regolith(name)
-                        && !other_dropped.iter().any(|existing| existing == name)
-                    {
-                        other_dropped.push(name.to_owned());
+                    && let Some(objs) = nearby["objects"].as_array()
+                {
+                    for obj in objs {
+                        if parse_id_string(&obj["ball_id"]).as_deref() == Some(ball_id.as_str()) {
+                            continue;
+                        }
+                        if let Some(name) = obj["type_name"].as_str()
+                            && !effective_yields.contains_key(name)
+                            && ghost_world::chemistry::is_known_regolith(name)
+                            && !other_dropped.iter().any(|existing| existing == name)
+                        {
+                            other_dropped.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -1295,25 +1304,27 @@ pub async fn execute_harvest(
                     dropped_other_ore.push(name.clone());
                 }
             }
-            last_cut_why = Some(if !other_dropped.is_empty() {
-                format!(
-                    "dropped other ore: {} (not in yields {})",
-                    other_dropped.join(", "),
-                    effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
-                )
-            } else if cut.used_up {
-                "rock depleted".to_owned()
-            } else if !missed.is_empty() {
-                format!("missed {} piece(s)", missed.len())
-            } else if cut.seconds < 1.0 {
-                format!("laser ran {:.1}s (nothing cut)", cut.seconds)
-            } else {
-                format!(
-                    "no matching regolith dropped in {:.1}s cut (rock may not yield {})",
-                    cut.seconds,
-                    effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
-                )
-            });
+            if picked.pieces == 0 || !other_dropped.is_empty() {
+                last_cut_why = Some(if !other_dropped.is_empty() {
+                    format!(
+                        "dropped other ore: {} (not in yields {})",
+                        other_dropped.join(", "),
+                        effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
+                    )
+                } else if cut.used_up {
+                    "rock depleted".to_owned()
+                } else if !missed.is_empty() {
+                    format!("missed {} piece(s)", missed.len())
+                } else if cut.seconds < 1.0 {
+                    format!("laser ran {:.1}s (nothing cut)", cut.seconds)
+                } else {
+                    format!(
+                        "no matching regolith dropped in {:.1}s cut (rock may not yield {})",
+                        cut.seconds,
+                        effective_yields.keys().cloned().collect::<Vec<_>>().join("/")
+                    )
+                });
+            }
         }
         haul.seconds = (earlier + started.elapsed()).as_secs_f64();
         ctx.options.progress.set(&haul);
@@ -2530,7 +2541,8 @@ mod tests {
         .expect("empty yields on Ingot should infer Bloom and succeed");
         assert!(out["gained_stock"].as_f64().unwrap_or(0.0) >= 1.0, "{out}");
 
-        // 2. When Bloom drops while yields only asks for Basalt, the error names Bloom.
+        // 2. Real case: Ingot with yields Basalt/Clinker when Bloom drops -> takes Bloom (does not
+        //    leave main ore lying in space), and reports Bloom in the 0-wanted-stock error.
         let mut client2 = gmind_client::MockClient::new();
         seed_clean(&mut client2);
         client2.set_default(
@@ -2541,25 +2553,34 @@ mod tests {
         client2.set_default("list_overview", json!({"objects": []}));
         client2.set_default("start_mining", json!({"ok": true}));
         client2.set_default("stop_mining", json!({"ok": true}));
+        client2.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0]}));
+        client2.set_default("stop", json!({"ok": true}));
+        client2.set_default("take", json!({"ok": true}));
         client2.push_reply(
             "list_nearby",
             json!({"objects": [{"ball_id": "100", "type_name": "Ingot", "group_name": "Asteroid", "distance": 1_200.0}]}),
         );
-        client2.set_default(
+        client2.push_reply(
             "list_nearby",
-            json!({"objects": [{"ball_id": "101", "type_name": "Bloom", "group_name": "Ore", "distance": 900.0}]}),
+            json!({"objects": [{"ball_id": "101", "type_name": "Bloom", "group_name": "Ore", "distance": 100.0}]}),
         );
-        client2.set_default("list_cargo", json!({"items": []}));
+        client2.set_default("list_nearby", json!({"objects": []}));
+        client2.push_reply("list_cargo", json!({"items": []}));
+        client2.push_reply("list_cargo", json!({"items": []}));
+        client2.set_default(
+            "list_cargo",
+            json!({"items": [{"type_name": "Bloom", "quantity": 1.0, "volume_m3": 10.0, "unit": "units"}]}),
+        );
         let opts2 = fast_opts();
         let mut ctx2 = ExecContext::new(0.0, &opts2);
-        let wrong_yields = BTreeMap::from([("Basalt".to_owned(), 1.0)]);
+        let lesser_yields = BTreeMap::from([("Basalt".to_owned(), 1.0), ("Clinker".to_owned(), 1.0)]);
         let err = execute_harvest(
             &mut client2,
             &HarvestParams {
                 target: None,
                 kind: "Ingot",
                 stock: 1.0,
-                yields: &wrong_yields,
+                yields: &lesser_yields,
                 max_cuts: Some(1),
                 cut_s: Some(1),
                 max_rock_s: Some(10),
@@ -2569,8 +2590,12 @@ mod tests {
             &mut ctx2,
         )
         .await
-        .expect_err("wrong yields must fail");
+        .expect_err("0 wanted stock of Basalt/Clinker must still report shortfall");
         let msg = format!("{err:#}");
         assert!(msg.contains("dropped other ore: Bloom"), "{msg}");
+        assert!(
+            client2.history().iter().any(|c| c.command == "take"),
+            "must take Bloom instead of leaving main ore lying in space"
+        );
     }
 }
