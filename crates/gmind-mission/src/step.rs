@@ -248,6 +248,46 @@ impl RiskOverrides {
     }
 }
 
+/// Literal `"all"` keyword for `can_put` item amounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CanAll {
+    All,
+}
+
+/// Quantity of one good to put into a jettison can: a positive amount or `"all"`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CanAmount {
+    Quantity(f64),
+    All(CanAll),
+}
+
+impl fmt::Display for CanAmount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CanAmount::Quantity(q) => write!(f, "{q}"),
+            CanAmount::All(CanAll::All) => f.write_str("all"),
+        }
+    }
+}
+
+fn deserialize_ball_id<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawBallId {
+        Str(String),
+        Num(u64),
+    }
+    match RawBallId::deserialize(deserializer)? {
+        RawBallId::Str(s) => Ok(s),
+        RawBallId::Num(n) => Ok(n.to_string()),
+    }
+}
+
 /// One typed mission step. Every variant refuses unknown fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
@@ -463,6 +503,20 @@ pub enum Step {
         /// unless protected by the owner's overlay `[keep]`).
         #[serde(default, skip_serializing_if = "DropGoods::is_empty")]
         drop: DropGoods,
+    },
+    /// Put exact quantities of goods (or `"all"`) from cargo into one jettison can at rest,
+    /// refusing if any non-friend player ship is in view or if no friendly ship is within 2.5 km
+    /// (unless `require_friend` is false). Logs decision `can_put` with the new container `ball_id`.
+    CanPut {
+        items: BTreeMap<String, CanAmount>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_friend: Option<bool>,
+    },
+    /// Loot all goods from a jettisoned Cargo Container identified by `ball_id` and wait for them
+    /// to appear in cargo. Logs decision `can_take` with what came aboard.
+    CanTake {
+        #[serde(deserialize_with = "deserialize_ball_id")]
+        ball_id: String,
     },
     Harvest {
         kind: String,
@@ -834,6 +888,7 @@ impl Step {
     pub fn spec(&self) -> StepSpec {
         use StepResource::{CargoTransfer, CastSlot, HullMotion, ShipSystem};
         const OBS: &[&str] = &["observe"];
+        const OBS_CARGO: &[&str] = &["observe", "cargo"];
         const OBS_NAV: &[&str] = &["observe", "nav"];
         const OBS_SHIP: &[&str] = &["observe", "ship"];
         const OBS_NAV_SHIP: &[&str] = &["observe", "nav", "ship"];
@@ -922,6 +977,10 @@ impl Step {
             Step::LootNearby { .. } => {
                 StepSpec { rights: JETTISON, ..base("loot_nearby", OBS_NAV_CARGO_SHIP, CargoTransfer) }
             }
+            Step::CanPut { .. } => {
+                StepSpec { rights: JETTISON, ..base("can_put", OBS_CARGO, CargoTransfer) }
+            }
+            Step::CanTake { .. } => base("can_take", OBS_CARGO, CargoTransfer),
             Step::Harvest { .. } => base("harvest", OBS_NAV_CARGO_IND_SHIP, HullMotion),
             Step::Extract { .. } => {
                 StepSpec { goes_far: true, ..base("extract", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
@@ -1157,6 +1216,39 @@ impl Step {
         Ok(())
     }
 
+    /// Validates `can_put` and `can_take` parameters at parse time.
+    pub(crate) fn validate_can(&self) -> Result<()> {
+        match self {
+            Step::CanPut { items, .. } => {
+                if items.is_empty() {
+                    bail!("can_put requires at least one item");
+                }
+                for (name, amount) in items {
+                    if name.trim().is_empty() {
+                        bail!("can_put item name must not be empty");
+                    }
+                    if let CanAmount::Quantity(q) = amount
+                        && (!q.is_finite() || *q <= 0.0)
+                    {
+                        bail!("can_put quantity for \"{name}\" must be finite and above 0");
+                    }
+                }
+                Ok(())
+            }
+            Step::CanTake { ball_id } => {
+                let parsed: u64 = ball_id
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("can_take ball_id \"{ball_id}\" must be a positive integer"))?;
+                if parsed == 0 {
+                    bail!("can_take ball_id must be positive");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         self.spec().kind
     }
@@ -1304,6 +1396,7 @@ impl<'de> Deserialize<'de> for MissionStep {
                 let step: Step =
                     serde_json::from_value(Value::Object(step_map)).map_err(de::Error::custom)?;
                 step.validate_kite_drill_ship().map_err(de::Error::custom)?;
+                step.validate_can().map_err(de::Error::custom)?;
                 Ok(MissionStep { step, note, risk })
             }
         }
@@ -1404,6 +1497,18 @@ pub const STEP_DOCS: &[StepDoc] = &[
         executable: true,
         fields: "type?, radius?, room?, keep?, drop?",
         summary: "Fly within reach of the containers and wrecks within `radius`, 30 km by default, and of what dead raiders left there, the nearest first, and loot them",
+    },
+    StepDoc {
+        kind: "can_put",
+        executable: true,
+        fields: "items, require_friend?",
+        summary: "Put exact item quantities (or \"all\") into one jettison can at rest with no non-friend ships in view and a friendly ship within 2.5 km (unless require_friend is false)",
+    },
+    StepDoc {
+        kind: "can_take",
+        executable: true,
+        fields: "ball_id",
+        summary: "Loot all goods from a jettisoned Cargo Container identified by `ball_id` and wait for them to appear in cargo",
     },
     StepDoc {
         kind: "dock",
@@ -1835,7 +1940,7 @@ mod tests {
             (&[][..], json!([
                 {"do": "travel", "point": [1, 2, 3]}, {"do": "route", "point": [1, 2, 3]}, {"do": "shade"},
                 {"do": "wait", "seconds": 5}, {"do": "recharge", "to": 0.9}, {"do": "use", "type": "Salve"},
-                {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "dock", "target": hull}, {"do": "undock"},
+                {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "can_take", "ball_id": "9001"}, {"do": "dock", "target": hull}, {"do": "undock"},
                 {"do": "install", "type": "Thruster"}, {"do": "install_exterior", "type": "Shell"},
                 {"do": "uninstall", "type": "Thruster"}, {"do": "set_module_online", "module": "Thruster"},
                 {"do": "rename_ship", "name": "Wren"}, {"do": "craft", "module": "Printer", "recipe_id": 1},
@@ -1856,7 +1961,7 @@ mod tests {
                 {"do": "board_ship", "target": hull}, {"do": "set_assembly_power", "target": hull},
                 {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
             ])),
-            (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "wreck_round"}])),
+            (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "can_put", "items": {"Water": 50}}, {"do": "wreck_round"}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
             (&[Right::Jettison, Right::Fire], json!([{"do": "kite_drill", "loot_kills": true}])),
             (&[Right::Fire, Right::AttackPlayer], json!([
@@ -1973,6 +2078,8 @@ mod tests {
             {"do": "recharge", "to": 100.0},
             {"do": "take_nearby", "type": "Ore"},
             {"do": "loot_nearby"},
+            {"do": "can_put", "items": {"Water": 50}},
+            {"do": "can_take", "ball_id": "9001"},
             {"do": "harvest", "kind": "Silicate", "stock": 100, "yields": {"Silicate Ore": 1}},
             {"do": "extract"},
             {"do": "wreck_round"},

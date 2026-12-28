@@ -5,6 +5,7 @@ use crate::arbiter::{ActiveGoal, Outcome, StackWatch, mission_to_active_goal};
 use crate::daemon::{EventSignals, LeaseHeartbeat};
 use crate::dry_run::preview;
 use crate::exec::beam::Faces;
+use crate::exec::can::{execute_can_put, execute_can_take};
 use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
 use crate::exec::craft::is_no_active_job_error;
@@ -687,6 +688,16 @@ async fn execute_step_inner(
                 bail!("looted nothing from {total_targets} container(s): {why}");
             }
             json!({"type": object_type, "looted": looted, "dropped": dropped, "left": left})
+        }
+        Step::CanPut { items, require_friend } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            ctx.limits.flee_raiders = true;
+            on_heap(|| execute_can_put(client, items, require_friend.unwrap_or(true), &mut ctx)).await?
+        }
+        Step::CanTake { ball_id } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            ctx.limits.flee_raiders = true;
+            on_heap(|| execute_can_take(client, ball_id, &mut ctx)).await?
         }
         Step::Travel {
             target: None,

@@ -472,6 +472,8 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         | Step::Jump { .. }
         | Step::TakeNearby { .. }
         | Step::LootNearby { .. }
+        | Step::CanPut { .. }
+        | Step::CanTake { .. }
         | Step::Extract { .. }
         | Step::ScoutSystem { .. }
         | Step::Backtrack { .. }

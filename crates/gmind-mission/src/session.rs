@@ -401,6 +401,8 @@ fn step_needs_uncloaked(step: &Step) -> bool {
         Step::ScanAround { .. }
             | Step::LootNearby { .. }
             | Step::TakeNearby { .. }
+            | Step::CanPut { .. }
+            | Step::CanTake { .. }
             | Step::WreckRound { .. }
             | Step::Harvest { .. }
             | Step::KiteDrill { .. }

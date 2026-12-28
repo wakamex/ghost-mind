@@ -57,6 +57,7 @@ fn has_target_nearby(step: &Step) -> bool {
             | Step::Harvest { .. }
             | Step::TakeNearby { .. }
             | Step::LootNearby { .. }
+            | Step::CanTake { .. }
             | Step::Dock { .. }
             | Step::BoardShip { .. }
             | Step::SetAssemblyPower { .. }
@@ -160,6 +161,15 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             let found: Vec<String> = found.into_iter().map(|(ball_id, _)| ball_id).collect();
             json!({"action": "loot_nearby", "type": object_type, "matched": found.len(), "targets": found})
         }
+        Step::CanPut { items, require_friend } => json!({
+            "action": "can_put",
+            "items": items,
+            "require_friend": require_friend.unwrap_or(true),
+        }),
+        Step::CanTake { ball_id } => json!({
+            "action": "can_take",
+            "ball_id": ball_id,
+        }),
         Step::Shade { radius, .. } => {
             let snap = read_safety_snapshot(client, &options.limits).await?;
             shade::preview(client, &snap, *radius, options).await

@@ -287,7 +287,7 @@ pub(crate) async fn check_pre_apply_safety(
                 estimated_salves = estimated_salves.saturating_add(1);
                 covered = *cast_away != Some(false);
             }
-            Step::Craft { .. } | Step::TakeNearby { .. } | Step::LootNearby { .. } => {
+            Step::Craft { .. } | Step::TakeNearby { .. } | Step::LootNearby { .. } | Step::CanTake { .. } => {
                 touches_cargo = true;
             }
             Step::Use { item_type } if item_type.eq_ignore_ascii_case("Thermal Salve") => {
@@ -347,7 +347,7 @@ pub(crate) async fn check_pre_apply_safety(
                                 needed_m3 += 1.0;
                             }
                         }
-                        Step::TakeNearby { .. } | Step::LootNearby { .. } => {
+                        Step::TakeNearby { .. } | Step::LootNearby { .. } | Step::CanTake { .. } => {
                             needed_m3 += 1.0;
                         }
                         Step::Craft { runs, .. } => {

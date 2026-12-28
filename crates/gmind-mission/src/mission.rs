@@ -9,8 +9,8 @@ use crate::group_fire::{MAX_DEATH_CHANCE, MAX_ORDER_DEATH_CHANCE};
 use crate::lint::{Diagnostic, Severity};
 use crate::overlay::{AvoidZone, LocalOverlay};
 use crate::step::{
-    AssemblyTarget, CategoryTarget, ClearFerals, MissionStep, ModuleTarget, Right, STEP_DOCS, ShipItemIdTarget, Step,
-    Target, TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
+    AssemblyTarget, CanAll, CanAmount, CategoryTarget, ClearFerals, MissionStep, ModuleTarget, Right, STEP_DOCS,
+    ShipItemIdTarget, Step, Target, TypeTarget, deserialize_steps, parse_mission_values, refuse_old_field,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use schemars::JsonSchema;
@@ -1144,6 +1144,34 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 drop,
             })
         }
+        "can_put" => {
+            let mut items = BTreeMap::new();
+            let mut require_friend = None;
+            for tok in &tokens[1..] {
+                if let Some(v) = tok.strip_prefix("items=") {
+                    items = parse_can_amounts(v)?;
+                } else if let Some(v) = tok.strip_prefix("require_friend=") {
+                    require_friend = Some(v.parse().context("invalid require_friend")?);
+                } else {
+                    bail!("unknown can_put token \"{tok}\"");
+                }
+            }
+            let step = Step::CanPut { items, require_friend };
+            step.validate_can()?;
+            Ok(step)
+        }
+        "can_take" => {
+            if tokens.len() != 2 {
+                bail!("can_take requires one ball_id (e.g. can_take 9000000000000000001)");
+            }
+            let ball_id = tokens[1]
+                .strip_prefix("ball_id=")
+                .unwrap_or(tokens[1].as_str())
+                .to_owned();
+            let step = Step::CanTake { ball_id };
+            step.validate_can()?;
+            Ok(step)
+        }
         "cast" => {
             let mut gate_to = None;
             let mut point = None;
@@ -1731,6 +1759,36 @@ fn parse_goods_list(list: &str) -> Vec<String> {
 }
 
 /// Goods with an amount each, as in `Nickel-iron:94000,Copper:40000`.
+fn parse_can_amounts(list: &str) -> Result<BTreeMap<String, CanAmount>> {
+    let mut amounts = BTreeMap::new();
+    for pair in list.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+        let invalid = || format!("items takes NAME:NUMBER or NAME:all, not \"{pair}\"");
+        let (name, amount) = pair.split_once(':').with_context(invalid)?;
+        let name = name.trim();
+        ensure!(!name.is_empty(), "items entry has an empty item name");
+        let parsed = if amount.trim() == "all" {
+            CanAmount::All(CanAll::All)
+        } else {
+            let qty: f64 = amount.trim().parse().with_context(invalid)?;
+            ensure!(qty.is_finite() && qty > 0.0, "items quantity for \"{name}\" must be finite and above 0");
+            CanAmount::Quantity(qty)
+        };
+        if amounts.insert(name.to_owned(), parsed).is_some() {
+            bail!("items names \"{name}\" more than once");
+        }
+    }
+    ensure!(!amounts.is_empty(), "can_put requires at least one item");
+    Ok(amounts)
+}
+
+fn format_can_amounts(amounts: &BTreeMap<String, CanAmount>) -> String {
+    amounts
+        .iter()
+        .map(|(name, amount)| format!("{name}:{amount}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn parse_amounts(field: &str, list: &str) -> Result<BTreeMap<String, f64>> {
     let mut amounts = BTreeMap::new();
     for pair in list.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
@@ -2157,6 +2215,14 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
+        Step::CanPut { items, require_friend } => {
+            let mut s = format!("can_put items=\"{}\"", format_can_amounts(items));
+            if let Some(req) = require_friend {
+                s.push_str(&format!(" require_friend={req}"));
+            }
+            Ok(s)
+        }
+        Step::CanTake { ball_id } => Ok(format!("can_take {ball_id}")),
         Step::Cast {
             gate_to,
             point,
@@ -2742,6 +2808,7 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
     let has = |is: fn(&Step) -> bool| steps.iter().any(|step| is(&step.step));
     let casts = most_casts(steps, 0);
     let calls = has(|step| matches!(step, Step::Call { .. }));
+    let hands_over = has(|step| matches!(step, Step::CanPut { .. }));
     let effects = [
         (casts > 0, format!("casts up to {casts} time(s), for about {:.0} kg of fuel", casts as f64 * per_cast_kg)),
         (has(|step| matches!(step, Step::GoHome { .. })), "casts to each gate on the way home, and then home".into()),
@@ -2755,7 +2822,11 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
             has(|step| matches!(step, Step::SetAssemblyPower { .. } | Step::SetAssemblyModuleOnline { .. })),
             "switches the power or modules of another ship".into(),
         ),
-        (has(|step| step.rights().contains(&Right::Jettison)), "throws cheap goods out of a full hold".into()),
+        (
+            has(|step| step.rights().contains(&Right::Jettison) && !matches!(step, Step::CanPut { .. })),
+            "throws cheap goods out of a full hold".into(),
+        ),
+        (hands_over, "puts named goods into a jettison can in space".into()),
         (
             has(|step| matches!(
                 step,
@@ -2789,7 +2860,8 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
         (has(|step| matches!(step, Step::Weave { .. })), "lets one player's ship fire at it, slug by slug as it agrees".into()),
         (has(|step| matches!(step, Step::LeapBursts { .. })), "burns fuel on short Leaps where the ship is".into()),
         (calls, "raw calls can spend money, trade and hand over goods as far as their scopes allow".into()),
-        (!calls, "spends no money, trades nothing and hands over nothing".into()),
+        (!calls && !hands_over, "spends no money, trades nothing and hands over nothing".into()),
+        (!calls && hands_over, "spends no money and trades nothing".into()),
     ];
     let effects = effects.into_iter().filter_map(|(applies, effect)| applies.then_some(effect));
     effects.collect::<Vec<_>>().join("; ")
@@ -2932,6 +3004,15 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 None => format!("Loot nearby containers{dropping}"),
             }
         }
+        Step::CanPut { items, require_friend } => {
+            let list = format_can_amounts(items);
+            if *require_friend == Some(false) {
+                format!("Put {list} into a jettison can at rest (stranger-free; friend not required)")
+            } else {
+                format!("Put {list} into a jettison can at rest beside a friendly ship")
+            }
+        }
+        Step::CanTake { ball_id } => format!("Loot jettison can {ball_id} and wait for goods to arrive in cargo"),
         Step::WreckRound { drop, clear, avoid_zones, .. }
             if !drop.is_empty() || clear.is_some() || !avoid_zones.is_empty() =>
         {
@@ -3741,5 +3822,53 @@ wreck_round clear=\"Railgun\" repeat=true
         let no_clear = parse_mission_doc_str(r#"[{"do": "wreck_round"}]"#).unwrap();
         assert_eq!(no_clear.needed_rights(), vec![Right::Jettison]);
         assert!(!no_clear.steps[0].step.required_scopes().contains(&"combat"));
+    }
+
+    #[test]
+    fn can_put_and_can_take_parse_format_explain_and_pass_strict_lint() {
+        let plain = "\
+mission \"Hand over Water\"
+format 1
+allow scopes observe, cargo
+allow actions can_put, can_take
+---
+can_put items=\"Carbon:all,Water:200\"
+can_take 9000000000000000001
+";
+        let m = parse_mission_doc_str(plain).unwrap();
+        assert_eq!(m.needed_rights(), vec![Right::Jettison]);
+        assert_eq!(m.steps[0].step.required_scopes(), vec!["observe", "cargo"]);
+        assert_eq!(m.steps[1].step.required_scopes(), vec!["observe", "cargo"]);
+        let formatted = format_mission_text(&m).unwrap();
+        assert!(formatted.contains("can_put items=\"Carbon:all,Water:200\"\n"), "{formatted}");
+        assert!(formatted.contains("can_take 9000000000000000001\n"), "{formatted}");
+        assert_eq!(parse_mission_doc_str(&formatted).unwrap().steps, m.steps);
+
+        // Strict lint accepts both steps (including can_take numeric ball_id) and rejects bad ones.
+        let lint = crate::lint::lint_mission(
+            &m,
+            crate::lint::LintOptions { strict: true },
+        );
+        assert!(!lint.has_errors(), "{:?}", lint.diagnostics);
+
+        // Numeric JSON ball_id also parses cleanly.
+        let numeric = parse_mission_doc_str(
+            r#"{"format":1,"allow":{"scopes":["observe","cargo"],"actions":["can_take"]},"steps":[{"do":"can_take","ball_id":777001}]}"#,
+        )
+        .unwrap();
+        assert_eq!(numeric.steps[0].step, Step::CanTake { ball_id: "777001".into() });
+
+        // explain_mission must not claim "hands over nothing" when can_put is present.
+        let explained = explain_mission(&m, &LocalOverlay::default()).unwrap();
+        assert!(explained.contains("puts named goods into a jettison can in space"), "{explained}");
+        assert!(!explained.contains("hands over nothing"), "{explained}");
+        assert!(!explained.contains("throws cheap goods out of a full hold"), "{explained}");
+
+        // Invalid can_put / can_take inputs fail cleanly.
+        assert!(parse_mission_doc_str(r#"[{"do":"can_put","items":{}}]"#).is_err());
+        assert!(parse_mission_doc_str(r#"[{"do":"can_put","items":{"Water":0}}]"#).is_err());
+        assert!(parse_mission_doc_str(r#"[{"do":"can_put","items":{"Water":"some"}}]"#).is_err());
+        assert!(parse_mission_doc_str(r#"[{"do":"can_take","ball_id":"not-a-number"}]"#).is_err());
+        assert!(parse_mission_doc_str(r#"[{"do":"can_take","ball_id":"0"}]"#).is_err());
     }
 }

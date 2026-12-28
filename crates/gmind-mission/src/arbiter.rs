@@ -2129,7 +2129,14 @@ pub(crate) fn is_indoors(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
 pub(crate) fn flees_raiders(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
     matches!(
         first_step(goals, solar_system_id),
-        Some(Step::Harvest { .. } | Step::Extract { .. } | Step::TakeNearby { .. } | Step::LootNearby { .. })
+        Some(
+            Step::Harvest { .. }
+                | Step::Extract { .. }
+                | Step::TakeNearby { .. }
+                | Step::LootNearby { .. }
+                | Step::CanPut { .. }
+                | Step::CanTake { .. },
+        )
     )
 }
 

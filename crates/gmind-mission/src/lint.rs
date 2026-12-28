@@ -54,6 +54,8 @@ fn works_where_it_is(step: &Step) -> Option<&'static str> {
         Step::KiteDrill { .. }
             | Step::LootNearby { .. }
             | Step::TakeNearby { .. }
+            | Step::CanPut { .. }
+            | Step::CanTake { .. }
             | Step::Harvest { .. }
             | Step::ScanAround { .. }
     );
@@ -596,6 +598,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                             message: format!("loot_nearby names \"{good}\" in both keep and drop"),
                         });
                     }
+                }
+            }
+            Step::CanPut { .. } | Step::CanTake { .. } => {
+                if let Err(err) = ms.step.validate_can() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_can".into(),
+                        message: err.to_string(),
+                    });
                 }
             }
             Step::WreckRound {

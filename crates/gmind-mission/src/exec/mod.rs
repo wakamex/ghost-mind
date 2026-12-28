@@ -7,6 +7,7 @@
 
 pub mod beam;
 pub(crate) mod bursts;
+pub(crate) mod can;
 pub(crate) mod cast;
 pub mod combat;
 pub(crate) mod craft;

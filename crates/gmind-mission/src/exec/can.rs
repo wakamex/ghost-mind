@@ -1,0 +1,661 @@
+//! Hand-over of cargo between ships by a jettisoned Cargo Container ("can").
+//!
+//! `can_put` verifies the ship is in space and at rest with zero non-friend player ships in view
+//! (and at least one friendly piloted ship within 2.5 km unless `require_friend` is false), splits
+//! exact quantities with `split_stack`, jettisons them into one can, waits for the new Cargo
+//! Container `ball_id` in `list_nearby`, and logs a `can_put` decision with that `ball_id`.
+//!
+//! `can_take` inspects the named container via `list_container`, loots it, and waits up to 90 s for
+//! all goods to appear in `list_cargo` (the game can take ~28 s to reflect looted stacks).
+
+use crate::exec::ExecContext;
+use crate::exec::flight::recent_cloak_message;
+use crate::exec::pace::up_to;
+use crate::friends::{Friends, know_tribe_now};
+use crate::safety::{CRAFT_PARKED_SPEED_MPS, NearbyShipSummary, is_empty_hull, list_ships};
+use crate::step::CanAmount;
+use anyhow::{Context, Result, bail, ensure};
+use ghost_world::shapes::parse_id_string;
+use gmind_client::GhostClient;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+/// Maximum distance (m) from which a ship can loot a jettisoned can.
+const CAN_REACH_M: f64 = 2_500.0;
+/// Maximum number of 1 s polls while waiting for a new can or for looted stacks to reach the hold.
+const CAN_LOOKS: usize = 90;
+/// Interval between polls while waiting for a can or looted cargo.
+const CAN_LOOK_EVERY: Duration = Duration::from_secs(1);
+/// Floating-point sum tolerance below which a remainder is rounding noise rather than cargo.
+const ROUNDING: f64 = 1e-3;
+
+struct CargoStack {
+    id: u64,
+    type_name: String,
+    quantity: f64,
+}
+
+fn parse_stacks(answer: &Value) -> Result<Vec<CargoStack>> {
+    let items = answer["items"]
+        .as_array()
+        .context("the game answer lists no items")?;
+    let parse_one = |item: &Value| {
+        let id = item["item_id"]
+            .as_u64()
+            .or_else(|| item["item_id"].as_str()?.parse().ok())?;
+        let type_name = item["type_name"].as_str()?.to_owned();
+        let quantity = item["quantity"].as_f64().filter(|q| q.is_finite())?;
+        Some(CargoStack {
+            id,
+            type_name,
+            quantity,
+        })
+    };
+    items
+        .iter()
+        .map(|item| {
+            parse_one(item)
+                .with_context(|| format!("a cargo stack without item_id, type_name or quantity: {item}"))
+        })
+        .collect()
+}
+
+fn totals(answer: &Value) -> Result<BTreeMap<String, f64>> {
+    let mut all = BTreeMap::new();
+    for stack in parse_stacks(answer)? {
+        *all.entry(stack.type_name).or_insert(0.0) += stack.quantity;
+    }
+    Ok(all)
+}
+
+async fn nearby_cans(client: &mut impl GhostClient) -> Result<Vec<(String, f64)>> {
+    let nearby = client.call("list_nearby", json!({})).await?;
+    let objects = nearby["objects"]
+        .as_array()
+        .context("list_nearby lists no objects")?;
+    Ok(objects
+        .iter()
+        .filter(|o| o["group_name"] == "Cargo Container")
+        .filter_map(|o| {
+            let id = parse_id_string(&o["ball_id"])?;
+            let dist = match o.get("distance") {
+                Some(v) => v.as_f64().filter(|d| d.is_finite())?,
+                None => 0.0,
+            };
+            (dist <= CAN_REACH_M).then_some((id, dist))
+        })
+        .collect())
+}
+
+/// Whole stacks (largest first) plus at most one `(item_id, quantity)` split to match `quantity`.
+fn pick_stacks(mut stacks: Vec<CargoStack>, quantity: f64) -> (Vec<u64>, Option<(u64, f64)>) {
+    stacks.sort_by(|a, b| b.quantity.total_cmp(&a.quantity));
+    let (mut whole, mut split_from, mut left) = (Vec::new(), None, quantity);
+    for stack in stacks {
+        if stack.quantity <= left + ROUNDING {
+            left -= stack.quantity;
+            whole.push(stack.id);
+        } else {
+            split_from = Some(stack.id);
+        }
+    }
+    (
+        whole,
+        split_from.filter(|_| left > ROUNDING).map(|id| (id, left)),
+    )
+}
+
+fn format_goods(goods: &BTreeMap<String, f64>) -> String {
+    goods
+        .iter()
+        .map(|(what, qty)| format!("{qty} {what}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Executes `Step::CanPut`: puts exact requested amounts into a single jettison can at rest.
+pub(crate) async fn execute_can_put(
+    client: &mut impl GhostClient,
+    items: &BTreeMap<String, CanAmount>,
+    require_friend: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    ensure!(!items.is_empty(), "can_put requires at least one item");
+    for (name, amount) in items {
+        ensure!(!name.trim().is_empty(), "can_put item name must not be empty");
+        if let CanAmount::Quantity(q) = amount {
+            ensure!(
+                q.is_finite() && *q > 0.0,
+                "can_put quantity for \"{name}\" must be finite and above 0"
+            );
+        }
+    }
+
+    know_tribe_now(client, ctx.limits.self_character_id).await?;
+    let snap = ctx.look(client, "checking safety before can_put").await?;
+    ensure!(snap.in_space, "can_put requires the ship to be in space");
+    ensure!(
+        snap.speed < CRAFT_PARKED_SPEED_MPS,
+        "can_put requires the ship to be at rest (speed {:.1} m/s)",
+        snap.speed
+    );
+
+    let ships = list_ships(client).await?;
+    let friends = Friends::of(client, &ctx.limits);
+    let mut strangers: Vec<String> = Vec::new();
+    let mut has_taker = false;
+    for entry in ships["ships"].as_array().into_iter().flatten() {
+        if entry["npc"] == true || is_empty_hull(entry) {
+            continue;
+        }
+        let summary = NearbyShipSummary::read(entry);
+        let is_self = snap
+            .ship_ball_id
+            .as_deref()
+            .is_some_and(|id| id == summary.ball_id)
+            || ctx
+                .limits
+                .self_character_id
+                .is_some_and(|me| summary.pilot_id == Some(me));
+        if is_self {
+            continue;
+        }
+        if friends.is_friend(&summary) {
+            if summary.distance_m <= CAN_REACH_M {
+                has_taker = true;
+            }
+        } else {
+            let label = if !summary.name.is_empty() {
+                summary.name
+            } else if !summary.ship_name.is_empty() {
+                summary.ship_name
+            } else {
+                "an unknown ship".to_owned()
+            };
+            strangers.push(label);
+        }
+    }
+    if strangers.is_empty() && !snap.all_players.is_empty() {
+        for p in &snap.all_players {
+            strangers.push(p.label().to_owned());
+        }
+    }
+    ensure!(
+        strangers.is_empty(),
+        "nothing jettisoned: anyone can take from a can, and non-friend ship(s) are in view: {}",
+        strangers.join(", ")
+    );
+    ensure!(
+        !require_friend || has_taker,
+        "nothing jettisoned: no friendly ship within {CAN_REACH_M:.0} m to take the can"
+    );
+
+    let hold = parse_stacks(&client.call("list_cargo", json!({})).await?)?;
+    let mut by_type: BTreeMap<String, Vec<CargoStack>> = BTreeMap::new();
+    for stack in hold {
+        by_type.entry(stack.type_name.clone()).or_default().push(stack);
+    }
+
+    // Validate all requested items before splitting any stack.
+    let mut plan = Vec::with_capacity(items.len());
+    let mut placed = BTreeMap::new();
+    for (item, amount) in items {
+        let have = by_type
+            .remove(item)
+            .with_context(|| format!("no \"{item}\" in cargo"))?;
+        let total: f64 = have.iter().map(|s| s.quantity).sum();
+        let qty = match amount {
+            CanAmount::All(_) => total,
+            CanAmount::Quantity(q) => *q,
+        };
+        ensure!(qty > ROUNDING, "no \"{item}\" in cargo");
+        ensure!(
+            qty <= total + ROUNDING,
+            "only {total:.3} \"{item}\" in cargo, not {qty:.3}"
+        );
+        placed.insert(item.clone(), qty);
+        plan.push(pick_stacks(have, qty));
+    }
+
+    let mut ids = Vec::new();
+    for (whole, split) in plan {
+        ids.extend(whole);
+        if let Some((item_id, quantity)) = split {
+            let answer = client
+                .call("split_stack", json!({"item_id": item_id, "quantity": quantity}))
+                .await?;
+            let new_id = answer["new_item_id"]
+                .as_u64()
+                .or_else(|| answer["new_item_id"].as_str()?.parse().ok())
+                .with_context(|| format!("split_stack named no new_item_id: {answer}"))?;
+            ids.push(new_id);
+        }
+    }
+    ensure!(!ids.is_empty(), "can_put selected no stacks to jettison");
+
+    let before: BTreeSet<String> = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
+    let jettison_started = tokio::time::Instant::now();
+    client.call("jettison", json!({"item_ids": ids})).await?;
+    let within = jettison_started.elapsed().min(Duration::from_secs(12));
+    if let Some(cloak_msg) = recent_cloak_message(client, within) {
+        bail!("jettison refused while cloaked: {cloak_msg}");
+    }
+
+    let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
+    for attempt in 0..CAN_LOOKS {
+        let now = nearby_cans(client).await?;
+        if let Some((ball_id, _)) = now
+            .into_iter()
+            .filter(|(id, _)| !before.contains(id))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            let detail = json!({"ball_id": ball_id, "items": placed});
+            ctx.options.log_decision("can_put", detail.clone());
+            return Ok(detail);
+        }
+        if attempt + 1 < CAN_LOOKS {
+            ctx.watch(client, &[], look, "waiting for jettisoned can").await?;
+        }
+    }
+    bail!("jettisoned goods, but no new Cargo Container appeared in list_nearby after {CAN_LOOKS} looks")
+}
+
+/// Executes `Step::CanTake`: loots a named container and waits for all its items to arrive in cargo.
+pub(crate) async fn execute_can_take(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let can_id: u64 = ball_id
+        .trim()
+        .parse()
+        .context("can_take ball_id must be a positive integer")?;
+    ensure!(can_id > 0, "can_take ball_id must be positive");
+
+    let snap = ctx.look(client, "checking safety before can_take").await?;
+    ensure!(snap.in_space, "can_take requires the ship to be in space");
+
+    let container = client
+        .call("list_container", json!({"ball_id": can_id}))
+        .await?;
+    let mut remaining = totals(&container)?;
+    ensure!(!remaining.is_empty(), "container {can_id} is empty");
+
+    let before = totals(&client.call("list_cargo", json!({})).await?)?;
+    let loot_started = tokio::time::Instant::now();
+    let loot_reply = client.call("loot", json!({"ball_id": can_id})).await?;
+    let within = loot_started.elapsed().min(Duration::from_secs(12));
+    if let Some(cloak_msg) = recent_cloak_message(client, within) {
+        bail!("loot refused while cloaked: {cloak_msg}");
+    }
+    let cargo_full = loot_reply["cargo_full"] == true;
+
+    let mut taken = BTreeMap::new();
+    let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
+    for attempt in 0..CAN_LOOKS {
+        let aboard = totals(&client.call("list_cargo", json!({})).await?)?;
+        remaining.retain(|what, quantity| {
+            let have = aboard.get(what).copied().unwrap_or(0.0);
+            let target = before.get(what).copied().unwrap_or(0.0) + 0.99 * *quantity;
+            if have >= target {
+                taken.insert(what.clone(), *quantity);
+                false
+            } else {
+                true
+            }
+        });
+        if remaining.is_empty() {
+            let detail = json!({"ball_id": can_id.to_string(), "taken": taken});
+            ctx.options.log_decision("can_take", detail.clone());
+            return Ok(detail);
+        }
+        ensure!(
+            !cargo_full,
+            "the hold is full; not or not all aboard from can {can_id}: {}",
+            format_goods(&remaining)
+        );
+        if attempt + 1 < CAN_LOOKS {
+            ctx.watch(client, &[], look, "waiting for looted cargo").await?;
+        }
+    }
+    bail!(
+        "cargo from can {can_id} not aboard after {CAN_LOOKS} looks: {}",
+        format_goods(&remaining)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::RunOptions;
+    use crate::step::CanAll;
+    use crate::telemetry::LogSink;
+    use gmind_client::{Kept, KeptGuard};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    const TRIBE_SELF: u64 = 10_001;
+    const TRIBE_FRIEND: u64 = 10_002;
+    const STRANGER: u64 = 99_999;
+
+    type TestStack = (u64, String, f64);
+
+    struct CanGame {
+        hold: Vec<TestStack>,
+        can: Vec<TestStack>,
+        ships: Value,
+        speed: f64,
+        docked: bool,
+        thrown: bool,
+        extra_cans: Vec<(String, f64)>,
+        delay_looks: usize,
+        pending: Option<(usize, Vec<TestStack>)>,
+        room_stacks: Option<usize>,
+        next_split_id: u64,
+        calls: Vec<(String, Value)>,
+        kept: Mutex<Kept>,
+    }
+
+    impl Default for CanGame {
+        fn default() -> Self {
+            Self {
+                hold: Vec::new(),
+                can: Vec::new(),
+                ships: json!({"ships": [
+                    {"ball_id": "200", "npc": false, "pilot_id": TRIBE_FRIEND, "pilot_name": "Mate", "name": "Barge", "type_name": "Barge", "distance": 1_800.0, "speed": 0.0}
+                ]}),
+                speed: 0.0,
+                docked: false,
+                thrown: false,
+                extra_cans: Vec::new(),
+                delay_looks: 0,
+                pending: None,
+                room_stacks: None,
+                next_split_id: 1_000,
+                calls: Vec::new(),
+                kept: Mutex::new(Kept::default()),
+            }
+        }
+    }
+
+    fn list_json(items: &[(u64, String, f64)]) -> Value {
+        json!({"items": items.iter().map(|(id, name, qty)| {
+            json!({"item_id": id, "type_name": name, "quantity": qty})
+        }).collect::<Vec<_>>()})
+    }
+
+    impl GhostClient for CanGame {
+        type Beside = Self;
+
+        async fn beside(&self) -> Result<Self> {
+            bail!("CanGame has one connection")
+        }
+
+        fn kept(&mut self) -> Option<KeptGuard<'_>> {
+            Some(KeptGuard::Locked(self.kept.lock().unwrap()))
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
+            None
+        }
+
+        fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+            None
+        }
+
+        fn set_harmless(&self, _ships: HashSet<String>) {}
+
+        fn is_in_front(&self) -> Option<bool> {
+            None
+        }
+
+        fn holds_lease(&self) -> bool {
+            true
+        }
+
+        async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+            Ok(json!({"claimed": true}))
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            self.calls.push((command.to_owned(), arguments.clone()));
+            match command {
+                "list_tribe_members" => Ok(json!({"members": [
+                    {"character_id": TRIBE_SELF},
+                    {"character_id": TRIBE_FRIEND}
+                ]})),
+                "get_ship_state" => Ok(json!({
+                    "solar_system_id": 30_000_001,
+                    "position": [1.0e9, 0.0, 0.0],
+                    "velocity": [self.speed, 0.0, 0.0],
+                    "speed": self.speed,
+                    "max_speed": 200.0,
+                    "docked": self.docked,
+                    "in_space": !self.docked,
+                })),
+                "get_temperature" => Ok(json!({"external": 20.0, "hull": 20.0, "sunlit": false})),
+                "get_vitals" => Ok(json!({"hull_hp": 5000.0, "hull_max": 5000.0, "hull_damage": 0.0, "capacitor": 500.0, "capacitor_max": 500.0})),
+                "get_shell_status" => Ok(json!({"injuries": [], "total_points": 0, "corruption": 0.0})),
+                "list_modules" | "list_abilities" => Ok(json!({"modules": []})),
+                "get_flight_input" => Ok(json!({"throttle": 0.0})),
+                "list_ships" => Ok(self.ships.clone()),
+                "list_cargo" => Ok(list_json(&self.hold)),
+                "list_container" => Ok(list_json(&self.can)),
+                "list_nearby" => {
+                    let mut objs: Vec<Value> = Vec::new();
+                    if self.thrown {
+                        for (id, dist) in &self.extra_cans {
+                            objs.push(json!({"group_name": "Cargo Container", "ball_id": id, "distance": dist}));
+                        }
+                        objs.push(json!({"group_name": "Cargo Container", "ball_id": "777001", "distance": 250.0}));
+                    }
+                    Ok(json!({"objects": objs}))
+                }
+                "split_stack" => {
+                    let item_id = arguments["item_id"].as_u64().unwrap();
+                    let qty = arguments["quantity"].as_f64().unwrap();
+                    let stack = self.hold.iter_mut().find(|s| s.0 == item_id).unwrap();
+                    stack.2 -= qty;
+                    let name = stack.1.clone();
+                    self.next_split_id += 1;
+                    let new_id = self.next_split_id;
+                    self.hold.push((new_id, name, qty));
+                    Ok(json!({"new_item_id": new_id}))
+                }
+                "jettison" => {
+                    let ids: Vec<u64> = arguments["item_ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_u64().unwrap())
+                        .collect();
+                    let (out, keep): (Vec<_>, Vec<_>) =
+                        self.hold.drain(..).partition(|s| ids.contains(&s.0));
+                    self.can = out;
+                    self.hold = keep;
+                    self.thrown = true;
+                    Ok(json!({}))
+                }
+                "loot" => {
+                    let take_n = self.room_stacks.unwrap_or(self.can.len()).min(self.can.len());
+                    let taken: Vec<_> = self.can.drain(..take_n).collect();
+                    self.pending = Some((self.delay_looks, taken));
+                    Ok(json!({"pending": true, "cargo_full": !self.can.is_empty()}))
+                }
+                other => bail!("unexpected command in CanGame: {other}"),
+            }
+        }
+
+        async fn wait_event(&mut self, _event_types: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            tokio::time::advance(timeout).await;
+            if let Some((left, stacks)) = self.pending.take() {
+                if left == 0 {
+                    self.hold.extend(stacks);
+                } else {
+                    self.pending = Some((left - 1, stacks));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    fn test_options(log: Option<LogSink>) -> RunOptions {
+        let mut opts = RunOptions::default();
+        opts.limits.self_character_id = Some(TRIBE_SELF);
+        opts.poll_interval = Duration::from_secs(1);
+        opts.log = log;
+        opts
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_splits_exact_amounts_jettisons_and_logs_ball_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let sink = LogSink::spawn(&log_path, "test").unwrap();
+        let opts = test_options(Some(sink));
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let mut game = CanGame {
+            hold: vec![
+                (1, "Water".into(), 100.0),
+                (2, "Water".into(), 60.0),
+                (3, "Carbon".into(), 62.0),
+                (4, "Silica".into(), 5.0),
+            ],
+            ..CanGame::default()
+        };
+        let items = BTreeMap::from([
+            ("Water".into(), CanAmount::Quantity(130.0)),
+            ("Carbon".into(), CanAmount::All(CanAll::All)),
+        ]);
+        let res = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap();
+        drop(ctx);
+        drop(opts);
+        assert_eq!(res["ball_id"], "777001");
+        let sum = |stacks: &[(u64, String, f64)], name: &str| {
+            stacks.iter().filter(|s| s.1 == name).map(|s| s.2).sum::<f64>()
+        };
+        assert!((sum(&game.can, "Water") - 130.0).abs() < 1e-6);
+        assert!((sum(&game.can, "Carbon") - 62.0).abs() < 1e-6);
+        assert!((sum(&game.hold, "Water") - 30.0).abs() < 1e-6);
+        assert!((sum(&game.hold, "Silica") - 5.0).abs() < 1e-6);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("\"name\":\"can_put\"") && logged.contains("777001"), "{logged}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_refuses_stranger_alone_moving_or_short_cargo_without_splitting() {
+        let opts = test_options(None);
+        let items = BTreeMap::from([("Water".into(), CanAmount::Quantity(50.0))]);
+
+        // 1. Stranger in view.
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 100.0)],
+            ships: json!({"ships": [
+                {"ball_id": "200", "npc": false, "pilot_id": TRIBE_FRIEND, "pilot_name": "Mate", "name": "Barge", "type_name": "Barge", "distance": 1_800.0, "speed": 0.0},
+                {"ball_id": "300", "npc": false, "pilot_id": STRANGER, "pilot_name": "Scout", "name": "Scout", "type_name": "Scout", "distance": 80_000.0, "speed": 0.0},
+            ]}),
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        assert!(err.contains("non-friend") && err.contains("Scout"), "{err}");
+        assert!(!game.thrown);
+
+        // 2. No friendly ship within 2.5 km when require_friend is true.
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 100.0)],
+            ships: json!({"ships": [
+                {"ball_id": "200", "npc": false, "pilot_id": TRIBE_FRIEND, "pilot_name": "Mate", "name": "Barge", "type_name": "Barge", "distance": 5_000.0, "speed": 0.0}
+            ]}),
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        assert!(err.contains("no friendly ship within 2500 m"), "{err}");
+
+        // 3. Ship moving (not at rest).
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 100.0)],
+            speed: 12.0,
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        assert!(err.contains("at rest"), "{err}");
+
+        // 4. Second item missing -> first item is NOT split!
+        let two = BTreeMap::from([
+            ("Water".into(), CanAmount::Quantity(50.0)),
+            ("Carbon".into(), CanAmount::Quantity(10.0)),
+        ]);
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 100.0)],
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        assert!(execute_can_put(&mut game, &two, true, &mut ctx).await.is_err());
+        assert!(!game.calls.iter().any(|(c, _)| c == "split_stack" || c == "jettison"));
+
+        // 5. Own ship in list_ships at 0 m must NOT satisfy require_friend.
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 100.0)],
+            ships: json!({"ships": [
+                {"ball_id": "100", "npc": false, "pilot_id": TRIBE_SELF, "pilot_name": "Self", "name": "Mine", "type_name": "Barge", "distance": 0.0, "speed": 0.0}
+            ]}),
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        assert!(err.contains("no friendly ship within 2500 m"), "{err}");
+
+        // 6. New distant (>2.5 km) and farther in-range cans with smaller ball_ids are skipped in favor of nearest <=2.5 km.
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 100.0)],
+            extra_cans: vec![("100001".into(), 15_000.0), ("100002".into(), 2_200.0)],
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap();
+        assert_eq!(res["ball_id"], "777001");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_take_waits_for_delayed_cargo_and_reports_cargo_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let opts = test_options(Some(LogSink::spawn(&log_path, "test").unwrap()));
+
+        // 1. Delayed arrival (25 s): succeeds once stacks show in list_cargo.
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 20.0)],
+            can: vec![(2, "Water".into(), 130.0), (3, "Carbon".into(), 62.0)],
+            delay_looks: 25,
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_take(&mut game, "777001", &mut ctx).await.unwrap();
+        drop(ctx);
+        drop(opts);
+        assert_eq!(res["ball_id"], "777001");
+        assert_eq!(res["taken"]["Water"], 130.0);
+        assert_eq!(res["taken"]["Carbon"], 62.0);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("\"name\":\"can_take\"") && logged.contains("777001"), "{logged}");
+
+        // 2. Cargo full: fails naming missing goods.
+        let opts2 = test_options(None);
+        let mut game = CanGame {
+            can: vec![(2, "Water".into(), 130.0), (3, "Carbon".into(), 62.0)],
+            room_stacks: Some(1),
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts2);
+        let err = execute_can_take(&mut game, "777001", &mut ctx).await.unwrap_err().to_string();
+        assert!(err.contains("hold is full"), "{err}");
+    }
+}
