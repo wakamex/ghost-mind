@@ -4675,7 +4675,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         let tells_of = |texts: &[&str]| texts.iter().any(|text| error.contains(text));
         let is_short_of_fuel = tells_of(&[BINGO_FUEL]);
+        let is_blocked_bingo = goal_id == "bingo-home"
+            && tells_of(&["no_way_round", "no path", "cannot move"]);
+        if is_blocked_bingo {
+            self.options.log_decision(
+                "bingo_home_blocked",
+                json!({"goal_id": goal_id, "error": error}),
+            );
+        }
         let is_fatal = is_short_of_fuel
+            || is_blocked_bingo
             || tells_of(&[
                 "invalid_params",
                 "-32602",
@@ -4792,6 +4801,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let policy = &self.options.overlay.fuel;
         if self.state.goals.iter().any(|goal| goal.id == "bingo-home") {
             return;
+        }
+        if let Some(prev) = self.failures.get("bingo-home")
+            && (prev.error.contains("no_way_round")
+                || prev.error.contains("no path")
+                || prev.error.contains("cannot move"))
+        {
+            let same_spot = match (prev.position, self.ship.place) {
+                (Some(a), Some(b)) => {
+                    let dx = a[0] - b[0];
+                    let dy = a[1] - b[1];
+                    let dz = a[2] - b[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt() < 500.0
+                }
+                _ => true,
+            };
+            if same_spot {
+                return;
+            }
         }
         let (way, sha, steps, what) = if policy.uses_route_home() {
             let step = Step::GoHome {
