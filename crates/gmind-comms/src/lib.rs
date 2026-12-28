@@ -618,12 +618,22 @@ impl Relays {
         relays: impl Iterator<Item = &RelayUrl>,
     ) -> Result<Delivery> {
         let (down, up): (Vec<&RelayUrl>, Vec<&RelayUrl>) = relays.partition(|relay| self.down.contains_key(*relay));
-        let sent = self.client.send_event(event).to(up).await.with_context(|| format!("sending to {recipient}"))?;
+        let sent = if up.is_empty() {
+            None
+        } else {
+            Some(self.client.send_event(event).to(up).await.with_context(|| format!("sending to {recipient}"))?)
+        };
         let down = down.into_iter().map(|relay| (relay.clone(), self.down[relay].clone()));
-        let refused = sent.failed.into_iter().map(|(relay, why)| (relay, printable(&why)));
+        let (taken_by, refused) = match sent {
+            Some(sent) => (
+                sent.success.into_keys().collect(),
+                sent.failed.into_iter().map(|(relay, why)| (relay, printable(&why))).collect::<Vec<_>>(),
+            ),
+            None => (BTreeSet::new(), Vec::new()),
+        };
         Ok(Delivery {
             recipient: recipient.to_owned(),
-            taken_by: sent.success.into_keys().collect(),
+            taken_by,
             failed: down.chain(refused).collect(),
         })
     }
@@ -1096,9 +1106,12 @@ const COPIES_AT_ONCE: usize = 8;
 /// Sends a NIP-17/44/59 plain UTF-8 message to one person or to everybody we know (`--tribe`), enforcing
 /// the 32 KiB plaintext limit and local per-recipient send rate limits.
 ///
-/// Each copy goes to our relays and to those on the recipient's newest published list (NIP-17 kind 10050), because
-/// they look for messages only there. Fails when we have never seen such a list of a recipient, or when none of the
-/// relays on it took their copy, and names those whose copy is on its way. [`send_again`] then sends it to the others.
+/// Each recipient copy goes to the relays on their newest published list (NIP-17 kind 10050), because
+/// they look for messages there, falling back to our own relays only when none of their reliable relays
+/// takes it (so fallback delivery confirmation can still recover when a peer's published list is dead or
+/// lossy). The sender's own self-copy still goes to our relays. Fails when we have never seen such a list
+/// of a recipient, or when none of the relays on it took their copy, and names those whose copy is on its
+/// way. [`send_again`] then sends it to the others.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     config_path: &Path,
@@ -1255,15 +1268,25 @@ impl Writer {
             "{alias}: no relay of yours has a relay list of theirs, which says where they look for messages{silent}. \
              They publish it with `gmind comms relays --publish`, on a relay that you use too"
         )).collect();
+        let policy = load_relay_policy(config_path, cfg).policy;
         let (began, pace) = (tokio::time::Instant::now(), Duration::from_millis(cfg.fanout_pace_ms));
         let copies = listed.iter().zip(0..).map(async |((((alias, pk), theirs), _), before)| {
             tokio::time::sleep_until(began + pace * before).await;
             let wrap = wrap_rumor_for_recipient(keys, pk, rumor.clone()).await?;
-            relays.publish(alias, &wrap, ours.iter().chain(*theirs)).await
+            let mut delivery = relays.publish(alias, &wrap, theirs.iter()).await?;
+            if !delivery_confirmed_on_reliable_relay(theirs, &delivery, &policy) {
+                let fallback_relays: Vec<&RelayUrl> =
+                    ours.iter().filter(|relay| !theirs.contains(*relay)).collect();
+                if !fallback_relays.is_empty() {
+                    let fb = relays.publish(alias, &wrap, fallback_relays.into_iter()).await?;
+                    delivery.taken_by.extend(fb.taken_by);
+                    delivery.failed.extend(fb.failed);
+                }
+            }
+            Ok::<Delivery, anyhow::Error>(delivery)
         });
         let deliveries: Vec<Delivery> = stream::iter(copies).buffered(COPIES_AT_ONCE).try_collect().await?;
         relay_health::record_delivery_outcomes(cfg, &deliveries);
-        let policy = load_relay_policy(config_path, cfg).policy;
         let now_s = now_unix_secs();
         let (mut reached, mut got, mut via_ours) = (Vec::new(), Vec::new(), BTreeMap::new());
         for ((((alias, pk), theirs), list_ts), delivery) in listed.iter().zip(&deliveries) {
@@ -2085,7 +2108,7 @@ pub(crate) mod tests {
         let sent = half.send(Some("bob"), "gate clear").await.unwrap();
         assert!(began.elapsed() < RELAY_ANSWERS_WITHIN, "it waited for the relay that is down");
         let told = sent.deliveries[0].to_string();
-        assert!(told.starts_with(&format!("bob: taken by {up}; not taken by {down} (")), "{told}");
+        assert_eq!(told, format!("bob: taken by {up}"), "{told}");
         assert_eq!((sent.wraps_published, half.inbox().await), (2, vec!["gate clear".to_owned()]));
         assert!(sent.self_copy_published);
 
@@ -2394,7 +2417,7 @@ pub(crate) mod tests {
         init_comms(&bob.config, None, vec![moved.clone()], PeerKind::Agent, true, false).await.unwrap();
         let sent = alice.send(Some("bob"), "meet at the gate").await.unwrap();
         let url = |url: &str| RelayUrl::parse(url).unwrap();
-        assert_eq!(sent.deliveries[0].taken_by, [url(&stale), url(&first), url(&moved)].into(), "ours and the new one");
+        assert_eq!(sent.deliveries[0].taken_by, [url(&moved)].into(), "only bob's newest relay when it accepts");
         assert_eq!((bob.syncs().await, bob.inbox().await), (1, vec!["meet at the gate".to_owned()]));
 
         // Our own relays still take it, and he does not look there.
@@ -2835,5 +2858,61 @@ pub(crate) mod tests {
         our_relay.shutdown();
         assert!(alice.send(Some("bob"), "only second up").await.is_err());
         assert_eq!(missed::missed(&CommsConfig::load(&alice.config).unwrap()).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recipient_wrap_stays_on_their_relays_when_their_list_accepts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (alice_relay, alice_url) = relay(LocalRelayBuilder::default).await;
+        let (_bob_relay, bob_url) = relay(LocalRelayBuilder::default).await;
+        let alice = Member::new(dir.path(), "alice", &[&alice_url]).await;
+        let bob = Member::new(dir.path(), "bob", &[&bob_url]).await;
+        alice.knows(&[("bob", &bob)]);
+        bob.knows(&[("alice", &alice)]);
+
+        // Publish Bob's kind 10050 (listing only bob_url) onto alice_relay so Alice discovers Bob's
+        // disjoint inbox relay without sharing a relay.
+        let bob_list = EventBuilder::new(Kind::InboxRelays, "")
+            .tag(Tag::parse(["relay", &bob_url]).unwrap())
+            .finalize(&bob.keys())
+            .unwrap();
+        alice_relay.add_event(bob_list).await.unwrap();
+
+        let report = alice.send(Some("bob"), "strict nip17").await.unwrap();
+        assert_eq!(report.deliveries.len(), 1);
+        let alice_relay_url = RelayUrl::parse(&alice_url).unwrap();
+        let bob_relay_url = RelayUrl::parse(&bob_url).unwrap();
+        assert!(report.deliveries[0].taken_by.contains(&bob_relay_url));
+        assert!(
+            !report.deliveries[0].taken_by.contains(&alice_relay_url),
+            "recipient wrap must not be published to sender's disjoint relay when recipient relay accepted it: {:?}",
+            report.deliveries[0]
+        );
+        assert!(report.self_copy_published);
+
+        // Verify alice_relay holds Alice's self-copy wrap, and zero gift wraps addressed to Bob.
+        let inspector = client_for(&alice.keys());
+        inspector.add_relay(&alice_relay_url).await.unwrap();
+        inspector.connect().await;
+        let bob_on_alice = inspector
+            .fetch_events(Filter::new().kind(Kind::GiftWrap).pubkey(bob.keys().public_key()))
+            .timeout(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(
+            bob_on_alice.is_empty(),
+            "expected no recipient gift wrap on sender's disjoint relay, found {}",
+            bob_on_alice.len()
+        );
+        let self_on_alice = inspector
+            .fetch_events(Filter::new().kind(Kind::GiftWrap).pubkey(alice.keys().public_key()))
+            .timeout(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(self_on_alice.len(), 1, "sender self-copy must still land on sender's relay");
+        inspector.disconnect().await;
+
+        // Bob syncs from his own relay and receives the message cleanly.
+        assert_eq!(bob.syncs().await, 1);
     }
 }
