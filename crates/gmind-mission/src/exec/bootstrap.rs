@@ -125,6 +125,7 @@ pub async fn execute_acquire(
     let mut harvested_rounds = 0u32;
     let mut wreck_rounds = 0u32;
     let mut crafted_steps = 0u32;
+    let mut wreck_yielded_nothing = false;
     let (recipes, industry) = load_live_recipes(client).await?;
 
     for round in 0..rounds {
@@ -194,8 +195,10 @@ pub async fn execute_acquire(
             continue;
         }
 
-        // Route non-mineable materials (e.g. Brine, C-Salt) to matching wreck fields when present.
-        if !plan.unsolvable_materials.is_empty() {
+        // Route non-mineable materials (e.g. Brine, C-Salt) to matching wreck fields when present,
+        // or fall back to one plain wreck_round in the current system for newcomers without a table.
+        // Stop retrying if a wreck round brought none of the wanted materials so we never spin.
+        if !plan.unsolvable_materials.is_empty() && !wreck_yielded_nothing {
             let sys = client
                 .call("get_ship_state", json!({}))
                 .await
@@ -203,43 +206,71 @@ pub async fn execute_acquire(
                 .and_then(|s| s["solar_system_id"].as_u64())
                 .unwrap_or(0);
             let lookouts = wreck_lookouts_for_materials(sys, &plan.unsolvable_materials);
-            if !lookouts.is_empty() {
-                let wreck_params = WreckRoundParams {
-                    lookouts: Some(&lookouts),
-                    return_to: None,
-                    room,
-                    standoff_m: None,
-                    refuel: Some(true),
-                    fuel_floor_kg: None,
-                    min_fd_per_min: None,
-                    cast_over_m: None,
-                    nearby_m: None,
-                    scanner_id: None,
-                    clear: None,
-                };
-                match Box::pin(execute_wreck_round(client, &wreck_params, ctx)).await {
-                    Ok(_) => {
-                        wreck_rounds += 1;
+            let before_unsolvable: f64 = plan
+                .unsolvable_materials
+                .iter()
+                .map(|m| {
+                    held.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(m))
+                        .map_or(0.0, |(_, &v)| v)
+                })
+                .sum();
+            let wreck_params = WreckRoundParams {
+                lookouts: (!lookouts.is_empty()).then_some(lookouts.as_slice()),
+                return_to: None,
+                room,
+                standoff_m: None,
+                refuel: Some(true),
+                fuel_floor_kg: None,
+                min_fd_per_min: None,
+                cast_over_m: None,
+                nearby_m: None,
+                scanner_id: None,
+                clear: None,
+            };
+            match Box::pin(execute_wreck_round(client, &wreck_params, ctx)).await {
+                Ok(_) => {
+                    wreck_rounds += 1;
+                    let after_cargo = client.call("list_cargo", json!({})).await.ok();
+                    let after_unsolvable: f64 = after_cargo
+                        .as_ref()
+                        .map(cargo_map)
+                        .map(|m| {
+                            plan.unsolvable_materials
+                                .iter()
+                                .map(|name| {
+                                    m.iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                                        .map_or(0.0, |(_, &v)| v)
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(before_unsolvable);
+                    if after_unsolvable <= before_unsolvable + 1e-9 {
+                        wreck_yielded_nothing = true;
+                    } else {
                         continue;
                     }
-                    Err(err) if err.is::<Interrupted>() => return Err(err),
-                    Err(err) => {
-                        ctx.options.log_decision(
-                            "acquire_wreck_error",
-                            json!({"item": &plan.goal, "error": format!("{err:#}")}),
-                        );
-                    }
                 }
-            } else if plan.recommended_rocks.is_empty() {
-                let reason = format!(
-                    "cannot acquire \"{}\": {} have no mineable rock or matching wreck field here",
-                    plan.goal,
-                    plan.unsolvable_materials.join(", ")
-                );
-                ctx.options.log_decision("acquire_blocked", json!({"item": &plan.goal, "reason": &reason}));
-                ctx.options.say(&reason);
-                bail!("{reason}");
+                Err(err) if err.is::<Interrupted>() => return Err(err),
+                Err(err) => {
+                    wreck_yielded_nothing = true;
+                    ctx.options.log_decision(
+                        "acquire_wreck_error",
+                        json!({"item": &plan.goal, "error": format!("{err:#}")}),
+                    );
+                }
             }
+        }
+        if !plan.unsolvable_materials.is_empty() && wreck_yielded_nothing && plan.recommended_rocks.is_empty() {
+            let reason = format!(
+                "cannot acquire \"{}\": {} not found in nearby wrecks and have no mineable rock source",
+                plan.goal,
+                plan.unsolvable_materials.join(", ")
+            );
+            ctx.options.log_decision("acquire_blocked", json!({"item": &plan.goal, "reason": &reason}));
+            ctx.options.say(&reason);
+            bail!("{reason}");
         }
 
         let mut mined_any = false;
