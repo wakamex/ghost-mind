@@ -478,7 +478,7 @@ pub async fn loot_with_room(
 
     // Guard against opening the game's quantity prompt when a container stack does not fit whole.
     if let Ok(container) = client
-        .call("list_container", json!({"ball_id": ball_id_json_value(target)}))
+        .call("list_container", json!({"ball_id": target}))
         .await
         && let Some(need_m3) = container_total_m3(&container)
         && let Ok(cargo) = client.call("list_cargo", json!({})).await
