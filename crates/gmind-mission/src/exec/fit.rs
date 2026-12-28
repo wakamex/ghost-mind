@@ -15,6 +15,41 @@ use std::time::Duration;
 
 /// How many looks in a row may find no more power than before until a wait for it is over.
 const LOOKS_WITHOUT_GAIN: usize = 10;
+/// Maximum retries when a fit RPC returns `"busy: A change is already waiting"`.
+const FIT_BUSY_RETRIES: usize = 6;
+/// Maximum `list_modules` confirmation polls after a fit change before timing out.
+const FIT_CONFIRM_POLLS: usize = 8;
+
+fn is_fit_busy(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("busy") || msg.contains("change is already waiting") || msg.contains("already waiting")
+}
+
+async fn wait_for_module_change(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    check: impl Fn(&[Value]) -> bool,
+) {
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(250));
+    for _ in 0..FIT_CONFIRM_POLLS {
+        let Ok(mods) = modules(client).await else { return };
+        if check(&mods) {
+            return;
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+fn count_fitted_type(mods: &[Value], module_type: &str) -> usize {
+    mods.iter()
+        .filter(|m| {
+            m["type_name"]
+                .as_str()
+                .or_else(|| m["name"].as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(module_type))
+        })
+        .count()
+}
 
 /// The modules on the ship.
 pub(crate) async fn modules(client: &mut impl GhostClient) -> Result<Vec<Value>> {
@@ -99,21 +134,40 @@ pub(crate) async fn execute_set_module_online(
     }
     let order = json!({"module_id": resolved.module_id, "online": online});
     let started = tokio::time::Instant::now();
-    let result = match client.call("set_module_online", order.clone()).await {
-        Ok(res) => res,
-        Err(err)
-            if is_cloak_refusal(
-                client,
-                Some(&format!("{err:#}")),
-                started.elapsed().min(Duration::from_secs(12)),
-            )
-            .is_some()
-                && break_cloak(client, ctx, "set_module_online refused while cloaked").await? =>
-        {
-            client.call("set_module_online", order).await?
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
+    let mut result = Value::Null;
+    for attempt in 0..=FIT_BUSY_RETRIES {
+        match client.call("set_module_online", order.clone()).await {
+            Ok(res) => {
+                result = res;
+                break;
+            }
+            Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                tokio::time::sleep(delay).await;
+            }
+            Err(err)
+                if is_cloak_refusal(
+                    client,
+                    Some(&format!("{err:#}")),
+                    started.elapsed().min(Duration::from_secs(12)),
+                )
+                .is_some()
+                    && break_cloak(client, ctx, "set_module_online refused while cloaked").await? =>
+            {
+                result = client.call("set_module_online", order.clone()).await?;
+                break;
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
-    };
+    }
+    if resolved.online != online {
+        wait_for_module_change(client, ctx, |mods| {
+            mods.iter()
+                .find(|m| m["module_id"] == resolved.module_id)
+                .is_some_and(|m| m["online"] == online)
+        })
+        .await;
+    }
     if online {
         ctx.options.gun_power.note_manual_online();
     } else {
@@ -140,24 +194,47 @@ pub(crate) async fn execute_install(
     ensure_uncloaked(client, ctx, "install").await?;
     let item_id = in_the_hold(client, module_type).await?;
     wait_for_power(client, &item_id, ctx).await?;
+    let before_count = modules(client)
+        .await
+        .ok()
+        .map(|m| (m.len(), count_fitted_type(&m, module_type)));
     let started = tokio::time::Instant::now();
-    let fitted = match fit_inside(client, &item_id).await {
-        Ok(res) => res,
-        Err(err)
-            if is_cloak_refusal(
-                client,
-                Some(&format!("{err:#}")),
-                started.elapsed().min(Duration::from_secs(12)),
-            )
-            .is_some()
-                && break_cloak(client, ctx, "install refused while cloaked").await? =>
-        {
-            fit_inside(client, &item_id).await?
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
+    let mut fitted = None;
+    for attempt in 0..=FIT_BUSY_RETRIES {
+        match fit_inside(client, &item_id).await {
+            Ok(res) => {
+                fitted = res;
+                break;
+            }
+            Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                tokio::time::sleep(delay).await;
+            }
+            Err(err)
+                if is_cloak_refusal(
+                    client,
+                    Some(&format!("{err:#}")),
+                    started.elapsed().min(Duration::from_secs(12)),
+                )
+                .is_some()
+                    && break_cloak(client, ctx, "install refused while cloaked").await? =>
+            {
+                fitted = fit_inside(client, &item_id).await?;
+                break;
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
-    };
+    }
     let result = fitted
         .with_context(|| format!("no interior fit spot available for \"{module_type}\""))?;
+    if let Some((before_total, before)) = before_count {
+        wait_for_module_change(client, ctx, |mods| {
+            mods.len() > before_total
+                || count_fitted_type(mods, module_type) > before
+                || mods.iter().any(|m| m["module_id"] == item_id)
+        })
+        .await;
+    }
     Ok(json!({"type": module_type, "result": result}))
 }
 
@@ -172,22 +249,37 @@ pub(crate) async fn execute_install_exterior(
     ensure_uncloaked(client, ctx, "install_exterior").await?;
     let item_id = in_the_hold(client, module_type).await?;
     wait_for_power(client, &item_id, ctx).await?;
+    let before_count = modules(client)
+        .await
+        .ok()
+        .map(|m| (m.len(), count_fitted_type(&m, module_type)));
     let started = tokio::time::Instant::now();
-    let fitted = match fit_outside(client, &item_id, facing, want_spot).await {
-        Ok(res) => res,
-        Err(err)
-            if is_cloak_refusal(
-                client,
-                Some(&format!("{err:#}")),
-                started.elapsed().min(Duration::from_secs(12)),
-            )
-            .is_some()
-                && break_cloak(client, ctx, "install_exterior refused while cloaked").await? =>
-        {
-            fit_outside(client, &item_id, facing, want_spot).await?
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
+    let mut fitted = None;
+    for attempt in 0..=FIT_BUSY_RETRIES {
+        match fit_outside(client, &item_id, facing, want_spot).await {
+            Ok(res) => {
+                fitted = res;
+                break;
+            }
+            Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                tokio::time::sleep(delay).await;
+            }
+            Err(err)
+                if is_cloak_refusal(
+                    client,
+                    Some(&format!("{err:#}")),
+                    started.elapsed().min(Duration::from_secs(12)),
+                )
+                .is_some()
+                    && break_cloak(client, ctx, "install_exterior refused while cloaked").await? =>
+            {
+                fitted = fit_outside(client, &item_id, facing, want_spot).await?;
+                break;
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
-    };
+    }
     let (spot, result) = fitted
         .with_context(|| match want_spot {
             Some(want) => format!(
@@ -196,6 +288,14 @@ pub(crate) async fn execute_install_exterior(
             ),
             None => format!("no exterior fit spot available for \"{module_type}\""),
         })?;
+    if let Some((before_total, before)) = before_count {
+        wait_for_module_change(client, ctx, |mods| {
+            mods.len() > before_total
+                || count_fitted_type(mods, module_type) > before
+                || mods.iter().any(|m| m["module_id"] == item_id)
+        })
+        .await;
+    }
     Ok(json!({"type": module_type, "spot": spot, "result": result}))
 }
 
@@ -229,21 +329,36 @@ pub(crate) async fn execute_uninstall(
     };
     let order = json!({"module_id": resolved.module_id});
     let started = tokio::time::Instant::now();
-    let result = match client.call("uninstall_module", order.clone()).await {
-        Ok(res) => res,
-        Err(err)
-            if is_cloak_refusal(
-                client,
-                Some(&format!("{err:#}")),
-                started.elapsed().min(Duration::from_secs(12)),
-            )
-            .is_some()
-                && break_cloak(client, ctx, "uninstall refused while cloaked").await? =>
-        {
-            client.call("uninstall_module", order).await?
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
+    let mut result = Value::Null;
+    for attempt in 0..=FIT_BUSY_RETRIES {
+        match client.call("uninstall_module", order.clone()).await {
+            Ok(res) => {
+                result = res;
+                break;
+            }
+            Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                tokio::time::sleep(delay).await;
+            }
+            Err(err)
+                if is_cloak_refusal(
+                    client,
+                    Some(&format!("{err:#}")),
+                    started.elapsed().min(Duration::from_secs(12)),
+                )
+                .is_some()
+                    && break_cloak(client, ctx, "uninstall refused while cloaked").await? =>
+            {
+                result = client.call("uninstall_module", order.clone()).await?;
+                break;
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
-    };
+    }
+    wait_for_module_change(client, ctx, |mods| {
+        !mods.iter().any(|m| m["module_id"] == resolved.module_id)
+    })
+    .await;
     Ok(json!({"type": resolved.type_name, "module_id": resolved.module_id, "result": result}))
 }
 
@@ -400,7 +515,7 @@ mod tests {
         // 2.97 MW are there at once, after 48.5 s of cooling, never, not for long enough, or need not be there.
         let cases: [(Generator, [f64; 2], Option<&str>); 5] = [
             (|_| 2.98, [0.0, 3.0], None),
-            (|s| 2.0 + 0.02 * s, [48.5, 49.3], None),
+            (|s| 2.0 + 0.02 * s, [48.5, 51.5], None),
             (|_| 1.85, [18.0, 23.0], Some("1.85 MW are in use")),
             (|s| (2.0 + 0.02 * s).min(2.5), [43.0, 48.0], Some("2.50 MW are in use")),
             (|_| 0.0, [0.0, 3.0], None),
