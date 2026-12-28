@@ -65,6 +65,8 @@ pub(crate) const ORDER: &str = "order";
 pub(crate) const SHIELDS: &str = "shields";
 const STATE: [&str; 6] =
     ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
+/// Sensitive local records that a ship-log receiver never stores, even from a future sender.
+const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
 const NEWS: [&str; 67] = [
     "arbiter",
@@ -271,6 +273,37 @@ impl Record {
         let mut content = DefaultHasher::new();
         record["result"].to_string().hash(&mut content);
         Some(Self { topic, name: name.to_owned(), at, content: content.finish(), line: line.trim_end().to_owned() })
+    }
+}
+
+/// A record parsed on the receiver side from a peer's ship report.
+struct ReceivedRecord {
+    topic: String,
+    at: (u64, u64),
+    line: String,
+}
+
+impl ReceivedRecord {
+    /// Forward-compatible parser for incoming peer ship reports. Unlike [`Record::of`] (which keeps the sender
+    /// allowlist strict), the receiver accepts unknown future poll, event, and decision record names so an older
+    /// watcher does not drop new telemetry added by a newer daemon. Sensitive local records such as
+    /// `chat_message` are still rejected.
+    fn of(line: &str) -> Option<Self> {
+        let record: Value = serde_json::from_str(line).ok()?;
+        let name = record["name"].as_str().filter(|name| !name.is_empty())?;
+        if NEVER_RECEIVE.contains(&name) {
+            return None;
+        }
+        let topic = match record["kind"].as_str()? {
+            "meta" if name == START => START.to_owned(),
+            "poll" if record.get("result").is_none() => return None,
+            "poll" if STATE.contains(&name) => NOW.to_owned(),
+            "poll" => name.to_owned(),
+            "event" | "decision" => NOW.to_owned(),
+            _ => return None,
+        };
+        let at = (record["ts_ms"].as_u64()?, record["seq"].as_u64()?);
+        Some(Self { topic, at, line: line.trim_end().to_owned() })
     }
 }
 
@@ -577,7 +610,7 @@ pub(crate) struct ShipLogs {
 struct ShipLog {
     log: DayLog,
     /// How far each topic is written down.
-    newest: HashMap<&'static str, (u64, u64)>,
+    newest: HashMap<String, (u64, u64)>,
 }
 
 impl ShipLogs {
@@ -596,10 +629,11 @@ impl ShipLogs {
                 free.insert(ShipLog::open(path)?)
             }
         };
-        for record in report.lines().filter_map(Record::of) {
+        for record in report.lines().filter_map(ReceivedRecord::of) {
+            let is_start = record.topic == START;
             let newest = ship.newest.entry(record.topic).or_default();
             if record.at > *newest {
-                ship.log.write(&record.line, record.at.0, record.topic == START)?;
+                ship.log.write(&record.line, record.at.0, is_start)?;
                 *newest = record.at;
             }
         }
@@ -611,9 +645,9 @@ impl ShipLog {
     /// Goes on in a log that is there already.
     fn open(path: PathBuf) -> Result<Self> {
         let log = DayLog::open(path.clone()).with_context(|| format!("opening the log {}", path.display()))?;
-        let mut newest = HashMap::new();
-        for record in LogLines::new(&path).filter_map(|line| Record::of(&line)) {
-            let at: &mut (u64, u64) = newest.entry(record.topic).or_default();
+        let mut newest: HashMap<String, (u64, u64)> = HashMap::new();
+        for record in LogLines::new(&path).filter_map(|line| ReceivedRecord::of(&line)) {
+            let at = newest.entry(record.topic).or_default();
             *at = record.at.max(*at);
         }
         Ok(Self { log, newest })
@@ -1042,5 +1076,51 @@ mod tests {
         let ids = player_ball_ids(line).unwrap();
         assert_eq!(ids, BTreeSet::from(["101".to_owned(), "202".to_owned()]));
         assert_eq!(player_ball_ids(r#"{"kind":"poll","name":"get_vitals","result":{}}"#), None);
+    }
+
+    #[test]
+    fn receiver_accepts_unknown_future_records_while_sender_stays_strict() {
+        let future_decision = record(10, "decision", "future_tactic_v2", "ok");
+        let future_event = record(11, "event", "future_sensor_ping", "ping");
+        let future_list = record(9, "poll", "list_future_drones", "[]");
+        let local_grid = record(12, "decision", "grid_look", "coords");
+        let local_wreck = record(13, "decision", "emptied_wreck", "coords");
+        let chat = record(14, "event", "chat_message", "private");
+        let wallet = record(15, "poll", "get_wallet", "0xsecret");
+        let sign = record(16, "poll", "sign_dapp_message", "sig");
+        let other_meta = record(17, "meta", "calibration", "cfg");
+
+        // Sender allowlist stays strict: none of the unknown or local-only records are exported.
+        for line in [&future_decision, &future_event, &future_list, &local_grid, &local_wreck, &chat, &wallet, &sign, &other_meta] {
+            assert!(Record::of(line).is_none(), "sender must not share {line}");
+        }
+
+        // Receiver ingests unknown future decisions, events, and polls, and persists watermarks across reopen,
+        // while still refusing sensitive local records and non-start meta records.
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("inbox.ndjson");
+        let report = [
+            record(1, "meta", "start", "daemon"),
+            future_decision.clone(),
+            future_event.clone(),
+            chat,
+            wallet,
+            sign,
+            other_meta,
+        ];
+        let mut logs = ShipLogs::beside(&inbox);
+        logs.take("peer", &report.join("\n")).unwrap();
+        // A slightly older unknown poll arrives after NOW advanced and still lands on its own topic watermark.
+        logs.take("peer", &future_list).unwrap();
+        // Reopening from disk preserves watermarks and avoids duplicating any record.
+        let mut reopened = ShipLogs::beside(&inbox);
+        reopened.take("peer", &report.join("\n")).unwrap();
+        reopened.take("peer", &future_list).unwrap();
+
+        let written = std::fs::read_to_string(dir.path().join("ships").join("peer.ndjson")).unwrap();
+        assert_eq!(
+            written,
+            [report[0].clone(), future_decision, future_event, future_list].join("\n") + "\n"
+        );
     }
 }

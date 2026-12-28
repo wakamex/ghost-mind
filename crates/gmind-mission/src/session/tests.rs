@@ -1,6 +1,7 @@
 //! Tests of the daemon's loop. Most of them run whole sessions against a simulated game.
 
 use super::*;
+use crate::NearbyShipSummary;
 use crate::arbiter::tests::{prints, temp_dir};
 use crate::daemon::{
     DAEMON_LEASE_RENEW_S, DEFAULT_DEADMAN_TIMEOUT_S, PluginHook, write_park_request, write_stop_request,
@@ -318,4 +319,102 @@ async fn reconcile_duel_policy_replaces_active_policy_on_hot_reload() {
     session.reconcile_duel_policy();
     assert!(Arc::ptr_eq(session.limits.duel_policy.as_ref().unwrap(), &id_v2));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grid_look_emits_periodically_on_player_enter_leave_and_scan_changes() {
+    let mut tracker = GridLookTracker::default();
+    let t0 = Instant::now();
+    let base_snap = |pos: Option<Vec3>, sys: u64, players: Vec<NearbyShipSummary>| {
+        let mut snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": pos.is_some(), "solar_system_id": sys, "ball_id": "b1", "position": pos}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2_000.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        snap.all_players = players;
+        snap
+    };
+    let pilot = |ball: &str, pid: u64, hull: &str, dist: f64, speed: f64| {
+        NearbyShipSummary::read(&json!({
+            "ball_id": ball,
+            "pilot_id": pid,
+            "type_name": hull,
+            "npc": false,
+            "distance": dist,
+            "speed": speed
+        }))
+    };
+
+    // Out of space or missing position emits nothing.
+    assert!(tracker.maybe_record(&base_snap(None, SYS_A, vec![]), Some(1), t0).is_none());
+
+    // First valid look emits immediately even when empty.
+    let first = tracker.maybe_record(&base_snap(Some([10.0, 20.0, 30.0]), SYS_A, vec![]), Some(1), t0).unwrap();
+    assert_eq!(first["system"], SYS_A);
+    assert_eq!(first["x"], 10.0);
+    assert_eq!(first["scanned"], false);
+    assert_eq!(first["ships"].as_array().unwrap().len(), 0);
+
+    // Within 60 s with unchanged empty view emits nothing.
+    assert!(
+        tracker
+            .maybe_record(&base_snap(Some([10.0, 20.0, 30.0]), SYS_A, vec![]), Some(1), t0 + Duration::from_secs(30))
+            .is_none()
+    );
+
+    // At 60 s emits periodic empty look.
+    let periodic = tracker
+        .maybe_record(&base_snap(Some([10.0, 20.0, 30.0]), SYS_A, vec![]), Some(1), t0 + Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(periodic["ships"].as_array().unwrap().len(), 0);
+
+    // Player enters: emits immediately, skipping NPCs, empty hulls, and self, and deduplicating across lists.
+    let mut snap_enter = base_snap(
+        Some([10.0, 20.0, 30.0]),
+        SYS_A,
+        vec![
+            pilot("b2", 200, "USV", 12_000.0, 150.0),
+            NearbyShipSummary::read(&json!({"ball_id": "b3", "pilot_id": 300, "npc": true, "distance": 5_000.0})),
+            NearbyShipSummary::read(&json!({"ball_id": "b4", "pilot_id": null, "npc": false, "distance": 5_000.0})),
+            pilot("b1", 1, "SelfShip", 0.0, 0.0),
+        ],
+    );
+    snap_enter.aggressors.push(pilot("b2", 200, "USV", 12_000.0, 150.0));
+    snap_enter.friends.push(pilot("b5", 500, "Reflex", 5_000.0, 80.0));
+    let enter = tracker.maybe_record(&snap_enter, Some(1), t0 + Duration::from_secs(65)).unwrap();
+    let ships = enter["ships"].as_array().unwrap();
+    assert_eq!(ships.len(), 2);
+    assert_eq!(ships[0]["pilot_id"], 500);
+    assert_eq!(ships[0]["ship"], "Reflex");
+    assert_eq!(ships[1]["pilot_id"], 200);
+    assert_eq!(ships[1]["ship"], "USV");
+
+    // Scan finishes at current spot -> emits immediately with scanned = true.
+    tracker.note_scan(SYS_A, Some([10.0, 20.0, 30.0]));
+    let scanned = tracker.maybe_record(&snap_enter, Some(1), t0 + Duration::from_secs(68)).unwrap();
+    assert_eq!(scanned["scanned"], true);
+
+    // Player leaves -> emits immediately with ships = [] and still scanned within 50 km.
+    let leave = tracker
+        .maybe_record(&base_snap(Some([1_000.0, 20.0, 30.0]), SYS_A, vec![]), Some(1), t0 + Duration::from_secs(70))
+        .unwrap();
+    assert_eq!(leave["ships"].as_array().unwrap().len(), 0);
+    assert_eq!(leave["scanned"], true);
+
+    // Moving > 50 km clears scanned on the next emission.
+    let moved = tracker
+        .maybe_record(&base_snap(Some([100_000.0, 20.0, 30.0]), SYS_A, vec![]), Some(1), t0 + Duration::from_secs(135))
+        .unwrap();
+    assert_eq!(moved["scanned"], false);
+
+    // Changing solar system emits immediately even within 60 s and clears scanned.
+    tracker.note_scan(SYS_A, Some([100_000.0, 20.0, 30.0]));
+    let jumped = tracker
+        .maybe_record(&base_snap(Some([0.0, 0.0, 0.0]), SYS_B, vec![]), Some(1), t0 + Duration::from_secs(140))
+        .unwrap();
+    assert_eq!(jumped["system"], SYS_B);
+    assert_eq!(jumped["scanned"], false);
 }

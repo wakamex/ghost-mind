@@ -736,6 +736,16 @@ impl Round {
                 let Finds { total_looted, feral_data, .. } = self.so_far.finds;
                 let opened = json!({"goal_id": ctx.options.active_goal_id, "wrecks": total_looted, "feral_data": feral_data});
                 ctx.options.log_decision("wrecks_opened", opened);
+                if let Some(system) = ctx.seen.as_ref().map(|s| s.solar_system_id).filter(|&s| s != 0) {
+                    // Local-only record with wreck coordinates (not in ship::NEWS); callers filter private zones.
+                    ctx.options.log_decision("emptied_wreck", json!({
+                        "system": system,
+                        "x": wreck.position[0],
+                        "y": wreck.position[1],
+                        "z": wreck.position[2],
+                        "count": 1,
+                    }));
+                }
             }
             Err(refusal) => {
                 let why = format!("{refusal:#}");

@@ -93,7 +93,7 @@ use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -225,6 +225,7 @@ struct Session<'a, G: GhostClient> {
     sheet_tracker: CharacterSheetTracker,
     sheet_seen: Option<Instant>,
     overview_tick: u64,
+    grid_look: GridLookTracker,
     /// Whether the client is still to be told not to draw the game world.
     stops_drawing: bool,
 
@@ -255,6 +256,104 @@ struct Session<'a, G: GhostClient> {
     recent_escape_occluders: Vec<(String, Instant)>,
     recent_contacts: Vec<(Vec3, Instant)>,
     auto_update: AutoUpdateWatch,
+}
+
+/// How often a daemon writes a compact `grid_look` summary to `watch.ndjson` even when no players enter or leave.
+const GRID_LOOK_INTERVAL: Duration = Duration::from_secs(60);
+/// Distance (m) beyond which a prior scan at a spot no longer counts as having scanned the current grid.
+const GRID_SCAN_VALID_M: f64 = 50_000.0;
+
+/// Tracks when to emit `grid_look` decisions (every 60 s, on player enter/leave, system change, or scan completion).
+#[derive(Default)]
+struct GridLookTracker {
+    last_logged: Option<Instant>,
+    last_pilots: BTreeSet<u64>,
+    last_system: Option<u64>,
+    last_scanned_at: Option<(u64, Vec3)>,
+    last_emitted_scanned: bool,
+}
+
+impl GridLookTracker {
+    fn clear_scan(&mut self) {
+        self.last_scanned_at = None;
+    }
+
+    fn note_scan(&mut self, system: u64, pos: Option<Vec3>) {
+        if system != 0
+            && let Some(pos) = pos
+        {
+            self.last_scanned_at = Some((system, pos));
+        }
+    }
+
+    fn maybe_record(&mut self, snap: &SafetySnapshot, self_character_id: Option<u64>, now: Instant) -> Option<Value> {
+        if !snap.in_space || snap.solar_system_id == 0 {
+            return None;
+        }
+        let pos = snap.position?;
+        if let Some((scan_sys, scan_pos)) = self.last_scanned_at
+            && (scan_sys != snap.solar_system_id || norm(sub(pos, scan_pos)) > GRID_SCAN_VALID_M)
+        {
+            self.last_scanned_at = None;
+        }
+        let scanned = self.last_scanned_at.is_some();
+
+        let mut seen_balls: HashSet<&str> = HashSet::new();
+        let mut contacts: Vec<(f64, u64, String, f64)> = Vec::new();
+        for ship in snap.all_players.iter().chain(&snap.friends).chain(&snap.aggressors) {
+            if ship.npc || ship.empty_hull {
+                continue;
+            }
+            let Some(pid) = ship.pilot_id.filter(|&id| id != 0 && Some(id) != self_character_id) else {
+                continue;
+            };
+            if !ship.ball_id.is_empty() && !seen_balls.insert(ship.ball_id.as_str()) {
+                continue;
+            }
+            let ship_label = if !ship.type_name.is_empty() {
+                ship.type_name.clone()
+            } else {
+                ship.ship_name.clone()
+            };
+            let distance_m = if ship.distance_m.is_finite() { ship.distance_m } else { 0.0 };
+            let speed = if ship.speed_mps.is_finite() { ship.speed_mps } else { 0.0 };
+            contacts.push((distance_m, pid, ship_label, speed));
+        }
+        contacts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let current_pilots: BTreeSet<u64> = contacts.iter().map(|(_, pid, _, _)| *pid).collect();
+
+        let system_changed = self.last_system != Some(snap.solar_system_id);
+        let players_changed = current_pilots != self.last_pilots;
+        let newly_scanned = scanned && !self.last_emitted_scanned;
+        let interval_due = self.last_logged.is_none_or(|at| now.saturating_duration_since(at) >= GRID_LOOK_INTERVAL);
+        if !interval_due && !players_changed && !system_changed && !newly_scanned {
+            return None;
+        }
+
+        self.last_logged = Some(now);
+        self.last_pilots = current_pilots;
+        self.last_system = Some(snap.solar_system_id);
+        self.last_emitted_scanned = scanned;
+        let ships: Vec<Value> = contacts
+            .into_iter()
+            .map(|(distance_m, pilot_id, ship, speed)| {
+                json!({
+                    "pilot_id": pilot_id,
+                    "ship": ship,
+                    "distance_m": distance_m,
+                    "speed": speed,
+                })
+            })
+            .collect();
+        Some(json!({
+            "system": snap.solar_system_id,
+            "x": pos[0],
+            "y": pos[1],
+            "z": pos[2],
+            "scanned": scanned,
+            "ships": ships,
+        }))
+    }
 }
 
 /// Rolling opt-in self-update watcher state owned by a live daemon session.
@@ -517,6 +616,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             sheet_tracker: CharacterSheetTracker::default(),
             sheet_seen: None,
             overview_tick: 0,
+            grid_look: GridLookTracker::default(),
             stops_drawing: daemon.is_some_and(|daemon| daemon.render_off) && !has_stopped_drawing,
             ship: Aboard::default(),
             fight_link: None,
@@ -1314,6 +1414,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         if extras.new_ship {
             self.ship = Aboard::default();
+            self.grid_look.clear_scan();
             self.state.pending_refine_drop.clear();
             self.state.drop_after_refine.clear();
             self.signals.clear_cloak();
@@ -1573,9 +1674,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !self.escape.active
             && self.signals.take_scan_finished()
             && options.log.is_some()
-            && let Ok(found) = self.client.call("list_signatures", json!({})).await
         {
-            options.log_decision("scan_event", summarize_scan_signatures(&found));
+            let scan_pos = snap.position.or_else(|| (was_in == Some(snap.solar_system_id)).then_some(self.ship.place).flatten());
+            self.grid_look.note_scan(snap.solar_system_id, scan_pos);
+            if let Ok(found) = self.client.call("list_signatures", json!({})).await {
+                options.log_decision("scan_event", summarize_scan_signatures(&found));
+            }
         }
         self.state.note_exchange(snap.solar_system_id, options);
     }
@@ -1585,6 +1689,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn look_for_the_log(&mut self, snap: &SafetySnapshot) {
         if self.options.log.is_none() {
             return;
+        }
+        if let Some(look) = self.grid_look.maybe_record(snap, self.options.limits.self_character_id, Instant::now()) {
+            self.options.log_decision("grid_look", look);
         }
         let period = if snap.speed >= CRAFT_PARKED_SPEED_MPS { 6 } else { 20 };
         if self.ticks == 1 || self.ticks.saturating_sub(self.overview_tick) >= period {
