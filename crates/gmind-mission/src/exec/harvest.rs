@@ -96,7 +96,6 @@ async fn cargo_item_totals(client: &mut impl GhostClient) -> BTreeMap<String, (f
 struct MiningFitInfo {
     laser_count: usize,
     laser_module_types: Vec<String>,
-    extra_laser_ids: Vec<Value>,
     lens_name: Option<String>,
     lens_health: Option<f64>,
 }
@@ -107,7 +106,6 @@ async fn read_mining_fit_info(
     primary_laser_name: &str,
 ) -> MiningFitInfo {
     let mut laser_types: Vec<String> = Vec::new();
-    let mut extra_laser_ids: Vec<Value> = Vec::new();
     if let Ok(mods) = client.call("list_modules", json!({})).await {
         for m in mods["modules"].as_array().into_iter().flatten() {
             let name = m["type_name"].as_str().unwrap_or("");
@@ -119,12 +117,6 @@ async fn read_mining_fit_info(
                 && online
             {
                 laser_types.push(name.to_owned());
-                if let Some(mid) = m.get("module_id")
-                    && mid != primary_laser_id
-                    && !extra_laser_ids.contains(mid)
-                {
-                    extra_laser_ids.push(mid.clone());
-                }
             }
         }
     }
@@ -150,53 +142,8 @@ async fn read_mining_fit_info(
     MiningFitInfo {
         laser_count,
         laser_module_types: laser_types,
-        extra_laser_ids,
         lens_name: lens,
         lens_health,
-    }
-}
-
-/// Attempts to fire each extra online Cutting Laser at `ball_id` alongside the primary laser.
-/// Any laser that returns `ManualTurretBusy` (unlinked) is dropped and logged once via
-/// `multi_laser_fallback`. Returns the module IDs of extra lasers that started beaming.
-async fn start_extra_lasers(
-    client: &mut impl GhostClient,
-    extra_ids: &[Value],
-    ball_id: &str,
-    warned_unlinked: &mut bool,
-    options: &crate::runner::RunOptions,
-) -> Vec<Value> {
-    let mut started = Vec::new();
-    for mid in extra_ids {
-        let _ = client
-            .call("aim_mining", json!({"module_id": mid, "target_id": ball_id}))
-            .await;
-        match client
-            .call("fire_weapon", json!({"module_id": mid, "target_id": ball_id}))
-            .await
-        {
-            Ok(_) => started.push(mid.clone()),
-            Err(err) => {
-                let msg = format!("{err:#}");
-                if !*warned_unlinked {
-                    *warned_unlinked = true;
-                    let why = if msg.contains("ManualTurretBusy") {
-                        format!("extra cutting laser {mid} is unlinked (ManualTurretBusy); continuing with primary laser")
-                    } else {
-                        format!("extra cutting laser {mid} could not fire ({msg}); continuing with primary laser")
-                    };
-                    options.log_decision("multi_laser_fallback", json!({"module_id": mid, "reason": &why}));
-                    options.say(&why);
-                }
-            }
-        }
-    }
-    started
-}
-
-async fn stop_extra_lasers(client: &mut impl GhostClient, active_ids: &[Value]) {
-    for mid in active_ids {
-        let _ = client.call("stop_mining", json!({"module_id": mid})).await;
     }
 }
 
@@ -973,11 +920,9 @@ pub async fn execute_harvest(
     let MiningFitInfo {
         laser_count,
         laser_module_types,
-        extra_laser_ids,
         lens_name,
         lens_health,
     } = read_mining_fit_info(client, &laser.module_id, &laser.type_name).await;
-    let mut warned_unlinked_laser = false;
 
     let explicit_ball_id = if let Some(t) = params.target {
         Some(resolve_target(client, t).await?.ball_id)
@@ -1220,23 +1165,7 @@ pub async fn execute_harvest(
         };
         let length = Duration::from_secs(cut_duration);
         ctx.limits.flee_raiders = ctx.options.limits.flee_raiders;
-        let active_extras = start_extra_lasers(
-            client,
-            &extra_laser_ids,
-            &ball_id,
-            &mut warned_unlinked_laser,
-            ctx.options,
-        )
-        .await;
-        let cut_res = on_heap(|| cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx)).await;
-        stop_extra_lasers(client, &active_extras).await;
-        let cut = cut_res?;
-        let mut beam_seconds_by_laser: BTreeMap<String, f64> = BTreeMap::new();
-        beam_seconds_by_laser.insert(laser.module_id.to_string(), cut.seconds);
-        for mid in &active_extras {
-            beam_seconds_by_laser.insert(mid.to_string(), cut.seconds);
-        }
-        let active_laser_count = 1 + active_extras.len();
+        let cut = on_heap(|| cut(client, &laser.module_id, &ball_id, rock, length, &snap, ctx)).await?;
         if cut.used_up {
             rocks_seen.forget(&ball_id);
             used_up.extend(rock);
@@ -1301,8 +1230,6 @@ pub async fn execute_harvest(
                     "total_kg": total_kg,
                     "total_units": total_units,
                     "laser_count": laser_count,
-                    "active_laser_count": active_laser_count,
-                    "beam_seconds_by_laser": beam_seconds_by_laser,
                     "laser_module_types": laser_module_types,
                     "lens": lens_name,
                     "lens_health": lens_health,
