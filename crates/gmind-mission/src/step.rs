@@ -1781,6 +1781,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Bring a fitted module online or offline by type name",
     },
     StepDoc {
+        kind: "load_charge",
+        executable: true,
+        fields: "module, charge?, charges?, only_empty?",
+        summary: "Load a charge (such as a mining lens) into matching fitted modules",
+    },
+    StepDoc {
         kind: "rename_ship",
         executable: true,
         fields: "name",
@@ -2167,6 +2173,7 @@ mod tests {
                 {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "can_take", "ball_id": "9001"}, {"do": "dock", "target": hull}, {"do": "undock"},
                 {"do": "install", "type": "Thruster"}, {"do": "install_exterior", "type": "Shell"},
                 {"do": "uninstall", "type": "Thruster"}, {"do": "set_module_online", "module": "Thruster"},
+                {"do": "load_charge", "module": "Cutting Laser"},
                 {"do": "rename_ship", "name": "Wren"}, {"do": "craft", "module": "Printer", "recipe_id": 1},
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
                 {"do": "scan_around"},
@@ -2296,6 +2303,7 @@ mod tests {
             {"do": "install_exterior", "type": "Cast Torch"},
             {"do": "uninstall", "type": "Thruster"},
             {"do": "set_module_online", "module": "Thruster", "online": true},
+            {"do": "load_charge", "module": "Cutting Laser", "charge": "M-Lens"},
             {"do": "rename_ship", "name": "Scout"},
             {"do": "move_module", "module": "Fuel Bay", "section_id": 1001},
             {"do": "deliver_section", "module": "Assembler"},
