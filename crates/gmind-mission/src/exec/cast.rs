@@ -77,16 +77,6 @@ const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 1;
 /// Maximum recursive split depth when returning home (depth 2 => up to 4 legs).
 const MAX_HOME_POINT_HOP_SPLIT_DEPTH: u8 = 2;
 
-fn max_point_hop_split_depth(snap: &SafetySnapshot, to: Vec3, options: &RunOptions) -> u8 {
-    let going_home = options.exempt_from_bingo
-        || options.overlay.fuel.is_at_home_point(snap.solar_system_id, Some(to));
-    if going_home {
-        MAX_HOME_POINT_HOP_SPLIT_DEPTH
-    } else {
-        MAX_POINT_HOP_SPLIT_DEPTH
-    }
-}
-
 /// Maximum combined fuel (kg) allowed across a 2-leg split hop.
 const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
 
@@ -183,6 +173,7 @@ pub(crate) async fn cast_near(
                 baseline_hull_damage,
                 options,
                 0,
+                false,
             ))
             .await
         };
@@ -220,9 +211,9 @@ pub(crate) async fn cast_near(
             && let Some(place) = place_beside(client, &snap, to, options).await
         {
             options.log_decision("cast_way_blocked", json!({"via": place, "by": "landing"}));
-            let (landing, hull_damage, depth) = (Some(place), baseline_hull_damage, MAX_POINT_HOP_SPLIT_DEPTH);
+            let (landing, hull_damage, depth) = (Some(place), baseline_hull_damage, MAX_HOME_POINT_HOP_SPLIT_DEPTH);
             let cast = on_heap(|| {
-                execute_cast_depth(client, None, landing, None, do_refuel, hull_damage, options, depth)
+                execute_cast_depth(client, None, landing, None, do_refuel, hull_damage, options, depth, false)
             });
             let mut cast = cast.await?;
             cast["beside"] = json!(place);
@@ -302,6 +293,7 @@ async fn execute_cast_depth(
     baseline_hull_damage: f64,
     options: &RunOptions,
     split_depth: u8,
+    force_going_home: bool,
 ) -> Result<Value> {
     let snap = read_safety_snapshot(client, &options.limits).await?;
     let here = snap.position.unwrap_or([0.0; 3]);
@@ -326,6 +318,14 @@ async fn execute_cast_depth(
     } else {
         bail!("cast requires gate_to, point, or target_id");
     };
+    let going_home = force_going_home
+        || options.exempt_from_bingo
+        || options.overlay.fuel.is_at_home_point(snap.solar_system_id, dest_pos);
+    let max_split_depth = if going_home {
+        MAX_HOME_POINT_HOP_SPLIT_DEPTH
+    } else {
+        MAX_POINT_HOP_SPLIT_DEPTH
+    };
 
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     if do_refuel {
@@ -345,7 +345,7 @@ async fn execute_cast_depth(
         let _ = client.call("cast_abort", json!({})).await;
         let hull_damage = ctx.baseline_hull_damage;
         let slower = on_heap(|| {
-            execute_cast_depth(client, gate_to, point, target_id, do_refuel, hull_damage, options, split_depth)
+            execute_cast_depth(client, gate_to, point, target_id, do_refuel, hull_damage, options, split_depth, going_home)
         });
         return slower.await;
     }
@@ -416,7 +416,7 @@ async fn execute_cast_depth(
             }
             CastQuoteVerdict::LowArrivalRisk { .. }
             | CastQuoteVerdict::MissRisk { caustics: false, .. }
-                if dest_pos.is_some_and(|p| split_depth < max_point_hop_split_depth(&snap, p, options)) =>
+                if dest_pos.is_some() && split_depth < max_split_depth =>
             {
                 let p = dest_pos.expect("checked is_some");
                 return on_heap(|| {
@@ -431,6 +431,7 @@ async fn execute_cast_depth(
                         baseline_hull_damage,
                         options,
                         split_depth,
+                        going_home,
                     )
                 })
                 .await;
@@ -460,10 +461,8 @@ async fn execute_cast_depth(
     // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
     // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
     // escape-cast reserve. Never blocks `go_home`, the automatic `bingo-home` mission, or direct
-    // casts to home.
-    let casting_to_home =
-        options.exempt_from_bingo || options.overlay.fuel.is_at_home_point(snap.solar_system_id, dest_pos);
-    if options.overlay.fuel.bingo_enforced() && !casting_to_home {
+    // casts to home (including intermediate split waypoints on a cast to home).
+    if options.overlay.fuel.bingo_enforced() && !going_home {
         let live_per_cast = parsed_fuel_kg
             .filter(|&k| k > 10.0)
             .unwrap_or_else(|| options.overlay.fuel.effective_per_cast_kg());
@@ -515,7 +514,7 @@ async fn execute_cast_depth(
             // past `min_reach_m` (or partial arrival) do we split or dogleg around the middle.
             if !err.to_string().contains(CAST_WAY_BLOCKED)
                 && let (Some(p), Some(pq)) = (dest_pos, plot_quote.as_deref())
-                && split_depth < max_point_hop_split_depth(&snap, p, options)
+                && split_depth < max_split_depth
                 && (pq.min_reach_m.is_some_and(|reach| hop_dist >= reach)
                     || (pq.arrival > 0.0 && pq.arrival < 0.95))
             {
@@ -531,13 +530,21 @@ async fn execute_cast_depth(
                         baseline_hull_damage,
                         options,
                         split_depth,
+                        going_home,
                     )
                 })
                 .await
                 {
                     Ok(done) => return Ok(done),
-                    Err(split_err) if split_err.is::<Interrupted>() => return Err(split_err),
-                    Err(_) => {}
+                    Err(split_err)
+                        if split_err.is::<Interrupted>()
+                            || split_err.to_string().contains(CAST_UNREACHABLE) =>
+                    {
+                        return Err(split_err);
+                    }
+                    Err(split_err) => {
+                        return Err(anyhow!("{err:#} ({split_err:#})"));
+                    }
                 }
             }
             return Err(err);
@@ -642,7 +649,12 @@ async fn probe_point_hop_quote(client: &mut impl GhostClient, here: Vec3, to: Ve
     if let Ok(plot) = client.call("cast_plot", args).await {
         let _ = client.call("cast_abort", json!({})).await;
         if let Some(plot_parsed) = parse_cast_quote(&plot["plot"]["quote"])
-            && plot_parsed.may_break()
+            && (plot_parsed.may_break()
+                || !plot_parsed.castable
+                || quote_risk(&plot_parsed) > quote_risk(&parsed)
+                || plot_parsed
+                    .temperature_k
+                    .is_some_and(|t| t > EXTREME_HEAT_EXTERNAL_K))
         {
             return Ok(plot_parsed);
         }
@@ -690,11 +702,14 @@ async fn execute_split_point_hop(
     baseline_hull_damage: f64,
     options: &RunOptions,
     split_depth: u8,
+    going_home: bool,
 ) -> Result<Value> {
     let orig_risk = quote_risk(orig_quote);
-    let going_home =
-        options.exempt_from_bingo || options.overlay.fuel.is_at_home_point(snap.solar_system_id, Some(to));
-    let max_depth = max_point_hop_split_depth(snap, to, options);
+    let max_depth = if going_home {
+        MAX_HOME_POINT_HOP_SPLIT_DEPTH
+    } else {
+        MAX_POINT_HOP_SPLIT_DEPTH
+    };
     let is_last_split = split_depth + 1 >= max_depth;
     let way = sub(to, here);
     let dist = norm(way);
@@ -805,6 +820,7 @@ async fn execute_split_point_hop(
             baseline_hull_damage,
             options,
             split_depth + 1,
+            going_home,
         )
     })
     .await?;
@@ -818,6 +834,7 @@ async fn execute_split_point_hop(
             baseline_hull_damage,
             options,
             split_depth + 1,
+            going_home,
         )
     })
     .await
@@ -2943,6 +2960,20 @@ mod tests {
         assert!(norm(sub(client.pos, home)) < 1.0, "expected to land at home, landed at {:?}", client.pos);
         assert!(client.casts.len() >= 3 && client.casts.len() <= 4, "casts={:?}", client.casts);
         assert_eq!(out["split"], true);
+
+        // Case 1b: same 200 Gm return with `exempt_from_bingo: false` and `going_home` derived
+        // only from `overlay.fuel.home_point`; recursive leg1 must inherit `going_home`.
+        let mut home_overlay = crate::overlay::LocalOverlay::default();
+        home_overlay.fuel.home_system_id = Some(30000001);
+        home_overlay.fuel.home_point = Some(home);
+        let opts_overlay = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::by(home_overlay) };
+        let mut client1b = PlotBreakClient { pos: start, plotted_to: None, blocker: None, casts: Vec::new() };
+        let out1b = execute_cast(&mut client1b, None, Some(home), None, false, 0.0, &opts_overlay)
+            .await
+            .expect("overlay home_point return must propagate going_home into recursive leg1");
+        assert!(norm(sub(client1b.pos, home)) < 1.0, "expected to land at home, landed at {:?}", client1b.pos);
+        assert!(client1b.casts.len() >= 3 && client1b.casts.len() <= 4, "casts={:?}", client1b.casts);
+        assert_eq!(out1b["split"], true);
 
         // Case 2: 120 Gm return blocked at the midpoint by a 20 Gm body -> perpendicular dogleg routes around it.
         let start2 = add(home, [-120.0e9, 0.0, 0.0]);
