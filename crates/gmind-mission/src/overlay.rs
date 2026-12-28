@@ -683,17 +683,36 @@ pub fn load_default_atlas() -> Result<ghost_world::Atlas> {
     ghost_world::Atlas::load(&path)
 }
 
-/// Saves `overlay` to `path` as TOML, creating parent directories if needed.
-pub fn save_overlay_to(path: &Path, overlay: &LocalOverlay) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating overlay directory {}", parent.display()))?;
-    }
+/// Acquires an exclusive sibling `.lock` file beside `overlay.toml` to serialize read-modify-write
+/// updates across concurrent processes.
+pub fn lock_overlay_file(path: &Path) -> Result<std::fs::File> {
+    ghost_world::lock_sibling_file(path)
+        .with_context(|| format!("locking local overlay {}", path.display()))
+}
+
+fn save_overlay_unlocked(path: &Path, overlay: &LocalOverlay) -> Result<()> {
     let text = toml::to_string_pretty(overlay).context("serializing local overlay")?;
-    std::fs::write(path, text)
+    ghost_world::atomic_write_file(path, text.as_bytes())
         .with_context(|| format!("writing local overlay {}", path.display()))
+}
+
+/// Saves `overlay` to `path` as TOML atomically under a sibling `.lock`, creating parent
+/// directories if needed.
+pub fn save_overlay_to(path: &Path, overlay: &LocalOverlay) -> Result<()> {
+    let _locked = lock_overlay_file(path)?;
+    save_overlay_unlocked(path, overlay)
+}
+
+/// Atomically loads, modifies, and saves `LocalOverlay` at `path` under a sibling `.lock` file.
+pub fn edit_overlay_at<R>(
+    path: &Path,
+    change: impl FnOnce(&mut LocalOverlay) -> Result<R>,
+) -> Result<R> {
+    let _locked = lock_overlay_file(path)?;
+    let mut overlay = load_overlay_from(path)?;
+    let out = change(&mut overlay)?;
+    save_overlay_unlocked(path, &overlay)?;
+    Ok(out)
 }
 
 /// Returns a commented starter `overlay.toml` template that pilots can customize locally.
@@ -985,5 +1004,33 @@ file = "wreck-fields.json"
         std::fs::write(&bad_path, "drop = [\"Feldspar\"]\n[keep]\nFeldspar = 1e9\n").unwrap();
         let err = load_overlay_from(&bad_path).unwrap_err().to_string();
         assert!(err.contains("both [keep] and drop"), "{err}");
+    }
+
+    #[test]
+    fn edit_overlay_at_serializes_concurrent_writers_under_sibling_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay.toml");
+        save_overlay_to(&path, &LocalOverlay::default()).unwrap();
+        let threads: Vec<_> = (0..6)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    edit_overlay_at(&p, |ov| {
+                        ov.avoid_systems.push(30_000_000 + i);
+                        Ok(())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let loaded = load_overlay_from(&path).unwrap();
+        assert_eq!(loaded.avoid_systems.len(), 6);
+        for i in 0..6 {
+            assert!(loaded.avoid_systems.contains(&(30_000_000 + i)));
+        }
+        assert!(path.with_file_name("overlay.toml.lock").exists());
     }
 }

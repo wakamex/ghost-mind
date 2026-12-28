@@ -182,21 +182,17 @@ pub fn load_stack_file(path: &Path) -> Result<StackFile> {
     Ok(sf)
 }
 
-/// Saves a `StackFile` to TOML. It takes the place of the old file at once: a daemon that read an empty or half
-/// a file would drop the missions it flies.
+/// Saves a `StackFile` to TOML atomically. It takes the place of the old file at once: a daemon
+/// that read an empty or half a file would drop the missions it flies.
 pub fn save_stack_file(path: &Path, stack: &StackFile) -> Result<()> {
     let text = toml::to_string_pretty(stack).context("serializing stack file")?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, path))
+    ghost_world::atomic_write_file(path, text.as_bytes())
         .with_context(|| format!("writing stack file {}", path.display()))
 }
 
 /// Keeps other programs from changing the stack file at `path` until the lock is dropped. Reading it needs none.
 pub fn lock_stack_file(path: &Path) -> Result<File> {
-    let lock = path.with_extension("toml.lock");
-    let locked = File::create(&lock).and_then(|file| file.lock().map(|()| file));
-    locked.with_context(|| format!("locking {}", lock.display()))
+    ghost_world::lock_sibling_file(path).with_context(|| format!("locking stack file {}", path.display()))
 }
 
 /// A mission for the stack.

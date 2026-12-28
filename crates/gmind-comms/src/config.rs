@@ -327,12 +327,35 @@ impl CommsConfig {
         Ok(cfg)
     }
 
-    /// Saves `CommsConfig` to `path` as TOML, creating parent directories if needed.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Acquires an exclusive sibling `.lock` file beside `path` to serialize read-modify-write
+    /// updates across concurrent processes.
+    pub fn lock(path: &Path) -> Result<std::fs::File> {
+        gmind_mission::ghost_world::lock_sibling_file(path)
+            .with_context(|| format!("locking comms config {}", path.display()))
+    }
+
+    fn save_unlocked(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let text = toml::to_string_pretty(self).context("serializing comms config")?;
         gmind_mission::ghost_world::atomic_write_file(path, text.as_bytes())
             .with_context(|| format!("writing comms config {}", path.display()))
+    }
+
+    /// Saves `CommsConfig` to `path` as TOML under a sibling `.lock`, creating parent directories
+    /// if needed.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let _locked = Self::lock(path)?;
+        self.save_unlocked(path)
+    }
+
+    /// Atomically loads, modifies, validates, and saves `CommsConfig` at `path` under a sibling
+    /// `.lock` file.
+    pub fn edit<R>(path: &Path, change: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let _locked = Self::lock(path)?;
+        let mut cfg = Self::load(path)?;
+        let out = change(&mut cfg)?;
+        cfg.save_unlocked(path)?;
+        Ok(out)
     }
 
     /// Validates relay URLs and quiet-hours syntax.
@@ -538,6 +561,32 @@ mod tests {
         let mut bad = cfg;
         bad.relays.push("https://not-a-ws-relay.example".into());
         assert!(bad.validate().is_err());
+
+        // Concurrent edits serialize cleanly under comms.toml.lock without dropping relays.
+        let threads: Vec<_> = (0..6)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    CommsConfig::edit(&p, |c| {
+                        c.relays.push(format!("wss://relay-{i}.example"));
+                        Ok(())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_cfg = CommsConfig::load(&path).unwrap();
+        for i in 0..6 {
+            assert!(
+                final_cfg.relays.contains(&format!("wss://relay-{i}.example")),
+                "missing relay-{i} in {:?}",
+                final_cfg.relays
+            );
+        }
+        assert!(path.with_file_name("comms.toml.lock").exists());
     }
 
     #[test]

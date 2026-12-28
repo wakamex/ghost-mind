@@ -131,21 +131,66 @@ pub fn dpapi_unprotect(blob: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Atomically writes `plain` to `path` with OS-appropriate protection:
-/// - Windows: DPAPI-encrypted with `entropy`, written via temp file + rename.
-/// - Unix: mode 0600 temp file + atomic rename inside a 0700 non-symlink directory.
-pub fn write_sealed_secret(path: &Path, entropy: &[u8], plain: &[u8]) -> Result<()> {
+/// Acquires an exclusive advisory lock on a sibling `<file_name>.lock` file beside a secret file.
+fn lock_secret_sibling(path: &Path) -> Result<std::fs::File> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     ensure_private_dir(dir)?;
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("secret"));
+    name.push(".lock");
+    let lock_path = path.with_file_name(name);
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        if lock_path.exists() {
+            verify_not_symlink(&lock_path)?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("opening secret lock file {}", lock_path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening secret lock file {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking secret file {}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// Atomically writes `plain` to `path` under a sibling `.lock` with OS-appropriate protection:
+/// - Windows: DPAPI-encrypted with `entropy`, written via unique temp file + direct atomic rename
+///   with sharing-violation retries (no remove-before-rename visibility gap).
+/// - Unix: mode 0600 unique temp file + atomic rename inside a 0700 non-symlink directory.
+pub fn write_sealed_secret(path: &Path, entropy: &[u8], plain: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let _locked = lock_secret_sibling(path)?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
 
     let stem = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("secret");
-    let tmp_path = dir.join(format!(".{stem}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
 
     #[cfg(unix)]
     {
@@ -155,33 +200,64 @@ pub fn write_sealed_secret(path: &Path, entropy: &[u8], plain: &[u8]) -> Result<
         if path.exists() {
             verify_not_symlink(path)?;
         }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .with_context(|| format!("creating temporary secret file {}", tmp_path.display()))?;
-        f.write_all(plain)
-            .with_context(|| format!("writing secret file {}", tmp_path.display()))?;
-        f.sync_all().ok();
-        drop(f);
+        let write_res = (|| -> Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .with_context(|| format!("creating temporary secret file {}", tmp_path.display()))?;
+            f.write_all(plain)
+                .with_context(|| format!("writing secret file {}", tmp_path.display()))?;
+            f.sync_all().ok();
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        std::fs::rename(&tmp_path, path)
-            .with_context(|| format!("replacing secret file {}", path.display()))?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("replacing secret file {}", path.display()));
+        }
         Ok(())
     }
 
     #[cfg(windows)]
     {
+        use std::io::Write;
         let sealed = dpapi_protect(plain, entropy)?;
-        std::fs::write(&tmp_path, sealed)
-            .with_context(|| format!("writing temporary secret file {}", tmp_path.display()))?;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&sealed)?;
+            f.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!("writing temporary secret file {}", tmp_path.display())
+            });
         }
-        std::fs::rename(&tmp_path, path)
-            .with_context(|| format!("replacing secret file {}", path.display()))?;
+        let mut attempt = 0u8;
+        let rename_res = loop {
+            match std::fs::rename(&tmp_path, path) {
+                Ok(()) => break Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        if let Err(err) = rename_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("replacing secret file {}", path.display()));
+        }
         Ok(())
     }
 }

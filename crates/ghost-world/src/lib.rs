@@ -74,6 +74,30 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
     }
 }
 
+/// Acquires an exclusive advisory lock on a sibling `<file_name>.lock` file beside `path`,
+/// creating parent directories as needed. The lock is released when the returned `File` is
+/// dropped.
+pub fn lock_sibling_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("file"));
+    name.push(".lock");
+    let lock_path = path.with_file_name(name);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Writes `bytes` to a sibling temp file and renames it over `path`, retrying transient Windows
 /// `PermissionDenied` sharing errors when a concurrent reader holds the old file open.
 pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -121,4 +145,35 @@ pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn sibling_lock_and_atomic_write_serialize_concurrent_updates() {
+        let dir = std::env::temp_dir().join(format!("ghost-world-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("state.toml");
+        atomic_write_file(&path, b"0").unwrap();
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        let _guard = lock_sibling_file(&p).unwrap();
+                        let cur: u32 = std::fs::read_to_string(&p).unwrap().trim().parse().unwrap();
+                        atomic_write_file(&p, (cur + 1).to_string().as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "60");
+        assert!(path.with_file_name("state.toml.lock").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

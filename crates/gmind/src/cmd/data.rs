@@ -10,18 +10,14 @@ pub(crate) fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                 Some(p) => p,
                 None => default_overlay_path()?,
             };
+            let _locked = lock_overlay_file(&path)?;
             if path.exists() && !force {
                 bail!(
                     "overlay file already exists at {} (pass --force to overwrite)",
                     path.display()
                 );
             }
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, starter_overlay_toml())
+            ghost_world::atomic_write_file(&path, starter_overlay_toml().as_bytes())
                 .with_context(|| format!("writing starter overlay {}", path.display()))?;
             println!("Created starter local overlay at {}", path.display());
             Ok(())
@@ -106,17 +102,18 @@ pub(crate) fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                 Some(p) => p,
                 None => default_overlay_path()?,
             };
-            let mut overlay = load_overlay_from(&path)?;
-            overlay
-                .avoid_zones
-                .retain(|zone| !zone.name.eq_ignore_ascii_case(&name));
-            overlay.avoid_zones.push(AvoidZone {
-                name: name.clone(),
-                solar_system_id: system,
-                position: [x, y, z],
-                radius_m: radius,
-            });
-            save_overlay_to(&path, &overlay)?;
+            edit_overlay_at(&path, |overlay| {
+                overlay
+                    .avoid_zones
+                    .retain(|zone| !zone.name.eq_ignore_ascii_case(&name));
+                overlay.avoid_zones.push(AvoidZone {
+                    name: name.clone(),
+                    solar_system_id: system,
+                    position: [x, y, z],
+                    radius_m: radius,
+                });
+                Ok(())
+            })?;
             println!(
                 "Saved avoid zone \"{name}\" ([{x:.0}, {y:.0}, {z:.0}], r={radius:.0} m) to {}",
                 path.display()
@@ -131,15 +128,16 @@ pub(crate) fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                 Some(p) => p,
                 None => default_overlay_path()?,
             };
-            let mut overlay = load_overlay_from(&path)?;
-            let before = overlay.avoid_zones.len();
-            overlay
-                .avoid_zones
-                .retain(|zone| !zone.name.eq_ignore_ascii_case(&name));
-            if overlay.avoid_zones.len() == before {
-                bail!("no avoid zone named \"{name}\" found in {}", path.display());
-            }
-            save_overlay_to(&path, &overlay)?;
+            edit_overlay_at(&path, |overlay| {
+                let before = overlay.avoid_zones.len();
+                overlay
+                    .avoid_zones
+                    .retain(|zone| !zone.name.eq_ignore_ascii_case(&name));
+                if overlay.avoid_zones.len() == before {
+                    bail!("no avoid zone named \"{name}\" found in {}", path.display());
+                }
+                Ok(())
+            })?;
             println!("Removed avoid zone \"{name}\" from {}", path.display());
             Ok(())
         }

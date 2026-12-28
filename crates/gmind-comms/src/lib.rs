@@ -280,34 +280,40 @@ pub async fn init_comms(
 
     let mut former = Vec::new();
     let explicit_relays = !relays.is_empty();
-    let existed = config_path.exists();
-    let cfg = if existed {
-        let mut existing = CommsConfig::load(config_path)?;
-        if let Some(n) = name {
-            existing.name = Some(n);
-        }
-        if explicit_relays {
-            former = std::mem::replace(&mut existing.relays, relays);
-        }
-        existing
-    } else {
-        CommsConfig::default_in(&base_dir, name, relays)
-    };
-    cfg.validate()?;
+    let (cfg, keys) = {
+        let _locked = CommsConfig::lock(config_path)?;
+        let existed = config_path.exists();
+        let cfg = if existed {
+            let mut existing = CommsConfig::load(config_path)?;
+            if let Some(n) = name {
+                existing.name = Some(n);
+            }
+            if explicit_relays {
+                former = std::mem::replace(&mut existing.relays, relays);
+            }
+            existing
+        } else {
+            CommsConfig::default_in(&base_dir, name, relays)
+        };
+        cfg.validate()?;
 
-    let keys = if cfg.key_path.exists() && !force_new_key {
-        load_nostr_keys(&cfg.key_path)?
-    } else {
-        let fresh = Keys::generate();
-        save_nostr_keys(&cfg.key_path, &fresh)?;
-        fresh
+        let keys = if cfg.key_path.exists() && !force_new_key {
+            load_nostr_keys(&cfg.key_path)?
+        } else {
+            let fresh = Keys::generate();
+            save_nostr_keys(&cfg.key_path, &fresh)?;
+            fresh
+        };
+        let text = toml::to_string_pretty(&cfg).context("serializing comms config")?;
+        gmind_mission::ghost_world::atomic_write_file(config_path, text.as_bytes())
+            .with_context(|| format!("writing comms config {}", config_path.display()))?;
+        if explicit_relays {
+            set_auto_relays(&cfg, false)?;
+        } else if !existed {
+            set_auto_relays(&cfg, true)?;
+        }
+        (cfg, keys)
     };
-    cfg.save(config_path)?;
-    if explicit_relays {
-        set_auto_relays(&cfg, false)?;
-    } else if !existed {
-        set_auto_relays(&cfg, true)?;
-    }
 
     let npub = keys.public_key().to_bech32()?;
     let pubkey_hex = keys.public_key().to_hex();
@@ -340,18 +346,19 @@ pub async fn update_relays(
     publish: bool,
     auto_relays: Option<bool>,
 ) -> Result<(Vec<String>, bool, bool)> {
-    let mut cfg = CommsConfig::load(config_path)?;
-    for r in remove {
-        let want = r.trim();
-        cfg.relays.retain(|x| !x.eq_ignore_ascii_case(want));
-    }
-    for a in add {
-        let clean = a.trim().to_owned();
-        if !cfg.relays.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
-            cfg.relays.push(clean);
+    let cfg = CommsConfig::edit(config_path, |cfg| {
+        for r in remove {
+            let want = r.trim();
+            cfg.relays.retain(|x| !x.eq_ignore_ascii_case(want));
         }
-    }
-    cfg.save(config_path)?;
+        for a in add {
+            let clean = a.trim().to_owned();
+            if !cfg.relays.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+                cfg.relays.push(clean);
+            }
+        }
+        Ok(cfg.clone())
+    })?;
     if let Some(flag) = auto_relays {
         set_auto_relays(&cfg, flag)?;
     } else if !add.is_empty() || !remove.is_empty() {

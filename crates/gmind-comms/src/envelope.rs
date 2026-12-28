@@ -59,12 +59,8 @@ pub struct InboxRecord {
 
 /// Holds other programs back from the file at `path` that ask for it in this way too, until the answer is dropped.
 fn locked(path: &Path) -> Result<File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let lock = path.with_extension("lock");
-    let locked = File::create(&lock).and_then(|file| file.lock().map(|()| file));
-    locked.with_context(|| format!("locking {}", lock.display()))
+    gmind_mission::ghost_world::lock_sibling_file(path)
+        .with_context(|| format!("locking {}", path.display()))
 }
 
 /// What this JSON file holds. One that is not there yet, or that cannot be read, counts as empty.
@@ -83,9 +79,7 @@ where
     let changed = change(&mut held);
     let after = serde_json::to_vec(&held)?;
     if after != before {
-        let part = path.with_extension("json.tmp");
-        std::fs::write(&part, after)
-            .and_then(|()| std::fs::rename(&part, path))
+        gmind_mission::ghost_world::atomic_write_file(path, &after)
             .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(changed)

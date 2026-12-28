@@ -490,25 +490,38 @@ pub async fn maintain_relays_with_candidates(
     if changed {
         // Reload comms.toml and auto_relays after probing so concurrent edits (e.g. [wake], shares,
         // --no-auto, or manual relay changes) are never clobbered by stale pre-probe config state.
-        let mut fresh = CommsConfig::load(config_path)?;
+        let fresh = CommsConfig::load(config_path)?;
         if !auto_relays_enabled(&fresh) || fresh.relays != previous {
             changed = false;
             note = Some("comms.toml changed while probing; skipping automatic relay update".into());
             cfg = fresh;
-        } else if fresh.key_path.exists() {
-            let keys = load_nostr_keys(&fresh.key_path)?;
-            publish_dm_relay_list(&keys, &kept, &removed).await?;
-            published = true;
-            fresh.relays = kept.clone();
-            fresh.save(config_path).context("saving updated relays to comms.toml")?;
-            let _ = set_auto_relays(&fresh, true);
-            sync_existing_profile(&keys, &previous, &fresh.relays).await;
-            cfg = fresh;
         } else {
-            fresh.relays = kept.clone();
-            fresh.save(config_path).context("saving updated relays to comms.toml")?;
-            let _ = set_auto_relays(&fresh, true);
-            cfg = fresh;
+            let maybe_keys = if fresh.key_path.exists() {
+                let keys = load_nostr_keys(&fresh.key_path)?;
+                publish_dm_relay_list(&keys, &kept, &removed).await?;
+                published = true;
+                Some(keys)
+            } else {
+                None
+            };
+            let (updated, saved_cfg) = CommsConfig::edit(config_path, |locked_cfg| {
+                if !auto_relays_enabled(locked_cfg) || locked_cfg.relays != previous {
+                    return Ok((false, locked_cfg.clone()));
+                }
+                locked_cfg.relays = kept.clone();
+                Ok((true, locked_cfg.clone()))
+            })
+            .context("saving updated relays to comms.toml")?;
+            if updated {
+                let _ = set_auto_relays(&saved_cfg, true);
+                if let Some(keys) = maybe_keys {
+                    sync_existing_profile(&keys, &previous, &saved_cfg.relays).await;
+                }
+            } else {
+                changed = false;
+                note = Some("comms.toml changed while probing; skipping automatic relay update".into());
+            }
+            cfg = saved_cfg;
         }
     } else if is_legacy_starter_relays(&cfg.relays) || is_default_starter_relays(&cfg.relays) {
         let _ = change_json(&health_state_path(&cfg), |state: &mut RelayHealthState| {

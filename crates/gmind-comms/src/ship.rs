@@ -196,10 +196,12 @@ pub(crate) fn peer_called<'a>(roster: &'a TribeRoster, name: &str) -> Result<&'a
 /// what was agreed with them before.
 pub fn share_ship(config: &Path, roster: &Path, name: &str, days: u64, fly: Option<Vec<Right>>) -> Result<()> {
     let key = parse_nostr_pubkey(&peer_called(&load_roster(roster)?, name)?.npub)?;
-    let mut cfg = CommsConfig::load(config)?;
-    cfg.shares.retain(|other| parse_nostr_pubkey(&other.npub).ok() != Some(key));
-    cfg.shares.push(Share { npub: pubkey_to_npub(&key)?, until_s: now_unix_secs() + days * 86_400, fly });
-    cfg.save(config)
+    let npub = pubkey_to_npub(&key)?;
+    CommsConfig::edit(config, |cfg| {
+        cfg.shares.retain(|other| parse_nostr_pubkey(&other.npub).ok() != Some(key));
+        cfg.shares.push(Share { npub, until_s: now_unix_secs() + days * 86_400, fly });
+        Ok(())
+    })
 }
 
 /// Shows the ship to them no longer. It also finds those who have since been revoked on the roster.
@@ -207,13 +209,14 @@ pub fn unshare_ship(config: &Path, roster: &Path, name: &str) -> Result<()> {
     let peers = load_roster(roster)?.peers;
     let called = peers.iter().filter(|peer| peer.alias.eq_ignore_ascii_case(name)).map(|peer| &*peer.npub).chain([name]);
     let called: Vec<PublicKey> = called.filter_map(|npub| parse_nostr_pubkey(npub).ok()).collect();
-    let mut cfg = CommsConfig::load(config)?;
-    let before = cfg.shares.len();
-    cfg.shares.retain(|share| !parse_nostr_pubkey(&share.npub).is_ok_and(|key| called.contains(&key)));
-    if cfg.shares.len() == before {
-        bail!("you do not show your ship to anybody called \"{name}\"");
-    }
-    cfg.save(config)
+    CommsConfig::edit(config, |cfg| {
+        let before = cfg.shares.len();
+        cfg.shares.retain(|share| !parse_nostr_pubkey(&share.npub).is_ok_and(|key| called.contains(&key)));
+        if cfg.shares.len() == before {
+            bail!("you do not show your ship to anybody called \"{name}\"");
+        }
+        Ok(())
+    })
 }
 
 /// A record of the daemon's log that others may get.
