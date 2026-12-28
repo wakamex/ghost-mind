@@ -201,6 +201,25 @@ impl Requirements {
     }
 }
 
+/// Mission-level repeat policy: loops all steps of a mission until a target item amount is
+/// reached, `max_rounds` completes, or a safety/resource stop condition trips.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MissionRepeat {
+    /// Plain item/good name to check in cargo between rounds (e.g. `"Pyroxene"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_item: Option<String>,
+    /// Target quantity/kg of `until_item` to reach before ending cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_amount: Option<f64>,
+    /// Optional hard cap on completed rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<usize>,
+    /// Optional minimum salve count required to start another round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_salves: Option<u32>,
+}
+
 /// Complete mission representation shared across bare JSON arrays, `format: 1` JSON envelopes,
 /// and strict ASCII plain-text `.gmind` files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -219,6 +238,9 @@ pub struct Mission {
     pub params: BTreeMap<String, ParamSpec>,
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
+    /// Optional mission-level repeat policy over all steps in this mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<MissionRepeat>,
     /// Optional fight-back policy (`"leave"`, `"defend"`, or `"fight"`) that applies only while
     /// this mission (or its steps) flies, overriding `overlay.toml`, and ends automatically with
     /// the mission (including on failure or restart).
@@ -247,6 +269,7 @@ impl Mission {
             allow: Some(PermissionBlock::of(&steps)),
             params: BTreeMap::new(),
             requires: Requirements::default(),
+            repeat: None,
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
@@ -337,6 +360,7 @@ pub fn parse_mission_with_params(
             allow: None,
             params: BTreeMap::new(),
             requires: Requirements::default(),
+            repeat: None,
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
@@ -359,6 +383,8 @@ pub fn parse_mission_with_params(
             params: BTreeMap<String, ParamSpec>,
             #[serde(default)]
             requires: Requirements,
+            #[serde(default)]
+            repeat: Option<MissionRepeat>,
             #[serde(default)]
             when_attacked: Option<WhenAttacked>,
             #[serde(default)]
@@ -396,6 +422,7 @@ pub fn parse_mission_with_params(
             allow: raw.allow,
             params: raw.params,
             requires: raw.requires,
+            repeat: raw.repeat,
             when_attacked: raw.when_attacked,
             max_death_chance: raw.max_death_chance,
             avoid_zones: raw.avoid_zones,
@@ -571,6 +598,7 @@ fn parse_plain_text_mission(
         allow: if saw_allow { Some(allow) } else { None },
         params,
         requires,
+        repeat: None,
         when_attacked,
         max_death_chance,
         avoid_zones,

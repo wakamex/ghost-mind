@@ -880,6 +880,9 @@ struct Haul {
     cuts: usize,
     pieces_taken: usize,
     seconds: f64,
+    /// Cumulative seconds spent actively cutting rock (used for `max_rock_s`, excluding travel/scan).
+    #[serde(default)]
+    cut_seconds: f64,
     /// Rocks that are not worth another cut.
     spent: HashSet<String>,
 }
@@ -967,7 +970,7 @@ pub async fn execute_harvest(
         && another_cut_with_cap(haul.cuts, gained, haul.pieces_taken > 0, params.max_cuts)
     {
         if let Some(limit_s) = params.max_rock_s
-            && earlier + started.elapsed() >= Duration::from_secs(limit_s)
+            && haul.cut_seconds >= limit_s as f64
         {
             break;
         }
@@ -1184,6 +1187,7 @@ pub async fn execute_harvest(
         if cut.hit || !cut.used_up && cut.blocked_by.is_none() {
             haul.cuts += 1;
         }
+        haul.cut_seconds += cut.seconds.max(0.0);
 
         let is_wanted_piece = |object: &Value| {
             parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
@@ -1958,6 +1962,7 @@ mod tests {
             cuts,
             pieces_taken: 2,
             seconds,
+            cut_seconds: seconds,
             spent: spent.iter().map(|&id| id.to_owned()).collect(),
         };
         let yields = BTreeMap::from([("Silicate Ore".to_owned(), 1.0)]);

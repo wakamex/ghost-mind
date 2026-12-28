@@ -4089,7 +4089,63 @@ impl<'a, G: GhostClient> Session<'a, G> {
             is_first &= goal.rests_until(Some(system)).is_some();
         }
         if !done.is_empty() {
+            let hull_frac = if tick.world.snap.hull_hp > 0.0 {
+                ((tick.world.snap.hull_hp - tick.world.snap.hull_damage) / tick.world.snap.hull_hp)
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let below_bingo = tick.headroom.as_ref().is_some_and(|h| h.below_bingo);
+            let cargo_items = self.polls.cached_cargo().and_then(|c| c["items"].as_array());
+            let empty_items: &[Value] = &[];
+            let items = cargo_items.map(Vec::as_slice).unwrap_or(empty_items);
+            let salves: u32 = items
+                .iter()
+                .filter(|it| {
+                    it["type_name"]
+                        .as_str()
+                        .or_else(|| it["name"].as_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains("salve"))
+                })
+                .map(|it| it["quantity"].as_u64().unwrap_or(0) as u32)
+                .sum();
             for idx in done.into_iter().rev() {
+                if let Some(rep) = self.state.goals[idx].repeat.clone() {
+                    let next_round = self.state.goals[idx].rounds_done + 1;
+                    match crate::arbiter::check_repeat_continue(
+                        &rep,
+                        next_round,
+                        items,
+                        hull_frac,
+                        below_bingo,
+                        salves,
+                    ) {
+                        Ok(()) => {
+                            let goal = &mut self.state.goals[idx];
+                            goal.rounds_done = next_round;
+                            goal.goal.reset_for_repeat();
+                            self.options.log_decision(
+                                "repeat_round_done",
+                                json!({
+                                    "goal_id": goal.id,
+                                    "rounds_done": next_round,
+                                }),
+                            );
+                            continue;
+                        }
+                        Err(reason) => {
+                            let goal_id = self.state.goals[idx].id.clone();
+                            self.options.log_decision(
+                                "repeat_stopped",
+                                json!({
+                                    "goal_id": goal_id,
+                                    "rounds_done": next_round,
+                                    "reason": reason,
+                                }),
+                            );
+                        }
+                    }
+                }
                 let told = retire(&mut self.state, idx, &mut self.status, &self.options);
                 self.tell_hooks("stack_complete", &told);
             }

@@ -471,6 +471,32 @@ pub enum GoalKind {
     },
 }
 
+impl GoalKind {
+    /// Resets a completed goal back to step 0 for the next round of a repeating mission.
+    pub fn reset_for_repeat(&mut self) {
+        match self {
+            GoalKind::RechargeCap { stays, .. } => *stays = None,
+            GoalKind::WaitUntil { until_ms, .. } => *until_ms = None,
+            GoalKind::CraftOrder { completed_batches, batch_started, rest, .. } => {
+                *completed_batches = 0;
+                *batch_started = false;
+                *rest = 0;
+            }
+            GoalKind::FinishOrders => {}
+            GoalKind::DelegatedStep { completed, progress, .. } => {
+                *completed = false;
+                *progress = Value::Null;
+            }
+            GoalKind::Sequence { steps, cursor } => {
+                *cursor = 0;
+                for s in steps {
+                    s.reset_for_repeat();
+                }
+            }
+        }
+    }
+}
+
 /// One prioritized active goal tracked by the arbiter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveGoal {
@@ -507,7 +533,57 @@ pub struct ActiveGoal {
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
+    /// Optional mission-level repeat policy persisted across daemon restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<crate::mission::MissionRepeat>,
+    /// Completed rounds for a repeating mission (persisted across daemon restarts).
+    #[serde(default)]
+    pub rounds_done: usize,
     pub goal: GoalKind,
+}
+
+/// Evaluates whether a repeating mission should start another round or stop cleanly at home.
+/// Returns `Ok(())` to loop from step 0, or `Err(reason)` naming why the loop ended.
+pub fn check_repeat_continue(
+    repeat: &crate::mission::MissionRepeat,
+    rounds_done: usize,
+    cargo_items: &[serde_json::Value],
+    hull_frac: f64,
+    below_bingo_fuel: bool,
+    salves_aboard: u32,
+) -> Result<(), String> {
+    if let Some(max_rounds) = repeat.max_rounds
+        && rounds_done >= max_rounds
+    {
+        return Err(format!("repeat max_rounds ({max_rounds}) reached"));
+    }
+    if let (Some(item), Some(target)) = (&repeat.until_item, repeat.until_amount) {
+        let have: f64 = cargo_items
+            .iter()
+            .filter(|it| {
+                it["type_name"]
+                    .as_str()
+                    .or_else(|| it["name"].as_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(item))
+            })
+            .map(|it| it["quantity"].as_f64().unwrap_or(0.0))
+            .sum();
+        if have >= target {
+            return Err(format!("repeat target reached: {have:.0}/{target:.0} {item}"));
+        }
+    }
+    if below_bingo_fuel {
+        return Err("repeat stopped: low fuel (below bingo floor)".to_owned());
+    }
+    if hull_frac < 0.90 {
+        return Err(format!("repeat stopped: hull damaged ({:.0}%)", hull_frac * 100.0));
+    }
+    if let Some(min_salves) = repeat.min_salves
+        && salves_aboard < min_salves
+    {
+        return Err(format!("repeat stopped: low salves ({salves_aboard}/{min_salves})"));
+    }
+    Ok(())
 }
 
 impl ActiveGoal {
@@ -1935,6 +2011,8 @@ pub fn mission_to_active_goal(
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
+        repeat: None,
+        rounds_done: 0,
         goal,
     })
 }
@@ -1956,6 +2034,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         when_attacked: sm.mission.when_attacked,
         max_death_chance: sm.mission.max_death_chance,
         avoid_zones: sm.mission.avoid_zones.clone(),
+        repeat: sm.mission.repeat.clone(),
         ..goal
     })
 }
@@ -3024,6 +3103,8 @@ pub(crate) mod tests {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
+            repeat: None,
+            rounds_done: 0,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
@@ -4898,5 +4979,44 @@ pub(crate) mod tests {
         let mild = make_world(300.0, 150.0);
         let mut mild_esc = EscapeMode { leave_sunlight: true, ..EscapeMode::default() };
         assert!(matches!(mild_esc.tick(&mild, 0.0, &opts), EscapeTick::Nominal));
+    }
+
+    #[test]
+    fn mission_repeat_loops_and_stops_on_target_fuel_hull_salves_and_persists() {
+        let rep = crate::mission::MissionRepeat {
+            until_item: Some("Pyroxene".into()),
+            until_amount: Some(500.0),
+            max_rounds: Some(5),
+            min_salves: Some(2),
+        };
+        let cargo_low = vec![json!({"type_name": "Pyroxene", "quantity": 200.0})];
+        let cargo_done = vec![json!({"type_name": "Pyroxene", "quantity": 550.0})];
+
+        // Continues when below target and healthy.
+        assert_eq!(check_repeat_continue(&rep, 1, &cargo_low, 1.0, false, 4), Ok(()));
+        // Stops when target reached.
+        assert!(check_repeat_continue(&rep, 1, &cargo_done, 1.0, false, 4).unwrap_err().contains("target reached"));
+        // Stops when max_rounds reached.
+        assert!(check_repeat_continue(&rep, 5, &cargo_low, 1.0, false, 4).unwrap_err().contains("max_rounds"));
+        // Stops on low fuel.
+        assert!(check_repeat_continue(&rep, 1, &cargo_low, 1.0, true, 4).unwrap_err().contains("low fuel"));
+        // Stops on hull damage.
+        assert!(check_repeat_continue(&rep, 1, &cargo_low, 0.75, false, 4).unwrap_err().contains("hull damaged"));
+        // Stops on low salves.
+        assert!(check_repeat_continue(&rep, 1, &cargo_low, 1.0, false, 1).unwrap_err().contains("low salves"));
+
+        // Sequence resets cleanly for the next round and ActiveGoal persists repeat + rounds_done.
+        let mut goal = goal_of(r#"[{"do": "wait", "seconds": 1}, {"do": "shade"}]"#);
+        goal.repeat = Some(rep.clone());
+        goal.rounds_done = 2;
+        if let GoalKind::Sequence { cursor, .. } = &mut goal.goal {
+            *cursor = 2;
+        }
+        goal.goal.reset_for_repeat();
+        assert_eq!(goal.steps_done(), 0);
+        let raw = serde_json::to_string(&goal).unwrap();
+        let back: ActiveGoal = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.repeat, Some(rep));
+        assert_eq!(back.rounds_done, 2);
     }
 }
