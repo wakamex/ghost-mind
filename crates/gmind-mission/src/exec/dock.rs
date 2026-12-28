@@ -349,6 +349,30 @@ fn drop_stacks_excluding(
     (ids, names.into_iter().collect())
 }
 
+/// Parses the server's `GenericStopSpamming` rate-limit refusal (for example
+/// `GenericStopSpamming: remainingTime 545112524`, where `remainingTime` is in 100 ns ticks)
+/// into a safe wait duration before retrying `jettison`.
+pub(crate) fn parse_stop_spamming_wait(err_text: &str) -> Option<Duration> {
+    if !err_text.to_ascii_lowercase().contains("genericstopspamming") {
+        return None;
+    }
+    let lower = err_text.to_ascii_lowercase();
+    let ticks = lower.find("remainingtime").and_then(|idx| {
+        let rest = &err_text[idx + "remainingtime".len()..];
+        let digits: String = rest
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<u64>().ok()
+    });
+    let secs = match ticks {
+        Some(t) => (t as f64 / 10_000_000.0 + 0.5).clamp(1.0, 360.0),
+        None => 15.0,
+    };
+    Some(Duration::from_secs_f64(secs))
+}
+
 /// Proactively jettisons all stacks of goods listed in `ctx.drop` (excluding any explicitly protected
 /// in `ctx.keep`), even when the cargo hold still has free space. Respects the game's 5-throws-in-5-min
 /// limit; when throttled and `waits` is false, skips cleanly without failing the step.
@@ -379,9 +403,18 @@ pub async fn drop_unwanted(
         }
         let count = ids.len();
         let sent_keys: Vec<String> = ids.iter().map(Value::to_string).collect();
-        let thrown = ctx
+        let mut thrown = ctx
             .order(client, "jettison", json!({"item_ids": ids}), "leaving spare goods behind")
             .await?;
+        if let Err(ref err) = thrown
+            && waits
+            && let Some(wait) = parse_stop_spamming_wait(&format!("{err:#}"))
+        {
+            ctx.watch(client, &[], wait, "waiting out jettison rate limit").await?;
+            thrown = ctx
+                .order(client, "jettison", json!({"item_ids": ids}), "leaving spare goods behind")
+                .await?;
+        }
         if thrown.is_err() {
             break;
         }
@@ -432,7 +465,14 @@ pub async fn make_loot_room(
         }
         ctx.watch(client, &[], again_in, "waiting to make room in the hold").await?;
     }
-    let thrown = ctx.order(client, "jettison", json!({"item_ids": ids}), "making room in the hold").await?;
+    let mut thrown = ctx.order(client, "jettison", json!({"item_ids": ids}), "making room in the hold").await?;
+    if let Err(ref err) = thrown
+        && waits
+        && let Some(wait) = parse_stop_spamming_wait(&format!("{err:#}"))
+    {
+        ctx.watch(client, &[], wait, "waiting out jettison rate limit").await?;
+        thrown = ctx.order(client, "jettison", json!({"item_ids": ids}), "making room in the hold").await?;
+    }
     ctx.thrown.push(Instant::now());
     Ok(thrown.is_ok())
 }

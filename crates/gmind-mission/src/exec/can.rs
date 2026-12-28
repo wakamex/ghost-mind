@@ -255,9 +255,24 @@ pub(crate) async fn execute_can_put(
     }
     ensure!(!ids.is_empty(), "can_put selected no stacks to jettison");
 
-    let before: BTreeSet<String> = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
-    let jettison_started = tokio::time::Instant::now();
-    client.call("jettison", json!({"item_ids": ids})).await?;
+    let mut before: BTreeSet<String> = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
+    let mut jettison_started = tokio::time::Instant::now();
+    for attempt in 0..3 {
+        match client.call("jettison", json!({"item_ids": ids})).await {
+            Ok(_) => break,
+            Err(err) => {
+                if attempt + 1 < 3
+                    && let Some(wait) = crate::exec::dock::parse_stop_spamming_wait(&format!("{err:#}"))
+                {
+                    ctx.watch(client, &[], wait, "waiting out jettison rate limit").await?;
+                    before = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
+                    jettison_started = tokio::time::Instant::now();
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
     let within = jettison_started.elapsed().min(Duration::from_secs(12));
     if let Some(cloak_msg) = recent_cloak_message(client, within) {
         bail!("jettison refused while cloaked: {cloak_msg}");
@@ -449,6 +464,7 @@ mod tests {
         pending: Option<(usize, Vec<TestStack>)>,
         room_stacks: Option<usize>,
         next_split_id: u64,
+        jettison_error: Option<String>,
         calls: Vec<(String, Value)>,
         kept: Mutex<Kept>,
     }
@@ -469,6 +485,7 @@ mod tests {
                 pending: None,
                 room_stacks: None,
                 next_split_id: 1_000,
+                jettison_error: None,
                 calls: Vec::new(),
                 kept: Mutex::new(Kept::default()),
             }
@@ -564,6 +581,13 @@ mod tests {
                     Ok(json!({"new_item_id": new_id}))
                 }
                 "jettison" => {
+                    if let Some(msg) = self.jettison_error.take() {
+                        return Err(anyhow::anyhow!(gmind_client::GameError::new(
+                            -32000,
+                            "game_error",
+                            msg,
+                        )));
+                    }
                     let ids: Vec<u64> = arguments["item_ids"]
                         .as_array()
                         .unwrap()
@@ -807,5 +831,33 @@ mod tests {
         let res = execute_can_take(&mut client, Some("777001"), &mut ctx).await.unwrap();
         assert_eq!(res["ball_id"], "777001");
         assert_eq!(res["taken"]["Torch Ejector"], 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_waits_out_generic_stop_spamming_and_retries_jettison() {
+        assert_eq!(
+            crate::exec::dock::parse_stop_spamming_wait(
+                "game_error (-32000): GenericStopSpamming: remainingTime 545112524"
+            )
+            .map(|d| d.as_secs_f64().round()),
+            Some(55.0)
+        );
+        assert_eq!(crate::exec::dock::parse_stop_spamming_wait("cargo_full"), None);
+
+        let mut game = CanGame {
+            hold: vec![(42, "Water".into(), 10.0)],
+            jettison_error: Some("GenericStopSpamming: remainingTime 545112524".into()),
+            ..CanGame::default()
+        };
+        let opts = test_options(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let items = BTreeMap::from([("Water".to_owned(), CanAmount::All(crate::step::CanAll::All))]);
+        let start = tokio::time::Instant::now();
+        let res = execute_can_put(&mut game, &items, false, &mut ctx).await.unwrap();
+        let elapsed_s = start.elapsed().as_secs_f64();
+        assert_eq!(res["ball_id"], "777001");
+        assert!((54.5..65.0).contains(&elapsed_s), "expected ~55 s rate-limit wait, got {elapsed_s:.1} s");
+        let jettisons = game.calls.iter().filter(|(c, _)| c == "jettison").count();
+        assert_eq!(jettisons, 2, "expected 1 refused + 1 retried jettison");
     }
 }
