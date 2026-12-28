@@ -275,8 +275,8 @@ pub(crate) async fn shoot_back(
         let mut track = kept();
         let sight = track.saw(&json!(target), asked, state.as_ref(), way.as_ref(), None).filter(|_| track.knows_course());
         let checks = std::mem::take(&mut track.checks);
-        let moving = sight.as_ref().is_some_and(|s| norm(s.ship_velocity) > 1.0);
-        let need_tau = track.coast_tau_s.is_none() && (sight.is_none() || moving || moves_on);
+        let moving = track.seen.last().is_some_and(|s| norm(s.ship_velocity) > 1.0);
+        let need_tau = track.coast_tau_s.is_none() && (moving || moves_on);
         (sight, checks, need_tau)
     };
     if need_tau {
@@ -326,12 +326,9 @@ pub(crate) async fn shoot_back(
                 .find(|s| ball_id_text(&s["ball_id"]).as_deref() == Some(target))
                 .is_some_and(|s| s["npc"] == true);
             if !target_is_npc && client.kept().is_some() {
-                if already_fired {
-                    know_tribe_now(client, options.limits.self_character_id).await
-                } else {
-                    refresh_tribe_now(client, options.limits.self_character_id).await
-                }
-                .context("could not list tribe members before firing")?;
+                know_tribe_now(client, options.limits.self_character_id)
+                    .await
+                    .context("could not list tribe members before firing")?;
             }
             let all_never = options.overlay.all_never_attack_ids();
             let never_slice = (!all_never.is_empty()).then_some(all_never.as_slice());

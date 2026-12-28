@@ -2497,7 +2497,8 @@ async fn a_pilot_drill_refuses_on_tribe_list_error_and_protects_live_tribe_membe
     let out = game_join.share(async |mut link| execute_step(&mut link, &hunt_newbie, 0.0, &bare_opts).await).await.unwrap();
     assert_eq!(out["shots_fired"], json!(0), "hunt_players must refresh tribe and skip newcomer: {out}");
 
-    // Aimed fire-back (shoot_back) also refuses a live tribe member with no local never_attack.
+    // Aimed fire-back (shoot_back) also refreshes once stale (> 60 s) and refuses a live tribe member with no local never_attack.
+    game_join.pass(61.0).await;
     game_join.gun.as_mut().unwrap().online_s = 0.0;
     let err = shoot_back(&mut game_join, &json!(RAILGUN_ID), "p-newbie", None, 250.0, &bare_opts).await.unwrap_err();
     assert!(format!("{err:#}").contains("member of our tribe"), "shoot_back must refuse live tribe member: {err:#}");

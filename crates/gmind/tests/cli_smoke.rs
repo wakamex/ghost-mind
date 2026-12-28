@@ -1205,7 +1205,7 @@ fn a_ship_is_shown_to_nobody_but_those_whom_its_owner_names() {
     let nobody = (true, "You show your ship to nobody.\n".to_owned());
     assert_eq!(gmind(&["comms", "share"]), nobody);
     let (shared, why) = gmind(&["comms", "share", "bob"]);
-    assert!(!shared && why.contains("nobody on your roster is called \"bob\""), "{why}");
+    assert!(!shared && why.contains("nobody on your roster or tribe is called \"bob\""), "{why}");
     assert!(gmind(&["roster", "peer-add", "--alias", "bob", "--npub", &npub]).0);
 
     let (shared, told) = gmind(&["comms", "share", "bob", "--days", "7"]);
@@ -1341,10 +1341,12 @@ fn a_member_whom_the_chain_lets_in_is_known_by_name_and_can_be_shut_out() {
     assert!(told.contains("\nYou have joined as Alice of tribe 98000001, until 20"), "{told}");
     assert!(told.contains("\n  Bob (tribe) (agent) has written nothing to several\n"), "{told}");
     assert_eq!(room(&[])["joined"]["others"], 1);
-    // Being in the tribe gives messages. To see a ship, or to fly it, somebody has to stand on the roster.
+    // A chain-joined tribe member can be shared with by name or "Name (tribe)" without a roster entry.
     for name in ["Bob", "Bob (tribe)"] {
-        let (shared, why) = gmind(&["comms", "share", name, "--fly"]);
-        assert!(!shared && why.contains(&format!("nobody on your roster is called \"{name}\"")), "{why}");
+        let (shared, told) = gmind(&["comms", "share", name, "--fly"]);
+        assert!(shared && told.starts_with("Bob (tribe) sees and flies your ship until 20"), "{name}: {told}");
+        let (unshared, told) = gmind(&["comms", "unshare", name]);
+        assert!(unshared && told == format!("{name} no longer sees your ship, and does not fly it.\n"), "{name}: {told}");
     }
     keeps(6);
     let (_, told) = gmind(&["comms", "room"]);
@@ -1358,6 +1360,8 @@ fn a_member_whom_the_chain_lets_in_is_known_by_name_and_can_be_shut_out() {
     assert!(out && told.starts_with("Shut out Bob, with every comms key that their wallet signs for."), "{told}");
     assert!(gmind(&["roster", "list"]).1.ends_with("  - [shut out] Bob (character 2)\n"));
     assert_eq!(room(&[])["joined"]["others"], 0);
+    let (shared_after, why) = gmind(&["comms", "share", "Bob", "--fly"]);
+    assert!(!shared_after && why.contains("nobody on your roster or tribe is called \"Bob\""), "{why}");
     assert!(gmind(&["roster", "peer-revoke", "bob"]).1.contains("no active comms peer matching \"bob\""));
     assert!(gmind(&["comms", "leave"]).0 && !gmind(&["comms", "leave"]).0);
     let _ = std::fs::remove_dir_all(&tmp);
