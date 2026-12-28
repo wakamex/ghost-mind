@@ -791,6 +791,8 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
             fuel: Some(500.0),
             fuel_capacity: Some(1500.0),
             fuel_missing_tank: false,
+            c_fuel_bay_kg: 0.0,
+            d_fuel_bay_kg: 0.0,
             danger: None,
             stronger: vec![],
             stranded: false,

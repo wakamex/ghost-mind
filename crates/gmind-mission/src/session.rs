@@ -3072,7 +3072,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 } else {
                     let guns_online = ghost_world::wire::weapons(modules).iter().any(|w| w["online"] == true);
                     let in_combat = !tick.world.snap.aggressors.is_empty() || self.ship.in_duel;
-                    if let Some(flip) = dual_reactor_step(modules, tick.world.snap.internal_k, in_combat, guns_online) {
+                    if let Some(flip) = dual_reactor_step(
+                        modules,
+                        &policy,
+                        tick.world.snap.c_fuel_bay_kg,
+                        tick.world.snap.d_fuel_bay_kg,
+                        tick.world.snap.internal_k,
+                        in_combat,
+                        guns_online,
+                    ) {
                         let (module_id, online, why) = match flip {
                             ReactorFlip::BringOnline(id) => (
                                 id,

@@ -804,6 +804,8 @@ pub struct SafetySnapshot {
     /// Whether the online fuel tanks are short by at least one whole tank's capacity.
     #[serde(default)]
     pub fuel_missing_tank: bool,
+    pub c_fuel_bay_kg: f64,
+    pub d_fuel_bay_kg: f64,
     /// How fast a Leap started now would carry the ship away from others, in m/s on average. `None` while none can start,
     /// and where nobody around made it matter.
     pub leap_out_mps: Option<f64>,
@@ -2666,6 +2668,8 @@ pub fn snapshot_from_values(
         fuel: tank_fuel_kg(vitals),
         fuel_capacity: tank_fuel_capacity_kg(vitals),
         fuel_missing_tank: missing_whole_tank(vitals),
+        c_fuel_bay_kg: crate::fuel::bay_fuel_by_family(vitals).0,
+        d_fuel_bay_kg: crate::fuel::bay_fuel_by_family(vitals).1,
         leap_out_mps: None,
         since_landing_s: None,
         danger: None,

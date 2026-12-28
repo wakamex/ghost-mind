@@ -21,8 +21,12 @@ pub const RECIPE_FIELD_FUEL_ID: u64 = 300;
 pub const RECIPE_OXIDISER_ID: u64 = 73;
 /// Module type ID for Emergency Generator (must stay offline when burning C-Fuel with C-Reactor).
 pub const TYPE_ID_EMERGENCY_GENERATOR: u64 = 95_318;
+/// Module type ID for D-Reactor (burns D-Fuel).
+pub const TYPE_ID_D_REACTOR: u64 = 98_996;
 /// Module type ID for C-Reactor (burns C-Fuel only).
 pub const TYPE_ID_C_REACTOR: u64 = 98_997;
+/// Minimum fuel (kg) required in a reactor's own bays before switching to it.
+pub const MIN_REACTOR_SWITCH_FUEL_KG: f64 = 50.0;
 
 /// Combustible carrier mass (kg) consumed per `r300` Field Fuel run (single material per input).
 pub const FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN: f64 = 100.0;
@@ -590,17 +594,52 @@ pub fn has_d_reactor(modules: &Value) -> bool {
         })
 }
 
+/// Returns `(c_fuel_bay_kg, d_fuel_bay_kg)` from `get_vitals["fuel_tanks"]`.
+/// Identifies C-Fuel bays by `fuel_type_id == 98666`, `fuel_type` containing `"c-fuel"`, or
+/// bay capacity >= 5,000 kg (C-Fuel bays hold 18,750 kg vs 499 kg D-Fuel bays).
+pub fn bay_fuel_by_family(vitals: &Value) -> (f64, f64) {
+    let mut c_kg = 0.0;
+    let mut d_kg = 0.0;
+    for tank in vitals["fuel_tanks"].as_array().into_iter().flatten() {
+        if tank["online"] == false {
+            continue;
+        }
+        let fuel = tank["fuel"].as_f64().unwrap_or(0.0).max(0.0);
+        let is_c = tank["fuel_type_id"].as_u64() == Some(98666)
+            || tank["fuel_type"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("c-fuel"))
+            || tank["capacity"].as_f64().is_some_and(|cap| cap >= 5_000.0);
+        if is_c {
+            c_kg += fuel;
+        } else {
+            d_kg += fuel;
+        }
+    }
+    (c_kg, d_kg)
+}
+
 /// Computes the next safe reactor switch step on a dual-reactor hull (`C-Reactor` + `D-Reactor`).
 ///
-/// - Switches to `D-Reactor` when `guns_online || in_combat || internal_k >= 450.0`.
-/// - Switches back to `C-Reactor` once `!guns_online && !in_combat && internal_k < 380.0`.
+/// - Does nothing when `policy.uses_c_fuel()` is `false` (unset `preferred_fuel_type` keeps
+///   existing behavior untouched even if an empty C-Reactor is fitted).
+/// - Switches to `D-Reactor` when `guns_online || in_combat || internal_k >= 450.0` AND D-Fuel
+///   bays hold at least `MIN_REACTOR_SWITCH_FUEL_KG`.
+/// - Switches back to `C-Reactor` once `!guns_online && !in_combat && internal_k < 380.0` AND
+///   C-Fuel bays hold at least `MIN_REACTOR_SWITCH_FUEL_KG`.
 /// - Always brings the target reactor online BEFORE taking the other offline (never both off).
 pub fn dual_reactor_step(
     modules: &Value,
+    policy: &FuelPolicy,
+    c_bay_kg: f64,
+    d_bay_kg: f64,
     internal_k: f64,
     in_combat: bool,
     guns_online: bool,
 ) -> Option<ReactorFlip> {
+    if !policy.uses_c_fuel() {
+        return None;
+    }
     let list = modules["modules"].as_array()?;
     let c_mod = list.iter().find(|m| {
         m["type_id"].as_u64() == Some(TYPE_ID_C_REACTOR)
@@ -609,19 +648,22 @@ pub fn dual_reactor_step(
                 .is_some_and(|n| n.to_ascii_lowercase().contains("c-reactor"))
     })?;
     let d_mod = list.iter().find(|m| {
-        m["name"]
-            .as_str()
-            .is_some_and(|n| n.to_ascii_lowercase().contains("d-reactor"))
+        m["type_id"].as_u64() == Some(TYPE_ID_D_REACTOR)
+            || m["name"]
+                .as_str()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("d-reactor"))
     })?;
     let c_online = c_mod["online"] == true;
     let d_online = d_mod["online"] == true;
     let c_id = c_mod["module_id"].clone();
     let d_id = d_mod["module_id"].clone();
+    let c_has_fuel = c_bay_kg >= MIN_REACTOR_SWITCH_FUEL_KG;
+    let d_has_fuel = d_bay_kg >= MIN_REACTOR_SWITCH_FUEL_KG;
 
     let want_d = guns_online || in_combat || internal_k >= 450.0;
     let want_c = !guns_online && !in_combat && internal_k < 380.0;
 
-    if want_d {
+    if want_d && d_has_fuel {
         if !d_online {
             Some(ReactorFlip::BringOnline(d_id))
         } else if c_online {
@@ -629,7 +671,7 @@ pub fn dual_reactor_step(
         } else {
             None
         }
-    } else if want_c {
+    } else if want_c && c_has_fuel {
         if !c_online {
             Some(ReactorFlip::BringOnline(c_id))
         } else if d_online {
@@ -1142,23 +1184,42 @@ mod tests {
         let mods = json!({"modules": [
             {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": true},
             {"module_id": 20, "type_id": 95318, "name": "Emergency Generator", "online": true},
-            {"module_id": 30, "type_id": 98998, "name": "D-Reactor", "online": false},
+            {"module_id": 30, "type_id": 98996, "name": "D-Reactor", "online": false},
         ]});
         assert_eq!(emergency_generator_c_fuel_conflict(&mods, &pol), Some(json!(20)));
-        // Safe 2-step flip to D-Reactor when guns go online or hull heats >= 450 K (never both off):
-        assert_eq!(dual_reactor_step(&mods, 460.0, true, true), Some(ReactorFlip::BringOnline(json!(30))));
-        let both_on = json!({"modules": [
-            {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": true},
-            {"module_id": 30, "type_id": 98998, "name": "D-Reactor", "online": true},
-        ]});
-        assert_eq!(dual_reactor_step(&both_on, 460.0, true, true), Some(ReactorFlip::TakeOffline(json!(10))));
+
+        // Unset preferred_fuel_type -> NEVER switches to C-Reactor.
+        let default_pol = FuelPolicy::default();
+        assert_eq!(dual_reactor_step(&mods, &default_pol, 5_000.0, 1_000.0, 300.0, false, false), None);
+
+        // C-Reactor fitted without C-Fuel -> must NEVER offline D-Reactor!
         let d_only = json!({"modules": [
             {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": false},
-            {"module_id": 30, "type_id": 98998, "name": "D-Reactor", "online": true},
+            {"module_id": 30, "type_id": 98996, "name": "D-Reactor", "online": true},
         ]});
-        // Hysteresis: stays on D-Reactor at 410 K, flips back to C-Reactor once cooled < 380 K and out of combat:
-        assert_eq!(dual_reactor_step(&d_only, 410.0, false, false), None);
-        assert_eq!(dual_reactor_step(&d_only, 350.0, false, false), Some(ReactorFlip::BringOnline(json!(10))));
-        assert_eq!(dual_reactor_step(&both_on, 350.0, false, false), Some(ReactorFlip::TakeOffline(json!(30))));
+        assert_eq!(dual_reactor_step(&d_only, &pol, 0.0, 1_000.0, 300.0, false, false), None);
+
+        // D-Fuel bays dry in a fight -> must NEVER offline C-Reactor!
+        assert_eq!(dual_reactor_step(&mods, &pol, 5_000.0, 0.0, 480.0, true, true), None);
+
+        // Safe 2-step flip to D-Reactor when D-Fuel is present and guns go online / hull heats >= 450 K:
+        assert_eq!(dual_reactor_step(&mods, &pol, 5_000.0, 1_000.0, 460.0, true, true), Some(ReactorFlip::BringOnline(json!(30))));
+        let both_on = json!({"modules": [
+            {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": true},
+            {"module_id": 30, "type_id": 98996, "name": "D-Reactor", "online": true},
+        ]});
+        assert_eq!(dual_reactor_step(&both_on, &pol, 5_000.0, 1_000.0, 460.0, true, true), Some(ReactorFlip::TakeOffline(json!(10))));
+        // Hysteresis: stays on D-Reactor at 410 K, flips back to C-Reactor once cooled < 380 K with C-Fuel:
+        assert_eq!(dual_reactor_step(&d_only, &pol, 5_000.0, 1_000.0, 410.0, false, false), None);
+        assert_eq!(dual_reactor_step(&d_only, &pol, 5_000.0, 1_000.0, 350.0, false, false), Some(ReactorFlip::BringOnline(json!(10))));
+        assert_eq!(dual_reactor_step(&both_on, &pol, 5_000.0, 1_000.0, 350.0, false, false), Some(ReactorFlip::TakeOffline(json!(30))));
+
+        // bay_fuel_by_family separates 18,750 kg C-Fuel bay from 499 kg D-Fuel bays.
+        let mixed_vitals = json!({"fuel_tanks": [
+            {"capacity": 18750.0, "fuel": 5200.0, "online": true},
+            {"capacity": 499.0, "fuel": 499.0, "online": true},
+            {"capacity": 499.0, "fuel": 300.0, "online": true},
+        ]});
+        assert_eq!(bay_fuel_by_family(&mixed_vitals), (5200.0, 799.0));
     }
 }
