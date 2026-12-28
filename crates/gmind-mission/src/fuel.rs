@@ -25,8 +25,14 @@ pub const TYPE_ID_EMERGENCY_GENERATOR: u64 = 95_318;
 pub const TYPE_ID_D_REACTOR: u64 = 98_996;
 /// Module type ID for C-Reactor (burns C-Fuel only).
 pub const TYPE_ID_C_REACTOR: u64 = 98_997;
-/// Minimum fuel (kg) required in a reactor's own bays before switching to it.
-pub const MIN_REACTOR_SWITCH_FUEL_KG: f64 = 50.0;
+/// Minimum runtime headroom (s) required in a reactor's own bays before switching to it or
+/// staying on it when the other reactor has fuel.
+pub const MIN_REACTOR_SWITCH_RUN_S: f64 = 180.0;
+/// Conservative full-load fuel burn rate (kg/s) used to convert `MIN_REACTOR_SWITCH_RUN_S` to kg
+/// (180 s * 1.0 kg/s = 180 kg, giving > 3 min of headroom even with 4 Railguns online).
+pub const REACTOR_SWITCH_BURN_KG_PER_S: f64 = 1.0;
+/// Minimum fuel (kg) required in a reactor's own bays before switching to it or staying on it.
+pub const MIN_REACTOR_SWITCH_FUEL_KG: f64 = MIN_REACTOR_SWITCH_RUN_S * REACTOR_SWITCH_BURN_KG_PER_S;
 
 /// Combustible carrier mass (kg) consumed per `r300` Field Fuel run (single material per input).
 pub const FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN: f64 = 100.0;
@@ -663,7 +669,22 @@ pub fn dual_reactor_step(
     let want_d = guns_online || in_combat || internal_k >= 450.0;
     let want_c = !guns_online && !in_combat && internal_k < 380.0;
 
-    if want_d && d_has_fuel {
+    // Fuel-exhaustion failover takes priority over heat/guns so the ship never goes dark:
+    // if the running reactor's bay is below the runtime threshold and the other has fuel,
+    // bring the fuelled reactor online first, then take the dry reactor offline.
+    let target_d = if c_online && !c_has_fuel && d_has_fuel {
+        true
+    } else if d_online && !d_has_fuel && c_has_fuel {
+        false
+    } else if want_d && d_has_fuel {
+        true
+    } else if want_c && c_has_fuel {
+        false
+    } else {
+        return None;
+    };
+
+    if target_d {
         if !d_online {
             Some(ReactorFlip::BringOnline(d_id))
         } else if c_online {
@@ -671,14 +692,10 @@ pub fn dual_reactor_step(
         } else {
             None
         }
-    } else if want_c && c_has_fuel {
-        if !c_online {
-            Some(ReactorFlip::BringOnline(c_id))
-        } else if d_online {
-            Some(ReactorFlip::TakeOffline(d_id))
-        } else {
-            None
-        }
+    } else if !c_online {
+        Some(ReactorFlip::BringOnline(c_id))
+    } else if d_online {
+        Some(ReactorFlip::TakeOffline(d_id))
     } else {
         None
     }
@@ -1221,5 +1238,68 @@ mod tests {
             {"capacity": 499.0, "fuel": 300.0, "online": true},
         ]});
         assert_eq!(bay_fuel_by_family(&mixed_vitals), (5200.0, 799.0));
+
+        // Failover 1: cool ship on C, C bay runs dry (< 180 kg), D has fuel -> brings D online, then offlines C.
+        assert_eq!(dual_reactor_step(&mods, &pol, 100.0, 1_000.0, 300.0, false, false), Some(ReactorFlip::BringOnline(json!(30))));
+        assert_eq!(dual_reactor_step(&both_on, &pol, 100.0, 1_000.0, 300.0, false, false), Some(ReactorFlip::TakeOffline(json!(10))));
+
+        // Failover 2: fight on D, D bays run dry (< 180 kg), C has fuel -> brings C online, then offlines D.
+        assert_eq!(dual_reactor_step(&d_only, &pol, 5_000.0, 100.0, 400.0, true, true), Some(ReactorFlip::BringOnline(json!(10))));
+        assert_eq!(dual_reactor_step(&both_on, &pol, 5_000.0, 100.0, 400.0, true, true), Some(ReactorFlip::TakeOffline(json!(30))));
+
+        // Failover 3: >= 450 K on D with dry D bays and C has fuel -> still fails over to C (never goes dark).
+        assert_eq!(dual_reactor_step(&d_only, &pol, 5_000.0, 50.0, 480.0, true, true), Some(ReactorFlip::BringOnline(json!(10))));
+        assert_eq!(dual_reactor_step(&both_on, &pol, 5_000.0, 50.0, 480.0, true, true), Some(ReactorFlip::TakeOffline(json!(30))));
+    }
+
+    #[test]
+    fn dual_reactor_full_tank_lifecycle_search_fight_cool_and_c_dry_failover() {
+        let pol = FuelPolicy {
+            preferred_fuel_type: Some("C-Fuel".into()),
+            max_bay_fill_kg: Some(5_500.0),
+            ..FuelPolicy::default()
+        };
+        let mut c_on = true;
+        let mut d_on = false;
+        let make_mods = |c: bool, d: bool| {
+            json!({"modules": [
+                {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": c},
+                {"module_id": 30, "type_id": 98996, "name": "D-Reactor", "online": d},
+            ]})
+        };
+        let tick = |c_on: bool, d_on: bool, c_kg: f64, d_kg: f64, k: f64, combat: bool, guns: bool| -> (bool, bool) {
+            let (mut c, mut d) = (c_on, d_on);
+            match dual_reactor_step(&make_mods(c, d), &pol, c_kg, d_kg, k, combat, guns) {
+                Some(ReactorFlip::BringOnline(id)) if id == json!(10) => c = true,
+                Some(ReactorFlip::BringOnline(id)) if id == json!(30) => d = true,
+                Some(ReactorFlip::TakeOffline(id)) if id == json!(10) => c = false,
+                Some(ReactorFlip::TakeOffline(id)) if id == json!(30) => d = false,
+                _ => {}
+            }
+            assert!(c || d, "both reactors must never be offline simultaneously");
+            (c, d)
+        };
+
+        // 1. Search on C (300 K, out of combat, both fueled): stays on C.
+        (c_on, d_on) = tick(c_on, d_on, 5_000.0, 1_000.0, 300.0, false, false);
+        assert_eq!((c_on, d_on), (true, false));
+
+        // 2. Fight + heat curve (480 K, guns on): 2-step handoff C -> D.
+        (c_on, d_on) = tick(c_on, d_on, 4_500.0, 1_000.0, 480.0, true, true);
+        assert_eq!((c_on, d_on), (true, true));
+        (c_on, d_on) = tick(c_on, d_on, 4_500.0, 950.0, 490.0, true, true);
+        assert_eq!((c_on, d_on), (false, true));
+
+        // 3. Cooled to 350 K, out of combat: 2-step handoff D -> C.
+        (c_on, d_on) = tick(c_on, d_on, 4_500.0, 800.0, 350.0, false, false);
+        assert_eq!((c_on, d_on), (true, true));
+        (c_on, d_on) = tick(c_on, d_on, 4_500.0, 800.0, 340.0, false, false);
+        assert_eq!((c_on, d_on), (true, false));
+
+        // 4. C bay runs dry (100 kg < 180 kg) while cool: 2-step failover C -> D.
+        (c_on, d_on) = tick(c_on, d_on, 100.0, 800.0, 310.0, false, false);
+        assert_eq!((c_on, d_on), (true, true));
+        (c_on, d_on) = tick(c_on, d_on, 90.0, 790.0, 310.0, false, false);
+        assert_eq!((c_on, d_on), (false, true));
     }
 }
