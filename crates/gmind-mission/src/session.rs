@@ -56,7 +56,7 @@ use crate::exec::wreck_fields::wreck_table_beside;
 use crate::friends::Partner;
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelMaterialKind, MIN_LOADABLE_FUEL_STACK_KG, TANK_FULL_FRAC,
-    compute_fuel_headroom, estimate_goal_trip_fuel_kg,
+    compute_fuel_headroom_for_family, emergency_generator_c_fuel_conflict, estimate_goal_trip_fuel_kg,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
 use crate::slug_print::{
@@ -2079,7 +2079,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (fuel_kg, cargo) = snap.fuel.zip(self.polls.cached_cargo())?;
         let casts = policy.estimate_return_casts(snap.solar_system_id, snap.position, false);
         let (per_cast_kg, reserve_kg) = (policy.effective_per_cast_kg(), policy.effective_escape_reserve_kg());
-        Some(compute_fuel_headroom(fuel_kg, Some(cargo), per_cast_kg, casts, reserve_kg))
+        Some(compute_fuel_headroom_for_family(
+            fuel_kg,
+            Some(cargo),
+            per_cast_kg,
+            casts,
+            reserve_kg,
+            policy.uses_c_fuel(),
+        ))
     }
 
     /// Looks at the machines while someone wants them: when a job is done, and every 30 ticks. What one of them does that
@@ -2844,8 +2851,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let fuel_kg = snap.fuel?;
         let cap_kg = snap.fuel_capacity.filter(|cap| cap.is_finite() && *cap > 0.0)?;
-        let full_target = cap_kg * TANK_FULL_FRAC;
-        (fuel_kg < full_target && cap_kg - fuel_kg >= MIN_LOADABLE_FUEL_STACK_KG).then_some(full_target)
+        let full_target = match self.options.overlay.fuel.effective_max_bay_fill_kg() {
+            Some(max_fill) => (cap_kg * TANK_FULL_FRAC).min(max_fill),
+            None => cap_kg * TANK_FULL_FRAC,
+        };
+        (fuel_kg < full_target && full_target - fuel_kg >= MIN_LOADABLE_FUEL_STACK_KG).then_some(full_target)
     }
 
     /// Returns the total trip fuel requirement (kg) for the first not-yet-started outbound mission
@@ -3041,12 +3051,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
             }
 
-            // 2. Background material resupply while resting, even when the tank is still full.
+            // 2. Background material resupply while resting, even when the tank is still full
+            // (skipped on C-Fuel hulls where r300 D-Fuel is unburnable).
+            if let Some(modules) = self.polls.cached_modules()
+                && let Some(eg_id) = emergency_generator_c_fuel_conflict(modules, &policy)
+            {
+                self.options.log_decision(
+                    "emergency_generator_c_fuel_guard",
+                    json!({"module_id": eg_id, "reason": "Emergency Generator (95318) is online with C-Reactor/C-Fuel"}),
+                );
+            }
             let resupply_target = policy
                 .effective_reserve_kg()
                 .max(policy.effective_keep_ready_kg().unwrap_or(0.0))
                 .max(headroom.bingo_floor_kg);
-            if let Some(shortage) = headroom.material_shortage(resupply_target) {
+            if !policy.uses_c_fuel()
+                && let Some(shortage) = headroom.material_shortage(resupply_target)
+            {
                 if !tick.world.ws.docked
                     && self.rests(system)
                     && !self.has_fuel_resupply_or_home_goal()
@@ -3159,11 +3180,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     fn refuel(&mut self, fuel_kg: f64, home_tank_target: Option<f64>, refuel_for_departure: bool, tick: &mut Tick) {
-        let rest_top_up = (self.options.overlay.fuel.effective_keep_ready_kg().is_some()
+        let max_bay_fill = self.options.overlay.fuel.effective_max_bay_fill_kg();
+        let under_bay_cap = max_bay_fill.is_none_or(|cap| fuel_kg + MIN_LOADABLE_FUEL_STACK_KG < cap);
+        let rest_top_up = ((self.options.overlay.fuel.effective_keep_ready_kg().is_some()
             && self.rests(tick.world.snap.solar_system_id)
             && tick.world.snap.fuel_missing_tank)
             || home_tank_target.is_some()
-            || refuel_for_departure;
+            || refuel_for_departure)
+            && under_bay_cap;
         let cargo_kg = self.polls.cached_cargo_fuel_kg().filter(|&kg| {
             (kg > 0.0 && fuel_kg < FUEL_GUARD_LOW_KG) || (rest_top_up && kg >= MIN_LOADABLE_FUEL_STACK_KG)
         });
@@ -3180,7 +3204,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             } else {
                 format!("auto-refuel bays at rest (missing a tank; {fuel_kg:.0} kg in tanks, {cargo_kg:.0} kg in cargo)")
             };
-            let step = Box::new(Step::Refuel { amount: None, fuel_type: None, floor_kg: None, to_kg: None });
+            let step = Box::new(Step::Refuel {
+                amount: None,
+                fuel_type: self.options.overlay.fuel.preferred_fuel_type.clone(),
+                floor_kg: None,
+                to_kg: max_bay_fill,
+            });
             ("P1:fuel_guard", ShipCommand::ExecuteStep { step, known_wrecks: Vec::new(), drill_reach_m: None, drill_standoff_m: None, has_following_drill: false, next_drill_pilot: None }, why)
         } else {
             return;

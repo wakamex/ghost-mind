@@ -19,6 +19,10 @@ use std::time::Duration;
 pub const RECIPE_FIELD_FUEL_ID: u64 = 300;
 /// Emergency Printer recipe ID for Oxidiser (from any Electrolysis carrier).
 pub const RECIPE_OXIDISER_ID: u64 = 73;
+/// Module type ID for Emergency Generator (must stay offline when burning C-Fuel with C-Reactor).
+pub const TYPE_ID_EMERGENCY_GENERATOR: u64 = 95_318;
+/// Module type ID for C-Reactor (burns C-Fuel only).
+pub const TYPE_ID_C_REACTOR: u64 = 98_997;
 
 /// Combustible carrier mass (kg) consumed per `r300` Field Fuel run (single material per input).
 pub const FIELD_FUEL_COMBUSTIBLE_KG_PER_RUN: f64 = 100.0;
@@ -121,9 +125,20 @@ pub struct FuelPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_cast_fuel_kg: Option<f64>,
     /// Enable background pre-emptive `r300` D-Fuel / `r73` Oxidiser printing on Emergency Printer
-    /// when ready fuel falls below 1.5x trip-home estimate (default `true`).
+    /// when ready fuel falls below 1.5x trip-home estimate (default `true`, or `false` when
+    /// `preferred_fuel_type` is `"C-Fuel"` unless explicitly set to `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_print_fuel: Option<bool>,
+    /// Preferred fuel family for automatic refueling and headroom accounting (for example
+    /// `"C-Fuel"` or `"D-Fuel"`). When set to `"C-Fuel"`, auto-refuel loads C-Fuel (98666),
+    /// D-Fuel / r300 is excluded from burnable headroom, and D-Fuel auto-printing defaults off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_fuel_type: Option<String>,
+    /// Optional maximum fuel bay fill cap (kg) for automatic refuels and at-home top-ups (for
+    /// example `5500.0` on an 18,750 kg C-Fuel bay to limit hull-loss risk and prevent uncapped
+    /// cargo dumps).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_negative_option_f64")]
+    pub max_bay_fill_kg: Option<f64>,
     /// Enforce bingo fuel refusal before committing outbound casts (defaults to `true` whenever
     /// `home_system_id`, `home_point`, or `home_mission` is configured; `false` otherwise unless
     /// explicitly set to `true`).
@@ -214,8 +229,18 @@ impl FuelPolicy {
         self.keep_ready_kg.filter(|kg| kg.is_finite() && *kg > 0.0)
     }
 
+    pub fn uses_c_fuel(&self) -> bool {
+        self.preferred_fuel_type
+            .as_deref()
+            .is_some_and(|s| s.trim().to_ascii_lowercase().contains("c-fuel"))
+    }
+
+    pub fn effective_max_bay_fill_kg(&self) -> Option<f64> {
+        self.max_bay_fill_kg.filter(|kg| kg.is_finite() && *kg > 0.0)
+    }
+
     pub fn effective_auto_print(&self) -> bool {
-        self.auto_print_fuel.unwrap_or(true)
+        self.auto_print_fuel.unwrap_or(!self.uses_c_fuel())
     }
 
     /// True when `home_mission = "route"` is configured to run the built-in route-aware `go_home`.
@@ -499,6 +524,13 @@ fn match_named_type(
     None
 }
 
+fn is_c_fuel_cargo_item(item: &Value) -> bool {
+    item["type_id"].as_u64() == Some(98666)
+        || item["type_name"]
+            .as_str()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("c-fuel"))
+}
+
 fn is_fuel_cargo_item(item: &Value) -> bool {
     if item["is_fuel"].as_bool() == Some(true) {
         return true;
@@ -509,6 +541,62 @@ fn is_fuel_cargo_item(item: &Value) -> bool {
     item["type_name"]
         .as_str()
         .is_some_and(|n| n.to_ascii_lowercase().contains("fuel"))
+}
+
+/// Returns the `module_id` of an online Emergency Generator (`95318`) when a `C-Reactor` (`98997`)
+/// is fitted or `policy.uses_c_fuel()` is true, because running an Emergency Generator on Rough
+/// C-Fuel burns 3.1x faster/hotter with a 5x cast wait penalty.
+pub fn emergency_generator_c_fuel_conflict(modules: &Value, policy: &FuelPolicy) -> Option<Value> {
+    let list = modules["modules"].as_array()?;
+    let has_c_reactor = policy.uses_c_fuel()
+        || list.iter().any(|m| {
+            m["type_id"].as_u64() == Some(TYPE_ID_C_REACTOR)
+                || m["name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("c-reactor"))
+        });
+    if !has_c_reactor {
+        return None;
+    }
+    list.iter()
+        .find(|m| {
+            m["online"] == true
+                && (m["type_id"].as_u64() == Some(TYPE_ID_EMERGENCY_GENERATOR)
+                    || m["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("Emergency Generator")))
+        })
+        .map(|m| m["module_id"].clone())
+}
+
+/// On a dual-reactor hull with both an online `C-Reactor` and an offline `D-Reactor`, returns
+/// `Some((c_reactor_module_id, d_reactor_module_id))` when sustained combat or rising internal
+/// temperature (`internal_k >= 450 K` in combat or `>= 600 K` anytime) warrants flipping to
+/// `D-Reactor` to avoid the 800 K cast lock on high-inefficiency C-Fuel.
+pub fn dual_reactor_combat_switch(
+    modules: &Value,
+    internal_k: f64,
+    in_combat: bool,
+) -> Option<(Value, Value)> {
+    let needs_flip = (in_combat && internal_k >= 450.0) || internal_k >= 600.0;
+    if !needs_flip {
+        return None;
+    }
+    let list = modules["modules"].as_array()?;
+    let online_c = list.iter().find(|m| {
+        m["online"] == true
+            && (m["type_id"].as_u64() == Some(TYPE_ID_C_REACTOR)
+                || m["name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("c-reactor")))
+    })?;
+    let offline_d = list.iter().find(|m| {
+        m["online"] == false
+            && m["name"]
+                .as_str()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("d-reactor"))
+    })?;
+    Some((online_c["module_id"].clone(), offline_d["module_id"].clone()))
 }
 
 fn is_oxidiser_item(item: &Value) -> bool {
@@ -528,6 +616,26 @@ pub fn compute_fuel_headroom(
     return_casts: u32,
     escape_reserve_kg: f64,
 ) -> FuelHeadroom {
+    compute_fuel_headroom_for_family(
+        bay_fuel_kg,
+        cargo,
+        per_cast_kg,
+        return_casts,
+        escape_reserve_kg,
+        false,
+    )
+}
+
+/// Like [`compute_fuel_headroom`], but when `c_fuel_only` is `true`, counts only C-Fuel (`98666`)
+/// in cargo and excludes unburnable D-Fuel and `r300` producible D-Fuel from `total_fuel_kg`.
+pub fn compute_fuel_headroom_for_family(
+    bay_fuel_kg: f64,
+    cargo: Option<&Value>,
+    per_cast_kg: f64,
+    return_casts: u32,
+    escape_reserve_kg: f64,
+    c_fuel_only: bool,
+) -> FuelHeadroom {
     let bay_fuel_kg = bay_fuel_kg.max(0.0);
     let per_cast_kg = per_cast_kg.max(10.0);
     let escape_reserve_kg = escape_reserve_kg.max(0.0);
@@ -543,13 +651,18 @@ pub fn compute_fuel_headroom(
             if qty <= 0.0 {
                 continue;
             }
-            if is_fuel_cargo_item(item) {
+            let matches_fuel = if c_fuel_only {
+                is_c_fuel_cargo_item(item)
+            } else {
+                is_fuel_cargo_item(item)
+            };
+            if matches_fuel {
                 cargo_dfuel_kg += qty;
-            } else if is_oxidiser_item(item) {
+            } else if !c_fuel_only && is_oxidiser_item(item) {
                 oxidiser_units += qty;
-            } else if let Some(cname) = match_named_type(item, COMBUSTIBLE_TYPES) {
+            } else if !c_fuel_only && let Some(cname) = match_named_type(item, COMBUSTIBLE_TYPES) {
                 *combustible_by_type.entry(cname.to_owned()).or_insert(0.0) += qty;
-            } else if let Some(ename) = match_named_type(item, ELECTROLYSIS_TYPES) {
+            } else if !c_fuel_only && let Some(ename) = match_named_type(item, ELECTROLYSIS_TYPES) {
                 *electrolysis_by_type.entry(ename.to_owned()).or_insert(0.0) += qty;
             }
         }
@@ -957,5 +1070,39 @@ mod tests {
         let mut resupply = away.clone();
         resupply.id = FuelMaterialKind::Electrolysis.goal_id().into();
         assert_eq!(estimate_goal_trip_fuel_kg(&resupply, &pol, &hr), 0.0);
+    }
+
+    #[test]
+    fn c_fuel_policy_excludes_dfuel_r300_caps_bay_fill_and_guards_emergency_generator() {
+        let pol = FuelPolicy {
+            preferred_fuel_type: Some("C-Fuel".into()),
+            max_bay_fill_kg: Some(5_500.0),
+            ..FuelPolicy::default()
+        };
+        assert!(pol.uses_c_fuel());
+        assert!(!pol.effective_auto_print(), "D-Fuel auto-print must default off on C-Fuel");
+        assert_eq!(pol.effective_max_bay_fill_kg(), Some(5_500.0));
+
+        // Cargo has 2,000 kg D-Fuel + Organics/Water (unburnable on C-Reactor) and 4,000 kg C-Fuel.
+        let cargo = json!({"items": [
+            {"type_id": 98667, "type_name": "D-Fuel", "quantity": 2_000.0, "is_fuel": true},
+            {"type_id": 98666, "type_name": "Rough C-Fuel", "quantity": 4_000.0, "is_fuel": true},
+            {"type_name": "Organics", "quantity": 500.0},
+            {"type_name": "Water", "quantity": 2_000.0},
+        ]});
+        let hr = compute_fuel_headroom_for_family(1_000.0, Some(&cargo), 170.0, 2, 200.0, true);
+        assert_eq!(hr.cargo_dfuel_kg, 4_000.0);
+        assert_eq!(hr.producible_dfuel_kg, 0.0);
+        assert_eq!(hr.total_fuel_kg, 5_000.0);
+
+        // Emergency Generator online with C-Reactor -> conflict detected.
+        let mods = json!({"modules": [
+            {"module_id": 10, "type_id": 98997, "name": "C-Reactor", "online": true},
+            {"module_id": 20, "type_id": 95318, "name": "Emergency Generator", "online": true},
+            {"module_id": 30, "type_id": 98998, "name": "D-Reactor", "online": false},
+        ]});
+        assert_eq!(emergency_generator_c_fuel_conflict(&mods, &pol), Some(json!(20)));
+        assert_eq!(dual_reactor_combat_switch(&mods, 460.0, true), Some((json!(10), json!(30))));
+        assert_eq!(dual_reactor_combat_switch(&mods, 350.0, true), None);
     }
 }
