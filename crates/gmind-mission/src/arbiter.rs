@@ -1728,6 +1728,10 @@ pub struct ArbiterState {
     pub goals: Vec<ActiveGoal>,
     #[serde(default)]
     pub completed_missions: BTreeSet<String>,
+    /// Missions that failed or were rejected on the stack, mapped from `"{id}:{sha}"` to the error
+    /// reason so `stack list` and `stack_skipped` report failure instead of completion.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_missions: BTreeMap<String, String>,
     #[serde(default)]
     pub active_jobs: BTreeMap<String, u64>,
     /// Goal ID that booked each entry in `active_jobs` (`P1:fuel_print`, `P1:slug_print`,
@@ -1769,6 +1773,7 @@ impl Default for ArbiterState {
             version: 1,
             goals: Vec::new(),
             completed_missions: BTreeSet::new(),
+            failed_missions: BTreeMap::new(),
             active_jobs: BTreeMap::new(),
             active_job_owners: BTreeMap::new(),
             recent_escape_points: Vec::new(),
@@ -1829,11 +1834,36 @@ impl ArbiterState {
         }
     }
 
-    /// Remembers the mission of a goal that is over, so that the stack file does not bring it back.
+    /// Remembers the mission of a goal that completed cleanly, so that the stack file does not bring it back.
     pub(crate) fn remember(&mut self, goal: ActiveGoal) {
         if let Some(sha) = goal.mission_sha256 {
-            self.completed_missions.insert(format!("{}:{sha}", goal.id));
+            let key = format!("{}:{sha}", goal.id);
+            self.failed_missions.remove(&key);
+            self.completed_missions.insert(key);
         }
+    }
+
+    /// Remembers a failed or rejected mission with its error reason so `stack list` and `stack_skipped`
+    /// show that it failed rather than completed, while still preventing automatic re-execution until
+    /// it is removed or edited.
+    pub(crate) fn remember_failed(&mut self, goal: ActiveGoal, error: &str) {
+        if let Some(sha) = goal.mission_sha256 {
+            let key = format!("{}:{sha}", goal.id);
+            self.completed_missions.remove(&key);
+            self.failed_missions.insert(key, truncate_failure_reason(error));
+        }
+    }
+}
+
+fn truncate_failure_reason(error: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let trimmed = error.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_CHARS - 3).collect();
+        out.push_str("...");
+        out
     }
 }
 
@@ -2500,17 +2530,21 @@ impl StackWatch {
         failures.retain(|id, _| state.goals.iter().any(|goal| goal.id == *id));
         // A mission that leaves the file and comes back runs again.
         state.completed_missions.retain(|key| listed.iter().any(|(id, sha)| *key == format!("{id}:{sha}")));
+        state.failed_missions.retain(|key, _| listed.iter().any(|(id, sha)| *key == format!("{id}:{sha}")));
         for sm in loaded {
             let Some(sha) = listed.get(&sm.id) else { continue };
             let key = format!("{}:{sha}", sm.id);
             if state.completed_missions.contains(&key) {
                 status.last_event = Some(format!("stack_skipped_completed: {}", sm.id));
                 tell("stack_skipped", json!({"goal_id": sm.id, "reason": "already_completed", "key": key}));
+            } else if let Some(why) = state.failed_missions.get(&key) {
+                status.last_event = Some(format!("stack_skipped_failed: {}", sm.id));
+                tell("stack_skipped", json!({"goal_id": sm.id, "reason": "previously_failed", "error": why, "key": key}));
             } else if let Some(why) = refused.get(&sm.id) {
                 status.last_event = Some(format!("goal_failed: {}: {why}", sm.id));
                 tell("goal_failed", json!({"goal_id": sm.id, "error": why}));
                 note("rejected", &sm.id, Some(sm.priority), why.clone());
-                state.completed_missions.insert(key);
+                state.failed_missions.insert(key, truncate_failure_reason(why));
             } else if let Some(goal) = state.goals.iter_mut().find(|goal| goal.id == sm.id) {
                 goal.priority = goal_priority(sm.priority);
                 goal.when_attacked = sm.mission.when_attacked;
@@ -2560,7 +2594,10 @@ impl StackWatch {
         for sm in loaded {
             let Some(sha) = listed.get(&sm.id) else { continue };
             let key = format!("{}:{sha}", sm.id);
-            if state.completed_missions.contains(&key) || refused.contains(&sm.id) {
+            if state.completed_missions.contains(&key)
+                || state.failed_missions.contains_key(&key)
+                || refused.contains(&sm.id)
+            {
                 continue;
             }
             if let Some(goal) = goals.iter_mut().find(|goal| goal.id == sm.id) {

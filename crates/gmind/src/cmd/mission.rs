@@ -731,11 +731,19 @@ pub(crate) fn cmd_stack(action: StackCommand) -> Result<()> {
             }
             for mission in &missions {
                 let due_min = mission.due_ms.unwrap_or(0).saturating_sub(now_unix_ms()) / 60_000;
+                if mission.state == StackedState::Failed {
+                    match &mission.error {
+                        Some(why) => println!("P{} \"{}\" failed: {why}", mission.priority, mission.id),
+                        None => println!("P{} \"{}\" failed", mission.priority, mission.id),
+                    }
+                    continue;
+                }
                 let now = match mission.state {
                     StackedState::Flies => "flies the ship".to_owned(),
                     StackedState::Rests => format!("flies its next round in {due_min} min"),
                     StackedState::Machines => "works the printers and refineries".to_owned(),
                     StackedState::Ended => "is over".to_owned(),
+                    StackedState::Failed => unreachable!(),
                 };
                 let (left, steps) = (mission.steps_left.len(), mission.steps);
                 println!("P{} \"{}\" {now}, {left} of {steps} step(s) left", mission.priority, mission.id);

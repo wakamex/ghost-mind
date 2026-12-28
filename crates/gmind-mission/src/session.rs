@@ -3855,7 +3855,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Some(outcome) = &mut self.outcome {
                 outcome.give_up(&dropped, error);
             }
-            self.state.remember(dropped);
+            self.state.remember_failed(dropped, error);
         }
         self.save();
         if way_home(&self.state.goals).is_some() {

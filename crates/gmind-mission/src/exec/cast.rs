@@ -28,12 +28,13 @@ use crate::safety::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::cast::{
-    CastProgress, CastQuoteVerdict, CastStatus, FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M, cast_arrival_failure_reason,
-    evaluate_cast_quote, evaluate_hop_quote, next_cast_action, parse_cast_quote, parse_cast_status,
+    CastProgress, CastQuote, CastQuoteVerdict, CastStatus, FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M,
+    cast_arrival_failure_reason, evaluate_cast_quote, evaluate_hop_quote, next_cast_action, parse_cast_quote,
+    parse_cast_status,
 };
 use ghost_world::leap::{LeapShipParams, simulate_leap_leg};
-use ghost_world::safety_filter::{ChainState, SafetyCalibration, WorldState};
-use ghost_world::shapes::{Vec3, cross, normalize, parse_id_string};
+use ghost_world::safety_filter::{ChainState, EXTREME_HEAT_EXTERNAL_K, SafetyCalibration, WorldState};
+use ghost_world::shapes::{Vec3, cross, dot, normalize, parse_id_string};
 use ghost_world::thermal::predict_temp_after;
 use ghost_world::wire::parse_abilities;
 use gmind_client::GhostClient;
@@ -69,9 +70,22 @@ const LEAVES_BESIDE_M: f64 = 30.0;
 /// Seconds in which a cast forms after its charge, before the ship is gone: 18.3 to 19.4 in 64 casts.
 pub(crate) const FORMS_S: f64 = 18.6;
 
-/// Maximum midpoint split depth for long in-system point hops with partial miss/break risk
-/// (depth 1 => at most one midpoint split = 2 total legs; prevents runaway half-hop fuel burn).
+/// Maximum recursive split depth for outbound in-system point hops with partial miss/break risk
+/// (depth 1 => 2 legs).
 const MAX_POINT_HOP_SPLIT_DEPTH: u8 = 1;
+
+/// Maximum recursive split depth when returning home (depth 2 => up to 4 legs).
+const MAX_HOME_POINT_HOP_SPLIT_DEPTH: u8 = 2;
+
+fn max_point_hop_split_depth(snap: &SafetySnapshot, to: Vec3, options: &RunOptions) -> u8 {
+    let going_home = options.exempt_from_bingo
+        || options.overlay.fuel.is_at_home_point(snap.solar_system_id, Some(to));
+    if going_home {
+        MAX_HOME_POINT_HOP_SPLIT_DEPTH
+    } else {
+        MAX_POINT_HOP_SPLIT_DEPTH
+    }
+}
 
 /// Maximum combined fuel (kg) allowed across a 2-leg split hop.
 const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
@@ -357,7 +371,7 @@ async fn execute_cast_depth(
             parsed.may_break() && parsed.min_reach_m.is_none_or(|reach| distance_m < reach);
         if breaks_in_reach {
             // Something is on this line, and a stop half way would be on it as well.
-            return Err(no_way(client, here, dest_pos, &label).await);
+            return Err(no_way(client, here, dest_pos, &label, Some(&parsed)).await);
         }
         let verdict = if dest_pos.is_some() {
             evaluate_hop_quote(&parsed, 0.95, false)
@@ -402,75 +416,24 @@ async fn execute_cast_depth(
             }
             CastQuoteVerdict::LowArrivalRisk { .. }
             | CastQuoteVerdict::MissRisk { caustics: false, .. }
-                if dest_pos.is_some() && split_depth < MAX_POINT_HOP_SPLIT_DEPTH =>
+                if dest_pos.is_some_and(|p| split_depth < max_point_hop_split_depth(&snap, p, options)) =>
             {
                 let p = dest_pos.expect("checked is_some");
-                let mid = [
-                    (here[0] + p[0]) * 0.5,
-                    (here[1] + p[1]) * 0.5,
-                    (here[2] + p[2]) * 0.5,
-                ];
-                let mid_quote = client.call("get_cast_quote", hop(here, mid)).await?;
-                let mid_parsed =
-                    parse_cast_quote(&mid_quote).context("malformed midpoint get_cast_quote reply")?;
-                let orig_risk = parsed
-                    .break_chance
-                    .or(parsed.miss_chance)
-                    .unwrap_or((1.0 - parsed.arrival).max(0.0));
-                let mid_risk = mid_parsed
-                    .break_chance
-                    .or(mid_parsed.miss_chance)
-                    .unwrap_or((1.0 - mid_parsed.arrival).max(0.0));
-                if evaluate_hop_quote(&mid_parsed, 0.95, false) != CastQuoteVerdict::Ready
-                    || mid_risk >= orig_risk - 0.05
-                {
-                    bail!(
-                        "cast split refused for {label}: midpoint did not cleanly lower break/miss risk (full={:.1}%, mid={:.1}%)",
-                        orig_risk * 100.0,
-                        mid_risk * 100.0,
-                    );
-                }
-                let leg_fuel_kg = mid_parsed.fuel_kg.or(parsed.fuel_kg).unwrap_or(0.0);
-                let held_fuel_kg = mid_parsed.fuel_held_kg.or(parsed.fuel_held_kg).or(snap.fuel);
-                ensure_fuel_for_two_legs(&label, leg_fuel_kg, held_fuel_kg)?;
-
-                let leg1 = on_heap(|| execute_cast_depth(
-                    client,
-                    None,
-                    Some(mid),
-                    None,
-                    false,
-                    baseline_hull_damage,
-                    options,
-                    split_depth + 1,
-                ))
-                .await?;
-                let leg2 = on_heap(|| execute_cast_depth(
-                    client,
-                    None,
-                    Some(p),
-                    None,
-                    do_refuel,
-                    baseline_hull_damage,
-                    options,
-                    split_depth + 1,
-                ))
-                .await
-                .map_err(|error| {
-                    if error.is::<Interrupted>() {
-                        return error;
-                    }
-                    anyhow::anyhow!("{CAST_UNREACHABLE} after midpoint split for {label}: {error:#}")
-                })?;
-                let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
-                return Ok(json!({
-                    "destination": label,
-                    "arrival": leg2["arrival"],
-                    "landing_spread_m": leg2["landing_spread_m"],
-                    "short_m": leg2["short_m"],
-                    "split": true,
-                    "legs": legs,
-                }));
+                return on_heap(|| {
+                    execute_split_point_hop(
+                        client,
+                        here,
+                        p,
+                        &label,
+                        &parsed,
+                        &snap,
+                        do_refuel,
+                        baseline_hull_damage,
+                        options,
+                        split_depth,
+                    )
+                })
+                .await;
             }
             other => {
                 bail!("cast quote refused for {label}: {other:?}");
@@ -545,10 +508,41 @@ async fn execute_cast_depth(
             let _ = client.call("cast_abort", json!({})).await;
             return Err(break_off(client, &context, &reasons).await);
         }
-        CastAlignOutcome::Refused(why) if why.is::<NoWay>() => {
-            return Err(no_way(client, here, dest_pos, &label).await);
+        CastAlignOutcome::Refused(why, plot_quote) if why.is::<NoWay>() => {
+            let err = no_way(client, here, dest_pos, &label, plot_quote.as_deref()).await;
+            // If blocked right beside the ship (`CAST_WAY_BLOCKED`), let `cast_near` Leap aside in
+            // one cast. Only when the first 15 km..15 Gm is clear and `cast_plot` reports a break
+            // past `min_reach_m` (or partial arrival) do we split or dogleg around the middle.
+            if !err.to_string().contains(CAST_WAY_BLOCKED)
+                && let (Some(p), Some(pq)) = (dest_pos, plot_quote.as_deref())
+                && split_depth < max_point_hop_split_depth(&snap, p, options)
+                && (pq.min_reach_m.is_some_and(|reach| hop_dist >= reach)
+                    || (pq.arrival > 0.0 && pq.arrival < 0.95))
+            {
+                match on_heap(|| {
+                    execute_split_point_hop(
+                        client,
+                        here,
+                        p,
+                        &label,
+                        pq,
+                        &snap,
+                        do_refuel,
+                        baseline_hull_damage,
+                        options,
+                        split_depth,
+                    )
+                })
+                .await
+                {
+                    Ok(done) => return Ok(done),
+                    Err(split_err) if split_err.is::<Interrupted>() => return Err(split_err),
+                    Err(_) => {}
+                }
+            }
+            return Err(err);
         }
-        CastAlignOutcome::Refused(why) => return Err(why),
+        CastAlignOutcome::Refused(why, _) => return Err(why),
     };
 
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
@@ -635,10 +629,267 @@ fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: Option<f64>) -> R
     Ok(())
 }
 
+/// Quote + plotted break risk for a candidate point hop. `get_cast_quote` can report `arrival: 1.0`
+/// on open-space hops while `cast_plot` reveals passage break probability; probing both catches
+/// bad waypoints before committing leg 1.
+async fn probe_point_hop_quote(client: &mut impl GhostClient, here: Vec3, to: Vec3) -> Result<CastQuote> {
+    let args = hop(here, to);
+    let quote_val = client.call("get_cast_quote", args.clone()).await?;
+    let parsed = parse_cast_quote(&quote_val).context("malformed midpoint get_cast_quote reply")?;
+    if parsed.may_break() || !parsed.castable {
+        return Ok(parsed);
+    }
+    if let Ok(plot) = client.call("cast_plot", args).await {
+        let _ = client.call("cast_abort", json!({})).await;
+        if let Some(plot_parsed) = parse_cast_quote(&plot["plot"]["quote"])
+            && plot_parsed.may_break()
+        {
+            return Ok(plot_parsed);
+        }
+    }
+    Ok(parsed)
+}
+
+fn quote_risk(q: &CastQuote) -> f64 {
+    q.break_chance
+        .or(q.miss_chance)
+        .unwrap_or((1.0 - q.arrival).max(0.0))
+}
+
+fn candidate_hop_usable(
+    q: &CastQuote,
+    orig_risk: f64,
+    is_last_split: bool,
+) -> bool {
+    if q.caustics || q.leaves_system || q.walled || q.over_capacity || q.no_generator || q.fuel_short {
+        return false;
+    }
+    if q.temperature_k.is_some_and(|t| t > EXTREME_HEAT_EXTERNAL_K) {
+        return false;
+    }
+    let risk = quote_risk(q);
+    if is_last_split {
+        evaluate_hop_quote(q, 0.95, false) == CastQuoteVerdict::Ready && risk < orig_risk - 0.05
+    } else {
+        risk <= 0.05 || risk < orig_risk - 0.05
+    }
+}
+
+/// Splits a long or mid-way-blocked point hop into two (recursively up to four) clear legs via a
+/// straight midpoint, a perpendicular dogleg around a mid-way obstacle, or (when going home) a
+/// shorter step fraction toward `to`.
+#[allow(clippy::too_many_arguments)]
+async fn execute_split_point_hop(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    to: Vec3,
+    label: &str,
+    orig_quote: &CastQuote,
+    snap: &SafetySnapshot,
+    do_refuel: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    split_depth: u8,
+) -> Result<Value> {
+    let orig_risk = quote_risk(orig_quote);
+    let going_home =
+        options.exempt_from_bingo || options.overlay.fuel.is_at_home_point(snap.solar_system_id, Some(to));
+    let max_depth = max_point_hop_split_depth(snap, to, options);
+    let is_last_split = split_depth + 1 >= max_depth;
+    let way = sub(to, here);
+    let dist = norm(way);
+    let line = normalize(way).context("cannot split zero-length cast")?;
+    let mid = add(here, scale(way, 0.5));
+
+    // 1. Straight midpoint (best total distance and lowest fuel when distance/scatter is the cause).
+    let mid_parsed = probe_point_hop_quote(client, here, mid).await?;
+    let mid_risk = quote_risk(&mid_parsed);
+    let mut chosen: Option<(Vec3, CastQuote, bool)> = if options.check_destination(snap.solar_system_id, mid).is_ok()
+        && candidate_hop_usable(&mid_parsed, orig_risk, is_last_split)
+    {
+        Some((mid, mid_parsed.clone(), false))
+    } else {
+        None
+    };
+
+    // 2. Perpendicular doglegs at midpoint (away from the star at the origin first) to route around
+    //    a mid-way celestial or gravity well on the straight line.
+    let perp = sub(mid, scale(line, dot(mid, line)));
+    if chosen.is_none()
+        && let Some(u) = (norm(perp) > norm(mid) * 1e-6)
+            .then(|| normalize(perp))
+            .flatten()
+            .or_else(|| square_to(line))
+    {
+        let v = cross(line, u);
+        let offset_m = (dist * 0.35).min(40.0e9);
+        if offset_m >= MULTIHOP_LEAP_MIN_M {
+            for side in [u, v, scale(v, -1.0), scale(u, -1.0)] {
+                let via = add(mid, scale(side, offset_m));
+                if options.check_destination(snap.solar_system_id, via).is_err() {
+                    continue;
+                }
+                if let Ok(q) = probe_point_hop_quote(client, here, via).await
+                    && candidate_hop_usable(&q, orig_risk, is_last_split)
+                {
+                    chosen = Some((via, q, true));
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. When going home, also try shorter step fractions (1/3, 1/4) so a ship stranded past
+    //    2x clear hop reach still walks home cleanly in 3-4 clear hops.
+    if chosen.is_none() && going_home {
+        for frac in [1.0 / 3.0, 0.25] {
+            let step_m = dist * frac;
+            if step_m < MULTIHOP_LEAP_MIN_M {
+                continue;
+            }
+            let via = add(here, scale(way, frac));
+            if options.check_destination(snap.solar_system_id, via).is_err() {
+                continue;
+            }
+            if let Ok(q) = probe_point_hop_quote(client, here, via).await
+                && candidate_hop_usable(&q, orig_risk, is_last_split)
+            {
+                chosen = Some((via, q, false));
+                break;
+            }
+        }
+    }
+
+    let Some((via, via_parsed, is_dogleg)) = chosen else {
+        bail!(
+            "cast split refused for {label}: midpoint did not cleanly lower break/miss risk (full={:.1}%, mid={:.1}%){}",
+            orig_risk * 100.0,
+            mid_risk * 100.0,
+            cast_block_detail(here, Some(to), Some(orig_quote)),
+        );
+    };
+
+    let leg_fuel_kg = via_parsed.fuel_kg.or(orig_quote.fuel_kg).unwrap_or(0.0);
+    let held_fuel_kg = via_parsed.fuel_held_kg.or(orig_quote.fuel_held_kg).or(snap.fuel);
+    if !going_home {
+        ensure_fuel_for_two_legs(label, leg_fuel_kg, held_fuel_kg)?;
+    } else if let Some(held) = held_fuel_kg
+        && leg_fuel_kg > 0.0
+        && held < leg_fuel_kg * 2.0
+    {
+        bail!(
+            "cast split refused for {label}: 2-leg fuel cost {:.0} kg exceeds held {:.0} kg",
+            leg_fuel_kg * 2.0,
+            held
+        );
+    }
+
+    options.log_decision(
+        "cast_split_waypoint",
+        json!({
+            "via": via,
+            "dogleg": is_dogleg,
+            "orig_risk": orig_risk,
+            "via_risk": quote_risk(&via_parsed),
+            "split_depth": split_depth,
+        }),
+    );
+
+    let leg1 = on_heap(|| {
+        execute_cast_depth(
+            client,
+            None,
+            Some(via),
+            None,
+            false,
+            baseline_hull_damage,
+            options,
+            split_depth + 1,
+        )
+    })
+    .await?;
+    let leg2 = on_heap(|| {
+        execute_cast_depth(
+            client,
+            None,
+            Some(to),
+            None,
+            do_refuel,
+            baseline_hull_damage,
+            options,
+            split_depth + 1,
+        )
+    })
+    .await
+    .map_err(|error| {
+        if error.is::<Interrupted>() {
+            return error;
+        }
+        anyhow::anyhow!("{CAST_UNREACHABLE} after midpoint split for {label}: {error:#}")
+    })?;
+    let legs = leg1["legs"].as_u64().unwrap_or(1) + leg2["legs"].as_u64().unwrap_or(1);
+    Ok(json!({
+        "destination": label,
+        "arrival": leg2["arrival"],
+        "landing_spread_m": leg2["landing_spread_m"],
+        "short_m": leg2["short_m"],
+        "split": true,
+        "dogleg": is_dogleg,
+        "legs": legs,
+    }))
+}
+
+/// Formats diagnostic quote/star-proximity details for an unreachable or blocked cast error.
+fn cast_block_detail(here: Vec3, to: Option<Vec3>, quote: Option<&CastQuote>) -> String {
+    let mut parts = Vec::new();
+    if let Some(q) = quote {
+        if q.distance_m > 0.0 {
+            parts.push(format!("dist {:.1} Gm", q.distance_m / 1.0e9));
+        }
+        parts.push(format!("arrival {:.0}%", q.arrival.clamp(0.0, 1.0) * 100.0));
+        if let Some(bc) = q.break_chance {
+            parts.push(format!("break {:.0}%", bc.clamp(0.0, 1.0) * 100.0));
+        }
+        if q.landing_spread_m >= 1.0e6 {
+            parts.push(format!("spread {:.1} Gm", q.landing_spread_m / 1.0e9));
+        }
+        if let Some(fathom) = q.min_reach_m {
+            parts.push(format!("reach {:.2} Gm", fathom / 1.0e9));
+        }
+        if let Some(ref w) = q.warning {
+            parts.push(w.clone());
+        }
+    }
+    if let Some(dest) = to {
+        let way = sub(dest, here);
+        let len_sq = dot(way, way);
+        if len_sq > 1.0 {
+            let t = (-dot(here, way) / len_sq).clamp(0.0, 1.0);
+            if t > 0.0 && t < 1.0 {
+                let closest_m = norm(add(here, scale(way, t)));
+                if closest_m < 15.0e9 {
+                    parts.push(format!("line passes {:.1} Gm from star", closest_m / 1.0e9));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
 /// Why the ship cannot cast `to` a goal when that cast would break. Right beside the ship something may be in the way,
 /// such as the rock it hides behind. Then a cast to a nearer point in the same direction would break as well, which it
 /// would not when the destination itself is forbidden. Sites and gates (no `to`) never are.
-async fn no_way(client: &mut impl GhostClient, here: Vec3, to: Option<Vec3>, label: &str) -> anyhow::Error {
+async fn no_way(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    to: Option<Vec3>,
+    label: &str,
+    quote: Option<&CastQuote>,
+) -> anyhow::Error {
     let is_blocked_here = match to {
         None => true,
         Some(to) => {
@@ -649,7 +900,8 @@ async fn no_way(client: &mut impl GhostClient, here: Vec3, to: Option<Vec3>, lab
         }
     };
     let why = if is_blocked_here { CAST_WAY_BLOCKED } else { CAST_UNREACHABLE };
-    NoWay(format!("{why} for {label}")).into()
+    let detail = cast_block_detail(here, to, quote);
+    NoWay(format!("{why} for {label}{detail}")).into()
 }
 
 /// Whether the game says of a quoted cast that it will probably break.
@@ -895,8 +1147,8 @@ struct LinedUp {
 
 enum CastAlignOutcome {
     Aligned(LinedUp),
-    /// The cast must not go from here, for this reason.
-    Refused(anyhow::Error),
+    /// The cast must not go from here, for this reason, with the plotted quote when available.
+    Refused(anyhow::Error, Option<Box<CastQuote>>),
     Stopped(String),
     Preempted { context: String, reasons: Vec<String> },
 }
@@ -946,8 +1198,9 @@ async fn align_cast_plot(
     }
     // The answer already tells of something in the way, before the ship turns.
     if let Some(why) = blocked(&plot_res["plot"]["quote"], label) {
+        let plot_quote = parse_cast_quote(&plot_res["plot"]["quote"]).map(Box::new);
         let _ = client.call("cast_abort", json!({})).await;
-        return Ok(CastAlignOutcome::Refused(why));
+        return Ok(CastAlignOutcome::Refused(why, plot_quote));
     }
 
     let poll_wait = options.poll_interval.min(Duration::from_secs(2));
@@ -992,8 +1245,9 @@ async fn align_cast_plot(
                         wait = up_to(SOON, poll_wait);
                     }
                     Some(why) => {
+                        let plot_quote = parse_cast_quote(&st["plot"]["quote"]).map(Box::new);
                         let _ = client.call("cast_abort", json!({})).await;
-                        return Ok(CastAlignOutcome::Refused(why));
+                        return Ok(CastAlignOutcome::Refused(why, plot_quote));
                     }
                     None => {
                         let prior_arrival = st.get("arrival").filter(|a| !a.is_null()).cloned();
@@ -1373,7 +1627,7 @@ pub(crate) async fn execute_cast_escape_sequence(
 ) -> Result<()> {
     match align_cast_plot(client, &args, label, false, 0.0, options).await? {
         CastAlignOutcome::Aligned(plot) => commit_and_land_cast(client, &args, label, &plot, options).await.map(drop),
-        CastAlignOutcome::Refused(why) => Err(why),
+        CastAlignOutcome::Refused(why, _) => Err(why),
         CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
         CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
     }
@@ -2516,5 +2770,197 @@ mod tests {
             4,
             "must not exit early on plotted=false/charging=false before arrival populates"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_go_home_splits_when_only_cast_plot_reports_scatter_break() {
+        /// Models a client where `get_cast_quote` omits passage scatter break (`arrival = 1.0`,
+        /// `fathom = 0.35 Gm`) while `cast_plot` computes real break probability by hop length
+        /// (and optionally a mid-way blocking sphere).
+        struct PlotBreakClient {
+            pos: Vec3,
+            plotted_to: Option<Vec3>,
+            blocker: Option<(Vec3, f64)>,
+            casts: Vec<Vec3>,
+        }
+
+        impl PlotBreakClient {
+            fn plot_quote(&self, to: Vec3) -> Value {
+                let d = norm(sub(to, self.pos));
+                let hit_blocker = self.blocker.is_some_and(|(c, r)| {
+                    let way = sub(to, self.pos);
+                    let len_sq = dot(way, way);
+                    if len_sq <= 1.0 {
+                        return false;
+                    }
+                    let t = (dot(sub(c, self.pos), way) / len_sq).clamp(0.0, 1.0);
+                    let closest = add(self.pos, scale(way, t));
+                    norm(sub(closest, c)) < r
+                });
+                let (arrival, brk) = if hit_blocker {
+                    (0.0, Some(1.0))
+                } else if d > 150.0e9 {
+                    (0.35, Some(0.65))
+                } else if d > 85.0e9 {
+                    (0.61, Some(0.39))
+                } else {
+                    (1.0, None)
+                };
+                json!({
+                    "arrival": arrival,
+                    "break_chance": brk,
+                    "break_warning": brk.is_some_and(|b| b > 0.1),
+                    "castable": true,
+                    "cooldown_s": 0.0,
+                    "distance": d,
+                    "fuel_kg": 66.0,
+                    "fuel_held_kg": 1100.0,
+                    "fuel_short": false,
+                    "heat_k": 0.1,
+                    "heat_limit_k": 800.0,
+                    "landing_spread": (d / 15.0e9).powi(2) * 1.8e8,
+                    "limit": "charge",
+                    "payload_kg": 3_000_000.0,
+                    "reaches": {"charge": 3.0e17, "fathom": 348_000_000.0},
+                    "temperature_k": 120.0,
+                    "external_k": 55.0
+                })
+            }
+        }
+
+        impl GhostClient for PlotBreakClient {
+            type Beside = MockClient;
+
+            async fn beside(&self) -> Result<MockClient> {
+                Ok(MockClient::new())
+            }
+
+            fn holds_lease(&self) -> bool {
+                true
+            }
+
+            async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> Result<Value> {
+                Ok(json!({"claimed": true}))
+            }
+
+            async fn release(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> Result<Option<Value>> {
+                Ok(None)
+            }
+
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                None
+            }
+
+            fn since_landing(&self) -> Option<Duration> {
+                None
+            }
+
+            fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> {
+                None
+            }
+
+            fn set_harmless(&self, _ids: std::collections::HashSet<String>) {}
+
+            fn is_in_front(&self) -> Option<bool> {
+                Some(true)
+            }
+
+            async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+                match command {
+                    "get_ship_state" => Ok(json!({
+                        "in_space": true, "solar_system_id": 30000001, "position": self.pos,
+                        "velocity": [0.0, 0.0, 0.0], "speed": 0.0, "ball_id": "100", "radius": 28.0
+                    })),
+                    "get_vitals" => Ok(json!({
+                        "hull_hp": 5000.0, "hull_damage": 0.0,
+                        "capacitor": 600.0, "capacitor_capacity": 600.0, "fuel": 1100.0,
+                        "fuel_capacity": 1400.0
+                    })),
+                    "get_temperature" => Ok(json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0})),
+                    "get_shell_status" => Ok(json!({"condition": "Nominal", "effects": []})),
+                    "list_ships" => Ok(json!({"ships": []})),
+                    "list_cargo" => Ok(json!({"items": [{"type_name": "Thermal Salve", "quantity": 6.0}]})),
+                    "get_ship_stats" => Ok(json!({"mass": 3_000_000.0, "max_speed": 80.0, "agility": 1.0})),
+                    "list_abilities" => Ok(json!({"ship_powered": true, "modules": [{"module_id": 10, "name": "Leap", "type_name": "Leap", "online": true, "available": true}]})),
+                    "get_cast_quote" => {
+                        let d = args["distance"].as_f64().unwrap_or(0.0);
+                        Ok(json!({
+                            "arrival": 1.0, "castable": true, "cooldown_s": 0.0, "distance": d,
+                            "fuel_kg": 66.0, "fuel_held_kg": 1100.0, "fuel_short": false,
+                            "heat_k": 0.1, "heat_limit_k": 800.0, "landing_spread": 2_000.0,
+                            "limit": "charge", "reaches": {"charge": 3.0e17, "fathom": 348_000_000.0},
+                            "temperature_k": 40.0, "external_k": 2.7
+                        }))
+                    }
+                    "cast_plot" => {
+                        let to = [
+                            args["x"].as_f64().unwrap_or(0.0),
+                            args["y"].as_f64().unwrap_or(0.0),
+                            args["z"].as_f64().unwrap_or(0.0),
+                        ];
+                        self.plotted_to = Some(to);
+                        let q = self.plot_quote(to);
+                        let dir = normalize(sub(to, self.pos)).unwrap_or([1.0, 0.0, 0.0]);
+                        Ok(json!({"plotted": true, "aligning": true, "plot": {"direction": dir, "circle_rad": 0.26, "quote": q}}))
+                    }
+                    "cast_abort" => {
+                        self.plotted_to = None;
+                        Ok(json!({"aborted": true}))
+                    }
+                    "get_cast_status" => {
+                        if let Some(to) = self.plotted_to {
+                            let q = self.plot_quote(to);
+                            let dir = normalize(sub(to, self.pos)).unwrap_or([1.0, 0.0, 0.0]);
+                            Ok(json!({"plotted": true, "charging": false, "plot": {"aligned": true, "off_rad": 0.0, "direction": dir, "quote": q}, "arrival": null}))
+                        } else {
+                            Ok(json!({"plotted": false, "charging": false, "plot": null, "arrival": {"outcome": "arrived", "off_m": 0.0}}))
+                        }
+                    }
+                    "cast_commit" => {
+                        let to = self.plotted_to.take().expect("commit without plot");
+                        self.pos = to;
+                        self.casts.push(to);
+                        Ok(json!({"committed": true, "pending": false, "charge_s": 1.0}))
+                    }
+                    other => bail!("unexpected command {other}"),
+                }
+            }
+        }
+
+        // Case 1: 200 Gm open-space return where `get_cast_quote` says arrival=1.0 but `cast_plot`
+        // breaks at >150 Gm (35%) and >85 Gm (61%), clearing at <=85 Gm -> splits into 4 clear legs.
+        let home = [-80.0e9, 120.0e9, 20.0e9];
+        let start = add(home, [-200.0e9, 0.0, 0.0]);
+        let mut client = PlotBreakClient { pos: start, plotted_to: None, blocker: None, casts: Vec::new() };
+        let opts = RunOptions { poll_interval: Duration::ZERO, exempt_from_bingo: true, ..RunOptions::default() };
+        let out = execute_cast(&mut client, None, Some(home), None, false, 0.0, &opts)
+            .await
+            .expect("200 Gm return should split recursively into clear legs");
+        assert!(norm(sub(client.pos, home)) < 1.0, "expected to land at home, landed at {:?}", client.pos);
+        assert!(client.casts.len() >= 3 && client.casts.len() <= 4, "casts={:?}", client.casts);
+        assert_eq!(out["split"], true);
+
+        // Case 2: 120 Gm return blocked at the midpoint by a 20 Gm body -> perpendicular dogleg routes around it.
+        let start2 = add(home, [-120.0e9, 0.0, 0.0]);
+        let mid = add(home, [-60.0e9, 0.0, 0.0]);
+        let mut client2 = PlotBreakClient { pos: start2, plotted_to: None, blocker: Some((mid, 20.0e9)), casts: Vec::new() };
+        let out2 = execute_cast(&mut client2, None, Some(home), None, false, 0.0, &opts)
+            .await
+            .expect("mid-way blocker should be routed around via perpendicular dogleg");
+        assert!(norm(sub(client2.pos, home)) < 1.0, "expected to land at home, landed at {:?}", client2.pos);
+        assert_eq!(out2["dogleg"], true);
+        assert_eq!(client2.casts.len(), 2, "expected 2-leg dogleg, got {:?}", client2.casts);
+
+        // Case 3: diagnostic detail reports quote metrics and star proximity when line crosses near (0,0,0).
+        let q = parse_cast_quote(&json!({
+            "arrival": 0.35, "break_chance": 0.65, "castable": true, "distance": 187.0e9,
+            "landing_spread": 29.0e9, "reaches": {"fathom": 350_000_000.0}
+        })).unwrap();
+        let detail = cast_block_detail([-50.0e9, 2.0e9, 0.0], Some([50.0e9, 2.0e9, 0.0]), Some(&q));
+        assert!(detail.contains("arrival 35%") && detail.contains("break 65%") && detail.contains("line passes 2.0 Gm from star"), "{detail}");
     }
 }

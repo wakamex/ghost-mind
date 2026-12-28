@@ -222,7 +222,7 @@ pub fn add_to_stack(file: &Path, saved: &SavedWork, new: NewMission) -> Result<(
     let path = if is_there { path } else { std::path::absolute(&path)? }.display().to_string();
     let mut entry = StackFileEntry { id, priority: priority.unwrap_or(1), path, params };
     let progress = |entry: &StackFileEntry| saved.progress(file, entry);
-    if progress(&entry)?.state == StackedState::Ended {
+    if matches!(progress(&entry)?.state, StackedState::Ended | StackedState::Failed) {
         if is_named {
             bail!("the daemon is done with this mission under the id \"{}\": give it another --id", entry.id);
         }
@@ -285,8 +285,10 @@ pub enum StackedState {
     Rests,
     /// It only works the printers and refineries, beside the one that flies.
     Machines,
-    /// The daemon has done it or given it up, and does not take it up again under this id.
+    /// The daemon has finished it cleanly and does not take it up again under this id.
     Ended,
+    /// The daemon gave up on it after an error or refusal and does not take it up again under this id.
+    Failed,
 }
 
 /// How far the daemon is with a mission on its stack.
@@ -295,6 +297,9 @@ pub struct StackProgress {
     pub id: String,
     pub priority: u32,
     pub state: StackedState,
+    /// Error reason when `state` is [`StackedState::Failed`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Whether it ends in a round that comes back for as long as it is on the stack.
     pub repeats: bool,
     /// When the round that it waits for is due (Unix ms).
@@ -328,23 +333,35 @@ impl SavedWork {
             id: entry.id.clone(),
             priority: entry.priority,
             state: StackedState::Ended,
+            error: None,
             repeats: false,
             due_ms: None,
             steps: 0,
             steps_left: Vec::new(),
         };
         let ended = |sha: &str| self.state.completed_missions.contains(&format!("{}:{sha}", entry.id));
+        let failed = |sha: &str| self.state.failed_missions.get(&format!("{}:{sha}", entry.id));
         let mission = match load_entry(stack, entry) {
             Ok(loaded) => loaded.mission,
-            // One that has ended needs its file no longer.
+            // One that has ended or failed needs its file no longer.
             Err(error) => {
                 let is_it = |key: &String| key.rsplit_once(':').is_some_and(|(id, _)| id == entry.id);
+                if let Some((_, why)) = self.state.failed_missions.iter().find(|(k, _)| is_it(k)) {
+                    progress.state = StackedState::Failed;
+                    progress.error = Some(why.clone());
+                    return Ok(progress);
+                }
                 return if self.state.completed_missions.iter().any(is_it) { Ok(progress) } else { Err(error) };
             }
         };
         let sha = mission_sha256(&mission)?;
         progress.steps = mission.steps.len();
         progress.repeats = mission.steps.iter().any(|step| step.step.repeats());
+        if let Some(why) = failed(&sha) {
+            progress.state = StackedState::Failed;
+            progress.error = Some(why.clone());
+            return Ok(progress);
+        }
         let is_it = |goal: &&ActiveGoal| goal.id == entry.id && goal.mission_sha256.as_ref() == Some(&sha);
         let known = self.state.goals.iter().find(is_it).cloned();
         let goal = known.or_else(|| mission_to_active_goal(&entry.id, 0, &sha, &mission.steps));
@@ -377,7 +394,7 @@ impl StackFile {
         self.missions.sort_by_key(|entry| entry.priority);
         for entry in &self.missions {
             let other = progress(entry)?;
-            if other.state == StackedState::Ended {
+            if matches!(other.state, StackedState::Ended | StackedState::Failed) {
                 continue;
             }
             let has_its_part = part(&other) == (repeats, flies);
@@ -788,5 +805,62 @@ mod tests {
         assert!(explained.contains("Combined actions: attack_player") && explained.contains("elevated action: attack_player"), "{explained}");
         attack[0].mission.allow.as_mut().unwrap().actions = vec!["kite_drill".into()];
         assert!(error(&attack).contains("attack_player"));
+    }
+
+    #[test]
+    fn failed_mission_reports_failed_state_and_skips_as_previously_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mission_path = dir.path().join("home.json");
+        let mission_json = r#"{"format": 1, "name": "go-home-try", "allow": {"scopes": ["observe", "nav"], "actions": ["wait"]}, "steps": [{"do": "wait", "seconds": 1}]}"#;
+        std::fs::write(&mission_path, mission_json).unwrap();
+        let stack_path = dir.path().join("stack.toml");
+        let entry = StackFileEntry {
+            id: "go-home-try".into(),
+            priority: 2,
+            path: "home.json".into(),
+            params: BTreeMap::new(),
+        };
+        save_stack_file(&stack_path, &StackFile { format: 1, missions: vec![entry.clone()] }).unwrap();
+
+        let loaded = load_stacked_missions_from_file(&stack_path).unwrap();
+        let sha = mission_sha256(&loaded[0].mission).unwrap();
+        let mut goal = crate::arbiter::stacked_goal(&loaded[0], &sha).unwrap();
+        goal.mission_sha256 = Some(sha.clone());
+
+        let mut state = ArbiterState::default();
+        state.remember_failed(goal, "go_home cast to home_point failed: cast destination unreachable");
+        assert!(state.completed_missions.is_empty());
+        assert_eq!(
+            state.failed_missions.get(&format!("go-home-try:{sha}")).map(String::as_str),
+            Some("go_home cast to home_point failed: cast destination unreachable")
+        );
+
+        let saved = SavedWork { state: state.clone(), solar_system_id: None };
+        let prog = saved.progress(&stack_path, &entry).unwrap();
+        assert_eq!(prog.state, StackedState::Failed);
+        assert_eq!(prog.error.as_deref(), Some("go_home cast to home_point failed: cast destination unreachable"));
+
+        // Reloading stack emits stack_skipped with reason="previously_failed", not "already_completed".
+        let log_path = dir.path().join("watch.ndjson");
+        let sink = crate::LogSink::spawn(&log_path, "test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+        let mut stack = crate::arbiter::StackWatch::new(stack_path.clone());
+        let mut status = crate::daemon::DaemonStatus::for_current_process("running", 0, None);
+        let mut failures = std::collections::HashMap::new();
+        stack.follow(&mut state, &mut failures, &mut status, None, &opts);
+        sink.flush();
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged.contains("\"name\":\"stack_skipped\"")
+                && logged.contains("\"reason\":\"previously_failed\"")
+                && logged.contains("cast destination unreachable"),
+            "expected previously_failed skip event in log: {logged}"
+        );
+        assert_eq!(status.last_event.as_deref(), Some("stack_skipped_failed: go-home-try"));
+
+        // Removing the mission from stack.toml prunes failed_missions so re-adding runs it again.
+        save_stack_file(&stack_path, &StackFile { format: 1, missions: Vec::new() }).unwrap();
+        stack.follow(&mut state, &mut failures, &mut status, None, &opts);
+        assert!(state.failed_missions.is_empty());
     }
 }

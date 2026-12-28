@@ -269,12 +269,17 @@ impl When {
                         format!("failed: {}", why("error"))
                     }
                     "goal_removed" => format!("ended: {}", why("reason")),
+                    "stack_skipped" if why("reason") == "previously_failed" => {
+                        let detail = why("error");
+                        if detail.is_empty() { "failed earlier".to_owned() } else { format!("failed earlier: {detail}") }
+                    }
                     _ => "is done".to_owned(),
                 };
                 self.under_way.remove(goal);
                 let end = format!("mission {goal} {end}");
                 if self.missions.remove(goal) && self.missions.is_empty() {
-                    let done = !matches!(name, "goal_failed" | "goal_removed");
+                    let done = !matches!(name, "goal_failed" | "goal_removed")
+                        && !(name == "stack_skipped" && why("reason") == "previously_failed");
                     return Some((end, done));
                 }
                 if !self.live && self.mission.is_some() && self.is_about(goal) {
