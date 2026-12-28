@@ -2485,6 +2485,19 @@ fn format_plain_step(step: &Step) -> Result<String> {
             Some(r) => format!("look range_m={r}"),
             None => "look".into(),
         }),
+        Step::CastQuote { system, target_id, lanterns, .. } => {
+            let mut s = "cast_quote".to_owned();
+            if let Some(sys) = system {
+                s.push_str(&format!(" system={sys}"));
+            }
+            if let Some(tid) = target_id {
+                s.push_str(&format!(" target_id={tid}"));
+            }
+            if let Some(l) = lanterns {
+                s.push_str(&format!(" lanterns={l}"));
+            }
+            Ok(s)
+        }
         Step::Backtrack { distance, log_path } => {
             if log_path.is_some() {
                 bail!("cannot format local backtrack log_path into portable plain text");

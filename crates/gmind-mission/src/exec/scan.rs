@@ -433,6 +433,47 @@ where
 /// Maximum range (m) for `Step::Look` (`list_nearby`).
 pub const MAX_LOOK_RANGE_M: f64 = 500_000.0;
 
+/// Executes `Step::CastQuote`: read-only `get_cast_quote` check without casting or laying a torch.
+/// Logs a shared `cast_quote` decision with either the quote or the game's refusal.
+pub async fn execute_cast_quote(
+    client: &mut impl GhostClient,
+    system: Option<u64>,
+    point: Option<[f64; 3]>,
+    target_id: Option<u64>,
+    lanterns: Option<u32>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let mut args = serde_json::Map::new();
+    if let Some(sys) = system {
+        args.insert("solar_system_id".into(), json!(sys));
+    }
+    if let Some([x, y, z]) = point {
+        args.insert("x".into(), json!(x));
+        args.insert("y".into(), json!(y));
+        args.insert("z".into(), json!(z));
+    }
+    if let Some(tid) = target_id {
+        args.insert("target_id".into(), json!(tid));
+    }
+    if let Some(l) = lanterns {
+        args.insert("lanterns".into(), json!(l));
+    }
+    let detail = match client.call("get_cast_quote", Value::Object(args.clone())).await {
+        Ok(quote) => json!({
+            "ok": true,
+            "args": args,
+            "quote": quote,
+        }),
+        Err(err) => json!({
+            "ok": false,
+            "args": args,
+            "error": format!("{err:#}"),
+        }),
+    };
+    ctx.options.log_decision("cast_quote", detail.clone());
+    Ok(detail)
+}
+
 /// Executes `Step::Look`: queries `list_nearby` up to `range_m` (default and max 500 km) without
 /// moving the ship, sorts objects by distance, logs a shared `look_around` decision, and returns
 /// the list.

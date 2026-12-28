@@ -60,6 +60,7 @@ fn works_where_it_is(step: &Step) -> Option<&'static str> {
             | Step::Harvest { .. }
             | Step::ScanAround { .. }
             | Step::Look { .. }
+            | Step::CastQuote { .. }
     );
     (finds || works).then(|| step.kind())
 }
@@ -819,6 +820,19 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             }
             Step::Look { range_m: Some(r) } => {
                 check_positive(*r, idx, "range_m", &mut diagnostics);
+            }
+            Step::CastQuote { system, point, target_id, .. } => {
+                if system.is_none() && point.is_none() && target_id.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "cast_quote_destination".into(),
+                        message: "cast_quote requires system, point, or target_id".into(),
+                    });
+                }
+                if let Some(p) = point {
+                    check_vec3(p, idx, "point", &mut diagnostics);
+                }
             }
             Step::LootNearby { keep, drop, .. } => {
                 for good in drop.iter() {

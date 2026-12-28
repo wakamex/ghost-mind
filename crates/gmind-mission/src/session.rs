@@ -924,6 +924,7 @@ fn step_needs_uncloaked(step: &Step) -> bool {
         step,
         Step::ScanAround { .. }
         | Step::Look { .. }
+        | Step::CastQuote { .. }
             | Step::LootNearby { .. }
             | Step::TakeNearby { .. }
             | Step::CanPut { .. }

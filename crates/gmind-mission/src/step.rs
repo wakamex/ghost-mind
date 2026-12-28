@@ -580,6 +580,18 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         range_m: Option<f64>,
     },
+    /// Read-only `get_cast_quote` check without casting or laying a torch; logs a shared
+    /// `cast_quote` decision with either the quote or the game's refusal.
+    CastQuote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lanterns: Option<u32>,
+    },
     Backtrack {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distance: Option<f64>,
@@ -1141,6 +1153,7 @@ impl Step {
             Step::ScoutSystem { .. } => base("scout_system", OBS, HullMotion),
             Step::ScanAround { .. } => base("scan_around", OBS_SHIP, HullMotion),
             Step::Look { .. } => base("look", OBS, ShipSystem),
+            Step::CastQuote { .. } => base("cast_quote", OBS, ShipSystem),
             Step::Backtrack { .. } => base("backtrack", OBS_NAV, HullMotion),
             Step::CrecheExit {} => StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) },
             Step::Recharge { .. } => StepSpec { background: true, ..base("recharge", OBS, HullMotion) },
@@ -1884,6 +1897,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "List nearby objects up to range_m (default/max 500 km) with distances without moving the ship",
     },
     StepDoc {
+        kind: "cast_quote",
+        executable: true,
+        fields: "system?, point?, target_id?, lanterns?",
+        summary: "Read-only get_cast_quote check without casting or laying a torch; logs quote or refusal",
+    },
+    StepDoc {
         kind: "backtrack",
         executable: true,
         fields: "distance?, log_path?",
@@ -2202,7 +2221,8 @@ mod tests {
                 {"do": "rename_ship", "name": "Wren"}, {"do": "craft", "module": "Printer", "recipe_id": 1},
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
                 {"do": "scan_around"},
-            {"do": "look", "range_m": 500000}, {"do": "look"},
+            {"do": "look", "range_m": 500000},
+            {"do": "cast_quote", "system": 30000001, "lanterns": 3}, {"do": "look"},
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
                 {"do": "acquire", "item": "Control Frame"},
                 {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
@@ -2349,6 +2369,7 @@ mod tests {
             {"do": "scout_system"},
             {"do": "scan_around"},
             {"do": "look", "range_m": 500000},
+            {"do": "cast_quote", "system": 30000001, "lanterns": 3},
             {"do": "backtrack"},
             {"do": "creche_exit"},
             {"do": "recharge", "to": 100.0},

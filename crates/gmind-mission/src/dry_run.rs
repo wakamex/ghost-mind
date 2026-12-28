@@ -472,6 +472,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::Look { range_m } => {
             json!({"action": "look", "range_m": range_m.unwrap_or(crate::exec::scan::MAX_LOOK_RANGE_M)})
         }
+        Step::CastQuote { system, point, target_id, lanterns } => {
+            json!({"action": "cast_quote", "system": system, "point": point, "target_id": target_id, "lanterns": lanterns})
+        }
         Step::Backtrack { distance, log_path } => {
             json!({"action": "backtrack", "distance": distance, "log_path": log_path})
         }
