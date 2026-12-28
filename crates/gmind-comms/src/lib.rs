@@ -42,7 +42,8 @@ pub use relay_health::{
     auto_relays_enabled, is_maintenance_due, maintain_relays, probe_relay, set_auto_relays,
 };
 pub use copilot::{
-    Answer, Cockpit, Order, ShieldSender, order_ship, send_shields, stream_shields_stdin, watch_shields_file,
+    Answer, Cockpit, Order, ShieldSender, StepResult, order_ship, order_ship_waiting, order_step, send_shields,
+    stream_shields_stdin, watch_shields_file,
 };
 pub use fetch::{
     FetchOutcome, MAX_FETCH_BYTES, VerifiedNip98, fetch_once, nip98_auth_header, nip98_auth_header_with_payload,

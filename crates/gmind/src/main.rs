@@ -1020,25 +1020,39 @@ enum CommsCommand {
         json: bool,
     },
 
-    /// Fly the ship of somebody who lets you, with a mission file, or take missions off its stack.
+    /// Fly the ship of somebody who lets you, with a mission file or a single typed step, or take missions off its stack.
     ///
-    /// The mission has to pass `gmind lint --strict`. It takes the place of the one that flies there now, and the daemon
-    /// there keeps its own eye on danger. The command waits for what comes of the order, for a minute at most.
+    /// A mission file has to pass `gmind lint --strict`. With `--step`, sends one typed step (JSON object or single
+    /// `.gmind` line, or `-` for stdin) without writing a mission file; the ship's existing consent rights, scopes,
+    /// overlay limits, and P0 safety guard still apply. With `--wait`, also waits until the ship reports `mission_done`
+    /// or `goal_failed`.
     Fly {
         /// Alias or npub of the ship's owner on your roster.
         name: String,
         /// The mission file.
-        #[arg(required_unless_present = "stop")]
+        #[arg(required_unless_present_any = ["stop", "step"])]
         mission: Option<PathBuf>,
+        /// Execute one typed step immediately without a mission file (JSON object, `.gmind` step line, or `-` for stdin).
+        #[arg(long, value_name = "STEP", conflicts_with_all = ["mission", "stop"])]
+        step: Option<String>,
         /// Take the mission with this id off the stack of their daemon, or every mission when you name none.
-        #[arg(long, value_name = "ID", conflicts_with = "mission")]
+        #[arg(long, value_name = "ID", conflicts_with_all = ["mission", "step"])]
         stop: Option<Option<String>>,
+        /// Wait until the remote ship reports `mission_done` or `goal_failed` for the queued mission/step.
+        #[arg(long, conflicts_with = "stop")]
+        wait: bool,
+        /// Timeout in seconds when `--wait` is set (default 120).
+        #[arg(long = "wait-timeout-s", default_value_t = 120, requires = "wait")]
+        wait_timeout_s: u64,
         /// Path to comms.toml.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Push external `ghost.shields.v1` target shield readings to co-piloted ship(s) over relays.

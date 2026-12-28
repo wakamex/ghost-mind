@@ -146,6 +146,51 @@ pub fn lint_mission(mission: &Mission, options: LintOptions) -> LintReport {
     report
 }
 
+/// Lints a single live order targeted at one shared ship right now: enforces every strict lint rule
+/// (`raw_call`, `risk_override`, `non_portable_path`, declared permissions, and all semantic invariants),
+/// while allowing live numeric object/module IDs (`non_portable_id`) as warnings.
+pub fn lint_single_order(mission: &Mission) -> LintReport {
+    let mut report = lint_mission(mission, LintOptions { strict: true });
+    for diag in &mut report.diagnostics {
+        if diag.code == "non_portable_id" && diag.severity == Severity::Error {
+            diag.severity = Severity::Warning;
+        }
+    }
+    report
+}
+
+/// Parses one typed step (a JSON object such as `{"do": "can_put", ...}` or a single `.gmind` step line),
+/// wraps it in a `format: 1` mission declaring its exact required scopes/actions, and validates it with
+/// [`lint_single_order`]. Returns `(mission_json, passes_full_strict_lint)`.
+pub fn single_step_mission_json(step_input: &str, name: Option<&str>) -> Result<(String, bool)> {
+    crate::mission::verify_safe_ascii(step_input)?;
+    let trimmed = step_input.trim();
+    ensure!(!trimmed.is_empty(), "single step order must not be empty");
+    let parsed = if trimmed.starts_with('{') {
+        let wrapped = format!("[{trimmed}]");
+        crate::mission::parse_mission_doc_str(&wrapped)?
+    } else {
+        crate::mission::parse_mission_doc_str(trimmed)?
+    };
+    ensure!(
+        parsed.steps.len() == 1,
+        "a single order must contain exactly one step (got {})",
+        parsed.steps.len()
+    );
+    let action = parsed.steps[0].step.action().to_owned();
+    let kind = parsed.steps[0].step.kind().to_owned();
+    let mut mission = Mission::declaring(parsed.steps);
+    mission.name = Some(match name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_owned(),
+        None => format!("step-{action}"),
+    });
+    mission.description = Some(format!("Single order: {kind}"));
+    lint_single_order(&mission).refuse_errors()?;
+    let passes_strict = !lint_mission(&mission, LintOptions { strict: true }).has_errors();
+    let json_text = serde_json::to_string(&mission)?;
+    Ok((json_text, passes_strict))
+}
+
 fn check_avoid_zones(
     zones: &[crate::overlay::AvoidZone],
     step: Option<usize>,

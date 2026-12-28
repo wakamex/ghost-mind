@@ -574,20 +574,73 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             println!("They do while `gmind daemon run --log FILE` runs. End it with `gmind comms unshare NAME`.");
             Ok(())
         }
-        CommsCommand::Fly { name, mission, stop, config, roster } => {
+        CommsCommand::Fly {
+            name,
+            mission,
+            step,
+            stop,
+            wait,
+            wait_timeout_s,
+            config,
+            roster,
+            json: as_json,
+        } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
-            let order = match mission {
-                Some(path) => gmind_comms::Order::Fly(
-                    std::fs::read_to_string(&path).with_context(|| format!("reading mission file {}", path.display()))?,
-                ),
-                None => gmind_comms::Order::Stop(stop.flatten()),
+            let wait_dur = wait.then(|| Duration::from_secs(wait_timeout_s.max(1)));
+            if !as_json {
+                eprintln!("The answer comes with the next report of the ship, within a minute.");
+            }
+            let (answer, outcome) = if let Some(raw_step) = step {
+                let step_text = if raw_step.trim() == "-" {
+                    std::io::read_to_string(std::io::stdin()).context("reading step JSON from stdin")?
+                } else {
+                    raw_step
+                };
+                gmind_comms::order_step(&cfg_path, &roster_path, &name, &step_text, wait_dur).await?
+            } else {
+                let order = match mission {
+                    Some(path) => gmind_comms::Order::Fly(
+                        std::fs::read_to_string(&path)
+                            .with_context(|| format!("reading mission file {}", path.display()))?,
+                    ),
+                    None => gmind_comms::Order::Stop(stop.flatten()),
+                };
+                gmind_comms::order_ship_waiting(&cfg_path, &roster_path, &name, order, wait_dur).await?
             };
-            eprintln!("The answer comes with the next report of the ship, within a minute.");
-            let answer = gmind_comms::order_ship(&cfg_path, &roster_path, &name, order).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ship": name,
+                        "answer": answer,
+                        "outcome": outcome,
+                    }))?
+                );
+                if answer.refused.is_some() {
+                    bail!("{answer}");
+                }
+                if let Some(ref res) = outcome
+                    && !res.completed
+                {
+                    bail!("{}", res.error.as_deref().unwrap_or("remote step failed"));
+                }
+                return Ok(());
+            }
             if answer.refused.is_some() {
                 bail!("{answer}");
             }
             println!("{name}'s ship: {answer}");
+            if let Some(res) = outcome {
+                if res.completed {
+                    println!("{name}'s ship completed \"{}\".", res.goal_id);
+                } else {
+                    bail!(
+                        "{name}'s ship failed \"{}\": {}",
+                        res.goal_id,
+                        res.error.as_deref().unwrap_or("failed")
+                    );
+                }
+            }
             Ok(())
         }
         CommsCommand::Shields { to, file, watch, config, roster } => {

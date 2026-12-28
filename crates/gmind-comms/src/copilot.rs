@@ -11,11 +11,11 @@ use crate::ship::{
 };
 use crate::{connect_client, load_nostr_keys, load_roster, parse_nostr_pubkey, pubkey_to_npub};
 use anyhow::{Context, Result, bail, ensure};
-use gmind_mission::ghost_world::atomic_write_file;
+use gmind_mission::ghost_world::{atomic_write_file, lock_sibling_file};
 use gmind_mission::{
-    LintOptions, NewMission, PeerEntry, Right, SavedWork, StackFileEntry, add_to_stack, lint_mission, load_stack_file,
+    LintOptions, NewMission, Right, SavedWork, StackFileEntry, add_to_stack, lint_mission, load_stack_file,
     lock_stack_file, parse_mission_doc_file, parse_mission_doc_str, parse_shield_readings, printable,
-    sanitize_pack_name, take_off_stack,
+    sanitize_pack_name, single_step_mission_json, take_off_stack,
 };
 use nostr::prelude::{Event, Keys, PublicKey};
 use nostr_sdk::prelude::{ClientNotification, StreamExt};
@@ -46,8 +46,21 @@ const ANSWER: &str = "copilot_order";
 pub enum Order {
     /// To fly the mission in this text.
     Fly(String),
+    /// To execute one typed step immediately without writing a mission file (allows live numeric object/module IDs
+    /// while still enforcing strict consent, declared scopes, and safety limits).
+    Step(String),
     /// To fly this mission no longer, or none at all.
     Stop(Option<String>),
+}
+
+/// Terminal outcome of an ordered mission or single step reported by the remote ship's daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepResult {
+    pub goal_id: String,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub payload: Value,
 }
 
 /// An order on its way. Its time stands inside, where a relay cannot change it, and tells it from every other one.
@@ -94,11 +107,72 @@ fn rights_for(text: &str) -> Result<Vec<Right>> {
     Ok(mission.needed_rights())
 }
 
+/// Validates one single-step order and returns its canonical mission JSON, required rights, and whether it passes
+/// full strict mission lint (allowing backwards-compatible `Order::Fly` delivery).
+fn prepare_step_order(step_input: &str, at_ms: u64) -> Result<(String, Vec<Right>, bool)> {
+    let (preview_json, _) = single_step_mission_json(step_input, None)?;
+    let preview = parse_mission_doc_str(&preview_json)?;
+    let action = preview.steps[0].step.action().to_owned();
+    let unique_name = format!("step-{action}-{at_ms}");
+    let (mission_json, passes_strict) = single_step_mission_json(step_input, Some(&unique_name))?;
+    let mission = parse_mission_doc_str(&mission_json)?;
+    Ok((mission_json, mission.needed_rights(), passes_strict))
+}
+
 /// Gives an order to the ship of somebody who lets us fly it, and returns what came of it.
 pub async fn order_ship(config: &Path, roster: &Path, name: &str, order: Order) -> Result<Answer> {
-    if let Order::Fly(text) = &order {
-        rights_for(text)?;
+    Ok(order_ship_waiting(config, roster, name, order, None).await?.0)
+}
+
+/// Gives an order to a shared ship and, when `wait` is `Some(timeout)`, waits on the same relay subscription until
+/// the remote daemon reports `mission_done` or `goal_failed` for the queued goal.
+pub async fn order_ship_waiting(
+    config: &Path,
+    roster: &Path,
+    name: &str,
+    order: Order,
+    wait: Option<Duration>,
+) -> Result<(Answer, Option<StepResult>)> {
+    let at_ms = now_unix_ms();
+    match &order {
+        Order::Fly(text) => {
+            rights_for(text)?;
+        }
+        Order::Step(step_input) => {
+            prepare_step_order(step_input, at_ms)?;
+        }
+        Order::Stop(_) => {}
     }
+    send_order_waiting(config, roster, name, Given { at_ms, order }, wait).await
+}
+
+/// Sends a single typed step (JSON object or `.gmind` line) to a shared ship without requiring a mission file.
+/// Uses `Order::Fly` when the synthesized mission passes full strict lint (compatible with older daemons) and
+/// `Order::Step` when live numeric object/module IDs are used.
+pub async fn order_step(
+    config: &Path,
+    roster: &Path,
+    name: &str,
+    step_input: &str,
+    wait: Option<Duration>,
+) -> Result<(Answer, Option<StepResult>)> {
+    let at_ms = now_unix_ms();
+    let (mission_json, _rights, passes_strict) = prepare_step_order(step_input, at_ms)?;
+    let order = if passes_strict {
+        Order::Fly(mission_json)
+    } else {
+        Order::Step(step_input.to_owned())
+    };
+    send_order_waiting(config, roster, name, Given { at_ms, order }, wait).await
+}
+
+async fn send_order_waiting(
+    config: &Path,
+    roster: &Path,
+    name: &str,
+    given: Given,
+    wait: Option<Duration>,
+) -> Result<(Answer, Option<StepResult>)> {
     let (cfg, roster) = (CommsConfig::load(config)?, load_roster(roster)?);
     let (keys, owner) = (load_nostr_keys(&cfg.key_path)?, peer_called(&roster, name)?);
     let theirs = parse_nostr_pubkey(&owner.npub)?;
@@ -107,15 +181,20 @@ pub async fn order_ship(config: &Path, roster: &Path, name: &str, order: Order) 
     let mut heard = ears.notifications();
     ears.subscribe(sealed_for(keys.public_key(), &[NOW])).await.context("listening for reports of the ship")?;
     let post = Post::open(&cfg, vec![theirs]).await?;
-    let given = Given { at_ms: now_unix_ms(), order };
     let sent = post.send(&owner.alias, &theirs, ORDER, &serde_json::to_string(&given)?).await;
     post.close().await;
+
+    let mut last_records: Option<String> = None;
     let answered = async {
         while let Some(notification) = heard.next().await {
             let ClientNotification::Event { event, .. } = notification else { continue };
-            let answer = answer_in(open(&keys, &roster, &event), owner, given.at_ms);
-            if answer.is_some() {
-                return answer;
+            let Some((from, records)) = open(&keys, &roster, &event) else { continue };
+            if from.npub != owner.npub {
+                continue;
+            }
+            if let Some(answer) = answer_in_records(&records, given.at_ms) {
+                last_records = Some(records);
+                return Some(answer);
             }
         }
         None
@@ -124,24 +203,92 @@ pub async fn order_ship(config: &Path, roster: &Path, name: &str, order: Order) 
         Ok(()) => Ok(tokio::time::timeout(ANSWERED_WITHIN, answered).await.ok().flatten()),
         Err(why) => Err(why),
     };
+    let answer = match answer {
+        Ok(Some(ans)) => ans,
+        Ok(None) => {
+            ears.shutdown().await;
+            bail!(
+                "the relays of {} have the order, but no answer came within {} s: `gmind daemon run --log FILE` may be off \
+                 there, or you may not fly the ship. The order lapses {} min after it was given",
+                owner.alias,
+                ANSWERED_WITHIN.as_secs(),
+                ORDER_HOLDS_S / 60
+            );
+        }
+        Err(why) => {
+            ears.shutdown().await;
+            return Err(why);
+        }
+    };
+
+    let outcome = if let (Some(wait_for), None, Some(goal_id)) = (wait, &answer.refused, &answer.flies) {
+        if let Some(found) = last_records.as_deref().and_then(|rec| outcome_in_records(rec, goal_id, given.at_ms)) {
+            Some(found)
+        } else {
+            let waited = async {
+                while let Some(notification) = heard.next().await {
+                    let ClientNotification::Event { event, .. } = notification else { continue };
+                    let Some((from, records)) = open(&keys, &roster, &event) else { continue };
+                    if from.npub != owner.npub {
+                        continue;
+                    }
+                    if let Some(found) = outcome_in_records(&records, goal_id, given.at_ms) {
+                        return Some(found);
+                    }
+                }
+                None
+            };
+            let found = tokio::time::timeout(wait_for, waited).await.ok().flatten();
+            if found.is_none() {
+                ears.shutdown().await;
+                bail!(
+                    "{}'s ship accepted \"{goal_id}\", but did not report completion within {} s",
+                    owner.alias,
+                    wait_for.as_secs()
+                );
+            }
+            found
+        }
+    } else {
+        None
+    };
+
     ears.shutdown().await;
-    answer?.with_context(|| {
-        format!(
-            "the relays of {} have the order, but no answer came within {} s: `gmind daemon run --log FILE` may be off \
-             there, or you may not fly the ship. The order lapses {} min after it was given",
-            owner.alias,
-            ANSWERED_WITHIN.as_secs(),
-            ORDER_HOLDS_S / 60
-        )
-    })
+    Ok((answer, outcome))
 }
 
-/// What this owner answers to the order from this time, if it is in the report that came.
-fn answer_in(report: Option<(&PeerEntry, String)>, owner: &PeerEntry, at_ms: u64) -> Option<Answer> {
-    let (_, records) = report.filter(|(from, _)| from.npub == owner.npub)?;
+/// What this owner answers to the order from this time, if it is in these report records.
+fn answer_in_records(records: &str, at_ms: u64) -> Option<Answer> {
     records.lines().find_map(|line| {
         let mut record: Value = serde_json::from_str(line).ok().filter(|record: &Value| record["name"] == ANSWER)?;
         serde_json::from_value(record["payload"].take()).ok().filter(|answer: &Answer| answer.at_ms == at_ms)
+    })
+}
+
+/// Terminal `mission_done` or `goal_failed` outcome for `goal_id` in these report records.
+fn outcome_in_records(records: &str, goal_id: &str, at_ms: u64) -> Option<StepResult> {
+    let min_ts = at_ms.saturating_sub(5_000);
+    records.lines().rev().find_map(|line| {
+        let record: Value = serde_json::from_str(line).ok()?;
+        let name = record["name"].as_str()?;
+        if name != "mission_done" && name != "goal_failed" {
+            return None;
+        }
+        if record["ts_ms"].as_u64().is_some_and(|ts| ts < min_ts) {
+            return None;
+        }
+        let payload = record.get("payload")?.clone();
+        if payload["goal_id"].as_str() != Some(goal_id) {
+            return None;
+        }
+        let completed = name == "mission_done";
+        let error = (!completed).then(|| {
+            payload["error"]
+                .as_str()
+                .unwrap_or("goal failed")
+                .to_owned()
+        });
+        Some(StepResult { goal_id: goal_id.to_owned(), completed, error, payload })
     })
 }
 
@@ -410,15 +557,22 @@ impl Cockpit {
 
     /// Returns the id of the mission that is on the stack for it, and the ids that are off the stack.
     fn carry_out(&self, pilot: &Viewer, npub: &str, given: Given) -> Result<(Option<String>, Vec<String>)> {
-        let text = match given.order {
-            Order::Fly(text) => text,
+        let (text, needed) = match given.order {
+            Order::Fly(text) => {
+                let needed = rights_for(&text)?;
+                (text, needed)
+            }
+            Order::Step(step_input) => {
+                let (mission_json, needed, _strict) = prepare_step_order(&step_input, given.at_ms)?;
+                (mission_json, needed)
+            }
             Order::Stop(id) => {
                 let gone = take_off_stack(&self.stack, |entry| id.as_ref().is_none_or(|id| *id == entry.id))?;
                 ensure!(id.is_none() || !gone.is_empty(), "no mission on the stack has this id");
                 return Ok((None, gone));
             }
         };
-        let lacks: Vec<&str> = rights_for(&text)?.iter().filter(|r| !pilot.has(**r)).map(|r| r.as_str()).collect();
+        let lacks: Vec<&str> = needed.iter().filter(|r| !pilot.has(**r)).map(|r| r.as_str()).collect();
         ensure!(lacks.is_empty(), "it needs what the owner has not granted: {}", lacks.join(", "));
 
         let kind = if text.trim_start().starts_with('{') { "json" } else { "gmind" };
@@ -453,6 +607,7 @@ fn co_pilot_of(path: &str) -> Option<&str> {
 /// Whether an order from this time is newer than all that this co-pilot has given before, which is noted in the file at
 /// `path`. One that lapsed on its way, or that comes from a clock far ahead of ours, is an error.
 fn is_new(path: &Path, npub: &str, at_ms: u64) -> Result<bool> {
+    let _locked = lock_sibling_file(path).with_context(|| format!("locking {}", path.display()))?;
     let known = if path.exists() { std::fs::read_to_string(path)? } else { "{}".into() };
     let mut last: BTreeMap<String, u64> =
         serde_json::from_str(&known).with_context(|| format!("reading {}", path.display()))?;
@@ -462,10 +617,8 @@ fn is_new(path: &Path, npub: &str, at_ms: u64) -> Result<bool> {
     let (now_ms, holds_ms) = (now_unix_ms(), ORDER_HOLDS_S * 1_000);
     ensure!(at_ms <= now_ms + holds_ms, "it was given {} min ahead of this clock", (at_ms - now_ms) / 60_000);
     last.insert(npub.to_owned(), at_ms);
-    let part = path.with_extension("json.tmp");
-    std::fs::write(&part, serde_json::to_vec(&last)?)
-        .and_then(|()| std::fs::rename(&part, path))
-        .with_context(|| format!("writing {}", path.display()))?;
+    let bytes = serde_json::to_vec(&last)?;
+    atomic_write_file(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     ensure!(at_ms + holds_ms >= now_ms, "it was given {} min ago", (now_ms - at_ms) / 60_000);
     Ok(true)
 }
@@ -937,7 +1090,9 @@ mod tests {
             [(&crew.alice, 5, Some("this")), (&crew.alice, 4, Some("before")), (&crew.alice, 6, None), (&eve, 5, None)]
         {
             let event = seal(&from.keys(), &crew.bob.keys().public_key(), NOW, &report).unwrap();
-            let answer = answer_in(open(&crew.bob.keys(), &roster, &event), owner, at_ms);
+            let answer = open(&crew.bob.keys(), &roster, &event)
+                .filter(|(sender, _)| sender.npub == owner.npub)
+                .and_then(|(_, records)| answer_in_records(&records, at_ms));
             assert_eq!(answer.and_then(|answer| answer.flies).as_deref(), answered);
         }
     }
@@ -1082,5 +1237,83 @@ mod tests {
 
         takes.abort();
         sink.flush();
+    }
+
+    #[test]
+    fn single_step_order_enforces_rights_allows_live_ids_and_rejects_raw_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let stack = dir.path().join("stack.toml");
+        let status = dir.path().join("status.json");
+        let missions = dir.path().join("missions");
+        let cockpit = Cockpit {
+            config: dir.path().join("comms.toml"),
+            roster: dir.path().join("roster.toml"),
+            stack: stack.clone(),
+            status,
+            missions,
+            shields_out: None,
+            is_seen: true,
+        };
+        let key = Keys::generate().public_key();
+        let npub = pubkey_to_npub(&key).unwrap();
+        let pilot = |rights: Vec<Right>| Viewer {
+            alias: "pilot".into(),
+            key,
+            until_s: u64::MAX,
+            fly: Some(rights),
+        };
+
+        // 1. Live numeric module_id on set_module_online is accepted via Order::Step with no extra rights.
+        let step_id = r#"{"do": "set_module_online", "module": 700001, "online": false}"#;
+        let (_, _, strict) = prepare_step_order(step_id, 100).unwrap();
+        assert!(!strict, "numeric module_id should route via Order::Step");
+        let (flies, _) = cockpit
+            .carry_out(&pilot(vec![]), &npub, Given { at_ms: 100, order: Order::Step(step_id.into()) })
+            .unwrap();
+        assert_eq!(flies.as_deref(), Some("step-set_module_online-100"));
+
+        // 2. can_put requires Right::Jettison: refused without it, accepted with it (and passes strict lint).
+        let can_put = r#"{"do": "can_put", "items": {"Water": 500}}"#;
+        let (_, _, strict) = prepare_step_order(can_put, 200).unwrap();
+        assert!(strict, "portable can_put should route via Order::Fly for backwards compatibility");
+        let denied = cockpit
+            .carry_out(&pilot(vec![]), &npub, Given { at_ms: 200, order: Order::Step(can_put.into()) })
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("jettison"), "{denied}");
+        let (flies, _) = cockpit
+            .carry_out(&pilot(vec![Right::Jettison]), &npub, Given { at_ms: 201, order: Order::Step(can_put.into()) })
+            .unwrap();
+        assert_eq!(flies.as_deref(), Some("step-can_put-201"));
+
+        // 3. board_ship requires Right::OtherShips even with a live ball_id.
+        let board = r#"{"do": "board_ship", "target": "9000000000000000001"}"#;
+        let denied = cockpit
+            .carry_out(&pilot(vec![]), &npub, Given { at_ms: 300, order: Order::Step(board.into()) })
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("other-ships"), "{denied}");
+        assert!(cockpit
+            .carry_out(&pilot(vec![Right::OtherShips]), &npub, Given { at_ms: 301, order: Order::Step(board.into()) })
+            .is_ok());
+
+        // 4. Raw call steps and multi-step payloads are still strictly refused.
+        let raw = r#"{"do": "call", "command": "jettison", "arguments": {}}"#;
+        assert!(prepare_step_order(raw, 400).is_err());
+        let two = r#"[{"do": "undock"}, {"do": "refuel"}]"#;
+        assert!(prepare_step_order(two, 401).is_err());
+    }
+
+    #[test]
+    fn outcome_in_records_matches_goal_id_and_ignores_stale_records() {
+        let stale = json!({"kind": "decision", "name": "mission_done", "ts_ms": 1_000, "seq": 1, "payload": {"goal_id": "g1"}});
+        let done = json!({"kind": "decision", "name": "mission_done", "ts_ms": 20_500, "seq": 2, "payload": {"goal_id": "g1", "steps": 1}});
+        let failed = json!({"kind": "decision", "name": "goal_failed", "ts_ms": 21_000, "seq": 3, "payload": {"goal_id": "g2", "error": "no can in reach"}});
+        let records = format!("{stale}\n{done}\n{failed}");
+        assert!(outcome_in_records(&stale.to_string(), "g1", 20_000).is_none());
+        let r1 = outcome_in_records(&records, "g1", 20_000).unwrap();
+        assert!(r1.completed && r1.error.is_none());
+        let r2 = outcome_in_records(&records, "g2", 20_000).unwrap();
+        assert!(!r2.completed && r2.error.as_deref() == Some("no can in reach"));
     }
 }

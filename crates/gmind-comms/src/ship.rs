@@ -564,7 +564,7 @@ pub async fn show_ship(
     let mut last_sent: Option<Instant> = None;
     let mut last_players: BTreeSet<String> = BTreeSet::new();
     let mut current_players: BTreeSet<String> = BTreeSet::new();
-    let mut has_urgent_record = false;
+    let mut has_urgent_news = false;
     loop {
         ticks.tick().await;
         for line in lines.by_ref() {
@@ -572,21 +572,24 @@ pub async fn show_ship(
                 current_players = ids;
             }
             if let Some(record) = Record::of(&line) {
-                if matches!(record.name.as_str(), "target_opportunity" | "target_switch") {
-                    has_urgent_record = true;
+                if matches!(
+                    record.name.as_str(),
+                    "copilot_order" | "mission_done" | "goal_failed" | "target_opportunity" | "target_switch"
+                ) {
+                    has_urgent_news = true;
                 }
                 ship.take(record);
             }
         }
         let has_new_player = current_players.iter().any(|id| !last_players.contains(id));
         let due_regular = last_sent.is_none_or(|at| at.elapsed() >= every);
-        let due_alert = (has_new_player || has_urgent_record) && last_sent.is_none_or(|at| at.elapsed() >= alert_pace);
+        let due_alert = (has_new_player || has_urgent_news) && last_sent.is_none_or(|at| at.elapsed() >= alert_pace);
         if !due_regular && !due_alert {
             continue;
         }
         last_sent = Some(Instant::now());
         last_players = current_players.clone();
-        has_urgent_record = false;
+        has_urgent_news = false;
         let known = || {
             let cfg = CommsConfig::load(&config)?;
             Ok((viewers(&cfg, &load_roster(&roster)?), cfg))
