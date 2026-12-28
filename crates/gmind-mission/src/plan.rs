@@ -281,7 +281,7 @@ pub(crate) async fn check_pre_apply_safety(
                 }
                 covered = dest_shaded;
             }
-            Step::Harvest { .. } => {
+            Step::Acquire { .. } | Step::Harvest { .. } => {
                 touches_cargo = true;
                 if !covered {
                     estimated_salves = estimated_salves.saturating_add(1);
@@ -556,6 +556,14 @@ async fn resolve_step(
                 let to_gate = json!({"target_id": target_id});
                 detail["cast"] = plan_cast(client, snap, overlay, to_gate, None, &gate.label).await?;
             }
+            (step.clone(), None, detail)
+        }
+        Step::Acquire { item, count, fit, .. } => {
+            let detail = json!({
+                "item": item,
+                "count": count.unwrap_or(1),
+                "fit": fit.unwrap_or(false),
+            });
             (step.clone(), None, detail)
         }
         Step::Harvest {

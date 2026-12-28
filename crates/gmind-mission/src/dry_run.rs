@@ -54,6 +54,7 @@ fn has_target_nearby(step: &Step) -> bool {
         step,
         Step::Travel { target: Some(_), .. }
             | Step::Shade { .. }
+            | Step::Acquire { .. }
             | Step::Harvest { .. }
             | Step::TakeNearby { .. }
             | Step::LootNearby { .. }
@@ -288,6 +289,14 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             let dest = json!({"gate_to": gate_to, "ball_id": gate.ball_id, "distance_m": gate.distance_m});
             json!({"action": "jump", "destination": dest, "casts": u8::from(gate.takes_cast()?)})
         }
+        Step::Acquire { item, count, fit, room, max_rounds } => json!({
+            "action": step.action(),
+            "item": item,
+            "count": count.unwrap_or(1),
+            "fit": fit.unwrap_or(false),
+            "room": room,
+            "max_rounds": max_rounds.unwrap_or(crate::exec::bootstrap::DEFAULT_ACQUIRE_MAX_ROUNDS),
+        }),
         Step::Harvest {
             kind,
             target,

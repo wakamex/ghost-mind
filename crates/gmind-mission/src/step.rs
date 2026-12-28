@@ -518,6 +518,23 @@ pub enum Step {
         #[serde(deserialize_with = "deserialize_ball_id")]
         ball_id: String,
     },
+    /// Dynamically acquire a named item from the hold and reachable rocks/crafts (starter-ship bootstrap).
+    Acquire {
+        /// Target item name to acquire (e.g. "Control Frame", "Displacement Shield").
+        item: String,
+        /// Target quantity (default 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+        /// Fit the final item after printing when true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit: Option<bool>,
+        /// Minimum free cargo room (m3) kept during harvesting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<f64>,
+        /// Maximum harvest/craft replanning rounds (default 12).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rounds: Option<u32>,
+    },
     Harvest {
         kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1000,6 +1017,7 @@ impl Step {
                 StepSpec { rights: JETTISON, ..base("can_put", OBS_CARGO, CargoTransfer) }
             }
             Step::CanTake { .. } => base("can_take", OBS_CARGO, CargoTransfer),
+            Step::Acquire { .. } => base("acquire", OBS_NAV_CARGO_IND_SHIP, HullMotion),
             Step::Harvest { .. } => base("harvest", OBS_NAV_CARGO_IND_SHIP, HullMotion),
             Step::Extract { .. } => {
                 StepSpec { goes_far: true, ..base("extract", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
@@ -1681,6 +1699,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Merge with the Keeper's Assemblies for a Thruster, a Leap and boosters, fit them, refuel, and fly out of the creche",
     },
     StepDoc {
+        kind: "acquire",
+        executable: true,
+        fields: "item, count?, fit?, room?, max_rounds?",
+        summary: "Dynamically mine, refine, print, and optionally fit a named item from the hold and reachable rocks.",
+    },
+    StepDoc {
         kind: "harvest",
         executable: true,
         fields: "kind, stock, yields, target?, max_cuts?, cut_s?, max_rock_s?, search_range_m?, require_clear_exit?",
@@ -1979,6 +2003,7 @@ mod tests {
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
                 {"do": "scan_around"},
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
+                {"do": "acquire", "item": "Control Frame"},
                 {"do": "harvest", "kind": "Grist", "stock": 1, "yields": {"Floe": 1}}, {"do": "leap_bursts"},
                 {"do": "kite_drill", "unarmed": true, "ship": "Bench"},
                 {"do": "duo_cast", "role": "carry", "partner": "Wing", "point": [1.0, 2.0, 3.0]},
@@ -2112,6 +2137,7 @@ mod tests {
             {"do": "loot_nearby"},
             {"do": "can_put", "items": {"Water": 50}},
             {"do": "can_take", "ball_id": "9001"},
+            {"do": "acquire", "item": "Control Frame"},
             {"do": "harvest", "kind": "Silicate", "stock": 100, "yields": {"Silicate Ore": 1}},
             {"do": "extract"},
             {"do": "wreck_round"},

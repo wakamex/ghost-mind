@@ -838,6 +838,19 @@ async fn execute_step_inner(
             ))
             .await?
         }
+        Step::Acquire { item, count, fit, room, max_rounds } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            Box::pin(crate::exec::bootstrap::execute_acquire(
+                client,
+                item,
+                count.unwrap_or(1),
+                fit.unwrap_or(false),
+                *room,
+                max_rounds.unwrap_or(crate::exec::bootstrap::DEFAULT_ACQUIRE_MAX_ROUNDS),
+                &mut ctx,
+            ))
+            .await?
+        }
         Step::Harvest {
             kind,
             target,

@@ -56,6 +56,7 @@ fn works_where_it_is(step: &Step) -> Option<&'static str> {
             | Step::TakeNearby { .. }
             | Step::CanPut { .. }
             | Step::CanTake { .. }
+            | Step::Acquire { .. }
             | Step::Harvest { .. }
             | Step::ScanAround { .. }
     );
@@ -588,6 +589,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     message: "backtrack names a log file of this machine; without log_path it goes by its own flight"
                         .into(),
                 });
+            }
+            Step::Acquire { item, .. } => {
+                if item.trim().is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "acquire_item".into(),
+                        message: "acquire requires a non-empty item name".into(),
+                    });
+                }
             }
             Step::Harvest {
                 target,

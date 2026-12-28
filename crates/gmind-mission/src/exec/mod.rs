@@ -6,6 +6,7 @@
 //! runs and prioritized `stack` schedules.
 
 pub mod beam;
+pub mod bootstrap;
 pub(crate) mod bursts;
 pub(crate) mod can;
 pub(crate) mod cast;

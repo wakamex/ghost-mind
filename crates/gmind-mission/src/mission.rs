@@ -2265,6 +2265,22 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
+        Step::Acquire { item, count, fit, room, max_rounds } => {
+            let mut s = format!("acquire \"{}\"", item);
+            if let Some(c) = count {
+                s.push_str(&format!(" count={c}"));
+            }
+            if *fit == Some(true) {
+                s.push_str(" fit");
+            }
+            if let Some(r) = room {
+                s.push_str(&format!(" room={r}"));
+            }
+            if let Some(m) = max_rounds {
+                s.push_str(&format!(" max_rounds={m}"));
+            }
+            Ok(s)
+        }
         Step::Harvest {
             kind,
             stock,
@@ -3102,6 +3118,12 @@ pub(crate) fn describe_step(step: &Step) -> String {
         Step::Jump {
             target: Some(t), ..
         } => format!("Approach and jump {}", t.describe()),
+        Step::Acquire { item, count, fit, .. } => format!(
+            "Dynamically mine, refine, and print {} x{}{}",
+            item,
+            count.unwrap_or(1),
+            if *fit == Some(true) { " (fit)" } else { "" }
+        ),
         Step::Harvest {
             kind,
             stock,

@@ -3,6 +3,7 @@
 
 pub mod atlas;
 pub mod cast;
+pub mod chemistry;
 pub mod circle;
 pub mod decision_replay;
 pub mod flight;

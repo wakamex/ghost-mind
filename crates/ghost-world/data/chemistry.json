@@ -1,0 +1,614 @@
+{
+  "build": "3876833",
+  "buildLabel": "Stillness build 3876833 (December 2026)",
+  "traits": {
+    "Hot Pressure Strength": [
+      "Carbon",
+      "Chromite-spinel",
+      "Silica",
+      "Silicon carbide"
+    ],
+    "Electric Heat": [
+      "Carbon",
+      "Platinoids",
+      "Silicon carbide"
+    ],
+    "Structural": [
+      "Copper",
+      "Platinoids",
+      "Nickel-iron",
+      "Tetrataenite"
+    ],
+    "Electrical Conduction": [
+      "Copper",
+      "Platinoids",
+      "Nickel-iron",
+      "Schreibersite",
+      "Tetrataenite"
+    ],
+    "Stress Containment": [
+      "Nickel-iron",
+      "Tetrataenite"
+    ],
+    "Heat Sinking": [
+      "Carbon",
+      "Copper",
+      "Nickel-iron",
+      "Silicon carbide",
+      "Tetrataenite"
+    ],
+    "Melt Cooling": [
+      "Carbon Dioxide",
+      "Light Volatiles",
+      "Water"
+    ],
+    "Glass Formation": [
+      "Feldspar",
+      "Silica"
+    ],
+    "Specific Strength": [
+      "Copper",
+      "Nickel-iron",
+      "Tetrataenite"
+    ],
+    "Heat and Wear Resistance": [
+      "Chromite-spinel",
+      "Olivine",
+      "Silica",
+      "Silicon carbide"
+    ],
+    "Magnetism": [
+      "Nickel-iron",
+      "Schreibersite",
+      "Tetrataenite",
+      "Magnetite"
+    ],
+    "Combustible": [
+      "Organics",
+      "Light Volatiles"
+    ],
+    "Resonance": [
+      "Chromite-spinel",
+      "Feldspar",
+      "Silica",
+      "Salts"
+    ],
+    "Capacitor Dielectric": [
+      "Chromite-spinel",
+      "Feldspar",
+      "Olivine",
+      "Silica",
+      "Pyroxene",
+      "Serpentine",
+      "Salts"
+    ],
+    "Photoconduction": [
+      "Organics",
+      "Chromite-spinel",
+      "Ilmenite",
+      "Silicon carbide"
+    ],
+    "Melt Resistance": [
+      "Carbon",
+      "Chromite-spinel",
+      "Olivine",
+      "Silica",
+      "Silicon carbide"
+    ]
+  },
+  "regoliths": [
+    {
+      "name": "Inkstone",
+      "r": 12,
+      "rocks": "Bone, Soot, Ember (dominant); Grist, Char, Murk",
+      "yields": [
+        [
+          "Olivine",
+          1346
+        ],
+        [
+          "Pyroxene",
+          437
+        ],
+        [
+          "Chromite-spinel",
+          365
+        ],
+        [
+          "Iron sulfide",
+          142
+        ],
+        [
+          "Serpentine",
+          134
+        ],
+        [
+          "Feldspar",
+          96
+        ],
+        [
+          "Carbon",
+          49
+        ]
+      ]
+    },
+    {
+      "name": "Bitumen",
+      "r": 13,
+      "rocks": "Pitch (dominant); Tinder (major); Grist, Murk",
+      "yields": [
+        [
+          "Organics",
+          498
+        ],
+        [
+          "Olivine",
+          156
+        ],
+        [
+          "Water",
+          96
+        ],
+        [
+          "Carbon",
+          54
+        ],
+        [
+          "Iron sulfide",
+          40
+        ],
+        [
+          "Carbon Dioxide",
+          21
+        ],
+        [
+          "Light Volatiles",
+          19
+        ]
+      ]
+    },
+    {
+      "name": "Greenstone",
+      "r": 14,
+      "rocks": "Mire, Scale (dominant); Char (major); Grist",
+      "yields": [
+        [
+          "Serpentine",
+          1193
+        ],
+        [
+          "Olivine",
+          297
+        ],
+        [
+          "Pyroxene",
+          177
+        ],
+        [
+          "Iron sulfide",
+          106
+        ],
+        [
+          "Salts",
+          84
+        ],
+        [
+          "Feldspar",
+          72
+        ],
+        [
+          "Magnetite",
+          72
+        ],
+        [
+          "Carbon",
+          51
+        ]
+      ]
+    },
+    {
+      "name": "Adamant",
+      "r": 15,
+      "rocks": "Minor vein in Flint, Grist, Mire, Char, Spall, Bone, Soot, Ember, Scale",
+      "yields": [
+        [
+          "Silicon carbide",
+          1078
+        ],
+        [
+          "Pyroxene",
+          695
+        ],
+        [
+          "Nickel-iron",
+          609
+        ],
+        [
+          "Carbon",
+          276
+        ],
+        [
+          "Iron sulfide",
+          239
+        ],
+        [
+          "Olivine",
+          76
+        ],
+        [
+          "Feldspar",
+          67
+        ]
+      ]
+    },
+    {
+      "name": "Fieldstone",
+      "r": 16,
+      "rocks": "Flint, Spall (dominant); Ember (moderate)",
+      "yields": [
+        [
+          "Olivine",
+          1523
+        ],
+        [
+          "Pyroxene",
+          1115
+        ],
+        [
+          "Nickel-iron",
+          357
+        ],
+        [
+          "Feldspar",
+          214
+        ],
+        [
+          "Iron sulfide",
+          196
+        ]
+      ]
+    },
+    {
+      "name": "Clinker",
+      "r": 17,
+      "rocks": "Ingot, Marrow (moderate); Flint, Spar",
+      "yields": [
+        [
+          "Nickel-iron",
+          1376
+        ],
+        [
+          "Pyroxene",
+          1104
+        ],
+        [
+          "Olivine",
+          858
+        ],
+        [
+          "Tetrataenite",
+          230
+        ],
+        [
+          "Feldspar",
+          223
+        ],
+        [
+          "Iron sulfide",
+          168
+        ],
+        [
+          "Silica",
+          112
+        ],
+        [
+          "Schreibersite",
+          84
+        ]
+      ]
+    },
+    {
+      "name": "Pyroxenite",
+      "r": 18,
+      "rocks": "Spar (dominant); Glaze, Rind (major)",
+      "yields": [
+        [
+          "Pyroxene",
+          2070
+        ],
+        [
+          "Nickel-iron",
+          467
+        ],
+        [
+          "Iron sulfide",
+          211
+        ],
+        [
+          "Feldspar",
+          161
+        ],
+        [
+          "Olivine",
+          153
+        ],
+        [
+          "Silica",
+          98
+        ]
+      ]
+    },
+    {
+      "name": "Brimstone",
+      "r": 19,
+      "rocks": "Murk (major); Spar, Ingot (moderate)",
+      "yields": [
+        [
+          "Iron sulfide",
+          1717
+        ],
+        [
+          "Pyroxene",
+          612
+        ],
+        [
+          "Nickel-iron",
+          510
+        ],
+        [
+          "Chromite-spinel",
+          292
+        ],
+        [
+          "Olivine",
+          261
+        ],
+        [
+          "Copper",
+          163
+        ]
+      ]
+    },
+    {
+      "name": "Basalt",
+      "r": 20,
+      "rocks": "Glaze (dominant); Rind (major); Ingot",
+      "yields": [
+        [
+          "Pyroxene",
+          1545
+        ],
+        [
+          "Feldspar",
+          1107
+        ],
+        [
+          "Silica",
+          152
+        ],
+        [
+          "Ilmenite",
+          60
+        ]
+      ]
+    },
+    {
+      "name": "Lampblack",
+      "r": 21,
+      "rocks": "Pitch (moderate); Grist, Mire, Char, Bone, Soot, Ember, Scale",
+      "yields": [
+        [
+          "Carbon",
+          863
+        ],
+        [
+          "Olivine",
+          388
+        ],
+        [
+          "Organics",
+          232
+        ],
+        [
+          "Iron sulfide",
+          185
+        ],
+        [
+          "Serpentine",
+          75
+        ]
+      ]
+    },
+    {
+      "name": "Bloom",
+      "r": 22,
+      "rocks": "Ingot (dominant)",
+      "yields": [
+        [
+          "Nickel-iron",
+          6664
+        ],
+        [
+          "Iron sulfide",
+          293
+        ],
+        [
+          "Schreibersite",
+          287
+        ],
+        [
+          "Tetrataenite",
+          177
+        ]
+      ]
+    },
+    {
+      "name": "Floe",
+      "r": 23,
+      "rocks": "Tinder (major); Pitch (moderate); Grist",
+      "yields": [
+        [
+          "Water",
+          375
+        ],
+        [
+          "Olivine",
+          154
+        ],
+        [
+          "Organics",
+          135
+        ],
+        [
+          "Light Volatiles",
+          78
+        ],
+        [
+          "Pyroxene",
+          49
+        ],
+        [
+          "Carbon Dioxide",
+          39
+        ],
+        [
+          "Iron sulfide",
+          17
+        ]
+      ]
+    },
+    {
+      "name": "Noble",
+      "r": 24,
+      "rocks": "Ingot (minor)",
+      "yields": [
+        [
+          "Nickel-iron",
+          5613
+        ],
+        [
+          "Platinoids",
+          1488
+        ],
+        [
+          "Iron sulfide",
+          1080
+        ]
+      ]
+    },
+    {
+      "name": "Ochre",
+      "r": 25,
+      "rocks": "Minor vein in Mire, Char, Scale, Glaze, Rind, Marrow",
+      "yields": [
+        [
+          "Magnetite",
+          1373
+        ],
+        [
+          "Serpentine",
+          973
+        ],
+        [
+          "Iron sulfide",
+          420
+        ],
+        [
+          "Chromite-spinel",
+          339
+        ],
+        [
+          "Olivine",
+          290
+        ],
+        [
+          "Ilmenite",
+          72
+        ]
+      ]
+    },
+    {
+      "name": "Peridotite",
+      "r": 26,
+      "rocks": "Marrow (dominant); Rind (major); Flint",
+      "yields": [
+        [
+          "Olivine",
+          2666
+        ],
+        [
+          "Pyroxene",
+          412
+        ],
+        [
+          "Chromite-spinel",
+          332
+        ],
+        [
+          "Feldspar",
+          93
+        ]
+      ]
+    },
+    {
+      "name": "Evaporite",
+      "r": 27,
+      "rocks": "Scale (moderate); Mire (minor)",
+      "yields": [
+        [
+          "Salts",
+          1524
+        ],
+        [
+          "Serpentine",
+          218
+        ],
+        [
+          "Water",
+          101
+        ]
+      ]
+    },
+    {
+      "name": "Hoarfrost",
+      "r": 28,
+      "rocks": "Tinder (major); Pitch (moderate); Grist",
+      "yields": [
+        [
+          "Light Volatiles",
+          344
+        ],
+        [
+          "Water",
+          190
+        ],
+        [
+          "Carbon Dioxide",
+          141
+        ],
+        [
+          "Olivine",
+          31
+        ]
+      ]
+    }
+  ],
+  "traitExclusions": {
+    "Melt Resistance": {
+      "Inkstone": [
+        "Olivine"
+      ]
+    },
+    "Capacitor Dielectric": {
+      "Inkstone": [
+        "Pyroxene",
+        "Serpentine"
+      ]
+    },
+    "Resonance": {
+      "Evaporite": [
+        "Salts"
+      ]
+    }
+  }
+}

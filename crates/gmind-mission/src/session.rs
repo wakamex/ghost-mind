@@ -660,6 +660,7 @@ fn step_needs_uncloaked(step: &Step) -> bool {
             | Step::CanPut { .. }
             | Step::CanTake { .. }
             | Step::WreckRound { .. }
+            | Step::Acquire { .. }
             | Step::Harvest { .. }
             | Step::KiteDrill { .. }
             | Step::SetModuleOnline { .. }
@@ -4481,6 +4482,7 @@ fn sync_recent_escape_points(state: &mut ArbiterState, memory: &crate::guard::Es
 fn goal_pending_harvest_info(goal: &GoalKind) -> Option<(String, f64)> {
     match goal {
         GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
+            Step::Acquire { .. } => None,
             Step::Harvest {
                 kind,
                 search_range_m,
