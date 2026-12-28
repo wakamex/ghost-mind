@@ -67,7 +67,10 @@ pub enum DetourReply {
     Clear,
     LeapVia { point: Vec3 },
     RockPath { waypoints: Vec<Vec3> },
-    Shut,
+    Shut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// Default maximum wall-clock duration allowed for one external `WaypointDetourHook` query so a
@@ -1158,9 +1161,13 @@ async fn travel_styled(
         } else if let Some(reply) = ask_hook(aim.unwrap_or(destination)).await {
             match reply {
                 DetourReply::Clear => {}
-                DetourReply::Shut => {
+                DetourReply::Shut { reason } => {
                     let _ = client.call("stop", json!({})).await;
-                    return Err(NoWay("detour hook reported destination corridor shut".into()).into());
+                    let why = match reason.as_deref().filter(|r| !r.is_empty()) {
+                        Some(r) => format!("detour hook reported destination corridor shut: {r}"),
+                        None => "detour hook reported destination corridor shut".into(),
+                    };
+                    return Err(NoWay(why).into());
                 }
                 DetourReply::LeapVia { point } => {
                     leg_target = point;

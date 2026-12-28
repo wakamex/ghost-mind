@@ -29,7 +29,7 @@ pub(crate) const MISSED_M: f64 = 75.0;
 const BACK_OFF_M: f64 = 250.0;
 const LOOK_M: f64 = 5_000.0;
 /// A hook takes seconds to plan through a large structure.
-const PLAN_TIME: Duration = Duration::from_secs(60);
+pub const PLAN_TIME: Duration = Duration::from_secs(60);
 const AT_REST_MPS: f64 = 2.0;
 /// An object of more parts than this can have an inside.
 const LARGE_PARTS: u64 = 20;
@@ -118,8 +118,12 @@ async fn fly_planned(
     for plans in 1..=ROUTE_TRIES {
         let waypoints = match plan(client, hook, point, ctx).await? {
             Ok(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => waypoints,
-            Ok(DetourReply::Shut) => {
-                return Ok(Flight::NoWay(format!("no way through the structure to {point:?}")));
+            Ok(DetourReply::Shut { reason }) => {
+                let why = match reason.as_deref().filter(|r| !r.is_empty()) {
+                    Some(r) => format!("no way through the structure to {point:?}: {r}"),
+                    None => format!("no way through the structure to {point:?}"),
+                };
+                return Ok(Flight::NoWay(why));
             }
             Ok(_) => return Ok(Flight::Unplanned),
             Err(why) => return Ok(Flight::NoWay(why)),
@@ -212,6 +216,45 @@ pub(crate) async fn surroundings(
     }
     let ship = client.call("get_ship_state", json!({})).await?;
     Ok((!samples.is_empty()).then_some((ship, Surroundings { objects, samples })))
+}
+
+/// Read-only surroundings collector for dry-run detour queries (`gmind detour`): reads
+/// `list_collision_objects`, samples each large non-decor structure with `get_collision_shapes`
+/// (`max_triangles`), and returns `(ship_state, Some(Surroundings))` (or `None` when nothing large
+/// stands nearby) without issuing `stop` or requiring a writer lease.
+pub async fn collect_surroundings_readonly(
+    client: &mut impl GhostClient,
+    max_triangles: u64,
+) -> Result<(Value, Option<Surroundings>)> {
+    let listed = read_geometry_readonly(client, "list_collision_objects", json!({})).await?;
+    let objects = listed["objects"].as_array().cloned().unwrap_or_default();
+    let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
+    let mut samples = Vec::new();
+    for large in objects.iter().filter(|o| parts(o) > LARGE_PARTS && o["type_name"] != "Dungeon Decor") {
+        let args = json!({"ball_id": large["ball_id"], "max_triangles": max_triangles});
+        samples.push(read_geometry_readonly(client, "get_collision_shapes", args).await?);
+    }
+    let ship = client.call("get_ship_state", json!({})).await?;
+    let around = (!samples.is_empty()).then_some(Surroundings { objects, samples });
+    Ok((ship, around))
+}
+
+async fn read_geometry_readonly(
+    client: &mut impl GhostClient,
+    command: &str,
+    args: Value,
+) -> Result<Value> {
+    let mut patience = Patience::new(30, Duration::from_millis(500));
+    loop {
+        let err = match client.call(command, args.clone()).await {
+            Ok(reply) => return Ok(reply),
+            Err(err) => err,
+        };
+        match rate_limit_wait(&err) {
+            Some(wait) if patience.wait(client, &[], wait).await => {}
+            _ => return Err(err),
+        }
+    }
 }
 
 /// Reads geometry, of which the game gives one piece every 2 s to all the programs on it together.
@@ -391,17 +434,33 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_route_fails_when_the_hook_finds_no_way() {
-        let (opts, _queries) = hook_that_says(vec![DetourReply::Shut]);
+        let (opts, _queries) = hook_that_says(vec![DetourReply::Shut {
+            reason: Some("exit shaft sealed".into()),
+        }]);
         let mut game = ship_in_the_hull();
         let mut ctx = ExecContext::new(0.0, &opts);
         let err = fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap_err();
         assert!(err.to_string().contains("no way through"), "{err:#}");
+        assert!(err.to_string().contains("exit shaft sealed"), "{err:#}");
         assert!(game.ship.flown_from.is_empty());
+
+        let bare: DetourReply = serde_json::from_str(r#"{"kind":"shut"}"#).unwrap();
+        assert_eq!(bare, DetourReply::Shut { reason: None });
+        let with_reason: DetourReply =
+            serde_json::from_str(r#"{"kind":"shut","reason":"A* budget exhausted"}"#).unwrap();
+        assert_eq!(
+            with_reason,
+            DetourReply::Shut { reason: Some("A* budget exhausted".into()) }
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_game_steers_the_rest_of_the_way_to_an_object_and_where_the_hook_finds_none() {
-        for (answer, legs) in [(way(&[HALL, DOOR, END]), 4), (DetourReply::Shut, 1), (DetourReply::Clear, 1)] {
+        for (answer, legs) in [
+            (way(&[HALL, DOOR, END]), 4),
+            (DetourReply::Shut { reason: None }, 1),
+            (DetourReply::Clear, 1),
+        ] {
             let (opts, queries) = hook_that_says(vec![answer.clone()]);
             let mut game = ship_in_the_hull();
             game.ship.others.push(("thing", END, 30.0));
@@ -412,7 +471,7 @@ mod tests {
             assert_eq!(game.ship.flown_from.len(), legs, "{answer:?}");
             assert!(norm(sub(queries()[0].to, END)) < 1.0);
         }
-        let (opts, _queries) = hook_that_says(vec![DetourReply::Shut]);
+        let (opts, _queries) = hook_that_says(vec![DetourReply::Shut { reason: None }]);
         let mut game = ship_in_the_hull();
         fly_by(&mut game, END, 50.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
         assert!(norm(sub(game.ship.position, END)) <= 60.0);

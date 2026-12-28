@@ -848,6 +848,16 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     assert!(run_text.contains("--on-client-exit"));
     assert!(run_text.contains("--client-exit-after-s"));
 
+    let detour_help = Command::new(gmind_bin())
+        .args(["detour", "--help"])
+        .output()
+        .unwrap();
+    assert!(detour_help.status.success());
+    let detour_text = String::from_utf8_lossy(&detour_help.stdout);
+    assert!(detour_text.contains("--to"));
+    assert!(detour_text.contains("--hook"));
+    assert!(detour_text.contains("--max-triangles"));
+
     // Private mission pack import (local directory) + list + short-name explain lookup.
     let pack_src = tmp.join("my-tribe");
     let missions_dir = tmp.join("missions-root");

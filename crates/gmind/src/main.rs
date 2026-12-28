@@ -194,13 +194,32 @@ enum Command {
     Call {
         /// Catalog command name, such as get_temperature or list_nearby.
         command: String,
-        /// Optional JSON object of arguments (defaults to {}).
+        /// Optional JSON object of arguments (defaults to {}; pass "-" to read JSON from stdin, e.g. on PowerShell).
         #[arg(default_value = "{}")]
         arguments: String,
         /// Claim the writer lease for this call and release it afterward, so that no other program acts meanwhile. While
         /// nobody holds it, a call that acts works without it too, and a flight ordered under it ends with it.
         #[arg(long)]
         claim: bool,
+    },
+
+    /// Read-only dry-run query against a local `--hook` detour planner using the live ship and nearby structures.
+    Detour {
+        /// Destination 3D point as "x,y,z" or JSON "[x,y,z]".
+        #[arg(long, value_name = "POINT", allow_hyphen_values = true)]
+        to: String,
+        /// Optional origin 3D point as "x,y,z" or JSON "[x,y,z]" (defaults to the live ship position).
+        #[arg(long, value_name = "POINT", allow_hyphen_values = true)]
+        from: Option<String>,
+        /// External detour hook command line (same contract as `daemon run --detour-hook`).
+        #[arg(long, value_name = "CMD")]
+        hook: String,
+        /// Maximum triangles requested per large structure in `get_collision_shapes` (default 100).
+        #[arg(long, default_value_t = 100)]
+        max_triangles: u64,
+        /// Timeout in milliseconds for the detour hook query (default 60000 ms for interior planning).
+        #[arg(long, default_value_t = 60_000)]
+        timeout_ms: u64,
     },
 
     /// Have a game that has stopped drawing its world draw it for a while, as for a picture, also while the daemon flies.
@@ -1910,6 +1929,25 @@ async fn rt_dispatch(
                 &command,
                 &arguments,
                 claim,
+            )
+            .await
+        }
+        Command::Detour {
+            to,
+            from,
+            hook,
+            max_triangles,
+            timeout_ms,
+        } => {
+            cmd_detour(
+                &program,
+                character.as_deref(),
+                pid,
+                &to,
+                from.as_deref(),
+                &hook,
+                max_triangles,
+                timeout_ms,
             )
             .await
         }

@@ -710,8 +710,20 @@ pub(crate) async fn cmd_call(
     arguments_raw: &str,
     claim: bool,
 ) -> Result<()> {
+    let stdin_buf;
+    let raw = if arguments_raw == "-" {
+        use std::io::Read as _;
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .context("reading command arguments JSON from stdin")?;
+        stdin_buf = s;
+        stdin_buf.as_str()
+    } else {
+        arguments_raw
+    };
     let arguments: Value =
-        serde_json::from_str(arguments_raw).context("parsing command arguments as JSON")?;
+        serde_json::from_str(raw).context("parsing command arguments as JSON")?;
     let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
     if claim {
         client.claim("gmind-cli", 60).await?;
@@ -727,4 +739,99 @@ pub(crate) async fn cmd_call(
     let result = outcome?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+pub(crate) fn parse_point_arg(raw: &str) -> Result<[f64; 3]> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let arr: Vec<f64> = serde_json::from_str(trimmed)
+            .with_context(|| format!("parsing 3D point JSON {trimmed:?}"))?;
+        if arr.len() != 3 || !arr.iter().all(|v| v.is_finite()) {
+            bail!("3D point must contain exactly 3 finite numbers: {trimmed:?}");
+        }
+        return Ok([arr[0], arr[1], arr[2]]);
+    }
+    let parts: Vec<&str> = if trimmed.contains(',') {
+        trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+    } else {
+        trimmed.split_whitespace().collect()
+    };
+    if parts.len() != 3 {
+        bail!("3D point must be \"x,y,z\" or \"[x,y,z]\", got {trimmed:?}");
+    }
+    let mut out = [0.0f64; 3];
+    for (i, part) in parts.iter().enumerate() {
+        let val: f64 = part
+            .parse()
+            .with_context(|| format!("parsing coordinate {i} ({part:?}) in {trimmed:?}"))?;
+        if !val.is_finite() {
+            bail!("coordinate {i} must be finite in {trimmed:?}");
+        }
+        out[i] = val;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cmd_detour(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    to_raw: &str,
+    from_raw: Option<&str>,
+    hook_spec: &str,
+    max_triangles: u64,
+    timeout_ms: u64,
+) -> Result<()> {
+    let to = parse_point_arg(to_raw)?;
+    let explicit_from = from_raw.map(parse_point_arg).transpose()?;
+    let hook = gmind_mission::WaypointDetourHook::parse_spec(hook_spec)?
+        .with_timeout(Duration::from_millis(timeout_ms));
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let (ship, surroundings) =
+        gmind_mission::collect_surroundings_readonly(&mut client, max_triangles).await?;
+    let from = match explicit_from {
+        Some(p) => p,
+        None => ghost_world::shapes::parse_vec3(&ship["position"])
+            .context("ship position unavailable from get_ship_state")?,
+    };
+    let solar_system_id = ship["solar_system_id"].as_u64().unwrap_or(0);
+    let ship_radius_m = ship["radius"].as_f64().unwrap_or(30.0);
+    let large_objects = surroundings.as_ref().map_or(0, |s| s.samples.len());
+    let query = gmind_mission::DetourQuery {
+        solar_system_id,
+        from,
+        to,
+        ship_radius_m,
+        surroundings,
+    };
+    let started = std::time::Instant::now();
+    let reply = hook.query(&query).await?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "reply": reply,
+            "elapsed_ms": elapsed_ms,
+            "solar_system_id": solar_system_id,
+            "from": from,
+            "to": to,
+            "ship_radius_m": ship_radius_m,
+            "large_objects": large_objects,
+        }))?
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod detour_arg_tests {
+    use super::parse_point_arg;
+
+    #[test]
+    fn parse_point_arg_accepts_csv_json_and_whitespace() {
+        assert_eq!(parse_point_arg("-1.5, 2.0, 3000").unwrap(), [-1.5, 2.0, 3000.0]);
+        assert_eq!(parse_point_arg("[-10, 20, -30.5]").unwrap(), [-10.0, 20.0, -30.5]);
+        assert_eq!(parse_point_arg("1 2 3").unwrap(), [1.0, 2.0, 3.0]);
+        assert!(parse_point_arg("1,2").is_err());
+    }
 }
