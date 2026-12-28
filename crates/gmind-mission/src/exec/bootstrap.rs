@@ -109,13 +109,16 @@ fn wreck_lookouts_for_materials(solar_system_id: u64, wanted: &[String]) -> Vec<
     scored.into_iter().map(|(_, lk)| lk).collect()
 }
 
-/// Executes `Step::Acquire`: dynamically mines, loots matching wreck fields, prints, and replans
-/// until `item` is acquired or reports once what cannot be obtained here.
+/// Executes `Step::Acquire`: dynamically mines, optionally loots matching wreck fields when
+/// `allow_loot` is true (guarded by `Right::Jettison`), prints, and replans until `item` is
+/// acquired or reports once what cannot be obtained here.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_acquire(
     client: &mut impl GhostClient,
     item: &str,
     count: u32,
     fit: bool,
+    allow_loot: bool,
     room: Option<f64>,
     max_rounds: u32,
     ctx: &mut ExecContext<'_>,
@@ -195,10 +198,10 @@ pub async fn execute_acquire(
             continue;
         }
 
-        // Route non-mineable materials (e.g. Brine, C-Salt) to matching wreck fields when present,
-        // or fall back to one plain wreck_round in the current system for newcomers without a table.
-        // Stop retrying if a wreck round brought none of the wanted materials so we never spin.
-        if !plan.unsolvable_materials.is_empty() && !wreck_yielded_nothing {
+        // Route non-mineable materials (e.g. Brine, C-Salt) to matching wreck fields when `allow_loot`
+        // is granted (`Right::Jettison`). Without that grant, never open a wreck: mine what is
+        // mineable first, then report once that looting was not allowed and what was missing.
+        if !plan.unsolvable_materials.is_empty() && allow_loot && !wreck_yielded_nothing {
             let sys = client
                 .call("get_ship_state", json!({}))
                 .await
@@ -262,12 +265,20 @@ pub async fn execute_acquire(
                 }
             }
         }
-        if !plan.unsolvable_materials.is_empty() && wreck_yielded_nothing && plan.recommended_rocks.is_empty() {
-            let reason = format!(
-                "cannot acquire \"{}\": {} not found in nearby wrecks and have no mineable rock source",
-                plan.goal,
-                plan.unsolvable_materials.join(", ")
-            );
+        if !plan.unsolvable_materials.is_empty() && (!allow_loot || wreck_yielded_nothing) && plan.recommended_rocks.is_empty() {
+            let reason = if !allow_loot {
+                format!(
+                    "cannot acquire \"{}\": looting was not allowed and {} cannot be mined from rock",
+                    plan.goal,
+                    plan.unsolvable_materials.join(", ")
+                )
+            } else {
+                format!(
+                    "cannot acquire \"{}\": {} not found in nearby wrecks and have no mineable rock source",
+                    plan.goal,
+                    plan.unsolvable_materials.join(", ")
+                )
+            };
             ctx.options.log_decision("acquire_blocked", json!({"item": &plan.goal, "reason": &reason}));
             ctx.options.say(&reason);
             bail!("{reason}");
@@ -326,4 +337,51 @@ pub async fn execute_acquire(
     }
 
     bail!("acquire \"{item}\" reached max rounds ({rounds}) before completing")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::RunOptions;
+    use gmind_client::MockClient;
+
+    #[tokio::test]
+    async fn acquire_without_loot_grant_never_opens_wrecks_and_reports_missing_material() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 88, "name": "Emergency Printer", "online": true}]}),
+        );
+        client.set_default(
+            "list_recipes",
+            json!({
+                "recipes": [{
+                    "recipe_id": 342,
+                    "output_name": "Displacement Shield",
+                    "output_qty": 1.0,
+                    "inputs_per_run": [
+                        {"type_name": "Brine", "per_run": 5.0}
+                    ]
+                }]
+            }),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        let err = execute_acquire(&mut client, "Displacement Shield", 1, false, false, None, 3, &mut ctx)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("looting was not allowed"), "{msg}");
+        assert!(msg.contains("Brine"), "{msg}");
+        assert!(
+            !client
+                .history()
+                .iter()
+                .any(|c| matches!(c.command.as_str(), "loot" | "open_container" | "take_item" | "jettison")),
+            "must never call any loot/jettison RPC without loot grant: {:?}",
+            client.history()
+        );
+    }
 }

@@ -528,6 +528,9 @@ pub enum Step {
         /// Fit the final item after printing when true.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fit: Option<bool>,
+        /// Allow looting wrecks for non-mineable materials (requires `Right::Jettison`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loot: Option<bool>,
         /// Minimum free cargo room (m3) kept during harvesting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room: Option<f64>,
@@ -1017,7 +1020,10 @@ impl Step {
                 StepSpec { rights: JETTISON, ..base("can_put", OBS_CARGO, CargoTransfer) }
             }
             Step::CanTake { .. } => base("can_take", OBS_CARGO, CargoTransfer),
-            Step::Acquire { .. } => base("acquire", OBS_NAV_CARGO_IND_SHIP, HullMotion),
+            Step::Acquire { loot, .. } => {
+                let rights = if *loot == Some(true) { JETTISON } else { NONE };
+                StepSpec { rights, ..base("acquire", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
+            }
             Step::Harvest { .. } => base("harvest", OBS_NAV_CARGO_IND_SHIP, HullMotion),
             Step::Extract { .. } => {
                 StepSpec { goes_far: true, ..base("extract", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
@@ -1035,8 +1041,8 @@ impl Step {
                     ..base("wreck_round", scopes, HullMotion)
                 }
             }
-            Step::KiteDrill { pilot, hunt_players, ship, unarmed, spar, loot_kills, .. } => {
-                let loot = *loot_kills == Some(true);
+            Step::KiteDrill { pilot, hunt_players, ship, unarmed, spar, loot_kills, between_wrecks, .. } => {
+                let loot = *loot_kills == Some(true) || *between_wrecks == Some(true);
                 let (action, scopes, rights) = if pilot.is_some() || *hunt_players == Some(true) {
                     let s = if loot { OBS_NAV_CARGO_SHIP_COMBAT } else { OBS_NAV_SHIP_COMBAT };
                     let r = if loot { JETTISON_FIRE_ATTACK } else { FIRE_ATTACK };
@@ -1701,7 +1707,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "acquire",
         executable: true,
-        fields: "item, count?, fit?, room?, max_rounds?",
+        fields: "item, count?, fit?, loot?, room?, max_rounds?",
         summary: "Dynamically mine, refine, print, and optionally fit a named item from the hold and reachable rocks.",
     },
     StepDoc {
@@ -2018,14 +2024,17 @@ mod tests {
                 {"do": "board_ship", "target": hull}, {"do": "set_assembly_power", "target": hull},
                 {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
             ])),
-            (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "can_put", "items": {"Water": 50}}, {"do": "wreck_round"}])),
+            (&[Right::Jettison], json!([{"do": "loot_nearby"}, {"do": "can_put", "items": {"Water": 50}}, {"do": "wreck_round"}, {"do": "acquire", "item": "Displacement Shield", "loot": true}])),
             (&[Right::Fire], json!([{"do": "kite_drill"}])),
             (&[Right::Jettison, Right::Fire], json!([{"do": "kite_drill", "loot_kills": true}])),
             (&[Right::Fire, Right::AttackPlayer], json!([
                 {"do": "kite_drill", "pilot": 42001},
                 {"do": "kite_drill", "hunt_players": true},
             ])),
-            (&[Right::Jettison, Right::Fire, Right::AttackPlayer], json!([{"do": "kite_drill", "pilot": 42001, "loot_kills": true}])),
+            (&[Right::Jettison, Right::Fire, Right::AttackPlayer], json!([
+                {"do": "kite_drill", "pilot": 42001, "loot_kills": true},
+                {"do": "kite_drill", "hunt_players": true, "between_wrecks": true},
+            ])),
             (&[Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar}])),
             (&[Right::Jettison, Right::Fire, Right::Spar], json!([{"do": "kite_drill", "spar": spar, "loot_kills": true}])),
             (&[Right::Spar], json!([{"do": "weave", "spar": spar}])),

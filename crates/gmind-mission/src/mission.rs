@@ -2265,13 +2265,16 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
-        Step::Acquire { item, count, fit, room, max_rounds } => {
+        Step::Acquire { item, count, fit, loot, room, max_rounds } => {
             let mut s = format!("acquire \"{}\"", item);
             if let Some(c) = count {
                 s.push_str(&format!(" count={c}"));
             }
             if *fit == Some(true) {
                 s.push_str(" fit");
+            }
+            if *loot == Some(true) {
+                s.push_str(" loot");
             }
             if let Some(r) = room {
                 s.push_str(&format!(" room={r}"));
