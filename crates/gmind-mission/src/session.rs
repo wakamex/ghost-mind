@@ -2385,8 +2385,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let refines = is_refining(&self.state, &self.ship.machines);
         let is_wanted = wants_fuel || refines || self.state.goals.iter().any(wants_them);
         let last = self.ship.machines_tick;
-        let is_due = last == 0 || self.ticks.saturating_sub(last) >= 30;
-        if is_wanted && is_due && !self.is_order_out() {
+        let cadence = if is_wanted { 30 } else { 120 };
+        let is_due = last == 0 || self.ticks.saturating_sub(last) >= cadence;
+        let should_poll = is_wanted || self.daemon.is_some();
+        if should_poll && is_due && !self.is_order_out() {
             let machines = self.client.call("list_industry", json!({})).await;
             self.ship.machines_refused = machines.as_ref().err().map(|error| format!("{error:#}"));
             if let Ok(machines) = machines {

@@ -55,7 +55,7 @@ const MAX_REPORT_BYTES: u64 = 4 << 20;
 pub(crate) const REPORT: Kind = Kind::ApplicationSpecificData;
 
 /// Lists are long, so each is a report of its own and goes out only when it has changed.
-const LISTS: [&str; 3] = ["list_cargo", "list_modules", "list_sections"];
+const LISTS: [&str; 4] = ["list_cargo", "list_industry", "list_modules", "list_sections"];
 /// Everything else comes together in one report.
 pub(crate) const NOW: &str = "now";
 const START: &str = "start";
@@ -444,6 +444,28 @@ struct Record {
     line: String,
 }
 
+/// Strips volatile running-job countdown fields from `list_industry` before hashing for change
+/// detection so a running job does not re-send on every tick, only when a job starts, finishes,
+/// or changes state/recipe/runs.
+fn strip_industry_progress(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for key in ["seconds_left", "remaining_s", "progress", "elapsed_s"] {
+                map.remove(key);
+            }
+            for v in map.values_mut() {
+                strip_industry_progress(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                strip_industry_progress(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Record {
     /// `None` for one that stays with the owner.
     fn of(line: &str) -> Option<Self> {
@@ -459,7 +481,13 @@ impl Record {
         };
         let at = (record["ts_ms"].as_u64()?, record["seq"].as_u64()?);
         let mut content = DefaultHasher::new();
-        record["result"].to_string().hash(&mut content);
+        if topic == "list_industry" {
+            let mut normalized = record["result"].clone();
+            strip_industry_progress(&mut normalized);
+            normalized.to_string().hash(&mut content);
+        } else {
+            record["result"].to_string().hash(&mut content);
+        }
         Some(Self { topic, name: name.to_owned(), at, content: content.finish(), line: line.trim_end().to_owned() })
     }
 }
@@ -1489,5 +1517,25 @@ mod tests {
 
         daemon.shows.abort();
         watch.abort();
+    }
+
+    #[test]
+    fn list_industry_is_shared_and_ignores_volatile_progress_ticks() {
+        let mk = |seq: u64, state: &str, secs: u64| {
+            serde_json::json!({
+                "kind": "poll",
+                "name": "list_industry",
+                "ts_ms": 1_700_000_000_000u64 + seq * 1000,
+                "seq": seq,
+                "result": {"modules": [{"module_id": 7, "kind": "printer", "job": {"recipe_id": 77, "state": state, "seconds_left": secs}}]}
+            })
+            .to_string()
+        };
+        let r1 = Record::of(&mk(1, "running", 120)).expect("list_industry must be shared");
+        let r2 = Record::of(&mk(2, "running", 100)).expect("list_industry must be shared");
+        let r3 = Record::of(&mk(3, "ready", 0)).expect("list_industry must be shared");
+        assert_eq!(r1.topic, "list_industry");
+        assert_eq!(r1.content, r2.content, "volatile seconds_left must not trigger re-send");
+        assert_ne!(r1.content, r3.content, "state change running -> ready must trigger re-send");
     }
 }
