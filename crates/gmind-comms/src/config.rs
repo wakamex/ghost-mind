@@ -272,7 +272,11 @@ pub struct CommsConfig {
     pub chain_node: Option<String>,
 }
 
-/// Somebody who may see the ship, as long as they are also on the roster.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Somebody who may see the ship, as long as they remain known (on the roster, in the tribe, or explicitly shared by key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Share {
@@ -283,6 +287,9 @@ pub struct Share {
     /// Whether they may fly it as well, and what their missions may do besides that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fly: Option<Vec<Right>>,
+    /// True when the owner shared directly by raw npub/hex pubkey outside `roster.toml` and `members.json`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct: bool,
 }
 
 fn default_send_rate_limit() -> u32 {

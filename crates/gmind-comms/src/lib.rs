@@ -1496,8 +1496,11 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
     let mut wake_rl = PerKeyRateLimiter::default();
     let started_s = now_unix_secs();
     let mut ships = ship::ShipLogs::beside(&initial_cfg.inbox_path);
-    // Read anew each time, so that a peer who is revoked is out without a restart.
-    let on_the_roster = || load_roster(&opts.roster_path).unwrap_or_default();
+    // Read anew each time, so that a peer who is revoked or leaves the tribe is out without a restart.
+    let on_the_roster = || {
+        let live_cfg = CommsConfig::load(&opts.config_path).unwrap_or_else(|_| initial_cfg.clone());
+        ship::effective_ship_roster(&live_cfg, &opts.roster_path).unwrap_or_default()
+    };
     let (notes, incoming) = mpsc::unbounded_channel();
     let somebody_new = Notify::new();
     // It runs beside the messages, which do not wait for the chain.

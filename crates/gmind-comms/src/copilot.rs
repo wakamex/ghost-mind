@@ -7,9 +7,10 @@
 
 use crate::config::{CommsConfig, now_unix_ms};
 use crate::ship::{
-    NOW, ORDER, ORDER_HOLDS_S, Post, SHIELDS, SHIELDS_HOLDS_S, Viewer, open, peer_called, sealed_for, ship_viewers,
+    NOW, ORDER, ORDER_HOLDS_S, Post, SHIELDS, SHIELDS_HOLDS_S, Viewer, effective_ship_roster, open, resolve_ship_peer,
+    sealed_for, ship_viewers,
 };
-use crate::{connect_client, load_nostr_keys, load_roster, parse_nostr_pubkey, pubkey_to_npub};
+use crate::{connect_client, load_nostr_keys, parse_nostr_pubkey, pubkey_to_npub};
 use anyhow::{Context, Result, bail, ensure};
 use gmind_mission::ghost_world::{atomic_write_file, lock_sibling_file};
 use gmind_mission::{
@@ -173,23 +174,37 @@ async fn send_order_waiting(
     given: Given,
     wait: Option<Duration>,
 ) -> Result<(Answer, Option<StepResult>)> {
-    let (cfg, roster) = (CommsConfig::load(config)?, load_roster(roster)?);
-    let (keys, owner) = (load_nostr_keys(&cfg.key_path)?, peer_called(&roster, name)?);
-    let theirs = parse_nostr_pubkey(&owner.npub)?;
+    let cfg = CommsConfig::load(config)?;
+    let keys = load_nostr_keys(&cfg.key_path)?;
+    let (owner_alias, theirs, _) = resolve_ship_peer(&cfg, roster, name)?;
+    let owner_npub = pubkey_to_npub(&theirs)?;
+    let mut eff_roster = effective_ship_roster(&cfg, roster)?;
+    if eff_roster
+        .active_peers()
+        .all(|peer| parse_nostr_pubkey(&peer.npub).ok() != Some(theirs))
+    {
+        eff_roster.peers.push(gmind_mission::PeerEntry {
+            alias: owner_alias.clone(),
+            npub: owner_npub.clone(),
+            kind: gmind_mission::PeerKind::Agent,
+            revoked: false,
+            outside_room: true,
+        });
+    }
 
     let ears = connect_client(&keys, &cfg.relays).await?;
     let mut heard = ears.notifications();
     ears.subscribe(sealed_for(keys.public_key(), &[NOW])).await.context("listening for reports of the ship")?;
     let post = Post::open(&cfg, vec![theirs]).await?;
-    let sent = post.send(&owner.alias, &theirs, ORDER, &serde_json::to_string(&given)?).await;
+    let sent = post.send(&owner_alias, &theirs, ORDER, &serde_json::to_string(&given)?).await;
     post.close().await;
 
     let mut last_records: Option<String> = None;
     let answered = async {
         while let Some(notification) = heard.next().await {
             let ClientNotification::Event { event, .. } = notification else { continue };
-            let Some((from, records)) = open(&keys, &roster, &event) else { continue };
-            if from.npub != owner.npub {
+            let Some((from, records)) = open(&keys, &eff_roster, &event) else { continue };
+            if parse_nostr_pubkey(&from.npub).ok() != Some(theirs) {
                 continue;
             }
             if let Some(answer) = answer_in_records(&records, given.at_ms) {
@@ -210,7 +225,7 @@ async fn send_order_waiting(
             bail!(
                 "the relays of {} have the order, but no answer came within {} s: `gmind daemon run --log FILE` may be off \
                  there, or you may not fly the ship. The order lapses {} min after it was given",
-                owner.alias,
+                owner_alias,
                 ANSWERED_WITHIN.as_secs(),
                 ORDER_HOLDS_S / 60
             );
@@ -228,8 +243,8 @@ async fn send_order_waiting(
             let waited = async {
                 while let Some(notification) = heard.next().await {
                     let ClientNotification::Event { event, .. } = notification else { continue };
-                    let Some((from, records)) = open(&keys, &roster, &event) else { continue };
-                    if from.npub != owner.npub {
+                    let Some((from, records)) = open(&keys, &eff_roster, &event) else { continue };
+                    if parse_nostr_pubkey(&from.npub).ok() != Some(theirs) {
                         continue;
                     }
                     if let Some(found) = outcome_in_records(&records, goal_id, given.at_ms) {
@@ -243,7 +258,7 @@ async fn send_order_waiting(
                 ears.shutdown().await;
                 bail!(
                     "{}'s ship accepted \"{goal_id}\", but did not report completion within {} s",
-                    owner.alias,
+                    owner_alias,
                     wait_for.as_secs()
                 );
             }
@@ -473,7 +488,10 @@ impl Cockpit {
         let Some(out) = &self.shields_out else {
             return false;
         };
-        let Ok(roster) = load_roster(&self.roster) else {
+        let Ok(cfg) = CommsConfig::load(&self.config) else {
+            return false;
+        };
+        let Ok(roster) = effective_ship_roster(&cfg, &self.roster) else {
             return false;
         };
         let Some((from, text)) = open(keys, &roster, event) else {
@@ -536,7 +554,8 @@ impl Cockpit {
     /// Does what an order says. `None` for anything else: what somebody sent who may not fly, and an order that is not
     /// newer than the last one of the same co-pilot, such as one that a relay hands over again.
     fn take(&self, cfg: &CommsConfig, keys: &Keys, event: &Event) -> Option<Answer> {
-        let roster = load_roster(&self.roster).ok()?;
+        let live_cfg = CommsConfig::load(&self.config).unwrap_or_else(|_| cfg.clone());
+        let roster = effective_ship_roster(&live_cfg, &self.roster).ok()?;
         let (from, text) = open(keys, &roster, event)?;
         let given: Given = serde_json::from_str(&text).ok()?;
         let key = parse_nostr_pubkey(&from.npub).ok()?;
@@ -664,11 +683,11 @@ impl ShieldSender {
             if let Some(old) = self.post.take() {
                 old.close().await;
             }
-            let (cfg, roster) = (CommsConfig::load(&self.config)?, load_roster(&self.roster)?);
+            let cfg = CommsConfig::load(&self.config)?;
             let mut peers = Vec::with_capacity(self.targets.len());
             for name in &self.targets {
-                let peer = peer_called(&roster, name)?;
-                peers.push((peer.alias.clone(), parse_nostr_pubkey(&peer.npub)?));
+                let (alias, pk, _) = resolve_ship_peer(&cfg, &self.roster, name)?;
+                peers.push((alias, pk));
             }
             let keys: Vec<PublicKey> = peers.iter().map(|(_, k)| *k).collect();
             self.post = Some(Post::open(&cfg, keys).await?);
@@ -1079,8 +1098,8 @@ mod tests {
         let crew = Crew::new().await;
         let eve = Member::new(crew.dir.path(), "eve", &["ws://127.0.0.1:1"]).await;
         crew.bob.knows(&[("Alice", &crew.alice), ("eve", &eve)]);
-        let roster = load_roster(&crew.bob.roster).unwrap();
-        let owner = peer_called(&roster, "alice").unwrap();
+        let roster = crate::load_roster(&crew.bob.roster).unwrap();
+        let owner = roster.find_active_peer_by_alias("alice").unwrap();
         let record = |name: &str, id: &str, at_ms: u64| {
             let answer = Answer { from: "bob".into(), at_ms, flies: Some(id.into()), ..Answer::default() };
             json!({"v": 1, "kind": "decision", "name": name, "payload": answer}).to_string()
@@ -1315,5 +1334,81 @@ mod tests {
         assert!(r1.completed && r1.error.is_none());
         let r2 = outcome_in_records(&records, "g2", 20_000).unwrap();
         assert!(!r2.completed && r2.error.as_deref() == Some("no can in reach"));
+    }
+
+    #[tokio::test]
+    async fn zero_roster_share_and_copilot_work_for_chain_joined_members_and_direct_keys() {
+        use crate::tribe::tests::{Tribe, agent, joins, proof, takes_in};
+
+        // 1. Chain-joined members (empty roster.toml) can share by name, "(tribe)", npub, or 64-char hex,
+        //    accept orders in Cockpit, and unshare cleanly.
+        let tribe = Tribe::of(&["Alice", "Bob"], &["ws://127.0.0.1:1"]).await;
+        let [alice, bob] = &tribe.people[..] else { unreachable!() };
+        joins(alice, 1, &[]).await;
+        let bobs = proof(2, 50, vec![agent(bob)]);
+        assert_eq!(takes_in(alice, &[&bobs]).await, 1);
+
+        let folder = tribe.dir.path().join("cockpit");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cockpit = Cockpit {
+            config: alice.config.clone(),
+            roster: alice.roster.clone(),
+            stack: folder.join("stack.toml"),
+            status: folder.join("status.json"),
+            missions: folder.join("missions"),
+            shields_out: None,
+            is_seen: true,
+        };
+        let bob_hex = bob.keys().public_key().to_hex();
+        for selector in ["bob", "Bob (tribe)", &bob.npub, &bob_hex] {
+            share_ship(&alice.config, &alice.roster, selector, 1, Some(vec![])).unwrap();
+            let viewers = ship_viewers(&alice.config, &alice.roster).unwrap();
+            assert_eq!(viewers.len(), 1, "{selector}: {viewers:?}");
+            assert_eq!(viewers[0].alias, "Bob (tribe)");
+            unshare_ship(&alice.config, &alice.roster, selector).unwrap();
+            assert!(ship_viewers(&alice.config, &alice.roster).unwrap().is_empty());
+        }
+
+        share_ship(&alice.config, &alice.roster, "bob", 1, Some(vec![])).unwrap();
+        let given = Given { at_ms: now_unix_ms(), order: Order::Fly(mission("chain-fly", wait())) };
+        let event = crate::ship::seal(&bob.keys(), &alice.keys().public_key(), ORDER, &serde_json::to_string(&given).unwrap()).unwrap();
+        let ans = cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event).unwrap();
+        assert_eq!(ans.flies.as_deref(), Some("chain-fly"));
+        unshare_ship(&alice.config, &alice.roster, "bob").unwrap();
+
+        // 2. Direct npub / 64-char hex share works even with empty roster.toml and empty members.json,
+        //    is accepted by Cockpit, and is immediately blocked when revoked in roster.toml.
+        let fc = Member::new(tribe.dir.path(), "fc", &["ws://127.0.0.1:1"]).await;
+        let fc_hex = fc.keys().public_key().to_hex();
+        for selector in [&fc.npub, &fc_hex] {
+            share_ship(&alice.config, &alice.roster, selector, 1, Some(vec![])).unwrap();
+            let viewers = ship_viewers(&alice.config, &alice.roster).unwrap();
+            assert_eq!(viewers.len(), 1, "{selector}: {viewers:?}");
+            assert_eq!(viewers[0].key, fc.keys().public_key());
+            unshare_ship(&alice.config, &alice.roster, selector).unwrap();
+            assert!(ship_viewers(&alice.config, &alice.roster).unwrap().is_empty());
+        }
+
+        share_ship(&alice.config, &alice.roster, &fc.npub, 1, Some(vec![])).unwrap();
+        let given_fc = Given { at_ms: now_unix_ms() + 1_000, order: Order::Fly(mission("direct-fly", wait())) };
+        let event_fc = crate::ship::seal(&fc.keys(), &alice.keys().public_key(), ORDER, &serde_json::to_string(&given_fc).unwrap()).unwrap();
+        let ans_fc = cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event_fc).unwrap();
+        assert_eq!(ans_fc.flies.as_deref(), Some("direct-fly"));
+
+        // Revoking the direct key in roster.toml immediately drops ship_viewers and blocks Cockpit::take.
+        let mut roster = gmind_mission::TribeRoster::default();
+        roster.peers.push(gmind_mission::PeerEntry {
+            alias: "fc".into(),
+            npub: fc.npub.clone(),
+            kind: gmind_mission::PeerKind::Agent,
+            revoked: true,
+            outside_room: false,
+        });
+        gmind_mission::save_roster_to(&alice.roster, &roster).unwrap();
+        assert!(ship_viewers(&alice.config, &alice.roster).unwrap().is_empty());
+        let given_after = Given { at_ms: now_unix_ms() + 2_000, order: Order::Fly(mission("revoked-fly", wait())) };
+        let event_after = crate::ship::seal(&fc.keys(), &alice.keys().public_key(), ORDER, &serde_json::to_string(&given_after).unwrap()).unwrap();
+        assert!(cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event_after).is_none());
+        assert!(share_ship(&alice.config, &alice.roster, &fc.npub, 1, None).is_err());
     }
 }

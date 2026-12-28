@@ -128,6 +128,13 @@ impl Known {
         self.members.iter().filter(is_in).collect()
     }
 
+    /// Whether `key` belongs to any character that the owner has explicitly shut out in `roster.toml`.
+    pub(crate) fn is_shut_out(&self, roster: &TribeRoster, key: &PublicKey) -> bool {
+        self.members.iter().any(|member| {
+            member.claim.names(key) && roster.shut_out.iter().any(|out| out.character == member.claim.character)
+        })
+    }
+
     /// Their keys. One that two of them claim belongs to whoever has told us of their claim with it, or else to the one
     /// whom we have known longer.
     pub fn keys_in(&self, roster: &TribeRoster) -> Vec<(&Member, &ClaimedKey)> {
@@ -523,11 +530,22 @@ pub(crate) mod tests {
         let everybody = resolve_recipients(&known.roster, &us, None, true).unwrap();
         assert_eq!(everybody.len(), 2, "not we ourselves");
 
-        // Being in gives messages only.
+        // Being in the tribe alone does not share the ship until the owner explicitly calls share_ship;
+        // once shared (with empty roster.toml), chain-joined peers resolve by name, "(tribe)" label, or npub,
+        // and leaving the tribe drops them from ship_viewers automatically.
+        assert!(crate::ship_viewers(&alice.config, &alice.roster).unwrap().is_empty());
         for name in ["bob", "Bob (tribe)", &bob.npub] {
-            assert!(share_ship(&alice.config, &alice.roster, name, 1, None).is_err(), "{name} sees the ship");
+            share_ship(&alice.config, &alice.roster, name, 1, None).unwrap();
+            let viewers = crate::ship_viewers(&alice.config, &alice.roster).unwrap();
+            assert_eq!(viewers.len(), 1, "{name}: {viewers:?}");
+            assert_eq!(viewers[0].key, bob.keys().public_key(), "{name}");
+            crate::unshare_ship(&alice.config, &alice.roster, name).unwrap();
+            assert!(crate::ship_viewers(&alice.config, &alice.roster).unwrap().is_empty(), "{name}");
         }
+        share_ship(&alice.config, &alice.roster, "bob", 1, None).unwrap();
+        assert_eq!(crate::ship_viewers(&alice.config, &alice.roster).unwrap().len(), 1);
         leave(&alice.config).unwrap();
+        assert!(crate::ship_viewers(&alice.config, &alice.roster).unwrap().is_empty());
         assert_eq!((knows(alice), joined(&alice.config, &alice.roster).unwrap()), (Vec::new(), None));
         assert!(leave(&alice.config).is_err());
     }

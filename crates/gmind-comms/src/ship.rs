@@ -177,13 +177,88 @@ impl fmt::Display for Viewer {
     }
 }
 
-/// Who sees the ship now: whom the owner has named for a time that is not over, and who is still on the roster.
-fn viewers(cfg: &CommsConfig, roster: &TribeRoster) -> Vec<Viewer> {
+/// Whether `key` is explicitly revoked in `roster.toml` or belongs to a `shut_out` tribe character.
+pub(crate) fn is_key_blocked(cfg: &CommsConfig, raw_roster: &TribeRoster, key: &PublicKey) -> bool {
+    let is_revoked = raw_roster
+        .peers
+        .iter()
+        .any(|peer| peer.revoked && parse_nostr_pubkey(&peer.npub).ok() == Some(*key));
+    is_revoked || crate::tribe::Known::load(cfg).is_shut_out(raw_roster, key)
+}
+
+/// Effective roster for ship sharing, viewing, orders, and shield pushes: unions `roster.toml`,
+/// chain-verified `members.json`, and any non-expired direct-key shares (excluding revoked and
+/// `shut_out` keys).
+pub(crate) fn effective_ship_roster(cfg: &CommsConfig, roster_path: &Path) -> Result<TribeRoster> {
+    let raw_roster = load_roster(roster_path)?;
+    let mut people = crate::tribe::people(cfg, roster_path)?.roster;
+    let now_s = now_unix_secs();
+    for share in cfg.shares.iter().filter(|share| share.direct && share.until_s > now_s) {
+        let Ok(key) = parse_nostr_pubkey(&share.npub) else { continue };
+        if is_key_blocked(cfg, &raw_roster, &key) || find_active_peer_for_pubkey(&people, &key).is_some() {
+            continue;
+        }
+        let Ok(npub) = pubkey_to_npub(&key) else { continue };
+        people.peers.push(PeerEntry {
+            alias: npub.clone(),
+            npub,
+            kind: gmind_mission::PeerKind::Agent,
+            revoked: false,
+            outside_room: true,
+        });
+    }
+    Ok(people)
+}
+
+/// Resolves a peer for ship sharing, orders, or shield pushes across `roster.toml`, chain-joined
+/// `members.json`, and direct `npub`/64-char hex pubkeys. Returns `(alias, key, is_direct)`.
+pub(crate) fn resolve_ship_peer(cfg: &CommsConfig, roster_path: &Path, name: &str) -> Result<(String, PublicKey, bool)> {
+    let target = name.trim();
+    let raw_roster = load_roster(roster_path)?;
+    let people = crate::tribe::people(cfg, roster_path)?.roster;
+    if let Some(peer) = people
+        .find_active_peer_by_alias(target)
+        .or_else(|| crate::tribe::called_by_chain(&people, target))
+        .or_else(|| people.find_active_peer_by_npub(target))
+    {
+        return Ok((peer.alias.clone(), parse_nostr_pubkey(&peer.npub)?, false));
+    }
+    if let Ok(pk) = parse_nostr_pubkey(target) {
+        if let Some(peer) = find_active_peer_for_pubkey(&people, &pk) {
+            return Ok((peer.alias.clone(), pk, false));
+        }
+        if is_key_blocked(cfg, &raw_roster, &pk) {
+            bail!("peer \"{target}\" is revoked or shut out");
+        }
+        return Ok((pubkey_to_npub(&pk)?, pk, true));
+    }
+    if raw_roster
+        .peers
+        .iter()
+        .any(|peer| peer.revoked && peer.alias.eq_ignore_ascii_case(target))
+    {
+        bail!("peer \"{target}\" is revoked in roster.toml");
+    }
+    bail!(
+        "nobody on your roster or tribe is called \"{target}\", and it is no npub: add them with `gmind roster peer-add`, join your tribe with `gmind comms join`, or pass an npub"
+    )
+}
+
+/// Who sees the ship now: whom the owner has named for a time that is not over, and who is still
+/// active on the roster, in the chain-verified tribe, or explicitly shared directly by key.
+fn viewers(cfg: &CommsConfig, raw_roster: &TribeRoster, people_roster: &TribeRoster) -> Vec<Viewer> {
     let now_s = now_unix_secs();
     let shares = cfg.shares.iter().filter(|share| share.until_s > now_s);
     let known = shares.filter_map(|share| {
         let key = parse_nostr_pubkey(&share.npub).ok()?;
-        let alias = find_active_peer_for_pubkey(roster, &key)?.alias.clone();
+        if is_key_blocked(cfg, raw_roster, &key) {
+            return None;
+        }
+        let alias = match find_active_peer_for_pubkey(people_roster, &key) {
+            Some(peer) => peer.alias.clone(),
+            None if share.direct => pubkey_to_npub(&key).ok()?,
+            None => return None,
+        };
         Some(Viewer { alias, key, until_s: share.until_s, fly: share.fly.clone() })
     });
     known.collect()
@@ -194,17 +269,15 @@ pub fn ship_viewers(config: &Path, roster: &Path) -> Result<Vec<Viewer>> {
     if !config.exists() {
         return Ok(Vec::new());
     }
-    Ok(viewers(&CommsConfig::load(config)?, &load_roster(roster)?))
+    let cfg = CommsConfig::load(config)?;
+    let raw_roster = load_roster(roster)?;
+    let people = crate::tribe::people(&cfg, roster)?.roster;
+    Ok(viewers(&cfg, &raw_roster, &people))
 }
 
-/// Whom we call so, by their alias or their npub.
-pub(crate) fn peer_called<'a>(roster: &'a TribeRoster, name: &str) -> Result<&'a PeerEntry> {
-    let peer = roster.find_active_peer_by_alias(name).or_else(|| roster.find_active_peer_by_npub(name));
-    peer.with_context(|| format!("nobody on your roster is called \"{name}\": add them with `gmind roster peer-add`"))
-}
-
-/// Shows the ship to somebody on the roster for `duration_s` seconds from now, and lets them fly it
-/// if `fly` says so, instead of what was agreed with them before.
+/// Shows the ship to somebody on the roster, in the chain-verified tribe, or by direct npub/hex
+/// pubkey for `duration_s` seconds from now, and lets them fly it if `fly` says so, instead of
+/// what was agreed with them before.
 pub fn share_ship_for(
     config: &Path,
     roster: &Path,
@@ -213,7 +286,8 @@ pub fn share_ship_for(
     fly: Option<Vec<Right>>,
 ) -> Result<()> {
     anyhow::ensure!(duration_s > 0, "share duration must be positive");
-    let key = parse_nostr_pubkey(&peer_called(&load_roster(roster)?, name)?.npub)?;
+    let cfg = CommsConfig::load(config)?;
+    let (_alias, key, direct) = resolve_ship_peer(&cfg, roster, name)?;
     let npub = pubkey_to_npub(&key)?;
     CommsConfig::edit(config, |cfg| {
         cfg.shares.retain(|other| parse_nostr_pubkey(&other.npub).ok() != Some(key));
@@ -221,22 +295,39 @@ pub fn share_ship_for(
             npub,
             until_s: now_unix_secs().saturating_add(duration_s),
             fly,
+            direct,
         });
         Ok(())
     })
 }
 
-/// Shows the ship to somebody on the roster for so many days from now, and lets them fly it if `fly` says so, instead of
-/// what was agreed with them before.
+/// Shows the ship to somebody on the roster, in the tribe, or by direct npub/hex for so many days
+/// from now, and lets them fly it if `fly` says so, instead of what was agreed with them before.
 pub fn share_ship(config: &Path, roster: &Path, name: &str, days: u64, fly: Option<Vec<Right>>) -> Result<()> {
     share_ship_for(config, roster, name, days.saturating_mul(86_400), fly)
 }
 
-/// Shows the ship to them no longer. It also finds those who have since been revoked on the roster.
+/// Shows the ship to them no longer. Matches roster aliases (including revoked peers), chain-joined
+/// tribe names (with or without ` (tribe)`), and raw npub/hex pubkeys.
 pub fn unshare_ship(config: &Path, roster: &Path, name: &str) -> Result<()> {
-    let peers = load_roster(roster)?.peers;
-    let called = peers.iter().filter(|peer| peer.alias.eq_ignore_ascii_case(name)).map(|peer| &*peer.npub).chain([name]);
-    let called: Vec<PublicKey> = called.filter_map(|npub| parse_nostr_pubkey(npub).ok()).collect();
+    let target = name.trim();
+    let cfg = CommsConfig::load(config)?;
+    let raw_peers = load_roster(roster)?.peers;
+    let chain_peers = crate::tribe::people(&cfg, roster).map(|p| p.roster.peers).unwrap_or_default();
+    let plain_target = target.trim_end_matches(" (tribe)");
+    let matches_alias = |peer: &PeerEntry| {
+        peer.alias.eq_ignore_ascii_case(target)
+            || peer.alias.trim_end_matches(" (tribe)").eq_ignore_ascii_case(plain_target)
+    };
+    let mut called: Vec<PublicKey> = raw_peers
+        .iter()
+        .chain(&chain_peers)
+        .filter(|peer| matches_alias(peer))
+        .filter_map(|peer| parse_nostr_pubkey(&peer.npub).ok())
+        .collect();
+    if let Ok(pk) = parse_nostr_pubkey(target) {
+        called.push(pk);
+    }
     CommsConfig::edit(config, |cfg| {
         let before = cfg.shares.len();
         cfg.shares.retain(|share| !parse_nostr_pubkey(&share.npub).is_ok_and(|key| called.contains(&key)));
@@ -592,7 +683,9 @@ pub async fn show_ship(
         has_urgent_news = false;
         let known = || {
             let cfg = CommsConfig::load(&config)?;
-            Ok((viewers(&cfg, &load_roster(&roster)?), cfg))
+            let raw_roster = load_roster(&roster)?;
+            let people = crate::tribe::people(&cfg, &roster)?.roster;
+            Ok((viewers(&cfg, &raw_roster, &people), cfg))
         };
         let went = match known() {
             Ok((viewers, cfg)) => sender.send(&cfg, &viewers, &ship, every * LIST_WAITS).await,
