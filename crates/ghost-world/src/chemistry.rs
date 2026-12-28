@@ -101,7 +101,7 @@ pub fn regoliths_for_asteroid(kind: &str) -> Vec<String> {
         return Vec::new();
     }
     if needle.contains("debris") {
-        return vec!["Salvageable Debris".to_owned()];
+        return vec!["Debris".to_owned(), "Salvageable Debris".to_owned()];
     }
     let mut out = Vec::new();
     for reg in &chemistry_data().regoliths {
@@ -116,10 +116,11 @@ pub fn regoliths_for_asteroid(kind: &str) -> Vec<String> {
     out
 }
 
-/// Returns true if `name` is a known mineable regolith in `chemistry.json` or `Salvageable Debris`.
+/// Returns true if `name` is a known mineable regolith in `chemistry.json` or debris (`Debris` /
+/// `Salvageable Debris`).
 pub fn is_known_regolith(name: &str) -> bool {
     let needle = name.trim();
-    if needle.eq_ignore_ascii_case("Salvageable Debris") {
+    if needle.eq_ignore_ascii_case("Debris") || needle.eq_ignore_ascii_case("Salvageable Debris") {
         return true;
     }
     chemistry_data().regoliths.iter().any(|r| r.name.eq_ignore_ascii_case(needle))

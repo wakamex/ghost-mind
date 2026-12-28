@@ -86,6 +86,9 @@ pub struct RunOptions {
     /// Connected game client process ID (from registry), used in `client_stuck` alerts so external
     /// recovery targets only this profile's client when multiple accounts run.
     pub client_pid: Option<u64>,
+    /// Connected character name (from registry), persisted in `daemon.status.json` so auto-update
+    /// swaps and restarts bind back to the same client when multiple game instances run.
+    pub character_name: Option<String>,
     /// Last jettison can `ball_id` put out by `Step::CanPut` in this mission, used by `Step::CanTake`
     /// when `ball_id` is omitted.
     pub last_can_ball_id: Arc<std::sync::Mutex<Option<String>>>,
@@ -179,6 +182,7 @@ impl Default for RunOptions {
             overlay: Arc::default(),
             limits: SafetyLimits::default(),
             client_pid: None,
+            character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
@@ -1481,6 +1485,7 @@ pub(crate) mod tests {
             &RunOptions {
                 dry_run: false,
                 client_pid: None,
+            character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_millis(500),
                 ..RunOptions::default()

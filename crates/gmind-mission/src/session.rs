@@ -1196,6 +1196,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let tick_interval = daemon.map_or(options.poll_interval.min(RUN_TICK), |daemon| daemon.tick_interval);
         // Until it starts again, a picture that somebody turns on is theirs.
         let has_stopped_drawing = options.instance_id.is_some() && state.stopped_drawing == options.instance_id;
+        let character_name = options.character_name.clone();
         let mut session = Self {
             operations: Operations::default(),
             client,
@@ -1211,7 +1212,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             heartbeat,
             started: Instant::now(),
             ticks: 0,
-            status: DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into())),
+            status: {
+                let mut st = DaemonStatus::for_current_process("arbiter", reconnects, Some("started".into()));
+                st.character_name = character_name;
+                st
+            },
             logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None },
             duel_policy_path: None,
             duel_policy_written: None,
@@ -4951,6 +4956,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "cast destination unreachable",
                 "cast split refused",
                 "cast quote refused",
+                "yielded 0 wanted stock after ",
                 // (the ship's shield is up)
                 "held_still",
                 "no harvestable",

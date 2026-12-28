@@ -1781,6 +1781,15 @@ mod tests {
             .find(|d| d.code == "harvest_yields_mismatch")
             .expect("expected harvest_yields_mismatch diagnostic");
         assert!(diag.message.contains("Bloom"), "{}", diag.message);
+
+        // Salvageable Debris cuts pieces that arrive as "Debris": both "Debris" and "Salvageable Debris" pass lint.
+        for yields in [r#"{"Debris": 1}"#, r#"{"Salvageable Debris": 1}"#, r#"{}"#] {
+            let rep = lint_str(
+                &format!(r#"[{{"do": "harvest", "kind": "Salvageable Debris", "stock": 10, "yields": {yields}}}]"#),
+                LintOptions { strict: true },
+            );
+            assert_eq!(rep.error_count(), 0, "yields={yields}: {:?}", rep.diagnostics);
+        }
     }
 
     #[test]

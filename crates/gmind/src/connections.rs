@@ -28,6 +28,7 @@ pub(crate) struct DeadMan {
 pub(crate) struct Connections {
     pub client: LoggingClient<Client>,
     pub character_id: Option<u64>,
+    pub character_name: Option<String>,
     pub instance_id: Option<String>,
     pub client_pid: Option<u64>,
     pub signals: Arc<EventSignals>,
@@ -73,6 +74,7 @@ impl Connections {
         Ok(Self {
             client: LoggingClient::new(client, log),
             character_id: instance.character_id,
+            character_name: instance.character_name,
             instance_id: instance.instance_id,
             client_pid: (instance.pid > 0).then_some(instance.pid),
             signals,

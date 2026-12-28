@@ -267,6 +267,10 @@ pub struct DaemonStatus {
     pub solar_system_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_k: Option<f64>,
+    /// Connected character name from the game registry, used to re-bind swaps and restarts to the
+    /// same client when multiple game instances run on one machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_name: Option<String>,
 }
 
 impl DaemonStatus {
@@ -292,6 +296,7 @@ impl DaemonStatus {
             last_event,
             solar_system_id: None,
             external_k: None,
+            character_name: None,
         }
     }
 

@@ -544,7 +544,13 @@ pub(crate) async fn cmd_daemon_run(
     }
 
     let sightings = Sightings::of(sightings);
-    let connect = async || connect_authenticated(program, character, pid).await;
+    let mut pinned_character: Option<String> = character.map(str::to_owned);
+    if pinned_character.is_none()
+        && pid.is_none()
+        && let Ok(Some(prior)) = gmind_mission::read_daemon_status(&cfg.status_file)
+    {
+        pinned_character = prior.character_name;
+    }
     let mut reconnect = ReconnectState::default();
     loop {
         if let Some(reason) = stop_requested(&cfg.control_file) {
@@ -562,7 +568,7 @@ pub(crate) async fn cmd_daemon_run(
         // The session claims the lease only while something is under way.
         // Before opening control pipes, claim the canonical per-game-client OS lock so a second
         // daemon (even from a different binary or --status path) never flies the same ship.
-        let opened = match connect().await {
+        let opened = match connect_authenticated(program, pinned_character.as_deref(), pid).await {
             Ok((inst, client)) => {
                 let endpoint = inst.endpoint.to_string();
                 let game_lock_path = gmind_mission::daemon_game_lock_path(inst.pid, &endpoint)?;
@@ -605,6 +611,9 @@ pub(crate) async fn cmd_daemon_run(
         let ended = match opened {
             Ok((mut flown, _game_lock)) => {
                 reconnect.note_connected();
+                if pinned_character.is_none() && pid.is_none() {
+                    pinned_character = flown.character_name.clone();
+                }
                 let mut options = RunOptions {
                     auto_escape: !stop_only,
                     auto_resume: !no_auto_resume,
@@ -613,6 +622,7 @@ pub(crate) async fn cmd_daemon_run(
                     messenger: messenger(),
                     instance_id: flown.instance_id.clone(),
                     client_pid: flown.client_pid,
+                    character_name: flown.character_name.clone(),
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;

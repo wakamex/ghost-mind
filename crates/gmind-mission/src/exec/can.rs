@@ -318,29 +318,65 @@ pub(crate) async fn execute_can_take(
 
     let before_cargo = client.call("list_cargo", json!({})).await?;
     let before = totals(&before_cargo)?;
-    if let (Some(need_m3), Some(free_m3)) = (
+    let mut partial_taken = false;
+    let mut partial_free_m3: Option<Value> = None;
+    let cargo_full = if let (Some(need_m3), Some(free_m3)) = (
         crate::exec::dock::container_total_m3(&container),
         crate::exec::dock::max_free_hold_m3(&before_cargo),
     ) && need_m3 > free_m3
     {
         let res = crate::exec::dock::loot_with_room(client, &can_id.to_string(), need_m3, ctx)
             .await??;
-        let detail = json!({
-            "ball_id": can_id.to_string(),
-            "partial": res["partial"] == true,
-            "taken": res["taken"],
-            "free_m3": res["free_m3"],
-        });
-        ctx.options.log_decision("can_take", detail.clone());
-        return Ok(detail);
-    }
-    let loot_started = tokio::time::Instant::now();
-    let loot_reply = client.call("loot", json!({"ball_id": can_id})).await?;
-    let within = loot_started.elapsed().min(Duration::from_secs(12));
-    if let Some(cloak_msg) = recent_cloak_message(client, within) {
-        bail!("loot refused while cloaked: {cloak_msg}");
-    }
-    let cargo_full = loot_reply["cargo_full"] == true;
+        if res["partial"] == true {
+            partial_taken = true;
+            partial_free_m3 = res.get("free_m3").cloned();
+            let taken_arr = res["taken"].as_array().cloned().unwrap_or_default();
+            if taken_arr.is_empty() {
+                let detail = json!({
+                    "ball_id": can_id.to_string(),
+                    "partial": true,
+                    "taken": taken_arr,
+                    "free_m3": partial_free_m3,
+                });
+                ctx.options.log_decision("can_take", detail.clone());
+                return Ok(detail);
+            }
+            // Wait for the partially requested `take_from_container` stacks to arrive in cargo.
+            let mut expected: BTreeMap<String, f64> = BTreeMap::new();
+            for entry in &taken_arr {
+                let want_id = entry["item_id"].as_u64();
+                let qty = entry["quantity"].as_f64().unwrap_or(0.0);
+                if qty <= 0.0 {
+                    continue;
+                }
+                if let Some(name) = container["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|item| item["item_id"].as_u64() == want_id)
+                    .and_then(|item| item["type_name"].as_str())
+                {
+                    *expected.entry(name.to_owned()).or_default() += qty;
+                }
+            }
+            if !expected.is_empty() {
+                remaining = expected;
+            }
+            false
+        } else {
+            // `loot_with_room` made room and issued a normal `loot`; fall through to wait until
+            // all items from the can arrive in `list_cargo`.
+            res["cargo_full"] == true
+        }
+    } else {
+        let loot_started = tokio::time::Instant::now();
+        let loot_reply = client.call("loot", json!({"ball_id": can_id})).await?;
+        let within = loot_started.elapsed().min(Duration::from_secs(12));
+        if let Some(cloak_msg) = recent_cloak_message(client, within) {
+            bail!("loot refused while cloaked: {cloak_msg}");
+        }
+        loot_reply["cargo_full"] == true
+    };
 
     let mut taken = BTreeMap::new();
     let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
@@ -357,7 +393,16 @@ pub(crate) async fn execute_can_take(
             }
         });
         if remaining.is_empty() {
-            let detail = json!({"ball_id": can_id.to_string(), "taken": taken});
+            let detail = if partial_taken {
+                json!({
+                    "ball_id": can_id.to_string(),
+                    "partial": true,
+                    "taken": taken,
+                    "free_m3": partial_free_m3,
+                })
+            } else {
+                json!({"ball_id": can_id.to_string(), "taken": taken})
+            };
             ctx.options.log_decision("can_take", detail.clone());
             return Ok(detail);
         }
@@ -714,5 +759,53 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &opts2);
         let err = execute_can_take(&mut game, Some("777001"), &mut ctx).await.unwrap_err().to_string();
         assert!(err.contains("hold is full"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_take_waits_for_cargo_arrival_after_loot_with_room_frees_space_and_loots() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 501, "type_name": "Torch Ejector", "quantity": 1.0, "volume": 20.0}]}),
+        );
+        // Before `loot_with_room`: free=10 < need=20 -> routes into `loot_with_room`.
+        // Inside `loot_with_room`: hold now has free=50 >= 20 -> issues `loot` returning `{"issued": true, "taken": []}`.
+        // First arrival poll still has no Torch Ejector; second poll has Torch Ejector aboard.
+        client.push_reply(
+            "list_cargo",
+            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 10.0, "dedicated": false}], "items": []}),
+        );
+        client.push_reply(
+            "list_cargo",
+            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}], "items": []}),
+        );
+        client.push_reply(
+            "list_cargo",
+            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}], "items": []}),
+        );
+        client.push_reply(
+            "list_cargo",
+            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}], "items": []}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 30.0, "dedicated": false}],
+                "items": [{"item_id": 501, "type_name": "Torch Ejector", "quantity": 1.0, "volume": 20.0}]
+            }),
+        );
+        client.set_default("loot", json!({"issued": true, "taken": []}));
+
+        let opts = test_options(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_take(&mut client, Some("777001"), &mut ctx).await.unwrap();
+        assert_eq!(res["ball_id"], "777001");
+        assert_eq!(res["taken"]["Torch Ejector"], 1.0);
     }
 }

@@ -29,7 +29,7 @@ use ghost_world::shapes::{Sphere, Vec3, add, norm, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -201,7 +201,7 @@ struct RockSeen {
 
 impl RocksSeen {
     /// Keeps the rocks in a `listing`, except those that the harvest is done with.
-    fn keep(&self, system: u64, from: Vec3, listing: &Value, spent: &HashSet<String>) {
+    fn keep(&self, system: u64, from: Vec3, listing: &Value, spent: &BTreeSet<String>) {
         let mut seen = self.0.lock().expect("nothing panics while holding it");
         let objects = listing["objects"].as_array().into_iter().flatten();
         for rock in objects.filter(|object| object["category_name"] == "Asteroid") {
@@ -241,7 +241,7 @@ fn find_harvest_target(
     listing: &Value,
     kind: &str,
     explicit_ball_id: Option<&str>,
-    spent: &HashSet<String>,
+    spent: &BTreeSet<String>,
     max_range_m: f64,
 ) -> Option<Value> {
     let fresh = || {
@@ -391,10 +391,10 @@ pub fn summarize_harvest_site_snapshot(
         .iter()
         .filter(|s| s["resolved"] != true && s["distance"].as_f64().unwrap_or(f64::INFINITY) <= search_range_m)
         .count();
-    let found = find_harvest_target(nearby, wanted_kind, None, &HashSet::new(), search_range_m)
+    let found = find_harvest_target(nearby, wanted_kind, None, &BTreeSet::new(), search_range_m)
         .or_else(|| {
             overview.and_then(|ov| {
-                find_harvest_target(ov, wanted_kind, None, &HashSet::new(), search_range_m)
+                find_harvest_target(ov, wanted_kind, None, &BTreeSet::new(), search_range_m)
             })
         })
         .is_some();
@@ -419,7 +419,7 @@ async fn scan_harvest_belt_signatures(
     client: &mut impl GhostClient,
     wanted_kind: &str,
     explicit_ball_id: Option<&str>,
-    spent: &HashSet<String>,
+    spent: &BTreeSet<String>,
     search_range_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<(BeltScanSummary, Option<Value>, Value, Option<Value>)> {
@@ -885,8 +885,9 @@ struct Haul {
     /// Cumulative seconds spent actively cutting rock (used for `max_rock_s`, excluding travel/scan).
     #[serde(default)]
     cut_seconds: f64,
-    /// Rocks that are not worth another cut.
-    spent: HashSet<String>,
+    /// Rocks that are not worth another cut. Uses `BTreeSet` so progress JSON serialization is
+    /// deterministic across retries and does not falsely reset consecutive failure counts.
+    spent: BTreeSet<String>,
 }
 
 /// Executes `Step::Harvest`: checks lens & optional clear exit, approaches rocks into laser range,
@@ -945,8 +946,10 @@ pub async fn execute_harvest(
         .unwrap_or(0.0);
     // Some of what was in the hold then can have been used since.
     let before = haul.before.map_or(now, |before| before.min(now));
-    haul.before = Some(before);
-    ctx.options.progress.set(&haul);
+    if haul.before != Some(before) {
+        haul.before = Some(before);
+        ctx.options.progress.set(&haul);
+    }
     let (mut gained, earlier) = (now - before, Duration::from_secs_f64(haul.seconds));
     let mut missed: BTreeMap<String, String> = BTreeMap::new();
     let mut hold_full: Option<String> = None;
@@ -2099,7 +2102,7 @@ mod tests {
         // Nor does it look for one in another system, or from before a restart of the server, which brings others.
         let other = json!({"ball_id": "other", "category_name": "Asteroid", "type_name": "Silicate", "distance": 19_500.0});
         for (system, age_s) in [(1, 0), (game.ship.solar_system_id, 86_400)] {
-            opts.rocks_seen.keep(system, near, &json!({"objects": [other]}), &HashSet::new());
+            opts.rocks_seen.keep(system, near, &json!({"objects": [other]}), &BTreeSet::new());
             opts.rocks_seen.0.lock().unwrap().get_mut("other").unwrap().at -= Duration::from_secs(age_s);
             cut_with(&mut game, &opts).await.unwrap_err();
             assert_eq!(game.flown_from.len(), flights, "it looked for a rock in system {system}, {age_s} s old");

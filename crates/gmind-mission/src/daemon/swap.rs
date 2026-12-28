@@ -341,6 +341,33 @@ pub(super) fn launch(exe: &Path, args: &[String], opts: &SwapOptions) -> Result<
     Ok((daemon, None))
 }
 
+/// Ensures `launch_args` carries `--character <name>` when neither `--character` nor `--pid` was
+/// originally passed on the CLI, so a swapped daemon reconnects to the same character even if a
+/// second game client was opened later.
+pub(crate) fn relaunch_args_with_character(
+    launch_args: &[String],
+    character: Option<&str>,
+) -> Vec<String> {
+    let has_selector = launch_args.iter().any(|arg| {
+        arg == "--character"
+            || arg == "-c"
+            || arg == "--pid"
+            || arg.starts_with("--character=")
+            || arg.starts_with("--pid=")
+    });
+    if has_selector {
+        return launch_args.to_vec();
+    }
+    let Some(ch) = character.map(str::trim).filter(|s| !s.is_empty()) else {
+        return launch_args.to_vec();
+    };
+    let mut out = Vec::with_capacity(launch_args.len() + 2);
+    out.push("--character".to_owned());
+    out.push(ch.to_owned());
+    out.extend_from_slice(launch_args);
+    out
+}
+
 /// Executes a fire-and-forget, wait-for-ready, or full atomic binary swap + relaunch workflow.
 ///
 /// The old daemon flies on until the new program is in its place. When the new one does not come up, the old one is put
@@ -359,7 +386,19 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         relaunched: false,
     };
 
-    // 1. Validate (and optionally live-shadow-verify) the staged binary BEFORE disturbing the live daemon.
+    // 1. Inspect current daemon status (if any) to capture old PID, exe path, launch args, and character.
+    let prior = read_daemon_status(&opts.status_file).ok().flatten();
+    if let Some(st) = &prior {
+        report.old_pid = Some(st.pid);
+        report.old_version = st.version.clone();
+    }
+    let effective_character = opts
+        .character
+        .as_deref()
+        .or_else(|| prior.as_ref().and_then(|st| st.character_name.as_deref()));
+    let flying = prior.as_ref().filter(|st| !st.is_over() && gmind_client::process_alive(u64::from(st.pid)));
+
+    // 2. Validate (and optionally live-shadow-verify) the staged binary BEFORE disturbing the live daemon.
     if let Some(ref staged) = opts.replace_with {
         let shadow_s = if opts.verify {
             opts.verify_duration_s.max(1)
@@ -369,7 +408,7 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         let ver = match verify_staged_binary(
             staged,
             &opts.program,
-            opts.character.as_deref(),
+            effective_character,
             opts.pid,
             shadow_s,
         ) {
@@ -386,14 +425,6 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         report.new_version = Some(ver);
         report.verified = opts.verify;
     }
-
-    // 2. Inspect current daemon status (if any) to capture old PID, exe path, and launch args.
-    let prior = read_daemon_status(&opts.status_file).ok().flatten();
-    if let Some(st) = &prior {
-        report.old_pid = Some(st.pid);
-        report.old_version = st.version.clone();
-    }
-    let flying = prior.as_ref().filter(|st| !st.is_over() && gmind_client::process_alive(u64::from(st.pid)));
 
     // 3. Fire-and-forget mode (default when neither --wait nor --replace is given).
     if !opts.wait && opts.replace_with.is_none() {
@@ -474,7 +505,8 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         }
         return Ok(report);
     };
-    let failure = match launch(&target_exe, &old.launch_args, opts) {
+    let relaunch_args = relaunch_args_with_character(&old.launch_args, effective_character);
+    let failure = match launch(&target_exe, &relaunch_args, opts) {
         Ok((_, Some(new))) => {
             report.new_pid = Some(new.pid);
             report.new_version = new.version.or(report.new_version);
@@ -492,7 +524,7 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         let _ = record_skipped_update(&opts.status_file, id, &format!("{failure:#}"));
     }
     let old_exe = old.exe_path.as_deref().map_or(target_exe, PathBuf::from);
-    match made.undo().and_then(|()| launch(&old_exe, &old.launch_args, opts)) {
+    match made.undo().and_then(|()| launch(&old_exe, &relaunch_args, opts)) {
         // One that has not looked yet either waits for the game, so it stays.
         Ok((back, looks)) => Err(failure.context(format!(
             "the new program did not come up, so the old one is back in its place and {} as pid {}",

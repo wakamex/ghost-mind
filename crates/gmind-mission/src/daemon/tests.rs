@@ -412,6 +412,7 @@ fn park_control_client_exit_window_and_daemon_health_behave_as_specified() {
         last_event: None,
         solar_system_id: Some(1),
         external_k: Some(2.7),
+        character_name: None,
     };
     write_daemon_status(&status_file, &fresh);
     assert!(check_daemon_health(&status_file, Some(&log_file), 20).healthy);
@@ -884,4 +885,32 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
         let nearest = leave.then_some([dist, 0.0, 0.0]);
         assert_eq!(ws.threats.known_hostile_pos, nearest, "{dist} m");
     }
+}
+
+#[test]
+fn relaunch_args_with_character_pins_missing_selector_and_preserves_explicit_ones() {
+    let base: Vec<String> = ["daemon", "run", "--stack", "s.toml"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        relaunch_args_with_character(&base, Some("Pilot One")),
+        vec!["--character", "Pilot One", "daemon", "run", "--stack", "s.toml"]
+    );
+    let with_char: Vec<String> = ["--character", "Other", "daemon", "run"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        relaunch_args_with_character(&with_char, Some("Pilot One")),
+        with_char
+    );
+    let with_pid: Vec<String> = ["--pid", "1234", "daemon", "run"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        relaunch_args_with_character(&with_pid, Some("Pilot One")),
+        with_pid
+    );
 }
