@@ -569,7 +569,13 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
             }
             Step::Craft {
-                module, module_id, ..
+                module,
+                module_id,
+                recipe_id,
+                runs,
+                fit,
+                keep,
+                ..
             } => {
                 if module.is_none() && module_id.is_none() {
                     diagnostics.push(Diagnostic {
@@ -585,6 +591,32 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         step: Some(idx),
                         code: "non_portable_id".into(),
                         message: "craft uses a numeric module_id; resolve by module type name instead".into(),
+                    });
+                }
+                if idx > 0
+                    && let Step::Craft {
+                        module: prev_mod,
+                        module_id: prev_mid,
+                        recipe_id: prev_rec,
+                        runs: prev_runs,
+                        fit: prev_fit,
+                        keep: prev_keep,
+                        ..
+                    } = &steps[idx - 1].step
+                    && prev_mod == module
+                    && prev_mid == module_id
+                    && prev_rec == recipe_id
+                    && prev_fit == fit
+                    && prev_keep == keep
+                {
+                    let combined = prev_runs.unwrap_or(1).saturating_add(runs.unwrap_or(1));
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        step: Some(idx),
+                        code: "craft_split_batches".into(),
+                        message: format!(
+                            "consecutive equal craft steps for recipe {recipe_id}; combine into one craft step with runs={combined} (gmind splits automatically only when recipe or materials require it)"
+                        ),
                     });
                 }
             }
@@ -1729,5 +1761,22 @@ mod tests {
             .find(|d| d.code == "harvest_yields_mismatch")
             .expect("expected harvest_yields_mismatch diagnostic");
         assert!(diag.message.contains("Bloom"), "{}", diag.message);
+    }
+
+    #[test]
+    fn lint_warns_on_consecutive_equal_craft_steps() {
+        let report = lint_str(
+            r#"[
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 121, "runs": 20},
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 121, "runs": 20}
+            ]"#,
+            LintOptions { strict: true },
+        );
+        let diag = report
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "craft_split_batches")
+            .expect("expected craft_split_batches warning");
+        assert!(diag.message.contains("runs=40"), "{}", diag.message);
     }
 }
