@@ -460,6 +460,10 @@ struct Session<'a, G: GhostClient> {
     loaded_duel_policy: Option<Arc<DuelPolicy>>,
     /// Deduplication key for `duel_policy_mismatch` decision logs.
     duel_mismatch_key: Option<String>,
+    /// When `claim_lease` first saw `control_draining`, used to emit a one-time `client_stuck`
+    /// alert if the game client stays stuck on an unfinished mutation for over 60 s.
+    lease_draining_since: Option<Instant>,
+    lease_draining_alerted: bool,
 
     state: ArbiterState,
     stack: StackWatch,
@@ -1024,6 +1028,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             duel_policy_written: None,
             loaded_duel_policy: None,
             duel_mismatch_key: None,
+            lease_draining_since: None,
+            lease_draining_alerted: false,
             state,
             stack,
             failures: HashMap::new(),
@@ -4304,16 +4310,39 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// decides anew.
     async fn claim_lease(&mut self) -> bool {
         if self.client.holds_lease() {
+            self.lease_draining_since = None;
+            self.lease_draining_alerted = false;
             return true;
         }
         let refused = self.client.try_claim(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await.err();
         let why = refused.map(|error| format!("{error:#}")).unwrap_or_default();
         self.client.log_change("lease", &why, json!({"claimed": why.is_empty(), "error": why}));
-        if !why.is_empty() {
-            self.status.last_event = Some(format!("waiting to act: {why}"));
-            self.escape.forget_orders();
+        if why.is_empty() {
+            self.lease_draining_since = None;
+            self.lease_draining_alerted = false;
+            return true;
         }
-        why.is_empty()
+        if why.contains("control_draining") {
+            let since = *self.lease_draining_since.get_or_insert_with(Instant::now);
+            let elapsed_s = since.elapsed().as_secs();
+            if elapsed_s >= 60 && !self.lease_draining_alerted {
+                self.lease_draining_alerted = true;
+                self.options.log_decision(
+                    "client_stuck",
+                    json!({
+                        "reason": "control_draining persisted > 60s: the game client is stuck on an unfinished mutation; a person has to close the open window or restart the game client",
+                        "elapsed_s": elapsed_s,
+                        "error": why,
+                    }),
+                );
+            }
+        } else {
+            self.lease_draining_since = None;
+            self.lease_draining_alerted = false;
+        }
+        self.status.last_event = Some(format!("waiting to act: {why}"));
+        self.escape.forget_orders();
+        false
     }
 
     /// Gives one order. If the game takes long to answer it, it goes on beside the loop. Any other is seen through, and what
