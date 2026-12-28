@@ -872,7 +872,20 @@ pub(crate) async fn execute_link_modules(
         let resolved_old = resolve_module(client, old).await?;
         order["swap_off"] = resolved_old.module_id;
     }
-    let result = call_with_fit_retry(client, "link_modules", order, ctx).await?;
+    let result = match call_with_fit_retry(client, "link_modules", order, ctx).await {
+        Ok(res) => res,
+        Err(err) => {
+            let msg = format!("{err:#}").to_ascii_lowercase();
+            if msg.contains("linked already") || msg.contains("already linked") {
+                return Ok(json!({
+                    "source_id": src.module_id,
+                    "target_id": dst.module_id,
+                    "already_linked": true,
+                }));
+            }
+            return Err(err);
+        }
+    };
     Ok(json!({
         "source_id": src.module_id,
         "target_id": dst.module_id,
@@ -2081,5 +2094,34 @@ mod tests {
             .collect();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments, json!({"module_id": "laser-2", "type_id": 91001}));
+    }
+
+    #[tokio::test]
+    async fn link_modules_is_idempotent_when_already_linked() {
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": "room-1", "type_name": "Handling Room", "online": true},
+                {"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}
+            ]}),
+        );
+        client.push_error(
+            "link_modules",
+            GameError::new(-32000, "already_linked", "They are linked already: unlink_modules drops the link"),
+        );
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_link_modules(
+            &mut client,
+            &ModuleTarget::ByName("Handling Room".into()),
+            &ModuleTarget::ByName("Cutting Laser".into()),
+            None,
+            &mut ctx,
+        )
+        .await
+        .expect("link_modules must treat 'linked already' as idempotent success");
+        assert_eq!(out["already_linked"], true);
     }
 }
