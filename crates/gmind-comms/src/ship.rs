@@ -151,6 +151,11 @@ impl Viewer {
         civil_date(self.until_s / 86_400)
     }
 
+    /// Bech32 npub of this viewer.
+    pub fn npub(&self) -> Result<String> {
+        pubkey_to_npub(&self.key)
+    }
+
     /// Whether they may fly the ship, and with missions that do this.
     pub(crate) fn has(&self, right: Right) -> bool {
         self.fly.as_ref().is_some_and(|granted| granted.contains(&right))
@@ -192,16 +197,33 @@ pub(crate) fn peer_called<'a>(roster: &'a TribeRoster, name: &str) -> Result<&'a
     peer.with_context(|| format!("nobody on your roster is called \"{name}\": add them with `gmind roster peer-add`"))
 }
 
-/// Shows the ship to somebody on the roster for so many days from now, and lets them fly it if `fly` says so, instead of
-/// what was agreed with them before.
-pub fn share_ship(config: &Path, roster: &Path, name: &str, days: u64, fly: Option<Vec<Right>>) -> Result<()> {
+/// Shows the ship to somebody on the roster for `duration_s` seconds from now, and lets them fly it
+/// if `fly` says so, instead of what was agreed with them before.
+pub fn share_ship_for(
+    config: &Path,
+    roster: &Path,
+    name: &str,
+    duration_s: u64,
+    fly: Option<Vec<Right>>,
+) -> Result<()> {
+    anyhow::ensure!(duration_s > 0, "share duration must be positive");
     let key = parse_nostr_pubkey(&peer_called(&load_roster(roster)?, name)?.npub)?;
     let npub = pubkey_to_npub(&key)?;
     CommsConfig::edit(config, |cfg| {
         cfg.shares.retain(|other| parse_nostr_pubkey(&other.npub).ok() != Some(key));
-        cfg.shares.push(Share { npub, until_s: now_unix_secs() + days * 86_400, fly });
+        cfg.shares.push(Share {
+            npub,
+            until_s: now_unix_secs().saturating_add(duration_s),
+            fly,
+        });
         Ok(())
     })
+}
+
+/// Shows the ship to somebody on the roster for so many days from now, and lets them fly it if `fly` says so, instead of
+/// what was agreed with them before.
+pub fn share_ship(config: &Path, roster: &Path, name: &str, days: u64, fly: Option<Vec<Right>>) -> Result<()> {
+    share_ship_for(config, roster, name, days.saturating_mul(86_400), fly)
 }
 
 /// Shows the ship to them no longer. It also finds those who have since been revoked on the roster.

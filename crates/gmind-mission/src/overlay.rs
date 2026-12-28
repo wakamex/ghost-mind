@@ -48,6 +48,66 @@ pub struct FetchEntry {
     pub sign: bool,
 }
 
+impl FetchEntry {
+    /// Validates and normalizes `file` as a relative path confined inside `overlay.toml`'s
+    /// directory (stripping leading `./` segments and rejecting `..`, roots, or drive prefixes).
+    pub fn normalize_file(file: &str) -> Result<String> {
+        let trimmed = file.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "fetch.file cannot be empty");
+        let rel = Path::new(trimmed);
+        anyhow::ensure!(
+            !rel.is_absolute(),
+            "fetch.file \"{trimmed}\" must be relative to overlay.toml"
+        );
+        let mut parts = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(part) => {
+                    parts.push(part.to_string_lossy().into_owned());
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    anyhow::bail!("fetch.file \"{trimmed}\" cannot escape overlay.toml's directory");
+                }
+            }
+        }
+        anyhow::ensure!(
+            !parts.is_empty(),
+            "fetch.file \"{trimmed}\" must name a file"
+        );
+        Ok(parts.join("/"))
+    }
+
+    /// Validates `url` (https:// with a host, no whitespace/quotes/control chars), `file`
+    /// (relative path confined inside overlay.toml's directory), and `every_s` (>=
+    /// `MIN_FETCH_INTERVAL_S`).
+    pub fn validate(&self) -> Result<()> {
+        let url = self.url.trim();
+        anyhow::ensure!(!url.is_empty(), "fetch.url cannot be empty");
+        anyhow::ensure!(
+            !url.chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\'),
+            "fetch.url contains unsupported whitespace, quote, or control characters"
+        );
+        let rest = url
+            .strip_prefix("https://")
+            .with_context(|| format!("fetch.url must use https:// (got \"{url}\")"))?;
+        anyhow::ensure!(
+            !rest.is_empty() && !rest.starts_with('/'),
+            "fetch.url must include a host after https:// (got \"{url}\")"
+        );
+        Self::normalize_file(&self.file)?;
+        anyhow::ensure!(
+            self.every_s >= MIN_FETCH_INTERVAL_S,
+            "fetch.every_s must be at least {MIN_FETCH_INTERVAL_S} s (got {})",
+            self.every_s
+        );
+        Ok(())
+    }
+}
+
 /// Resolves a configured path string relative to `overlay_path`'s parent directory when relative.
 pub fn resolve_overlay_relative(raw: &str, overlay_path: Option<&Path>) -> PathBuf {
     let p = PathBuf::from(raw.trim());

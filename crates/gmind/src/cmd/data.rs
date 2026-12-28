@@ -141,6 +141,92 @@ pub(crate) fn cmd_overlay(action: OverlayCommand) -> Result<()> {
             println!("Removed avoid zone \"{name}\" from {}", path.display());
             Ok(())
         }
+        OverlayCommand::FetchAdd {
+            overlay: overlay_path,
+            url,
+            file,
+            every_s,
+            sign,
+            json: as_json,
+        } => {
+            let normalized_file = gmind_mission::FetchEntry::normalize_file(&file)?;
+            let entry = gmind_mission::FetchEntry {
+                url: url.trim().to_owned(),
+                file: normalized_file,
+                every_s,
+                sign,
+            };
+            entry.validate()?;
+            let path = match overlay_path {
+                Some(p) => p,
+                None => default_overlay_path()?,
+            };
+            let fetch = edit_overlay_at(&path, |overlay| {
+                overlay.fetch.retain(|existing| {
+                    gmind_mission::FetchEntry::normalize_file(&existing.file)
+                        .map(|n| n != entry.file)
+                        .unwrap_or_else(|_| existing.file.trim() != entry.file)
+                });
+                overlay.fetch.push(entry.clone());
+                Ok(overlay.fetch.clone())
+            })?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "overlay_path": path.display().to_string(),
+                        "entry": entry,
+                        "fetch": fetch,
+                    }))?
+                );
+                return Ok(());
+            }
+            println!(
+                "Saved [[fetch]] \"{}\" <- {} (every {} s, sign={}) to {}",
+                entry.file,
+                entry.url,
+                entry.every_s,
+                entry.sign,
+                path.display()
+            );
+            Ok(())
+        }
+        OverlayCommand::FetchRm {
+            overlay: overlay_path,
+            file,
+            json: as_json,
+        } => {
+            let want = gmind_mission::FetchEntry::normalize_file(&file)?;
+            let path = match overlay_path {
+                Some(p) => p,
+                None => default_overlay_path()?,
+            };
+            let fetch = edit_overlay_at(&path, |overlay| {
+                let before = overlay.fetch.len();
+                overlay.fetch.retain(|existing| {
+                    gmind_mission::FetchEntry::normalize_file(&existing.file)
+                        .map(|n| n != want)
+                        .unwrap_or_else(|_| existing.file.trim() != want)
+                });
+                if overlay.fetch.len() == before {
+                    bail!("no [[fetch]] entry for \"{want}\" found in {}", path.display());
+                }
+                Ok(overlay.fetch.clone())
+            })?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "overlay_path": path.display().to_string(),
+                        "removed": want,
+                        "fetch": fetch,
+                    }))?
+                );
+                return Ok(());
+            }
+            println!("Removed [[fetch]] \"{want}\" from {}", path.display());
+            Ok(())
+        }
     }
 }
 

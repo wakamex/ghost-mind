@@ -139,6 +139,9 @@ enum Command {
         /// Comma-separated scopes to request (default: observe,nav,cargo,ship).
         #[arg(long)]
         scopes: Option<String>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show read-only ship state, temperature, shell status, vitals, threats, and fitted modules.
@@ -961,6 +964,9 @@ enum CommsCommand {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Turn down a mission that `gmind comms missions` lists. Its sender is not told.
@@ -973,6 +979,9 @@ enum CommsCommand {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show your ship to somebody on your roster, let them fly it, or list who may.
@@ -983,9 +992,12 @@ enum CommsCommand {
     Share {
         /// Alias or npub of somebody on your roster. Without it, the command lists who sees your ship and who flies it.
         name: Option<String>,
-        /// For how many days from now.
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3_650))]
-        days: u64,
+        /// For how many days from now (default 30 when neither --days nor --hours is given).
+        #[arg(long, requires = "name", value_parser = clap::value_parser!(u64).range(1..=3_650), conflicts_with = "hours")]
+        days: Option<u64>,
+        /// For how many hours from now (for short FC op grants; conflicts with --days).
+        #[arg(long, requires = "name", value_parser = clap::value_parser!(u64).range(1..=87_600), conflicts_with = "days")]
+        hours: Option<u64>,
         /// Let them fly the ship as well: your daemon then flies the missions that they send with `gmind comms fly`,
         /// without asking you.
         #[arg(long, requires = "name")]
@@ -1003,6 +1015,9 @@ enum CommsCommand {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Fly the ship of somebody who lets you, with a mission file, or take missions off its stack.
@@ -1078,6 +1093,9 @@ enum CommsCommand {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Standalone watcher subscribing to kind 1059 gift wraps with local receiver-side wake policy.
@@ -1159,6 +1177,41 @@ enum OverlayCommand {
         overlay: Option<PathBuf>,
         /// Label of the avoid zone to remove.
         name: String,
+    },
+
+    /// Add (or replace) a periodic HTTPS JSON [[fetch]] entry in overlay.toml.
+    FetchAdd {
+        /// Path to overlay.toml.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// HTTPS URL to fetch.
+        #[arg(long)]
+        url: String,
+        /// Relative output file path beside overlay.toml (for example duel-policy.json).
+        #[arg(long)]
+        file: String,
+        /// Refresh interval in seconds (minimum 30, default 300).
+        #[arg(long = "every-s", default_value_t = gmind_mission::DEFAULT_FETCH_INTERVAL_S)]
+        every_s: u64,
+        /// Sign each GET request with a NIP-98 Authorization header using the local comms key.
+        #[arg(long)]
+        sign: bool,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove a periodic [[fetch]] entry by relative file name from overlay.toml.
+    FetchRm {
+        /// Path to overlay.toml.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Relative output file path of the [[fetch]] entry to remove.
+        #[arg(long)]
+        file: String,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1369,6 +1422,9 @@ enum DaemonCommand {
         /// Optional human reason recorded in the stop request.
         #[arg(long, default_value = "requested via gmind daemon stop")]
         reason: String,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Request a graceful binary-swap handoff: waits until P0 safety is nominal and no intent is
@@ -1523,8 +1579,8 @@ fn run() -> Result<()> {
         Command::Overlay { action } => cmd_overlay(action),
         Command::Atlas { action } => cmd_atlas(action),
         Command::Daemon {
-            action: DaemonCommand::Stop { control, reason },
-        } => cmd_daemon_stop(control.as_deref(), &reason),
+            action: DaemonCommand::Stop { control, reason, json: as_json },
+        } => cmd_daemon_stop(control.as_deref(), &reason, as_json),
         Command::Daemon {
             action:
                 DaemonCommand::Swap {
@@ -1710,8 +1766,8 @@ async fn rt_dispatch(
             probe_live,
             json: as_json,
         } => cmd_doctor(&program, character.as_deref(), pid, probe_live, as_json).await,
-        Command::Pair { scopes } => {
-            cmd_pair(&program, character.as_deref(), pid, scopes.as_deref()).await
+        Command::Pair { scopes, json: as_json } => {
+            cmd_pair(&program, character.as_deref(), pid, scopes.as_deref(), as_json).await
         }
         Command::Status { shields, json: as_json } => {
             cmd_status(&program, character.as_deref(), pid, shields.as_deref(), as_json).await

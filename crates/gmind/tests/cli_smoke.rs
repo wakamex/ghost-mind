@@ -1485,3 +1485,198 @@ fn comms_sign_http_outputs_verifiable_nip98_header_plain_and_json() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn doctor_daemon_stop_and_overlay_fetch_support_json() {
+    let tmp = std::env::temp_dir().join(format!("gmind_cli_json_prereq3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ov_path = tmp.join("overlay.toml");
+    let ctrl_path = tmp.join("daemon.control.json");
+
+    // 1. overlay fetch-add / fetch-rm --json + validation rejections.
+    let add = Command::new(gmind_bin())
+        .args([
+            "overlay", "fetch-add",
+            "--overlay", ov_path.to_str().unwrap(),
+            "--url", "https://example.invalid/v1/duel.json",
+            "--file", "duel-policy.json",
+            "--every-s", "60",
+            "--sign",
+            "--json",
+        ])
+        .output()
+        .expect("run overlay fetch-add");
+    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+    let add_json: serde_json::Value = serde_json::from_slice(&add.stdout).unwrap();
+    assert_eq!(add_json["entry"]["file"], "duel-policy.json");
+    assert_eq!(add_json["entry"]["every_s"], 60);
+    assert_eq!(add_json["entry"]["sign"], true);
+    assert_eq!(add_json["fetch"].as_array().unwrap().len(), 1);
+
+    // Reject insecure URL and path traversal.
+    let bad_url = Command::new(gmind_bin())
+        .args([
+            "overlay", "fetch-add",
+            "--overlay", ov_path.to_str().unwrap(),
+            "--url", "http://example.invalid/duel.json",
+            "--file", "duel-policy.json",
+        ])
+        .output()
+        .expect("run overlay fetch-add bad url");
+    assert!(!bad_url.status.success());
+    let empty_host = Command::new(gmind_bin())
+        .args([
+            "overlay", "fetch-add",
+            "--overlay", ov_path.to_str().unwrap(),
+            "--url", "https:///duel.json",
+            "--file", "duel-policy.json",
+        ])
+        .output()
+        .expect("run overlay fetch-add empty host");
+    assert!(!empty_host.status.success());
+    let bad_path = Command::new(gmind_bin())
+        .args([
+            "overlay", "fetch-add",
+            "--overlay", ov_path.to_str().unwrap(),
+            "--url", "https://example.invalid/duel.json",
+            "--file", "../escape.json",
+        ])
+        .output()
+        .expect("run overlay fetch-add bad path");
+    assert!(!bad_path.status.success());
+
+    // ./duel-policy.json normalizes and replaces duel-policy.json without duplicates.
+    let replace = Command::new(gmind_bin())
+        .args([
+            "overlay", "fetch-add",
+            "--overlay", ov_path.to_str().unwrap(),
+            "--url", "https://example.invalid/v2/duel.json",
+            "--file", "./duel-policy.json",
+            "--every-s", "120",
+            "--json",
+        ])
+        .output()
+        .expect("run overlay fetch-add normalized replace");
+    assert!(replace.status.success(), "{}", String::from_utf8_lossy(&replace.stderr));
+    let rep_json: serde_json::Value = serde_json::from_slice(&replace.stdout).unwrap();
+    assert_eq!(rep_json["entry"]["file"], "duel-policy.json");
+    assert_eq!(rep_json["fetch"].as_array().unwrap().len(), 1);
+
+    let rm = Command::new(gmind_bin())
+        .args([
+            "overlay", "fetch-rm",
+            "--overlay", ov_path.to_str().unwrap(),
+            "--file", "./duel-policy.json",
+            "--json",
+        ])
+        .output()
+        .expect("run overlay fetch-rm");
+    assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
+    let rm_json: serde_json::Value = serde_json::from_slice(&rm.stdout).unwrap();
+    assert_eq!(rm_json["removed"], "duel-policy.json");
+    assert_eq!(rm_json["fetch"].as_array().unwrap().len(), 0);
+
+    // 2. daemon stop --json.
+    let stop = Command::new(gmind_bin())
+        .args([
+            "daemon", "stop",
+            "--control", ctrl_path.to_str().unwrap(),
+            "--reason", "ui stop",
+            "--json",
+        ])
+        .output()
+        .expect("run daemon stop --json");
+    assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
+    let stop_json: serde_json::Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(stop_json["action"], "stop");
+    assert_eq!(stop_json["reason"], "ui stop");
+    assert!(ctrl_path.exists());
+
+    // 3. doctor --json exposes structured files and effective_settings.
+    let doc = Command::new(gmind_bin())
+        .env("GMIND_OVERLAY", &ov_path)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor --json");
+    assert!(doc.status.success(), "{}", String::from_utf8_lossy(&doc.stderr));
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert!(doc_json["version"].is_string());
+    assert!(doc_json["platform"]["os"].is_string());
+    assert_eq!(doc_json["files"]["overlay_path"], ov_path.display().to_string());
+    assert_eq!(doc_json["files"]["overlay_exists"], true);
+    assert!(doc_json["effective_settings"]["player_clearance_m"].is_number());
+    assert!(doc_json["checks"].is_array());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "comms")]
+#[test]
+fn comms_share_hours_and_unshare_support_json() {
+    let tmp = std::env::temp_dir().join(format!("gmind_share_json_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = tmp.join("comms.toml");
+    let roster = tmp.join("roster.toml");
+
+    let init = Command::new(gmind_bin())
+        .args(["comms", "init", "--config", cfg.to_str().unwrap(), "--name", "owner", "--relay", "wss://relay.primal.net"])
+        .output()
+        .expect("comms init");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let peer_cfg = tmp.join("peer.toml");
+    let peer_init = Command::new(gmind_bin())
+        .args(["comms", "init", "--config", peer_cfg.to_str().unwrap(), "--name", "fc", "--relay", "wss://relay.primal.net", "--json"])
+        .output()
+        .expect("peer comms init");
+    assert!(peer_init.status.success(), "{}", String::from_utf8_lossy(&peer_init.stderr));
+    let peer_init_json: serde_json::Value = serde_json::from_slice(&peer_init.stdout).unwrap();
+    let peer_npub = peer_init_json["npub"].as_str().unwrap().to_owned();
+    let add_peer = Command::new(gmind_bin())
+        .args(["roster", "peer-add", "--roster", roster.to_str().unwrap(), "--alias", "fc", "--npub", &peer_npub])
+        .output()
+        .expect("roster peer-add");
+    assert!(add_peer.status.success(), "{}", String::from_utf8_lossy(&add_peer.stderr));
+
+    let share = Command::new(gmind_bin())
+        .args([
+            "comms", "share", "fc",
+            "--hours", "4",
+            "--fly",
+            "--also", "fire,jettison",
+            "--config", cfg.to_str().unwrap(),
+            "--roster", roster.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("comms share --hours --json");
+    assert!(share.status.success(), "{}", String::from_utf8_lossy(&share.stderr));
+    let share_json: serde_json::Value = serde_json::from_slice(&share.stdout).unwrap();
+    let viewers = share_json["viewers"].as_array().unwrap();
+    assert_eq!(viewers.len(), 1);
+    assert_eq!(viewers[0]["alias"], "fc");
+    assert_eq!(viewers[0]["npub"], peer_npub);
+    assert_eq!(viewers[0]["fly"], true);
+    assert_eq!(viewers[0]["rights"], serde_json::json!(["fire", "jettison"]));
+    let now_s = gmind_comms::now_unix_secs();
+    let until_s = viewers[0]["until_s"].as_u64().unwrap();
+    assert!(until_s >= now_s + 3 * 3_600 && until_s <= now_s + 5 * 3_600, "until_s={until_s} now_s={now_s}");
+
+    let unshare = Command::new(gmind_bin())
+        .args([
+            "comms", "unshare", "fc",
+            "--config", cfg.to_str().unwrap(),
+            "--roster", roster.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("comms unshare --json");
+    assert!(unshare.status.success(), "{}", String::from_utf8_lossy(&unshare.stderr));
+    let unshare_json: serde_json::Value = serde_json::from_slice(&unshare.stdout).unwrap();
+    assert_eq!(unshare_json["unshared"], "fc");
+    assert_eq!(unshare_json["viewers"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

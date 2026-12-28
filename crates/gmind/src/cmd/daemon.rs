@@ -1,11 +1,22 @@
 use crate::*;
 
-pub(crate) fn cmd_daemon_stop(control: Option<&Path>, reason: &str) -> Result<()> {
+pub(crate) fn cmd_daemon_stop(control: Option<&Path>, reason: &str, as_json: bool) -> Result<()> {
     let path = match control {
         Some(p) => p.to_path_buf(),
         None => default_daemon_dir()?.join("daemon.control.json"),
     };
     write_stop_request(&path, reason)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "control_file": path.display().to_string(),
+                "action": "stop",
+                "reason": reason,
+            }))?
+        );
+        return Ok(());
+    }
     println!("Wrote daemon stop request to {}", path.display());
     Ok(())
 }

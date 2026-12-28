@@ -93,6 +93,7 @@ pub(crate) async fn cmd_doctor(
 ) -> Result<()> {
     let mut checks: Vec<Value> = Vec::new();
     let mut probe_report: Option<gmind_mission::LiveWireProbeReport> = None;
+    let mut loaded_token: Option<gmind_client::TokenRecord> = None;
     let mut record_check = |name: &str, status: &str, detail: String| {
         if !as_json {
             println!("[{status:<4}] {name}: {detail}");
@@ -241,6 +242,7 @@ pub(crate) async fn cmd_doctor(
                 let want_char = character.or(selected.character_name.as_deref());
                 match load_token(program, want_char) {
                     Ok(token_rec) => {
+                        loaded_token = Some(token_rec.clone());
                         record_check(
                             "token",
                             "PASS",
@@ -289,7 +291,86 @@ pub(crate) async fn cmd_doctor(
     }
 
     if as_json {
-        let mut payload = json!({"checks": checks});
+        let overlay_path = default_overlay_path().ok();
+        let atlas_path = default_atlas_path().ok();
+        let roster_path = default_roster_path().ok();
+        let daemon_dir = default_daemon_dir().ok();
+        let token_dir = default_token_dir().ok();
+        #[cfg(feature = "comms")]
+        let comms_config_path = gmind_comms::default_comms_config_path().ok();
+
+        let (effective_settings, overlay_error) = match overlay_path.as_deref() {
+            Some(path) => match load_overlay_from(path) {
+                Ok(ov) => {
+                    let eff = ov.tighten_limits(SafetyLimits::default());
+                    (
+                        Some(json!({
+                            "player_clearance_m": eff.player_clearance_m,
+                            "keep_distance": eff.keep_distance,
+                            "cast_clearance_m": eff.cast_clearance_m,
+                            "weapon_reach_m": eff.weapon_reach_m,
+                            "leave_on_sight_above": eff.leave_on_sight_above,
+                            "max_shell_injuries": eff.max_shell_injuries,
+                            "overheat_margin_k": eff.overheat_margin_k,
+                            "when_attacked": ov.when_attacked.as_str(),
+                            "shield_at_rest": ov.shield_at_rest,
+                            "duel_policy_path": ov.duel_policy_path,
+                            "fetch_count": ov.fetch.len(),
+                        })),
+                        None,
+                    )
+                }
+                Err(err) => (None, Some(format!("{err:#}"))),
+            },
+            None => (None, None),
+        };
+
+        #[allow(unused_mut)]
+        let mut files = json!({
+            "app_root": root.as_ref().map(|p| p.display().to_string()),
+            "app_root_exists": root.as_ref().is_some_and(|p| p.exists()),
+            "registry_dir": reg_dir.as_ref().map(|p| p.display().to_string()),
+            "registry_exists": reg_dir.as_ref().is_some_and(|p| p.exists()),
+            "token_dir": token_dir.as_ref().map(|p| p.display().to_string()),
+            "token_dir_exists": token_dir.as_ref().is_some_and(|p| p.exists()),
+            "overlay_path": overlay_path.as_ref().map(|p| p.display().to_string()),
+            "overlay_exists": overlay_path.as_ref().is_some_and(|p| p.exists()),
+            "atlas_path": atlas_path.as_ref().map(|p| p.display().to_string()),
+            "atlas_exists": atlas_path.as_ref().is_some_and(|p| p.exists()),
+            "roster_path": roster_path.as_ref().map(|p| p.display().to_string()),
+            "roster_exists": roster_path.as_ref().is_some_and(|p| p.exists()),
+            "daemon_dir": daemon_dir.as_ref().map(|p| p.display().to_string()),
+        });
+        #[cfg(feature = "comms")]
+        {
+            files["comms_config_path"] =
+                json!(comms_config_path.as_ref().map(|p| p.display().to_string()));
+            files["comms_config_exists"] =
+                json!(comms_config_path.as_ref().is_some_and(|p| p.exists()));
+        }
+
+        let token_rec = loaded_token.or_else(|| load_token(program, character).ok());
+        let token_json = token_rec.as_ref().map(|rec| {
+            json!({
+                "program": rec.program,
+                "character": rec.character,
+                "scopes": rec.scopes,
+            })
+        });
+        let mut payload = json!({
+            "version": gmind_mission::BUILD_VERSION,
+            "platform": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+            },
+            "files": files,
+            "token": token_json,
+            "effective_settings": effective_settings,
+            "checks": checks,
+        });
+        if let Some(err) = overlay_error {
+            payload["overlay_error"] = json!(err);
+        }
         if let Some(ref rep) = probe_report {
             payload["wire_probe"] = serde_json::to_value(rep)?;
         }
@@ -385,6 +466,7 @@ pub(crate) async fn cmd_pair(
     character: Option<&str>,
     pid: Option<u64>,
     scopes_arg: Option<&str>,
+    as_json: bool,
 ) -> Result<()> {
     let list = instances()?;
     let inst = select_instance(&list, character, pid)?;
@@ -403,11 +485,19 @@ pub(crate) async fn cmd_pair(
     };
     let scope_refs: Vec<&str> = owned_scopes.iter().map(String::as_str).collect();
 
-    println!(
-        "Requesting pairing for program \"{program}\" on character \"{target_character}\" with scopes [{}]...",
-        scope_refs.join(", ")
-    );
-    println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
+    if as_json {
+        eprintln!(
+            "Requesting pairing for program \"{program}\" on character \"{target_character}\" with scopes [{}]...",
+            scope_refs.join(", ")
+        );
+        eprintln!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
+    } else {
+        println!(
+            "Requesting pairing for program \"{program}\" on character \"{target_character}\" with scopes [{}]...",
+            scope_refs.join(", ")
+        );
+        println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
+    }
 
     let mut client = Client::connect(inst).await?;
     let record = client
@@ -415,6 +505,19 @@ pub(crate) async fn cmd_pair(
         .await
         .context("pairing failed")?;
     let saved_path = save_token(&record)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "program": record.program,
+                "character": record.character,
+                "scopes": record.scopes,
+                "token_path": saved_path.display().to_string(),
+            }))?
+        );
+        return Ok(());
+    }
 
     println!(
         "Paired \"{}\" with character \"{}\" (scopes: {}).",

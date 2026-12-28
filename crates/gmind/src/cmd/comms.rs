@@ -503,27 +503,64 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             }
             Ok(())
         }
-        CommsCommand::Accept { id, config, roster } => {
+        CommsCommand::Accept { id, config, roster, json: as_json } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             let path = gmind_comms::accept_offer(&cfg_path, &roster_path, &id, &default_missions_dir()?)?;
-            let name = path.file_stem().unwrap_or_default().display();
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "saved_path": path.display().to_string(),
+                        "mission_name": name,
+                    }))?
+                );
+                return Ok(());
+            }
             println!("Saved as {}. Nothing flies it yet.", path.display());
             println!("Preview: gmind plan received/{name}");
             println!("Fly:     gmind run received/{name}, or gmind stack add STACK received/{name} --id {name}");
             Ok(())
         }
-        CommsCommand::Decline { id, config, roster } => {
+        CommsCommand::Decline { id, config, roster, json: as_json } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             gmind_comms::decline_offer(&cfg_path, &roster_path, &id)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "declined": true,
+                    }))?
+                );
+                return Ok(());
+            }
             println!("Declined. Its sender is not told.");
             Ok(())
         }
-        CommsCommand::Share { name, days, fly, also, config, roster } => {
+        CommsCommand::Share { name, days, hours, fly, also, config, roster, json: as_json } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             if let Some(name) = name {
-                gmind_comms::share_ship(&cfg_path, &roster_path, &name, days, fly.then_some(also))?;
+                let duration_s = match (hours, days) {
+                    (Some(h), _) => h.saturating_mul(3_600),
+                    (None, Some(d)) => d.saturating_mul(86_400),
+                    (None, None) => 30 * 86_400,
+                };
+                gmind_comms::share_ship_for(&cfg_path, &roster_path, &name, duration_s, fly.then_some(also))?;
             }
             let viewers = gmind_comms::ship_viewers(&cfg_path, &roster_path)?;
+            if as_json {
+                let rows = viewers_json(&viewers)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "config_path": cfg_path.display().to_string(),
+                        "viewers": rows,
+                    }))?
+                );
+                return Ok(());
+            }
             if viewers.is_empty() {
                 println!("You show your ship to nobody.");
                 return Ok(());
@@ -617,9 +654,22 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             }
             Ok(())
         }
-        CommsCommand::Unshare { name, config, roster } => {
+        CommsCommand::Unshare { name, config, roster, json: as_json } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             gmind_comms::unshare_ship(&cfg_path, &roster_path, &name)?;
+            if as_json {
+                let viewers = gmind_comms::ship_viewers(&cfg_path, &roster_path)?;
+                let rows = viewers_json(&viewers)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "unshared": name,
+                        "config_path": cfg_path.display().to_string(),
+                        "viewers": rows,
+                    }))?
+                );
+                return Ok(());
+            }
             println!("{name} no longer sees your ship, and does not fly it.");
             Ok(())
         }
@@ -644,4 +694,25 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             .await
         }
     }
+}
+
+fn viewers_json(viewers: &[gmind_comms::Viewer]) -> Result<Vec<Value>> {
+    let mut rows = Vec::with_capacity(viewers.len());
+    for viewer in viewers {
+        let rights: Vec<&str> = viewer
+            .fly
+            .iter()
+            .flatten()
+            .map(|right| right.as_str())
+            .collect();
+        rows.push(json!({
+            "alias": viewer.alias,
+            "npub": viewer.npub()?,
+            "until_s": viewer.until_s,
+            "until_utc": viewer.until(),
+            "fly": viewer.fly.is_some(),
+            "rights": rights,
+        }));
+    }
+    Ok(rows)
 }
