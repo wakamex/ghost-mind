@@ -917,6 +917,9 @@ enum CommsCommand {
         /// Path to roster.toml.
         #[arg(long)]
         roster: Option<PathBuf>,
+        /// Emit machine-readable JSON on stdout (interactive prompts go to stderr).
+        #[arg(long)]
+        json: bool,
     },
 
     /// Go by your roster alone again. The others of the tribe count you in until your claim ends.

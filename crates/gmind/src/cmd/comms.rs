@@ -68,18 +68,30 @@ pub(crate) fn character_in_game(character: Option<&str>, pid: Option<u64>) -> Re
 /// Has the wallet of this character in the game sign a text. The game asks the player first.
 #[cfg(feature = "comms")]
 pub(crate) async fn sign_text(inst: &Instance, name: &str, text: &str) -> Result<gmind_comms::Proof> {
-    println!("The wallet of {name} signs this text:\n\n{text}\n");
-    println!("The game has no permission for signing a text alone. So its prompt lets the program \"gmind-join\" use \
-              your wallet for everything: spend, trade and sign transactions. gmind signs this one text with it and \
-              then forgets its key to it. Allow it only now that you have run this yourself, since any program could \
-              ask under this name.");
-    println!("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
+    sign_text_inner(inst, name, text, false).await
+}
+
+#[cfg(feature = "comms")]
+async fn sign_text_inner(inst: &Instance, name: &str, text: &str, to_stderr: bool) -> Result<gmind_comms::Proof> {
+    let say = |line: &str| {
+        if to_stderr {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+    say(&format!("The wallet of {name} signs this text:\n\n{text}\n"));
+    say("The game has no permission for signing a text alone. So its prompt lets the program \"gmind-join\" use \
+         your wallet for everything: spend, trade and sign transactions. gmind signs this one text with it and \
+         then forgets its key to it. Allow it only now that you have run this yourself, since any program could \
+         ask under this name.");
+    say("Accept the pairing prompt inside EVE Frontier (it expires in 60 seconds).");
     let mut client = Client::connect(inst).await?;
     let record = client.pair("gmind-join", name, &["wallet"]).await.context("pairing failed")?;
     client.login_record(&record);
     let answer = client.call("sign_dapp_message", json!({"message": text})).await;
-    println!("The game lists \"gmind-join\" with this permission until you revoke it (Settings, GHOST PROTOCOL). What \
-              the wallet has signed holds without it.");
+    say("The game lists \"gmind-join\" with this permission until you revoke it (Settings, GHOST PROTOCOL). What \
+         the wallet has signed holds without it.");
     let answer = answer.context("the wallet has not signed. While a daemon flies the ship, the game takes this from no \
                                  other program, so stop the daemon for a moment")?;
     serde_json::from_value(answer).context("the game has answered without a signature")
@@ -443,10 +455,15 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             }
             Ok(())
         }
-        CommsCommand::Join { keys, tell, character, pid, print, signed, config, roster } => {
+        CommsCommand::Join { keys, tell, character, pid, print, signed, config, roster, json: as_json } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             if let Some(number) = print {
-                println!("{}", gmind_comms::new_claim(&cfg_path, number, keys)?);
+                let claim_text = gmind_comms::new_claim(&cfg_path, number, keys)?.to_string();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&json!({"claim": claim_text}))?);
+                } else {
+                    println!("{claim_text}");
+                }
                 return Ok(());
             }
             let before = gmind_comms::joined(&cfg_path, &roster_path)?.filter(|before| {
@@ -457,20 +474,45 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 Some(before) => before.claims_just(&gmind_comms::new_claim(&cfg_path, before.character, keys.clone())?),
                 None => false,
             };
+            let mut claim_path: Option<PathBuf> = None;
             let proof = match signed {
-                Some(file) => Some(read_signed(&file)?),
+                Some(file) => {
+                    if file != Path::new("-") {
+                        claim_path = Some(file.clone());
+                    }
+                    Some(read_signed(&file)?)
+                }
                 None if still_does => None,
                 None => {
                     let (inst, name, number) = character_in_game(character.as_deref(), pid)?;
                     let text = gmind_comms::new_claim(&cfg_path, number, keys)?.to_string();
-                    let proof = sign_text(&inst, &name, &text).await?;
+                    let proof = sign_text_inner(&inst, &name, &text, as_json).await?;
                     let kept = gmind_comms::keep_proof(&cfg_path, &proof)?;
-                    println!("Signed. {} holds the claim. A gmind on another machine whose key it names joins with this \
-                              file, by `gmind comms join --signed FILE`.\n", kept.display());
+                    if !as_json {
+                        println!("Signed. {} holds the claim. A gmind on another machine whose key it names joins with this \
+                                  file, by `gmind comms join --signed FILE`.\n", kept.display());
+                    }
+                    claim_path = Some(kept);
                     Some(proof)
                 }
             };
             let joined = gmind_comms::join(&cfg_path, &roster_path, proof, &tell).await?;
+            if claim_path.is_none()
+                && let Ok(cfg) = gmind_comms::CommsConfig::load(&cfg_path)
+            {
+                let default_claim = cfg.inbox_path.with_file_name("signed-claim.json");
+                if default_claim.is_file() {
+                    claim_path = Some(default_claim);
+                }
+            }
+            if as_json {
+                let mut out = serde_json::to_value(&joined)?;
+                out["character_id"] = json!(joined.character);
+                out["tribe_id"] = json!(joined.tribe);
+                out["claim_path"] = json!(claim_path.as_ref().map(|p| p.display().to_string()));
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
             println!(
                 "You are {} of tribe {} until {} (UTC), and know {} other(s) who have joined.",
                 printable(&joined.name), joined.tribe, joined.until, joined.others

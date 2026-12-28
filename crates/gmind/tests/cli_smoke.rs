@@ -1678,5 +1678,18 @@ fn comms_share_hours_and_unshare_support_json() {
     assert_eq!(unshare_json["unshared"], "fc");
     assert_eq!(unshare_json["viewers"].as_array().unwrap().len(), 0);
 
+    let join_print = Command::new(gmind_bin())
+        .args([
+            "comms", "join", "--print", "42001",
+            "--config", cfg.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("comms join --print --json");
+    assert!(join_print.status.success(), "{}", String::from_utf8_lossy(&join_print.stderr));
+    let join_json: serde_json::Value = serde_json::from_slice(&join_print.stdout).unwrap();
+    let claim_text = join_json["claim"].as_str().unwrap();
+    assert!(claim_text.contains("42001"), "unexpected claim json: {join_json}");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

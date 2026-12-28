@@ -328,7 +328,9 @@ async fn check_own(cfg: &CommsConfig, proof: Proof, us: &PublicKey) -> Result<Me
 /// owner's gminds on other machines.
 pub fn keep_proof(config: &Path, proof: &Proof) -> Result<PathBuf> {
     let path = CommsConfig::load(config)?.inbox_path.with_file_name("signed-claim.json");
-    std::fs::write(&path, serde_json::to_string_pretty(proof)?).with_context(|| format!("writing {}", path.display()))?;
+    let body = serde_json::to_string_pretty(proof)?;
+    gmind_mission::ghost_world::atomic_write_file(&path, body.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
