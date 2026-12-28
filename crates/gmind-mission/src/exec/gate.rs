@@ -925,6 +925,7 @@ mod tests {
             targeting_me: true,
             pilot_id: None,
             friend: false,
+            tribe_member: false,
             attacks_from_afar: false,
             position: None,
             target_shield: None,

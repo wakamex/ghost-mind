@@ -332,6 +332,9 @@ pub fn assess_live_duel(
     }
     let refuses = match ship_choice {
         Some(s) if s.empty_hull => Some(format!("target {} is an empty hull", s.ball_id)),
+        Some(s) if s.tribe_member => {
+            Some(format!("pilot {} is a member of our tribe", s.pilot_id.unwrap_or(0)))
+        }
         Some(s) if s.pilot_id.is_some_and(|id| never_attack.contains(&id)) => {
             Some(format!("pilot {} is on never_attack", s.pilot_id.unwrap()))
         }
@@ -1187,7 +1190,7 @@ impl EscapeMode {
             let blocked_target = |ball_id: &str| {
                 let mut ships = world.snap.all_players.iter().chain(&world.snap.aggressors);
                 match ships.find(|ship| ship.ball_id == ball_id) {
-                    Some(ship) if ship.empty_hull => true,
+                    Some(ship) if ship.empty_hull || ship.tribe_member => true,
                     Some(ship) => match ship.pilot_id {
                         Some(id) => options.overlay.is_never_attack(id),
                         None => has_never,
@@ -2130,6 +2133,9 @@ pub(crate) async fn execute_arbiter_command(
                     if ship.empty_hull {
                         anyhow::bail!("target {target_ball_id} is an empty hull");
                     }
+                    if ship.tribe_member {
+                        anyhow::bail!("pilot {} is a member of our tribe", ship.pilot_id.unwrap_or(0));
+                    }
                     if let Some(id) = ship.pilot_id.filter(|id| options.overlay.is_never_attack(*id)) {
                         anyhow::bail!("pilot {id} is on never_attack");
                     }
@@ -2142,9 +2148,21 @@ pub(crate) async fn execute_arbiter_command(
             }
             let ships = client.call("list_ships", json!({})).await?;
             let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
+            let target_is_npc = listed
+                .iter()
+                .find(|s| ghost_world::shapes::parse_id_string(&s["ball_id"]).as_deref() == Some(target_ball_id.as_str()))
+                .is_some_and(|s| s["npc"] == true);
+            if !target_is_npc && client.kept().is_some() {
+                crate::friends::refresh_tribe_now(client, options.limits.self_character_id)
+                    .await
+                    .context("could not list tribe members before firing")?;
+            }
             let all_never = options.overlay.all_never_attack_ids();
             let never_slice = (!all_never.is_empty()).then_some(all_never.as_slice());
-            if let Some(why) = crate::safety::fire_back_refusal(listed, target_ball_id, never_slice) {
+            let tribe_members = crate::friends::cached_tribe_members(client);
+            if let Some(why) =
+                crate::safety::fire_back_refusal(listed, target_ball_id, never_slice, tribe_members.as_ref())
+            {
                 anyhow::bail!("{why}");
             }
             let _ = client

@@ -2301,7 +2301,7 @@ impl LeapGame {
                 let why = "The ship is not in space";
                 return Some(Err(anyhow!(GameError::new(-32000, "not_in_space", why))));
             }
-            "list_ships" | "list_tribe_members" | "get_map_info" | "list_known_systems"
+            "list_ships" | "list_tribe_members" | "get_character_sheet" | "get_map_info" | "list_known_systems"
                 if self.laid.unread == command =>
             {
                 let why = "Its detail has not loaded yet: try again";

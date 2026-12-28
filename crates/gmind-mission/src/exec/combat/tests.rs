@@ -2251,14 +2251,13 @@ async fn a_pilot_drill_opens_fire_with_advisory_warnings_when_policy_or_lists_ob
     let alone: Change = |_| {};
     let in_tribe: Change = |game| game.tribe = Some(vec!["TargetPilot"]);
     let without_us: Change = |game| (game.tribe, game.leaves_us_out) = (Some(vec!["Mate"]), true);
+    let no_sheet: Change = |game| game.laid.unread = "get_character_sheet";
 
+    // Advisory-only non-tribe cases still fire and log pilot_attack_advisory.
     let cases: Vec<(&str, u64, RunOptions, Change, &str, bool)> = vec![
         ("absent_never_attack", 42001, pilot_options(None, Some(good_policy.clone())), alone, "never_attack", false),
         ("listed", 42001, pilot_options(Some(vec![42001]), Some(good_policy.clone())), alone, "is on never_attack", false),
         ("friend_profile", 42001, with_friend(), alone, "friend", false),
-        ("tribe_member", tribe_id, allowed(), in_tribe, "tribe", false),
-        ("tribe_without_us", 42001, allowed(), without_us, "leaves out the ship's own pilot", false),
-        ("own_pilot_unknown", 42001, nameless(), in_tribe, "own pilot is not known", false),
         ("no_policy", 42001, pilot_options(Some(vec![]), None), alone, "no duel policy", true),
         ("unknown_in_policy", 42001, pilot_options(Some(vec![]), Some(unknown_pilot_policy)), alone, "aboard, not", false),
         ("bad_odds", 42001, pilot_options(Some(vec![]), Some(bad_odds_policy)), alone, "passes the policy gate", false),
@@ -2306,6 +2305,26 @@ async fn a_pilot_drill_opens_fire_with_advisory_warnings_when_policy_or_lists_ob
             let moves_str = opens["payload"]["moves"].to_string();
             assert!(moves_str.contains("when hull < 40%: leave"), "{case}: {moves_str}");
         }
+    }
+
+    // Hard-refused live tribe protection cases: never fire on a live tribe member (with zero local
+    // files) and fail closed when own character_id or list_tribe_members cannot be verified.
+    for (case, pid, options, change, expected) in [
+        ("tribe_member_no_local_file", tribe_id, RunOptions::default(), in_tribe, "member of our tribe"),
+        ("tribe_without_us", 42001, allowed(), without_us, "leaves out the ship's own pilot"),
+        ("own_pilot_unknown", 42001, nameless(), no_sheet, "own pilot is not known"),
+    ] {
+        let mut game = range(&[]);
+        game.npcs = vec![Npc::player("p-target", "TargetPilot", pid, add(SHIP, [0.0, 14_000.0, 0.0]))];
+        change(&mut game);
+        let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": pid, "max_shots": 1})).unwrap();
+        let err = game
+            .share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected), "{case}: got {msg}, wanted {expected:?}");
+        assert!(game.gun.as_ref().unwrap().shots.is_empty(), "{case}: must fire zero shots");
     }
 }
 
@@ -2426,17 +2445,13 @@ async fn shoot_back_refuses_a_pilot_on_never_attack() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pilot_drill_logs_advisory_on_tribe_list_error_without_caching_empty_and_warns_tribe_despite_overlay_profiles() {
+async fn a_pilot_drill_refuses_on_tribe_list_error_and_protects_live_tribe_members_across_paths() {
     let tribe_id = crate::exec::leap_game::pilot_id("TargetPilot");
-    let dir = tempfile::tempdir().unwrap();
-    let log_path = dir.path().join("tribe_advisory.ndjson");
-    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
 
     let mut game = range(&[]);
     game.tribe = Some(vec!["TargetPilot"]);
     game.npcs = vec![Npc::player("p-target", "TargetPilot", tribe_id, add(SHIP, [0.0, 14_000.0, 0.0]))];
     let mut options = pilot_options(Some(vec![]), Some(pilot_policy("TargetPilot", 0.0, 3_600)));
-    options.log = Some(sink.clone());
     options.limits.avoid_pilots = vec!["TargetPilot".into()];
     options.limits.pilot_profiles = vec![crate::overlay::PilotProfile {
         name: "TargetPilot".into(),
@@ -2447,36 +2462,46 @@ async fn a_pilot_drill_logs_advisory_on_tribe_list_error_without_caching_empty_a
         notes: String::new(),
     }];
 
-    // A transient list_tribe_members failure must not cache an empty tribe, while an ordered attack still fires and logs advisory.
+    // A transient list_tribe_members failure must not cache an empty tribe, and ordered attacks fail closed.
     game.laid.unread = "list_tribe_members";
     let _ = crate::safety::read_safety_snapshot(&mut game, &options.limits).await.unwrap();
     assert!(game.kept().unwrap().tribe.is_none(), "failed list_tribe_members must not be cached as empty");
     let step: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": tribe_id, "max_shots": 1})).unwrap();
-    let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap();
-    assert_eq!(out["shots_fired"], 1, "{out}");
+    let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
+    assert!(format!("{err:#}").contains("could not list tribe members"), "{err:#}");
     assert!(game.kept().unwrap().tribe.is_none(), "failed list_tribe_members in preflight must not be cached as empty");
 
-    // Once list_tribe_members works again, the tribe member still gets a loud tribe advisory even when avoid_pilots and a hunter profile name them.
+    // Once list_tribe_members works again, the live tribe member is hard-refused even when avoid_pilots and a hunter profile name them.
     game.laid.unread = "";
-    let out = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap();
-    assert_eq!(out["shots_fired"], 1, "{out}");
-    sink.flush();
+    let err = game.share(async |mut link| execute_step(&mut link, &step, 0.0, &options).await).await.unwrap_err();
+    assert!(format!("{err:#}").contains("member of our tribe"), "{err:#}");
+    assert!(game.gun.as_ref().unwrap().shots.is_empty(), "must never fire on a live tribe member");
 
-    let advisories: Vec<String> = std::fs::read_to_string(&log_path)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|r| r["name"] == "pilot_attack_advisory")
-        .map(|r| r["payload"]["warnings"].to_string())
-        .collect();
-    assert!(
-        advisories.iter().any(|w| w.contains("could not list tribe members")),
-        "missing tribe-list error advisory: {advisories:?}"
-    );
-    assert!(
-        advisories.iter().any(|w| w.contains("tribe")),
-        "missing tribe-member advisory: {advisories:?}"
-    );
+    // A newly joined tribe member added after an earlier cached list_tribe_members is immediately protected
+    // across ordered pilot attack, hunt_players, and shoot_back with zero local overlay or never_attack entries.
+    let newcomer_id = pilot_id("NewMember");
+    let mut game_join = range(&[]);
+    game_join.tribe = Some(vec!["ExistingMate"]);
+    let mut newbie = Npc::player("p-newbie", "NewMember", newcomer_id, add(SHIP, [0.0, 14_000.0, 0.0]));
+    newbie.velocity = [40.0, 0.0, 0.0];
+    game_join.npcs = vec![newbie];
+    let bare_opts = RunOptions::by(LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() });
+    let _ = crate::safety::read_safety_snapshot(&mut game_join, &bare_opts.limits).await.unwrap();
+    // NewMember now joins the tribe while the earlier cache is still fresh (< 60 s old).
+    game_join.tribe = Some(vec!["ExistingMate", "NewMember"]);
+    let ordered_newbie: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "pilot": newcomer_id, "max_shots": 1})).unwrap();
+    let err = game_join.share(async |mut link| execute_step(&mut link, &ordered_newbie, 0.0, &bare_opts).await).await.unwrap_err();
+    assert!(format!("{err:#}").contains("member of our tribe"), "ordered attack must refresh tribe and refuse newcomer: {err:#}");
+
+    let hunt_newbie: crate::step::Step = serde_json::from_value(json!({"do": "kite_drill", "hunt_players": true, "watch_s": 5.0, "max_shots": 1})).unwrap();
+    let out = game_join.share(async |mut link| execute_step(&mut link, &hunt_newbie, 0.0, &bare_opts).await).await.unwrap();
+    assert_eq!(out["shots_fired"], json!(0), "hunt_players must refresh tribe and skip newcomer: {out}");
+
+    // Aimed fire-back (shoot_back) also refuses a live tribe member with no local never_attack.
+    game_join.gun.as_mut().unwrap().online_s = 0.0;
+    let err = shoot_back(&mut game_join, &json!(RAILGUN_ID), "p-newbie", None, 250.0, &bare_opts).await.unwrap_err();
+    assert!(format!("{err:#}").contains("member of our tribe"), "shoot_back must refuse live tribe member: {err:#}");
+    assert!(game_join.gun.as_ref().unwrap().shots.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

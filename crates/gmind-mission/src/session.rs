@@ -409,6 +409,7 @@ impl OpportunityTracker {
                 !ship.npc
                     && !ship.empty_hull
                     && !ship.friend
+                    && !ship.tribe_member
                     && ship.pilot_id != limits.self_character_id
                     && snap.ship_ball_id.as_deref() != Some(ship.ball_id.as_str())
             })

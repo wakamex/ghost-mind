@@ -164,7 +164,7 @@ fn threat(snap: &SafetySnapshot, skip_pilot: Option<u64>) -> Option<(&str, f64)>
     let aggressor = snap
         .aggressors
         .iter()
-        .find(|ship| !ship.npc && !skipped(&ship.ball_id))
+        .find(|ship| !ship.npc && !ship.tribe_member && !skipped(&ship.ball_id))
         .map(|ship| (ship.name.as_str(), ship.distance_m));
     let comes = || match &snap.danger {
         Some(danger) => danger
@@ -207,6 +207,7 @@ fn fightable_player(snap: &SafetySnapshot, options: &RunOptions, skip_pilot: Opt
     };
     for ship in &snap.all_players {
         if ship.friend
+            || ship.tribe_member
             || ship.empty_hull
             || !ship.distance_m.is_finite()
             || options.limits.is_out_of_reach(ship)

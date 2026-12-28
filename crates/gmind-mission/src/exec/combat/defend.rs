@@ -316,18 +316,31 @@ pub(crate) async fn shoot_back(
         if matches!(why.as_deref(), None | Some("empty")) && checked_ships.is_none() {
             let mut ships = client.call("list_ships", json!({})).await?;
             let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
-            let all_never = options.overlay.all_never_attack_ids();
-            let never_slice = (!all_never.is_empty()).then_some(all_never.as_slice());
-            if let Some(why) = fire_back_refusal(listed, target, never_slice) {
-                bail!("{why}");
-            }
-            recall(client, &mut ships);
-            let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
             let already_fired = {
                 let mut map = options.fight_track.fired_targets.lock().expect("nothing panics while holding it");
                 map.retain(|_, at| at.elapsed() < Duration::from_secs(60));
                 map.contains_key(target)
             };
+            let target_is_npc = listed
+                .iter()
+                .find(|s| ball_id_text(&s["ball_id"]).as_deref() == Some(target))
+                .is_some_and(|s| s["npc"] == true);
+            if !target_is_npc && client.kept().is_some() {
+                if already_fired {
+                    know_tribe_now(client, options.limits.self_character_id).await
+                } else {
+                    refresh_tribe_now(client, options.limits.self_character_id).await
+                }
+                .context("could not list tribe members before firing")?;
+            }
+            let all_never = options.overlay.all_never_attack_ids();
+            let never_slice = (!all_never.is_empty()).then_some(all_never.as_slice());
+            let tribe_members = cached_tribe_members(client);
+            if let Some(why) = fire_back_refusal(listed, target, never_slice, tribe_members.as_ref()) {
+                bail!("{why}");
+            }
+            recall(client, &mut ships);
+            let listed = ships["ships"].as_array().map_or(&[][..], Vec::as_slice);
             if !already_fired
                 && let Some(feed) = &options.limits.shield_feed
                 && let Some(ship) = listed.iter().find(|s| ball_id_text(&s["ball_id"]).as_deref() == Some(target))

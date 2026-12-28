@@ -15,7 +15,7 @@ use crate::exec::nav::{fly_point, order_flight};
 use crate::exec::pace::{Patience, SOON, wait_for, wait_out};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets};
 use crate::exec::weave::perpendicular;
-use crate::friends::{Friends, know_tribe_now};
+use crate::friends::{Friends, cached_tribe_members, is_tribe_member, know_tribe_now, refresh_tribe_now};
 use crate::resolve::{ResolvedModule, parse_vec3, place_told, resolve_ability, resolve_modules};
 use crate::runner::{RunOptions, on_heap};
 use crate::stack::{SavedWork, StackFileEntry, StackedState, load_stack_file};

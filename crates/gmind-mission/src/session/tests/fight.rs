@@ -625,12 +625,12 @@ async fn a_defence_leaves_two_pilots_who_have_hit_the_ship_as_its_odds_are_for_o
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fight_takes_the_lock_of_a_stranger_for_an_attack_and_waits_for_a_hit_from_a_mate() {
+async fn a_fight_takes_the_lock_of_a_stranger_for_an_attack_and_never_shoots_a_tribe_mate() {
     let locks: Change = |game| game.attackers = vec!["Raider"];
     for (tag, tribe, comes, fights) in [
         ("stranger_locks", None, locks, true),
         ("mate_locks", Some(vec!["Raider"]), locks, false),
-        ("mate_hits", Some(vec!["Raider"]), RAIDER_HITS, true),
+        ("mate_hits", Some(vec!["Raider"]), RAIDER_HITS, false),
     ] {
         let mut game = attacked("fire_weapon", [0.0; 3]);
         game.tribe = tribe;

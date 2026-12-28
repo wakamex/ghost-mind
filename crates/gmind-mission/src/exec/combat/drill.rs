@@ -230,7 +230,7 @@ async fn pick_hunt_target(
         record_skip(ctx.options, json!({"reason": &msg}), msg);
         return Ok(finish_none(ctx.options, skips));
     };
-    if let Err(err) = know_tribe_now(client, Some(me_id)).await {
+    if let Err(err) = refresh_tribe_now(client, Some(me_id)).await {
         let msg = format!("could not list tribe members: {err:#}");
         record_skip(ctx.options, json!({"reason": &msg}), msg);
         return Ok(finish_none(ctx.options, skips));
@@ -649,18 +649,26 @@ fn default_pilot_attack_moves(max_range_m: f64) -> Vec<String> {
     ]
 }
 
-/// Checks advisory inputs (`never_attack`, friends/tribe, and the duel policy) before an ordered
-/// `kite_drill` with `pilot`. Unarmed drills still require a friend or tribe target. Armed ordered
-/// attacks never refuse on missing/listed `never_attack`, missing/failing duel policy, or friend
-/// and tribe lists: objections are logged loudly as `pilot_attack_advisory`, and when no duel
-/// table supplies moves the drill falls back to sane default moves with a 40% hull retreat point.
+/// Checks live tribe protection and advisory inputs (`never_attack`, overlay friends, and the duel
+/// policy) before an ordered `kite_drill` with `pilot`. Unarmed drills still require a friend or
+/// tribe target. Armed ordered attacks always hard-refuse any live tribe member from
+/// `list_tribe_members` (with an immediate refresh, failing closed if the tribe list cannot be
+/// checked), with no local file needed; non-tribe `never_attack`, overlay friend profiles, and
+/// duel policy remain advisory helpers logged loudly as `pilot_attack_advisory`.
 pub(super) async fn preflight_pilot(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
     pilot_id: u64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<(Option<String>, Vec<String>)> {
-    let me = ctx.options.limits.self_character_id;
+    let me = match ctx.options.limits.self_character_id {
+        Some(id) => Some(id),
+        None => client
+            .call("get_character_sheet", json!({}))
+            .await
+            .ok()
+            .and_then(|sheet| character_id(&sheet["character_id"])),
+    };
     if params.unarmed {
         // Whoever the game does not tell of is a friend only by the overlay.
         let _ = know_tribe_now(client, me).await;
@@ -673,17 +681,22 @@ pub(super) async fn preflight_pilot(
         return Ok((ball_id_text(&ship["ball_id"]), Vec::new()));
     }
 
+    let Some(me_id) = me else {
+        bail!("kite_drill with pilot refused: the character number of the ship's own pilot is not known");
+    };
+    refresh_tribe_now(client, Some(me_id))
+        .await
+        .context("kite_drill with pilot refused: could not list tribe members")?;
+    if is_tribe_member(client, pilot_id) {
+        bail!("kite_drill with pilot refused: pilot {pilot_id} is a member of our tribe");
+    }
+
     let mut warnings: Vec<String> = Vec::new();
     if ctx.options.overlay.never_attack.is_none() {
         warnings.push("never_attack is not set in overlay.toml".to_owned());
     }
     if ctx.options.overlay.is_never_attack(pilot_id) {
         warnings.push(format!("pilot {pilot_id} is on never_attack"));
-    }
-    if me.is_none() {
-        warnings.push("the character number of the ship's own pilot is not known".to_owned());
-    } else if let Err(err) = know_tribe_now(client, me).await {
-        warnings.push(format!("could not list tribe members: {err:#}"));
     }
 
     let mut ships = client.call("list_ships", json!({})).await?;
@@ -2591,7 +2604,11 @@ impl Drill<'_> {
                     }
                 }
             } else if let Some(ship) = raw_ships.iter().find(|ship| is_pilot_id(ship, pilot_id)) {
-                if self.params.unarmed
+                if !self.params.unarmed && is_tribe_member(client, pilot_id) {
+                    self.pilot_ended = Some(format!(
+                        "kite_drill with pilot refused: pilot {pilot_id} is a member of our tribe"
+                    ));
+                } else if self.params.unarmed
                     && let Some(why) = wrong_pilot(client, ship, pilot_id, true, &ctx.options.limits)
                 {
                     self.pilot_ended = Some(why);

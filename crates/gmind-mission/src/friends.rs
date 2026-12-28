@@ -13,9 +13,10 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// How long the list of the tribe's members holds. It takes the game up to 0.6 s to tell it, so a ship at rest reads it
-/// before anybody comes into view.
-const TRIBE_HOLDS: Duration = Duration::from_secs(600);
+/// How long the list of the tribe's members holds before passive refresh. Short (60 s) so newly
+/// joined tribe members are picked up promptly without restarting; player attacks and hunts also
+/// force an immediate refresh via [`refresh_tribe_now`].
+const TRIBE_HOLDS: Duration = Duration::from_secs(60);
 
 /// Asks who belongs to the ship's tribe, when that is not known or was long ago. The game's own tribes have no such
 /// list.
@@ -35,6 +36,13 @@ pub(crate) async fn know_tribe_now(client: &mut impl GhostClient, me: Option<u64
     if !client.kept().is_some_and(|kept| kept.tribe.as_ref().is_none_or(is_old)) {
         return Ok(());
     }
+    refresh_tribe_now(client, me).await
+}
+
+/// Unconditionally refreshes the live tribe member list via `list_tribe_members` (bypassing
+/// [`TRIBE_HOLDS`]) so newly joined tribe members are protected immediately before any player
+/// attack or hunt. An NPC tribe counts as empty; transient errors leave the previous cache intact.
+pub(crate) async fn refresh_tribe_now(client: &mut impl GhostClient, me: Option<u64>) -> Result<()> {
     // Every look at the ship has room for this call, so it is made on the heap.
     let members = match on_heap(|| client.call("list_tribe_members", json!({}))).await {
         Ok(list) => {
@@ -56,6 +64,16 @@ pub(crate) async fn know_tribe_now(client: &mut impl GhostClient, me: Option<u64
     Ok(())
 }
 
+/// Returns the cached live tribe member IDs from `list_tribe_members`, if fetched.
+pub(crate) fn cached_tribe_members(client: &mut impl GhostClient) -> Option<HashSet<u64>> {
+    client.kept().and_then(|kept| kept.tribe.as_ref().map(|(_, members)| members.clone()))
+}
+
+/// Whether `pilot_id` is in the live `list_tribe_members` set, independent of any local overlay.
+pub(crate) fn is_tribe_member(client: &mut impl GhostClient, pilot_id: u64) -> bool {
+    client.kept().is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id)))
+}
+
 /// Takes the friends out of the players around the ship, all of whom count as ready to attack it. Those who lock or hit
 /// it stay among them, marked as [friends](NearbyShipSummary::friend), unless the ship spars with them.
 pub(crate) fn set_friends_apart(client: &mut impl GhostClient, snap: &mut SafetySnapshot, limits: &SafetyLimits) {
@@ -67,8 +85,13 @@ pub(crate) fn set_friends_apart(client: &mut impl GhostClient, snap: &mut Safety
     let nearby = std::mem::take(&mut snap.nearby_players).into_iter();
     (snap.friends, snap.nearby_players) = nearby.partition(|ship| friends.is_friend(ship));
     let lists = [&mut snap.all_players, &mut snap.nearby_players, &mut snap.aggressors, &mut snap.friends];
-    for ship in lists.into_iter().flatten().filter(|ship| friends.is_known(ship)) {
-        ship.friend = true;
+    for ship in lists.into_iter().flatten() {
+        if friends.is_known(ship) {
+            ship.friend = true;
+        }
+        if ship.pilot_id.is_some_and(|id| friends.is_live_tribe_member(id)) {
+            ship.tribe_member = true;
+        }
     }
 }
 
@@ -86,6 +109,11 @@ impl<'a> Friends<'a> {
         let hits = hits_told(client).unwrap_or_default();
         let members = client.kept().and_then(|kept| kept.tribe.as_ref().map(|(_, members)| members.clone()));
         Self { limits, members, hits }
+    }
+
+    /// Whether `pilot_id` is in the live `list_tribe_members` set, independent of overlay overrides.
+    pub(crate) fn is_live_tribe_member(&self, pilot_id: u64) -> bool {
+        self.members.as_ref().is_some_and(|members| members.contains(&pilot_id))
     }
 
     /// Whether the pilot of `ship` is a friend: one whom the overlay calls so, a member of the ship's tribe whom it does
@@ -225,12 +253,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn before_a_pilot_drill_its_target_may_lock_the_ship_only_if_the_drill_may_be_flown_against_them() {
-        // Mate is of the ship's tribe, and Pal is not. Armed ordered attacks may target anyone; unarmed rehearsals
+        // Mate is of the ship's tribe, and Pal is not. Armed attacks refuse live tribe members; unarmed rehearsals
         // only target friends or tribe members.
         for (name, unarmed, allowed) in [
             ("Mate", true, true),
             ("Pal", true, false),
-            ("Mate", false, true),
+            ("Mate", false, false),
             ("Pal", false, true),
         ] {
             let mut game = beside_two();
@@ -296,15 +324,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_tribe_is_asked_for_every_ten_minutes_and_only_at_rest() {
+    async fn the_tribe_is_asked_for_every_minute_and_only_at_rest() {
         let limits = SafetyLimits::default();
         let mut game = beside_two();
         let mut asked = vec![];
         for (velocity, attackers, later_s) in [
             ([90.0, 0.0, 0.0], vec![], 1.0),
             ([0.0; 3], vec!["Pal"], 1.0),
-            ([0.0; 3], vec![], 590.0),
-            ([0.0; 3], vec![], 20.0),
+            ([0.0; 3], vec![], 55.0),
+            ([0.0; 3], vec![], 10.0),
             ([0.0; 3], vec![], 0.0),
         ] {
             (game.velocity, game.attackers) = (velocity, attackers);

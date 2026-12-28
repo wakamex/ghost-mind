@@ -218,6 +218,9 @@ pub struct NearbyShipSummary {
     /// A friend or a member of the ship's tribe. The lists of players hold one only while they lock or hit the ship.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub friend: bool,
+    /// A live member of the ship's own tribe from `list_tribe_members`, independent of any local overlay.
+    #[serde(skip)]
+    pub tribe_member: bool,
     /// A told non-NPC hull with `pilot_id: null`, which nobody flies.
     #[serde(skip)]
     pub empty_hull: bool,
@@ -260,6 +263,7 @@ impl NearbyShipSummary {
             attacks_from_afar: false,
             position: None,
             friend: false,
+            tribe_member: false,
             empty_hull: is_empty_hull(entry),
             target_shield: None,
         }
@@ -291,12 +295,21 @@ pub(crate) fn is_empty_hull(entry: &Value) -> bool {
     entry["npc"] != true && is_told(entry) && entry.get("pilot_id").is_some_and(Value::is_null)
 }
 
-/// Why fire-back must hold its fire on `target`, by raw `list_ships` entries: a pilot on `never_attack`, an empty hull
-/// that nobody flies, or a ship whose pilot's number is not told (or absent) while `never_attack` holds anybody.
-pub(crate) fn fire_back_refusal(ships: &[Value], target: &str, never_attack: Option<&[u64]>) -> Option<String> {
+/// Why fire-back must hold its fire on `target`, by raw `list_ships` entries: a live member of
+/// our tribe from `list_tribe_members`, a pilot on `never_attack`, an empty hull that nobody
+/// flies, or a ship whose pilot's number is not told (or absent) while tribe or `never_attack`
+/// protection holds anybody.
+pub(crate) fn fire_back_refusal(
+    ships: &[Value],
+    target: &str,
+    never_attack: Option<&[u64]>,
+    tribe_members: Option<&std::collections::HashSet<u64>>,
+) -> Option<String> {
     let has_never = never_attack.is_some_and(|ids| !ids.is_empty());
+    let has_tribe = tribe_members.is_some_and(|ids| !ids.is_empty());
+    let guard_label = if has_never { "never_attack" } else { "tribe protection" };
     let Some(ship) = ships.iter().find(|ship| parse_id_string(&ship["ball_id"]).as_deref() == Some(target)) else {
-        return has_never.then(|| format!("target {target} is not in list_ships while never_attack is set"));
+        return (has_never || has_tribe).then(|| format!("target {target} is not in list_ships while {guard_label} is set"));
     };
     if ship["npc"] == true {
         return None;
@@ -306,12 +319,17 @@ pub(crate) fn fire_back_refusal(ships: &[Value], target: &str, never_attack: Opt
     }
     let pilot_id = character_id(&ship["pilot_id"]);
     if let Some(id) = pilot_id
+        && tribe_members.is_some_and(|ids| ids.contains(&id))
+    {
+        return Some(format!("pilot {id} is a member of our tribe"));
+    }
+    if let Some(id) = pilot_id
         && never_attack.is_some_and(|ids| ids.contains(&id))
     {
         return Some(format!("pilot {id} is on never_attack"));
     }
-    if has_never && pilot_id.is_none() {
-        return Some(format!("target {target}'s pilot_id is not told while never_attack is set"));
+    if (has_never || has_tribe) && pilot_id.is_none() {
+        return Some(format!("target {target}'s pilot_id is not told while {guard_label} is set"));
     }
     None
 }
@@ -1994,8 +2012,8 @@ fn was_hit_by_another(client: &mut impl GhostClient, snap: &SafetySnapshot, part
 }
 
 /// The ball id of `pilot_id`'s ship in raw `ships`, when it may be marked as the next `kite_drill`'s target before the
-/// drill runs: for an armed ordered attack any matching ship, and for an unarmed rehearsal drill only a known tribe
-/// member or `Friend` profile.
+/// drill runs: for an armed ordered attack any non-tribe matching ship, and for an unarmed rehearsal drill only a known
+/// tribe member or `Friend` profile.
 fn pilot_target_ball_id(
     client: &mut impl GhostClient,
     ships: &Value,
@@ -2005,12 +2023,12 @@ fn pilot_target_ball_id(
 ) -> Option<String> {
     let is_theirs = |entry: &&Value| entry["npc"] != true && character_id(&entry["pilot_id"]) == Some(pilot_id);
     let ship = ships["ships"].as_array()?.iter().find(is_theirs)?;
-    if !unarmed {
-        return parse_id_string(&ship["ball_id"]);
-    }
     let is_member = client
         .kept()
         .is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id)));
+    if !unarmed {
+        return (!is_member).then(|| parse_id_string(&ship["ball_id"]))?;
+    }
     let name = ship["pilot_name"].as_str().unwrap_or("");
     let is_friend_profile = !name.is_empty()
         && limits.pilot_profiles.iter().any(|profile| {
@@ -3336,6 +3354,7 @@ mod tests {
                 attacks_from_afar: false,
                 position: None,
                 friend: false,
+                tribe_member: false,
                 empty_hull: false,
                 target_shield: None,
             })
@@ -3702,6 +3721,7 @@ mod tests {
             attacks_from_afar: false,
             position: None,
             friend: false,
+            tribe_member: false,
             empty_hull: false,
             target_shield: None,
         };

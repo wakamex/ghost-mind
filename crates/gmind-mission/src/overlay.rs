@@ -1082,6 +1082,7 @@ cast_ability = "casts"
             attacks_from_afar: false,
             position: None,
             friend: false,
+            tribe_member: false,
             empty_hull: false,
             target_shield: None,
         };
