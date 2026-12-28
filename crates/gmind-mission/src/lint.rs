@@ -774,6 +774,8 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 min_hours,
                 hunt,
                 lookouts,
+                repeat,
+                between_wrecks,
                 opportunistic,
                 max_death_chance,
                 spar,
@@ -872,6 +874,13 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         step: Some(idx),
                         code: "kite_drill_hunt".into(),
                         message: "kite_drill lookouts requires hunt_players: true".into(),
+                    });
+                } else if *repeat == Some(true) || *between_wrecks == Some(true) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "kite_drill_hunt".into(),
+                        message: "kite_drill repeat and between_wrecks require hunt_players: true".into(),
                     });
                 }
                 if *opportunistic == Some(true)

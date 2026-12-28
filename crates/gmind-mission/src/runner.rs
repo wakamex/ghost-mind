@@ -1013,6 +1013,8 @@ async fn execute_step_inner(
             min_hours,
             hunt,
             lookouts,
+            repeat,
+            between_wrecks,
             opportunistic,
             max_death_chance,
             spar,
@@ -1044,6 +1046,8 @@ async fn execute_step_inner(
                 }
             } else if lookouts.is_some() {
                 bail!("kite_drill lookouts requires hunt_players: true");
+            } else if *repeat == Some(true) || *between_wrecks == Some(true) {
+                bail!("kite_drill repeat and between_wrecks require hunt_players: true");
             }
             if *opportunistic == Some(true)
                 && (pilot.is_none()
@@ -1133,6 +1137,8 @@ async fn execute_step_inner(
                 min_hours: *min_hours,
                 hunt: hunt.as_deref(),
                 lookouts: lookouts.as_deref(),
+                repeat: *repeat == Some(true),
+                between_wrecks: *between_wrecks == Some(true),
                 opportunistic: *opportunistic == Some(true),
                 spar: spar.as_ref().map(|spar| combat::SparParams {
                     with: &spar.with,

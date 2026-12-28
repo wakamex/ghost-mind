@@ -3400,6 +3400,8 @@ fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_
         min_hours: None,
         hunt: None,
         lookouts: None,
+        repeat: false,
+        between_wrecks: false,
         opportunistic: false,
         spar: None,
     }
@@ -3789,6 +3791,15 @@ async fn track_invalidates_cached_coast_tau_s_when_ship_item_id_changes() {
     let _ = shoot_back(&mut game, &json!(RAILGUN_ID), "p-1", None, 250.0, &options).await.unwrap();
     let tau2 = options.fight_track.track.lock().unwrap().coast_tau_s.expect("tau2");
     assert!((tau2 - tau2_expected).abs() < 0.05, "expected refreshed tau ~{tau2_expected:.3}, got {tau2:.3}");
+}
+
+#[test]
+fn should_switch_hunt_target_prefers_friendly_focus_and_clearly_better_odds() {
+    assert!(should_switch_hunt_target(0.20, 0.70, false, 0.20, 0.70, true));
+    assert!(!should_switch_hunt_target(0.20, 0.70, true, 0.20, 0.70, false));
+    assert!(should_switch_hunt_target(0.30, 0.70, false, 0.10, 0.70, false));
+    assert!(should_switch_hunt_target(0.10, 0.60, false, 0.12, 0.85, false));
+    assert!(!should_switch_hunt_target(0.10, 0.70, false, 0.10, 0.75, false));
 }
 
 #[tokio::test(start_paused = true)]

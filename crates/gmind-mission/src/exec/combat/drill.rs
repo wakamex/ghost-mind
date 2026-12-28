@@ -160,6 +160,9 @@ enum HuntPick {
         pilot_id: u64,
         ball_id: String,
         moves: Vec<String>,
+        max_loss: f64,
+        min_win: f64,
+        friendly_focus: bool,
     },
     None {
         why: String,
@@ -248,6 +251,7 @@ async fn pick_hunt_target(
         min_win: f64,
         way_name: String,
         moves: Vec<String>,
+        friendly_focus: bool,
     }
 
     let min_hours = params.min_hours.unwrap_or(DEFAULT_HUNT_MIN_HOURS);
@@ -281,6 +285,7 @@ async fn pick_hunt_target(
         let own_ball_id = ball_id_text(&state["ball_id"]);
 
         let mut strangers: Vec<(u64, &Value)> = Vec::new();
+        let mut friendly_on_grid = false;
         let mut unresolved_others = 0usize;
         for ship in ships["ships"].as_array().into_iter().flatten() {
             if ship["npc"] == true {
@@ -295,7 +300,11 @@ async fn pick_hunt_target(
                 }
                 continue;
             };
-            if me_id == pid || is_friend_or_tribe(client, ship, pid, &ctx.limits) {
+            if me_id == pid {
+                continue;
+            }
+            if is_friend_or_tribe(client, ship, pid, &ctx.limits) {
+                friendly_on_grid = true;
                 continue;
             }
             if let Some(bid) = ball_id_text(&ship["ball_id"])
@@ -435,6 +444,7 @@ async fn pick_hunt_target(
                                 continue;
                             }
                         }
+                        let friendly_focus = friendly_on_grid && (min_win < 0.99 || max_loss > 0.01);
                         candidates.push(HuntCandidate {
                             pid,
                             pilot_name: pilot_name.to_owned(),
@@ -447,6 +457,7 @@ async fn pick_hunt_target(
                             min_win,
                             way_name,
                             moves,
+                            friendly_focus,
                         });
                     }
                     Ok(_) => {}
@@ -454,10 +465,12 @@ async fn pick_hunt_target(
             }
         }
 
-        // Rank qualifying targets by fairest duel odds: lowest worst-case loss, highest worst-case win, then nearest range.
+        // Rank qualifying targets: friendly focus-fire first when it raises odds, then lowest
+        // worst-case loss, highest worst-case win, and nearest range.
         candidates.sort_by(|a, b| {
-            a.max_loss
-                .total_cmp(&b.max_loss)
+            b.friendly_focus
+                .cmp(&a.friendly_focus)
+                .then_with(|| a.max_loss.total_cmp(&b.max_loss))
                 .then_with(|| b.min_win.total_cmp(&a.min_win))
                 .then_with(|| a.range_m.total_cmp(&b.range_m))
         });
@@ -501,6 +514,9 @@ async fn pick_hunt_target(
                                         pilot_id: cand.pid,
                                         ball_id: cand.ball_id,
                                         moves: cand.moves,
+                                        max_loss: cand.max_loss,
+                                        min_win: cand.min_win,
+                                        friendly_focus: cand.friendly_focus,
                                     });
                                 }
                             } else {
@@ -878,6 +894,10 @@ pub struct KiteDrillParams<'a> {
     pub hunt: Option<&'a crate::step::HuntRoster>,
     /// Optional patrol lookouts to visit in order during `hunt_players`.
     pub lookouts: Option<&'a [crate::step::WreckLookout]>,
+    /// Keep hunting across passes until fuel, slugs, hull, or an order on the stack ends it.
+    pub repeat: bool,
+    /// Run one `wreck_round` over known wreck fields between passes when no targets qualify.
+    pub between_wrecks: bool,
     /// When `pilot` is not in `list_ships` on an armed drill, switch to a qualifying solo target in view with verified duel-policy odds.
     pub opportunistic: bool,
     /// A drill against the one manned ship whose pilot agrees to each slug, in place of NPC ships.
@@ -1336,7 +1356,7 @@ async fn execute_kite_drill_inner(
                 fallback.watch = Duration::ZERO;
                 let empty = std::collections::HashSet::new();
                 match pick_hunt_target(client, &fallback, ctx, true, &empty).await? {
-                    HuntPick::Picked { pilot_id: new_pid, ball_id, moves } => {
+                    HuntPick::Picked { pilot_id: new_pid, ball_id, moves, .. } => {
                         ctx.options.log_decision(
                             "target_switch",
                             json!({
@@ -1367,6 +1387,78 @@ async fn execute_kite_drill_inner(
     run_drill_engagement(client, params, initial_pilot_ship, opens, ctx, logged_summary).await
 }
 
+/// Returns `true` when a new candidate is clearly better than the current hunt target:
+/// friendly focus-fire raises odds, death risk is at least 15 percentage points lower,
+/// or death risk is comparable (+5 pp) while win odds are at least 20 percentage points higher.
+pub(crate) fn should_switch_hunt_target(
+    current_loss: f64,
+    current_win: f64,
+    current_focus: bool,
+    cand_loss: f64,
+    cand_win: f64,
+    cand_focus: bool,
+) -> bool {
+    if cand_focus && !current_focus {
+        return true;
+    }
+    if cand_loss + 0.15 < current_loss {
+        return true;
+    }
+    cand_loss <= current_loss + 0.05 && cand_win > current_win + 0.20
+}
+
+/// Checks whether an open-ended hunt should stop for fuel, slugs, hull, or a new mission on stack.
+async fn hunt_stop_condition(
+    client: &mut impl GhostClient,
+    ctx: &ExecContext<'_>,
+    stacked_before: &[String],
+) -> Option<String> {
+    if let Some(id) = new_mission_on_stack(ctx.options, stacked_before) {
+        return Some(format!("mission \"{id}\" was put on the stack"));
+    }
+    let vitals = client.call("get_vitals", json!({})).await.ok();
+    let ship_state = client.call("get_ship_state", json!({})).await.ok();
+    if let Some(ref v) = vitals {
+        let hull_dmg = v["hull_damage"].as_f64().unwrap_or(0.0);
+        if hull_dmg > ctx.baseline_hull_damage + 1.0 {
+            return Some(format!("hull damaged ({hull_dmg:.0} > baseline {:.0})", ctx.baseline_hull_damage));
+        }
+        let policy = &ctx.options.overlay.fuel;
+        if policy.bingo_enforced()
+            && let Some(fuel_kg) = crate::fuel::tank_fuel_kg(v)
+        {
+            let sys = ship_state.as_ref().and_then(|s| s["solar_system_id"].as_u64()).unwrap_or(0);
+            let pos = ship_state.as_ref().and_then(|s| parse_vec3(&s["position"]));
+            let cargo = client.call("list_cargo", json!({})).await.ok();
+            let casts = policy.estimate_return_casts(sys, pos, false);
+            let hr = crate::fuel::compute_fuel_headroom(
+                fuel_kg,
+                cargo.as_ref(),
+                policy.effective_per_cast_kg(),
+                casts,
+                policy.effective_escape_reserve_kg(),
+            );
+            if hr.below_bingo {
+                return Some(format!(
+                    "fuel below bingo floor (total {:.0} kg < {:.0} kg)",
+                    hr.total_fuel_kg, hr.bingo_floor_kg
+                ));
+            }
+        }
+    }
+    if let Some(min_slugs) = ctx.options.overlay.slugs.effective_min_slugs() {
+        let modules = client.call("list_abilities", json!({})).await.ok();
+        let cargo = client.call("list_cargo", json!({})).await.ok();
+        if let Some(ref c) = cargo {
+            let count = crate::slug_print::count_slugs_aboard(modules.as_ref(), c);
+            if count.total < min_slugs {
+                return Some(format!("slugs below floor ({} < {min_slugs})", count.total));
+            }
+        }
+    }
+    None
+}
+
 async fn execute_hunt_players(
     client: &mut impl GhostClient,
     params: &KiteDrillParams<'_>,
@@ -1388,126 +1480,224 @@ async fn execute_hunt_players(
     let mut all_skips: Vec<String> = Vec::new();
     let mut last_why = String::new();
     let mut stop_reason: Option<String> = None;
+    let mut last_decision_key: Option<String> = None;
+    let mut last_picked: Option<(u64, f64, f64, bool)> = None;
+    let mut announce_once = |options: &RunOptions, kind: &str, key: String, msg: String| {
+        if last_decision_key.as_deref() != Some(key.as_str()) {
+            last_decision_key = Some(key);
+            options.log_decision("hunt_decision", json!({"kind": kind, "reason": &msg}));
+            options.say(&msg);
+        }
+    };
 
-    'lookouts: for (spot_idx, spot) in spots.iter().enumerate() {
-        if let Some(lookout) = spot {
-            let spot_name = lookout
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("lookout {}", spot_idx + 1));
-            let ship_pos = client
-                .call("get_ship_state", json!({}))
-                .await
-                .ok()
-                .and_then(|s| parse_vec3(&s["position"]));
-            let far = ship_pos.is_none_or(|here| norm(sub(lookout.point, here)) > crate::exec::wreck::DEFAULT_CAST_OVER_M);
-            if far {
-                match on_heap(|| {
-                    crate::exec::cast::cast_near(
-                        client,
-                        None,
-                        Some(lookout.point),
-                        None,
-                        false,
-                        ctx.baseline_hull_damage,
-                        ctx.options,
-                    )
-                })
-                .await
-                {
-                    Ok(_) => {}
-                    Err(err) if err.is::<crate::exec::escape::Interrupted>() => return Err(err),
-                    Err(err) => {
-                        let msg = format!("{spot_name}: {err:#}");
-                        ctx.options.log_decision(
-                            "hunt_lookout_skipped",
-                            json!({"lookout": spot_name, "point": lookout.point, "reason": format!("{err:#}")}),
-                        );
-                        all_skips.push(msg);
-                        continue;
+    'hunt: loop {
+        if params.repeat
+            && let Some(why) = hunt_stop_condition(client, ctx, &stacked_before).await
+        {
+            announce_once(ctx.options, "stopped", format!("stop:{why}"), format!("hunt stopped: {why}"));
+            stop_reason = Some(why);
+            break 'hunt;
+        }
+        let pass_engagements_before = engagements.len();
+
+        'lookouts: for (spot_idx, spot) in spots.iter().enumerate() {
+            if let Some(lookout) = spot {
+                let spot_name = lookout
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("lookout {}", spot_idx + 1));
+                let ship_pos = client
+                    .call("get_ship_state", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|s| parse_vec3(&s["position"]));
+                let far = ship_pos.is_none_or(|here| norm(sub(lookout.point, here)) > crate::exec::wreck::DEFAULT_CAST_OVER_M);
+                if far {
+                    match on_heap(|| {
+                        crate::exec::cast::cast_near(
+                            client,
+                            None,
+                            Some(lookout.point),
+                            None,
+                            false,
+                            ctx.baseline_hull_damage,
+                            ctx.options,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(err) if err.is::<crate::exec::escape::Interrupted>() => return Err(err),
+                        Err(err) => {
+                            let msg = format!("{spot_name}: {err:#}");
+                            ctx.options.log_decision(
+                                "hunt_lookout_skipped",
+                                json!({"lookout": spot_name, "point": lookout.point, "reason": format!("{err:#}")}),
+                            );
+                            all_skips.push(msg);
+                            continue;
+                        }
                     }
                 }
+            }
+
+            let mut tried_balls: std::collections::HashSet<String> = std::collections::HashSet::new();
+            loop {
+                if let Some(id) = new_mission_on_stack(ctx.options, &stacked_before) {
+                    let why = format!("mission \"{id}\" was put on the stack");
+                    announce_once(ctx.options, "stopped", format!("stop:{why}"), format!("hunt stopped: {why}"));
+                    stop_reason = Some(why);
+                    break 'hunt;
+                }
+                let remaining_shots = params.max_shots.saturating_sub(total_shots);
+                if remaining_shots == 0 {
+                    stop_reason = Some("all shots fired".to_owned());
+                    break 'hunt;
+                }
+                let remaining_kills = params.max_kills.map(|cap| cap.saturating_sub(total_kills));
+                if remaining_kills == Some(0) {
+                    stop_reason = Some("enough targets destroyed".to_owned());
+                    break 'hunt;
+                }
+                let mut look_params = params.clone();
+                look_params.max_shots = remaining_shots;
+                look_params.max_kills = remaining_kills;
+                match pick_hunt_target(client, &look_params, ctx, false, &tried_balls).await? {
+                    HuntPick::None { why, skips } => {
+                        last_why = why;
+                        for s in skips {
+                            if !all_skips.contains(&s) {
+                                all_skips.push(s);
+                            }
+                        }
+                        break;
+                    }
+                    HuntPick::Picked { pilot_id, ball_id, moves, max_loss, min_win, friendly_focus } => {
+                        let focus_note = if friendly_focus { " (focusing with friendly ship)" } else { "" };
+                        let switched = last_picked.is_some_and(|(prev_pid, prev_loss, prev_win, prev_focus)| {
+                            prev_pid != pilot_id
+                                && should_switch_hunt_target(
+                                    prev_loss,
+                                    prev_win,
+                                    prev_focus,
+                                    max_loss,
+                                    min_win,
+                                    friendly_focus,
+                                )
+                        });
+                        last_picked = Some((pilot_id, max_loss, min_win, friendly_focus));
+                        if switched {
+                            announce_once(
+                                ctx.options,
+                                "switched",
+                                format!("switched:{pilot_id}:{ball_id}"),
+                                format!("hunt switched to better target pilot {pilot_id} (ball {ball_id}){focus_note}"),
+                            );
+                        } else {
+                            announce_once(
+                                ctx.options,
+                                "chose",
+                                format!("chose:{pilot_id}:{ball_id}"),
+                                format!("hunt chose pilot {pilot_id} (ball {ball_id}){focus_note}"),
+                            );
+                        }
+                        let mut engage = look_params;
+                        engage.pilot = Some(pilot_id);
+                        let mut round_logged = false;
+                        let round_res =
+                            run_drill_engagement(client, engage, Some(ball_id.clone()), moves, ctx, &mut round_logged)
+                                .await;
+                        if round_logged {
+                            *logged_summary = true;
+                        }
+                        match round_res {
+                            Ok(mut out) => {
+                                out["pilot"] = json!(pilot_id);
+                                let shots = out["shots_fired"].as_u64().unwrap_or(0) as usize;
+                                let hits = out["hits"].as_u64().unwrap_or(0) as usize;
+                                let misses = out["misses"].as_u64().unwrap_or(0) as usize;
+                                let kills = out["kills"].as_u64().unwrap_or(0) as u32;
+                                let looted = out["looted"].as_u64().unwrap_or(0) as usize;
+                                let damage = out["damage"].as_f64().unwrap_or(0.0);
+                                let ended = out["ended"].as_str().unwrap_or("").to_owned();
+                                total_shots += shots;
+                                total_hits += hits;
+                                total_misses += misses;
+                                total_kills += kills;
+                                total_looted += looted;
+                                total_damage += damage;
+                                engagements.push(out);
+                                if kills == 0 {
+                                    tried_balls.insert(ball_id);
+                                }
+                                if ended.starts_with(BROKE_OFF)
+                                    || ended.contains("was put on the stack")
+                                    || ended.contains("does not fire")
+                                    || ended.contains("stays \"")
+                                {
+                                    announce_once(
+                                        ctx.options,
+                                        "stopped",
+                                        format!("stop:{ended}"),
+                                        format!("hunt stopped: {ended}"),
+                                    );
+                                    stop_reason = Some(ended);
+                                    break 'hunt;
+                                }
+                            }
+                            Err(err) if err.is::<crate::exec::escape::Interrupted>() => return Err(err),
+                            Err(err) => {
+                                tried_balls.insert(ball_id);
+                                let msg = format!("pilot {pilot_id}: {err:#}");
+                                if !all_skips.contains(&msg) {
+                                    all_skips.push(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if stop_reason.is_some() {
+                break 'lookouts;
             }
         }
 
-        let mut tried_balls: std::collections::HashSet<String> = std::collections::HashSet::new();
-        loop {
-            if let Some(id) = new_mission_on_stack(ctx.options, &stacked_before) {
-                stop_reason = Some(format!("mission \"{id}\" was put on the stack"));
-                break 'lookouts;
-            }
-            let remaining_shots = params.max_shots.saturating_sub(total_shots);
-            if remaining_shots == 0 {
-                stop_reason = Some("all shots fired".to_owned());
-                break 'lookouts;
-            }
-            let remaining_kills = params.max_kills.map(|cap| cap.saturating_sub(total_kills));
-            if remaining_kills == Some(0) {
-                stop_reason = Some("enough targets destroyed".to_owned());
-                break 'lookouts;
-            }
-            let mut look_params = params.clone();
-            look_params.max_shots = remaining_shots;
-            look_params.max_kills = remaining_kills;
-            match pick_hunt_target(client, &look_params, ctx, false, &tried_balls).await? {
-                HuntPick::None { why, skips } => {
-                    last_why = why;
-                    for s in skips {
-                        if !all_skips.contains(&s) {
-                            all_skips.push(s);
-                        }
-                    }
-                    break;
-                }
-                HuntPick::Picked { pilot_id, ball_id, moves } => {
-                    let mut engage = look_params;
-                    engage.pilot = Some(pilot_id);
-                    let mut round_logged = false;
-                    let round_res =
-                        run_drill_engagement(client, engage, Some(ball_id.clone()), moves, ctx, &mut round_logged)
-                            .await;
-                    if round_logged {
-                        *logged_summary = true;
-                    }
-                    match round_res {
-                        Ok(mut out) => {
-                            out["pilot"] = json!(pilot_id);
-                            let shots = out["shots_fired"].as_u64().unwrap_or(0) as usize;
-                            let hits = out["hits"].as_u64().unwrap_or(0) as usize;
-                            let misses = out["misses"].as_u64().unwrap_or(0) as usize;
-                            let kills = out["kills"].as_u64().unwrap_or(0) as u32;
-                            let looted = out["looted"].as_u64().unwrap_or(0) as usize;
-                            let damage = out["damage"].as_f64().unwrap_or(0.0);
-                            let ended = out["ended"].as_str().unwrap_or("").to_owned();
-                            total_shots += shots;
-                            total_hits += hits;
-                            total_misses += misses;
-                            total_kills += kills;
-                            total_looted += looted;
-                            total_damage += damage;
-                            engagements.push(out);
-                            if kills == 0 {
-                                tried_balls.insert(ball_id);
-                            }
-                            if ended.starts_with(BROKE_OFF)
-                                || ended.contains("was put on the stack")
-                                || ended.contains("does not fire")
-                                || ended.contains("stays \"")
-                            {
-                                stop_reason = Some(ended);
-                                break 'lookouts;
-                            }
-                        }
-                        Err(err) if err.is::<crate::exec::escape::Interrupted>() => return Err(err),
-                        Err(err) => {
-                            tried_balls.insert(ball_id);
-                            let msg = format!("pilot {pilot_id}: {err:#}");
-                            if !all_skips.contains(&msg) {
-                                all_skips.push(msg);
-                            }
-                        }
+        if !params.repeat {
+            break 'hunt;
+        }
+        if engagements.len() == pass_engagements_before {
+            if params.between_wrecks {
+                announce_once(
+                    ctx.options,
+                    "between",
+                    "between:wreck_round".to_owned(),
+                    "hunt found no qualifying targets; running wreck_round in between".to_owned(),
+                );
+                let wreck_params = crate::exec::wreck::WreckRoundParams {
+                    lookouts: None,
+                    return_to: None,
+                    room: None,
+                    standoff_m: None,
+                    refuel: Some(true),
+                    fuel_floor_kg: None,
+                    min_fd_per_min: None,
+                    cast_over_m: None,
+                    nearby_m: None,
+                    scanner_id: None,
+                    clear: None,
+                };
+                match Box::pin(crate::exec::wreck::execute_wreck_round(client, &wreck_params, ctx)).await {
+                    Ok(_) => {}
+                    Err(err) if err.is::<crate::exec::escape::Interrupted>() => return Err(err),
+                    Err(err) => {
+                        ctx.options.log_decision(
+                            "hunt_between_error",
+                            json!({"error": format!("{err:#}")}),
+                        );
                     }
                 }
+            } else {
+                tokio::time::sleep(params.watch.min(Duration::from_secs(15))).await;
             }
         }
     }
