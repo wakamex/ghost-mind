@@ -27,14 +27,14 @@ pub enum MachineKind {
     Processor,
 }
 
-/// Classifies an industry module's `type_name` as `Processor` or `Printer`.
-pub fn classify_machine_kind(type_name: &str) -> MachineKind {
-    let lower = type_name.to_ascii_lowercase();
-    if lower.contains("processor") || lower.contains("refin") {
+/// The kind of an industry module of `list_industry` whose job runs now; a finished job only waits to be collected.
+pub fn running_kind(module: &Value) -> Option<MachineKind> {
+    let kind = if module["kind"] == "processor" {
         MachineKind::Processor
     } else {
         MachineKind::Printer
-    }
+    };
+    (module["job"]["state"] == "running").then_some(kind)
 }
 
 /// How a mission ended in the log.
@@ -44,16 +44,14 @@ pub enum EndKind {
     Done,
     Failed,
     Removed,
-    Skipped,
 }
 
-/// Parses a log record name (`mission_done`, `goal_failed`, `goal_removed`, `stack_skipped`) into its `EndKind`.
+/// Parses a log record name (`mission_done`, `goal_failed`, `goal_removed`) into its `EndKind`.
 pub fn parse_end_kind(record_name: &str) -> Option<EndKind> {
     match record_name {
         "mission_done" => Some(EndKind::Done),
         "goal_failed" => Some(EndKind::Failed),
         "goal_removed" => Some(EndKind::Removed),
-        "stack_skipped" => Some(EndKind::Skipped),
         _ => None,
     }
 }
@@ -161,17 +159,10 @@ impl ShipLog {
             "list_industry" => {
                 if let Some(modules) = result["modules"].as_array() {
                     let mut running = RunningMachines::default();
-                    for m in modules {
-                        let job = &m["job"];
-                        if job.is_null() || !job.is_object() {
-                            continue;
-                        }
-                        if job["state"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("running")) {
-                            let tname = m["type_name"].as_str().unwrap_or_default();
-                            match classify_machine_kind(tname) {
-                                MachineKind::Printer => running.printer = true,
-                                MachineKind::Processor => running.processor = true,
-                            }
+                    for kind in modules.iter().filter_map(running_kind) {
+                        match kind {
+                            MachineKind::Printer => running.printer = true,
+                            MachineKind::Processor => running.processor = true,
                         }
                     }
                     self.running = running;
@@ -190,7 +181,7 @@ impl ShipLog {
             "arbiter" => {
                 let goal = payload["goal_id"].as_str().unwrap_or_default();
                 let reason = payload["reason"].as_str().unwrap_or_default();
-                if goal.is_empty() {
+                if goal.is_empty() || self.ended_after(goal, ts_ms) {
                     return;
                 }
                 if is_daemon_act(goal) {
@@ -216,7 +207,9 @@ impl ShipLog {
                 }
             }
             "copilot_order" => {
-                if let Some(id) = payload["flies"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(id) = payload["flies"].as_str().filter(|s| !s.is_empty())
+                    && !self.ended_after(id, ts_ms)
+                {
                     let since_ms = self
                         .mission
                         .as_ref()
@@ -233,39 +226,55 @@ impl ShipLog {
                     });
                 }
             }
-            "mission_done" | "goal_failed" | "goal_removed" | "stack_skipped" => {
+            "mission_done" | "goal_failed" | "goal_removed" => {
                 let goal = payload["goal_id"].as_str().unwrap_or_default();
-                if goal.is_empty() || is_daemon_act(goal) {
+                if goal.is_empty()
+                    || is_daemon_act(goal)
+                    || self
+                        .last_ended
+                        .as_ref()
+                        .is_some_and(|last| last.at_ms > ts_ms)
+                {
                     return;
                 }
-                let kind = parse_end_kind(name);
                 let error = payload["error"]
                     .as_str()
-                    .or_else(|| payload["reason"].as_str())
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 self.last_ended = Some(EndedMission {
                     name: goal.to_owned(),
-                    kind,
+                    kind: parse_end_kind(name),
                     error,
                     at_ms: ts_ms,
                 });
-                if self.mission.as_ref().is_some_and(|m| m.name == goal) {
-                    self.mission = None;
-                }
+                self.stop_flying(goal, ts_ms);
             }
-            "round_done" => {
-                // A repeating round is resting until its next arbiter line.
-                let goal = payload["goal_id"].as_str().unwrap_or_default();
-                if goal.is_empty() || self.mission.as_ref().is_some_and(|m| m.name == goal) {
-                    self.mission = None;
-                }
+            // A skipped mission ended earlier, and a repeating round rests until its next arbiter line.
+            "stack_skipped" | "round_done" => {
+                self.stop_flying(payload["goal_id"].as_str().unwrap_or_default(), ts_ms);
             }
             "start" => {
                 self.own_act = None;
             }
             _ => {}
         }
+    }
+
+    /// Whether the mission ended after this time, so that a line which comes late does not bring it back.
+    fn ended_after(&self, goal: &str, ts_ms: i64) -> bool {
+        self.last_ended
+            .as_ref()
+            .is_some_and(|last| last.name == goal && last.at_ms > ts_ms)
+    }
+
+    fn stop_flying(&mut self, goal: &str, ts_ms: i64) {
+        self.mission
+            .take_if(|mission| mission.name == goal && mission.at_ms <= ts_ms);
+    }
+
+    /// Whether gmind rests; no mode at all counts as rest.
+    pub fn is_resting(&self) -> bool {
+        matches!(self.mode.as_str(), "" | "Rest")
     }
 
     pub fn is_escaping(&self) -> bool {
@@ -283,26 +292,14 @@ impl ShipLog {
     /// Returns true when the ship is actively working based on mode, movement, or running machines
     /// alone (ignoring the 1,200 s mission-freshness rule, for idle alarms).
     pub fn works_without_mission(&self) -> bool {
-        self.is_escaping()
-            || self.is_moving()
-            || self.is_printing()
-            || (!self.mode.is_empty()
-                && !self.mode.eq_ignore_ascii_case("Idle")
-                && !self.mode.eq_ignore_ascii_case("Parked"))
+        !self.is_resting() || self.is_moving() || self.is_printing()
     }
 
     /// Returns the active mission at `now_ms`, dropping missions that have not been touched for
     /// `FORGOTTEN_MS` (1,200 s) while the ship is at rest.
     pub fn active_mission(&self, now_ms: i64) -> Option<&MissionState> {
-        let m = self.mission.as_ref()?;
-        if !self.is_moving()
-            && !self.is_printing()
-            && !self.is_escaping()
-            && now_ms.saturating_sub(m.at_ms) >= FORGOTTEN_MS
-        {
-            return None;
-        }
-        Some(m)
+        let forgotten = |m: &&MissionState| self.is_resting() && now_ms - m.at_ms > FORGOTTEN_MS;
+        self.mission.as_ref().filter(|m| !forgotten(m))
     }
 
     /// High-level ship activity at `now_ms`, in strict priority order:
@@ -312,7 +309,7 @@ impl ShipLog {
             ShipActivity::Escaping
         } else if self.is_moving() {
             ShipActivity::Moving
-        } else if self.is_printing() || self.active_mission(now_ms).is_some() || self.works_without_mission() {
+        } else if self.works_without_mission() || self.active_mission(now_ms).is_some() {
             ShipActivity::Working
         } else {
             ShipActivity::Idle
@@ -346,7 +343,7 @@ mod tests {
             "name": "list_industry",
             "result": {
                 "modules": [
-                    {"type_name": "Ore Processor", "job": {"state": "running"}},
+                    {"type_name": "Ore Processor", "kind": "processor", "job": {"state": "running"}},
                     {"type_name": "Assembler", "job": {"state": "completed"}}
                 ]
             }
@@ -361,7 +358,9 @@ mod tests {
     fn mission_lifecycle_forgotten_rule_out_of_order_and_serde_round_trip() {
         let mut log = ShipLog::default();
         // Order arrives before execution
-        log.feed(&json!({"ts_ms": 10_000, "name": "copilot_order", "payload": {"flies": "haul-1"}}));
+        log.feed(
+            &json!({"ts_ms": 10_000, "name": "copilot_order", "payload": {"flies": "haul-1"}}),
+        );
         assert_eq!(log.mission.as_ref().unwrap().since_ms, 10_000);
         assert!(!log.mission.as_ref().unwrap().begun);
 
@@ -380,9 +379,9 @@ mod tests {
         assert!(log.own_act.is_some());
 
         // Forgotten after 1,200 s at rest
-        assert!(log.active_mission(20_000 + FORGOTTEN_MS - 1).is_some());
-        assert!(log.active_mission(20_000 + FORGOTTEN_MS).is_none());
-        assert_eq!(log.activity(20_000 + FORGOTTEN_MS), ShipActivity::Idle);
+        assert!(log.active_mission(20_000 + FORGOTTEN_MS).is_some());
+        assert!(log.active_mission(20_001 + FORGOTTEN_MS).is_none());
+        assert_eq!(log.activity(20_001 + FORGOTTEN_MS), ShipActivity::Idle);
 
         // Speed >= 5.0 m/s counts as moving
         log.feed(&json!({"ts_ms": 30_000, "name": "get_ship_state", "result": {"speed": 5.0}}));
@@ -405,5 +404,56 @@ mod tests {
         let json_str = serde_json::to_string(&log).unwrap();
         let restored: ShipLog = serde_json::from_str(&json_str).unwrap();
         assert_eq!(restored, log);
+    }
+
+    fn fed(records: &[(i64, &str, Value)]) -> ShipLog {
+        let mut log = ShipLog::default();
+        for (ts_ms, name, payload) in records {
+            log.feed(&json!({"ts_ms": ts_ms, "name": name, "payload": payload}));
+        }
+        log
+    }
+
+    #[test]
+    fn a_ship_in_the_mode_rest_is_idle_and_one_in_a_mission_works_for_as_long_as_it_takes() {
+        let rests = fed(&[(1, "mode", json!({"from": "Mission", "to": "Rest"}))]);
+        assert!(!rests.works_without_mission());
+        assert_eq!(rests.activity(2), ShipActivity::Idle);
+        let waits = fed(&[
+            (1, "mode", json!({"to": "Mission"})),
+            (2, "arbiter", json!({"goal_id": "haul-1"})),
+        ]);
+        assert!(waits.active_mission(10 * FORGOTTEN_MS).is_some());
+        assert_eq!(waits.activity(10 * FORGOTTEN_MS), ShipActivity::Working);
+    }
+
+    #[test]
+    fn a_skipped_mission_and_a_waiting_round_do_not_fly_and_replace_no_end() {
+        let goal = |goal: &str| json!({"goal_id": goal});
+        let mut records = vec![
+            (1, "arbiter", goal("a")),
+            (2, "mission_done", goal("a")),
+            (3, "arbiter", goal("round")),
+        ];
+        for name in ["stack_skipped", "round_done"] {
+            records.push((4, name, goal("round")));
+            let log = fed(&records);
+            assert!(log.mission.is_none());
+            assert_eq!(log.last_ended.unwrap().name, "a");
+            records.pop();
+        }
+    }
+
+    #[test]
+    fn lines_that_come_late_neither_bring_a_mission_back_nor_end_the_one_that_flies() {
+        let goal = json!({"goal_id": "a"});
+        let over = fed(&[
+            (10, "arbiter", goal.clone()),
+            (60, "mission_done", goal.clone()),
+            (50, "arbiter", goal.clone()),
+        ]);
+        assert!(over.mission.is_none());
+        let again = fed(&[(70, "arbiter", goal.clone()), (60, "goal_failed", goal)]);
+        assert!(again.mission.is_some());
     }
 }
