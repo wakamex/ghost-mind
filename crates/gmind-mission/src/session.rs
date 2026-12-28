@@ -121,6 +121,30 @@ const CALLED_OFF: &str = "called off";
 const SAME_FLIGHT_M: f64 = 5.0;
 /// How often the loop looks for a repair unit that was left on. One that is told to stop still ends its run of up to 13 s.
 const STOP_REPAIR_TICKS: u64 = 16;
+/// Returns `true` when `error` is a transient refusal from a game session still finishing login
+/// (such as `WalletAddressMissing` right after reconnect/restart), so the goal waits with backoff
+/// without consuming its retry attempts.
+fn is_session_loading_refusal(error: &str) -> bool {
+    let low = error.to_ascii_lowercase();
+    low.contains("walletaddressmissing")
+        || low.contains("session not ready")
+        || low.contains("character not loaded")
+        || low.contains("still loading")
+}
+
+#[cfg(test)]
+mod session_loading_tests {
+    use super::is_session_loading_refusal;
+
+    #[test]
+    fn wallet_address_missing_is_treated_as_transient_session_loading() {
+        assert!(is_session_loading_refusal(
+            "game_error (-32000): The game refused it (WalletAddressMissing); the same call fails again until the situation changes"
+        ));
+        assert!(!is_session_loading_refusal("game_error (-32000): invalid_params"));
+    }
+}
+
 /// The goal ids of some orders of the daemon's own.
 const PARKING: &str = "P1:park";
 const HOLDING: &str = "P1:hold";
@@ -4121,6 +4145,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let is_feral_yield = error.contains(crate::exec::wreck::YIELD_FERAL_FIGHT);
         let is_gone = is_removed || !self.state.goals.iter().any(|goal| goal.id == goal_id);
         if is_gone || is_feral_yield || [stop_requested, swap_requested, park_requested].iter().any(|to| self.is_asked(*to).is_some()) {
+            return;
+        }
+        if is_session_loading_refusal(error) {
+            self.ship.refusals.note(goal_id);
+            self.options.log_decision(
+                "goal_waits_for_session",
+                json!({"goal_id": goal_id, "error": error}),
+            );
             return;
         }
 
