@@ -189,6 +189,110 @@ mod session_loading_tests {
         assert_eq!(SessionLoadingWait::note(&mut waits, "hunt", t0 + Duration::from_secs(300)), None);
         assert!(SessionLoadingWait::remaining(&waits, "hunt", t0 + Duration::from_secs(300)).is_none());
     }
+
+    #[tokio::test]
+    async fn pick_opportunistic_target_enforces_opt_in_roe_min_hours_solo_and_duel_policy() {
+        use crate::duel::DuelPolicy;
+        use crate::overlay::LocalOverlay;
+        use gmind_client::MockClient;
+
+        let policy = DuelPolicy::from_json_str(
+            &json!({
+                "schema": "ghost.duel_policy.v1",
+                "generated_utc": "unix:1000",
+                "valid_until_utc": "unix:5000",
+                "us_pilot": "TestPilot",
+                "us_hull_hp": 1000.0,
+                "us_weapon_range_m": 45_000.0,
+                "us_leap_speed_mps": 2_000.0,
+                "gate": {"min_p10_win": 0.90, "max_p90_lose": 0.05},
+                "strategies": {"orbit": ["otherwise: close to 4 km"]},
+                "openings": {
+                    "Striker": {
+                        "pilot": "Pilot-42001",
+                        "opens": [{
+                            "max_range_m": 20_000.0,
+                            "ways": [{
+                                "way": "orbit",
+                                "kills": [0.95, 0.95, 0.95],
+                                "dies": [0.02, 0.02, 0.02],
+                                "retreat_hp_frac": 0.40
+                            }]
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "solar_system_id": 30_000_001, "speed": 0.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "fuel": 1000.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0}));
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{
+                "ball_id": "b-42001",
+                "pilot_name": "Pilot-42001",
+                "name": "Striker",
+                "pilot_id": 42001,
+                "type_name": "Striker",
+                "distance": 12_000.0,
+                "speed": 100.0,
+                "npc": false
+            }]}),
+        );
+        let mut snap = crate::safety::read_safety_snapshot(&mut client, &crate::safety::SafetyLimits::default())
+            .await
+            .unwrap();
+
+        // 1. Opt-in off by default -> None.
+        let mut overlay = LocalOverlay::default();
+        assert!(!overlay.opportunistic_attack);
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+
+        // 2. Enabled -> picks qualifying solo target.
+        overlay.opportunistic_attack = true;
+        assert!(!snap.all_players.is_empty(), "all_players empty");
+        policy
+            .attack(
+                2_000_000,
+                &snap.all_players[0].ship_name,
+                &snap.all_players[0].name,
+                snap.all_players[0].distance_m,
+            )
+            .unwrap();
+        assert_eq!(
+            pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000),
+            Some((42001, "Striker".to_owned(), 12_000.0))
+        );
+
+        // 3. never_attack skipped.
+        overlay.never_attack = Some(vec![42001]);
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+        overlay.never_attack = Some(vec![]);
+
+        // 4. opportunistic_min_hours skips unknown or below-floor pilots.
+        overlay.opportunistic_min_hours = Some(20.0);
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+        overlay.pilot_hours.insert("42001".into(), 10.0);
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+        overlay.pilot_hours.insert("42001".into(), 25.0);
+        assert!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000).is_some());
+
+        // 5. hull_frac <= retreat_hp_frac (0.4) skipped.
+        snap.hull_damage = 650.0;
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+        snap.hull_damage = 0.0;
+
+        // 6. >1 stranger on grid -> skipped (solo only).
+        let mut second = snap.all_players[0].clone();
+        second.pilot_id = Some(42002);
+        snap.all_players.push(second);
+        assert_eq!(pick_opportunistic_target(&snap, &overlay, &policy, Some(1), 2_000_000), None);
+    }
 }
 
 /// Pure selector for overlay-driven `P0:opportunistic_attack`: picks the best qualifying solo
@@ -217,7 +321,7 @@ fn pick_opportunistic_target(
             strangers += 1;
             continue;
         };
-        if self_character_id == Some(pid) {
+        if self_character_id == Some(pid) || ship.friend || ship.tribe_member {
             continue;
         }
         strangers += 1;
@@ -3615,6 +3719,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let (Some(modules), Some(cargo)) = (self.polls.cached_modules(), self.polls.cached_cargo()) else {
             return;
         };
+        let primary_weapons = crate::exec::gun_power::primary_weapon_kind_guns(modules)
+            .map(|(_, guns)| guns)
+            .unwrap_or_default();
+        if primary_weapons.is_empty()
+            || crate::exec::gun_power::powerable_gun_count(
+                modules,
+                tick.world.snap.power_output,
+                tick.world.snap.power_load,
+                &primary_weapons,
+            ) == 0
+        {
+            return;
+        }
         if count_slugs_aboard(Some(modules), cargo).total == 0 {
             return;
         }
