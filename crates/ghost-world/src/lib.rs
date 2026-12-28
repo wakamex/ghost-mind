@@ -98,6 +98,28 @@ pub fn lock_sibling_file(path: &std::path::Path) -> std::io::Result<std::fs::Fil
     Ok(file)
 }
 
+/// Attempts to acquire a non-blocking exclusive advisory lock on `lock_path`, creating parent
+/// directories as needed. Returns `Ok(Some(file))` when acquired, or `Ok(None)` when another
+/// process currently holds the lock.
+pub fn try_lock_exclusive_file(lock_path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 /// Writes `bytes` to a sibling temp file and renames it over `path`, retrying transient Windows
 /// `PermissionDenied` sharing errors when a concurrent reader holds the old file open.
 pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {

@@ -50,17 +50,19 @@ pub use arbiter::{
 };
 pub use daemon::{
     AutoUpdateConfig, AutoUpdateFetcher, CHARACTER_SHEET_POLL_INTERVAL, CharacterSheetTracker,
-    DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S, DAEMON_LEASE_TTL_S, DEFAULT_AUTO_UPDATE_INTERVAL_S,
-    DEFAULT_CLIENT_EXIT_AFTER_S, DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S,
-    DaemonConfig, DaemonControl, DaemonHealth, DaemonReport, DaemonStatus, EventSignals,
+    DAEMON_ALREADY_RUNNING_EXIT_CODE, DAEMON_CONTROLLER_ID, DAEMON_LEASE_RENEW_S,
+    DAEMON_LEASE_TTL_S, DEFAULT_AUTO_UPDATE_INTERVAL_S, DEFAULT_CLIENT_EXIT_AFTER_S,
+    DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S, DaemonConfig, DaemonControl,
+    DaemonHealth, DaemonInstanceLock, DaemonReport, DaemonStatus, EventSignals,
     LEASE_HEARTBEAT_MAX_AGE, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, MIN_AUTO_UPDATE_INTERVAL_S,
     PluginHook, ReconnectState, SWAP_RELAUNCH_EXIT_CODE, ShadowConfig, ShadowReport, StagedAutoUpdate,
-    SwapOptions, SwapReport, auto_update_path, check_daemon_health, classify_skills_pipe_event,
-    clear_control_file, default_daemon_dir, execute_daemon_swap, extract_system_security,
-    is_incoming_combat_hit, load_auto_update, park_requested, parse_combat_game_message,
-    read_daemon_status, record_skipped_update, run_shadow_session, save_auto_update,
-    spawn_detached_command, stop_requested, summarize_scan_signatures, swap_request_details,
-    swap_request_full, swap_requested, verify_staged_binary, write_park_request, write_stop_request,
+    SwapOptions, SwapReport, auto_update_path, canonical_daemon_lock_dir, check_daemon_health,
+    classify_skills_pipe_event, clear_control_file, daemon_game_lock_path, daemon_status_lock_path,
+    default_daemon_dir, execute_daemon_swap, extract_system_security, is_incoming_combat_hit,
+    load_auto_update, park_requested, parse_combat_game_message, read_daemon_status,
+    record_skipped_update, run_shadow_session, save_auto_update, spawn_detached_command,
+    stop_requested, summarize_scan_signatures, swap_request_details, swap_request_full,
+    swap_requested, verify_staged_binary, write_park_request, write_stop_request,
     write_swap_request, write_swap_request_full, write_swap_request_with,
 };
 pub use duel::{

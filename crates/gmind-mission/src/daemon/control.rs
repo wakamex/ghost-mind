@@ -68,6 +68,9 @@ impl ReconnectState {
 /// `--no-relaunch`, signalling an external supervisor (systemd, launchd, or wrapper loop) to
 /// relaunch the already-replaced executable inside the same supervisor lifecycle.
 pub const SWAP_RELAUNCH_EXIT_CODE: i32 = 75;
+/// Exit code returned by `gmind daemon run` when another daemon already holds the instance lock
+/// for the same status file or game client PID (so external supervisors do not spin-restart it).
+pub const DAEMON_ALREADY_RUNNING_EXIT_CODE: i32 = 76;
 /// Default check interval (seconds) for opt-in rolling automatic updates (`gmind update --edge --auto`).
 pub const DEFAULT_AUTO_UPDATE_INTERVAL_S: u64 = 120;
 /// Minimum allowed check interval (seconds) for automatic updates.
@@ -724,5 +727,154 @@ pub(crate) fn write_daemon_status(status_file: &Path, status: &DaemonStatus) {
 pub(crate) fn dispatch_hooks(hooks: &[PluginHook], event: &str, payload: &Value) {
     for hook in hooks {
         let _ = hook.invoke(event, payload);
+    }
+}
+
+/// Canonical per-user directory for cross-binary daemon locks (`daemon-game-<pid>.lock`),
+/// ignoring `GMIND_DAEMON_DIR` and `GMIND_OVERLAY` so two daemons launched with different flags
+/// or binaries still serialize on the same game client PID.
+pub fn canonical_daemon_lock_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").context("HOME environment variable is not set")?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("gmind"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join("gmind"));
+        }
+        let home = std::env::var_os("HOME").context("HOME environment variable is not set")?;
+        Ok(PathBuf::from(home).join(".config").join("gmind"))
+    }
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .context("LOCALAPPDATA environment variable is not set")?;
+        Ok(PathBuf::from(local).join("gmind"))
+    }
+}
+
+/// Canonical lock file guarding a specific running game client PID against duplicate daemons.
+pub fn daemon_game_lock_path(game_pid: u64) -> Result<PathBuf> {
+    Ok(canonical_daemon_lock_dir()?.join(format!("daemon-game-{game_pid}.lock")))
+}
+
+/// Lock file guarding a daemon's `status_file` against duplicate daemons sharing the same config.
+pub fn daemon_status_lock_path(status_file: &Path) -> PathBuf {
+    let mut name = status_file
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("daemon"));
+    name.push(".lock");
+    status_file.with_file_name(name)
+}
+
+fn lock_info_path(lock_path: &Path) -> PathBuf {
+    let mut name = lock_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("daemon.lock"));
+    name.push(".info.json");
+    lock_path.with_file_name(name)
+}
+
+/// OS-enforced non-blocking exclusive lock held for the lifetime of a `gmind daemon run` process
+/// or game-client session. Released automatically by the OS kernel even on abrupt termination.
+pub struct DaemonInstanceLock {
+    _file: std::fs::File,
+    info_path: PathBuf,
+}
+
+impl DaemonInstanceLock {
+    /// Attempts to claim `lock_path`. Returns `Ok(Ok(guard))` when acquired, or `Ok(Err(holder))`
+    /// describing the currently running daemon when another process already holds the lock.
+    pub fn acquire(
+        lock_path: &Path,
+        game_pid: Option<u64>,
+        stack_path: &Path,
+    ) -> Result<std::result::Result<Self, String>> {
+        let info_path = lock_info_path(lock_path);
+        match ghost_world::try_lock_exclusive_file(lock_path)
+            .with_context(|| format!("acquiring daemon lock {}", lock_path.display()))?
+        {
+            Some(file) => {
+                let exe = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let info = json!({
+                    "pid": std::process::id(),
+                    "exe": exe,
+                    "game_pid": game_pid,
+                    "stack": stack_path.display().to_string(),
+                    "started_ms": now_ms(),
+                });
+                if let Ok(bytes) = serde_json::to_vec_pretty(&info) {
+                    let _ = ghost_world::atomic_write_file(&info_path, &bytes);
+                }
+                Ok(Ok(Self { _file: file, info_path }))
+            }
+            None => Ok(Err(describe_lock_holder(&info_path))),
+        }
+    }
+}
+
+impl Drop for DaemonInstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.info_path);
+    }
+}
+
+fn describe_lock_holder(info_path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(info_path) else {
+        return "held by another running gmind daemon".to_owned();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return "held by another running gmind daemon".to_owned();
+    };
+    let pid = val["pid"].as_u64();
+    let exe = val["exe"].as_str().unwrap_or("");
+    let stack = val["stack"].as_str().unwrap_or("");
+    match (pid, !exe.is_empty(), !stack.is_empty()) {
+        (Some(p), true, true) => format!("held by pid {p} ({exe}, stack {stack})"),
+        (Some(p), true, false) => format!("held by pid {p} ({exe})"),
+        (Some(p), false, true) => format!("held by pid {p} (stack {stack})"),
+        (Some(p), false, false) => format!("held by pid {p}"),
+        _ => "held by another running gmind daemon".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_instance_lock_refuses_duplicate_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("daemon-game-4242.lock");
+        let stack = dir.path().join("stack.toml");
+
+        let guard = DaemonInstanceLock::acquire(&lock_path, Some(4242), &stack)
+            .unwrap()
+            .expect("first acquire should succeed");
+        let dup = DaemonInstanceLock::acquire(&lock_path, Some(4242), &stack)
+            .unwrap()
+            .err()
+            .expect("second concurrent acquire must be refused");
+        assert!(
+            dup.contains(&format!("pid {}", std::process::id())),
+            "duplicate error should name owning pid: {dup}"
+        );
+        assert!(dup.contains("stack.toml"), "duplicate error should name stack: {dup}");
+
+        drop(guard);
+        let reacquired = DaemonInstanceLock::acquire(&lock_path, Some(4242), &stack)
+            .unwrap()
+            .expect("acquire after drop must succeed");
+        drop(reacquired);
     }
 }

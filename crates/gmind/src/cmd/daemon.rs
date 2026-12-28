@@ -485,6 +485,25 @@ pub(crate) async fn cmd_daemon_run(
         _ => load_default_overlay()?,
     };
     overlay.fuel.load_home_mission()?;
+
+    // Enforce single-instance ownership on this status file before starting background tasks or
+    // touching control files so two daemons never race over the same ship or files.
+    let status_lock_path = gmind_mission::daemon_status_lock_path(&cfg.status_file);
+    let _status_lock = match gmind_mission::DaemonInstanceLock::acquire(
+        &status_lock_path,
+        None,
+        &cfg.stack_file,
+    )? {
+        Ok(guard) => guard,
+        Err(holder) => {
+            eprintln!(
+                "Refusing to start a second gmind daemon for {} ({holder}). Stop the existing daemon first.",
+                cfg.status_file.display()
+            );
+            std::process::exit(gmind_mission::DAEMON_ALREADY_RUNNING_EXIT_CODE);
+        }
+    };
+
     let sink = log_path
         .map(|p| LogSink::spawn(p, "gmind-daemon"))
         .transpose()?;
@@ -541,13 +560,49 @@ pub(crate) async fn cmd_daemon_run(
             fallback_cmd: fallback_cmd.map(str::to_owned),
         };
         // The session claims the lease only while something is under way.
+        // Before opening control pipes, claim the canonical per-game-client OS lock so a second
+        // daemon (even from a different binary or --status path) never flies the same ship.
         let opened = match connect().await {
-            Ok(connected) => Connections::open(connected, DAEMON_CONTROLLER_ID, false, sink.clone(), dead_man).await,
+            Ok((inst, client)) => {
+                let game_lock_path = gmind_mission::daemon_game_lock_path(inst.pid)?;
+                match gmind_mission::DaemonInstanceLock::acquire(
+                    &game_lock_path,
+                    Some(inst.pid),
+                    &cfg.stack_file,
+                )? {
+                    Ok(game_lock) => {
+                        match Connections::open((inst, client), DAEMON_CONTROLLER_ID, false, sink.clone(), dead_man)
+                            .await
+                        {
+                            Ok(flown) => Ok((flown, game_lock)),
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err(holder) => {
+                        drop(client);
+                        let msg = format!(
+                            "Refusing to guard game client pid {}: another gmind daemon is already running ({holder})",
+                            inst.pid
+                        );
+                        eprintln!("{msg}");
+                        if let Some(ref sink) = sink {
+                            sink.write(
+                                "decision",
+                                "daemon_refused_duplicate",
+                                json!({"game_pid": inst.pid, "reason": msg}),
+                            );
+                            sink.flush();
+                        }
+                        drop(_status_lock);
+                        std::process::exit(gmind_mission::DAEMON_ALREADY_RUNNING_EXIT_CODE);
+                    }
+                }
+            }
             Err(refused) => Err(refused),
         };
         let is_connected = opened.is_ok();
         let ended = match opened {
-            Ok(mut flown) => {
+            Ok((mut flown, _game_lock)) => {
                 reconnect.note_connected();
                 let mut options = RunOptions {
                     auto_escape: !stop_only,
