@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use nostr::nips::nip59::GiftWrapBuilder;
 use nostr::prelude::{
-    Event, EventBuilder, Filter, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind, PublicKey, RelayUrl, Tag,
+    Event, EventBuilder, Filter, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +52,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLIC_PROBE_SETTLE: Duration = Duration::from_millis(1_500);
 /// Identifier used on the throwaway kind 30078 probe event.
 const PROBE_REPORT_D: &str = "gmind-probe";
+/// NIP-40 expiration lifetime (seconds) for throwaway probe events so relays drop them quickly.
+const PROBE_EXPIRATION_S: u64 = 120;
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
@@ -682,6 +684,32 @@ async fn send_one(client: &nostr_sdk::prelude::Client, event: &Event, label: &st
     Ok(())
 }
 
+fn build_probe_events(
+    url: &RelayUrl,
+    alice: &Keys,
+    bob: &Keys,
+    expires_at: Timestamp,
+) -> Result<(Event, Event, Event), &'static str> {
+    let tag_relay = Tag::parse(["relay", url.as_str()]).map_err(|_| "failed to build relay tag")?;
+    let expiration = Tag::expiration(expires_at);
+    let list = EventBuilder::new(Kind::InboxRelays, "")
+        .tags([tag_relay, expiration.clone()])
+        .finalize(alice)
+        .map_err(|_| "failed to sign kind 10050 probe")?;
+    let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "relay check")
+        .tags([Tag::public_key(bob.public_key()), expiration.clone()])
+        .finalize_unsigned(alice.public_key());
+    let wrap = GiftWrapBuilder::new(bob.public_key(), rumor)
+        .extra_tags([expiration.clone()])
+        .finalize(alice)
+        .map_err(|_| "failed to sign kind 1059 probe")?;
+    let report = EventBuilder::new(Kind::ApplicationSpecificData, "{}")
+        .tags([Tag::identifier(PROBE_REPORT_D), Tag::public_key(bob.public_key()), expiration])
+        .finalize(alice)
+        .map_err(|_| "failed to sign kind 30078 probe")?;
+    Ok((list, wrap, report))
+}
+
 async fn probe_relay_inner(clean_url: &str, url: &RelayUrl, settle: Duration) -> RelayProbe {
     let began = Instant::now();
     let elapsed_ms = || Some(began.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
@@ -709,28 +737,14 @@ async fn probe_relay_inner(clean_url: &str, url: &RelayUrl, settle: Duration) ->
 
     let alice = Keys::generate();
     let bob = Keys::generate();
+    let expires_at = Timestamp::from(now_unix_secs().saturating_add(PROBE_EXPIRATION_S));
 
-    let Ok(tag_relay) = Tag::parse(["relay", url.as_str()]) else {
-        probe.error = Some("failed to build relay tag".into());
-        return probe;
-    };
-    let Ok(list) = EventBuilder::new(Kind::InboxRelays, "").tag(tag_relay).finalize(&alice) else {
-        probe.error = Some("failed to sign kind 10050 probe".into());
-        return probe;
-    };
-    let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "relay check")
-        .tag(Tag::public_key(bob.public_key()))
-        .finalize_unsigned(alice.public_key());
-    let Ok(wrap) = GiftWrapBuilder::new(bob.public_key(), rumor).finalize(&alice) else {
-        probe.error = Some("failed to sign kind 1059 probe".into());
-        return probe;
-    };
-    let Ok(report) = EventBuilder::new(Kind::ApplicationSpecificData, "{}")
-        .tags([Tag::identifier(PROBE_REPORT_D), Tag::public_key(bob.public_key())])
-        .finalize(&alice)
-    else {
-        probe.error = Some("failed to sign kind 30078 probe".into());
-        return probe;
+    let (list, wrap, report) = match build_probe_events(url, &alice, &bob, expires_at) {
+        Ok(events) => events,
+        Err(why) => {
+            probe.error = Some(why.into());
+            return probe;
+        }
     };
 
     let writer = match connect_one(url, &alice).await {
@@ -2033,5 +2047,21 @@ mod tests {
             .unwrap();
         assert!(rep2.changed, "strike 2 should drop persistently failing recommended relay: {rep2:?}");
         assert_eq!(rep2.relays, vec![r1, r2]);
+    }
+
+    #[test]
+    fn probe_events_carry_short_nip40_expiration() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        let expires_at = Timestamp::from(now_unix_secs().saturating_add(PROBE_EXPIRATION_S));
+
+        let (list, wrap, report) = build_probe_events(&url, &alice, &bob, expires_at).unwrap();
+        assert_eq!(list.tags.expiration(), Some(expires_at));
+        assert_eq!(wrap.tags.expiration(), Some(expires_at));
+        assert_eq!(report.tags.expiration(), Some(expires_at));
+
+        let unwrapped = nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&bob, &wrap).unwrap();
+        assert_eq!(unwrapped.rumor.tags.expiration(), Some(expires_at));
     }
 }
