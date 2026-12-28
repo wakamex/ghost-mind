@@ -6,8 +6,10 @@ use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
 use crate::exec::pace::{up_to, wait_out};
 use crate::group_fire::Stronger;
 use crate::runner::RunOptions;
-use crate::safety::{SafetyLimits, SafetySnapshot, player_refusal_reason, stronger_in_view};
-use crate::under_way::danger_meanwhile;
+use crate::safety::{
+    SafetyLimits, SafetySnapshot, player_refusal_reason, players_for_limits, stronger_in_view,
+};
+use crate::under_way::danger_meanwhile_for;
 use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -63,11 +65,20 @@ pub(crate) fn can_raise(modules: &Value) -> bool {
 pub(crate) fn why_it_stays_up(snap: &SafetySnapshot, limits: &SafetyLimits) -> Option<String> {
     let attacker = snap.aggressors.first().map(|ship| format!("{} attacks or locks the ship", ship.label()));
     let raiders = || snap.raiders_are_dangerous.then(|| "the raiders in view could do the ship great harm".to_owned());
-    let stronger = || stronger_in_view(snap, limits).first().map(Stronger::reason);
-    let players = || match snap.danger {
-        Some(_) => danger_meanwhile(snap, &limits.arms, DROPS_S),
-        // Without a Leap to get away by, their distance decides.
-        None => snap.all_players.iter().find_map(|player| player_refusal_reason(player, limits)),
+    // Do not trust an external target_shield reading to lower our own Displacement Shield until a
+    // live test proves a shielded ship cannot fire.
+    let mut unshielded_snap = snap.clone();
+    for player in &mut unshielded_snap.all_players {
+        player.target_shield = None;
+    }
+    let stronger = || stronger_in_view(&unshielded_snap, limits).first().map(Stronger::reason);
+    let players = || {
+        let active = players_for_limits(&unshielded_snap.all_players, limits);
+        match unshielded_snap.danger {
+            Some(_) => danger_meanwhile_for(&active, &unshielded_snap, &limits.arms, DROPS_S),
+            // Without a Leap to get away by, their distance decides.
+            None => active.iter().find_map(|player| player_refusal_reason(player, limits)),
+        }
     };
     let why = attacker.or_else(raiders).or_else(stronger).or_else(players)?;
     Some(format!("the shield stays up: {why}"))
@@ -235,5 +246,28 @@ mod tests {
         let (done, _) = goes(&mut game, true, &options).await;
         assert!(done.unwrap()["ordered"] == false && game.is_shielded() && game.calls["activate_module"] == 1);
         assert!((12.0..14.0).contains(&game.time_s), "{} s", game.time_s);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raised_target_shield_reading_never_lowers_our_own_shield() {
+        use crate::safety::read_safety_snapshot;
+        use crate::shields::{ShieldState, TargetShieldReading};
+
+        let mut game = ship(Shield::up());
+        game.players = vec![("Stranger", [3_000.0, 0.0, 0.0], [0.0; 3])];
+        let limits = SafetyLimits::default();
+        let mut snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+        assert_eq!(snap.all_players.len(), 1);
+        snap.all_players[0].target_shield = Some(TargetShieldReading {
+            state: ShieldState::Raised,
+            age_s: Some(1.0),
+            power_left_s: Some(3_600.0),
+            read_ms: Some(1_000),
+            power_until_ms: Some(3_601_000),
+        });
+        assert!(snap.all_players[0].is_shielded_non_aggressor());
+
+        let why = why_it_stays_up(&snap, &limits).expect("shield must stay up despite raised target_shield reading");
+        assert!(why.contains("the shield stays up"), "{why}");
     }
 }

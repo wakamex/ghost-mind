@@ -1122,8 +1122,13 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             Ok(Step::RenameShip { name: name.clone() })
         }
         "shield" => match tokens.as_slice() {
-            [_, to] if to == "up" || to == "down" => Ok(Step::Shield { up: to == "up" }),
-            _ => bail!("shield goes up or down (for example `shield up`)"),
+            [_, to] if to == "up" || to == "down" => {
+                Ok(Step::Shield { up: to == "up", beside_parked: None })
+            }
+            [_, to, flag] if to == "down" && flag == "beside_parked" => {
+                Ok(Step::Shield { up: false, beside_parked: Some(true) })
+            }
+            _ => bail!("shield goes up or down (for example `shield up` or `shield down beside_parked`)"),
         },
         "take_nearby" => {
             if tokens.len() < 2 {
@@ -1241,6 +1246,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         "laid_cast" => {
             let (mut system, mut point, mut along) = (None, None, Vec::new());
             let mut size_ls = None;
+            let mut beside_parked = None;
             let mut i = 1;
             while i < tokens.len() {
                 let tok = tokens[i].as_str();
@@ -1251,6 +1257,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     size_ls = Some(size.parse().context("invalid size_ls")?);
                 } else if let Some(name) = value("along") {
                     along.push(name.to_owned());
+                } else if tok == "beside_parked" {
+                    beside_parked = Some(true);
                 } else if tok == "point" {
                     point = Some(parse_plain_point(&tokens[i + 1..])?);
                     i += 3;
@@ -1259,7 +1267,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 }
                 i += 1;
             }
-            Ok(Step::LaidCast { system, point, size_ls, along })
+            Ok(Step::LaidCast { system, point, size_ls, along, beside_parked })
         }
         "duo_cast" => {
             let mut role = None;
@@ -2246,7 +2254,13 @@ fn format_plain_step(step: &Step) -> Result<String> {
             Ok(parts.join(" "))
         }
         Step::RenameShip { name } => Ok(format!("rename_ship \"{name}\"")),
-        Step::Shield { up } => Ok(format!("shield {}", if *up { "up" } else { "down" })),
+        Step::Shield { up, beside_parked } => {
+            if !*up && *beside_parked == Some(true) {
+                Ok("shield down beside_parked".into())
+            } else {
+                Ok(format!("shield {}", if *up { "up" } else { "down" }))
+            }
+        }
         Step::TakeNearby {
             object_type,
             count,
@@ -2418,7 +2432,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
         }
         Step::CrecheExit {} => Ok("creche_exit".into()),
-        Step::LaidCast { system, point, size_ls, along } => {
+        Step::LaidCast { system, point, size_ls, along, beside_parked } => {
             let mut s = "laid_cast".to_owned();
             if let Some(name) = system {
                 s.push_str(&format!(" system=\"{name}\""));
@@ -2431,6 +2445,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             for name in along {
                 s.push_str(&format!(" along=\"{name}\""));
+            }
+            if *beside_parked == Some(true) {
+                s.push_str(" beside_parked");
             }
             Ok(s)
         }
@@ -3215,8 +3232,11 @@ pub(crate) fn describe_step(step: &Step) -> String {
             format!("Load {what} into fitted \"{module}\"")
         }
         Step::RenameShip { name } => format!("Name the ship \"{name}\", which others see beside it"),
-        Step::Shield { up: true } => "Raise the Displacement Shield, which holds the ship still".into(),
-        Step::Shield { up: false } => "Lower the Displacement Shield once nobody around could harm the ship".into(),
+        Step::Shield { up: true, .. } => "Raise the Displacement Shield, which holds the ship still".into(),
+        Step::Shield { up: false, beside_parked: Some(true) } => {
+            "Lower the Displacement Shield (tolerating stationary non-attacking ships beyond 5 km)".into()
+        }
+        Step::Shield { up: false, .. } => "Lower the Displacement Shield once nobody around could harm the ship".into(),
         Step::TakeNearby {
             object_type, count, ..
         } => format!(
@@ -3784,7 +3804,7 @@ shade
         let m = parse_mission_doc_str(src).unwrap();
         assert_eq!(m.steps.len(), 9);
         assert!(check_mission_permissions(&m).is_empty());
-        let Step::LaidCast { system, point: None, size_ls: Some(2_500.5), along } = &m.steps[2].step else {
+        let Step::LaidCast { system, point: None, size_ls: Some(2_500.5), along, .. } = &m.steps[2].step else {
             panic!("{:?}", m.steps[2].step);
         };
         assert_eq!((system.as_deref(), along.join(", ")), (Some("SYS-B"), "Barge 1, Barge 2".into()));
@@ -3835,7 +3855,7 @@ shield down
         assert_eq!(step_required_scopes(&m.steps[7].step), ["observe", "ship"]);
         assert!(matches!(&m.steps[8].step, Step::Cast { along, .. } if *along == ["First Pilot", "Second"]));
         assert_eq!(step_required_scopes(&m.steps[10].step), ["observe", "ship"]);
-        let goes_up = |n: usize| matches!(m.steps[n].step, Step::Shield { up: true });
+        let goes_up = |n: usize| matches!(m.steps[n].step, Step::Shield { up: true, .. });
         assert_eq!([goes_up(10), goes_up(11)], [true, false]);
         for wrong in ["shield", "shield on", "shield up now"] {
             assert!(parse_mission_doc_str(&src.replace("shield up", wrong)).is_err(), "{wrong}");

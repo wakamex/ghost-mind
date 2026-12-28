@@ -606,6 +606,9 @@
       ]
     },
     "Resonance": {
+      "Debris": [
+        "Silica"
+      ],
       "Evaporite": [
         "Salts"
       ]

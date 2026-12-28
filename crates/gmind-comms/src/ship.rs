@@ -33,8 +33,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::{Instant, MissedTickBehavior};
 
-/// How often a report goes out.
+/// How often a report goes out when idle.
 pub const REPORT_EVERY: Duration = Duration::from_secs(20);
+/// How often a report goes out while ship state (position, vitals, shell, temperature) is changing.
+const ACTIVE_REPORT_EVERY: Duration = Duration::from_secs(5);
+/// Minimum spacing between sampled trail entries per state poll when values change.
+const STATE_SAMPLE_MS: u64 = 1_000;
+/// Maximum number of recent changed state samples bundled in each `now` report.
+const MAX_STATE_TRAIL: usize = 60;
+/// Fast-changing state polls whose 1 s changed samples are batched in `state_trail`.
+const TRAIL_STATE: [&str; 4] = ["get_ship_state", "get_vitals", "get_shell_status", "get_temperature"];
 /// Minimum spacing between two immediate reports triggered by a new player entering `list_ships`.
 const MIN_NEW_PLAYER_REPORT: Duration = Duration::from_secs(3);
 /// How long after one report of a list the next one waits, in reports.
@@ -69,17 +77,22 @@ const STATE: [&str; 6] =
 /// Sensitive local records that a ship-log receiver never stores, even from a future sender.
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 75] = [
+const NEWS: [&str; 80] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
     "client_stuck",
+    "daemon_disconnected",
+    "daemon_stopped",
     "held",
     "lease",
     "look_around",
     "attacked_by",
+    "auto_update_check_error",
     "auto_update_staged",
+    "auto_update_swap_error",
     "auto_update_swapping",
+    "auto_update_waiting",
     "can_put",
     "can_take",
     "cast_arrived",
@@ -440,6 +453,7 @@ pub fn unshare_ship(config: &Path, roster: &Path, name: &str) -> Result<()> {
 }
 
 /// A record of the daemon's log that others may get.
+#[derive(Clone)]
 struct Record {
     topic: &'static str,
     name: String,
@@ -535,6 +549,9 @@ impl ReceivedRecord {
 struct Ship {
     latest: BTreeMap<String, Record>,
     news: VecDeque<Record>,
+    state_trail: VecDeque<Record>,
+    last_sampled_ms: HashMap<String, u64>,
+    has_changed_state: bool,
 }
 
 impl Ship {
@@ -545,8 +562,32 @@ impl Ship {
                 self.news.pop_front();
             }
         } else {
+            if TRAIL_STATE.contains(&record.name.as_str()) {
+                match self.latest.get(&record.name) {
+                    None => self.has_changed_state = true,
+                    Some(prev) if prev.content != record.content => {
+                        self.has_changed_state = true;
+                        let due = self
+                            .last_sampled_ms
+                            .get(&record.name)
+                            .is_none_or(|&ms| record.at.0.saturating_sub(ms) >= STATE_SAMPLE_MS);
+                        if due {
+                            self.last_sampled_ms.insert(record.name.clone(), record.at.0);
+                            self.state_trail.push_back(record.clone());
+                            if self.state_trail.len() > MAX_STATE_TRAIL {
+                                self.state_trail.pop_front();
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             self.latest.insert(record.name.clone(), record);
         }
+    }
+
+    fn take_changed_state(&mut self) -> bool {
+        std::mem::take(&mut self.has_changed_state)
     }
 
     /// What there is to say on a topic, after a number that is another one when there is something new.
@@ -555,8 +596,9 @@ impl Ship {
             return self.latest.get(topic).map(|list| (list.content, list.line.clone()));
         }
         let state = self.latest.values().filter(|record| [START, NOW].contains(&record.topic));
-        let mut records: Vec<&Record> = state.chain(&self.news).collect();
+        let mut records: Vec<&Record> = state.chain(&self.news).chain(&self.state_trail).collect();
         records.sort_by_key(|record| record.at);
+        records.dedup_by_key(|record| record.at);
         let lines: Vec<&str> = records.iter().map(|record| &*record.line).collect();
         Some((records.last()?.at.0, lines.join("\n")))
     }
@@ -827,6 +869,7 @@ pub async fn show_ship(
     let mut told: HashMap<String, Option<String>> = HashMap::new();
     let poll_every = every.min(Duration::from_secs(1));
     let alert_pace = every.min(MIN_NEW_PLAYER_REPORT);
+    let active_pace = every.min(ACTIVE_REPORT_EVERY);
     let mut ticks = tokio::time::interval(poll_every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_sent: Option<Instant> = None;
@@ -842,7 +885,13 @@ pub async fn show_ship(
             if let Some(record) = Record::of(&line) {
                 if matches!(
                     record.name.as_str(),
-                    "copilot_order" | "mission_done" | "goal_failed" | "target_opportunity" | "target_switch"
+                    "copilot_order"
+                        | "daemon_disconnected"
+                        | "daemon_stopped"
+                        | "mission_done"
+                        | "goal_failed"
+                        | "target_opportunity"
+                        | "target_switch"
                 ) {
                     has_urgent_news = true;
                 }
@@ -851,13 +900,15 @@ pub async fn show_ship(
         }
         let has_new_player = current_players.iter().any(|id| !last_players.contains(id));
         let due_regular = last_sent.is_none_or(|at| at.elapsed() >= every);
+        let due_active = ship.has_changed_state && last_sent.is_none_or(|at| at.elapsed() >= active_pace);
         let due_alert = (has_new_player || has_urgent_news) && last_sent.is_none_or(|at| at.elapsed() >= alert_pace);
-        if !due_regular && !due_alert {
+        if !due_regular && !due_active && !due_alert {
             continue;
         }
         last_sent = Some(Instant::now());
         last_players = current_players.clone();
         has_urgent_news = false;
+        let _ = ship.take_changed_state();
         let known = || {
             let cfg = CommsConfig::load(&config)?;
             let raw_roster = load_roster(&roster)?;
@@ -1543,5 +1594,48 @@ mod tests {
         assert_eq!(r1.topic, "list_industry");
         assert_eq!(r1.content, r2.content, "volatile seconds_left must not trigger re-send");
         assert_ne!(r1.content, r3.content, "state change running -> ready must trigger re-send");
+    }
+
+    #[test]
+    fn ship_batches_changed_state_trail_and_shares_daemon_lifecycle_records() {
+        let mk_state = |seq: u64, ts_ms: u64, spd: f64| {
+            serde_json::json!({
+                "kind": "poll",
+                "name": "get_ship_state",
+                "ts_ms": ts_ms,
+                "seq": seq,
+                "result": {"speed": spd, "position": [spd * 10.0, 0.0, 0.0]}
+            })
+            .to_string()
+        };
+        let mut ship = Ship::default();
+        // Unchanged readings do not add duplicate trail entries.
+        ship.take(Record::of(&mk_state(1, 10_000, 0.0)).unwrap());
+        assert!(ship.take_changed_state());
+        ship.take(Record::of(&mk_state(2, 12_000, 0.0)).unwrap());
+        assert!(!ship.take_changed_state(), "identical state must not mark changed");
+
+        // Changing 1 s readings are batched into state_trail and emitted deduplicated in NOW.
+        ship.take(Record::of(&mk_state(3, 13_000, 15.0)).unwrap());
+        ship.take(Record::of(&mk_state(4, 14_000, 30.0)).unwrap());
+        ship.take(Record::of(&mk_state(5, 15_000, 45.0)).unwrap());
+        assert!(ship.take_changed_state());
+
+        let (_, report) = ship.report(NOW).unwrap();
+        let state_lines: Vec<&str> = report.lines().filter(|l| l.contains("\"get_ship_state\"")).collect();
+        assert_eq!(state_lines.len(), 3, "expected 3 changed 1 s samples: {state_lines:?}");
+
+        // daemon_stopped, daemon_disconnected, and auto_update_waiting are shared in NEWS.
+        for name in ["daemon_stopped", "daemon_disconnected", "auto_update_waiting", "auto_update_swap_error"] {
+            let line = serde_json::json!({
+                "kind": "decision",
+                "name": name,
+                "ts_ms": 20_000,
+                "seq": 10,
+                "payload": {"reason": "test"}
+            })
+            .to_string();
+            assert_eq!(Record::of(&line).map(|r| r.topic), Some(NOW), "{name} must be shared");
+        }
     }
 }

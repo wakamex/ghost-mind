@@ -1426,9 +1426,14 @@ async fn a_daemon_told_to_stop_before_it_starts_begins_nothing() {
     put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
     let control = dir.join("daemon.control.json");
     crate::daemon::write_stop_request(&control, "test").unwrap();
-    Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
     assert!(game.flown_from.is_empty() && game.time_s < 1.0, "{:?} until {} s", game.flown_from, game.time_s);
     assert!(!control.exists(), "the request would stop the next daemon too");
+    assert_eq!(
+        named(&log, "daemon_stopped"),
+        vec![json!({"reason": "test"})],
+        "clean daemon stop must emit daemon_stopped decision"
+    );
     let status = crate::daemon::read_daemon_status(&dir.join("daemon.status.json")).unwrap().unwrap();
     assert_eq!((status.state.as_str(), status.last_event.as_deref()), ("stopped", Some("stop: test")));
     let _ = std::fs::remove_dir_all(&dir);

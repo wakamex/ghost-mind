@@ -733,7 +733,7 @@ mod tests {
             allowed_scopes: vec!["observe".into(), "ship".into()],
             ..RunOptions::default()
         };
-        let raised = execute_step(&mut game, &Step::Shield { up: true }, 0.0, &opts).await;
+        let raised = execute_step(&mut game, &Step::Shield { up: true, beside_parked: None }, 0.0, &opts).await;
         assert!(raised.is_ok() && game.is_shielded(), "{raised:?}");
 
         // Lowering the shield without `ship` scope is refused at the runtime scope gate.
@@ -741,7 +741,7 @@ mod tests {
             allowed_scopes: vec!["observe".into(), "nav".into()],
             ..RunOptions::default()
         };
-        let err = execute_step(&mut game, &Step::Shield { up: false }, 0.0, &no_ship)
+        let err = execute_step(&mut game, &Step::Shield { up: false, beside_parked: None }, 0.0, &no_ship)
             .await
             .unwrap_err()
             .to_string();

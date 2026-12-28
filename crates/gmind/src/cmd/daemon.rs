@@ -555,6 +555,10 @@ pub(crate) async fn cmd_daemon_run(
     loop {
         if let Some(reason) = stop_requested(&cfg.control_file) {
             clear_control_file(&cfg.control_file);
+            if let Some(ref sink) = sink {
+                sink.write("decision", "daemon_stopped", json!({"reason": reason}));
+                sink.flush();
+            }
             println!("Daemon stopped cleanly: {reason}");
             return Ok(());
         }
@@ -667,6 +671,10 @@ pub(crate) async fn cmd_daemon_run(
         let wait = reconnect.record_disconnect(started.elapsed());
         if is_connected {
             let payload = json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()});
+            if let Some(ref sink) = sink {
+                sink.write("decision", "daemon_disconnected", payload.clone());
+                sink.flush();
+            }
             for hook in &cfg.hooks {
                 let _ = hook.invoke("reconnect", &payload);
             }

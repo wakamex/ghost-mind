@@ -18,7 +18,7 @@ use crate::telemetry::{Action, Look, Operations, Wait};
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, ESCAPE_POWER, EscapeMode, EscapeTick,
     GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
-    active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
+    active_step_beside_parked, active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
     current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
     goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_mission_completed,
     mark_one_shot_goal_completed,
@@ -651,6 +651,7 @@ struct Session<'a, G: GhostClient> {
     lease_draining_since: Option<Instant>,
     lease_draining_last_alert: Option<Instant>,
     lease_draining_last_probe: Option<Instant>,
+    observed_ship_samples: HashMap<String, crate::safety::ObservedShipSample>,
 
     state: ArbiterState,
     stack: StackWatch,
@@ -1127,7 +1128,7 @@ fn step_needs_uncloaked(step: &Step) -> bool {
             | Step::MoveCargo { .. }
             | Step::MergeSection { .. }
             | Step::Uninstall { .. }
-            | Step::Shield { up: true }
+            | Step::Shield { up: true, .. }
     )
 }
 
@@ -1225,6 +1226,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             lease_draining_since: None,
             lease_draining_last_alert: None,
             lease_draining_last_probe: None,
+            observed_ship_samples: HashMap::new(),
             state,
             stack,
             failures: HashMap::new(),
@@ -1481,6 +1483,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(reason) = self.is_asked(stop_requested) {
             self.stop_own_flight().await;
             self.has_done_as_asked();
+            self.options.log_decision("daemon_stopped", json!({"reason": reason}));
             self.status.last_event = Some(format!("stop: {reason}"));
             let report = self.end("stopped", Some(reason.clone()));
             self.tell_hooks("stop", &json!({"reason": reason}));
@@ -2145,6 +2148,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let parked_ok = active_step_parked_ok(&self.state.goals, snap.solar_system_id);
         limits.parked_ok_limit = parked_ok;
+        let beside_parked = active_step_beside_parked(&self.state.goals, snap.solar_system_id);
+        if beside_parked {
+            limits.beside_parked = true;
+            if snap.all_players.iter().any(|p| !p.speed_known) {
+                crate::safety::verify_unknown_player_speeds(
+                    self.client,
+                    &mut snap,
+                    &mut self.observed_ship_samples,
+                    Duration::from_secs(1),
+                )
+                .await;
+            }
+            crate::safety::rejudge_company(&mut snap, &limits);
+        }
         // Tick-1 defensive duel promotion: when a calm ship with defend/fight policy is attacked by an
         // opponent we would fight (not itself stronger than peacetime leave_on_sight_above) while a
         // 10%-50% non-attacking newcomer is in view, evaluate company under PROBABLE_LOSS before
@@ -4184,7 +4201,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "lower Displacement Shield before moving or casting".to_owned()
                 };
                 let cmd = ShipCommand::ExecuteStep {
-                    step: Box::new(Step::Shield { up: false }),
+                    step: Box::new(Step::Shield {
+                        up: false,
+                        beside_parked: active_step_beside_parked(&self.state.goals, snap.solar_system_id)
+                            .then_some(true),
+                    }),
                     known_wrecks: Vec::new(),
                     drill_reach_m: None,
                     drill_standoff_m: None,
@@ -4215,7 +4236,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
         let cmd = ShipCommand::ExecuteStep {
-            step: Box::new(Step::Shield { up: true }),
+            step: Box::new(Step::Shield { up: true, beside_parked: None }),
             known_wrecks: Vec::new(),
             drill_reach_m: None,
             drill_standoff_m: None,
@@ -4503,8 +4524,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Why an order has to wait until others have gone. They could harm the ship if its shield came down, or it would not
     /// get away from the players among them in time if it could give its next order only after the answer to this one.
     fn why_to_wait(&self, win: &CommandProposal, world: &ArbiterWorld) -> Option<String> {
-        if matches!(&win.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Shield { up: false })) {
-            return shield::why_it_stays_up(&world.snap, &self.options.limits);
+        if let ShipCommand::ExecuteStep { step, .. } = &win.command
+            && let Step::Shield { up: false, beside_parked } = **step
+        {
+            let mut limits = self.options.limits.clone();
+            limits.beside_parked = beside_parked == Some(true)
+                || active_step_beside_parked(&self.state.goals, world.snap.solar_system_id);
+            return shield::why_it_stays_up(&world.snap, &limits);
         }
         if !takes_long(win) || world.is_held_still() {
             return None;
@@ -4656,6 +4682,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let parked_ok = active_step_parked_ok(&self.state.goals, tick.world.snap.solar_system_id);
         options.limits.parked_ok |= parked_ok.is_some();
         options.limits.parked_ok_limit = parked_ok;
+        options.limits.beside_parked =
+            active_step_beside_parked(&self.state.goals, tick.world.snap.solar_system_id);
         let kept = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
         options.progress = Arc::new(Progress::from(kept));
         let action = options.log.as_ref().map(|log| self.operations.begin(&win, log));

@@ -125,6 +125,10 @@ pub struct SafetyLimits {
     /// defensive duel). While fighting, a non-attacking newcomer does not pull the ship out of its fight unless
     /// they would probably beat us (`> 50%` loss in `duel_policy` or `> 50%` escape death chance in `group_fire`).
     pub in_fight: bool,
+    /// When `true` (explicit `beside_parked: true` on `shield down` or `laid_cast`), stationary
+    /// non-attacking player ships beyond 5 km with verified speed `< 5 m/s` are excluded from
+    /// passive threat/group-fire refusal; any movement, lock, or attack still triggers refusal/escape.
+    pub beside_parked: bool,
 }
 
 impl SafetyLimits {
@@ -174,6 +178,7 @@ impl Default for SafetyLimits {
             pilot_target: None,
             max_death_chance: crate::group_fire::MAX_DEATH_CHANCE,
             in_fight: false,
+            beside_parked: false,
         }
     }
 }
@@ -2323,12 +2328,35 @@ pub(crate) fn rejudge_company(snapshot: &mut SafetySnapshot, limits: &SafetyLimi
     };
 }
 
+/// Whether `player` is verified stationary (`speed_known && speed_mps < 5 m/s`), non-attacking,
+/// not locking us, and beyond the 5 km close-range floor.
+pub(crate) fn is_quiet_parked(player: &NearbyShipSummary) -> bool {
+    !player.attacking_me
+        && !player.targeting_me
+        && player.speed_known
+        && player.speed_mps < CRAFT_PARKED_SPEED_MPS
+        && player.distance_m > PARKED_OK_CLOSE_FLOOR_M
+}
+
+/// Filters `players` for threat calculations when `limits.beside_parked` is set, excluding only
+/// verified quiet parked ships beyond 5 km while keeping moving, locking, attacking, or close ships.
+pub(crate) fn players_for_limits(
+    players: &[NearbyShipSummary],
+    limits: &SafetyLimits,
+) -> Vec<NearbyShipSummary> {
+    if !limits.beside_parked {
+        return players.to_vec();
+    }
+    players.iter().filter(|p| !is_quiet_parked(p)).cloned().collect()
+}
+
 /// The players in view against whose ships this one would lose a fight too often. Nobody when the odds are for a ship
 /// with another hull.
 pub(crate) fn stronger_in_view(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec<Stronger> {
     let is_of_our_hull = |policy: &&Arc<DuelPolicy>| (policy.us_hull_hp - snapshot.hull_hp).abs() < 0.5;
     let odds = limits.duel_policy.as_ref().filter(is_of_our_hull);
-    odds.map(|_| Stronger::among(&snapshot.all_players, limits)).unwrap_or_default()
+    let active = players_for_limits(&snapshot.all_players, limits);
+    odds.map(|_| Stronger::among(&active, limits)).unwrap_or_default()
 }
 
 fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposure> {
@@ -2339,7 +2367,8 @@ fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposu
     } else {
         limits.max_death_chance
     };
-    let danger = Exposure::new(&snapshot.all_players, &limits.arms, hull_left, leap_out_mps)
+    let active = players_for_limits(&snapshot.all_players, limits);
+    let danger = Exposure::new(&active, &limits.arms, hull_left, leap_out_mps)
         .with_max_death_chance(effective_max_death);
     Some(Exposure { held_s: group_fire::hold_left_s(snapshot.since_landing_s), ..danger })
 }
@@ -2844,7 +2873,10 @@ pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits)
             ));
         }
     }
-    for player in players.iter().filter(|p| !p.is_shielded_non_aggressor()) {
+    for player in players
+        .iter()
+        .filter(|p| !p.is_shielded_non_aggressor() && !(limits.beside_parked && is_quiet_parked(p)))
+    {
         if let Some(reason) = player_refusal_reason(player, limits) {
             reasons.push(reason);
         }

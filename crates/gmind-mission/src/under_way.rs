@@ -116,8 +116,17 @@ pub(crate) fn usual_s(order: &CommandProposal, stacks: usize) -> f64 {
 /// Why a ship among other players cannot spare the `busy_s` in which it could not leave: if they attacked now, they might
 /// kill it before it got away.
 pub(crate) fn danger_meanwhile(snap: &SafetySnapshot, arms: &Arms, busy_s: f64) -> Option<String> {
+    danger_meanwhile_for(&snap.all_players, snap, arms, busy_s)
+}
+
+pub(crate) fn danger_meanwhile_for(
+    players: &[crate::safety::NearbyShipSummary],
+    snap: &SafetySnapshot,
+    arms: &Arms,
+    busy_s: f64,
+) -> Option<String> {
     let now = snap.danger.as_ref()?;
-    let danger = Exposure::when_busy(&snap.all_players, arms, now.hull_left, now.leap_out_mps, busy_s);
+    let danger = Exposure::when_busy(players, arms, now.hull_left, now.leap_out_mps, busy_s);
     danger.must_leave().then(|| format!("the ship could not leave for {busy_s:.1} s, and {}", danger.reason()))
 }
 

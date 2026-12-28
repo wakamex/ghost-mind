@@ -2383,6 +2383,19 @@ pub(crate) fn active_step_parked_ok(goals: &[ActiveGoal], solar_system_id: u64) 
     goal.parked_ok.get(&goal.steps_done()).copied()
 }
 
+/// Whether the active step of the first goal wanting the ship explicitly permits acting beside
+/// verified stationary non-attacking ships beyond 5 km (`beside_parked: true` on `shield down`
+/// or `laid_cast`).
+pub(crate) fn active_step_beside_parked(goals: &[ActiveGoal], solar_system_id: u64) -> bool {
+    matches!(
+        first_step(goals, solar_system_id),
+        Some(
+            Step::Shield { up: false, beside_parked: Some(true) }
+                | Step::LaidCast { beside_parked: Some(true), .. }
+        )
+    )
+}
+
 /// The step that a goal is at.
 pub(crate) fn current_step(goal: &GoalKind) -> Option<&GoalKind> {
     match goal {

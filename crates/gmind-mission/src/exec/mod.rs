@@ -212,7 +212,19 @@ impl<'a> ExecContext<'a> {
 
     /// Reads how the ship and its company are.
     pub(crate) async fn read(&mut self, client: &mut impl GhostClient) -> Result<SafetySnapshot> {
-        let snap = read_safety_snapshot(client, &self.limits).await?;
+        let mut snap = read_safety_snapshot(client, &self.limits).await?;
+        if self.limits.beside_parked
+            && snap.all_players.iter().any(|p| !p.speed_known)
+        {
+            crate::safety::verify_unknown_player_speeds(
+                client,
+                &mut snap,
+                &mut self.observed_ship_samples,
+                Duration::from_secs(1),
+            )
+            .await;
+            crate::safety::rejudge_company(&mut snap, &self.limits);
+        }
         (self.looked, self.seen) = (Instant::now(), Some(snap.clone()));
         // Damage that comes after a repair is new, also where there was as much before.
         self.baseline_hull_damage = self.baseline_hull_damage.min(snap.hull_damage);

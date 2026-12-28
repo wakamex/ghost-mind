@@ -241,7 +241,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             })
         }
         Step::RenameShip { name } => json!({"action": "rename_ship", "name": name}),
-        Step::Shield { up } => json!({"action": "shield", "up": up}),
+        Step::Shield { up, beside_parked } => {
+            json!({"action": "shield", "up": up, "beside_parked": beside_parked})
+        }
         Step::Install {
             module_type,
             from_module,
@@ -361,8 +363,8 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             };
             json!({"action": "cast", "destination": dest, "refuel": refuel, "along": along})
         }
-        Step::LaidCast { system, point, size_ls, along } => {
-            json!({"action": "laid_cast", "system": system, "point": point, "size_ls": size_ls, "along": along})
+        Step::LaidCast { system, point, size_ls, along, beside_parked } => {
+            json!({"action": "laid_cast", "system": system, "point": point, "size_ls": size_ls, "along": along, "beside_parked": beside_parked})
         }
         Step::DuoCast { role, partner, gate_to, point, target_id, refuel, gap_m, wait_s } => {
             let dest = if let Some(g) = gate_to {

@@ -490,6 +490,10 @@ pub enum Step {
     },
     Shield {
         up: bool,
+        /// When `true` on `up: false`, allow lowering the Displacement Shield despite stationary
+        /// non-attacking player ships beyond 5 km (still refuses moving, locking, or attacking ships).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beside_parked: Option<bool>,
     },
     Craft {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,6 +535,10 @@ pub enum Step {
         size_ls: Option<f64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         along: Vec<String>,
+        /// When `true`, tolerate stationary non-attacking player ships beyond 5 km when lowering
+        /// the Displacement Shield and starting this laid cast (still aborts if they move, lock, or attack).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beside_parked: Option<bool>,
     },
     /// Coordinated two-ship cast: close up within carry range, ensure shield down on the
     /// passenger and carry weight in the carrier's cast plot, carry the partner, verify both
@@ -1827,7 +1835,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "shield",
         executable: true,
-        fields: "up (true or false)",
+        fields: "up (true or false), beside_parked?",
         summary: "Raise the Displacement Shield, or lower it once nobody around could harm the ship, and go on when the ship shows it",
     },
     StepDoc {
@@ -1857,7 +1865,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "laid_cast",
         executable: true,
-        fields: "system | point, size_ls?, along?",
+        fields: "system | point, size_ls?, along?, beside_parked?",
         summary: "Lay 3 Cast Torches from the hold round the ship and cast to another system or a point",
     },
     StepDoc {

@@ -1035,4 +1035,48 @@ mod tests {
         assert!(guarded.is_shielded(), "shield must stay up when a threat is outside");
         assert_eq!(guarded.laid.torches, 6, "no torches may be laid while shielded");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_beside_parked_lowers_shield_past_stationary_ship_and_refuses_moving_or_locking_ship() {
+        // 1. Stationary non-attacking player at 5.5 km (> 5 km floor) would normally hold the shield up;
+        // with beside_parked=true it lowers the shield and casts cleanly.
+        let mut game = ship();
+        game.shield = Some(crate::exec::leap_game::Shield::up());
+        let parked_pos = ghost_world::shapes::add(game.position, [0.0, 0.0, 5_500.0]);
+        game.players = vec![("Parked", parked_pos, [0.0; 3])];
+        let mut opts = options();
+        opts.limits.beside_parked = true;
+        cast(&mut game, NEXT, &[], &opts).await.unwrap();
+        assert!(!game.is_shielded(), "shield must drop when beside_parked=true and player is stationary");
+        assert_eq!((game.system_id(), game.laid.torches), (SYS_B, 3));
+
+        // 2. Moving player (50 m/s) at 5.5 km STILL refuses even with beside_parked=true.
+        let mut moving = ship();
+        moving.shield = Some(crate::exec::leap_game::Shield::up());
+        let moving_pos = ghost_world::shapes::add(moving.position, [0.0, 0.0, 5_500.0]);
+        moving.players = vec![("Mover", moving_pos, [0.0, 0.0, -50.0])];
+        let err = cast(&mut moving, NEXT, &[], &opts).await.unwrap_err();
+        assert!(format!("{err:#}").contains("the shield stays up"), "{err:#}");
+        assert!(moving.is_shielded(), "shield must stay up when player is moving");
+        assert_eq!(moving.laid.torches, 6);
+
+        // 3. Locking/attacking player STILL refuses even with beside_parked=true.
+        let mut locked = ship();
+        locked.shield = Some(crate::exec::leap_game::Shield::up());
+        let locked_pos = ghost_world::shapes::add(locked.position, [0.0, 0.0, 15_000.0]);
+        locked.players = vec![("Locker", locked_pos, [0.0; 3])];
+        locked.attackers = vec!["Locker"];
+        let err = cast(&mut locked, NEXT, &[], &opts).await.unwrap_err();
+        assert!(locked.is_shielded(), "shield must stay up when player attacks/locks: {err:#}");
+        assert_eq!(locked.laid.torches, 6);
+
+        // 4. Plain-text and JSON missions with beside_parked pass lint_single_order (usable over comms fly).
+        let text = "mission \"Breakout\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions shield, laid_cast\n---\nshield down beside_parked\nlaid_cast system=\"30000002\" beside_parked\n";
+        let doc = crate::mission::parse_mission_doc_str(text).unwrap();
+        let lint = crate::lint::lint_single_order(&doc);
+        assert!(!lint.has_errors(), "comms single-order lint must accept beside_parked: {:?}", lint.diagnostics);
+        let formatted = crate::mission::format_mission_text(&doc).unwrap();
+        assert!(formatted.contains("shield down beside_parked"), "{formatted}");
+        assert!(formatted.contains("beside_parked"), "{formatted}");
+    }
 }

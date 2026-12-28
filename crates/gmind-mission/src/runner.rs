@@ -809,8 +809,11 @@ async fn execute_step_inner(
             .await?
         }
         Step::RenameShip { name } => execute_rename_ship(client, name).await?,
-        Step::Shield { up } => {
+        Step::Shield { up, beside_parked } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            if !*up && *beside_parked == Some(true) {
+                ctx.limits.beside_parked = true;
+            }
             on_heap(|| execute_shield(client, *up, &mut ctx)).await?
         }
         Step::Dock { target, take, stay } => {
@@ -993,8 +996,11 @@ async fn execute_step_inner(
             ))
             .await?
         }
-        Step::LaidCast { system, point, size_ls, along } => {
+        Step::LaidCast { system, point, size_ls, along, beside_parked } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            if *beside_parked == Some(true) {
+                ctx.limits.beside_parked = true;
+            }
             on_heap(|| execute_laid_cast(client, system.as_deref(), *point, *size_ls, along, &mut ctx)).await?
         }
         Step::DuoCast { role, partner, gate_to, point, target_id, refuel, gap_m, wait_s } => {
