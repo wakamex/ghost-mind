@@ -792,6 +792,12 @@ enum CommsCommand {
         /// Disable automatic relay maintenance and keep your configured relays strictly manual.
         #[arg(long = "no-auto", conflicts_with = "auto")]
         no_auto: bool,
+        /// Read-only audit of roster peers' published kind 10050 relay lists against active policy.
+        #[arg(long)]
+        audit: bool,
+        /// Path to roster.toml (used with --audit).
+        #[arg(long)]
+        roster: Option<PathBuf>,
         /// Output JSON.
         #[arg(long)]
         json: bool,

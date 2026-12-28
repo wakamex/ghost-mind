@@ -172,8 +172,48 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
             check,
             auto,
             no_auto,
+            audit,
+            roster,
             json: as_json,
         } => {
+            if audit {
+                if !add.is_empty() || !remove.is_empty() || publish || auto || no_auto {
+                    bail!("--audit is read-only and cannot be combined with --add, --remove, --publish, --auto, or --no-auto");
+                }
+                let (cfg_path, roster_path) = comms_files(config, roster)?;
+                let report = gmind_comms::audit_roster_relays(&cfg_path, &roster_path).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    return Ok(());
+                }
+                println!("Relay audit (policy: {}):", report.policy_source);
+                println!("  Recommended: {}", if report.recommended.is_empty() { "none".into() } else { report.recommended.join(", ") });
+                if !report.overlap.is_empty() {
+                    println!("  Overlap:     {}", report.overlap.join(", "));
+                }
+                println!(
+                    "  Summary:     {}/{} peers healthy (missing: {}, too few: {}, lossy-only: {}, no shared policy: {})",
+                    report.summary.ok_peers,
+                    report.summary.total_peers,
+                    report.summary.missing_list_peers,
+                    report.summary.too_few_peers,
+                    report.summary.lossy_only_peers,
+                    report.summary.no_shared_policy_peers,
+                );
+                for peer in &report.peers {
+                    let status = if peer.ok { "ok".to_owned() } else { format!("WARN [{}]", peer.issues.join(", ")) };
+                    println!(
+                        "  - {} ({}): {} (healthy: {}, lossy: {}, shared: {})",
+                        peer.alias,
+                        peer.npub,
+                        status,
+                        peer.healthy_relays.len(),
+                        peer.lossy_relays.len(),
+                        peer.shared_with_policy.len()
+                    );
+                }
+                return Ok(());
+            }
             let cfg_path = match config {
                 Some(p) => p,
                 None => gmind_comms::default_comms_config_path()?,
@@ -226,8 +266,23 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
                         let ms = probe.latency_ms.map_or(String::new(), |m| format!(" ({m} ms)"));
                         println!("  check {}{ms}: ok", probe.url);
                     } else {
+                        let mut tags = Vec::new();
+                        if probe.rate_limited {
+                            tags.push("rate_limited");
+                        }
+                        if probe.banned {
+                            tags.push("banned");
+                        }
+                        if probe.payment_required {
+                            tags.push("payment_required");
+                        }
+                        let tag_str = if tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", tags.join(","))
+                        };
                         let why = probe.error.as_deref().unwrap_or("failed");
-                        println!("  check {}: FAIL ({why})", probe.url);
+                        println!("  check {}{tag_str}: FAIL ({why})", probe.url);
                     }
                 }
                 if rep.changed {

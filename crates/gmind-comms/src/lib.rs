@@ -38,8 +38,11 @@ pub use config::{
     is_default_starter_relays, is_known_lossy_relay, is_legacy_starter_relays, normalize_relay_key, now_unix_secs,
 };
 pub use relay_health::{
-    DEGRADED_CHECK_EVERY_S, HEALTHY_CHECK_EVERY_S, RelayMaintenanceReport, RelayProbe, TARGET_AUTO_RELAYS,
-    auto_relays_enabled, is_maintenance_due, maintain_relays, probe_relay, set_auto_relays,
+    DEGRADED_CHECK_EVERY_S, HEALTHY_CHECK_EVERY_S, LoadedRelayPolicy, PeerRelayAudit, RELAYS_POLICY_FILE,
+    RELAYS_POLICY_SCHEMA, RelayAuditReport, RelayAuditSummary, RelayMaintenanceReport, RelayPolicy,
+    RelayProbe, RelayRefusal, TARGET_AUTO_RELAYS, audit_roster_relays, auto_relays_enabled,
+    classify_relay_error, is_maintenance_due, load_relay_policy, maintain_relays, probe_relay,
+    set_auto_relays,
 };
 pub use copilot::{
     Answer, Cockpit, Order, ShieldSender, StepResult, order_ship, order_ship_waiting, order_step, send_shields,
@@ -487,6 +490,47 @@ struct Relays {
 }
 
 impl Relays {
+    /// Tries each of these relays, skipping any currently in active cooldown backoff in `relay_health.json`.
+    async fn reach_for_cfg(cfg: &CommsConfig, keys: &Keys, relays: &[RelayUrl]) -> Result<Self> {
+        let backoff = relay_health::active_backoff_map(cfg, now_unix_secs());
+        let mut reached = Self { client: client_for(keys), down: BTreeMap::new() };
+        reached.add_with_backoff(relays, &backoff).await?;
+        relay_health::record_relay_errors(cfg, &reached.down);
+        if reached.client.relays().await.is_empty() {
+            bail!("no relay can be reached: {}", with_reasons(&reached.down));
+        }
+        Ok(reached)
+    }
+
+    /// Tries each of these relays once, skipping any currently in active cooldown backoff.
+    async fn add_with_backoff(
+        &mut self,
+        relays: impl IntoIterator<Item = &RelayUrl>,
+        backoff: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut added_any = false;
+        for relay in relays {
+            if self.down.contains_key(relay) {
+                continue;
+            }
+            let key = normalize_relay_key(relay.as_str());
+            if let Some(reason) = backoff.get(&key) {
+                self.down.insert(relay.clone(), reason.clone());
+                continue;
+            }
+            self.client.add_relay(relay).await.with_context(|| format!("adding Nostr relay \"{relay}\""))?;
+            added_any = true;
+        }
+        if added_any {
+            let tried = self.client.try_connect().timeout(RELAY_ANSWERS_WITHIN).await;
+            for (relay, why) in tried.failed {
+                self.client.remove_relay(&relay).force().await?;
+                self.down.insert(relay, why);
+            }
+        }
+        Ok(())
+    }
+
     /// Tries each of these relays. Fails when it reaches none of them.
     async fn reach(keys: &Keys, relays: &[RelayUrl]) -> Result<Self> {
         let mut reached = Self { client: client_for(keys), down: BTreeMap::new() };
@@ -582,12 +626,14 @@ struct Way {
 
 async fn way_to(cfg: &CommsConfig, keys: &Keys, receivers: &[PublicKey]) -> Result<Way> {
     let ours = parse_relays(&cfg.relays)?;
-    let mut relays = Relays::reach(keys, &ours).await?;
+    let backoff = relay_health::active_backoff_map(cfg, now_unix_secs());
+    let mut relays = Relays::reach_for_cfg(cfg, keys, &ours).await?;
     let (lists, silent) = missed::relay_lists(cfg, &relays, receivers).await?;
     let list_created_at: Vec<Option<u64>> = lists.iter().map(|list| list.as_ref().map(|ev| ev.created_at.as_secs())).collect();
     let listed = lists.iter().map(|list| list.as_ref().map(|list| listed_relays(list, &ours)).unwrap_or_default());
     let theirs: Vec<Vec<RelayUrl>> = listed.collect();
-    relays.add(theirs.iter().flatten()).await?;
+    relays.add_with_backoff(theirs.iter().flatten(), &backoff).await?;
+    relay_health::record_relay_errors(cfg, &relays.down);
     Ok(Way { relays, ours, theirs, list_created_at, silent })
 }
 
@@ -1198,15 +1244,17 @@ impl Writer {
             relays.publish(alias, &wrap, ours.iter().chain(*theirs)).await
         });
         let deliveries: Vec<Delivery> = stream::iter(copies).buffered(COPIES_AT_ONCE).try_collect().await?;
+        relay_health::record_delivery_outcomes(cfg, &deliveries);
+        let policy = load_relay_policy(config_path, cfg).policy;
         let now_s = now_unix_secs();
         let (mut reached, mut got, mut via_ours) = (Vec::new(), Vec::new(), BTreeMap::new());
         for ((((alias, pk), theirs), list_ts), delivery) in listed.iter().zip(&deliveries) {
             let ours_reliable: Vec<RelayUrl> = ours
                 .iter()
-                .filter(|relay| delivery.taken_by.contains(*relay) && !is_known_lossy_relay(relay.as_str()))
+                .filter(|relay| delivery.taken_by.contains(*relay) && !policy.is_lossy(relay.as_str()))
                 .cloned()
                 .collect();
-            if delivery_confirmed_on_reliable_relay(theirs, delivery) {
+            if delivery_confirmed_on_reliable_relay(theirs, delivery, &policy) {
                 reached.push(alias.as_str());
                 got.push(*pk);
             } else if let Some(list_ts) = **list_ts
@@ -1245,7 +1293,9 @@ impl Writer {
         let us = keys.public_key();
         let self_wrap = wrap_rumor_for_recipient(keys, &us, rumor.clone()).await?;
         let our_alias = cfg.name.as_deref().unwrap_or("self");
-        let self_copy_published = !relays.publish(our_alias, &self_wrap, ours.iter()).await?.taken_by.is_empty();
+        let self_delivery = relays.publish(our_alias, &self_wrap, ours.iter()).await?;
+        relay_health::record_delivery_outcomes(cfg, std::slice::from_ref(&self_delivery));
+        let self_copy_published = !self_delivery.taken_by.is_empty();
         let wraps_published = reached.len() + usize::from(self_copy_published);
         relays.client.disconnect().await;
 
@@ -1268,11 +1318,12 @@ impl Writer {
     }
 }
 
-/// Whether `delivery` was accepted by at least one relay in `theirs` that is not in [`KNOWN_LOSSY_RELAYS`].
-fn delivery_confirmed_on_reliable_relay(theirs: &[RelayUrl], delivery: &Delivery) -> bool {
+/// Whether `delivery` was accepted by at least one relay in `theirs` that is not lossy (in either
+/// compiled-in [`KNOWN_LOSSY_RELAYS`] or sibling `relays.json` `lossy`).
+fn delivery_confirmed_on_reliable_relay(theirs: &[RelayUrl], delivery: &Delivery, policy: &RelayPolicy) -> bool {
     theirs
         .iter()
-        .any(|relay| delivery.taken_by.contains(relay) && !is_known_lossy_relay(relay.as_str()))
+        .any(|relay| delivery.taken_by.contains(relay) && !policy.is_lossy(relay.as_str()))
 }
 
 /// Performs a one-shot relay sync fetching the kind 1059 gift wraps addressed to our npub that each relay
@@ -1287,16 +1338,16 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncRe
         bail!("no relays configured in {}", config_path.display());
     }
     let keys = load_nostr_keys(&cfg.key_path)?;
-    let relays = match Relays::reach(&keys, &parse_relays(&cfg.relays)?).await {
+    let relays = match Relays::reach_for_cfg(&cfg, &keys, &parse_relays(&cfg.relays)?).await {
         Ok(relays) if relays.client.relays().await.len() < 2 && auto_maintain_if_due(config_path, true).await => {
             relays.client.disconnect().await;
             cfg = CommsConfig::load(config_path)?;
-            Relays::reach(&keys, &parse_relays(&cfg.relays)?).await?
+            Relays::reach_for_cfg(&cfg, &keys, &parse_relays(&cfg.relays)?).await?
         }
         Ok(relays) => relays,
         Err(err) if auto_maintain_if_due(config_path, true).await => {
             cfg = CommsConfig::load(config_path)?;
-            Relays::reach(&keys, &parse_relays(&cfg.relays)?).await.or(Err(err))?
+            Relays::reach_for_cfg(&cfg, &keys, &parse_relays(&cfg.relays)?).await.or(Err(err))?
         }
         Err(err) => return Err(err),
     };
@@ -1306,6 +1357,7 @@ pub async fn sync_inbox(config_path: &Path, roster_path: &Path) -> Result<SyncRe
     let seen = SeenRumors::load(&cfg.dedup_path, DEFAULT_MAX_SEEN_RUMORS)?;
     let told = relays.untold(&keys, &seen).await;
     relays.client.disconnect().await;
+    relay_health::record_relay_errors(&cfg, &told.not_synced);
     let added = record(&cfg, &cfg.inbox_path, &people, &keys.public_key(), told.rumors, told.synced)?.len();
     let tribe_not_told = tribe.err().map(|why| format!("{why:#}"));
     Ok(SyncReport { added, not_synced: told.not_synced, tribe_not_told })
@@ -2699,14 +2751,20 @@ pub(crate) mod tests {
             taken_by: BTreeSet::from([damus.clone(), snort.clone()]),
             failed: BTreeMap::from([(primal.clone(), "timeout".into())]),
         };
-        assert!(!delivery_confirmed_on_reliable_relay(&theirs, &only_lossy));
+        let builtin = RelayPolicy::builtin();
+        assert!(!delivery_confirmed_on_reliable_relay(&theirs, &only_lossy, &builtin));
 
         let with_reliable = Delivery {
             recipient: "bob".into(),
-            taken_by: BTreeSet::from([damus, primal]),
+            taken_by: BTreeSet::from([damus, primal.clone()]),
             failed: BTreeMap::new(),
         };
-        assert!(delivery_confirmed_on_reliable_relay(&theirs, &with_reliable));
+        assert!(delivery_confirmed_on_reliable_relay(&theirs, &with_reliable, &builtin));
+
+        // Dynamic relays.json lossy list unions with KNOWN_LOSSY_RELAYS.
+        let mut custom = RelayPolicy::builtin();
+        custom.lossy.push(primal.to_string());
+        assert!(!delivery_confirmed_on_reliable_relay(&theirs, &with_reliable, &custom));
     }
 
     #[tokio::test]
