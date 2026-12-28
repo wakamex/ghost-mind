@@ -1185,14 +1185,29 @@ pub async fn execute_harvest(
             haul.cuts += 1;
         }
 
-        let is_piece = |object: &Value| {
+        let is_wanted_piece = |object: &Value| {
+            parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
+                && object["type_name"]
+                    .as_str()
+                    .is_some_and(|name| effective_yields.contains_key(name))
+        };
+        let is_other_ore_piece = |object: &Value| {
             parse_id_string(&object["ball_id"]).as_deref() != Some(ball_id.as_str())
                 && object["type_name"].as_str().is_some_and(|name| {
-                    effective_yields.contains_key(name)
-                        || ghost_world::chemistry::is_known_regolith(name)
+                    !effective_yields.contains_key(name)
+                        && ghost_world::chemistry::is_known_regolith(name)
                 })
         };
-        let picked = pick_up(client, is_piece, &mut missed, ctx).await?;
+        let mut picked = if !effective_yields.is_empty() {
+            pick_up(client, is_wanted_piece, &mut missed, ctx).await?
+        } else {
+            pick_up(client, is_other_ore_piece, &mut missed, ctx).await?
+        };
+        if !effective_yields.is_empty() && picked.hold_full.is_none() {
+            let extra = pick_up(client, is_other_ore_piece, &mut missed, ctx).await?;
+            picked.pieces += extra.pieces;
+            picked.hold_full = extra.hold_full;
+        }
         haul.pieces_taken += picked.pieces;
         hold_full = picked.hold_full;
         let after_cut = client.call("list_cargo", json!({})).await.ok();
@@ -2559,6 +2574,10 @@ mod tests {
         client2.push_reply(
             "list_nearby",
             json!({"objects": [{"ball_id": "100", "type_name": "Ingot", "group_name": "Asteroid", "distance": 1_200.0}]}),
+        );
+        client2.push_reply(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "101", "type_name": "Bloom", "group_name": "Ore", "distance": 100.0}]}),
         );
         client2.push_reply(
             "list_nearby",
