@@ -6,7 +6,7 @@
 use crate::exec::ExecContext;
 use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
 use crate::exec::pace::{Patience, Trend};
-use crate::resolve::{find_cargo_item, resolve_module};
+use crate::resolve::{find_cargo_item, resolve_module, resolve_module_for_online};
 use crate::step::{ExteriorSpot, ModuleTarget};
 use anyhow::{Context, Result, bail};
 use gmind_client::GhostClient;
@@ -93,7 +93,7 @@ pub(crate) async fn execute_set_module_online(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     ensure_uncloaked(client, ctx, "set_module_online").await?;
-    let resolved = resolve_module(client, module).await?;
+    let resolved = resolve_module_for_online(client, module, online).await?;
     if online && !resolved.online {
         wait_for_power(client, &resolved.module_id, ctx).await?;
     }
@@ -597,5 +597,57 @@ mod tests {
         assert!(empty_report.diagnostics.iter().any(|d| d.code == "uninstall_missing_target"));
         let empty_err = execute_uninstall(&mut client, Some("  "), None, &mut ctx).await.unwrap_err();
         assert!(empty_err.to_string().contains("must not be empty"), "{empty_err}");
+    }
+
+    #[tokio::test]
+    async fn set_module_online_prefers_copy_whose_state_differs_from_requested() {
+        let mut client = MockClient::new();
+        client.set_default("show_info", json!({"title": "Cast Torch", "attributes": [{"name": "Powergrid Usage", "value": "0.01 MW"}]}));
+        client.set_default("get_vitals", json!({"power_output": 20.0, "power_load": 2.0}));
+        client.set_default("set_module_online", json!({"ok": true}));
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // One Cast Torch online (#10), one offline (#11): requesting online=true picks #11.
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true, "power_draw": 0.01},
+                {"module_id": 11, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": false, "power_draw": 0.01}
+            ]}),
+        );
+        execute_set_module_online(&mut client, &ModuleTarget::ByName("Cast Torch".into()), true, &mut ctx)
+            .await
+            .unwrap();
+        let last = client.history().iter().rfind(|c| c.command == "set_module_online").unwrap();
+        assert_eq!(last.arguments, json!({"module_id": 11, "online": true}));
+
+        // One Railgun offline (#20), one online (#21): requesting online=false picks #21.
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 20, "type_name": "Railgun", "group_name": "Weapon", "online": false, "power_draw": 2.61},
+                {"module_id": 21, "type_name": "Railgun", "group_name": "Weapon", "online": true, "power_draw": 2.61}
+            ]}),
+        );
+        execute_set_module_online(&mut client, &ModuleTarget::ByName("Railgun".into()), false, &mut ctx)
+            .await
+            .unwrap();
+        let last = client.history().iter().rfind(|c| c.command == "set_module_online").unwrap();
+        assert_eq!(last.arguments, json!({"module_id": 21, "online": false}));
+
+        // Both Cast Torches already online: requesting online=true still resolves cleanly without error.
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true, "power_draw": 0.01},
+                {"module_id": 11, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true, "power_draw": 0.01}
+            ]}),
+        );
+        execute_set_module_online(&mut client, &ModuleTarget::ByName("Cast Torch".into()), true, &mut ctx)
+            .await
+            .unwrap();
+        let last = client.history().iter().rfind(|c| c.command == "set_module_online").unwrap();
+        assert_eq!(last.arguments, json!({"module_id": 10, "online": true}));
     }
 }

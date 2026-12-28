@@ -270,6 +270,22 @@ pub async fn resolve_module(
     Ok(resolve_modules(client, target).await?.remove(0))
 }
 
+/// Resolves a fitted module for `set_module_online`: prefers a matching module whose current
+/// `online` state differs from `want_online` (in `list_modules` order), falling back to the first
+/// matching module when every copy is already in `want_online`.
+pub async fn resolve_module_for_online(
+    client: &mut impl GhostClient,
+    target: &ModuleTarget,
+    want_online: bool,
+) -> Result<ResolvedModule> {
+    let mut matches = resolve_modules(client, target).await?;
+    if let Some(idx) = matches.iter().position(|m| m.online != want_online) {
+        Ok(matches.swap_remove(idx))
+    } else {
+        Ok(matches.remove(0))
+    }
+}
+
 /// Resolves every fitted module that `target` matches, the online ones first, each in the order of `list_modules`.
 pub async fn resolve_modules(
     client: &mut impl GhostClient,

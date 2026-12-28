@@ -4,8 +4,8 @@ use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::pickup::{lootable_within, matching_loot_targets, wants_cargo_container};
 use crate::exec::shade;
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, resolve_mining_module, resolve_module, resolve_stargate,
-    resolve_target,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, resolve_mining_module, resolve_module,
+    resolve_module_for_online, resolve_stargate, resolve_target,
 };
 use crate::runner::{OBJECT_GAP_M, POINT_GAP_M, RunOptions, StepOutcome};
 use crate::safety::read_safety_snapshot;
@@ -180,7 +180,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             json!({"action": "refuel", "amount": amount, "fuel_type": fuel_type})
         }
         Step::SetModuleOnline { module, online } => {
-            let resolved = resolve_module(client, module).await?;
+            let resolved = resolve_module_for_online(client, module, *online).await?;
             json!({
                 "action": "set_module_online",
                 "module_id": resolved.module_id,
