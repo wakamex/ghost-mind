@@ -173,7 +173,7 @@ impl Proof {
     }
 
     /// Its text, whoever has signed it.
-    pub(crate) fn text(&self) -> Result<String> {
+    pub fn text(&self) -> Result<String> {
         let text = STANDARD.decode(&self.bytes).context("its text is not in base64")?;
         String::from_utf8(text).context("its text is not plain")
     }
@@ -185,7 +185,7 @@ impl Proof {
 
     /// The addresses of the wallet that has signed it, with the public keys of the logins that the chain knows. A login
     /// has two forms of its address, and only the chain tells which of them a wallet uses.
-    pub(crate) fn signed_by(&self, logins: &ZkloginVerifier) -> Result<Vec<String>> {
+    pub fn signed_by(&self, logins: &ZkloginVerifier) -> Result<Vec<String>> {
         let signature = UserSignature::from_base64(&self.signature).map_err(|why| anyhow!("no signature: {why}"))?;
         let UserSignature::ZkLogin(login) = &signature else {
             bail!("gmind knows only the signatures of the game's own wallet, and this is another kind");
@@ -196,6 +196,19 @@ impl Proof {
         let text = PersonalMessage(STANDARD.decode(&self.bytes)?.into());
         logins.verify_personal_message(&text, &signature).map_err(|_| anyhow!("the signature belongs to another text"))?;
         Ok(login.inputs.public_identifier().derive_address().map(|address| address.to_string()).collect())
+    }
+
+    /// Verifies that this proof parses as a valid `Claim`, holds at `now_s`, and carries a valid
+    /// zkLogin wallet signature for `expected_wallet` under `logins`.
+    pub fn verify_claim(&self, logins: &ZkloginVerifier, expected_wallet: &str, now_s: u64) -> Result<Claim> {
+        let claim = self.claim().context("this is no claim that gmind has written")?;
+        ensure!(claim.holds_at(now_s), "the claim does not hold now, and ends on {}", claim.until());
+        let wallets = self.signed_by(logins)?;
+        ensure!(
+            wallets.iter().any(|wallet| wallet.eq_ignore_ascii_case(expected_wallet)),
+            "another wallet than {expected_wallet} has signed this claim"
+        );
+        Ok(claim)
     }
 }
 
@@ -375,5 +388,18 @@ pub(crate) mod tests {
         let other = Proof { signature: "mine".into(), ..proof.clone() };
         assert!(why(&other, &logins).contains("no signature"));
         assert_ne!(proof.id(), signed("yours").id());
+    }
+
+    #[test]
+    fn verify_claim_checks_signature_wallet_and_time_window() {
+        let mut logins = ZkloginVerifier::new_dev();
+        let (id, public, _) = login();
+        logins.jwks_mut().insert(id, public);
+        let c = Claim::new(42_001, 1_700_000_000, vec![key(keys(1)[0], PeerKind::Human, "")]).unwrap();
+        let proof = signed(&c.to_string());
+        assert_eq!(proof.verify_claim(&logins, &wallet(), 1_700_000_100).unwrap(), c);
+        assert!(proof.verify_claim(&logins, &wallet().to_ascii_uppercase(), 1_700_000_100).is_ok());
+        assert!(proof.verify_claim(&logins, "0xdeadbeef", 1_700_000_100).is_err());
+        assert!(proof.verify_claim(&logins, &wallet(), c.expires).is_err());
     }
 }

@@ -1049,6 +1049,25 @@ enum CommsCommand {
         roster: Option<PathBuf>,
     },
 
+    /// Build a NIP-98 (`kind: 27235`) `Authorization: Nostr <base64>` header signed by the local comms key.
+    SignHttp {
+        /// HTTP method (for example `GET` or `POST`).
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Exact target URL to bind in the NIP-98 `u` tag.
+        #[arg(long)]
+        url: String,
+        /// Optional 64-hex SHA-256 digest of the request body for the NIP-98 `payload` tag.
+        #[arg(long = "payload-sha256")]
+        payload_sha256: Option<String>,
+        /// Path to comms.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Stop showing your ship to somebody, and take their missions off its stack, at once.
     Unshare {
         /// Alias or npub that `gmind comms share` lists.

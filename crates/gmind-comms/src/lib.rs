@@ -12,7 +12,7 @@
 //!   sender or shared roster.
 //! - Self-authored NIP-17 copies (`rumor.pubkey == our_pubkey`) never invoke hooks.
 
-mod chain;
+pub mod chain;
 pub mod claim;
 pub mod config;
 pub mod copilot;
@@ -27,7 +27,9 @@ pub mod room;
 pub mod ship;
 pub mod tribe;
 
+pub use chain::{Chain, Character};
 pub use claim::{Claim, ClaimedKey, Proof};
+pub use sui_crypto::zklogin::ZkloginVerifier;
 pub use config::{
     CANDIDATE_RELAYS, COMMS_NSEC_DPAPI_ENTROPY, CommsConfig, DEFAULT_MAX_SEEN_RUMORS,
     DEFAULT_SEND_RATE_LIMIT_PER_MIN, DEFAULT_STARTER_RELAYS, DEFAULT_WAKE_RATE_LIMIT_PER_MIN,
@@ -43,8 +45,9 @@ pub use copilot::{
     Answer, Cockpit, Order, ShieldSender, order_ship, send_shields, stream_shields_stdin, watch_shields_file,
 };
 pub use fetch::{
-    FetchOutcome, MAX_FETCH_BYTES, fetch_once, nip98_auth_header, run_fetch_loop, validate_fetch_target,
-    validate_fetch_url,
+    FetchOutcome, MAX_FETCH_BYTES, VerifiedNip98, fetch_once, nip98_auth_header, nip98_auth_header_with_payload,
+    run_fetch_loop, validate_fetch_target, validate_fetch_url, validate_payload_sha256, verify_nip98_auth_header,
+    verify_nip98_auth_header_at,
 };
 pub use envelope::{
     InboxCursor, InboxRecord, MessageDirection, PerKeyRateLimiter, SeenRumors, append_inbox_record,

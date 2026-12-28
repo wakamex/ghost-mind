@@ -28,19 +28,19 @@ const ANSWERS_WITHIN_S: &str = "10";
 
 /// What the chain says about a character.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Character {
+pub struct Character {
     pub name: String,
     pub wallet: String,
     pub tribe: u64,
 }
 
-pub(crate) struct Chain<'a> {
+pub struct Chain<'a> {
     node: &'a str,
 }
 
 impl<'a> Chain<'a> {
     /// As this node tells it, which `comms.toml` can name.
-    pub(crate) fn at(node: Option<&'a str>) -> Self {
+    pub fn at(node: Option<&'a str>) -> Self {
         Self { node: node.unwrap_or(NODE) }
     }
 
@@ -76,7 +76,7 @@ impl<'a> Chain<'a> {
     }
 
     /// What it says about those of these characters that it knows, by their numbers.
-    pub(crate) async fn characters(&self, numbers: &[u64]) -> Result<BTreeMap<u64, Character>> {
+    pub async fn characters(&self, numbers: &[u64]) -> Result<BTreeMap<u64, Character>> {
         let mut characters = BTreeMap::new();
         for some in numbers.chunks(PER_QUESTION) {
             let key = |number: &u64| format!("{{parent:$r,name:{{type:$k,bcs:\"{}\"}}}}", key_of(*number));
@@ -98,7 +98,7 @@ impl<'a> Chain<'a> {
     }
 
     /// The public keys of the logins that sign for the game's wallets.
-    pub(crate) async fn logins(&self) -> Result<ZkloginVerifier> {
+    pub async fn logins(&self) -> Result<ZkloginVerifier> {
         let query = "{object(address:\"0x7\"){dynamicFields(first:5){nodes{value{...on MoveValue{json}}}}}}";
         let told = self.ask(query.into(), json!({})).await?;
         let fields = told["object"]["dynamicFields"]["nodes"].as_array().context("the chain tells no logins")?;

@@ -570,6 +570,53 @@ pub(crate) async fn cmd_comms(action: CommsCommand) -> Result<()> {
                 }
             }
         }
+        CommsCommand::SignHttp {
+            method,
+            url,
+            payload_sha256,
+            config,
+            json: as_json,
+        } => {
+            let trimmed_url = url.trim();
+            anyhow::ensure!(
+                trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://"),
+                "sign-http --url must start with https:// or http://"
+            );
+            let cfg_path = match config {
+                Some(path) => path,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let cfg = gmind_comms::CommsConfig::load(&cfg_path)?;
+            let keys = gmind_comms::load_nostr_keys(&cfg.key_path)?;
+            let method_upper = method.trim().to_ascii_uppercase();
+            let norm_payload = payload_sha256
+                .as_deref()
+                .map(gmind_comms::validate_payload_sha256)
+                .transpose()?;
+            let authorization = gmind_comms::nip98_auth_header_with_payload(
+                &keys,
+                trimmed_url,
+                &method_upper,
+                norm_payload.as_deref(),
+            )?;
+            if as_json {
+                let pubkey = keys.public_key();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "authorization": authorization,
+                        "pubkey": pubkey.to_hex(),
+                        "npub": gmind_comms::pubkey_to_npub(&pubkey)?,
+                        "method": method_upper,
+                        "url": trimmed_url,
+                        "payload_sha256": norm_payload,
+                    }))?
+                );
+            } else {
+                println!("{authorization}");
+            }
+            Ok(())
+        }
         CommsCommand::Unshare { name, config, roster } => {
             let (cfg_path, roster_path) = comms_files(config, roster)?;
             gmind_comms::unshare_ship(&cfg_path, &roster_path, &name)?;

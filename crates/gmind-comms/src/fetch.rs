@@ -6,14 +6,14 @@
 //! Authorization and ETag headers are passed to `curl` over stdin (`--config -`) rather than
 //! command-line arguments.
 
-use crate::config::CommsConfig;
+use crate::config::{CommsConfig, now_unix_secs};
 use crate::load_nostr_keys;
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use gmind_mission::ghost_world::atomic_write_file;
 use gmind_mission::{FetchEntry, MIN_FETCH_INTERVAL_S, load_overlay_from};
-use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, PublicKey, Tag};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -84,12 +84,60 @@ pub fn validate_fetch_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Maximum accepted NIP-98 `Authorization` header length (16 KiB) before base64 decoding.
+const MAX_NIP98_HEADER_BYTES: usize = 16 * 1024;
+
+/// Verified identity extracted from a NIP-98 (`kind: 27235`) `Authorization: Nostr <base64>` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedNip98 {
+    pub pubkey: PublicKey,
+    pub pubkey_hex: String,
+    pub created_at: u64,
+    pub event_id: String,
+}
+
+/// Validates and normalizes a 64-character hexadecimal SHA-256 digest for NIP-98 `payload` tags.
+pub fn validate_payload_sha256(hex: &str) -> Result<String> {
+    let trimmed = hex.trim();
+    ensure!(
+        trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
+        "payload_sha256 must be exactly 64 hex characters"
+    );
+    Ok(trimmed.to_ascii_lowercase())
+}
+
 /// Builds a NIP-98 (`kind: 27235`) `Authorization: Nostr <base64>` header value for `method` + `url`.
 pub fn nip98_auth_header(keys: &Keys, url: &str, method: &str) -> Result<String> {
-    let tags = [
-        Tag::parse(["u", url]).context("building NIP-98 u tag")?,
-        Tag::parse(["method", method]).context("building NIP-98 method tag")?,
+    nip98_auth_header_with_payload(keys, url, method, None)
+}
+
+/// Builds a NIP-98 (`kind: 27235`) `Authorization: Nostr <base64>` header value for `method` + `url`,
+/// optionally attaching the standard `["payload", "<hex-sha256>"]` body digest tag.
+pub fn nip98_auth_header_with_payload(
+    keys: &Keys,
+    url: &str,
+    method: &str,
+    payload_sha256: Option<&str>,
+) -> Result<String> {
+    let trimmed_url = url.trim();
+    ensure!(!trimmed_url.is_empty(), "NIP-98 url cannot be empty");
+    ensure!(
+        !trimmed_url.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "NIP-98 url cannot contain whitespace or control characters"
+    );
+    let method_upper = method.trim().to_ascii_uppercase();
+    ensure!(
+        !method_upper.is_empty() && method_upper.bytes().all(|b| b.is_ascii_uppercase()),
+        "NIP-98 method must be a non-empty ASCII HTTP method (got \"{method}\")"
+    );
+    let mut tags = vec![
+        Tag::parse(["u", trimmed_url]).context("building NIP-98 u tag")?,
+        Tag::parse(["method", method_upper.as_str()]).context("building NIP-98 method tag")?,
     ];
+    if let Some(hex) = payload_sha256 {
+        let digest = validate_payload_sha256(hex)?;
+        tags.push(Tag::parse(["payload", digest.as_str()]).context("building NIP-98 payload tag")?);
+    }
     let event = EventBuilder::new(Kind::HttpAuth, "")
         .tags(tags)
         .finalize(keys)
@@ -97,6 +145,110 @@ pub fn nip98_auth_header(keys: &Keys, url: &str, method: &str) -> Result<String>
     let json = serde_json::to_string(&event).context("serializing NIP-98 HTTP auth event")?;
     let encoded = STANDARD.encode(json.as_bytes());
     Ok(format!("Nostr {encoded}"))
+}
+
+/// Verifies a NIP-98 (`kind: 27235`) `Authorization: Nostr <base64>` header against the current UTC clock.
+pub fn verify_nip98_auth_header(
+    header: &str,
+    expected_url: &str,
+    expected_method: &str,
+    expected_payload_sha256: Option<&str>,
+    max_age_s: u64,
+) -> Result<VerifiedNip98> {
+    verify_nip98_auth_header_at(
+        header,
+        expected_url,
+        expected_method,
+        expected_payload_sha256,
+        max_age_s,
+        now_unix_secs(),
+    )
+}
+
+/// Verifies a NIP-98 (`kind: 27235`) `Authorization: Nostr <base64>` header at `now_s`.
+pub fn verify_nip98_auth_header_at(
+    header: &str,
+    expected_url: &str,
+    expected_method: &str,
+    expected_payload_sha256: Option<&str>,
+    max_age_s: u64,
+    now_s: u64,
+) -> Result<VerifiedNip98> {
+    let trimmed = header.trim();
+    ensure!(
+        trimmed.len() <= MAX_NIP98_HEADER_BYTES,
+        "NIP-98 Authorization header exceeds {MAX_NIP98_HEADER_BYTES} bytes"
+    );
+    let Some((scheme, token)) = trimmed.split_once(' ') else {
+        bail!("NIP-98 Authorization header must start with \"Nostr \"");
+    };
+    ensure!(
+        scheme.eq_ignore_ascii_case("Nostr"),
+        "NIP-98 Authorization scheme must be \"Nostr\""
+    );
+    let token = token.trim();
+    ensure!(
+        !token.is_empty() && !token.chars().any(char::is_whitespace),
+        "NIP-98 Authorization payload is empty or malformed"
+    );
+    let raw = STANDARD.decode(token).context("decoding base64 NIP-98 event")?;
+    let event: Event = serde_json::from_slice(&raw).context("parsing NIP-98 Nostr event JSON")?;
+    event.verify().context("verifying NIP-98 event signature")?;
+    ensure!(
+        event.kind == Kind::HttpAuth,
+        "NIP-98 event kind must be 27235 (got {})",
+        event.kind.as_u16()
+    );
+    ensure!(event.content.is_empty(), "NIP-98 event content must be empty");
+
+    let created_at = event.created_at.as_secs();
+    ensure!(
+        now_s.abs_diff(created_at) <= max_age_s,
+        "NIP-98 event timestamp {created_at} outside +/-{max_age_s} s window around {now_s}"
+    );
+
+    let single_tag = |name: &str| -> Result<Option<&str>> {
+        let mut found: Option<&str> = None;
+        for tag in event.tags.iter() {
+            let slice = tag.as_slice();
+            if slice.first().map(String::as_str) == Some(name) {
+                let value = slice.get(1).map(String::as_str).unwrap_or("");
+                ensure!(found.is_none(), "NIP-98 event contains duplicate \"{name}\" tag");
+                found = Some(value);
+            }
+        }
+        Ok(found)
+    };
+
+    let url_tag = single_tag("u")?.context("NIP-98 event missing \"u\" tag")?;
+    ensure!(
+        url_tag == expected_url,
+        "NIP-98 \"u\" tag mismatch (got \"{url_tag}\", expected \"{expected_url}\")"
+    );
+
+    let method_tag = single_tag("method")?.context("NIP-98 event missing \"method\" tag")?;
+    ensure!(
+        method_tag.eq_ignore_ascii_case(expected_method),
+        "NIP-98 \"method\" tag mismatch (got \"{method_tag}\", expected \"{expected_method}\")"
+    );
+
+    let payload_tag = single_tag("payload")?;
+    if let Some(expected_hex) = expected_payload_sha256 {
+        let expected_norm = validate_payload_sha256(expected_hex)?;
+        let got = payload_tag.context("NIP-98 event missing \"payload\" tag")?;
+        let got_norm = validate_payload_sha256(got).context("invalid NIP-98 \"payload\" tag")?;
+        ensure!(
+            got_norm == expected_norm,
+            "NIP-98 \"payload\" digest mismatch"
+        );
+    }
+
+    Ok(VerifiedNip98 {
+        pubkey: event.pubkey,
+        pubkey_hex: event.pubkey.to_hex(),
+        created_at,
+        event_id: event.id.to_hex(),
+    })
 }
 
 fn curl_config_escape(value: &str) -> String {
@@ -479,5 +631,42 @@ mod tests {
         assert!(err.contains("not valid JSON"), "{err}");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "{\"keep\":1}");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn nip98_sign_and_verify_round_trip_and_rejects_mismatches() {
+        let keys = Keys::generate();
+        let url = "https://example.invalid/v1/ingest";
+        let digest = "a".repeat(64);
+        let header = nip98_auth_header_with_payload(&keys, url, "post", Some(&digest)).unwrap();
+        let now = now_unix_secs();
+
+        let verified = verify_nip98_auth_header_at(&header, url, "POST", Some(&digest), 60, now).unwrap();
+        assert_eq!(verified.pubkey, keys.public_key());
+        assert_eq!(verified.pubkey_hex, keys.public_key().to_hex());
+
+        // Wrong URL, wrong method, wrong payload, or expired window must fail.
+        assert!(verify_nip98_auth_header_at(&header, "https://example.invalid/v1/other", "POST", Some(&digest), 60, now).is_err());
+        assert!(verify_nip98_auth_header_at(&header, url, "GET", Some(&digest), 60, now).is_err());
+        let bad_digest = "b".repeat(64);
+        assert!(verify_nip98_auth_header_at(&header, url, "POST", Some(&bad_digest), 60, now).is_err());
+        assert!(verify_nip98_auth_header_at(&header, url, "POST", Some(&digest), 60, now + 120).is_err());
+        assert!(verify_nip98_auth_header_at(&header, url, "POST", Some(&digest), 60, now.saturating_sub(120)).is_err());
+
+        // GET without payload passes when expected_payload_sha256 is None, and fails when required.
+        let get_header = nip98_auth_header(&keys, url, "GET").unwrap();
+        assert!(verify_nip98_auth_header_at(&get_header, url, "GET", None, 60, now).is_ok());
+        assert!(verify_nip98_auth_header_at(&get_header, url, "GET", Some(&digest), 60, now).is_err());
+
+        // Non-hex payload rejected on sign.
+        assert!(nip98_auth_header_with_payload(&keys, url, "POST", Some("not-a-sha256")).is_err());
+
+        // Tampered base64 event rejected.
+        let mut raw = STANDARD.decode(header.strip_prefix("Nostr ").unwrap()).unwrap();
+        let mut ev: Value = serde_json::from_slice(&raw).unwrap();
+        ev["content"] = json!("tampered");
+        raw = serde_json::to_vec(&ev).unwrap();
+        let tampered = format!("Nostr {}", STANDARD.encode(raw));
+        assert!(verify_nip98_auth_header_at(&tampered, url, "POST", Some(&digest), 60, now).is_err());
     }
 }

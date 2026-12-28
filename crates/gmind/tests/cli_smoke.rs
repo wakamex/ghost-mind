@@ -1442,3 +1442,46 @@ fn a_mission_that_a_member_sends_waits_for_an_answer() {
     assert_eq!(gmind(&["comms", "missions"]).1, "0 mission(s) wait for your answer.\n");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(feature = "comms")]
+#[test]
+fn comms_sign_http_outputs_verifiable_nip98_header_plain_and_json() {
+    let tmp = std::env::temp_dir().join(format!("gmind_sign_http_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = tmp.join("comms.toml");
+    let cfg_str = cfg.to_str().unwrap();
+
+    let init = Command::new(gmind_bin())
+        .args(["comms", "init", "--config", cfg_str, "--name", "signer", "--relay", "wss://relay.primal.net"])
+        .output()
+        .expect("run comms init");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let url = "https://example.invalid/v1/ingest";
+    let digest = "0123456789abcdef".repeat(4);
+
+    let plain = Command::new(gmind_bin())
+        .args(["comms", "sign-http", "--config", cfg_str, "--method", "POST", "--url", url, "--payload-sha256", &digest])
+        .output()
+        .expect("run comms sign-http plain");
+    assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+    let header = String::from_utf8_lossy(&plain.stdout).trim().to_owned();
+    let verified = gmind_comms::verify_nip98_auth_header(&header, url, "POST", Some(&digest), 60).unwrap();
+
+    let as_json = Command::new(gmind_bin())
+        .args(["comms", "sign-http", "--config", cfg_str, "--method", "GET", "--url", url, "--json"])
+        .output()
+        .expect("run comms sign-http json");
+    assert!(as_json.status.success(), "{}", String::from_utf8_lossy(&as_json.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&as_json.stdout).unwrap();
+    assert_eq!(parsed["pubkey"], verified.pubkey_hex);
+    assert_eq!(parsed["method"], "GET");
+    assert_eq!(parsed["url"], url);
+    assert!(parsed["payload_sha256"].is_null());
+    let json_hdr = parsed["authorization"].as_str().unwrap();
+    let verified_get = gmind_comms::verify_nip98_auth_header(json_hdr, url, "GET", None, 60).unwrap();
+    assert_eq!(verified_get.pubkey, verified.pubkey);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
