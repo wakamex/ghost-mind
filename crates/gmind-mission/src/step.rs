@@ -471,6 +471,18 @@ pub enum Step {
         #[serde(default = "default_true")]
         online: bool,
     },
+    /// Loads a charge (e.g. a mining lens such as `"M-Lens"` or `"Synthetic Mining Lens"`) into
+    /// every matching fitted module that has no charge loaded (or all matching modules when
+    /// `only_empty` is `false`).
+    LoadCharge {
+        module: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        charge: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        charges: Vec<String>,
+        #[serde(default = "default_true")]
+        only_empty: bool,
+    },
     RenameShip {
         #[schemars(length(min = 1, max = 20))]
         name: String,
@@ -1087,6 +1099,7 @@ impl Step {
             }
             Step::Uninstall { .. } => base("uninstall", OBS_SHIP, ShipSystem),
             Step::SetModuleOnline { .. } => base("set_module_online", OBS_SHIP, ShipSystem),
+            Step::LoadCharge { .. } => base("load_charge", OBS_SHIP, ShipSystem),
             Step::RenameShip { .. } => base("rename_ship", OBS_SHIP, ShipSystem),
             // An escape leaves ShipSystem to a ship that its shield holds still.
             Step::Shield { .. } => StepSpec { rights: SHIELD, ..base("shield", OBS_SHIP, ShipSystem) },

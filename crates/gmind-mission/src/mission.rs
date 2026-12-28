@@ -2204,6 +2204,19 @@ fn format_plain_step(step: &Step) -> Result<String> {
             };
             Ok(format!("{verb} \"{name}\""))
         }
+        Step::LoadCharge { module, charge, charges, only_empty } => {
+            let mut parts = vec![format!("load_charge \"{module}\"")];
+            if let Some(c) = charge {
+                parts.push(format!("charge=\"{c}\""));
+            }
+            if !charges.is_empty() {
+                parts.push(format!("charges=\"{}\"", charges.join(",")));
+            }
+            if !*only_empty {
+                parts.push("only_empty=false".into());
+            }
+            Ok(parts.join(" "))
+        }
         Step::RenameShip { name } => Ok(format!("rename_ship \"{name}\"")),
         Step::Shield { up } => Ok(format!("shield {}", if *up { "up" } else { "down" })),
         Step::TakeNearby {
@@ -3142,6 +3155,13 @@ pub(crate) fn describe_step(step: &Step) -> String {
             module.describe(),
             if *online { "online" } else { "offline" }
         ),
+        Step::LoadCharge { module, charge, charges, .. } => {
+            let what = charge
+                .as_deref()
+                .or_else(|| charges.first().map(String::as_str))
+                .unwrap_or("compatible charge");
+            format!("Load {what} into fitted \"{module}\"")
+        }
         Step::RenameShip { name } => format!("Name the ship \"{name}\", which others see beside it"),
         Step::Shield { up: true } => "Raise the Displacement Shield, which holds the ship still".into(),
         Step::Shield { up: false } => "Lower the Displacement Shield once nobody around could harm the ship".into(),

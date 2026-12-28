@@ -923,6 +923,7 @@ fn step_needs_uncloaked(step: &Step) -> bool {
             | Step::Harvest { .. }
             | Step::KiteDrill { .. }
             | Step::SetModuleOnline { .. }
+            | Step::LoadCharge { .. }
             | Step::Install { .. }
             | Step::InstallExterior { .. }
             | Step::MoveModule { .. }
@@ -964,6 +965,7 @@ fn step_needs_shield_down(step: &Step) -> bool {
             | Step::MoveCargo { .. }
             | Step::Uninstall { .. }
             | Step::SetModuleOnline { .. }
+            | Step::LoadCharge { .. }
             | Step::RenameShip { .. }
             | Step::SetAssemblyPower { .. }
             | Step::SetAssemblyModuleOnline { .. }

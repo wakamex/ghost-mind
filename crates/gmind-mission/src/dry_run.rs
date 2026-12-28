@@ -189,6 +189,15 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "online": online,
             })
         }
+        Step::LoadCharge { module, charge, charges, only_empty } => {
+            json!({
+                "action": "load_charge",
+                "module": module,
+                "charge": charge,
+                "charges": charges,
+                "only_empty": only_empty,
+            })
+        }
         Step::Dock { target, take, stay } => {
             let resolved = resolve_target(client, target).await?;
             json!({

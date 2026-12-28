@@ -176,6 +176,124 @@ async fn wait_for_power(
     Ok(())
 }
 
+/// Executes `Step::LoadCharge`: loads a charge (e.g. `"M-Lens"` or `"Synthetic Mining Lens"`)
+/// into every fitted module matching `module` that currently has no charge (or all matching
+/// modules when `only_empty` is `false`).
+pub(crate) async fn execute_load_charge(
+    client: &mut impl GhostClient,
+    module: &str,
+    charge: Option<&str>,
+    charges: &[String],
+    only_empty: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let want_mod = module.trim();
+    if want_mod.is_empty() {
+        bail!("load_charge requires a non-empty module type name");
+    }
+    let mut wanted: Vec<String> = Vec::new();
+    if let Some(c) = charge.map(str::trim).filter(|s| !s.is_empty()) {
+        wanted.push(c.to_owned());
+    }
+    for c in charges {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() && !wanted.iter().any(|w| w.eq_ignore_ascii_case(trimmed)) {
+            wanted.push(trimmed.to_owned());
+        }
+    }
+
+    let mods_val = client.call("list_modules", json!({})).await?;
+    let needle = want_mod.to_ascii_lowercase();
+    let matching: Vec<(String, String)> = mods_val["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let tname = m["type_name"].as_str()?;
+            let id = m["module_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| m["module_id"].as_u64().map(|n| n.to_string()))
+                .or_else(|| m["id"].as_str().map(str::to_owned))
+                .or_else(|| m["id"].as_u64().map(|n| n.to_string()))?;
+            let tl = tname.to_ascii_lowercase();
+            if tl == needle || tl.contains(&needle) {
+                Some((id, tname.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if matching.is_empty() {
+        bail!("load_charge: no fitted module matching \"{want_mod}\"");
+    }
+
+    let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
+    let mut loaded_list: Vec<Value> = Vec::new();
+    let mut skipped_list: Vec<Value> = Vec::new();
+    for (module_id, type_name) in matching {
+        let listed = client.call("list_charges", json!({"module_id": &module_id})).await?;
+        let current = listed.get("loaded").filter(|v| !v.is_null());
+        if only_empty && current.is_some() {
+            skipped_list.push(json!({
+                "module_id": module_id,
+                "module": type_name,
+                "loaded": current.and_then(|c| c["type_name"].as_str()).unwrap_or("loaded"),
+            }));
+            continue;
+        }
+        let available = listed["available"].as_array().cloned().unwrap_or_default();
+        let chosen = if wanted.is_empty() {
+            available.first().cloned()
+        } else {
+            wanted.iter().find_map(|w| {
+                let wl = w.to_ascii_lowercase();
+                available.iter().find(|a| {
+                    a["type_name"]
+                        .as_str()
+                        .is_some_and(|n| {
+                            let nl = n.to_ascii_lowercase();
+                            nl == wl || nl.contains(&wl)
+                        })
+                }).cloned()
+            })
+        };
+        let Some(chosen) = chosen else {
+            let want_desc = if wanted.is_empty() {
+                "any compatible charge".to_owned()
+            } else {
+                wanted.join(" or ")
+            };
+            bail!("load_charge: no {want_desc} available in cargo for {type_name} ({module_id})");
+        };
+        let Some(type_id) = chosen["type_id"].as_u64() else {
+            bail!("load_charge: available charge missing numeric type_id: {chosen}");
+        };
+        let charge_name = chosen["type_name"].as_str().unwrap_or("charge").to_owned();
+        let order = json!({"module_id": &module_id, "type_id": type_id});
+        for attempt in 0..=FIT_BUSY_RETRIES {
+            match client.call("load_charge", order.clone()).await {
+                Ok(_) => break,
+                Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        loaded_list.push(json!({
+            "module_id": module_id,
+            "module": type_name,
+            "charge": charge_name,
+            "type_id": type_id,
+        }));
+    }
+    Ok(json!({
+        "module": want_mod,
+        "loaded": loaded_list,
+        "skipped": skipped_list,
+    }))
+}
+
 /// Executes `Step::SetModuleOnline`.
 pub(crate) async fn execute_set_module_online(
     client: &mut impl GhostClient,
@@ -1908,5 +2026,54 @@ mod tests {
         .unwrap();
         let r = lint_mission(&bad_rot, LintOptions { strict: true });
         assert!(r.diagnostics.iter().any(|d| d.code == "invalid_spot_rotation"));
+    }
+
+    #[tokio::test]
+    async fn load_charge_loads_empty_cutting_lasers_only_and_skips_loaded() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": "laser-1", "type_name": "Cutting Laser", "online": true},
+                {"module_id": "laser-2", "type_name": "Cutting Laser", "online": true}
+            ]}),
+        );
+        // laser-1 already has M-Lens loaded; laser-2 has no lens loaded and M-Lens + Synthetic Mining Lens available.
+        client.push_reply(
+            "list_charges",
+            json!({"loaded": {"type_id": 91001, "type_name": "M-Lens"}, "available": []}),
+        );
+        client.push_reply(
+            "list_charges",
+            json!({"loaded": null, "available": [
+                {"type_id": 91002, "type_name": "Synthetic Mining Lens"},
+                {"type_id": 91001, "type_name": "M-Lens"}
+            ]}),
+        );
+        client.set_default("load_charge", json!({"ok": true}));
+
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_load_charge(
+            &mut client,
+            "Cutting Laser",
+            Some("M-Lens"),
+            &["Synthetic Mining Lens".to_owned()],
+            true,
+            &mut ctx,
+        )
+        .await
+        .expect("load_charge should load empty laser-2 with M-Lens");
+        assert_eq!(out["loaded"].as_array().map(Vec::len), Some(1));
+        assert_eq!(out["skipped"].as_array().map(Vec::len), Some(1));
+        assert_eq!(out["loaded"][0]["module_id"], "laser-2");
+        assert_eq!(out["loaded"][0]["charge"], "M-Lens");
+        let calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "load_charge")
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, json!({"module_id": "laser-2", "type_id": 91001}));
     }
 }

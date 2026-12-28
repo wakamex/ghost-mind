@@ -489,6 +489,9 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         Step::SetModuleOnline { module, .. } => {
             claims.push(ResourceClaim::Machine(module.describe().to_ascii_lowercase()));
         }
+        Step::LoadCharge { module, .. } => {
+            claims.push(ResourceClaim::Machine(module.to_ascii_lowercase()));
+        }
         Step::SetAssemblyPower { target, .. } => {
             claims.push(ResourceClaim::Machine(target.describe().to_ascii_lowercase()));
         }

@@ -547,6 +547,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::LoadCharge { module, .. } => {
+                if module.trim().is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "load_charge_module".into(),
+                        message: "load_charge step requires a non-empty module type name".into(),
+                    });
+                }
+            }
             Step::RenameShip { name } => {
                 let is_too_long = name.chars().count() > MAX_SHIP_NAME;
                 if name.trim().is_empty() || is_too_long || name.chars().any(char::is_control) {
@@ -1289,6 +1299,7 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
             | Step::Use { .. }
             | Step::Refuel { .. }
             | Step::SetModuleOnline { .. }
+            | Step::LoadCharge { .. }
             | Step::RenameShip { .. }
             | Step::Shield { .. }
             | Step::SetAssemblyPower { .. }

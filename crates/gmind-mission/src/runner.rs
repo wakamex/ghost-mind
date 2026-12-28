@@ -744,6 +744,20 @@ async fn execute_step_inner(
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             on_heap(|| execute_set_module_online(client, module, *online, &mut ctx)).await?
         }
+        Step::LoadCharge { module, charge, charges, only_empty } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| {
+                crate::exec::fit::execute_load_charge(
+                    client,
+                    module,
+                    charge.as_deref(),
+                    charges,
+                    *only_empty,
+                    &mut ctx,
+                )
+            })
+            .await?
+        }
         Step::RenameShip { name } => execute_rename_ship(client, name).await?,
         Step::Shield { up } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
