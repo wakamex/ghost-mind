@@ -437,7 +437,7 @@ pub async fn make_loot_room(
     Ok(thrown.is_ok())
 }
 
-fn max_free_hold_m3(cargo: &Value) -> Option<f64> {
+pub(crate) fn max_free_hold_m3(cargo: &Value) -> Option<f64> {
     cargo["containers"]
         .as_array()?
         .iter()
@@ -446,7 +446,7 @@ fn max_free_hold_m3(cargo: &Value) -> Option<f64> {
         .reduce(f64::max)
 }
 
-fn container_total_m3(container: &Value) -> Option<f64> {
+pub(crate) fn container_total_m3(container: &Value) -> Option<f64> {
     let items = container["items"].as_array()?;
     if items.is_empty() {
         return None;

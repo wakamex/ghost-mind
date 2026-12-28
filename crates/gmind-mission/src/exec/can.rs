@@ -282,7 +282,24 @@ pub(crate) async fn execute_can_take(
     let mut remaining = totals(&container)?;
     ensure!(!remaining.is_empty(), "container {can_id} is empty");
 
-    let before = totals(&client.call("list_cargo", json!({})).await?)?;
+    let before_cargo = client.call("list_cargo", json!({})).await?;
+    let before = totals(&before_cargo)?;
+    if let (Some(need_m3), Some(free_m3)) = (
+        crate::exec::dock::container_total_m3(&container),
+        crate::exec::dock::max_free_hold_m3(&before_cargo),
+    ) && need_m3 > free_m3
+    {
+        let res = crate::exec::dock::loot_with_room(client, &can_id.to_string(), need_m3, ctx)
+            .await??;
+        let detail = json!({
+            "ball_id": can_id.to_string(),
+            "partial": res["partial"] == true,
+            "taken": res["taken"],
+            "free_m3": res["free_m3"],
+        });
+        ctx.options.log_decision("can_take", detail.clone());
+        return Ok(detail);
+    }
     let loot_started = tokio::time::Instant::now();
     let loot_reply = client.call("loot", json!({"ball_id": can_id})).await?;
     let within = loot_started.elapsed().min(Duration::from_secs(12));
