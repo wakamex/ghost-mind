@@ -1272,7 +1272,9 @@ pub async fn execute_harvest(
         if picked.pieces == 0 {
             let mut other_dropped: Vec<String> = Vec::new();
             if !effective_yields.is_empty()
-                && let Ok(nearby) = client.call("list_nearby", json!({})).await
+                && let Ok(nearby) = client
+                    .call("list_nearby", json!({"distance": search_range_m}))
+                    .await
                 && let Some(objs) = nearby["objects"].as_array()
             {
                 for obj in objs {
