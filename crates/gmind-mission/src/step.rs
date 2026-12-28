@@ -646,8 +646,9 @@ pub enum Step {
         kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Target>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
-        stock: f64,
+        stock: Option<f64>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         yields: BTreeMap<String, f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1889,7 +1890,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "harvest",
         executable: true,
-        fields: "kind, stock, yields?, target?, max_cuts?, cut_s?, max_rock_s?, search_range_m?, require_clear_exit?, drop?",
+        fields: "kind, stock?, yields?, target?, max_cuts?, cut_s?, max_rock_s?, search_range_m?, require_clear_exit?, drop?",
         summary: "Mine matching asteroids with lens + ghost-world beam-corridor checks until stock or cut limit",
     },
     StepDoc {

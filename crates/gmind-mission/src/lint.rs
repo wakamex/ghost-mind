@@ -765,7 +765,9 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 yields,
                 ..
             } => {
-                check_positive(*stock, idx, "stock", &mut diagnostics);
+                if let Some(s) = stock {
+                    check_positive(*s, idx, "stock", &mut diagnostics);
+                }
                 if !yields.is_empty() {
                     let known = ghost_world::chemistry::regoliths_for_asteroid(kind);
                     if !known.is_empty()

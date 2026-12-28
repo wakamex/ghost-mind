@@ -651,7 +651,9 @@ async fn verify_clear_exit(client: &mut impl GhostClient, candidates: &[Value]) 
 pub struct HarvestParams<'a> {
     pub kind: &'a str,
     pub target: Option<&'a Target>,
-    pub stock: f64,
+    /// Optional target stock in `yields` units; when `None`, cuts until the hold is full (or rocks
+    /// run out / fuel floor / threat).
+    pub stock: Option<f64>,
     pub yields: &'a BTreeMap<String, f64>,
     pub max_cuts: Option<usize>,
     pub cut_s: Option<u64>,
@@ -966,8 +968,10 @@ pub async fn execute_harvest(
 
     let poll = ctx.options.poll_interval;
     let mut empty_nearby_retries = 0u32;
-    while (gained <= 0.0 || gained < params.stock)
-        && another_cut_with_cap(haul.cuts, gained, haul.pieces_taken > 0, params.max_cuts)
+    let want_stock = params.stock.filter(|&s| s.is_finite() && s > 0.0);
+    while want_stock.is_none_or(|target| gained <= 0.0 || gained < target)
+        && ((want_stock.is_none() && params.max_cuts.is_none())
+            || another_cut_with_cap(haul.cuts, gained, haul.pieces_taken > 0, params.max_cuts))
     {
         if let Some(limit_s) = params.max_rock_s
             && haul.cut_seconds >= limit_s as f64
@@ -1347,7 +1351,7 @@ pub async fn execute_harvest(
         }
         haul.seconds = (earlier + started.elapsed()).as_secs_f64();
         ctx.options.progress.set(&haul);
-        if gained >= params.stock || hold_full.is_some() {
+        if want_stock.is_some_and(|target| gained >= target) || hold_full.is_some() {
             break;
         }
     }
@@ -1389,14 +1393,16 @@ pub async fn execute_harvest(
             last_scan_summary.signatures_seen,
         );
     }
-    if params.stock > 0.0 && gained <= 0.0 {
+    if let Some(target) = want_stock
+        && gained <= 0.0
+    {
         let why_note = last_cut_why
             .as_deref()
             .map_or_else(String::new, |w| format!(": {w}"));
         bail!(
             "harvest of \"{}\" yielded 0 wanted stock after {cuts} cut(s) (target {:.1}){why_note}",
             params.kind,
-            params.stock
+            target
         );
     }
 
@@ -1819,7 +1825,7 @@ mod tests {
             &HarvestParams {
                 target: None,
                 kind: "Grist",
-                stock: 100.0,
+                stock: Some(100.0),
                 yields: &yields,
                 max_cuts: Some(2),
                 cut_s: Some(2),
@@ -1867,7 +1873,7 @@ mod tests {
             &HarvestParams {
                 target: None,
                 kind: "Grist",
-                stock: 100.0,
+                stock: Some(100.0),
                 yields: &yields,
                 max_cuts: Some(2),
                 cut_s: Some(2),
@@ -1910,7 +1916,7 @@ mod tests {
         let params = HarvestParams {
             target: None,
             kind: "Silicate",
-            stock,
+            stock: Some(stock),
             yields: &yields,
             max_cuts: Some(max_cuts),
             cut_s: Some(37),
@@ -1979,7 +1985,7 @@ mod tests {
             let params = HarvestParams {
                 target: None,
                 kind: "Silicate",
-                stock,
+                stock: Some(stock),
                 yields: &yields,
                 max_cuts: Some(2),
                 cut_s: Some(20),
@@ -2041,7 +2047,7 @@ mod tests {
         let params = HarvestParams {
             target: None,
             kind: "Silicate",
-            stock: 0.0,
+            stock: Some(0.0),
             yields: &yields,
             max_cuts: Some(1),
             cut_s: Some(10),
@@ -2301,7 +2307,7 @@ mod tests {
             &HarvestParams {
                 target: None,
                 kind: "Spar",
-                stock: 2.0,
+                stock: Some(2.0),
                 yields: &yields,
                 max_cuts: Some(1),
                 cut_s: Some(2),
@@ -2397,7 +2403,7 @@ mod tests {
             &HarvestParams {
                 target: None,
                 kind: "Ingot",
-                stock: 100.0,
+                stock: Some(100.0),
                 yields: &yields,
                 max_cuts: Some(1),
                 cut_s: Some(2),
@@ -2481,7 +2487,7 @@ mod tests {
             &HarvestParams {
                 target: None,
                 kind: "Ingot",
-                stock: 100.0,
+                stock: Some(100.0),
                 yields: &yields,
                 max_cuts: Some(1),
                 cut_s: Some(2),
@@ -2547,7 +2553,7 @@ mod tests {
             &HarvestParams {
                 target: None,
                 kind: "Ingot",
-                stock: 1.0,
+                stock: Some(1.0),
                 yields: &empty_yields,
                 max_cuts: Some(1),
                 cut_s: Some(1),
@@ -2603,7 +2609,7 @@ mod tests {
             &HarvestParams {
                 target: None,
                 kind: "Ingot",
-                stock: 1.0,
+                stock: Some(1.0),
                 yields: &lesser_yields,
                 max_cuts: Some(1),
                 cut_s: Some(1),

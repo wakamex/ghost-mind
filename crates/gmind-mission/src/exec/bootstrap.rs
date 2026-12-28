@@ -305,7 +305,7 @@ pub async fn execute_acquire(
                 let harvest_params = HarvestParams {
                     kind: asteroid,
                     target: None,
-                    stock: rock.units_needed.max(1.0),
+                    stock: Some(rock.units_needed.max(1.0)),
                     yields: &yields,
                     max_cuts: Some(3),
                     cut_s: Some(15),

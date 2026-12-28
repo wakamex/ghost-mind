@@ -1359,7 +1359,6 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     return Err(refused_token("harvest", tok));
                 }
             }
-            let stock = stock.context("harvest requires stock=N")?;
             Ok(Step::Harvest {
                 kind,
                 target: None,
@@ -2362,7 +2361,13 @@ fn format_plain_step(step: &Step) -> Result<String> {
             if target.as_ref().is_some_and(|t| t.is_hardcoded_id()) {
                 bail!("cannot format hardcoded harvest target into portable plain text");
             }
-            let mut s = format!("harvest \"{kind}\" stock={stock} yields=\"{}\"", format_amounts(yields));
+            let mut s = format!("harvest \"{kind}\"");
+            if let Some(st) = stock {
+                s.push_str(&format!(" stock={st}"));
+            }
+            if !yields.is_empty() {
+                s.push_str(&format!(" yields=\"{}\"", format_amounts(yields)));
+            }
             if let Some(mc) = max_cuts {
                 s.push_str(&format!(" max_cuts={mc}"));
             }
@@ -3308,7 +3313,10 @@ pub(crate) fn describe_step(step: &Step) -> String {
             max_cuts,
             ..
         } => format!(
-            "Mine \"{kind}\" asteroids with beam-corridor checks up to stock {stock:.0}{}",
+            "Mine \"{kind}\" asteroids with beam-corridor checks {}{}",
+            stock
+                .map(|s| format!("up to stock {s:.0}"))
+                .unwrap_or_else(|| "until hold is full".to_owned()),
             max_cuts
                 .map(|c| format!(" (max {c} cuts)"))
                 .unwrap_or_default()

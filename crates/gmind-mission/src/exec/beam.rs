@@ -424,7 +424,7 @@ mod tests {
         let params = HarvestParams {
             target: None,
             kind: "Silicate",
-            stock: 1_000.0,
+            stock: Some(1_000.0),
             yields: &yields,
             max_cuts: Some(max_cuts),
             cut_s: Some(cut_s),

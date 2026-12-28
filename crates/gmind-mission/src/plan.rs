@@ -341,9 +341,9 @@ pub(crate) async fn check_pre_apply_safety(
                 let mut needed_m3 = 0.0f64;
                 for ps in steps {
                     match &ps.step {
-                        Step::Harvest { kind, stock, .. } => {
+                        Step::Harvest { kind, stock: Some(target_stock), .. } => {
                             let (have, uvol) = cargo_qty_and_unit_vol(&cargo, kind);
-                            needed_m3 += (*stock - have).max(0.0) * uvol;
+                            needed_m3 += (*target_stock - have).max(0.0) * uvol;
                         }
                         Step::Extract { want, .. } => {
                             if let Some(target_qty) = want {
