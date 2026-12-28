@@ -17,6 +17,7 @@ pub mod creche;
 pub(crate) mod creche_game;
 pub mod dock;
 pub(crate) mod duo_cast;
+pub use duo_cast::{CastIntent, RiderAction, SharedCastPlan, plan_shared_cast, resolve_rider_action};
 pub(crate) mod escape;
 pub(crate) mod fit;
 pub(crate) mod flight;
