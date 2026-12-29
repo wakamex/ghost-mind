@@ -1568,13 +1568,49 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .iter()
                 .any(|o| matches!(o.command, ShipCommand::EscapeCast));
             if escape_casts {
+                if dodge.mode == "weave" {
+                    self.dodge.clear_weave();
+                    self.dodge_fast_tick = self.dodge.wants_fast_tick(snap, limits);
+                }
                 return;
             }
             let has_p0_motion = tick
                 .orders
                 .iter()
                 .any(|o| o.priority == 0 && o.resource == ResourceSlot::HullMotion);
-            if dodge.mode == "weave" && has_p0_motion {
+            let yields_weave_to_goal = self.state.goals.is_empty()
+                || matches!(
+                    crate::arbiter::first_step(&self.state.goals, snap.solar_system_id),
+                    Some(
+                        Step::Shade { .. }
+                            | Step::Shield { up: true, .. }
+                            | Step::Dock { .. }
+                            | Step::Travel { shade: Some(true), .. }
+                    )
+                )
+                || tick.orders.iter().any(|o| {
+                    matches!(
+                        &o.command,
+                        ShipCommand::Stop | ShipCommand::FlyToPoint { into_shade: true, .. }
+                    ) || matches!(
+                        &o.command,
+                        ShipCommand::ExecuteStep { step, .. }
+                            if matches!(
+                                **step,
+                                Step::Shade { .. }
+                                    | Step::Shield { up: true, .. }
+                                    | Step::Dock { .. }
+                            )
+                    )
+                });
+            if dodge.mode == "weave"
+                && (self.escape.active
+                    || !tick.world.chain_state.is_closed()
+                    || has_p0_motion
+                    || yields_weave_to_goal)
+            {
+                self.dodge.clear_weave();
+                self.dodge_fast_tick = self.dodge.wants_fast_tick(snap, limits);
                 return;
             }
             if dodge.mode == "reactive" {

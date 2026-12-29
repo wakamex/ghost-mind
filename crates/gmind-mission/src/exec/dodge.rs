@@ -94,6 +94,13 @@ impl DodgeOverlay {
         (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
     }
 
+    /// Clears any active preventive weave state (used when higher-priority work such as heat
+    /// escape, shade seeking, or raising the Displacement Shield takes precedence).
+    pub(crate) fn clear_weave(&mut self) {
+        self.weave_active = false;
+        self.weave_dir = None;
+    }
+
     /// Whether the overlay currently tracks any in-flight dodged slugs or an active weave
     /// (used by the daemon loop to tighten tick cadence to 250 ms while projectiles are in flight).
     pub(crate) fn wants_fast_tick(&self, snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
@@ -102,6 +109,8 @@ impl DodgeOverlay {
         }
         snap.all_players.iter().any(|p| {
             !p.friend
+                && !p.empty_hull
+                && !p.is_shielded_non_aggressor()
                 && limits
                     .arms
                     .projectile_weapon(p)
@@ -185,8 +194,18 @@ impl DodgeOverlay {
         }
 
         // 2. Random drunk-walk +/-45 deg weave beyond hull cutoff when moving inside a Railgun's reach.
+        // Getting out of hot sunlight or cooling down from overheat grace always beats a preventive weave
+        // (reactive dodging of an actual reported shot above still runs normally).
+        let hot_or_sunlit = snap.is_at_sunlit_overheat_margin(limits)
+            || snap.heat_grace > 0.0
+            || snap.heat_triggered
+            || (!snap.is_shaded(limits.sunlit_k)
+                && (snap.external_k >= 350.0
+                    || snap.internal_k
+                        >= (snap.overheat_at_k - limits.overheat_margin_k - 50.0).max(350.0)));
         if !ws.leaping
             && !ws.cast_plotted
+            && !hot_or_sunlit
             && snap.speed >= WEAVE_MIN_SPEED_MPS
             && let Some(order) = self.evaluate_weave(snap, ws, limits, pos, profile, now_ms)
         {
@@ -337,7 +356,7 @@ impl DodgeOverlay {
         let threat: Option<(&NearbyShipSummary, f64)> = snap
             .all_players
             .iter()
-            .filter(|p| !p.friend)
+            .filter(|p| !p.friend && !p.empty_hull && !p.is_shielded_non_aggressor())
             .filter_map(|p| {
                 let (range_m, slug_mps) = limits.arms.projectile_weapon(p)?;
                 let cutoff_m = profile.cutoff_m(slug_mps)?;
@@ -578,6 +597,43 @@ mod tests {
         snap.speed = 0.0;
         snap.velocity = [0.0; 3];
         assert!(overlay.evaluate(&snap, &ws, &limits, 25_000, false, false, false).is_none());
+
+        // Shielded Railgun ship at 35.6 km cannot fire -> no weave and no 4 Hz fast tick.
+        snap.speed = 95.0;
+        snap.velocity = [0.0, 0.0, 95.0];
+        snap.all_players[0].distance_m = 35_600.0;
+        snap.all_players[0].target_shield = Some(crate::shields::TargetShieldReading {
+            state: crate::shields::ShieldState::Raised,
+            age_s: Some(3.0),
+            read_ms: Some(20_000),
+            power_until_ms: Some(20_000 + 100_000_000),
+            power_left_s: Some(100_000.0),
+        });
+        assert!(
+            overlay.evaluate(&snap, &ws, &limits, 30_000, false, false, false).is_none(),
+            "raised Displacement Shield cannot fire, so preventive weave must not run"
+        );
+        assert!(
+            !overlay.wants_fast_tick(&snap, &limits),
+            "shielded ship must not force 4 Hz fast tick"
+        );
+
+        // Unshielded Railgun ship at 35.6 km while our ship is in 465 K sunlight or overheating
+        // (540 K with heat_grace > 0) -> getting out of the sun beats preventive weave.
+        snap.all_players[0].target_shield = None;
+        snap.external_k = 465.0;
+        snap.internal_k = 300.0;
+        assert!(
+            overlay.evaluate(&snap, &ws, &limits, 35_000, false, false, false).is_none(),
+            "hot 465 K sunlight must suppress preventive weave so ship can reach shade"
+        );
+        snap.external_k = 550.0;
+        snap.internal_k = 540.0;
+        snap.heat_grace = 0.25;
+        assert!(
+            overlay.evaluate(&snap, &ws, &limits, 40_000, false, false, false).is_none(),
+            "540 K with heat_grace running must suppress preventive weave"
+        );
     }
 
     #[test]
