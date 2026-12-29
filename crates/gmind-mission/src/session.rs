@@ -1053,6 +1053,10 @@ struct Aboard {
     in_duel: bool,
     /// Last logged `(shooter_ball_id, rounded_hull_damage)` for deduplicating `friendly_fire_graze` alerts.
     last_friendly_graze: Option<(String, i64)>,
+    /// Latched `(cargo_fuel_tenths_kg, docked, bay_fuel_tenths_kg)` after `P1:fuel_guard` failed
+    /// on missing/incompatible fuel or loaded 0 kg, suppressing repeated lease-churning refuel
+    /// retries until cargo fuel increases, dock state changes, or bay fuel rises by > 5 kg.
+    fuel_guard_stalled: Option<(i64, bool, i64)>,
 }
 
 /// Tracks hull loss and kills during an autonomous feral fight so the daemon breaks off if hull
@@ -1128,6 +1132,20 @@ struct Tick {
 /// Whether an order is the daemon's own, and not a goal's.
 fn is_own(goal_id: &str) -> bool {
     ghost_world::ship_log::is_daemon_act(goal_id)
+}
+
+/// Whether a `P1:fuel_guard` refusal says cargo/dock lacks usable fuel (so retrying before cargo
+/// or dock state changes can only churn the controller lease), rather than a transient error such
+/// as a tripped breaker or timeout that should back off via `Refusals` and retry.
+fn is_fuel_guard_resource_refusal(error: &str) -> bool {
+    let low = error.to_ascii_lowercase();
+    low.contains("missing_resources")
+        || low.contains("not enough")
+        || low.contains("incompatible")
+        || low.contains("no matching")
+        || low.contains("loaded 0 kg")
+        || low.contains("bays full")
+        || low.contains("no fuel")
 }
 
 /// How long an order of the daemon's own waits when the game has refused the last one. An escape goes on trying,
@@ -3530,7 +3548,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if let Some(outcome) = &mut self.outcome {
                     outcome.give_up(&goal, &why);
                 }
-                self.state.remember(goal);
+                self.state.remember_failed(goal, &why);
                 self.options.log_decision("goal_failed", payload.clone());
                 self.tell_hooks("goal_failed", &payload);
             }
@@ -4088,9 +4106,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || home_tank_target.is_some()
             || refuel_for_departure)
             && under_bay_cap;
-        let cargo_kg = self.polls.cached_cargo_fuel_kg().filter(|&kg| {
-            (kg > 0.0 && fuel_kg < FUEL_GUARD_LOW_KG) || (rest_top_up && kg >= MIN_LOADABLE_FUEL_STACK_KG)
-        });
+        let raw_cargo_kg = self.polls.cached_cargo_fuel_kg().unwrap_or(0.0);
+        let cargo_tenths = (raw_cargo_kg * 10.0).round() as i64;
+        let fuel_tenths = (fuel_kg * 10.0).round() as i64;
+        if let Some((stalled_cargo, stalled_docked, stalled_fuel)) = self.ship.fuel_guard_stalled
+            && (cargo_tenths > stalled_cargo
+                || tick.world.ws.docked != stalled_docked
+                || fuel_tenths > stalled_fuel + 50)
+        {
+            self.ship.fuel_guard_stalled = None;
+        }
+        let cargo_kg = if self.ship.fuel_guard_stalled.is_some() {
+            None
+        } else {
+            self.polls.cached_cargo_fuel_kg().filter(|&kg| {
+                (kg > 0.0 && fuel_kg < FUEL_GUARD_LOW_KG)
+                    || (rest_top_up && kg >= MIN_LOADABLE_FUEL_STACK_KG)
+            })
+        };
         let (goal_id, command, why) = if !tick.world.ws.ship_powered && fuel_kg > 10.0 {
             let why = format!("restore ship power (fuel={fuel_kg:.0} kg, ship_powered=false)");
             ("P1:power", ShipCommand::SetShipPower { powered: true }, why)
@@ -5218,6 +5251,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 mark_mission_completed(&mut self.state.goals, &win.goal_id);
             }
             ShipCommand::ExecuteStep { .. } => {
+                if win.goal_id == "P1:fuel_guard" {
+                    if found["loads"].as_u64().unwrap_or(0) > 0 {
+                        self.ship.fuel_guard_stalled = None;
+                    } else if found["skipped"] != true {
+                        let cargo_tenths =
+                            (self.polls.cached_cargo_fuel_kg().unwrap_or(0.0) * 10.0).round() as i64;
+                        let fuel_tenths = (world.snap.fuel.unwrap_or(0.0) * 10.0).round() as i64;
+                        self.ship.fuel_guard_stalled = Some((cargo_tenths, world.ws.docked, fuel_tenths));
+                    }
+                }
                 let gained = found["gained_stock"]
                     .as_f64()
                     .or_else(|| found["feral_data"].as_f64())
@@ -5250,6 +5293,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.escape.gun_out = true;
         }
         if is_own(&win.goal_id) {
+            if win.goal_id == "P1:fuel_guard" && is_fuel_guard_resource_refusal(error) {
+                let cargo_tenths =
+                    (self.polls.cached_cargo_fuel_kg().unwrap_or(0.0) * 10.0).round() as i64;
+                let fuel_tenths = (world.snap.fuel.unwrap_or(0.0) * 10.0).round() as i64;
+                self.ship.fuel_guard_stalled = Some((cargo_tenths, world.ws.docked, fuel_tenths));
+            }
             let needs = matches!(win.command, ShipCommand::CollectCraft { .. })
                 .then(|| room_needed_m3(error))
                 .flatten();

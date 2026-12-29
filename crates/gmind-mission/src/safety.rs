@@ -585,6 +585,24 @@ impl StaggeredPollCache {
         self.cached_cargo.as_ref().and_then(|cargo| cargo["items"].as_array()).map_or(0, Vec::len)
     }
 
+    /// Returns `true` when a `list_cargo` item represents loadable fuel rather than a ship module
+    /// (such as `"Fuel Bay"`). Honors explicit `is_fuel` booleans from live `list_cargo` replies,
+    /// falling back to known fuel type IDs and non-module `"*fuel*"` names for minimal mocks.
+    pub(crate) fn is_cargo_fuel_item(item: &Value) -> bool {
+        if let Some(flag) = item.get("is_fuel").and_then(Value::as_bool) {
+            return flag;
+        }
+        if matches!(item["type_id"].as_u64(), Some(98666 | 98667)) {
+            return true;
+        }
+        let ty = item["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
+        ty.contains("fuel")
+            && !ty.contains("bay")
+            && !ty.contains("tank")
+            && !ty.contains("dock")
+            && !ty.contains("module")
+    }
+
     /// Returns the fuel (kg) in cargo stacks the game can load, from the most recent cached
     /// `list_cargo` reply (`None` if `list_cargo` has not been polled yet).
     pub fn cached_cargo_fuel_kg(&self) -> Option<f64> {
@@ -593,10 +611,7 @@ impl StaggeredPollCache {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|item| {
-                let ty = item["type_name"].as_str().unwrap_or("").to_ascii_lowercase();
-                ty.contains("fuel") || matches!(item["type_id"].as_u64(), Some(98666 | 98667))
-            })
+            .filter(|item| Self::is_cargo_fuel_item(item))
             .map(|item| item["quantity"].as_f64().unwrap_or(0.0))
             .filter(|&kg| kg >= crate::fuel::MIN_LOADABLE_FUEL_STACK_KG)
             .sum();
@@ -3284,6 +3299,16 @@ mod tests {
         // Any amount above zero makes the daemon's low-fuel guard start a refuel.
         assert_eq!(fuel_in_cargo(&[0.9; 23]), Some(0.0));
         assert_eq!(fuel_in_cargo(&[0.9, 40.5]), Some(40.5));
+        // Non-fuel items whose name happens to contain "fuel" (such as Fuel Bay modules) must
+        // never count as loadable cargo fuel.
+        let bays_only = StaggeredPollCache {
+            cached_cargo: Some(json!({"items": [
+                {"type_name": "Fuel Bay", "quantity": 2.0, "is_fuel": false},
+                {"type_name": "Fuel Bay", "quantity": 2.0},
+            ]})),
+            ..StaggeredPollCache::default()
+        };
+        assert_eq!(bays_only.cached_cargo_fuel_kg(), Some(0.0));
     }
 
     #[test]

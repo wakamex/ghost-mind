@@ -761,11 +761,7 @@ async fn pick_cargo_fuel_args(
                     items
                         .iter()
                         .filter(|it| {
-                            (it["is_fuel"] == true
-                                || it["type_name"]
-                                    .as_str()
-                                    .is_some_and(|n| n.to_ascii_lowercase().contains("fuel")))
-                                && usable(it)
+                            crate::safety::StaggeredPollCache::is_cargo_fuel_item(it) && usable(it)
                         })
                         .max_by_key(|it| impulse_rank(it))
                 })

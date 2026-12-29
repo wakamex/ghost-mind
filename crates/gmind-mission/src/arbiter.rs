@@ -2655,6 +2655,35 @@ pub(crate) struct StackWatch {
     is_partial: bool,
 }
 
+/// Content fingerprint of `stack.toml` together with every mission file it references, so editing
+/// a mission file in place under the same id and path triggers a reload even when `stack.toml`
+/// itself is byte-for-byte unchanged.
+fn stack_fingerprint(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update((raw.len() as u64).to_le_bytes());
+    hasher.update(raw.as_bytes());
+    if let Ok(sf) = toml::from_str::<crate::stack::StackFile>(&raw) {
+        for entry in &sf.missions {
+            let mpath = entry.file(path);
+            let pstr = mpath.to_string_lossy();
+            hasher.update((pstr.len() as u64).to_le_bytes());
+            hasher.update(pstr.as_bytes());
+            match std::fs::read(&mpath) {
+                Ok(bytes) => {
+                    hasher.update([1u8]);
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(&bytes);
+                }
+                Err(_) => hasher.update([0u8]),
+            }
+        }
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 impl StackWatch {
     pub(crate) fn new(path: PathBuf) -> Self {
         Self { path: Some(path), ..Self::default() }
@@ -2674,12 +2703,12 @@ impl StackWatch {
     ) -> Vec<HotReloadEvent> {
         let mut changes = Vec::new();
         let Some(path) = &self.path else { return changes };
-        let Ok(raw) = std::fs::read_to_string(path) else { return changes };
-        let is_known = self.taken_up.as_ref() == Some(&raw);
+        let Some(fingerprint) = stack_fingerprint(path) else { return changes };
+        let is_known = self.taken_up.as_ref() == Some(&fingerprint);
         if is_known && (flying.is_some() || !self.is_partial) {
             return changes;
         }
-        (self.taken_up, self.is_partial) = (Some(raw), flying.is_some());
+        (self.taken_up, self.is_partial) = (Some(fingerprint), flying.is_some());
         let mut note = |kind: &str, id: &str, priority: Option<u32>, detail: String| {
             // The second look at the same file is for the goal that had a step under way.
             if kind != "rejected" || !is_known {
@@ -2769,8 +2798,8 @@ impl StackWatch {
     /// without mutating `state.goals`. Returns `None` when `stack.toml` is unchanged or absent.
     pub(crate) fn peek_goals(&self, state: &ArbiterState, options: &RunOptions) -> Option<Vec<ActiveGoal>> {
         let path = self.path.as_ref()?;
-        let raw = std::fs::read_to_string(path).ok()?;
-        if self.taken_up.as_ref() == Some(&raw) {
+        let fingerprint = stack_fingerprint(path)?;
+        if self.taken_up.as_ref() == Some(&fingerprint) {
             return None;
         }
         let loaded = load_stacked_missions_from_file(path).ok()?;

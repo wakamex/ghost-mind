@@ -1767,3 +1767,234 @@ async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cl
         );
     }
 }
+
+#[tokio::test]
+async fn fuel_guard_stalls_after_refuel_failure_until_cargo_changes() {
+    let dir = temp_dir("fuel_guard_stall");
+    let mut client = MockClient::new();
+    client.set_holds_lease(true);
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 112.0, "fuel_capacity": 1500.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 88, "type_id": 98667, "type_name": "D-Fuel", "quantity": 2.0, "is_fuel": true}]}),
+    );
+    client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+    client.push_error(
+        "refuel",
+        gmind_client::GameError::new(-32000, "game_error", "missing_resources"),
+    );
+    client.set_default("refuel", json!({"loads": 0}));
+
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 10,
+    };
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let refuel_calls = client.history().iter().filter(|c| c.command == "refuel").count();
+    assert_eq!(
+        refuel_calls, 1,
+        "P1:fuel_guard must stop retrying after failure until cargo fuel or dock state changes (got {refuel_calls})"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fuel_guard_rest_top_up_above_150_kg_stays_stalled_and_transient_refuel_error_does_not_stall() {
+    assert!(!crate::session::is_fuel_guard_resource_refusal("refuel refused: breaker tripped"));
+    assert!(!crate::session::is_fuel_guard_resource_refusal("refuel_at_dock timed out"));
+    assert!(crate::session::is_fuel_guard_resource_refusal("game_error: missing_resources"));
+    assert!(crate::session::is_fuel_guard_resource_refusal("refuel loaded 0 kg across 1 cargo fuel stack(s)"));
+
+    // 1. Above 150 kg bay fuel (rest_top_up with a missing tank) hitting 0 loads must stay stalled
+    //    across subsequent ticks instead of clearing immediately because fuel_kg >= 150 kg.
+    let dir = temp_dir("fuel_guard_rest_top_up_stall");
+    let mut client = gmind_client::MockClient::new();
+    client.set_default("get_ship_state", json!({
+        "in_space": true, "ball_id": "self-1", "solar_system_id": 42,
+        "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0, "mode": 16
+    }));
+    client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default("get_vitals", json!({
+        "hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0,
+        "fuel": 500.0, "fuel_capacity": 1500.0,
+        "fuel_tanks": [
+            {"module_id": 1, "fuel": 500.0, "capacity": 500.0},
+            {"module_id": 2, "fuel": 0.0, "capacity": 500.0}
+        ]
+    }));
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 89, "type_id": 98667, "type_name": "D-Fuel", "quantity": 50.0, "is_fuel": true}]}),
+    );
+    client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+    client.set_default("refuel", json!({"loads": 0}));
+
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.keep_ready_kg = Some(1000.0);
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 8,
+    };
+    let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::by(overlay) };
+    run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let refuel_calls = client.history().iter().filter(|c| c.command == "refuel").count();
+    assert_eq!(
+        refuel_calls, 1,
+        "rest_top_up >= 150 kg must stay stalled after 0 loads (got {refuel_calls})"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Transient "refuel: breaker tripped" refusal must NOT latch fuel_guard_stalled, so Refusals
+    //    retries once the refusal clears.
+    let dir2 = temp_dir("fuel_guard_transient_retry");
+    let mut client2 = gmind_client::MockClient::new();
+    client2.set_default("get_ship_state", json!({
+        "in_space": true, "ball_id": "self-1", "solar_system_id": 42,
+        "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0, "mode": 16
+    }));
+    client2.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client2.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client2.set_default("get_vitals", json!({
+        "hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0,
+        "fuel": 112.0, "fuel_capacity": 1500.0
+    }));
+    client2.set_default("list_ships", json!({"ships": []}));
+    client2.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client2.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client2.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+    client2.set_default("list_modules", json!({"modules": []}));
+    client2.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 90, "type_id": 98667, "type_name": "D-Fuel", "quantity": 50.0, "is_fuel": true}]}),
+    );
+    client2.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+    client2.push_error(
+        "refuel",
+        gmind_client::GameError::new(-32000, "game_error", "refuel: breaker tripped"),
+    );
+    client2.set_default("refuel", json!({"loads": 1}));
+    let cfg2 = DaemonConfig {
+        stack_file: dir2.join("missing.toml"),
+        control_file: dir2.join("daemon.control.json"),
+        status_file: dir2.join("daemon.status.json"),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 6,
+    };
+    let opts2 = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::by(LocalOverlay::default()) };
+    run_arbiter_daemon_session(
+        &mut client2,
+        &cfg2,
+        &opts2,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    let refuel_calls2 = client2.history().iter().filter(|c| c.command == "refuel").count();
+    assert!(
+        refuel_calls2 >= 2,
+        "transient 'refuel: breaker tripped' error must retry via Refusals instead of stalling (got {refuel_calls2})"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn displaced_mission_persists_failed_state_and_error_for_stack_list() {
+    let dir = temp_dir("displaced_stack_err");
+    let mut game = game_in_sunlight(777.0);
+    game.hits = vec![(3.0, 40.0)];
+    let mission = json!([
+        {"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false},
+        {"do": "wait", "seconds": 300}
+    ])
+    .to_string();
+    put_on_stack(&dir, &mission);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
+    let saved = crate::stack::SavedWork::load(&dir.join("daemon.status.json")).unwrap();
+    let stack = crate::stack::load_stack_file(&dir.join("stack.toml")).unwrap();
+    let progress = saved.progress(&dir.join("stack.toml"), &stack.missions[0]).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        named(&log, "goal_failed").iter().any(|f| f["displaced_by_escape"] == true),
+        "expected displaced_by_escape in log: {:?}",
+        named(&log, "goal_failed")
+    );
+    assert_eq!(progress.state, crate::stack::StackedState::Failed, "{progress:?}");
+    assert!(
+        progress.error.as_deref().is_some_and(|e| e.contains("displaced by escape")),
+        "stack list must report displaced-by-escape reason: {progress:?}"
+    );
+}

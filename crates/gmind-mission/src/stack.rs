@@ -936,6 +936,66 @@ mod tests {
     }
 
     #[test]
+    fn editing_failed_mission_file_in_place_reloads_and_clears_failure_under_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mission_path = dir.path().join("rearrange.json");
+        let stack_path = dir.path().join("stack.toml");
+        std::fs::write(
+            &mission_path,
+            r#"{"format":1,"name":"rearrange","allow":{"scopes":["observe","nav"],"actions":["wait"]},"steps":[{"do":"wait","seconds":5}]}"#,
+        )
+        .unwrap();
+        let entry = StackFileEntry {
+            assignment_id: None,
+            id: "rearrange".into(),
+            priority: 1,
+            path: "rearrange.json".into(),
+            params: BTreeMap::new(),
+        };
+        save_stack_file(&stack_path, &StackFile { format: 1, missions: vec![entry.clone()] }).unwrap();
+
+        let loaded = load_stacked_missions_from_file(&stack_path).unwrap();
+        let old_sha = mission_sha256(&loaded[0].mission).unwrap();
+        let mut goal = crate::arbiter::stacked_goal(&loaded[0], &old_sha).unwrap();
+        goal.mission_sha256 = Some(old_sha.clone());
+
+        let mut state = ArbiterState::default();
+        state.remember_failed(goal, "requested interior spot is not among listed fit spots");
+        let opts = RunOptions::default();
+        let mut stack = crate::arbiter::StackWatch::new(stack_path.clone());
+        let mut status = crate::daemon::DaemonStatus::for_current_process("running", 0, None);
+        let mut failures = std::collections::HashMap::new();
+
+        // First follow skips the failed version and caches the stack+file fingerprint.
+        stack.follow(&mut state, &mut failures, &mut status, None, &opts);
+        assert!(state.goals.is_empty());
+        assert_eq!(status.last_event.as_deref(), Some("stack_skipped_failed: rearrange"));
+
+        // Rewrite rearrange.json in place without changing stack.toml bytes or mission id.
+        let before_toml = std::fs::read_to_string(&stack_path).unwrap();
+        std::fs::write(
+            &mission_path,
+            r#"{"format":1,"name":"rearrange","allow":{"scopes":["observe","nav"],"actions":["wait"]},"steps":[{"do":"wait","seconds":10}]}"#,
+        )
+        .unwrap();
+        let after_toml = std::fs::read_to_string(&stack_path).unwrap();
+        assert_eq!(before_toml, after_toml);
+
+        // Both peek_goals and follow must detect the edited mission file, clear the old failure,
+        // and queue the revised mission under the same id.
+        let peeked = stack.peek_goals(&state, &opts).expect("peek_goals must notice edited mission file");
+        assert_eq!(peeked.len(), 1);
+        assert_eq!(peeked[0].id, "rearrange");
+
+        let events = stack.follow(&mut state, &mut failures, &mut status, None, &opts);
+        assert!(events.iter().any(|e| e.kind == "added" && e.mission_id == "rearrange"), "{events:?}");
+        assert!(state.failed_missions.is_empty(), "old failure must be pruned: {:?}", state.failed_missions);
+        assert_eq!(state.goals.len(), 1);
+        assert_eq!(state.goals[0].id, "rearrange");
+        assert_ne!(state.goals[0].mission_sha256.as_deref(), Some(old_sha.as_str()));
+    }
+
+    #[test]
     fn queue_next_keeps_running_flying_mission_and_assigns_next_priority() {
         let mk = |id: &str, priority: u32| StackFileEntry {
             assignment_id: None,

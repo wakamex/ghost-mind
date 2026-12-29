@@ -1414,7 +1414,7 @@ pub async fn execute_harvest(
         );
     }
 
-    Ok(json!({
+    let summary = json!({
         "kind": params.kind,
         "target_ball_id": last_ball_id,
         "laser_module_id": laser.module_id,
@@ -1424,7 +1424,10 @@ pub async fn execute_harvest(
         "target_stock": params.stock,
         "hold_full": hold_full,
         "dropped_other_ore": dropped_other_ore,
-    }))
+        "last_cut_why": last_cut_why,
+    });
+    ctx.options.log_decision("harvest_done", summary.clone());
+    Ok(summary)
 }
 
 async fn count_crude_matter(client: &mut impl GhostClient) -> Result<f64> {
@@ -2439,6 +2442,8 @@ mod tests {
         assert!(log_body.contains("\"name\":\"mining_cycle\""), "{log_body}");
         assert!(log_body.contains("\"lens\":\"Eclipsite Mining Lens\""), "{log_body}");
         assert!(log_body.contains("\"total_volume_m3\":45.0"), "{log_body}");
+        assert!(log_body.contains("\"name\":\"harvest_done\""), "{log_body}");
+        assert!(log_body.contains("\"gained_stock\":120.0"), "{log_body}");
 
         drop(sink);
         let _ = std::fs::remove_dir_all(&dir);
