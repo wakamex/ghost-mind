@@ -158,8 +158,9 @@ const LAID_JUMP_S: [f64; 4] = [27.1, 29.9, 37.4, 37.4];
 pub(crate) const SYS_A: u64 = 30_000_001;
 pub(crate) const SYS_B: u64 = 30_000_002;
 pub(crate) const BEYOND: u64 = 1_234_567;
-const RING_M: f64 = 49.4;
+const RING_M: f64 = 82.0;
 const HULL_M: f64 = 28.3;
+const PASSENGER_HULL_M: f64 = 8.0;
 pub(crate) const LEAP_ID: u64 = 102;
 pub(crate) const SCANNER_ID: u64 = 105;
 pub(crate) const LASER_ID: u64 = 106;
@@ -2069,7 +2070,7 @@ impl LeapGame {
             if let Some(unit) = &mut self.repair_unit {
                 (unit.ends_s, unit.is_on) = (None, false);
             }
-            self.laid.hulls.retain(|(_, distance_m)| distance_m + HULL_M < RING_M);
+            self.laid.hulls.retain(|(_, gap_m)| gap_m + HULL_M + 2.0 * PASSENGER_HULL_M < RING_M);
             if let Some(after_s) = self.followed_after_s.pop_front() {
                 let comes: Change = |game| {
                     game.players.push(("Follower", add(game.position, [0.0, 40_000.0, 0.0]), [0.0; 3]));
@@ -2177,7 +2178,8 @@ impl LeapGame {
                 .or_else(|| self.loose.iter().find(|p| p.0 == id).map(|p| (p.2, piece_m(p.1))))
                 .or_else(|| {
                     let hull = self.laid.hulls.iter().find(|hull| hull.0 == id)?;
-                    Some((add(self.position, [0.0, hull.1, 0.0]), HULL_M))
+                    let centre_m = hull.1 + HULL_M + PASSENGER_HULL_M;
+                    Some((add(self.position, [0.0, centre_m, 0.0]), PASSENGER_HULL_M))
                 })
                 .or_else(|| self.npc_ball(id)),
         }

@@ -1,10 +1,10 @@
 //! Casts from Torches laid round the ship. They reach from star to star without fuel, but come down far off
 //! their aim.
 //!
-//! Three live casts over 46 light years: three Torches lay 49 m from the centre of a ship of 28 m radius, the
-//! cast was over 23 s after the lay, and the ship was in the other system after 38 s. A hull 44 m beside it,
-//! which reached out of the ring, stayed behind, and so did a ship 6.5 km away. Merged to the ship, the same
-//! hull came along.
+//! Three live casts over 46 light years: three Torches lay at a 49 m surface gap (~78 m from the centre of a
+//! 28 m ship, forming an ~82 m field), the cast was over 23 s after the lay, and the ship was in the other
+//! system after 38 s. A hull 44 m beside it (far edge ~88 m from the centre), which reached out of the ring,
+//! stayed behind, and so did a ship 6.5 km away. Merged to the ship, the same hull came along.
 
 use crate::daemon::LIGHT_SECOND_M;
 use crate::exec::ExecContext;
@@ -37,9 +37,11 @@ const TORCHES: usize = 3;
 /// A ship nearer than this might lie in the ring: ten times as far as the Torches lay. A fitted cast took one 38 m away
 /// along, and none from 346 m on.
 pub(crate) const BESIDE_M: f64 = 500.0;
-/// Outer reach (m) from the caster's centre of a 3-Torch deployed cast ring (49.4 m measured in live casts).
+/// Outer reach (m) from the caster's centre of a standard 3-Torch deployed cast field (three 80 m-lobe
+/// Torches facing inward around the ship produce an enclosing field reaching ~82 m from the ship's centre;
+/// the earlier 49.4 m reading was a surface-to-surface gap from a 28.3 m ship, ~78 m from centre).
 /// Any undocked passenger hull extending beyond this straddles the field boundary and is pushed clear instead of carried.
-const LAID_RING_REACH_M: f64 = 50.0;
+const LAID_RING_REACH_M: f64 = 82.0;
 /// Tolerance above own ship mass required to confirm a passenger is counted in a cast quote's `payload_kg`.
 const PAYLOAD_SLACK: f64 = 0.02;
 /// Charging time (s) allowed for a laid cast status quote to update `payload_kg` before aborting an uncounted carry.
@@ -574,7 +576,7 @@ async fn check_along_fits_ring(
 ) -> Result<bool> {
     let ship_state = client.call("get_ship_state", json!({})).await.unwrap_or_default();
     let own_radius_m = ship_state["radius"].as_f64().unwrap_or(0.0).max(0.0);
-    let ring_reach_m = LAID_RING_REACH_M.max(own_radius_m + 22.0);
+    let ring_reach_m = LAID_RING_REACH_M.max(own_radius_m + 2.0);
     let own_ball_id = parse_id_string(&ship_state["ball_id"]);
     let own_item_id = parse_id_string(&ship_state["ship_item_id"]);
     let mut all_berthed = !along.is_empty();
@@ -949,7 +951,7 @@ mod tests {
     async fn a_named_hull_has_to_be_there_before_and_after_the_cast() {
         for (distance_m, laid, why) in [
             (15.0, 1, None),
-            (44.0, 0, Some("refused before laying Torches: Barge extends to 60 m")),
+            (44.0, 0, Some("refused before laying Torches: Barge extends to 88 m")),
             (700.0, 0, Some("Barge is not within 500 m")),
         ] {
             let mut game = ship();
@@ -1310,27 +1312,69 @@ mod tests {
 
     #[tokio::test]
     async fn laid_cast_refuses_oversized_touching_passenger_before_laying_torches() {
+        // 1. Large passenger at gap=6.9 m (centre=72.7 m, own=27.1 m -> target_r=38.7 m, far_edge=111.4 m)
+        //    and touching at full centre separation (centre=65.8 m, far_edge=104.5 m) are both refused before
+        //    laying Torches because they extend past the ~82 m standard 3-Torch field.
+        for (centre_m, gap_m, expected_edge) in [(65.8, 0.0, "104 m"), (72.7, 6.9, "111 m")] {
+            let mut client = gmind_client::MockClient::new();
+            client.set_default("get_ship_state", json!({"ball_id": "10", "ship_item_id": 100, "radius": 27.1}));
+            client.set_default(
+                "get_direction",
+                json!({"centre_distance": centre_m, "distance": gap_m, "direction": [1.0, 0.0, 0.0]}),
+            );
+            let beside = vec![json!({
+                "ball_id": "20",
+                "name": "WidePassenger",
+                "npc": false,
+                "distance": gap_m,
+            })];
+            let err = check_along_fits_ring(&mut client, "SYS-B", &["WidePassenger".into()], &beside)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("refused before laying Torches"), "{err}");
+            assert!(err.contains(expected_edge) || err.contains("105 m"), "{err}");
+            assert!(!client.history().iter().any(|c| c.command == "deploy_cast"));
+        }
+
+        // 2. Same large passenger tucked close at gap=0 (centre=50.9 m, own=27.1 m -> far_edge=74.7 m <= 82 m)
+        //    fits inside the ~82 m standard 3-Torch field and must be allowed (not falsely refused).
+        let mut carried = gmind_client::MockClient::new();
+        carried.set_default("get_ship_state", json!({"ball_id": "10", "ship_item_id": 100, "radius": 27.1}));
+        carried.set_default(
+            "get_direction",
+            json!({"centre_distance": 50.9, "distance": 0.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        let close = vec![json!({"ball_id": "20", "name": "WidePassenger", "npc": false, "distance": 0.0})];
+        assert!(
+            !check_along_fits_ring(&mut carried, "SYS-B", &["WidePassenger".into()], &close)
+                .await
+                .unwrap()
+        );
+
+        // 3. Small 8 m passenger at 43.9 m surface gap from a 28.3 m carrier (centre=80.2 m, far_edge=88.2 m)
+        //    extends outside the ~82 m field and is refused before laying Torches.
+        let mut edge = gmind_client::MockClient::new();
+        edge.set_default("get_ship_state", json!({"ball_id": "10", "ship_item_id": 100, "radius": 28.3}));
+        edge.set_default(
+            "get_direction",
+            json!({"centre_distance": 80.2, "distance": 43.9, "direction": [1.0, 0.0, 0.0]}),
+        );
+        let barge = vec![json!({"ball_id": "22", "name": "SmallHull", "npc": false, "distance": 43.9})];
+        let err_edge = check_along_fits_ring(&mut edge, "SYS-B", &["SmallHull".into()], &barge)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_edge.contains("refused before laying Torches"), "{err_edge}");
+        assert!(err_edge.contains("88 m"), "{err_edge}");
+
+        // 4. Berthed passenger bypasses free-floating ring check (including string ship_item_id).
         let mut client = gmind_client::MockClient::new();
         client.set_default("get_ship_state", json!({"ball_id": "10", "ship_item_id": 100, "radius": 27.1}));
         client.set_default(
             "get_direction",
             json!({"centre_distance": 65.8, "distance": 0.0, "direction": [1.0, 0.0, 0.0]}),
         );
-        let beside = vec![json!({
-            "ball_id": "20",
-            "name": "WidePassenger",
-            "npc": false,
-            "distance": 0.0,
-        })];
-        let err = check_along_fits_ring(&mut client, "SYS-B", &["WidePassenger".into()], &beside)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("refused before laying Torches"), "{err}");
-        assert!(err.contains("104 m") || err.contains("105 m"), "{err}");
-        assert!(!client.history().iter().any(|c| c.command == "deploy_cast"));
-
-        // Berthed passenger bypasses free-floating ring check (including string ship_item_id).
         let berthed = vec![json!({
             "ball_id": "20",
             "name": "WidePassenger",
@@ -1344,8 +1388,8 @@ mod tests {
                 .unwrap()
         );
 
-        // Small passenger tucked close to a concave carrier (centre=26 m, distance=0, own_radius=28.3 m)
-        // must not have target_radius inflated to 26 m (far_edge stays <= 50 m).
+        // 5. Small passenger tucked close to a concave carrier (centre=26 m, distance=0, own_radius=28.3 m)
+        //    must not have target_radius inflated to 26 m.
         let mut tucked = gmind_client::MockClient::new();
         tucked.set_default("get_ship_state", json!({"ball_id": "10", "ship_item_id": "100", "radius": 28.3}));
         tucked.set_default(
