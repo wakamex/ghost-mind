@@ -978,7 +978,7 @@ async fn try_online_cast_emitters(
         return (
             false,
             format!(
-                " (all {total} fitted cast emitter module(s) are already online; ship hull/mass exceeds cast field size)"
+                " (all {total} fitted cast emitter module(s) are already online; emitters may be bunched on one side of the hull or hull exceeds cast field size: spread Cast Torches across opposite facings)"
             ),
         );
     }

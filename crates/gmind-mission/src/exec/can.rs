@@ -175,15 +175,31 @@ async fn move_stack_to_roomy_hold(
     let Some(target) = stacks.into_iter().find(|s| s.id == item_id) else {
         return Ok(false);
     };
-    let free_map = parse_container_free(&cargo);
     let need_m3 = target.volume_m3.max(0.1);
-    let mut dests: Vec<(u64, f64)> = free_map
+    let mut dests: Vec<(bool, u64, f64)> = cargo["containers"]
+        .as_array()
         .into_iter()
-        .filter(|&(cid, free)| Some(cid) != target.container_id && cid != 0 && free >= need_m3)
+        .flatten()
+        .filter_map(|c| {
+            let cid = c["container_id"].as_u64()?;
+            let free = c["free"].as_f64()?;
+            let dedicated = c["dedicated"].as_bool().unwrap_or(false);
+            let label = c["name"]
+                .as_str()
+                .or_else(|| c["type_name"].as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if label.contains("fuel") {
+                return None;
+            }
+            (Some(cid) != target.container_id && cid != 0 && free >= need_m3)
+                .then_some((dedicated, cid, free))
+        })
         .collect();
-    dests.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // Prefer general (non-dedicated) holds before dedicated holds (e.g. Ore Hold).
+    dests.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.total_cmp(&a.2)));
     let poll = up_to(Duration::from_millis(250), ctx.options.poll_interval);
-    for (dest_cid, _) in dests {
+    for (_, dest_cid, _) in dests {
         let Ok(moved) = client
             .call("move_to_container", json!({"item_id": item_id, "container_id": dest_cid}))
             .await

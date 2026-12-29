@@ -931,21 +931,51 @@ async fn a_pilot_or_unarmed_drill_does_not_switch_guns_on_before_checks_pass() {
 
 #[tokio::test(start_paused = true)]
 async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
-    // Case 1: preflight refusal (target not in list_ships) fails fatally on attempt 1 without retries.
+    // Case 1a: absent pilot target ends the kite_drill step cleanly so subsequent steps still run.
     let mut game = game_beside_a_raider();
     (game.npcs, game.hits) = (vec![], vec![]);
+    let multi = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
+        "steps": [
+            {"do": "kite_drill", "pilot": 42001, "max_shots": 2},
+            {"do": "wait", "seconds": 1}
+        ]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_absent_continues");
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, "never_attack = []\n").unwrap();
+    let (_, log) = watch_game_with(&mut game, "absent_continues", 20, Some(&multi), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    assert_eq!(named(&log, "goal_error").len(), 0, "absent pilot must not fail mission: {:?}", named(&log, "goal_error"));
+    assert_eq!(named(&log, "mission_done").len(), 1, "mission must continue past absent pilot step");
+    assert!(game.gun.as_ref().unwrap().shots.is_empty());
+
+    // Case 1b: genuine preflight refusal (pilot is a tribe member) fails fatally on attempt 1 without retries.
+    let mut tribe_game = game_beside_a_raider();
+    tribe_game.tribe = Some(vec!["Ally"]);
+    (tribe_game.npcs, tribe_game.hits) = (vec![], vec![]);
+    let ally_id = crate::exec::leap_game::pilot_id("Ally");
+    let mission = json!({
+        "format": 1,
+        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
+        "steps": [{"do": "kite_drill", "pilot": ally_id, "max_shots": 2}]
+    })
+    .to_string();
+    let beside = temp_dir("pilot_fatal_refusal");
+    let overlay_path = beside.join("overlay.toml");
+    std::fs::write(&overlay_path, "never_attack = []\n").unwrap();
+    let (_, log) = watch_game_with(&mut tribe_game, "fatal_refusal", 20, Some(&mission), Some(overlay_path)).await;
+    let _ = std::fs::remove_dir_all(&beside);
+    assert_eq!(named(&log, "goal_error").len(), 1, "refusal must not be retried: {:?}", named(&log, "goal_error"));
+
     let mission = json!({
         "format": 1,
         "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
         "steps": [{"do": "kite_drill", "pilot": 42001, "max_shots": 2}]
     })
     .to_string();
-    let beside = temp_dir("pilot_fatal_refusal");
-    let overlay_path = beside.join("overlay.toml");
-    std::fs::write(&overlay_path, "never_attack = []\n").unwrap();
-    let (_, log) = watch_game_with(&mut game, "fatal_refusal", 20, Some(&mission), Some(overlay_path)).await;
-    let _ = std::fs::remove_dir_all(&beside);
-    assert_eq!(named(&log, "goal_error").len(), 1, "refusal must not be retried: {:?}", named(&log, "goal_error"));
 
     // Case 2: pilot changes ship before shot 1 fires (0 shots -> error with "changed ship"); must not retry on p-new.
     let swap_early: Change = |game| {

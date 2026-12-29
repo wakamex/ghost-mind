@@ -1350,39 +1350,54 @@ async fn execute_kite_drill_inner(
     let (initial_pilot_ship, opens) = match params.pilot {
         Some(pilot_id) => match preflight_pilot(client, &params, pilot_id, ctx).await {
             Ok(found) => found,
-            Err(err)
-                if params.opportunistic
-                    && !params.unarmed
-                    && format!("{err:#}").contains("is not in list_ships") =>
-            {
-                let mut fallback = params.clone();
-                fallback.pilot = None;
-                fallback.hunt_players = true;
-                fallback.watch = Duration::ZERO;
-                let empty = std::collections::HashSet::new();
-                match pick_hunt_target(client, &fallback, ctx, true, &empty).await? {
-                    HuntPick::Picked { pilot_id: new_pid, ball_id, moves, .. } => {
-                        ctx.options.log_decision(
-                            "target_switch",
-                            json!({
-                                "original_pilot": pilot_id,
-                                "new_pilot": new_pid,
-                                "ball_id": ball_id,
-                                "reason": "original target not in list_ships; switched to qualifying target in view",
-                            }),
-                        );
-                        ctx.options.say(&format!(
-                            "target switch: pilot {pilot_id} gone; engaging pilot {new_pid} in view"
-                        ));
-                        params.pilot = Some(new_pid);
-                        if !moves.is_empty() {
-                            params.moves = None;
+            Err(err) if format!("{err:#}").contains("is not in list_ships") => {
+                if params.opportunistic && !params.unarmed {
+                    let mut fallback = params.clone();
+                    fallback.pilot = None;
+                    fallback.hunt_players = true;
+                    fallback.watch = Duration::ZERO;
+                    let empty = std::collections::HashSet::new();
+                    match pick_hunt_target(client, &fallback, ctx, true, &empty).await? {
+                        HuntPick::Picked { pilot_id: new_pid, ball_id, moves, .. } => {
+                            ctx.options.log_decision(
+                                "target_switch",
+                                json!({
+                                    "original_pilot": pilot_id,
+                                    "new_pilot": new_pid,
+                                    "ball_id": ball_id,
+                                    "reason": "original target not in list_ships; switched to qualifying target in view",
+                                }),
+                            );
+                            ctx.options.say(&format!(
+                                "target switch: pilot {pilot_id} gone; engaging pilot {new_pid} in view"
+                            ));
+                            params.pilot = Some(new_pid);
+                            if !moves.is_empty() {
+                                params.moves = None;
+                            }
+                            (Some(ball_id), moves)
                         }
-                        (Some(ball_id), moves)
+                        HuntPick::None { why, .. } => {
+                            let reason = format!(
+                                "pilot {pilot_id} is not in list_ships (opportunistic fallback found no qualifying target: {why})"
+                            );
+                            return Ok(json!({
+                                "ended": "target_absent",
+                                "why": reason,
+                                "pilot": pilot_id,
+                                "shots_fired": 0,
+                                "kills": 0,
+                            }));
+                        }
                     }
-                    HuntPick::None { why, .. } => {
-                        bail!("{err:#} (opportunistic fallback found no qualifying target: {why})");
-                    }
+                } else {
+                    return Ok(json!({
+                        "ended": "target_absent",
+                        "why": format!("pilot {pilot_id} is not in list_ships"),
+                        "pilot": pilot_id,
+                        "shots_fired": 0,
+                        "kills": 0,
+                    }));
                 }
             }
             Err(err) => return Err(err),

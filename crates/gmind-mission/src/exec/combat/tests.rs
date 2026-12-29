@@ -4437,13 +4437,16 @@ async fn opportunistic_pilot_drill_switches_only_to_verified_good_odds_unshielde
     }))
     .unwrap();
 
-    // 2. Without a duel policy, opportunistic switch refuses (requires verified good odds).
+    // 2. Without a duel policy, opportunistic switch does not fire and ends cleanly as target_absent.
     let mut g2 = range(&[]);
     g2.npcs = vec![flying_bystander("p-2", "TargetPilot", 42002)];
     let opts2 = make_opts(Some(vec![]), None, None);
-    let out2 = g2.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts2).await).await;
-    let err2 = format!("{:#}", out2.unwrap_err());
-    assert!(g2.gun.as_ref().unwrap().shots.is_empty() && err2.contains("kite_drill with pilot refused") && err2.contains("duel policy"), "{err2}");
+    let out2 = g2.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts2).await).await.unwrap();
+    let why2 = out2["why"].as_str().unwrap_or("");
+    assert!(
+        g2.gun.as_ref().unwrap().shots.is_empty() && out2["ended"] == "target_absent" && why2.contains("duel policy"),
+        "{out2}"
+    );
 
     // 3. Shielded bystander is refused (even when flying, as soon as the fresh shield feed says raised).
     let dir = tempfile::tempdir().unwrap();
@@ -4470,17 +4473,23 @@ async fn opportunistic_pilot_drill_switches_only_to_verified_good_odds_unshielde
     let mut g3 = range(&[]);
     g3.npcs = vec![flying_bystander("p-2", "TargetPilot", 42002)];
     let opts3 = make_opts(Some(vec![]), Some(good_policy.clone()), Some(feed));
-    let out3 = g3.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts3).await).await;
-    let err3 = format!("{:#}", out3.unwrap_err());
-    assert!(g3.gun.as_ref().unwrap().shots.is_empty() && err3.contains("kite_drill with pilot refused") && err3.contains("shield"), "{err3}");
+    let out3 = g3.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts3).await).await.unwrap();
+    let why3 = out3["why"].as_str().unwrap_or("");
+    assert!(
+        g3.gun.as_ref().unwrap().shots.is_empty() && out3["ended"] == "target_absent" && why3.contains("shield"),
+        "{out3}"
+    );
 
     // 4. Bystander on never_attack is refused.
     let mut g4 = range(&[]);
     g4.npcs = vec![flying_bystander("p-2", "TargetPilot", 42002)];
     let opts4 = make_opts(Some(vec![42002]), Some(good_policy), None);
-    let out4 = g4.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts4).await).await;
-    let err4 = format!("{:#}", out4.unwrap_err());
-    assert!(g4.gun.as_ref().unwrap().shots.is_empty() && err4.contains("kite_drill with pilot refused") && err4.contains("never_attack"), "{err4}");
+    let out4 = g4.share(async |mut link| execute_step(&mut link, &fail_step, 0.0, &opts4).await).await.unwrap();
+    let why4 = out4["why"].as_str().unwrap_or("");
+    assert!(
+        g4.gun.as_ref().unwrap().shots.is_empty() && out4["ended"] == "target_absent" && why4.contains("never_attack"),
+        "{out4}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

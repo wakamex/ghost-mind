@@ -5,7 +5,7 @@
 
 use crate::exec::ExecContext;
 use crate::exec::flight::{break_cloak, ensure_uncloaked, is_cloak_refusal};
-use crate::exec::pace::{Patience, Trend};
+use crate::exec::pace::{Patience, Trend, up_to};
 use crate::resolve::{find_cargo_item, resolve_module, resolve_module_for_online};
 use crate::step::{ExteriorSpot, InteriorSpot, ModuleTarget};
 use anyhow::{Context, Result, bail};
@@ -449,6 +449,68 @@ pub(crate) async fn execute_install(
     Ok(json!({"type": module_type, "item_id": item_id, "spot": spot, "result": result}))
 }
 
+fn is_cast_emitter_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("cast torch") || low.contains("cast emitter") || low.contains("lantern")
+}
+
+fn opposite_facing(face: &str) -> Option<&'static str> {
+    match face.trim().to_ascii_lowercase().as_str() {
+        "x+" => Some("x-"),
+        "x-" => Some("x+"),
+        "y+" => Some("y-"),
+        "y-" => Some("y+"),
+        "z+" => Some("z-"),
+        "z-" => Some("z+"),
+        _ => None,
+    }
+}
+
+fn is_transient_online_wait(reason: &str) -> bool {
+    let low = reason.to_ascii_lowercase();
+    low.contains("waiting to come online")
+        || low.contains("coming online")
+        || low.contains("spinning up")
+}
+
+/// Polls `list_modules` for up to 15 s while a newly fitted exterior module reports a transient
+/// "Waiting to come online" state, returning the refreshed module record once it comes online,
+/// clears its offline reason, changes to a non-transient refusal, or times out.
+async fn wait_for_exterior_online(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    initial: Value,
+) -> Result<Value> {
+    let target_id = ghost_world::shapes::parse_id_string(&initial["module_id"]);
+    let Some(target_id) = target_id else {
+        return Ok(initial);
+    };
+    let poll = up_to(Duration::from_millis(500), ctx.options.poll_interval);
+    let max_polls = if poll.is_zero() { 6 } else { 30 };
+    let mut current = initial;
+    for _ in 0..max_polls {
+        if current["online"] == true {
+            return Ok(current);
+        }
+        let reason = current["offline_reason"].as_str().unwrap_or("").trim();
+        if reason.is_empty() || !is_transient_online_wait(reason) {
+            return Ok(current);
+        }
+        if !poll.is_zero() {
+            ctx.watch(client, &[], poll, "waiting for installed exterior module to come online")
+                .await?;
+        }
+        if let Ok(fresh) = modules(client).await
+            && let Some(updated) = fresh
+                .into_iter()
+                .find(|m| ghost_world::shapes::parse_id_string(&m["module_id"]).as_deref() == Some(target_id.as_str()))
+        {
+            current = updated;
+        }
+    }
+    Ok(current)
+}
+
 /// Executes `Step::InstallExterior`.
 pub(crate) async fn execute_install_exterior(
     client: &mut impl GhostClient,
@@ -458,7 +520,40 @@ pub(crate) async fn execute_install_exterior(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     ensure_uncloaked(client, ctx, "install_exterior").await?;
-    let item_id = in_the_hold(client, module_type).await?;
+    let item_id = match in_the_hold(client, module_type).await {
+        Ok(id) => id,
+        Err(hold_err) => {
+            // If a prior attempt already fitted this module onto the hull and it is still waiting
+            // to come online, wait for it instead of failing with "not found in cargo".
+            if let Ok(fitted) = modules(client).await
+                && let Some(pending) = fitted.into_iter().find(|m| {
+                    m["online"] != true
+                        && m["type_name"]
+                            .as_str()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(module_type))
+                        && m["offline_reason"]
+                            .as_str()
+                            .is_some_and(is_transient_online_wait)
+                })
+            {
+                let settled = wait_for_exterior_online(client, ctx, pending).await?;
+                let reason = settled["offline_reason"].as_str().unwrap_or("").trim();
+                if settled["online"] != true && !reason.is_empty() && !is_transient_online_wait(reason) {
+                    let mod_id = ghost_world::shapes::parse_id_string(&settled["module_id"]).unwrap_or_default();
+                    bail!(
+                        "module \"{module_type}\" (module_id={mod_id}) is already fitted but the game holds it offline: {reason}"
+                    );
+                }
+                return Ok(json!({
+                    "type": module_type,
+                    "module_id": settled["module_id"],
+                    "already_fitted": true,
+                    "online": settled["online"] == true,
+                }));
+            }
+            return Err(hold_err);
+        }
+    };
     wait_for_power(client, &item_id, ctx).await?;
     let before_mods = modules(client).await.ok();
     let before_ids: std::collections::HashSet<String> = before_mods
@@ -566,8 +661,15 @@ pub(crate) async fn execute_install_exterior(
                     }
                 }
             }
+            if fitted_mod["online"] != true
+                && fitted_mod["offline_reason"]
+                    .as_str()
+                    .is_some_and(is_transient_online_wait)
+            {
+                fitted_mod = wait_for_exterior_online(client, ctx, fitted_mod).await?;
+            }
             let final_reason = fitted_mod["offline_reason"].as_str().unwrap_or("").trim();
-            if fitted_mod["online"] != true && !final_reason.is_empty() {
+            if fitted_mod["online"] != true && !final_reason.is_empty() && !is_transient_online_wait(final_reason) {
                 let face = spot["facing"].as_str().unwrap_or("unknown");
                 let mod_id = ghost_world::shapes::parse_id_string(&fitted_mod["module_id"]).unwrap_or_default();
                 bail!(
@@ -1401,8 +1503,25 @@ pub(crate) async fn fit_outside_named(
         .filter(|m| m["online"] == true)
         .filter_map(|m| place(&m["placement"]))
         .collect();
+    struct FittedEmitter {
+        facing: Option<String>,
+        pos: Option<(u64, i64, i64, i64)>,
+    }
+    let spread_emitters = facing.is_none() && module_type.is_some_and(is_cast_emitter_name);
+    let existing_emitters: Vec<FittedEmitter> = if spread_emitters {
+        fitted
+            .iter()
+            .filter(|m| m["type_name"].as_str().is_some_and(is_cast_emitter_name))
+            .map(|m| FittedEmitter {
+                facing: m["placement"]["facing"].as_str().map(|s| s.to_ascii_lowercase()),
+                pos: place(&m["placement"]),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let preferred_facings: Vec<String> = match (facing, module_type) {
-        (None, Some(want_type)) => fitted
+        (None, Some(want_type)) if !spread_emitters => fitted
             .iter()
             .filter(|m| {
                 m["online"] == true
@@ -1466,20 +1585,52 @@ pub(crate) async fn fit_outside_named(
                 let near = online.iter().filter(|at| at.0 == section);
                 near.map(|at| (at.1 - level).abs() * 100 + (at.2 - x).abs() + (at.3 - y).abs()).min()
             };
-            let facing_rank = |spot: &Value| -> u8 {
-                if preferred_facings.is_empty() {
-                    return 0;
-                }
-                let matches = spot["facing"].as_str().is_some_and(|sf| {
-                    preferred_facings
+            if spread_emitters && !existing_emitters.is_empty() {
+                spots.into_iter().min_by_key(|spot| {
+                    let face = spot["facing"].as_str().unwrap_or("").to_ascii_lowercase();
+                    let same_face = existing_emitters
                         .iter()
-                        .any(|pf| pf.eq_ignore_ascii_case(sf))
-                });
-                u8::from(!matches)
-            };
-            spots
-                .into_iter()
-                .min_by_key(|spot| (facing_rank(spot), way_to_power(spot).unwrap_or(i64::MAX)))
+                        .filter(|e| e.facing.as_deref() == Some(face.as_str()))
+                        .count();
+                    let is_opposite = same_face == 0
+                        && existing_emitters
+                            .iter()
+                            .filter_map(|e| e.facing.as_deref().and_then(opposite_facing))
+                            .any(|opp| opp == face);
+                    let opposite_rank: u8 = if is_opposite { 0 } else { 1 };
+                    let min_dist = place(spot)
+                        .and_then(|(sec, lvl, x, y)| {
+                            existing_emitters
+                                .iter()
+                                .filter_map(|e| e.pos)
+                                .map(|(es, el, ex, ey)| {
+                                    if es != sec {
+                                        10_000
+                                    } else {
+                                        (el - lvl).abs() * 100 + (ex - x).abs() + (ey - y).abs()
+                                    }
+                                })
+                                .min()
+                        })
+                        .unwrap_or(0);
+                    (same_face, opposite_rank, -min_dist, way_to_power(spot).unwrap_or(i64::MAX))
+                })
+            } else {
+                let facing_rank = |spot: &Value| -> u8 {
+                    if preferred_facings.is_empty() {
+                        return 0;
+                    }
+                    let matches = spot["facing"].as_str().is_some_and(|sf| {
+                        preferred_facings
+                            .iter()
+                            .any(|pf| pf.eq_ignore_ascii_case(sf))
+                    });
+                    u8::from(!matches)
+                };
+                spots
+                    .into_iter()
+                    .min_by_key(|spot| (facing_rank(spot), way_to_power(spot).unwrap_or(i64::MAX)))
+            }
         }
     };
     let Some(spot) = chosen else {
@@ -2440,5 +2591,127 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err3.contains("must face backward"), "{err3}");
+    }
+
+    #[tokio::test]
+    async fn install_exterior_spreads_cast_torches_across_opposite_and_distinct_facings() {
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+
+        // 1. Existing Cast Torch on y+: next Cast Torch must pick opposite facing y- (not bunch on y+).
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 601, "type_name": "Cast Torch", "quantity": 1}]}),
+        );
+        client.set_default("show_info", json!({"title": "Cast Torch", "attributes": []}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 600, "type_name": "Cast Torch", "online": true,
+                 "placement": {"section_id": 10, "level": 0, "x": -2, "y": 4, "facing": "y+"}}
+            ]}),
+        );
+        client.set_default(
+            "list_exterior_spots",
+            json!({"spots": [
+                {"section_id": 10, "level": 0, "x": -3, "y": 4, "facing": "y+", "quarter_turns": 0},
+                {"section_id": 10, "level": 0, "x": 4, "y": 0, "facing": "x+", "quarter_turns": 0},
+                {"section_id": 10, "level": 0, "x": 0, "y": -4, "facing": "y-", "quarter_turns": 0},
+            ], "truncated": false}),
+        );
+        client.set_default("install_exterior_module", json!({"ok": true}));
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_install_exterior(&mut client, "Cast Torch", None, None, &mut ctx).await.unwrap();
+        assert_eq!(out["spot"]["facing"], "y-", "2nd Cast Torch must prefer opposite face y-: {out}");
+
+        // 2. Existing Cast Torches on y+ and y-: 3rd Cast Torch must pick unused facing x+.
+        let mut third = MockClient::new();
+        third.set_default("list_abilities", json!({"modules": []}));
+        third.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        third.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        third.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 602, "type_name": "Cast Torch", "quantity": 1}]}),
+        );
+        third.set_default("show_info", json!({"title": "Cast Torch", "attributes": []}));
+        third.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 600, "type_name": "Cast Torch", "online": true,
+                 "placement": {"section_id": 10, "level": 0, "x": -2, "y": 4, "facing": "y+"}},
+                {"module_id": 601, "type_name": "Cast Torch", "online": true,
+                 "placement": {"section_id": 10, "level": 0, "x": 0, "y": -4, "facing": "y-"}}
+            ]}),
+        );
+        third.set_default(
+            "list_exterior_spots",
+            json!({"spots": [
+                {"section_id": 10, "level": 0, "x": -3, "y": 4, "facing": "y+", "quarter_turns": 0},
+                {"section_id": 10, "level": 0, "x": 1, "y": -4, "facing": "y-", "quarter_turns": 0},
+                {"section_id": 10, "level": 0, "x": 4, "y": 0, "facing": "x+", "quarter_turns": 0},
+            ], "truncated": false}),
+        );
+        third.set_default("install_exterior_module", json!({"ok": true}));
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let out2 = execute_install_exterior(&mut third, "Cast Torch", None, None, &mut ctx2).await.unwrap();
+        assert_eq!(out2["spot"]["facing"], "x+", "3rd Cast Torch must pick unused face x+: {out2}");
+    }
+
+    #[tokio::test]
+    async fn install_exterior_waits_for_transient_coming_online_and_recovers_on_retry() {
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+
+        // 1. Newly fitted Cast Torch initially reports "Waiting to come online", then comes online.
+        let mut wait_on = MockClient::new();
+        wait_on.set_default("list_abilities", json!({"modules": []}));
+        wait_on.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        wait_on.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        wait_on.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 701, "type_name": "Cast Torch", "quantity": 1}]}),
+        );
+        wait_on.set_default("show_info", json!({"title": "Cast Torch", "attributes": []}));
+        wait_on.set_default(
+            "list_exterior_spots",
+            json!({"spots": [{"section_id": 10, "level": 0, "x": 4, "y": 0, "facing": "x+", "quarter_turns": 0}], "truncated": false}),
+        );
+        wait_on.set_default("install_exterior_module", json!({"ok": true}));
+        wait_on.push_reply("list_modules", json!({"modules": []}));
+        wait_on.push_reply("list_modules", json!({"modules": []}));
+        wait_on.push_reply(
+            "list_modules",
+            json!({"modules": [{"module_id": 701, "type_name": "Cast Torch", "online": false, "offline_reason": "Waiting to come online"}]}),
+        );
+        wait_on.push_reply(
+            "list_modules",
+            json!({"modules": [{"module_id": 701, "type_name": "Cast Torch", "online": false, "offline_reason": "Waiting to come online"}]}),
+        );
+        wait_on.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 701, "type_name": "Cast Torch", "online": true}]}),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_install_exterior(&mut wait_on, "Cast Torch", None, None, &mut ctx).await.unwrap();
+        assert_eq!(out["type"], "Cast Torch");
+
+        // 2. Retry when cargo is empty because the torch is already fitted and waiting to come online.
+        let mut retry = MockClient::new();
+        retry.set_default("list_abilities", json!({"modules": []}));
+        retry.set_default("list_cargo", json!({"items": []}));
+        retry.push_reply(
+            "list_modules",
+            json!({"modules": [{"module_id": 701, "type_name": "Cast Torch", "online": false, "offline_reason": "Waiting to come online"}]}),
+        );
+        retry.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 701, "type_name": "Cast Torch", "online": true}]}),
+        );
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let out2 = execute_install_exterior(&mut retry, "Cast Torch", None, None, &mut ctx2).await.unwrap();
+        assert_eq!(out2["already_fitted"], true);
+        assert_eq!(out2["online"], true);
     }
 }
