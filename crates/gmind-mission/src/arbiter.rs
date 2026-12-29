@@ -2916,11 +2916,24 @@ pub(crate) fn book_craft(
                 state.pending_refine_drop = active_drop_for_refine(state, options);
             }
             let started = found["runs"].as_f64().map_or(*runs, |started| started as u32);
+            let clipped_to_stock = found["clipped_to_stock"] == true;
+            let remaining = if clipped_to_stock { 0 } else { runs.saturating_sub(started) };
             let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
             if let Some(GoalKind::CraftOrder { batch_started, rest, .. }) = goal.and_then(craft_order) {
-                (*batch_started, *rest) = (true, runs.saturating_sub(started));
+                (*batch_started, *rest) = (true, remaining);
             }
-            let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "runs": started});
+            let told = if clipped_to_stock {
+                json!({
+                    "goal_id": goal_id,
+                    "machine": machine_key,
+                    "recipe_id": recipe_id,
+                    "runs": started,
+                    "requested_runs": runs,
+                    "clipped_to_stock": true,
+                })
+            } else {
+                json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "runs": started})
+            };
             (module_of(machine_key), IndustryJobState::Running, Some(*recipe_id), "craft_started", told)
         }
         ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
@@ -4840,6 +4853,62 @@ pub(crate) mod tests {
         };
         assert_eq!(collect(315), [0, 0], "another recipe");
         assert_eq!(collect(300), [0, 1], "the order for the other printer");
+
+        // Stock-clipped batch (17 of 20) marks the batch completed on collect instead of requesting
+        // the missing 3 runs; facility-capped batch (25 of 50) keeps the remaining 25 runs.
+        let make_goal = |id: &str, runs: u32| {
+            let step = json!([{"do": "craft", "module": "Emergency Processor", "recipe_id": 18, "runs": runs}]).to_string();
+            mission_to_active_goal(id, 2, "sha", &crate::step::parse_mission_str(&step).unwrap()).unwrap()
+        };
+        let mut st = ArbiterState { goals: vec![make_goal("clipped", 20), make_goal("capped", 50)], ..ArbiterState::default() };
+        let mut p_slots = parse_industry_slots(&json!({"modules": [{"module_id": 9, "name": "Emergency Processor"}]}));
+        let prop = |gid: &str, cmd| CommandProposal {
+            priority: 3,
+            goal_id: gid.into(),
+            resource: ResourceSlot::HullMotion,
+            command: cmd,
+            reason: String::new(),
+        };
+        book_craft(
+            &mut st,
+            &mut p_slots,
+            &prop("clipped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 20, keep: Vec::new() }),
+            &json!({"started": true, "runs": 17, "clipped_to_stock": true}),
+            &RunOptions::default(),
+        );
+        book_craft(
+            &mut st,
+            &mut p_slots,
+            &prop("clipped", ShipCommand::CollectCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, fit: false }),
+            &json!({}),
+            &RunOptions::default(),
+        );
+        match &st.goals[0].goal {
+            GoalKind::CraftOrder { completed_batches, rest, .. } => {
+                assert_eq!((*completed_batches, *rest), (1, 0), "stock-clipped batch must finish cleanly");
+            }
+            other => panic!("{other:?}"),
+        }
+        book_craft(
+            &mut st,
+            &mut p_slots,
+            &prop("capped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 50, keep: Vec::new() }),
+            &json!({"started": true, "runs": 25}),
+            &RunOptions::default(),
+        );
+        book_craft(
+            &mut st,
+            &mut p_slots,
+            &prop("capped", ShipCommand::CollectCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, fit: false }),
+            &json!({}),
+            &RunOptions::default(),
+        );
+        match &st.goals[1].goal {
+            GoalKind::CraftOrder { completed_batches, runs, .. } => {
+                assert_eq!((*completed_batches, *runs), (0, 25), "facility-capped batch must keep remaining 25 runs");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Print steps for the ship's printer, each for a job of its own.

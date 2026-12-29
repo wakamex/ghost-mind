@@ -92,6 +92,9 @@ pub struct RunOptions {
     /// Last jettison can `ball_id` put out by `Step::CanPut` in this mission, used by `Step::CanTake`
     /// when `ball_id` is omitted.
     pub last_can_ball_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// Recent jettison timestamps shared across steps and missions in this session to pace `can_put`
+    /// and jettison helpers under the game's 5-in-5-minutes rate limit.
+    pub jettison_times: Arc<std::sync::Mutex<std::collections::VecDeque<tokio::time::Instant>>>,
     /// Poll interval while waiting for guided flight or wait steps.
     pub poll_interval: Duration,
     /// Maximum poll iterations for one guided flight leg before timing out.
@@ -184,6 +187,7 @@ impl Default for RunOptions {
             client_pid: None,
             character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
+            jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
             log: None,
@@ -1593,6 +1597,7 @@ pub(crate) mod tests {
                 client_pid: None,
             character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
+            jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             poll_interval: Duration::from_millis(500),
                 ..RunOptions::default()
             },

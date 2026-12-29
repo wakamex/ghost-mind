@@ -289,17 +289,36 @@ pub(crate) async fn start_job(
         job["runs"] = json!(runs);
     }
     let started = client.call("start_job", job.clone()).await;
-    let Some(most) = started.as_ref().err().and_then(most_runs) else { return started };
+    let Some((most, facility_cap)) = started.as_ref().err().and_then(most_runs_limit) else {
+        return started;
+    };
     job["runs"] = json!(most);
-    client.call("start_job", job).await
+    let mut retried = client.call("start_job", job).await?;
+    let clipped_to_stock = facility_cap.is_none_or(|cap| most < cap);
+    if let Some(obj) = retried.as_object_mut() {
+        obj.entry("runs").or_insert_with(|| json!(most));
+        if clipped_to_stock {
+            obj.insert("clipped_to_stock".into(), json!(true));
+        }
+    }
+    Ok(retried)
 }
 
-/// How many runs the game takes in the job that it has refused for asking for more. The machine limits that, and so do
-/// the inputs aboard.
-fn most_runs(refused: &anyhow::Error) -> Option<u64> {
+/// Parses `(most_runs, facility_cap)` from the game's run-limit refusal. Returns `None` if `most`
+/// is missing or 0. When `most < facility_cap` (or no facility cap is mentioned), the stacks
+/// aboard rather than the facility's per-job cap limited the batch.
+fn most_runs_limit(refused: &anyhow::Error) -> Option<(u64, Option<u64>)> {
     let text = refused.to_string();
-    let (_, most) = text.split_once("than these stacks allow here: at most ")?;
-    most.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    let (_, after) = text.split_once("than these stacks allow here: at most ")?;
+    let most: u64 = after.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    if most == 0 {
+        return None;
+    }
+    let facility_cap = after
+        .split_once("facility caps the runs at ")
+        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse::<u64>().ok());
+    Some((most, facility_cap))
 }
 
 /// The stacks for a job of `recipe`, as listed for the facility, without the materials that `keep` names.
@@ -428,15 +447,25 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_job_takes_as_many_runs_as_the_game_allows() {
-        let too_many = "25 runs is more than these stacks allow here: at most 16 (each input takes one material, drawn \
-                        from every stack of it the job lists, and the facility caps the runs at 25)";
-        for (refusal, runs) in [(too_many, vec![25, 16]), ("The printer is busy: at most 1 job", vec![25])] {
+        let stock_clipped = "20 runs is more than these stacks allow here: at most 17 (each input takes one material, \
+                             drawn from every stack of it the job lists, and the facility caps the runs at 25)";
+        let facility_capped = "50 runs is more than these stacks allow here: at most 25 (each input takes one material, \
+                               drawn from every stack of it the job lists, and the facility caps the runs at 25)";
+        for (refusal, req, expected_runs, expected_clipped) in [
+            (stock_clipped, 20, vec![20, 17], Some(true)),
+            (facility_capped, 50, vec![50, 25], Some(false)),
+            ("The printer is busy: at most 1 job", 25, vec![25], None),
+        ] {
             let mut client = MockClient::new();
             client.set_default("start_job", json!({"started": true}));
             client.push_error("start_job", gmind_client::GameError::new(-32000, "game_error", refusal));
-            let done = start_job(&mut client, &json!(7), 18, Some(25), &[]).await;
+            let done = start_job(&mut client, &json!(7), 18, Some(req), &[]).await;
             let sent: Vec<_> = client.history().iter().map(|call| call.arguments["runs"].as_u64().unwrap()).collect();
-            assert_eq!((sent, done.is_ok()), (runs.clone(), runs.len() > 1), "{refusal}");
+            assert_eq!((sent, done.is_ok()), (expected_runs, expected_clipped.is_some()), "{refusal}");
+            if let Some(want_clip) = expected_clipped {
+                let val = done.unwrap();
+                assert_eq!(val["clipped_to_stock"] == true, want_clip, "{refusal}: {val}");
+            }
         }
     }
 

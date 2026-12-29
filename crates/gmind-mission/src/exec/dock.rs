@@ -349,28 +349,40 @@ fn drop_stacks_excluding(
     (ids, names.into_iter().collect())
 }
 
-/// Parses the server's `GenericStopSpamming` rate-limit refusal (for example
-/// `GenericStopSpamming: remainingTime 545112524`, where `remainingTime` is in 100 ns ticks)
-/// into a safe wait duration before retrying `jettison`.
+/// Parses the server's `GenericStopSpamming` or `not_jettisoned` (`retry_after_s`) rate-limit
+/// refusal into a safe wait duration before retrying `jettison`.
 pub(crate) fn parse_stop_spamming_wait(err_text: &str) -> Option<Duration> {
-    if !err_text.to_ascii_lowercase().contains("genericstopspamming") {
-        return None;
-    }
     let lower = err_text.to_ascii_lowercase();
-    let ticks = lower.find("remainingtime").and_then(|idx| {
-        let rest = &err_text[idx + "remainingtime".len()..];
-        let digits: String = rest
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(char::is_ascii_digit)
-            .collect();
-        digits.parse::<u64>().ok()
-    });
-    let secs = match ticks {
-        Some(t) => (t as f64 / 10_000_000.0 + 0.5).clamp(1.0, 360.0),
-        None => 15.0,
-    };
-    Some(Duration::from_secs_f64(secs))
+    if lower.contains("genericstopspamming") {
+        let ticks = lower.find("remainingtime").and_then(|idx| {
+            let rest = &err_text[idx + "remainingtime".len()..];
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse::<u64>().ok()
+        });
+        let secs = match ticks {
+            Some(t) => (t as f64 / 10_000_000.0 + 0.5).clamp(1.0, 360.0),
+            None => 15.0,
+        };
+        return Some(Duration::from_secs_f64(secs));
+    }
+    if lower.contains("not_jettisoned") || lower.contains("retry_after_s") {
+        let retry_s = lower.find("retry_after_s").and_then(|idx| {
+            let rest = &err_text[idx + "retry_after_s".len()..];
+            let num: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            num.parse::<f64>().ok()
+        });
+        let secs = retry_s.map_or(30.0, |s| (s + 1.0).clamp(1.0, 420.0));
+        return Some(Duration::from_secs_f64(secs));
+    }
+    None
 }
 
 /// Proactively jettisons all stacks of goods listed in `ctx.drop` (excluding any explicitly protected
@@ -420,6 +432,7 @@ pub async fn drop_unwanted(
         }
         sent.extend(sent_keys);
         ctx.thrown.push(Instant::now());
+        crate::exec::can::record_jettison(ctx.options);
         dropped += count;
         ctx.options.log_decision("dropped_goods", json!({"stacks": count, "goods": goods}));
         if count < MAX_JETTISON_ITEMS {
@@ -474,6 +487,9 @@ pub async fn make_loot_room(
         thrown = ctx.order(client, "jettison", json!({"item_ids": ids}), "making room in the hold").await?;
     }
     ctx.thrown.push(Instant::now());
+    if thrown.is_ok() {
+        crate::exec::can::record_jettison(ctx.options);
+    }
     Ok(thrown.is_ok())
 }
 

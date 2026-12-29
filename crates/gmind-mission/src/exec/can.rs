@@ -36,8 +36,45 @@ pub(crate) fn within_can_threat_range(distance_m: f64) -> bool {
 const CAN_LOOKS: usize = 90;
 /// Interval between polls while waiting for a can or looted cargo.
 const CAN_LOOK_EVERY: Duration = Duration::from_secs(1);
+/// Rolling window for the game's 5-jettisons-in-5-minutes rate limit (+5 s safety margin).
+const JETTISON_WINDOW: Duration = Duration::from_secs(305);
+/// Maximum jettisons allowed within [`JETTISON_WINDOW`] before pacing.
+const JETTISON_BURST: usize = 5;
 /// Floating-point sum tolerance below which a remainder is rounding noise rather than cargo.
 const ROUNDING: f64 = 1e-3;
+
+/// Records a completed jettison in the shared rolling window on `options`.
+pub(crate) fn record_jettison(options: &crate::runner::RunOptions) {
+    let now = tokio::time::Instant::now();
+    if let Ok(mut times) = options.jettison_times.lock() {
+        while times
+            .front()
+            .is_some_and(|&at| now.saturating_duration_since(at) >= JETTISON_WINDOW)
+        {
+            times.pop_front();
+        }
+        times.push_back(now);
+    }
+}
+
+/// Returns how long to wait before the next `jettison` so the session stays under the game's
+/// 5-in-5-minutes limit without triggering `GenericStopSpamming`.
+pub(crate) fn jettison_pace_wait(options: &crate::runner::RunOptions) -> Option<Duration> {
+    let now = tokio::time::Instant::now();
+    let mut times = options.jettison_times.lock().ok()?;
+    while times
+        .front()
+        .is_some_and(|&at| now.saturating_duration_since(at) >= JETTISON_WINDOW)
+    {
+        times.pop_front();
+    }
+    if times.len() < JETTISON_BURST {
+        return None;
+    }
+    let oldest = *times.front()?;
+    let wait = JETTISON_WINDOW.saturating_sub(now.saturating_duration_since(oldest));
+    (!wait.is_zero()).then_some(wait)
+}
 
 struct CargoStack {
     id: u64,
@@ -390,15 +427,36 @@ pub(crate) async fn execute_can_put(
     }
     ensure!(!ids.is_empty(), "can_put selected no stacks to jettison");
 
+    if let Some(wait) = jettison_pace_wait(ctx.options) {
+        ctx.options.log_decision(
+            "can_put_waiting",
+            json!({
+                "reason": "jettison_rate_limit",
+                "wait_s": (wait.as_secs_f64() * 10.0).round() / 10.0,
+            }),
+        );
+        ctx.watch(client, &[], wait, "pacing jettison under 5-in-5-min limit").await?;
+    }
+
     let mut before: BTreeSet<String> = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
     let mut jettison_started = tokio::time::Instant::now();
     for attempt in 0..3 {
         match client.call("jettison", json!({"item_ids": ids})).await {
-            Ok(_) => break,
+            Ok(_) => {
+                record_jettison(ctx.options);
+                break;
+            }
             Err(err) => {
                 if attempt + 1 < 3
                     && let Some(wait) = crate::exec::dock::parse_stop_spamming_wait(&format!("{err:#}"))
                 {
+                    ctx.options.log_decision(
+                        "can_put_waiting",
+                        json!({
+                            "reason": "rate_limited",
+                            "wait_s": (wait.as_secs_f64() * 10.0).round() / 10.0,
+                        }),
+                    );
                     ctx.watch(client, &[], wait, "waiting out jettison rate limit").await?;
                     before = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
                     jettison_started = tokio::time::Instant::now();
@@ -465,6 +523,7 @@ pub(crate) async fn execute_can_take(
         .await?;
     let mut remaining = totals(&container)?;
     ensure!(!remaining.is_empty(), "container {can_id} is empty");
+    let total_in_can = remaining.clone();
 
     let before_cargo = client.call("list_cargo", json!({})).await?;
     let before = totals(&before_cargo)?;
@@ -482,14 +541,11 @@ pub(crate) async fn execute_can_take(
             partial_free_m3 = res.get("free_m3").cloned();
             let taken_arr = res["taken"].as_array().cloned().unwrap_or_default();
             if taken_arr.is_empty() {
-                let detail = json!({
-                    "ball_id": can_id.to_string(),
-                    "partial": true,
-                    "taken": taken_arr,
-                    "free_m3": partial_free_m3,
-                });
-                ctx.options.log_decision("can_take", detail.clone());
-                return Ok(detail);
+                bail!(
+                    "the hold is full; nothing fit from can {can_id} (free_m3={}): {}",
+                    partial_free_m3.as_ref().and_then(Value::as_f64).unwrap_or(0.0),
+                    format_goods(&total_in_can)
+                );
             }
             // Wait for the partially requested `take_from_container` stacks to arrive in cargo.
             let mut expected: BTreeMap<String, f64> = BTreeMap::new();
@@ -548,6 +604,7 @@ pub(crate) async fn execute_can_take(
                     "ball_id": can_id.to_string(),
                     "partial": true,
                     "taken": taken,
+                    "in_can": total_in_can,
                     "free_m3": partial_free_m3,
                 })
             } else {
@@ -1067,5 +1124,52 @@ mod tests {
             "expected move_to_container into roomy hold 2"
         );
         assert_eq!(client.history().iter().filter(|c| c.command == "split_stack").count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_paces_sixth_jettison_under_five_in_five_min_limit_and_can_take_fails_on_zero_partial() {
+        let opts = test_options(None);
+        for _ in 0..4 {
+            record_jettison(&opts);
+            assert!(jettison_pace_wait(&opts).is_none());
+        }
+        record_jettison(&opts);
+        let wait = jettison_pace_wait(&opts).expect("6th jettison within 5 min must pace");
+        assert!(wait > Duration::from_secs(300) && wait <= JETTISON_WINDOW, "{wait:?}");
+
+        tokio::time::advance(JETTISON_WINDOW).await;
+        assert!(jettison_pace_wait(&opts).is_none(), "window must clear after 305 s");
+
+        let retry = crate::exec::dock::parse_stop_spamming_wait(
+            "game_error (-32000): not_jettisoned (retry_after_s: 42.5)",
+        )
+        .expect("parse retry_after_s");
+        assert!(retry >= Duration::from_secs(43) && retry <= Duration::from_secs(45), "{retry:?}");
+
+        // can_take with partial=true and 0 items taken must fail instead of returning Ok.
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 501, "type_name": "Pyroxenite", "quantity": 20.0, "volume": 20.0}]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 0.2, "dedicated": false}],
+                "items": []
+            }),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_take(&mut client, Some("777002"), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nothing fit"), "{err}");
     }
 }
