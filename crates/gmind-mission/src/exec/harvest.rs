@@ -16,7 +16,7 @@ use crate::exec::nav::{
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, arrival_due, up_to};
 use crate::exec::pickup::pick_up;
 use crate::resolve::{
-    compute_anti_sun_shade_point, parse_vec3, resolve_mining_module, resolve_target,
+    ResolvedModule, compute_anti_sun_shade_point, parse_vec3, resolve_mining_modules, resolve_target,
 };
 use crate::runner::{POINT_GAP_M, on_heap};
 use crate::safety::{
@@ -142,6 +142,80 @@ async fn read_mining_fit_info(
         lens_name: lens,
         lens_health,
     }
+}
+
+/// Selects an online Cutting Laser / mining module that has a loaded lens (preferring highest
+/// lens health) or a spare lens in cargo. When some online lasers are empty and another has a lens,
+/// logs `harvest_laser_skipped` and returns the lensed laser instead of failing the mission.
+/// Silently accepts a laser when `list_charges` is unsupported (empty/mock client).
+pub(crate) async fn select_mining_module_with_lens(
+    client: &mut impl GhostClient,
+    options: Option<&crate::runner::RunOptions>,
+) -> Result<ResolvedModule> {
+    let all = resolve_mining_modules(client).await?;
+    let has_online = all.iter().any(|m| m.online);
+    let candidates: Vec<ResolvedModule> = if has_online {
+        all.into_iter().filter(|m| m.online).collect()
+    } else {
+        all
+    };
+
+    // Rank: 0 = loaded lens (prefer higher health), 1 = spare lens available, 2 = mock/unsupported.
+    let mut usable: Vec<(u8, f64, Option<String>, ResolvedModule)> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+
+    for laser in candidates {
+        match client
+            .call("list_charges", json!({"module_id": laser.module_id}))
+            .await
+        {
+            Ok(charges) if charges.as_object().is_some_and(|m| !m.is_empty()) => {
+                let loaded = !charges["loaded"].is_null();
+                let spare = charges["available"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+                if loaded {
+                    let lens_name = charges["loaded"]["type_name"]
+                        .as_str()
+                        .or_else(|| charges["loaded"]["name"].as_str())
+                        .map(str::to_owned);
+                    let health = charges["loaded"]["health"].as_f64().unwrap_or(0.0);
+                    usable.push((0, health, lens_name, laser));
+                } else if spare {
+                    usable.push((1, 0.0, None, laser));
+                } else {
+                    skipped.push(laser.module_id);
+                }
+            }
+            _ => usable.push((2, 0.0, None, laser)),
+        }
+    }
+
+    if usable.is_empty() {
+        bail!("Cutting Laser has no loaded lens and no spare lens in cargo");
+    }
+
+    usable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    let (rank, health, lens_name, chosen) = usable.remove(0);
+    if !skipped.is_empty()
+        && let Some(opts) = options
+    {
+        opts.log_decision(
+            "harvest_laser_skipped",
+            json!({
+                "skipped_module_ids": skipped,
+                "selected_module_id": chosen.module_id,
+                "selected_lens": lens_name,
+                "selected_lens_health": if rank == 0 { Some(health) } else { None },
+            }),
+        );
+        opts.say(&format!(
+            "harvest: {} online Cutting Laser(s) have no lens; mining with module {}",
+            skipped.len(),
+            chosen.module_id
+        ));
+    }
+    Ok(chosen)
 }
 
 /// Checks that the fitted Cutting Laser holds a loaded lens or has a spare available in cargo.
@@ -913,8 +987,7 @@ pub async fn execute_harvest(
         }));
     }
 
-    let laser = resolve_mining_module(client).await?;
-    require_lens(client, &laser.module_id).await?;
+    let laser = select_mining_module_with_lens(client, Some(ctx.options)).await?;
     let MiningFitInfo {
         laser_count,
         laser_module_types,
@@ -1277,6 +1350,7 @@ pub async fn execute_harvest(
                     "lens_health": lens_health,
                     "beam_seconds": cut.seconds,
                     "beam_moves": cut.moves,
+                    "beam_hit": cut.hit,
                     "waited_s": cut.waited_s,
                     "used_up": cut.used_up,
                     "pieces_taken": picked.pieces,
@@ -2640,5 +2714,48 @@ mod tests {
             client2.history().iter().any(|c| c.command == "take"),
             "must take Bloom instead of leaving main ore lying in space"
         );
+    }
+
+    #[tokio::test]
+    async fn harvest_selects_lensed_laser_when_first_is_empty_and_skips_vanished_rock() {
+        let mut client = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut client);
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1001, "type_name": "Cutting Laser", "group_name": "Mining", "online": true},
+                {"module_id": 1002, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}
+            ]}),
+        );
+        // First laser (1001) has no lens; second laser (1002) has M-Lens at 27%.
+        client.push_reply("list_charges", json!({"loaded": null, "available": []}));
+        client.push_reply(
+            "list_charges",
+            json!({"loaded": {"type_name": "M-Lens", "health": 0.27}, "available": []}),
+        );
+        client.set_default(
+            "list_charges",
+            json!({"loaded": {"type_name": "M-Lens", "health": 0.27}, "available": []}),
+        );
+
+        let chosen = select_mining_module_with_lens(&mut client, None).await.unwrap();
+        assert_eq!(chosen.module_id, json!(1002), "must pick the online laser that has a loaded lens");
+
+        // Vanished rock on start_mining returns cut.used_up = true instead of aborting the step.
+        let mut vanished = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut vanished);
+        vanished.set_default("list_abilities", json!({"modules": []}));
+        vanished.set_default("list_ships", json!({"ships": []}));
+        vanished.push_error(
+            "start_mining",
+            gmind_client::GameError::new(-32000, "game_error", "No object 9001 near your ship"),
+        );
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let snap = read_safety_snapshot(&mut vanished, &opts.limits).await.unwrap();
+        let res = cut(&mut vanished, &json!(1002), "9001", None, Duration::from_secs(5), &snap, &mut ctx)
+            .await
+            .unwrap();
+        assert!(res.used_up && !res.hit, "vanished rock must finish as used_up without hit: {res:?}");
     }
 }

@@ -526,8 +526,8 @@ pub(crate) fn normalize_gate_name(raw: &str) -> String {
     lower
 }
 
-/// Resolves a fitted mining beam module (preferring online modules) without hardcoded module IDs.
-pub async fn resolve_mining_module(client: &mut impl GhostClient) -> Result<ResolvedModule> {
+/// Resolves all fitted mining beam modules (online modules first) without hardcoded module IDs.
+pub async fn resolve_mining_modules(client: &mut impl GhostClient) -> Result<Vec<ResolvedModule>> {
     let response = client.call("list_modules", json!({})).await?;
     let mut matches: Vec<ResolvedModule> = response["modules"]
         .as_array()
@@ -560,6 +560,12 @@ pub async fn resolve_mining_module(client: &mut impl GhostClient) -> Result<Reso
         bail!("no fitted mining laser or cutter module found in list_modules");
     }
     matches.sort_by_key(|m| !m.online);
+    Ok(matches)
+}
+
+/// Resolves a fitted mining beam module (preferring online modules) without hardcoded module IDs.
+pub async fn resolve_mining_module(client: &mut impl GhostClient) -> Result<ResolvedModule> {
+    let mut matches = resolve_mining_modules(client).await?;
     Ok(matches.remove(0))
 }
 

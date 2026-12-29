@@ -159,10 +159,13 @@ pub(crate) async fn cut(
         let zones = &options.overlay.avoid_zones;
         let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(aim), zones).await;
         ensure_certified("harvest", start)?;
-        beam.turn_on(client, ctx).await?;
-        let held = beam.hold(client, length, ctx).await;
-        let _ = client.call("stop_mining", json!({"module_id": laser})).await;
-        cut = held?;
+        if beam.turn_on(client, ctx).await? {
+            let held = beam.hold(client, length, ctx).await;
+            let _ = client.call("stop_mining", json!({"module_id": laser})).await;
+            cut = held?;
+        } else {
+            cut.used_up = true;
+        }
     }
     Ok(Cut { waited_s: (waited + beam.paused).as_secs_f64(), blocked_by: beam.blocked_by, ..cut })
 }
@@ -258,11 +261,13 @@ impl Beam<'_> {
         let since = Instant::now();
         let _ = client.call("stop_mining", json!({"module_id": self.laser})).await;
         let is_free = self.has_free_line(client, ctx).await?;
-        if is_free {
-            self.turn_on(client, ctx).await?;
-        }
+        let resumed = if is_free {
+            self.turn_on(client, ctx).await?
+        } else {
+            false
+        };
         self.paused += since.elapsed();
-        Ok(is_free)
+        Ok(resumed)
     }
 
     /// Moves a beam that hits nothing until it is on the rock again. False when it hits nowhere, and when ships near the
@@ -314,11 +319,12 @@ impl Beam<'_> {
     }
 
     /// Turns the beam on, as soon as the laser is over the cooldown from its last cut.
+    /// Returns `Ok(false)` when the target rock vanished before the beam started.
     async fn turn_on(
         &mut self,
         client: &mut impl GhostClient,
         ctx: &mut ExecContext<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let poll = ctx.options.poll_interval;
         let mut patience = Patience::new(3, poll.min(Duration::from_secs(3)));
         let [x, y, z] = self.aim;
@@ -327,9 +333,15 @@ impl Beam<'_> {
         loop {
             if !self.cooling(client).await {
                 let Err(err) = client.call("start_mining", on.clone()).await else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 let why = format!("{err:#}").to_ascii_lowercase();
+                if why.contains("no object")
+                    || why.contains("unknown_object")
+                    || why.contains("near your ship")
+                {
+                    return Ok(false);
+                }
                 let passing = ["cooldown", "active", "stopping", "cannot activate", "cannotactivate"];
                 if !passing.iter().any(|reason| why.contains(reason)) {
                     return Err(err).context("start_mining failed");

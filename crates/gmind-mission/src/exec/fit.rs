@@ -1022,7 +1022,7 @@ fn find_new_detached_ship(
     let mut distance_m: Option<f64> = None;
 
     // Prefer a newly appeared ship/Assembly in list_ships (carries name and item_id/ball_id).
-    let mut best_ship: Option<&Value> = None;
+    let mut best_ship: Option<(&Value, bool)> = None;
     for ship in ships["ships"].as_array().into_iter().flatten() {
         let Some(bid) = ghost_world::shapes::parse_id_string(&ship["ball_id"]) else {
             continue;
@@ -1035,17 +1035,21 @@ fn find_new_detached_ship(
                 parse_u64_id(&ship["ship_item_id"]) == Some(want)
                     || parse_u64_id(&ship["item_id"]) == Some(want)
             });
-        if matches_result || !before_ids.contains(&bid) {
-            let d = ship["distance"].as_f64().unwrap_or(f64::INFINITY);
-            let best_d = best_ship
-                .and_then(|s| s["distance"].as_f64())
-                .unwrap_or(f64::INFINITY);
-            if best_ship.is_none() || matches_result || d < best_d {
-                best_ship = Some(ship);
-            }
+        if !matches_result && (before_ids.contains(&bid) || ship["npc"] == true) {
+            continue;
+        }
+        let d = ship["distance"].as_f64().unwrap_or(f64::INFINITY);
+        let better = match best_ship {
+            None => true,
+            Some((_, true)) if !matches_result => false,
+            Some((_, false)) if matches_result => true,
+            Some((prev, _)) => d < prev["distance"].as_f64().unwrap_or(f64::INFINITY),
+        };
+        if better {
+            best_ship = Some((ship, matches_result));
         }
     }
-    if let Some(ship) = best_ship {
+    if let Some((ship, _)) = best_ship {
         ball_id = ghost_world::shapes::parse_id_string(&ship["ball_id"]).or(ball_id);
         item_id = parse_u64_id(&ship["ship_item_id"])
             .or_else(|| parse_u64_id(&ship["item_id"]))
@@ -1061,7 +1065,7 @@ fn find_new_detached_ship(
     }
 
     // Fall back to / enrich from list_nearby (covers unpiloted Assemblies not listed in list_ships).
-    let mut best_obj: Option<&Value> = None;
+    let mut best_obj: Option<(&Value, bool)> = None;
     for obj in nearby["objects"].as_array().into_iter().flatten() {
         let Some(bid) = ghost_world::shapes::parse_id_string(&obj["ball_id"]) else {
             continue;
@@ -1080,17 +1084,21 @@ fn find_new_detached_ship(
                 .is_some_and(|t| t.to_ascii_lowercase().contains("assembly"));
         let matches_result = ball_id.as_deref() == Some(bid.as_str())
             || item_id.is_some_and(|want| parse_u64_id(&obj["item_id"]) == Some(want));
-        if matches_result || (is_assembly && !before_ids.contains(&bid)) {
-            let d = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
-            let best_d = best_obj
-                .and_then(|o| o["distance"].as_f64())
-                .unwrap_or(f64::INFINITY);
-            if best_obj.is_none() || matches_result || d < best_d {
-                best_obj = Some(obj);
-            }
+        if !matches_result && (!is_assembly || before_ids.contains(&bid)) {
+            continue;
+        }
+        let d = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
+        let better = match best_obj {
+            None => true,
+            Some((_, true)) if !matches_result => false,
+            Some((_, false)) if matches_result => true,
+            Some((prev, _)) => d < prev["distance"].as_f64().unwrap_or(f64::INFINITY),
+        };
+        if better {
+            best_obj = Some((obj, matches_result));
         }
     }
-    if let Some(obj) = best_obj {
+    if let Some((obj, _)) = best_obj {
         ball_id = ball_id.or_else(|| ghost_world::shapes::parse_id_string(&obj["ball_id"]));
         item_id = item_id.or_else(|| parse_u64_id(&obj["item_id"]));
         name = name.or_else(|| {

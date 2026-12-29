@@ -470,6 +470,27 @@ pub(crate) async fn check_pre_apply_safety(
         }
     }
 
+    // Check mining laser lens availability before casting out to a belt when the mission harvests
+    // without an earlier load_charge / set_module_online / install_exterior / board_ship step.
+    if let Some(harvest_idx) = steps.iter().position(|ps| matches!(ps.step, Step::Harvest { .. })) {
+        let prepares_laser = steps[..harvest_idx].iter().any(|ps| {
+            matches!(
+                ps.step,
+                Step::LoadCharge { .. }
+                    | Step::SetModuleOnline { .. }
+                    | Step::InstallExterior { .. }
+                    | Step::BoardShip { .. }
+            )
+        });
+        if !prepares_laser
+            && crate::resolve::resolve_mining_modules(client).await.is_ok()
+        {
+            crate::exec::harvest::select_mining_module_with_lens(client, None)
+                .await
+                .map_err(|err| anyhow::anyhow!("plan refused: {err}"))?;
+        }
+    }
+
     Ok(required_salves)
 }
 
