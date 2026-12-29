@@ -21,8 +21,8 @@ use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot, is_flown_by_another, list_ships};
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
-    CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance,
-    parse_cast_quote, parse_cast_status,
+    CastQuote, CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote,
+    laid_cast_chance, parse_cast_quote, parse_cast_status,
 };
 use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, norm, normalize, parse_id_string, sub};
@@ -61,6 +61,9 @@ pub(crate) const LEFT_BEHIND: &str = "did not come along";
 /// How far a system goes on, in sizes: from there on a quote asks for the power of a cast to another star. A ship
 /// that comes down beyond the edge of every system is in a place of its own, with a number for a name.
 const EDGE_IN_SIZES: f64 = 2.5;
+/// Quoted distance (m) below which a system-to-system laid cast is checked against the current
+/// system/Caustic radius before laying Torches (~0.1 ly; normal interstellar casts are light-years).
+const SHORT_SYSTEM_CAST_CHECK_M: f64 = 1.0e15;
 
 /// Where a cast goes.
 struct Goal {
@@ -326,7 +329,49 @@ async fn ready_to_lay(
              been there, and two such guesses were 2 and 14 times too large. Give the real size in `size_ls`"
         ),
     };
-    let (quoted_m, is_clear) = quoted_scatter(client, &order, label, ctx).await?;
+    let (quote, quoted_m, is_clear) = quoted_scatter(client, &order, label, ctx).await?;
+    if let Place::System { id, .. } = goal.to
+        && id != from.solar_system_id
+    {
+        if quote.within_system == Some(true) {
+            bail!(
+                "laid cast to {label} refused: the game quoted an in-system cast that would stay inside the \
+                 current system {} instead of entering {label}",
+                from.solar_system_id
+            );
+        }
+        if quote.distance_m > 0.0 && quote.distance_m < SHORT_SYSTEM_CAST_CHECK_M {
+            let here_size_m = client
+                .call("get_map_info", json!({"system": ""}))
+                .await
+                .ok()
+                .as_ref()
+                .and_then(system_size_m)
+                .filter(|s| *s > 0.0);
+            let furthest_m = from.position.map_or(quote.distance_m, |p| norm(p) + quote.distance_m);
+            if let Some(here_m) = here_size_m
+                && furthest_m <= EDGE_IN_SIZES * here_m
+            {
+                bail!(
+                    "laid cast to {label} refused: quoted distance {:.2e} m would stay inside the current \
+                     system/Caustic {} (edge {:.2e} m) instead of entering {label}; cast to another star or \
+                     hop past the edge instead",
+                    quote.distance_m,
+                    from.solar_system_id,
+                    EDGE_IN_SIZES * here_m
+                );
+            }
+            if here_size_m.is_none() && quote.distance_m <= room_m {
+                bail!(
+                    "laid cast to {label} refused: quoted distance {:.2e} m is within one system radius \
+                     ({room_m:.2e} m) and would stay inside the current system/Caustic {} instead of entering \
+                     {label}",
+                    quote.distance_m,
+                    from.solar_system_id
+                );
+            }
+        }
+    }
     let chance = laid_cast_chance(room_m, quoted_m);
     if chance < floor {
         if min_chance.is_some() {
@@ -382,7 +427,7 @@ async fn quoted_scatter(
     order: &Value,
     label: &str,
     ctx: &mut ExecContext<'_>,
-) -> Result<(f64, bool)> {
+) -> Result<(CastQuote, f64, bool)> {
     let mut args = order.clone();
     args["lanterns"] = json!(TORCHES);
     let poll = ctx.options.poll_interval;
@@ -405,7 +450,7 @@ async fn quoted_scatter(
             other => bail!("cast quote refused for {label}: {other:?}"),
         };
         let quoted_m = reply["landing_spread"].as_f64().context("the quote gives no landing_spread")?;
-        return Ok((quoted_m, is_clear));
+        return Ok((quote, quoted_m, is_clear));
     }
 }
 
@@ -699,14 +744,26 @@ async fn comes_down(
             }
         }
         if is_down {
+            let landed_sys = ship["solar_system_id"].as_u64();
+            let stayed_in_system =
+                goal.system_id().is_some() && landed_sys == Some(from.solar_system_id);
             ctx.options.log_decision(
                 "laid_cast_missed",
                 json!({
                     "destination": label,
-                    "landed_system_id": ship["solar_system_id"],
+                    "origin_system_id": from.solar_system_id,
+                    "landed_system_id": landed_sys,
                     "landed_position": ship["position"],
+                    "stayed_in_system": stayed_in_system,
                 }),
             );
+            if stayed_in_system {
+                bail!(
+                    "laid cast to {label} stayed in system {}: the cast moved inside the current system \
+                     instead of entering {label} (refusing to repeat)",
+                    from.solar_system_id
+                );
+            }
             bail!("laid cast to {label} missed: the ship came down elsewhere");
         }
         if !patience.wait(client, &["cast_arrived", "jumped"], poll).await {
@@ -1634,5 +1691,118 @@ mod tests {
             "{:?}",
             bad_lint.diagnostics
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_refuses_in_caustic_quote_and_flags_same_system_landing() {
+        // 1. After missing into a 50,000 LS (~1.5e13 m) Caustic cell, if the game quotes the
+        //    destination system at 1.2e13 m (inside the Caustic's 2.5-size edge), ready_to_lay
+        //    must refuse BEFORE laying any Torches so the ship keeps its remaining Torches to leave.
+        let mut game = ship();
+        game.laid.torches = 15;
+        game.laid.by_gates = false;
+        game.laid.misses = 1;
+        game.laid.scatter_m = 50_000.0 * LIGHT_SECOND_M * 0.212;
+        game.laid.out_there = |command, args| match command {
+            "get_ship_state" => Some(json!(BEYOND)),
+            "get_map_info" if args["system"] == "" => Some(json!({
+                "system_id": BEYOND,
+                "title": "Caustic 1234567",
+                "header": [{"text": "PRISTINE"}, {"text": "50,000 LS"}],
+                "celestials": []
+            })),
+            "get_map_info" if args["system"] == "SYS-B" => Some(json!({
+                "system_id": SYS_B,
+                "title": "SYS-B",
+                "header": [{"text": "PRISTINE"}, {"text": "32,000 LS"}],
+                "celestials": []
+            })),
+            _ => Some(json!({"systems": []})),
+        };
+        let opts = options();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err1 = execute_laid_cast(&mut game, NEXT.0, None, Some(32_000.0), &[], true, Some(0.70), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("missed: the ship came down elsewhere"), "{err1}");
+        assert_eq!(game.system_id(), BEYOND);
+        assert_eq!(game.laid.torches, 12);
+
+        // Now in BEYOND at [1.2e12, 5.0e11, 0] (~1.3e12 m from Caustic origin), game quotes
+        // SYS-B at 1.2e13 m (within Caustic 50,000 LS cell -> 2.5 * 1.5e13 m edge). Must refuse
+        // without spending any of the 12 Torches.
+        game.position = [1.2e12, 5.0e11, 0.0];
+        game.laid.misses = 0;
+        game.laid.scatter_m = 600_000.0;
+        game.laid.distance_m = Some(1.2e13);
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let err2 = execute_laid_cast(&mut game, NEXT.0, None, Some(32_000.0), &[], true, Some(0.70), &mut ctx2)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("would stay inside the current"), "{err2}");
+        assert_eq!(game.laid.torches, 12, "must not spend Torches on an in-Caustic quote");
+
+        // Even if get_map_info returns no Caustic size, a quote within one target-system radius
+        // (1.1e12 m <= 32,000 LS = 9.6e12 m) is still refused before laying Torches.
+        game.laid.out_there = OUT_THERE[0].1;
+        game.laid.distance_m = Some(1.1e12);
+        let mut opts_atlas = options();
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        atlas.system_mut(SYS_B).system_name = "SYS-B".into();
+        opts_atlas.atlas = Some(atlas);
+        let mut ctx3 = ExecContext::new(0.0, &opts_atlas);
+        let err3 = execute_laid_cast(&mut game, NEXT.0, None, Some(32_000.0), &[], true, Some(0.70), &mut ctx3)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("would stay inside the current"), "{err3}");
+        assert_eq!(game.laid.torches, 12);
+
+        // 2. If a cast to another system nonetheless lands back in the exact same solar_system_id
+        //    (e.g. game server kept transit within_system=true), comes_down reports the fatal
+        //    "stayed in system" error instead of generic miss so Session never repeats it.
+        let mut mock = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut mock);
+        mock.push_reply(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": BEYOND,
+                "ball_id": "ship-101",
+                "position": [1.2e12, 5.0e11, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        mock.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": BEYOND,
+                "ball_id": "ship-101",
+                "position": [-3.0e12, 1.0e13, 4.0e12],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        mock.set_default(
+            "get_cast_status",
+            json!({
+                "plotted": false,
+                "charging": false,
+                "phase": {"name": "landing", "left_s": 0.0, "within_system": true},
+                "arrival": {"outcome": "arrived", "solar_system_id": SYS_B}
+            }),
+        );
+        let from = crate::safety::read_safety_snapshot(&mut mock, &opts.limits).await.unwrap();
+        let goal = Goal { label: "SYS-B".into(), to: Place::System { id: SYS_B, size_m: Some(9.6e12) } };
+        let mut ctx4 = ExecContext::new(0.0, &opts);
+        let err_same = comes_down(&mut mock, &goal, &from, &Value::Null, 5, &[], false, &mut ctx4)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_same.contains("stayed in system"), "{err_same}");
     }
 }

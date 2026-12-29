@@ -602,8 +602,9 @@ pub(crate) struct LaidCasts {
     /// Torches in the hold, and how many the game lays although it quotes three.
     pub torches: usize,
     pub lays: usize,
-    /// The scatter the game quotes, and when the Emitters have settled enough for a cast.
+    /// The scatter the game quotes, optional quoted distance override, and when the Emitters have settled.
     pub scatter_m: f64,
+    pub distance_m: Option<f64>,
     pub settled_s: f64,
     /// Sizes of SYS-A, where the ship is, and of SYS-B as the map shows them, in light seconds.
     pub sizes: [&'static str; 2],
@@ -1235,6 +1236,7 @@ impl LeapGame {
                 torches: 0,
                 lays: 3,
                 scatter_m: 1.3e12,
+                distance_m: None,
                 settled_s: 0.0,
                 sizes: ["8,000 LS", "50,000.5 LS"],
                 visited: true,
@@ -1572,7 +1574,7 @@ impl LeapGame {
             "break_warning": is_shut.then_some(true),
             "warning": is_shut.then_some("This cast is sure to break on the way (arrival 0.0)"),
             "castable": true, "charge_need": 88.8, "charge_s": 17.3, "cooldown_s": 0.0,
-            "distance": 4.4e17, "fuel_kg": null, "fuel_held_kg": null, "fuel_short": false, "heat_k": 90.5,
+            "distance": self.laid.distance_m.unwrap_or(4.4e17), "fuel_kg": null, "fuel_held_kg": null, "fuel_short": false, "heat_k": 90.5,
             "heat_limit_k": 800.0, "landing_spread": self.laid.scatter_m, "limit": "charge",
             "no_generator": false, "over_capacity": false, "overcharge": 0.0, "temperature_k": 74.5,
             "reaches": {"charge": 1.3e18, "cistern": 2.6e18, "fathom": 1.2e19}, "transit_s": 15.9,

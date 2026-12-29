@@ -5710,8 +5710,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 json!({"goal_id": goal_id, "error": error}),
             );
         }
+        let repeated_laid_miss =
+            attempts >= 2 && error.contains("missed: the ship came down elsewhere");
         let is_fatal = is_short_of_fuel
             || is_blocked_bingo
+            || repeated_laid_miss
             || tells_of(&[
                 "invalid_params",
                 "-32602",
@@ -5719,6 +5722,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "cast destination unreachable",
                 "cast split refused",
                 "cast quote refused",
+                "stayed in system ",
+                "would stay inside the current ",
+                "requires 3 spare Cast Torches",
+                "below min_chance ",
                 "yielded 0 wanted stock after ",
                 // (the ship's shield is up)
                 "held_still",

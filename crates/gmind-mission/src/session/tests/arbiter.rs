@@ -2701,3 +2701,137 @@ async fn shield_down_respects_mission_max_death_chance_and_reports_stationary_ho
     );
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn laid_cast_in_caustic_and_same_system_miss_stop_without_burning_torches() {
+    // 1. Daemon running a laid_cast mission from a Caustic where the game quotes an in-cell
+    //    distance (1.2e13 m inside a 50,000 LS Caustic) must fail fatally on attempt 1 with
+    //    0 Torches spent and never retry.
+    let dir1 = temp_dir("laid_cast_caustic_fatal");
+    let stack1 = dir1.join("stack.toml");
+    let mission1 = dir1.join("jump_out.json");
+    std::fs::write(
+        &mission1,
+        json!({
+            "format": 1,
+            "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["laid_cast"]},
+            "steps": [{"do": "laid_cast", "system": "SYS-B", "size_ls": 32000, "one_way": true, "min_chance": 0.70}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &stack1,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "caustic-in-cell".into(),
+                priority: 1,
+                path: mission1.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let mut game1 = LeapGame::new([1.2e12, 5.0e11, 0.0], [100_000.0, 0.0, 0.0], 0.0);
+    game1.laid.torches = 12;
+    game1.laid.by_gates = false;
+    game1.laid.scatter_m = 600_000.0;
+    game1.laid.distance_m = Some(1.2e13);
+    game1.laid.sizes = ["50,000 LS", "32,000 LS"];
+    let mut cfg1 = DaemonConfig::with_defaults(stack1).unwrap();
+    cfg1.status_file = dir1.join("status.json");
+    cfg1.control_file = dir1.join("control.json");
+    cfg1.atlas_path = Some(dir1.join("atlas.json"));
+    cfg1.tick_interval = Duration::from_secs(1);
+    cfg1.max_ticks = 6;
+    let opts1 = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() };
+    run_arbiter_daemon_session(
+        &mut game1,
+        &cfg1,
+        &opts1,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(game1.laid.laid.len(), 0, "in-cell quote must not lay any Torches");
+    assert_eq!(game1.laid.torches, 12, "all 12 Torches must stay aboard");
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // 2. If Throw 1 misses into BEYOND and Throw 2 from BEYOND also lands in BEYOND (same system),
+    //    the daemon must treat "stayed in system" as fatal and stop immediately rather than
+    //    looping through MAX_GOAL_CONSECUTIVE_FAILURES (5) and burning all remaining Torches.
+    let dir2 = temp_dir("laid_cast_same_sys_fatal");
+    let stack2 = dir2.join("stack.toml");
+    let mission2 = dir2.join("miss_loop.json");
+    std::fs::write(
+        &mission2,
+        json!({
+            "format": 1,
+            "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["laid_cast"]},
+            "steps": [{"do": "laid_cast", "system": "SYS-B", "size_ls": 50000, "one_way": true, "min_chance": 0.65}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &stack2,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "miss-loop".into(),
+                priority: 1,
+                path: mission2.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let mut game2 = LeapGame::new([2.0e12, 0.0, 0.0], [100_000.0, 0.0, 0.0], 0.0);
+    game2.laid.torches = 15;
+    game2.laid.by_gates = false;
+    game2.laid.misses = 5;
+    game2.laid.scatter_m = 50_000.0 * crate::daemon::LIGHT_SECOND_M * 0.212;
+    game2.laid.out_there = |command, args| match command {
+        "get_ship_state" => Some(json!(crate::exec::leap_game::BEYOND)),
+        "get_map_info" if args["system"] == "SYS-B" => Some(json!({
+            "system_id": crate::exec::leap_game::SYS_B,
+            "title": "SYS-B",
+            "header": [{"text": "50,000 LS"}],
+            "celestials": [{"kind": "stellar_object"}]
+        })),
+        _ => Some(json!({"systems": []})),
+    };
+    let mut cfg2 = DaemonConfig::with_defaults(stack2).unwrap();
+    cfg2.status_file = dir2.join("status.json");
+    cfg2.control_file = dir2.join("control.json");
+    cfg2.atlas_path = Some(dir2.join("atlas.json"));
+    cfg2.tick_interval = Duration::from_secs(1);
+    cfg2.max_ticks = 8;
+    let opts2 = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() };
+    run_arbiter_daemon_session(
+        &mut game2,
+        &cfg2,
+        &opts2,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        game2.laid.laid.len() <= 2,
+        "must stop after same-system miss instead of looping (laid {} times)",
+        game2.laid.laid.len()
+    );
+    assert!(
+        game2.laid.torches >= 9,
+        "must keep remaining Torches instead of burning them in a loop ({} left)",
+        game2.laid.torches
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}
