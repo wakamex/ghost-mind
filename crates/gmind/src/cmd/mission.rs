@@ -118,11 +118,58 @@ pub(crate) fn findings(report: &LintReport) -> impl Iterator<Item = String> {
     report.diagnostics.iter().map(move |diag| format!("{} {diag}", name(diag.severity)))
 }
 
-pub(crate) fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json: bool) -> Result<()> {
+pub(crate) fn cmd_lint(path: &Path, strict: bool, as_json: bool) -> Result<()> {
     let resolved = resolve_cli_mission(path)?;
     let path = resolved.as_path();
-    let params = parse_cli_params(params_raw)?;
-    let report = match parse_mission_doc_file(path, &params) {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+    {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("reading script {}", path.display()))?;
+        let syntax = gmind_mission::check_script_syntax(&source, &path.display().to_string());
+        match syntax {
+            Ok(()) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "file": path.display().to_string(),
+                            "ok": true,
+                            "kind": "python_script",
+                            "errors": 0,
+                            "warnings": 0,
+                            "diagnostics": [],
+                        }))?
+                    );
+                } else {
+                    println!("{}: python script syntax ok, 0 error(s), 0 warning(s)", path.display());
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "file": path.display().to_string(),
+                            "ok": false,
+                            "kind": "python_script",
+                            "diagnostics": [{
+                                "severity": "error",
+                                "code": "syntax_error",
+                                "message": format!("{err:#}"),
+                            }],
+                        }))?
+                    );
+                    std::process::exit(1);
+                }
+                return Err(err);
+            }
+        }
+    }
+    let report = match parse_mission_doc_file(path) {
         Ok(mission) => lint_mission(&mission, LintOptions { strict }),
         Err(err) => {
             if as_json {
@@ -173,17 +220,9 @@ pub(crate) fn cmd_lint(path: &Path, params_raw: &[String], strict: bool, as_json
     Ok(())
 }
 
-pub(crate) fn cmd_fmt(path: &Path) -> Result<()> {
+pub(crate) fn cmd_hash(path: &Path) -> Result<()> {
     let path = resolve_cli_mission(path)?;
-    let mission = parse_mission_doc_file(&path, &BTreeMap::new())?;
-    print!("{}", format_mission_text(&mission)?);
-    Ok(())
-}
-
-pub(crate) fn cmd_hash(path: &Path, params_raw: &[String]) -> Result<()> {
-    let path = resolve_cli_mission(path)?;
-    let params = parse_cli_params(params_raw)?;
-    let mission = parse_mission_doc_file(&path, &params)?;
+    let mission = parse_mission_doc_file(&path)?;
     println!("{}  {}", mission_sha256(&mission)?, path.display());
     Ok(())
 }
@@ -248,7 +287,7 @@ pub(crate) fn cmd_sign(
     let mission_path = mission_path.as_path();
     let raw = std::fs::read_to_string(mission_path)
         .with_context(|| format!("reading mission file {}", mission_path.display()))?;
-    let mission = parse_mission_doc_file(mission_path, &BTreeMap::new())?;
+    let mission = parse_mission_doc_file(mission_path)?;
     let lint = lint_mission(&mission, LintOptions { strict: true });
     lint.refuse_errors().context("refusing to sign a mission that fails the strict lint")?;
     let kp = OfficerKeypair::load_from_file(key_path)?;
@@ -357,8 +396,8 @@ pub(crate) async fn cmd_plan(
 
     let ids: Vec<_> = plan.missions.iter().map(|mission| &mission.id[..]).collect();
     println!("PLAN OK: {} (plan sha256 {})", ids.join(", "), &plan.plan_sha256[..12]);
-    println!("  Needed scopes: {}", plan.allow.scopes.join(", "));
-    println!("  Needed actions: {}", plan.allow.actions.join(", "));
+    println!("  Needed scopes: {}", plan.scopes.join(", "));
+    println!("  Needed actions: {}", plan.actions.join(", "));
     for conflict in &plan.conflicts {
         println!("  {}", conflict.resolution);
     }
@@ -379,7 +418,7 @@ pub(crate) async fn cmd_plan(
 }
 
 /// The plan that `gmind plan --out` has saved to `file`. None when it holds something else.
-fn saved_plan(file: &Path) -> Result<Option<ExecutionPlan>> {
+pub(crate) fn saved_plan(file: &Path) -> Result<Option<ExecutionPlan>> {
     // Text from a pipe can be had only once, and is for whoever reads the mission.
     if !file.is_file() {
         return Ok(None);
@@ -391,14 +430,12 @@ fn saved_plan(file: &Path) -> Result<Option<ExecutionPlan>> {
 pub(crate) fn cmd_diff(
     old_path: &Path,
     new_path: &Path,
-    params_raw: &[String],
     as_json: bool,
 ) -> Result<()> {
     let old_path = resolve_cli_mission(old_path)?;
     let new_path = resolve_cli_mission(new_path)?;
-    let params = parse_cli_params(params_raw)?;
-    let old_m = parse_mission_doc_file(&old_path, &params)?;
-    let new_m = parse_mission_doc_file(&new_path, &params)?;
+    let old_m = parse_mission_doc_file(&old_path)?;
+    let new_m = parse_mission_doc_file(&new_path)?;
     let diff = diff_missions(&old_m, &new_m)?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&diff)?);
@@ -615,6 +652,183 @@ pub(crate) fn parse_peer_kind(raw: &str) -> Result<PeerKind> {
     }
 }
 
+pub(crate) fn parse_script_args(raw: &[String]) -> Result<Value> {
+    if raw.is_empty() {
+        return Ok(json!({}));
+    }
+    if raw.len() == 1 {
+        let one = raw[0].trim();
+        if let Some(path) = one.strip_prefix('@') {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading script args file {path}"))?;
+            let val: Value = serde_json::from_str(&text)
+                .with_context(|| format!("parsing script args JSON from {path}"))?;
+            ensure!(val.is_object(), "script args file {path} must contain a JSON object");
+            return Ok(val);
+        }
+        if one.starts_with('{') {
+            let val: Value = serde_json::from_str(one).context("parsing script JSON args")?;
+            ensure!(val.is_object(), "script JSON args must be an object");
+            return Ok(val);
+        }
+    }
+    let mut map = serde_json::Map::new();
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("invalid script argument `{item}` (expected KEY=VALUE, a JSON object, or @file.json)");
+        };
+        let key = k.trim();
+        ensure!(!key.is_empty(), "empty key in script argument `{item}`");
+        let parsed = serde_json::from_str::<Value>(v.trim())
+            .unwrap_or_else(|_| Value::String(v.to_owned()));
+        map.insert(key.to_owned(), parsed);
+    }
+    Ok(Value::Object(map))
+}
+
+pub(crate) fn parse_allow_rights(raw: &[String]) -> Result<Vec<gmind_mission::Right>> {
+    use gmind_mission::Right;
+    let mut rights: Vec<Right> = Right::ALL
+        .iter()
+        .copied()
+        .filter(|r| *r != Right::AttackPlayer)
+        .collect();
+    for token in raw {
+        let norm = token.trim().to_ascii_lowercase().replace('_', "-");
+        let right = Right::ALL
+            .iter()
+            .copied()
+            .find(|r| r.as_str() == norm)
+            .with_context(|| {
+                let valid = Right::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ");
+                format!("unknown --allow right `{token}`; valid rights: {valid}")
+            })?;
+        if !rights.contains(&right) {
+            rights.push(right);
+        }
+    }
+    Ok(rights)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cmd_run_script(
+    script: &Path,
+    raw_args: &[String],
+    ship: Option<&str>,
+    next: bool,
+    replace: bool,
+    allow: &[String],
+    status: Option<PathBuf>,
+    comms_config: Option<PathBuf>,
+    roster: Option<PathBuf>,
+    max_memory_mb: Option<usize>,
+    max_turn_ms: Option<u64>,
+    as_json: bool,
+) -> Result<()> {
+    use gmind_mission::{
+        ClaimMode, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TURN_DURATION, LocalDaemonTransport,
+        ScriptIpcPaths, ScriptRunConfig, load_script_or_json, run_script,
+    };
+
+    let resolved = resolve_cli_mission(script)?;
+    let (source, wrapped_args) = load_script_or_json(&resolved)?;
+    let cli_args = parse_script_args(raw_args)?;
+    let args = if wrapped_args.as_object().is_some_and(|m| !m.is_empty()) {
+        ensure!(
+            raw_args.is_empty(),
+            "JSON step lists do not accept extra script arguments; use a Python script for args"
+        );
+        wrapped_args
+    } else {
+        cli_args
+    };
+    let allow_rights = parse_allow_rights(allow)?;
+    let mode = if replace {
+        ClaimMode::Replace
+    } else if next {
+        ClaimMode::Next
+    } else {
+        ClaimMode::Normal
+    };
+
+    let config = ScriptRunConfig {
+        filename: script.display().to_string(),
+        args,
+        max_memory_bytes: Some(
+            max_memory_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+                .unwrap_or(DEFAULT_MAX_MEMORY_BYTES),
+        ),
+        max_turn_duration: max_turn_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_MAX_TURN_DURATION),
+        ..Default::default()
+    };
+
+    // Arm monty-alloc hard ceiling only inside this separate `gmind run` process.
+    let _ = monty_alloc::set_hard_limit(monty_types::memory_limit_with_headroom(
+        config.max_memory_bytes,
+        false,
+    ));
+
+    let report = if let Some(ship_name) = ship {
+        #[cfg(feature = "comms")]
+        {
+            let cfg_path = match comms_config {
+                Some(p) => p,
+                None => gmind_comms::default_comms_config_path()?,
+            };
+            let roster_path = match roster {
+                Some(p) => p,
+                None => default_roster_path()?,
+            };
+            let mut transport = gmind_comms::CommsScriptTransport::new(
+                cfg_path,
+                roster_path,
+                ship_name,
+                config.script_id.clone(),
+                mode,
+                allow_rights,
+            );
+            run_script(&source, &config, &mut transport).await?
+        }
+        #[cfg(not(feature = "comms"))]
+        {
+            let _ = (ship_name, comms_config, roster);
+            bail!("--ship requires gmind built with the `comms` feature");
+        }
+    } else {
+        let status_file = daemon_status_file(status)?;
+        let ipc = ScriptIpcPaths::from_status_file(&status_file);
+        let mut transport =
+            LocalDaemonTransport::new(ipc, config.script_id.clone(), mode, allow_rights);
+        run_script(&source, &config, &mut transport).await?
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        if let Some(evicted) = &report.evicted_reason {
+            eprintln!("script {} stopped: {evicted}", report.script_id);
+        } else if let Some(err) = &report.error {
+            eprintln!("script {} error: {err}", report.script_id);
+        } else {
+            println!(
+                "script {} completed ({} order(s))",
+                report.script_id, report.orders_sent
+            );
+        }
+    }
+
+    if let Some(evicted) = report.evicted_reason {
+        bail!("{evicted}");
+    }
+    if let Some(err) = report.error {
+        bail!("{err}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_run(
     program: &str,
     character: Option<&str>,
@@ -634,7 +848,6 @@ pub(crate) async fn cmd_run(
         _ => None,
     };
     let report = if let Some(plan) = plan {
-        ensure!(missions.params.is_empty(), "a plan has its parameters already, so give no --param");
         let flight = async |client: &mut _, options: &RunOptions| apply_plan(client, &plan, options).await;
         fly(connect().await?, options, log_path, flight).await?
     } else {
@@ -685,7 +898,7 @@ pub(crate) fn cmd_stack(action: StackCommand) -> Result<()> {
         }
         StackCommand::Apply(_) => bail!("`gmind stack apply` is now `gmind run`, which flies a saved plan too"),
         StackCommand::Run(_) => bail!("`gmind stack run` is now `gmind run`, which takes a stack.toml too"),
-        StackCommand::Add { file, priority, next, id, params, steps, status, json: as_json, mission } => {
+        StackCommand::Add { file, priority, next, id, steps, status, json: as_json, mission } => {
             if priority == Some(0) {
                 bail!("priority 0 is reserved for safety; use 1 or higher");
             }
@@ -698,10 +911,9 @@ pub(crate) fn cmd_stack(action: StackCommand) -> Result<()> {
                     (path, id.or_else(|| Some(format!("{kind}-{}", now_unix_ms() / 1_000))))
                 }
             };
-            let params = parse_cli_params(&params)?;
             let saved = SavedWork::load(&daemon_status_file(status)?)?;
             // Steps by hand take the place of the last ones, which were in the same file.
-            let new = NewMission { path, id, priority, params, renews_file: !steps.is_empty(), queue_next: next };
+            let new = NewMission { path, id, priority, params: BTreeMap::new(), renews_file: !steps.is_empty(), queue_next: next };
             let (id, gone) = add_to_stack(&file, &saved, new)?;
             let stack = load_stack_file(&file)?;
             if as_json {

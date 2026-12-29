@@ -37,7 +37,7 @@ impl Offer {
     /// declare what its steps may do is none, because nothing would fly it.
     fn of(message: InboxRecord, roster: &TribeRoster) -> Option<Self> {
         let peer = find_active_peer_for_pubkey(roster, &parse_nostr_pubkey(&message.npub).ok()?)?;
-        let mission = parse_mission_doc_str(&message.untrusted_body).ok().filter(|mission| mission.allow.is_some())?;
+        let mission = parse_mission_doc_str(&message.untrusted_body).ok()?;
         // A sender can date a message as they like.
         let written_at = message.created_at.min(message.received_at);
         Some(Self {
@@ -91,7 +91,7 @@ pub fn waiting_offers(config_path: &Path, roster_path: &Path) -> Result<Vec<Offe
 pub fn accept_offer(config_path: &Path, roster_path: &Path, id: &str, missions_dir: &Path) -> Result<PathBuf> {
     answer(config_path, roster_path, id, |offer| {
         lint_mission(&offer.mission, LintOptions { strict: true }).refuse_errors().context("not accepted")?;
-        let kind = if offer.untrusted_text.trim_start().starts_with('{') { "json" } else { "gmind" };
+        let kind = "json";
         let start_of_id: String = offer.id.chars().take(16).collect();
         let name = format!("{}-{start_of_id}.{kind}", sanitize_pack_name(&offer.from)?);
         let path = missions_dir.join("received").join(name);
@@ -139,7 +139,7 @@ mod tests {
 
     const NOW_S: u64 = 1_800_000_000;
     const HOUR_S: u64 = 3_600;
-    const MISSION: &str = "mission \"Gate\"\nformat 1\nallow scopes observe\nallow actions wait\n---\nwait 10\n";
+    const MISSION: &str = r#"{"format": 1, "name": "Gate", "steps": [{"do": "wait", "seconds": 10}]}"#;
 
     fn roster(names: &[&str]) -> TribeRoster {
         let mut roster = TribeRoster::default();
@@ -197,7 +197,7 @@ mod tests {
     fn only_a_whole_and_fresh_mission_from_the_roster_waits() {
         let mut roster = roster(&["alice", "bob"]);
         roster.peers[1].revoked = true;
-        let json = r#"{"allow": {"scopes": ["observe"], "actions": ["wait"]}, "steps": [{"do": "wait", "seconds": 5}]}"#;
+        let json = r#"{"steps": [{"do": "wait", "seconds": 5}]}"#;
         let said = |text: &str| message("m", &roster, 0, text, NOW_S - HOUR_S);
         let at = |created_at, received_at| InboxRecord { created_at, received_at, ..said(MISSION) };
         for (case, message, written_at) in [
@@ -247,10 +247,10 @@ mod tests {
         cfg.save(&config).unwrap();
         let roster = roster(&["al/ice"]);
         gmind_mission::save_roster_to(&roster_path, &roster).unwrap();
-        let commented = format!("# fly this\r\n{MISSION}\n\n");
-        let json = r#" {"allow":{"scopes":["observe"],"actions":["wait"]},"steps":[{"do":"wait","seconds":5}]}"#;
-        let raw = r#"{"allow":{"scopes":["observe","nav"],"actions":["call"]},"steps":[{"do":"call","command":"stop"}]}"#;
-        let texts = [&commented, MISSION, json, raw];
+        let spaced = format!("  {MISSION}\n\n");
+        let json = r#" {"steps":[{"do":"wait","seconds":5}]}"#;
+        let raw = r#"{"steps":[{"do":"call","command":"stop"}]}"#;
+        let texts = [&spaced, MISSION, json, raw];
         for (n, text) in texts.iter().enumerate() {
             let message = message(&format!("{n}23456789abcdefXYZ"), &roster, 0, text, now_unix_secs());
             crate::append_inbox_record(&cfg.inbox_path, &message).unwrap();
@@ -267,8 +267,8 @@ mod tests {
         assert_eq!(first_digits(), "0123", "what cannot be saved is not accepted");
         std::fs::remove_file(&missions).unwrap();
         let path = accept("023456789abcdefXYZ").unwrap();
-        assert_eq!(path, missions.join("received").join("al-ice-023456789abcdefX.gmind"));
-        assert_eq!(std::fs::read(&path).unwrap(), commented.as_bytes());
+        assert_eq!(path, missions.join("received").join("al-ice-023456789abcdefX.json"));
+        assert_eq!(std::fs::read(&path).unwrap(), spaced.as_bytes());
         assert_eq!(first_digits(), "123");
 
         decline_offer(&config, &roster_path, "123456789abcdefXYZ").unwrap();

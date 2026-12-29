@@ -1,6 +1,5 @@
 {
   "format": 1,
-  "allow": { "scopes": ["observe", "nav", "ship"], "actions": ["shade", "wait"] },
   "steps": [
     {
       "do": "shade",

@@ -20,8 +20,8 @@ use crate::arbiter::{
     GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
     active_step_beside_parked, active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
     current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
-    goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_mission_completed,
-    mark_one_shot_goal_completed,
+    goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_goal_in_flight,
+    mark_mission_completed, mark_one_shot_goal_completed, clear_goal_in_flight,
     mission_to_active_goal, parse_industry_slots, partner, pilot_target_for, progress_of, retire, should_use_leap, spars_with,
     stands_raiders, want_ship,
 };
@@ -748,6 +748,8 @@ struct Session<'a, G: GhostClient> {
     /// Why the daemon is to raise a fitted Displacement Shield back up after a mission failed
     /// (having lowered the shield or been refused for a threat), even without `shield_at_rest`.
     raise_shield: Option<String>,
+    /// Cross-platform atomic-file IPC spool for separate `gmind run` script processes.
+    script_ipc: Option<crate::script_ipc::ScriptIpcPaths>,
 
     atlas: Atlas,
     polls: StaggeredPollCache,
@@ -1440,6 +1442,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             step_waits: false,
             seek_shade: None,
             raise_shield: None,
+            script_ipc: daemon.map(|d| crate::script_ipc::ScriptIpcPaths::from_status_file(&d.status_file)),
             atlas: atlas.unwrap_or_default(),
             polls: StaggeredPollCache::new(),
             contacts: ContactTracker::default(),
@@ -1548,65 +1551,73 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     async fn go_on(&mut self) -> Result<DaemonReport> {
         loop {
-            let answered = self.under_way.borrow_mut().take_if(|out| out.is_answered());
-            if let Some(mut out) = answered {
-                let answer = out.answer().await;
-                self.book(&out.order, &out.world, answer).await;
-            }
-            let tick_ends = Instant::now() + self.tick_interval;
-            if let Some(report) = self.stop_if_asked().await {
+            if let Some(report) = self.step_once().await? {
                 return Ok(report);
             }
-            self.ticks += 1;
-            self.reload_files();
-            let Some(mut tick) = self.observe().await? else { continue };
-            self.shield(&mut tick).await;
-            self.watch_dodge(&mut tick);
-            self.free_ship_for_escape(&tick).await;
-            if let Some(report) = self.hand_over_if_asked(&tick).await {
-                return Ok(report);
-            }
-            let is_parking = Box::pin(self.park(&mut tick)).await;
-            let slug_print_active = self.watch_slugs(&mut tick);
-            self.watch_fuel(&mut tick, slug_print_active);
-            self.watch_debris(&mut tick);
-            self.watch_drop(&mut tick);
-            self.watch_shell(&mut tick);
-            self.watch_hull(&mut tick);
-            self.watch_gun(&mut tick).await;
-            self.watch_feral_fight(&mut tick, is_parking);
-            self.watch_opportunistic_attack(&mut tick, is_parking);
-            self.hold_if_stuck(&mut tick);
-            let feral_fighting = tick.orders.iter().any(|o| o.goal_id == "P0:feral_fight")
-                || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
-            if self.options.log.is_some() {
-                self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
-                if feral_fighting || self.escape.active {
-                    self.operations.pause(&self.state.goals, Wait::SafetyIntervention);
-                } else if is_parking {
-                    self.operations.pause(&self.state.goals, Wait::ThermalRecovery);
-                }
-            }
-            if !is_parking && !feral_fighting {
-                self.check_requirements(&tick.world).await;
-                self.ask_goals(&mut tick);
-            }
-            self.hold_place(&mut tick).await;
-            self.watch_immobile(&tick).await;
-            self.watch_shield(&mut tick);
-            self.hold_refused(&mut tick);
-            self.log_mode(&tick.world);
-            self.update_at_rest(&tick);
-            self.watch_auto_update(&tick).await;
-            let (speed_mps, stood_raiders, docked) =
-                (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
-            self.act(tick).await?;
-            // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
-            if !is_parking && !stood_raiders && self.is_mission_over(speed_mps, docked) {
-                return Ok(self.end("done", None));
-            }
-            self.wait_until(self.next_look(tick_ends)).await;
         }
+    }
+
+    async fn step_once(&mut self) -> Result<Option<DaemonReport>> {
+        let answered = self.under_way.borrow_mut().take_if(|out| out.is_answered());
+        if let Some(mut out) = answered {
+            let answer = out.answer().await;
+            self.book(&out.order, &out.world, answer).await;
+        }
+        let tick_ends = Instant::now() + self.tick_interval;
+        if let Some(report) = self.stop_if_asked().await {
+            return Ok(Some(report));
+        }
+        self.ticks += 1;
+        self.reload_files();
+        let Some(mut tick) = self.observe().await? else { return Ok(None) };
+        self.service_script_ipc(&tick.world).await;
+        self.shield(&mut tick).await;
+        self.watch_dodge(&mut tick);
+        self.free_ship_for_escape(&tick).await;
+        if let Some(report) = self.hand_over_if_asked(&tick).await {
+            return Ok(Some(report));
+        }
+        let is_parking = Box::pin(self.park(&mut tick)).await;
+        let slug_print_active = self.watch_slugs(&mut tick);
+        self.watch_fuel(&mut tick, slug_print_active);
+        self.watch_debris(&mut tick);
+        self.watch_drop(&mut tick);
+        self.watch_shell(&mut tick);
+        self.watch_hull(&mut tick);
+        self.watch_gun(&mut tick).await;
+        self.watch_feral_fight(&mut tick, is_parking);
+        self.watch_opportunistic_attack(&mut tick, is_parking);
+        self.hold_if_stuck(&mut tick);
+        let feral_fighting = tick.orders.iter().any(|o| o.goal_id == "P0:feral_fight")
+            || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
+        if self.options.log.is_some() {
+            self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
+            if feral_fighting || self.escape.active {
+                self.operations.pause(&self.state.goals, Wait::SafetyIntervention);
+            } else if is_parking {
+                self.operations.pause(&self.state.goals, Wait::ThermalRecovery);
+            }
+        }
+        if !is_parking && !feral_fighting {
+            self.check_requirements(&tick.world).await;
+            self.ask_goals(&mut tick);
+        }
+        self.hold_place(&mut tick).await;
+        self.watch_immobile(&tick).await;
+        self.watch_shield(&mut tick);
+        self.hold_refused(&mut tick);
+        self.log_mode(&tick.world);
+        self.update_at_rest(&tick);
+        self.watch_auto_update(&tick).await;
+        let (speed_mps, stood_raiders, docked) =
+            (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
+        self.act(tick).await?;
+        // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
+        if !is_parking && !stood_raiders && self.is_mission_over(speed_mps, docked) {
+            return Ok(Some(self.end("done", None)));
+        }
+        self.wait_until(self.next_look(tick_ends)).await;
+        Ok(None)
     }
 
     /// Whether a flight without the daemon has nothing more to do. A ship that has fled comes to rest first, since what
@@ -1845,6 +1856,584 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    /// Services pending script IPC requests (`fly`, `poll`, `heartbeat`, `release`, `see`) from
+    /// separate `gmind run` processes (and `gmind-comms` `Cockpit` remote co-pilot orders).
+    async fn service_script_ipc(&mut self, world: &ArbiterWorld) {
+        let Some(ipc) = self.script_ipc.clone() else {
+            return;
+        };
+        let envelopes = ipc.drain_requests();
+        if envelopes.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        for env in envelopes {
+            let (resp, changed) = self.handle_script_request(env.request, world).await;
+            dirty |= changed;
+            let _ = ipc.write_response(&env.req_id, &resp);
+        }
+        self.cancel_removed_under_way();
+        if dirty {
+            self.save();
+        }
+    }
+
+    /// Drops an in-flight `under_way` task if its goal was removed from `self.state.goals`
+    /// (for example by `--replace`, owner stack takeover, or share revocation).
+    fn cancel_removed_under_way(&mut self) {
+        let drop_it = self.under_way.borrow().as_ref().is_some_and(|out| {
+            out.order.options.is_script_order
+                && !self.state.goals.iter().any(|g| g.id == out.order.win.goal_id)
+        });
+        if drop_it {
+            let _ = self.under_way.borrow_mut().take();
+        }
+    }
+
+    async fn handle_script_request(
+        &mut self,
+        request: crate::script_ipc::ScriptRequest,
+        world: &ArbiterWorld,
+    ) -> (crate::script_ipc::ScriptResponse, bool) {
+        use crate::script_ipc::{
+            CLAIM_LAPSE_MS, ClaimMode, OrderOutcome, ScriptClaim, ScriptRequest, ScriptResponse,
+            record_outcome, remember_evicted,
+        };
+        let current_ms = now_ms();
+        match request {
+            ScriptRequest::See { what } => {
+                let resp = self.answer_script_see(&what, world).await;
+                (resp, false)
+            }
+            ScriptRequest::EvictPrefix { prefix, reason, text } => {
+                let mut changed = false;
+                if self
+                    .state
+                    .script_claim
+                    .as_ref()
+                    .is_some_and(|c| c.script_id.starts_with(&prefix))
+                {
+                    let _ = self.state.evict_script_claim(&reason, &text);
+                    changed = true;
+                }
+                let mut evicted_goals = Vec::new();
+                self.state.goals.retain(|g| {
+                    let matches_prefix = g
+                        .script_id
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with(&prefix))
+                        || g.order_id
+                            .as_deref()
+                            .is_some_and(|o| o.starts_with(&prefix));
+                    if matches_prefix {
+                        evicted_goals.push(g.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for g in evicted_goals {
+                    changed = true;
+                    if let Some(sid) = g.script_id.clone() {
+                        remember_evicted(&mut self.state.evicted_scripts, sid);
+                    }
+                    if let Some(oid) = g.order_id.as_deref() {
+                        let outcome = OrderOutcome::refused(oid, &reason, text.clone(), g.steps_done() as i64);
+                        record_outcome(&mut self.state.order_outcomes, outcome);
+                    }
+                }
+                (ScriptResponse::Released, changed)
+            }
+            ScriptRequest::Heartbeat { script_id, claim_seq } => {
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return (
+                        ScriptResponse::Evicted {
+                            reason: "script claim was taken over".to_owned(),
+                        },
+                        false,
+                    );
+                }
+                if let Some(claim) = &mut self.state.script_claim {
+                    if claim.script_id == script_id {
+                        claim.last_seen_ms = current_ms;
+                        let seq = claim.claim_seq;
+                        return (ScriptResponse::HeartbeatOk { claim_seq: Some(seq) }, true);
+                    }
+                    if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS) {
+                        if claim_seq.is_some() {
+                            remember_evicted(&mut self.state.evicted_scripts, script_id);
+                            return (
+                                ScriptResponse::Evicted {
+                                    reason: "another script holds the ship".to_owned(),
+                                },
+                                true,
+                            );
+                        }
+                        return (ScriptResponse::HeartbeatOk { claim_seq: None }, false);
+                    }
+                }
+                if let Some(prev_seq) = claim_seq {
+                    if prev_seq == self.state.claim_epoch {
+                        self.state.script_claim = Some(ScriptClaim {
+                            script_id,
+                            claim_seq: prev_seq,
+                            last_seen_ms: current_ms,
+                            has_active_order: false,
+                        });
+                        return (ScriptResponse::HeartbeatOk { claim_seq: Some(prev_seq) }, true);
+                    }
+                    remember_evicted(&mut self.state.evicted_scripts, script_id);
+                    return (
+                        ScriptResponse::Evicted {
+                            reason: "another holder flew the ship while claim was lapsed".to_owned(),
+                        },
+                        true,
+                    );
+                }
+                (ScriptResponse::HeartbeatOk { claim_seq: None }, false)
+            }
+            ScriptRequest::Release { script_id, claim_seq } => {
+                let mut changed = false;
+                if let Some(claim) = &self.state.script_claim
+                    && claim.script_id == script_id
+                    && claim_seq.is_none_or(|seq| seq == claim.claim_seq)
+                {
+                    self.state.script_claim = None;
+                    changed = true;
+                }
+                (ScriptResponse::Released, changed)
+            }
+            ScriptRequest::Poll { script_id, claim_seq, order_id } => {
+                if let Some(outcome) = self.state.order_outcomes.get(&order_id).cloned() {
+                    let seq = self
+                        .state
+                        .script_claim
+                        .as_ref()
+                        .filter(|c| c.script_id == script_id)
+                        .map(|c| c.claim_seq)
+                        .or(claim_seq);
+                    return (ScriptResponse::Outcome { outcome, claim_seq: seq }, false);
+                }
+                if let Some(goal) = self
+                    .state
+                    .goals
+                    .iter()
+                    .find(|g| g.order_id.as_deref() == Some(order_id.as_str()))
+                {
+                    let step = goal.steps_done();
+                    let mut changed = false;
+                    let mut seq = claim_seq;
+                    if let Some(claim) = &mut self.state.script_claim
+                        && claim.script_id == script_id
+                    {
+                        claim.last_seen_ms = current_ms;
+                        seq = Some(claim.claim_seq);
+                        changed = true;
+                    }
+                    return (ScriptResponse::Pending { order_id, step, claim_seq: seq }, changed);
+                }
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return (
+                        ScriptResponse::Evicted {
+                            reason: "script claim was evicted".to_owned(),
+                        },
+                        false,
+                    );
+                }
+                (
+                    ScriptResponse::Outcome {
+                        outcome: OrderOutcome::failed(
+                            order_id,
+                            "order is no longer active and has no stored outcome",
+                            -1,
+                        ),
+                        claim_seq: None,
+                    },
+                    false,
+                )
+            }
+            ScriptRequest::Fly {
+                script_id,
+                claim_seq,
+                order_id,
+                steps,
+                requires,
+                when_attacked,
+                max_death_chance,
+                avoid_zones,
+                allow_rights,
+                mode,
+            } => {
+                if let Some(outcome) = self.state.order_outcomes.get(&order_id).cloned() {
+                    let seq = self
+                        .state
+                        .script_claim
+                        .as_ref()
+                        .filter(|c| c.script_id == script_id)
+                        .map(|c| c.claim_seq)
+                        .or(claim_seq);
+                    return (ScriptResponse::Outcome { outcome, claim_seq: seq }, false);
+                }
+                if self
+                    .state
+                    .goals
+                    .iter()
+                    .any(|g| g.order_id.as_deref() == Some(order_id.as_str()))
+                {
+                    let seq = self
+                        .state
+                        .script_claim
+                        .as_ref()
+                        .filter(|c| c.script_id == script_id)
+                        .map(|c| c.claim_seq)
+                        .or(claim_seq);
+                    return (
+                        ScriptResponse::Accepted {
+                            order_id,
+                            claim_seq: seq,
+                            advisory: None,
+                        },
+                        false,
+                    );
+                }
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return (
+                        ScriptResponse::Evicted {
+                            reason: "script claim was evicted".to_owned(),
+                        },
+                        false,
+                    );
+                }
+
+                let lint = crate::lint::lint_steps(steps.clone(), crate::lint::LintOptions::default());
+                if let Err(err) = lint.refuse_errors() {
+                    let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
+                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+                }
+                let mut needed_rights = crate::step::Right::needed_by(&steps);
+                let widens_fight = when_attacked.is_some_and(|w| w != crate::duel::WhenAttacked::Leave)
+                    || max_death_chance.is_some_and(|v| v > crate::group_fire::MAX_DEATH_CHANCE);
+                if widens_fight && !needed_rights.contains(&crate::step::Right::AttackPlayer) {
+                    needed_rights.push(crate::step::Right::AttackPlayer);
+                }
+                if needed_rights.contains(&crate::step::Right::AttackPlayer)
+                    && !allow_rights.contains(&crate::step::Right::AttackPlayer)
+                {
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "missing_right",
+                        "attacking a player requires --allow attack-player (or an owner grant)",
+                        0,
+                    );
+                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+                }
+                let sys_id = world.snap.solar_system_id;
+                for (idx, ms) in steps.iter().enumerate() {
+                    let points: Vec<Vec3> = match &ms.step {
+                        Step::Travel { point: Some(p), .. }
+                        | Step::Route { point: Some(p), .. }
+                        | Step::Cast { point: Some(p), .. } => vec![*p],
+                        Step::WreckRound { lookouts: Some(l), .. } => {
+                            l.iter().map(|lo| lo.point).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    for pt in points {
+                        if let Err(err) = self.options.check_destination(sys_id, pt) {
+                            let outcome = OrderOutcome::refused(
+                                &order_id,
+                                "avoid_zone",
+                                format!("{err:#}"),
+                                idx as i64,
+                            );
+                            record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                            return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+                        }
+                    }
+                }
+                if !requires.is_empty()
+                    && let Err(err) = check_requirements(self.client, &requires).await
+                {
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "missing_requirement",
+                        format!("{err:#}"),
+                        0,
+                    );
+                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+                }
+
+                let advisory = self.fuel_headroom(&world.snap).and_then(|headroom| {
+                    (headroom.ready_fuel_kg < headroom.bingo_floor_kg).then(|| {
+                        format!(
+                            "fuel advisory: {:.0} kg ready is below the {:.0} kg return-home reserve",
+                            headroom.ready_fuel_kg, headroom.bingo_floor_kg
+                        )
+                    })
+                });
+
+                let is_repeating_wreck_round = steps.len() == 1
+                    && matches!(steps[0].step, Step::WreckRound { repeat: Some(true), .. });
+                let background = steps.iter().all(|ms| ms.step.is_background())
+                    && when_attacked.is_none()
+                    && max_death_chance.is_none();
+
+                let mut granted_seq = claim_seq;
+                if !background && !is_repeating_wreck_round {
+                    let existing_holder: Option<(String, bool)> = self
+                        .state
+                        .script_claim
+                        .as_ref()
+                        .filter(|c| !c.is_lapsed(current_ms, CLAIM_LAPSE_MS))
+                        .map(|c| (c.script_id.clone(), true))
+                        .or_else(|| {
+                            self.state
+                                .goals
+                                .iter()
+                                .find(|g| {
+                                    !g.background
+                                        && g.script_id.as_deref() != Some(script_id.as_str())
+                                        && g.rests_until(Some(sys_id)).is_none()
+                                })
+                                .map(|g| (g.id.clone(), false))
+                        });
+
+                    if let Some((holder, is_script)) = existing_holder {
+                        if is_script && holder == script_id {
+                            if let Some(claim) = &mut self.state.script_claim {
+                                claim.last_seen_ms = current_ms;
+                                claim.has_active_order = true;
+                                granted_seq = Some(claim.claim_seq);
+                            }
+                        } else {
+                            match mode {
+                                ClaimMode::Normal => {
+                                    let outcome = OrderOutcome::refused(
+                                        &order_id,
+                                        "ship_claimed",
+                                        format!("another script or flight ({holder}) holds the ship"),
+                                        -1,
+                                    );
+                                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                                    return (
+                                        ScriptResponse::Outcome { outcome, claim_seq: None },
+                                        true,
+                                    );
+                                }
+                                ClaimMode::Next => {
+                                    return (ScriptResponse::Queued { holder }, false);
+                                }
+                                ClaimMode::Replace => {
+                                    if is_script {
+                                        self.state.evict_script_claim(
+                                            "claim_lost",
+                                            "replaced by another script (--replace)",
+                                        );
+                                    } else {
+                                        self.state.goals.retain(|g| g.background || g.id != holder);
+                                        self.state.claim_epoch = self.state.claim_epoch.saturating_add(1);
+                                    }
+                                    let seq = self.state.claim_epoch.max(1);
+                                    self.state.claim_epoch = seq;
+                                    self.state.script_claim = Some(ScriptClaim {
+                                        script_id: script_id.clone(),
+                                        claim_seq: seq,
+                                        last_seen_ms: current_ms,
+                                        has_active_order: true,
+                                    });
+                                    granted_seq = Some(seq);
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(prev_seq) = claim_seq
+                            && prev_seq != self.state.claim_epoch
+                        {
+                            remember_evicted(&mut self.state.evicted_scripts, script_id);
+                            return (
+                                ScriptResponse::Evicted {
+                                    reason: "another holder flew the ship while claim was lapsed"
+                                        .to_owned(),
+                                },
+                                true,
+                            );
+                        }
+                        if let Some(lapsed) = self.state.script_claim.take()
+                            && lapsed.script_id != script_id
+                        {
+                            remember_evicted(&mut self.state.evicted_scripts, lapsed.script_id);
+                        }
+                        let seq = if claim_seq == Some(self.state.claim_epoch) && self.state.claim_epoch > 0 {
+                            self.state.claim_epoch
+                        } else {
+                            self.state.claim_epoch = self.state.claim_epoch.saturating_add(1);
+                            self.state.claim_epoch
+                        };
+                        self.state.script_claim = Some(ScriptClaim {
+                            script_id: script_id.clone(),
+                            claim_seq: seq,
+                            last_seen_ms: current_ms,
+                            has_active_order: true,
+                        });
+                        granted_seq = Some(seq);
+                    }
+                }
+
+                let sha = format!("order-{order_id}");
+                let priority = if is_repeating_wreck_round { 5 } else { 2 };
+                let Some(mut goal) = mission_to_active_goal(&order_id, priority, &sha, &steps) else {
+                    let outcome = OrderOutcome::refused(&order_id, "invalid_step", "empty step list", 0);
+                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    return (ScriptResponse::Outcome { outcome, claim_seq: granted_seq }, true);
+                };
+                if let Some(why) = goal_missing_go_home_destination(&goal.goal, &self.options.overlay.fuel) {
+                    let outcome = OrderOutcome::refused(&order_id, "missing_requirement", why, 0);
+                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    if !background {
+                        self.state.refresh_script_claim_after_order(&script_id);
+                    }
+                    return (ScriptResponse::Outcome { outcome, claim_seq: granted_seq }, true);
+                }
+                goal.order_id = Some(order_id.clone());
+                goal.script_id = (!is_repeating_wreck_round).then(|| script_id.clone());
+                goal.background = background;
+                goal.requires = requires;
+                goal.when_attacked = when_attacked;
+                goal.max_death_chance = max_death_chance;
+                goal.avoid_zones = avoid_zones;
+                if self.options.log.is_some() {
+                    goal.execution_id = Some(crate::telemetry::unique_id());
+                }
+                self.state.goals.push(goal);
+                self.state.goals.sort_by_key(|g| g.priority);
+
+                if is_repeating_wreck_round {
+                    let outcome = OrderOutcome::done(
+                        &order_id,
+                        advisory.as_deref().unwrap_or("repeating wreck_round queued on stack"),
+                        0,
+                        None,
+                    );
+                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    return (ScriptResponse::Outcome { outcome, claim_seq: None }, true);
+                }
+
+                (
+                    ScriptResponse::Accepted {
+                        order_id,
+                        claim_seq: granted_seq,
+                        advisory,
+                    },
+                    true,
+                )
+            }
+        }
+    }
+
+    async fn answer_script_see(
+        &mut self,
+        what: &str,
+        world: &ArbiterWorld,
+    ) -> crate::script_ipc::ScriptResponse {
+        use crate::script_ipc::ScriptResponse;
+        let snap = &world.snap;
+        match what {
+            "ship" => {
+                let shield_up = self.polls.cached_abilities().is_some_and(shield::is_up);
+                let at_home = self.options.overlay.fuel.is_at_home_point(
+                    snap.solar_system_id,
+                    snap.position,
+                );
+                ScriptResponse::Seen {
+                    data: json!({
+                        "solar_system_id": snap.solar_system_id,
+                        "position": snap.position,
+                        "speed": snap.speed,
+                        "in_space": snap.in_space,
+                        "docked": world.ws.docked,
+                        "external_k": snap.external_k,
+                        "internal_k": snap.internal_k,
+                        "overheat_at_k": snap.overheat_at_k,
+                        "shaded": snap.is_shaded(self.options.limits.sunlit_k),
+                        "hull_hp": snap.hull_hp,
+                        "hull_damage": snap.hull_damage,
+                        "capacitor": snap.capacitor,
+                        "capacitor_capacity": snap.capacitor_capacity,
+                        "fuel_kg": snap.fuel,
+                        "shield_up": shield_up,
+                        "at_home": at_home,
+                    }),
+                }
+            }
+            "hold" => match self.client.call("list_cargo", json!({})).await {
+                Ok(mut cargo) => {
+                    let containers = cargo["containers"].as_array().cloned().unwrap_or_default();
+                    let free_m3: f64 = containers
+                        .iter()
+                        .filter_map(|c| c["free"].as_f64())
+                        .map(|f| f.max(0.0))
+                        .sum();
+                    let capacity_m3: f64 = containers
+                        .iter()
+                        .filter_map(|c| c["capacity"].as_f64())
+                        .sum();
+                    cargo["free_m3"] = json!((free_m3 * 100.0).round() / 100.0);
+                    cargo["capacity_m3"] = json!((capacity_m3 * 100.0).round() / 100.0);
+                    ScriptResponse::Seen { data: cargo }
+                }
+                Err(err) => ScriptResponse::Error {
+                    reason: "execution_error".to_owned(),
+                    text: format!("see(hold) failed: {err:#}"),
+                },
+            },
+            "surroundings" => {
+                let nearby = self
+                    .client
+                    .call("list_nearby", json!({"distance": 100_000.0}))
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                let signatures = self
+                    .client
+                    .call("list_signatures", json!({}))
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                ScriptResponse::Seen {
+                    data: json!({
+                        "players": snap.all_players,
+                        "friends": snap.friends,
+                        "aggressors": snap.aggressors,
+                        "npcs": snap.npcs,
+                        "nearby": nearby["objects"],
+                        "signatures": signatures["signatures"],
+                    }),
+                }
+            }
+            "machines" => {
+                let modules = self
+                    .client
+                    .call("list_modules", json!({}))
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                ScriptResponse::Seen {
+                    data: json!({
+                        "modules": modules["modules"],
+                        "active_jobs": self.state.active_jobs,
+                    }),
+                }
+            }
+            other => ScriptResponse::Error {
+                reason: "invalid_step".to_owned(),
+                text: format!(
+                    "unknown see() topic `{other}`; valid topics: {}",
+                    crate::script::SEE_TOPICS.join(", ")
+                ),
+            },
+        }
+    }
+
     // ---- The beginning and the end of a session ----
 
     /// Gives the ship the name that the overlay wants for it.
@@ -1858,6 +2447,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn stop_if_asked(&mut self) -> Option<DaemonReport> {
         if let Some(reason) = self.is_asked(stop_requested) {
             self.stop_own_flight().await;
+            if self.state.evict_script_claim("owner_stopped", &reason).is_some() {
+                self.save();
+            }
             self.has_done_as_asked();
             self.options.log_decision("daemon_stopped", json!({"reason": reason}));
             self.status.last_event = Some(format!("stop: {reason}"));
@@ -2680,6 +3272,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
         let changes = self.stack.follow(&mut self.state, &mut self.failures, &mut self.status, None, &self.options);
+        self.cancel_removed_under_way();
         self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
         if let Some(outcome) = &mut self.outcome {
             outcome.reloads.extend(changes);
@@ -5023,6 +5616,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Asks every goal for its orders, takes those that are done off the list, and books what one cannot do.
     fn ask_goals(&mut self, tick: &mut Tick) {
         let system = tick.world.snap.solar_system_id;
+        let script_claimed = self.state.has_live_script_claim();
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
         let (mut done, mut failed) = (Vec::new(), None);
         let mut is_first = true;
@@ -5042,6 +5636,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             {
                 self.operations.block(&goal.id, Wait::MissingResources, json!({"requires":"fuel"}));
                 tick.held.push(format!("{}: {why}", goal.id));
+                is_first = false;
+                continue;
+            }
+            if goal.repeats() && script_claimed {
+                self.operations.block(&goal.id, Wait::SchedulerDelay, json!({"requires":"script_claim_free"}));
+                tick.held.push(format!("{}: waiting while a script holds the ship", goal.id));
                 is_first = false;
                 continue;
             }
@@ -5087,67 +5687,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             is_first &= goal.rests_until(Some(system)).is_some();
         }
         if !done.is_empty() {
-            let hull_frac = if tick.world.snap.hull_hp > 0.0 {
-                ((tick.world.snap.hull_hp - tick.world.snap.hull_damage) / tick.world.snap.hull_hp)
-                    .clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let below_bingo = tick.headroom.as_ref().is_some_and(|h| h.below_bingo);
-            let cargo_items = self.polls.cached_cargo().and_then(|c| c["items"].as_array());
-            let empty_items: &[Value] = &[];
-            let items = cargo_items.map(Vec::as_slice).unwrap_or(empty_items);
-            let salves: u32 = items
-                .iter()
-                .filter(|it| {
-                    it["type_name"]
-                        .as_str()
-                        .or_else(|| it["name"].as_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().contains("salve"))
-                })
-                .map(|it| it["quantity"].as_u64().unwrap_or(0) as u32)
-                .sum();
             for idx in done.into_iter().rev() {
-                if let Some(rep) = self.state.goals[idx].repeat.clone() {
-                    let next_round = self.state.goals[idx].rounds_done + 1;
-                    let repeat_gained = self.state.goals[idx].repeat_gained;
-                    match crate::arbiter::check_repeat_continue(
-                        &rep,
-                        next_round,
-                        repeat_gained,
-                        items,
-                        hull_frac,
-                        below_bingo,
-                        salves,
-                    ) {
-                        Ok(()) => {
-                            let goal = &mut self.state.goals[idx];
-                            goal.rounds_done = next_round;
-                            goal.goal.reset_for_repeat();
-                            self.options.log_decision(
-                                "repeat_round_done",
-                                json!({
-                                    "goal_id": goal.id,
-                                    "rounds_done": next_round,
-                                    "repeat_gained": repeat_gained,
-                                }),
-                            );
-                            continue;
-                        }
-                        Err(reason) => {
-                            let goal_id = self.state.goals[idx].id.clone();
-                            self.options.log_decision(
-                                "repeat_stopped",
-                                json!({
-                                    "goal_id": goal_id,
-                                    "rounds_done": next_round,
-                                    "repeat_gained": repeat_gained,
-                                    "reason": reason,
-                                }),
-                            );
-                        }
-                    }
-                }
                 let told = retire(&mut self.state, idx, &mut self.status, &self.options);
                 self.tell_hooks("stack_complete", &told);
             }
@@ -5413,6 +5953,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         log_order(&self.state.goals, &win, &self.options);
         self.log_first_order(&win);
+        mark_goal_in_flight(&mut self.state.goals, &win);
         // A daemon that is killed before the answer goes on from here.
         self.save();
 
@@ -5420,13 +5961,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.atlas = Some(self.atlas.clone());
         options.wreck_clock = self.state.wreck_clock.clone();
         options.limits.has_repair_unit = self.polls.cached_modules().is_some_and(has_repair_unit);
-        // The stack file does not list the daemon's own orders and its way home, so not being in there must not
-        // interrupt them.
+        // The stack file does not list the daemon's own orders, its way home, or script orders.
+        // Script orders still carry `active_goal_id` so `MachineWork::beside` runs alongside them,
+        // while `is_script_order = true` keeps `stop_asked` from treating them as removed from `stack.toml`.
         options.exempt_from_bingo |= win.goal_id == "bingo-home";
+        let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
+        options.is_script_order = goal.is_some_and(|g| g.order_id.is_some());
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
             options.active_goal_id = Some(win.goal_id.clone());
         }
-        let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.allowed_scopes = goal.map(|goal| goal.allowed_scopes.clone()).unwrap_or_default();
         options.reserved_cargo_fuel_kg = goal.map_or(0.0, |g| upcoming_can_put_fuel_kg(&g.goal));
         if let Some(zones) = goal.map(|goal| &goal.avoid_zones).filter(|z| !z.is_empty()) {
@@ -5584,6 +6127,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             status: &mut self.status,
             outcome: self.outcome.as_mut(),
             flying: &win.goal_id,
+            flying_is_script: options.is_script_order,
             world: &tick.world,
             wants_fuel: tick.wants_fuel,
             daemon: self.daemon.is_some(),
@@ -5602,11 +6146,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
         for done in &flown.done {
             self.tell_hooks("stack_complete", done);
         }
-        flown.step
+        match flown.step {
+            Some(res) => res,
+            None => {
+                let _ = self.client.call("stop", json!({})).await;
+                Err(anyhow::anyhow!("owner_stopped: evicted during step"))
+            }
+        }
     }
 
     async fn book_success(&mut self, win: &CommandProposal, found: &Value, started_ms: u64, world: &ArbiterWorld) {
         let options = &self.options;
+        clear_goal_in_flight(&mut self.state.goals, &win.goal_id);
         self.failures.remove(&win.goal_id);
         if takes_long(win) {
             self.polls.forget_hold();
@@ -5690,15 +6241,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         self.ship.fuel_guard_stalled = Some((cargo_tenths, world.ws.docked, fuel_tenths));
                     }
                 }
-                let gained = found["gained_stock"]
-                    .as_f64()
-                    .or_else(|| found["feral_data"].as_f64())
-                    .unwrap_or(0.0);
-                if gained > 0.0 {
-                    for goal in self.state.goals.iter_mut().filter(|g| g.id == win.goal_id) {
-                        goal.repeat_gained += gained;
-                    }
-                }
                 mark_one_shot_goal_completed(&mut self.state.goals, &win.goal_id);
             }
             _ => {}
@@ -5707,6 +6249,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Books an order that failed.
     fn book_failure(&mut self, win: &CommandProposal, error: &str, started_ms: u64, world: &ArbiterWorld) {
+        clear_goal_in_flight(&mut self.state.goals, &win.goal_id);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
         }
@@ -5819,6 +6362,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "kite_drill with pilot refused",
                 "create_crown refused:",
                 "crown_shell refused:",
+                "outcome_unknown:",
                 crate::exec::craft::CRAFT_SHORTAGES_PREFIX,
                 crate::exec::craft::CRAFT_OUTPUT_TOO_LARGE_PREFIX,
                 "CreationCargoNoContainer",
@@ -5982,7 +6526,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 point: None,
                 refuel: true,
                 shade: true,
-                if_below_kg: None,
             };
             let note = Some("route-aware bingo-fuel return home".into());
             let what = json!({
@@ -6031,7 +6574,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.take_helm(leap.is_some()).await;
         let fight = self.fight_link.as_mut().map(|link| (&*self.options.fight_track, link));
         let helm = self.fight_helm.as_mut().map(|(_, helm, link)| (helm, link));
-        let look = wait_for_tick(tick_ends, leap, fight, helm, &self.signals, self.client, &self.options).await;
+        let look = wait_for_tick(
+            tick_ends,
+            leap,
+            fight,
+            helm,
+            &self.signals,
+            self.client,
+            &self.options,
+        )
+        .await;
         self.ship.leap = look.ongoing;
         if look.refused {
             self.escape.note_leap_refused(now_ms());

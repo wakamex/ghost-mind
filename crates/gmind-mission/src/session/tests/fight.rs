@@ -757,7 +757,6 @@ async fn mission_fight_settings_apply_while_flying_and_revert_on_end_failure_and
         "name": "Hunt With Overrides",
         "when_attacked": "fight",
         "max_death_chance": 1.0,
-        "allow": {"scopes": ["observe"], "actions": ["wait"]},
         "steps": [{"do": "wait", "seconds": 30}]
     })
     .to_string();
@@ -779,7 +778,6 @@ async fn mission_fight_settings_apply_while_flying_and_revert_on_end_failure_and
         "name": "Short Hunt",
         "when_attacked": "fight",
         "max_death_chance": 1.0,
-        "allow": {"scopes": ["observe"], "actions": ["wait"]},
         "steps": [{"do": "wait", "seconds": 1}]
     })
     .to_string();
@@ -802,7 +800,6 @@ async fn mission_fight_settings_apply_while_flying_and_revert_on_end_failure_and
         "name": "Failing Hunt",
         "when_attacked": "fight",
         "max_death_chance": 1.0,
-        "allow": {"scopes": ["observe", "ship"], "actions": ["uninstall"]},
         "steps": [{"do": "uninstall", "type": "Nonexistent Module XYZ"}]
     })
     .to_string();

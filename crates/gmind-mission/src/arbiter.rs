@@ -473,6 +473,13 @@ pub enum GoalKind {
         rest: u32,
         #[serde(default)]
         fit: bool,
+        /// Write-ahead flag persisted before sending `StartCraft` so a crash mid-call can recover
+        /// into `batch_started` (if the printer took the job) or fail `outcome_unknown` (never double-start).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_flight: bool,
+        /// Set in memory by `ArbiterState::load` when `in_flight` was still true on disk after a crash.
+        #[serde(skip)]
+        recovered_in_flight: bool,
     },
     /// Level-triggered wait/collect until all fitted onboard printers are idle.
     FinishOrders {
@@ -490,6 +497,13 @@ pub enum GoalKind {
         /// How far it had come when it was last interrupted (`exec::Progress`), and for a jump the system that it leaves.
         #[serde(default, skip_serializing_if = "Value::is_null")]
         progress: Value,
+        /// Write-ahead flag persisted before dispatching non-idempotent cost steps (`can_put`,
+        /// `laid_cast`, `detach_section`, etc.) so a crash mid-step ends `outcome_unknown`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_flight: bool,
+        /// Set in memory by `ArbiterState::load` when `in_flight` was still true on disk after a crash.
+        #[serde(skip)]
+        recovered_in_flight: bool,
     },
     /// Ordered sequence of level-triggered sub-goals lifted from a mission file.
     Sequence {
@@ -533,6 +547,12 @@ pub struct ActiveGoal {
     pub execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment_id: Option<String>,
+    /// Unique order id when submitted by a `gmind run` script (stored before step 0 so no order flies twice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    /// Owning script id when submitted by a `gmind run` script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<String>,
     pub id: String,
     pub priority: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,70 +581,7 @@ pub struct ActiveGoal {
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
-    /// Optional mission-level repeat policy persisted across daemon restarts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repeat: Option<crate::mission::MissionRepeat>,
-    /// Completed rounds for a repeating mission (persisted across daemon restarts).
-    #[serde(default)]
-    pub rounds_done: usize,
-    /// Cumulative stock gained across rounds (sum of harvest `gained_stock` / wreck `feral_data`),
-    /// persisted across daemon restarts so `until_amount` works even when ore is handed off to a depot.
-    #[serde(default)]
-    pub repeat_gained: f64,
     pub goal: GoalKind,
-}
-
-/// Evaluates whether a repeating mission should start another round or stop cleanly at home.
-/// Returns `Ok(())` to loop from step 0, or `Err(reason)` naming why the loop ended.
-pub fn check_repeat_continue(
-    repeat: &crate::mission::MissionRepeat,
-    rounds_done: usize,
-    repeat_gained: f64,
-    cargo_items: &[serde_json::Value],
-    hull_frac: f64,
-    below_bingo_fuel: bool,
-    salves_aboard: u32,
-) -> Result<(), String> {
-    if let Some(max_rounds) = repeat.max_rounds
-        && rounds_done >= max_rounds
-    {
-        return Err(format!("repeat max_rounds ({max_rounds}) reached"));
-    }
-    if let Some(target) = repeat.until_amount {
-        if repeat_gained >= target {
-            let label = repeat.until_item.as_deref().unwrap_or("stock");
-            return Err(format!(
-                "repeat target reached: {repeat_gained:.0}/{target:.0} {label} gained"
-            ));
-        }
-        if let Some(item) = &repeat.until_item {
-            let have: f64 = cargo_items
-                .iter()
-                .filter(|it| {
-                    it["type_name"]
-                        .as_str()
-                        .or_else(|| it["name"].as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(item))
-                })
-                .map(|it| it["quantity"].as_f64().unwrap_or(0.0))
-                .sum();
-            if have >= target {
-                return Err(format!("repeat target reached: {have:.0}/{target:.0} {item}"));
-            }
-        }
-    }
-    if below_bingo_fuel {
-        return Err("repeat stopped: low fuel (below bingo floor)".to_owned());
-    }
-    if hull_frac < 0.90 {
-        return Err(format!("repeat stopped: hull damaged ({:.0}%)", hull_frac * 100.0));
-    }
-    if let Some(min_salves) = repeat.min_salves
-        && salves_aboard < min_salves
-    {
-        return Err(format!("repeat stopped: low salves ({salves_aboard}/{min_salves})"));
-    }
-    Ok(())
 }
 
 impl ActiveGoal {
@@ -814,6 +771,8 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             completed_batches,
             batch_started,
             fit,
+            in_flight,
+            recovered_in_flight,
             ..
         } => {
             if *completed_batches >= *target_batches {
@@ -822,6 +781,21 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             let Some(slot) = world.find_printer(machine_key) else {
                 return GoalTick::Failed(format!("the ship has no machine \"{machine_key}\""));
             };
+            if *recovered_in_flight {
+                *in_flight = false;
+                *recovered_in_flight = false;
+                if matches!(slot.state, IndustryJobState::Running | IndustryJobState::Ready)
+                    && slot.recipe_id.is_none_or(|r| r == *recipe_id)
+                {
+                    // The game accepted `start_job` before the daemon died: adopt the live job
+                    // rather than starting a second one.
+                    *batch_started = true;
+                } else {
+                    return GoalTick::Failed(format!(
+                        "outcome_unknown: daemon restarted while start_job (recipe {recipe_id}) was in flight on {machine_key} and printer is idle"
+                    ));
+                }
+            }
             // Only what this goal has made is fitted, and not under a step that flies the ship.
             let fit = *fit && *batch_started;
             match slot.state {
@@ -906,9 +880,19 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             completed,
             next,
             progress,
+            in_flight,
+            recovered_in_flight,
         } => {
             if *completed {
                 return GoalTick::Done;
+            }
+            if *recovered_in_flight {
+                *in_flight = false;
+                *recovered_in_flight = false;
+                return GoalTick::Failed(format!(
+                    "outcome_unknown: daemon restarted while non-idempotent step `{}` was in flight",
+                    step.kind()
+                ));
             }
             if matches!(**step, Step::Jump { .. }) {
                 // The ship is through once it is in another system, however the last try has ended.
@@ -2041,6 +2025,20 @@ pub struct ArbiterState {
     /// The ship, by ball id, that a drill broke off from, until the escape or fight is over or it is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks_off_from: Option<String>,
+    /// Active ship hull claim held by a running script process (persisted across restarts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_claim: Option<crate::script_ipc::ScriptClaim>,
+    /// Monotonic counter incremented every time a different holder takes the ship (another script,
+    /// owner stack mission, `--replace`, or `--stop`).
+    #[serde(default)]
+    pub claim_epoch: u64,
+    /// Script IDs evicted by owner takeover, `--replace`, `--stop`, or another holder taking over
+    /// after a lapsed claim.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub evicted_scripts: BTreeSet<String>,
+    /// Persisted terminal outcomes keyed by `order_id` so orders survive restarts and never fly twice.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub order_outcomes: BTreeMap<String, crate::script_ipc::OrderOutcome>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2067,6 +2065,10 @@ impl Default for ArbiterState {
             wreck_clock: None,
             stopped_drawing: None,
             breaks_off_from: None,
+            script_claim: None,
+            claim_epoch: 0,
+            evicted_scripts: BTreeSet::new(),
+            order_outcomes: BTreeMap::new(),
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),
@@ -2091,6 +2093,9 @@ impl ArbiterState {
         }
         let mut loaded: Self = serde_json::from_value(state).with_context(parsing)?;
         loaded.breaks_off_from = loaded.breaks_off_from.filter(|id| !id.is_empty());
+        for goal in &mut loaded.goals {
+            mark_recovered_in_flight(&mut goal.goal);
+        }
         Ok(loaded)
     }
 
@@ -2122,6 +2127,16 @@ impl ArbiterState {
 
     /// Remembers the mission of a goal that completed cleanly, so that the stack file does not bring it back.
     pub(crate) fn remember(&mut self, goal: ActiveGoal) {
+        let step_idx = goal.steps_done() as i64;
+        if let Some(order_id) = goal.order_id.clone() {
+            crate::script_ipc::record_outcome(
+                &mut self.order_outcomes,
+                crate::script_ipc::OrderOutcome::done(order_id, "", step_idx, None),
+            );
+        }
+        if let Some(script_id) = goal.script_id.as_deref() {
+            self.refresh_script_claim_after_order(script_id);
+        }
         if let Some(sha) = goal.mission_sha256 {
             let key = format!("{}:{sha}", goal.id);
             self.failed_missions.remove(&key);
@@ -2133,11 +2148,75 @@ impl ArbiterState {
     /// show that it failed rather than completed, while still preventing automatic re-execution until
     /// it is removed or edited.
     pub(crate) fn remember_failed(&mut self, goal: ActiveGoal, error: &str) {
+        let step_idx = goal.steps_done() as i64;
+        if let Some(order_id) = goal.order_id.clone() {
+            crate::script_ipc::record_outcome(
+                &mut self.order_outcomes,
+                crate::script_ipc::OrderOutcome::failed(order_id, error, step_idx),
+            );
+        }
+        if let Some(script_id) = goal.script_id.as_deref() {
+            self.refresh_script_claim_after_order(script_id);
+        }
         if let Some(sha) = goal.mission_sha256 {
             let key = format!("{}:{sha}", goal.id);
             self.completed_missions.remove(&key);
             self.failed_missions.insert(key, truncate_failure_reason(error));
         }
+    }
+
+    /// Updates `script_claim.has_active_order` and refreshes `last_seen_ms` when an order owned by
+    /// `script_id` finishes, so the 5-minute silence lapse clock starts after the order completes.
+    pub(crate) fn refresh_script_claim_after_order(&mut self, script_id: &str) {
+        let still_active = self
+            .goals
+            .iter()
+            .any(|g| g.script_id.as_deref() == Some(script_id) && !g.background);
+        if let Some(claim) = &mut self.script_claim
+            && claim.script_id == script_id
+        {
+            claim.has_active_order = still_active;
+            claim.last_seen_ms = now_ms();
+        }
+    }
+
+    /// True when a script currently holds a live (non-lapsed) ship claim.
+    pub(crate) fn has_live_script_claim(&self) -> bool {
+        self.script_claim
+            .as_ref()
+            .is_some_and(|c| !c.is_lapsed(now_ms(), crate::script_ipc::CLAIM_LAPSE_MS))
+    }
+
+    /// Evicts any currently held script claim (on owner takeover, `--stop`, or `--replace`),
+    /// removes its active foreground goals, records their outcomes under `reason`, and increments
+    /// `claim_epoch`.
+    pub(crate) fn evict_script_claim(&mut self, reason: &str, text: &str) -> Option<String> {
+        let prev = self.script_claim.take();
+        let evicted_id = prev.as_ref().map(|c| c.script_id.clone());
+        if let Some(ref sid) = evicted_id {
+            crate::script_ipc::remember_evicted(&mut self.evicted_scripts, sid.clone());
+            self.claim_epoch = self.claim_epoch.saturating_add(1);
+            let mut kept = Vec::with_capacity(self.goals.len());
+            for goal in self.goals.drain(..) {
+                if goal.script_id.as_deref() == Some(sid.as_str()) && !goal.background {
+                    if let Some(order_id) = goal.order_id.clone() {
+                        crate::script_ipc::record_outcome(
+                            &mut self.order_outcomes,
+                            crate::script_ipc::OrderOutcome::refused(
+                                order_id,
+                                reason,
+                                text,
+                                goal.steps_done() as i64,
+                            ),
+                        );
+                    }
+                } else {
+                    kept.push(goal);
+                }
+            }
+            self.goals = kept;
+        }
+        evicted_id
     }
 }
 
@@ -2203,6 +2282,8 @@ pub fn mission_to_active_goal(
     Some(ActiveGoal {
         execution_id: None,
         assignment_id: None,
+        order_id: None,
+        script_id: None,
         id: mission_id.to_owned(),
         priority: goal_priority(priority),
         mission_sha256: Some(mission_sha.to_owned()),
@@ -2213,9 +2294,6 @@ pub fn mission_to_active_goal(
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
-        repeat: None,
-        rounds_done: 0,
-        repeat_gained: 0.0,
         goal,
     })
 }
@@ -2228,16 +2306,13 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         assignment_id: sm.assignment_id.clone(),
         background: goal.background && !has_fight_opts,
         requires: sm.mission.requires.clone(),
-        allowed_scopes: sm
-            .mission
-            .allow
-            .as_ref()
-            .map(|a| a.scopes.clone())
-            .unwrap_or_default(),
+        allowed_scopes: crate::mission::derive_mission_permissions(&sm.mission.steps)
+            .0
+            .into_iter()
+            .collect(),
         when_attacked: sm.mission.when_attacked,
         max_death_chance: sm.mission.max_death_chance,
         avoid_zones: sm.mission.avoid_zones.clone(),
-        repeat: sm.mission.repeat.clone(),
         ..goal
     })
 }
@@ -2273,6 +2348,8 @@ fn lift(step: &Step) -> GoalKind {
                 batch_started: false,
                 rest: 0,
                 fit: *fit,
+                in_flight: false,
+                recovered_in_flight: false,
             }
         }
         Step::FinishOrders { jettison_uncollectable, .. } => GoalKind::FinishOrders {
@@ -2283,7 +2360,78 @@ fn lift(step: &Step) -> GoalKind {
             completed: false,
             next: None,
             progress: Value::Null,
+            in_flight: false,
+            recovered_in_flight: false,
         },
+    }
+}
+
+fn mark_recovered_in_flight(kind: &mut GoalKind) {
+    match kind {
+        GoalKind::CraftOrder { in_flight, recovered_in_flight, .. }
+        | GoalKind::DelegatedStep { in_flight, recovered_in_flight, .. } => {
+            if *in_flight {
+                *recovered_in_flight = true;
+            }
+        }
+        GoalKind::Sequence { steps, .. } => {
+            for s in steps {
+                mark_recovered_in_flight(s);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Steps that spend irreversible resources or mutate external state such that blind re-execution
+/// after a mid-step daemon kill could act twice (`can_put`, `laid_cast`, `detach_section`, etc.).
+pub(crate) fn step_is_non_idempotent(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::CanPut { .. }
+            | Step::LaidCast { .. }
+            | Step::DetachSection { .. }
+            | Step::MergeSection { .. }
+            | Step::CreateCrown { .. }
+            | Step::CrownShell { .. }
+    )
+}
+
+/// Marks the active sub-step of `win.goal_id` as `in_flight = true` right before `Session::execute`
+/// saves `daemon_state.json` and dispatches the command to the game.
+pub(crate) fn mark_goal_in_flight(goals: &mut [ActiveGoal], win: &CommandProposal) {
+    let Some(goal) = goals.iter_mut().find(|g| g.id == win.goal_id) else {
+        return;
+    };
+    let Some(active) = current_step_mut(&mut goal.goal) else {
+        return;
+    };
+    match (&win.command, active) {
+        (ShipCommand::StartCraft { .. }, GoalKind::CraftOrder { in_flight, .. }) => {
+            *in_flight = true;
+        }
+        (
+            ShipCommand::ExecuteStep { step, .. },
+            GoalKind::DelegatedStep { in_flight, .. },
+        ) if step_is_non_idempotent(step) => {
+            *in_flight = true;
+        }
+        _ => {}
+    }
+}
+
+/// Clears `in_flight` on `goal_id`'s active sub-step once the game has answered (success or error).
+pub(crate) fn clear_goal_in_flight(goals: &mut [ActiveGoal], goal_id: &str) {
+    let Some(goal) = goals.iter_mut().find(|g| g.id == goal_id) else {
+        return;
+    };
+    if let Some(
+        GoalKind::CraftOrder { in_flight, recovered_in_flight, .. }
+        | GoalKind::DelegatedStep { in_flight, recovered_in_flight, .. },
+    ) = current_step_mut(&mut goal.goal)
+    {
+        *in_flight = false;
+        *recovered_in_flight = false;
     }
 }
 
@@ -2930,14 +3078,14 @@ impl StackWatch {
         };
         let listed: HashMap<String, String> =
             loaded.iter().filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?))).collect();
-        let vet = self.vet.unwrap_or(|sm, _| sm.mission.check_allow());
+        let vet = self.vet.unwrap_or(|_, _| Ok(()));
         let refused = |sm: &StackedMission| Some((sm.id.clone(), format!("{:#}", vet(sm, options).err()?)));
         let refused: HashMap<String, String> =
             loaded.iter().filter(|sm| flying != Some(&sm.id)).filter_map(refused).collect();
         let before = state.clone();
         state.goals.retain(|goal| {
             let sha = listed.get(&goal.id);
-            let stays = goal.id == "bingo-home" || flying == Some(&goal.id);
+            let stays = goal.id == "bingo-home" || goal.order_id.is_some() || flying == Some(&goal.id);
             if stays || (sha.is_some() && sha == goal.mission_sha256.as_ref()) {
                 return !refused.contains_key(&goal.id);
             }
@@ -2979,6 +3127,12 @@ impl StackWatch {
                 }
             } else {
                 if let Some(mut goal) = stacked_goal(&sm, sha) {
+                    if !goal.background && state.script_claim.is_some() {
+                        state.evict_script_claim(
+                            "owner_stopped",
+                            "owner added a foreground mission to the stack",
+                        );
+                    }
                     if options.log.is_some() {
                         goal.execution_id = Some(crate::telemetry::unique_id());
                     }
@@ -3006,7 +3160,7 @@ impl StackWatch {
             .iter()
             .filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?)))
             .collect();
-        let vet = self.vet.unwrap_or(|sm, _| sm.mission.check_allow());
+        let vet = self.vet.unwrap_or(|_, _| Ok(()));
         let refused: HashSet<String> = loaded
             .iter()
             .filter(|sm| vet(sm, options).is_err())
@@ -3014,7 +3168,7 @@ impl StackWatch {
             .collect();
         let mut goals = state.goals.clone();
         goals.retain(|goal| {
-            if goal.id == "bingo-home" {
+            if goal.id == "bingo-home" || goal.order_id.is_some() {
                 return true;
             }
             let sha = listed.get(&goal.id);
@@ -3300,7 +3454,6 @@ pub(crate) fn parse_industry_slots(ind: &Value) -> HashMap<String, IndustrySlot>
 pub(crate) mod tests {
     use super::*;
     use crate::exec::leap_game::PRINTER_ID;
-    use crate::mission::parse_mission_doc_str;
     use gmind_client::MockClient;
 
     pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -3444,6 +3597,8 @@ pub(crate) mod tests {
         st.goals.push(ActiveGoal {
             execution_id: None,
             assignment_id: None,
+            order_id: None,
+            script_id: None,
             id: "salves".into(),
             priority: 2,
             mission_sha256: Some("abc123".into()),
@@ -3454,9 +3609,6 @@ pub(crate) mod tests {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
-            repeat: None,
-            rounds_done: 0,
-            repeat_gained: 0.0,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
@@ -3467,6 +3619,8 @@ pub(crate) mod tests {
                 batch_started: true,
                 rest: 0,
                 fit: false,
+                in_flight: false,
+                recovered_in_flight: false,
             },
         });
         st.completed_missions.insert("done".into());
@@ -5241,36 +5395,38 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mission_that_needs_more_than_it_declares_neither_joins_the_goals_nor_stays_among_them() {
-        use crate::stack::StackedState::{Failed, Machines};
         let mut stack = SharedStack::new("undeclared");
         stack.add("prints", &prints(1));
-        let bare = SharedStack::FLIGHT;
-        let sneaky = r#"{"allow": {"scopes": ["observe"]}, "steps": [{"do": "call", "command": "set_throttle"}]}"#;
-        for (id, mission, why) in [("bare", bare, "allow actions shade, undock, wait"), ("sneaky", sneaky, "\"nav\"")] {
-            std::fs::write(stack.dir.join(format!("{id}.json")), mission).unwrap();
-            // A version that did not ask has taken it up already, or it is new.
-            for is_known in [false, true] {
-                if is_known {
-                    let mission = parse_mission_doc_str(mission).unwrap();
-                    let sha = mission_sha256(&mission).unwrap();
-                    stack.state.goals.extend(mission_to_active_goal(id, 1, &sha, &mission.steps));
-                    stack.state.completed_missions.clear();
-                    stack.state.failed_missions.clear();
-                    stack.watch = StackWatch::new(stack.path());
-                }
-                stack.add_file(id, &format!("{id}.json"));
-                let goals: Vec<_> = stack.state.goals.iter().map(|goal| &goal.id[..]).collect();
-                assert_eq!(goals, ["prints"], "{id}, known: {is_known}");
-                let told = stack.status.last_event.clone().unwrap();
-                assert!(told.starts_with(&format!("goal_failed: {id}: ")) && told.contains(why), "{told}");
-                let listed: Vec<_> = stack.list().into_iter().map(|(id, state, ..)| (id, state)).collect();
-                assert!(listed.contains(&(id.to_owned(), Failed)), "{listed:?}");
-                assert!(listed.contains(&("prints".to_owned(), Machines)), "{listed:?}");
-            }
+        let legacy_allow = r#"{"allow": {"scopes": ["observe"]}, "steps": [{"do": "wait", "seconds": 5}]}"#;
+        let legacy_text = "mission \"Old\"\n---\nwait 5\n";
+        for (id, mission, why) in [
+            ("legacy-allow", legacy_allow, "allow"),
+            ("legacy-text", legacy_text, "plain-text"),
+        ] {
+            let file = format!("{id}.json");
+            std::fs::write(stack.dir.join(&file), mission).unwrap();
+            let mut sf = crate::stack::load_stack_file(&stack.path()).unwrap();
+            sf.missions.retain(|m| m.id == "prints");
+            sf.missions.push(crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: id.into(),
+                priority: 1,
+                path: file,
+                params: BTreeMap::new(),
+            });
+            crate::stack::save_stack_file(&stack.path(), &sf).unwrap();
+            stack.watch.follow(&mut stack.state, &mut HashMap::new(), &mut stack.status, None, &RunOptions::default());
+            let goals: Vec<_> = stack.state.goals.iter().map(|goal| &goal.id[..]).collect();
+            assert_eq!(goals, ["prints"], "{id}");
+            let told = stack.status.last_event.clone().unwrap();
+            assert!(told.starts_with("stack_reload_error:") && told.contains(why), "{told}");
         }
-        // Once it declares what it needs, it flies.
-        stack.add("bare", bare);
-        assert_eq!(stack.state.goals[0].id, "bare");
+        // Clean legacy entries and verify a valid JSON mission without legacy blocks joins and flies.
+        let mut sf = crate::stack::load_stack_file(&stack.path()).unwrap();
+        sf.missions.retain(|m| m.id == "prints");
+        crate::stack::save_stack_file(&stack.path(), &sf).unwrap();
+        stack.add("valid", SharedStack::FLIGHT);
+        assert_eq!(stack.state.goals[0].id, "valid");
         let _ = std::fs::remove_dir_all(&stack.dir);
     }
 
@@ -5475,53 +5631,6 @@ pub(crate) mod tests {
         let mild = make_world(300.0, 150.0);
         let mut mild_esc = EscapeMode { leave_sunlight: true, ..EscapeMode::default() };
         assert!(matches!(mild_esc.tick(&mild, 0.0, &opts), EscapeTick::Nominal));
-    }
-
-    #[test]
-    fn mission_repeat_loops_and_stops_on_target_fuel_hull_salves_and_persists() {
-        let rep = crate::mission::MissionRepeat {
-            until_item: Some("Pyroxene".into()),
-            until_amount: Some(500.0),
-            max_rounds: Some(5),
-            min_salves: Some(2),
-        };
-        let cargo_low = vec![json!({"type_name": "Pyroxene", "quantity": 200.0})];
-        let cargo_done = vec![json!({"type_name": "Pyroxene", "quantity": 550.0})];
-
-        // Continues when below target and healthy.
-        assert_eq!(check_repeat_continue(&rep, 1, 180.0, &cargo_low, 1.0, false, 4), Ok(()));
-        // Stops when cumulative gained stock reaches target even if cargo was handed off (empty hold).
-        assert!(
-            check_repeat_continue(&rep, 2, 520.0, &[], 1.0, false, 4)
-                .unwrap_err()
-                .contains("target reached")
-        );
-        // Stops when target reached in cargo.
-        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_done, 1.0, false, 4).unwrap_err().contains("target reached"));
-        // Stops when max_rounds reached.
-        assert!(check_repeat_continue(&rep, 5, 0.0, &cargo_low, 1.0, false, 4).unwrap_err().contains("max_rounds"));
-        // Stops on low fuel.
-        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_low, 1.0, true, 4).unwrap_err().contains("low fuel"));
-        // Stops on hull damage.
-        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_low, 0.75, false, 4).unwrap_err().contains("hull damaged"));
-        // Stops on low salves.
-        assert!(check_repeat_continue(&rep, 1, 0.0, &cargo_low, 1.0, false, 1).unwrap_err().contains("low salves"));
-
-        // Sequence resets cleanly for the next round and ActiveGoal persists repeat + rounds_done + repeat_gained.
-        let mut goal = goal_of(r#"[{"do": "wait", "seconds": 1}, {"do": "shade"}]"#);
-        goal.repeat = Some(rep.clone());
-        goal.rounds_done = 2;
-        goal.repeat_gained = 360.0;
-        if let GoalKind::Sequence { cursor, .. } = &mut goal.goal {
-            *cursor = 2;
-        }
-        goal.goal.reset_for_repeat();
-        assert_eq!(goal.steps_done(), 0);
-        let raw = serde_json::to_string(&goal).unwrap();
-        let back: ActiveGoal = serde_json::from_str(&raw).unwrap();
-        assert_eq!(back.repeat, Some(rep));
-        assert_eq!(back.rounds_done, 2);
-        assert_eq!(back.repeat_gained, 360.0);
     }
 
     #[test]

@@ -429,7 +429,6 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     // 6. run --dry-run plans asteroid shade without calling fly_to.
     let mission_path = home.join("test-mission.json");
     let mission = json!({
-        "allow": {"scopes": ["observe", "nav", "ship"]},
         "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}],
     });
     std::fs::write(&mission_path, mission.to_string()).unwrap();
@@ -455,22 +454,44 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert_eq!(dry_json["steps"][0]["detail"]["target_ball_id"], "ast-e2e");
     assert!(!fly_seen.load(Ordering::SeqCst));
 
-    // 7. plan -> plan --diff -> run of the saved plan, with a parameterized plain-text .gmind mission.
-    let gmind_mission_path = home.join("shade.gmind");
+    // 7. plan -> plan --diff -> run of the saved plan, with JSON missions.
+    let shade_mission_path = home.join("shade.json");
     std::fs::write(
-        &gmind_mission_path,
-        "mission \"E2E Shade\"\nformat 1\nallow scopes observe, nav, ship\nallow actions travel, wait\nparam wait_s: seconds = 1 [0..60]\n---\ntravel category:Asteroid shade\nwait $wait_s\n",
+        &shade_mission_path,
+        json!({
+            "format": 1,
+            "name": "E2E Shade",
+            "steps": [
+                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+                {"do": "wait", "seconds": 0}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let shade_diff_path = home.join("shade-15.json");
+    std::fs::write(
+        &shade_diff_path,
+        json!({
+            "format": 1,
+            "name": "E2E Shade",
+            "steps": [
+                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+                {"do": "wait", "seconds": 15}
+            ]
+        })
+        .to_string(),
     )
     .unwrap();
     let plan_path = home.join("e2e.plan.json");
     let out = tokio::task::spawn_blocking({
         let home = home.clone();
         let token_dir = token_dir.clone();
-        let m = gmind_mission_path.clone();
+        let m = shade_mission_path.clone();
         let p = plan_path.clone();
         move || {
             Command::new(gmind_bin())
-                .args(["plan", "--param", "wait_s=0", "--out"])
+                .args(["plan", "--out"])
                 .arg(&p)
                 .arg(&m)
                 .env("HOME", &home)
@@ -485,15 +506,15 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert!(plan_path.exists());
     assert!(!fly_seen.load(Ordering::SeqCst));
 
-    // 7b. plan --diff compares updated parameter binding against the saved baseline plan.
+    // 7b. plan --diff compares updated mission against the saved baseline plan.
     let out = tokio::task::spawn_blocking({
         let home = home.clone();
         let token_dir = token_dir.clone();
-        let m = gmind_mission_path.clone();
+        let m = shade_diff_path.clone();
         let p = plan_path.clone();
         move || {
             Command::new(gmind_bin())
-                .args(["plan", "--param", "wait_s=15", "--diff"])
+                .args(["plan", "--diff"])
                 .arg(&p)
                 .arg("--json")
                 .arg(&m)
@@ -557,10 +578,16 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert!(lease_released.load(Ordering::SeqCst));
 
     // 9. Several missions over the real Unix socket: stack add -> plan -> run of the plan, of the stack and of the files.
-    let craft_mission_path = home.join("craft.gmind");
+    let craft_mission_path = home.join("craft.json");
     std::fs::write(
         &craft_mission_path,
-        "mission \"E2E Craft\"\nformat 1\nallow scopes observe, nav, cargo, industry\nallow actions craft\nrequire module \"Emergency Printer\"\n---\ncraft \"Emergency Printer\" recipe=68 runs=1\n",
+        json!({
+            "format": 1,
+            "name": "E2E Craft",
+            "requires": {"modules": ["Emergency Printer"]},
+            "steps": [{"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 1}]
+        })
+        .to_string(),
     )
     .unwrap();
     let stack_toml = home.join("active.toml");
@@ -568,12 +595,12 @@ async fn end_to_end_cli_over_framed_unix_socket() {
 
     let out = tokio::task::spawn_blocking({
         let s = stack_toml.clone();
-        let m = gmind_mission_path.clone();
+        let m = shade_mission_path.clone();
         move || {
             Command::new(gmind_bin())
                 .args(["stack", "add"])
                 .arg(&s)
-                .args(["--priority", "1", "--id", "shade-fg", "--param", "wait_s=0"])
+                .args(["--priority", "1", "--id", "shade-fg"])
                 .arg(&m)
                 .output()
                 .unwrap()
@@ -628,7 +655,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     for (given, flown) in [
         (vec![stack_plan], stack),
         (vec![stack_toml], stack),
-        (vec![gmind_mission_path, craft_mission_path], files),
+        (vec![shade_mission_path, craft_mission_path], files),
     ] {
         craft_started.store(false, Ordering::SeqCst);
         craft_collected.store(false, Ordering::SeqCst);
@@ -798,7 +825,6 @@ impl FakeGame {
         });
         std::fs::write(reg_dir.join(format!("{instance}.json")), reg_entry.to_string()).unwrap();
         let flight = json!({
-            "allow": {"scopes": ["observe", "nav", "ship"]},
             "steps": [{"do": "travel", "point": [12_000.0, 0.0, 0.0], "gap": 100}],
         });
         std::fs::write(home.join("flight.json"), flight.to_string()).unwrap();
@@ -1343,7 +1369,6 @@ async fn a_run_ends_when_the_last_mission_leaves_its_stack_file() {
 async fn a_run_does_not_begin_without_what_its_mission_requires() {
     let game = FakeGame::start(ControlLoss::TakenOver, "requires");
     let mission = json!({
-        "allow": {"scopes": ["observe", "nav", "ship"]},
         "requires": {"modules": ["Refinery"]},
         "steps": [{"do": "travel", "point": [12_000.0, 0.0, 0.0]}],
     });

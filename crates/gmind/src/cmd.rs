@@ -13,8 +13,8 @@ pub(crate) use daemon::{
 };
 pub(crate) use data::{cmd_atlas, cmd_overlay, cmd_replay, cmd_when, cmd_wreck_round, parse_hold};
 pub(crate) use mission::{
-    cmd_diff, cmd_explain, cmd_fmt, cmd_hash, cmd_keygen, cmd_lint, cmd_pack, cmd_plan, cmd_roster, cmd_run,
-    cmd_sign, cmd_stack, cmd_verify,
+    cmd_diff, cmd_explain, cmd_hash, cmd_keygen, cmd_lint, cmd_pack, cmd_plan, cmd_roster, cmd_run,
+    cmd_run_script, cmd_sign, cmd_stack, cmd_verify, saved_plan,
 };
 #[cfg(feature = "comms")]
 pub(crate) use mission::{findings, parse_peer_kind, signature_state};

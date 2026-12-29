@@ -24,6 +24,8 @@ clap.workspace = true
 gmind-client = { path = "../gmind-client" }
 gmind-comms = { path = "../gmind-comms", optional = true }
 gmind-mission = { path = "../gmind-mission" }
+monty-alloc.workspace = true
+monty-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

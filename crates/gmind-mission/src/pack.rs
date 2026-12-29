@@ -124,7 +124,7 @@ fn is_allowed_pack_ext(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "gmind" | "json" | "toml"
+        "py" | "json" | "toml"
     )
 }
 
@@ -401,31 +401,40 @@ fn inspect_mission_content(
     raw: &str,
     roster: Option<&TribeRoster>,
 ) -> Option<PackMissionEntry> {
-    let is_gmind = path
+    let is_py = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gmind"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("py"));
     let (body, sig_opt) = match split_signed_mission_text(raw) {
         Ok(parts) => parts,
         Err(_) => (raw, None),
     };
+    if is_py {
+        let strict_errors = usize::from(
+            crate::script::check_script_syntax(body, &path.display().to_string()).is_err(),
+        );
+        let (signed, signer, signature_valid) = if let Some(sig) = sig_opt {
+            let valid = roster.map(|r| verify_signed_mission_text(raw, r).is_ok());
+            (true, sig.signer, valid)
+        } else {
+            (false, None, None)
+        };
+        return Some(PackMissionEntry {
+            pack: pack.to_owned(),
+            short_name,
+            path,
+            name: None,
+            description: None,
+            step_count: 0,
+            strict_errors,
+            signed,
+            signer,
+            signature_valid,
+        });
+    }
     let mission: Mission = match parse_mission_doc_str(body) {
         Ok(m) => m,
-        Err(_) if !is_gmind => return None,
-        Err(_) => {
-            return Some(PackMissionEntry {
-                pack: pack.to_owned(),
-                short_name,
-                path,
-                name: None,
-                description: Some("parse error (run `gmind lint` for details)".into()),
-                step_count: 0,
-                strict_errors: 1,
-                signed: sig_opt.is_some(),
-                signer: sig_opt.as_ref().and_then(|s| s.signer.clone()),
-                signature_valid: None,
-            });
-        }
+        Err(_) => return None,
     };
 
     let lint = lint_mission(&mission, LintOptions { strict: true });
@@ -462,9 +471,9 @@ fn list_pack_missions_under(
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        let is_gmind = ext.eq_ignore_ascii_case("gmind");
+        let is_py = ext.eq_ignore_ascii_case("py");
         let is_json = ext.eq_ignore_ascii_case("json");
-        if (!is_gmind && !is_json) || (is_json && is_non_mission_json_name(&path)) {
+        if (!is_py && !is_json) || (is_json && is_non_mission_json_name(&path)) {
             continue;
         }
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -520,7 +529,7 @@ pub fn list_pack_missions(
             out.extend(list_pack_missions_under(&child, fname, roster)?);
         } else if child.is_file() {
             let ext = child.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if (ext.eq_ignore_ascii_case("gmind")
+            if (ext.eq_ignore_ascii_case("py")
                 || (ext.eq_ignore_ascii_case("json") && !is_non_mission_json_name(&child)))
                 && let Ok(raw) = std::fs::read_to_string(&child)
             {
@@ -559,9 +568,9 @@ fn list_zip_missions(zip_path: &Path, roster: Option<&TribeRoster>) -> Result<Ve
             );
         };
         let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let is_gmind = ext.eq_ignore_ascii_case("gmind");
+        let is_py = ext.eq_ignore_ascii_case("py");
         let is_json = ext.eq_ignore_ascii_case("json");
-        if (!is_gmind && !is_json) || (is_json && is_non_mission_json_name(&rel)) {
+        if (!is_py && !is_json) || (is_json && is_non_mission_json_name(&rel)) {
             continue;
         }
         let mut raw = String::new();
@@ -610,7 +619,7 @@ pub fn resolve_mission_path(spec: &str, missions_dir: Option<&Path>) -> Result<P
     let query = spec
         .trim()
         .replace('\\', "/")
-        .strip_suffix(".gmind")
+        .strip_suffix(".py")
         .or_else(|| spec.trim().strip_suffix(".json"))
         .unwrap_or(spec.trim())
         .to_ascii_lowercase();
@@ -695,7 +704,15 @@ mod tests {
             officers,
             peers: Vec::new(),
         };
-        let mission_body = "mission \"Quick Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\nwait 15\n";
+        let mission_body = r#"{
+  "format": 1,
+  "name": "Quick Shade",
+  "steps": [
+    {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+    {"do": "wait", "seconds": 15}
+  ]
+}
+"#;
         let signed_body = kp
             .sign_mission_text(mission_body, Some("FleetLead".into()))
             .unwrap();
@@ -704,7 +721,7 @@ mod tests {
         write_zip(
             &zip_path,
             &[
-                ("tribe-ops-main/missions/quick-shade.gmind", &signed_body),
+                ("tribe-ops-main/missions/quick-shade.json", &signed_body),
                 ("tribe-ops-main/stack.toml", "format = 1\nmissions = []\n"),
                 ("tribe-ops-main/README.md", "ignored non-mission doc"),
             ],
@@ -731,7 +748,7 @@ mod tests {
         assert!(report.stack_found);
         assert_eq!(report.missions.len(), 1);
         assert!(
-            report.destination.join("missions/quick-shade.gmind").exists(),
+            report.destination.join("missions/quick-shade.json").exists(),
             "single wrapper dir should be stripped cleanly"
         );
 
@@ -768,9 +785,9 @@ mod tests {
         let src_b = dir.join("beta");
         std::fs::create_dir_all(&src_a).unwrap();
         std::fs::create_dir_all(&src_b).unwrap();
-        let body = "travel category:Asteroid shade\n";
-        std::fs::write(src_a.join("patrol.gmind"), body).unwrap();
-        std::fs::write(src_b.join("patrol.gmind"), body).unwrap();
+        let body = r#"{"format": 1, "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#;
+        std::fs::write(src_a.join("patrol.json"), body).unwrap();
+        std::fs::write(src_b.join("patrol.json"), body).unwrap();
 
         let root = dir.join("missions");
         import_pack(src_a.to_str().unwrap(), None, &root, None).unwrap();
@@ -779,7 +796,7 @@ mod tests {
         let err = resolve_mission_path("patrol", Some(&root)).unwrap_err();
         assert!(format!("{err:#}").contains("ambiguous"), "{err:#}");
         let ok = resolve_mission_path("beta/patrol", Some(&root)).unwrap();
-        assert!(ok.ends_with("patrol.gmind"));
+        assert!(ok.ends_with("patrol.json"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

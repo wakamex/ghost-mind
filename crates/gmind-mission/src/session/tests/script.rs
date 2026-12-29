@@ -1,0 +1,1063 @@
+//! Simulated end-to-end tests for Python scripts (`monty` 1.7.0) running beside the daemon.
+//!
+//! Covers all required behaviors from the mission-language switch:
+//! - daemon killed or swapped during an order and between two orders (no step flies twice)
+//! - interpreter dies by endless loop, recursion, and memory exhaustion (guard keeps running)
+//! - 1-hour `sleep(3600)` keeps claim alive and trips no limit
+//! - claim lapses after 5 minutes of silence; reclaims if nobody else flew, ends (`claim_lost`) if someone did
+//! - `go_home` at home ends at once as `done` with 0 casts/flights
+//! - two scripts contending for one ship (`ship_claimed`, `--next`, `--replace`)
+//! - background `craft` / machine-only work runs beside a claimed flight without needing a claim
+//! - owner takeover (`stop` or foreground stack mission) evicts active script (`owner_stopped`)
+//! - simulated comms link drop mid-order reconnects and polls the same `order_id` (no double fly)
+//! - attacking a player without `--allow attack-player` is refused (`missing_right`)
+//! - existing JSON step lists & `requires`, harvest zero-gain (`nothing_to_harvest`), fuel-home
+//!   advisory, unknown step/field rejection, repeating `wreck_round`, and `REASON_CODES` coverage.
+
+use super::*;
+use crate::script::{
+    FlyOptions, HeartbeatStatus, LocalDaemonTransport, ScriptRunConfig, ScriptTransport,
+    load_script_or_json, run_script,
+};
+use crate::script_ipc::{
+    CLAIM_LAPSE_MS, ClaimMode, OrderOutcome, OrderState, REASON_CODES, ScriptIpcPaths,
+    ScriptRequest, ScriptResponse, classify_reason,
+};
+use crate::step::Right;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::oneshot;
+
+fn routine_rights() -> Vec<Right> {
+    Right::ALL
+        .iter()
+        .copied()
+        .filter(|r| *r != Right::AttackPlayer)
+        .collect()
+}
+
+fn fast_transport(
+    ipc: ScriptIpcPaths,
+    script_id: &str,
+    mode: ClaimMode,
+    rights: Vec<Right>,
+) -> LocalDaemonTransport {
+    let mut t = LocalDaemonTransport::new(ipc, script_id.to_owned(), mode, rights);
+    t.poll_interval = Duration::from_millis(50);
+    t.ipc_timeout = Duration::from_secs(30);
+    t
+}
+
+/// Runs the real production `Session::run()` loop (`drive` + `under_way` + `script_ipc`) until
+/// `stop_rx` fires, then saves and returns `ArbiterState`.
+async fn run_daemon_until(
+    game: &mut LeapGame,
+    config: &DaemonConfig,
+    overlay: &LocalOverlay,
+    stop_rx: oneshot::Receiver<()>,
+) -> ArbiterState {
+    let mut session = begin(game, config, overlay).await;
+    tokio::select! {
+        _ = session.run() => {}
+        _ = stop_rx => {}
+    }
+    session.state.save().unwrap();
+    session.state
+}
+
+#[test]
+fn reason_codes_classification_covers_every_canonical_code() {
+    let samples = [
+        ("harvest of \"Spar\" yielded nothing aboard after 2 cut(s)", "nothing_to_harvest"),
+        ("no hold has room for another unit of ore", "hold_full"),
+        ("Nothing in reach fits Pyroxenite", "missing_materials"),
+        ("bingo fuel reserve exceeded", "low_fuel"),
+        ("Cutting Laser has no loaded lens and no spare lens in cargo", "no_lens"),
+        ("guided flight stalled in 5 detours", "way_blocked"),
+        ("the target is gone", "target_gone"),
+        ("estimated chance of dying 90%", "in_danger"),
+        ("external temperature too hot", "too_hot"),
+        ("NotEnoughEnergy in capacitor", "low_capacitor"),
+        ("ship is docked; undock first", "docked"),
+        ("the shield stays up", "shield_up"),
+        ("action on cooldown", "cooldown"),
+        ("request timed out waiting for reply", "timeout"),
+        ("cast would stay inside the current system", "stayed_in_system"),
+        ("cast missed: the ship came down elsewhere", "cast_missed"),
+        ("missing required module Emergency Printer", "missing_requirement"),
+        ("attacking a player requires --allow attack-player", "missing_right"),
+        ("30.0 km from local avoid zone \"Den\"", "avoid_zone"),
+        ("unknown step `bogus`", "invalid_step"),
+        ("another script holds the ship", "ship_claimed"),
+        ("script claim has lapsed", "claim_lost"),
+        ("stopped by owner", "owner_stopped"),
+        ("outcome_unknown: daemon restarted while non-idempotent step was in flight", "outcome_unknown"),
+        ("game_error (-32000): invalid target", "game_refused"),
+        ("unexpected internal glitch", "execution_error"),
+    ];
+    for (msg, expected) in samples {
+        assert!(
+            REASON_CODES.contains(&expected),
+            "{expected} must be listed in REASON_CODES"
+        );
+        assert_eq!(
+            classify_reason(msg),
+            expected,
+            "classify_reason({msg:?}) mismatch"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_killed_during_order_and_between_two_orders_continues_without_double_flying() {
+    let (dir, config) = in_folder("script_daemon_restart");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let here = [0.0, 0.0, 0.0];
+    let p1 = [800.0, 0.0, 0.0];
+    let p2 = [1_600.0, 0.0, 0.0];
+    let mut game = LeapGame::new(here, p2, 40.0);
+
+    let source = format!(
+        r#"
+r1 = fly(travel(point=[{}, 0.0, 0.0]), wait(seconds=1))
+assert r1.done, f"first order failed: {{r1.reason}} {{r1.text}}"
+r2 = fly(travel(point=[{}, 0.0, 0.0]))
+assert r2.done, f"second order failed: {{r2.reason}} {{r2.text}}"
+"#,
+        p1[0], p2[0]
+    );
+    let cfg = ScriptRunConfig {
+        script_id: "restart-script".into(),
+        heartbeat_interval: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let mut transport = fast_transport(ipc.clone(), &cfg.script_id, ClaimMode::Normal, routine_rights());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let daemon_task = async {
+        // Phase 1: run 2 seconds into order 1, then simulate a true hard kill (drop Session
+        // WITHOUT calling state.save(); next daemon loads only what the daemon persisted itself).
+        {
+            let mut s1 = begin(&mut game, &config, &overlay).await;
+            tokio::select! {
+                _ = s1.run() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+        // Phase 2: fresh daemon loads daemon_state.json, finishes order 1, then hard-kills
+        // between order 1 & order 2 WITHOUT calling state.save().
+        {
+            let mut s2 = begin(&mut game, &config, &overlay).await;
+            tokio::select! {
+                _ = s2.run() => {}
+                _ = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if let Ok(saved) = ArbiterState::load(&config.status_file.with_file_name("daemon_state.json"))
+                            && saved.order_outcomes.contains_key("restart-script:1")
+                        {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        }
+        // Phase 3: third daemon instance picks up order 2 with the persisted claim.
+        run_daemon_until(&mut game, &config, &overlay, stop_rx).await
+    };
+
+    let script_task = async {
+        let rep = run_script(&source, &cfg, &mut transport).await.unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+
+    let (final_state, report) = tokio::join!(daemon_task, script_task);
+    assert!(report.completed, "script should complete across daemon restarts: {report:?}");
+    assert_eq!(report.orders_sent, 2);
+    assert!(report.outcomes.iter().all(|o| o.state == OrderState::Done), "{report:?}");
+    let stored = final_state.order_outcomes.get("restart-script:1").unwrap();
+    assert_eq!(stored.state, OrderState::Done);
+    assert!(
+        norm(sub(game.position, p2)) < 250.0,
+        "ship should end near p2, got {:?}",
+        game.position
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishes_active_order() {
+    let (dir, config) = in_folder("script_limits");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], 40.0);
+
+    // 1. Endless loop trips max_turn_duration cleanly without touching the daemon.
+    let cfg_loop = ScriptRunConfig {
+        max_turn_duration: Duration::from_millis(80),
+        ..Default::default()
+    };
+    let mut t_loop = fast_transport(ipc.clone(), "loop-script", ClaimMode::Normal, routine_rights());
+    let rep_loop = run_script("while True:\n    pass\n", &cfg_loop, &mut t_loop)
+        .await
+        .unwrap();
+    assert!(!rep_loop.completed, "endless loop must not complete: {rep_loop:?}");
+    assert!(
+        rep_loop
+            .error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("time") || e.to_ascii_lowercase().contains("timeout")),
+        "expected turn-duration error, got {:?}",
+        rep_loop.error
+    );
+
+    // 2. Unbounded recursion trips max_recursion_depth cleanly.
+    let cfg_rec = ScriptRunConfig {
+        max_recursion_depth: 16,
+        ..Default::default()
+    };
+    let mut t_rec = fast_transport(ipc.clone(), "rec-script", ClaimMode::Normal, routine_rights());
+    let rep_rec = run_script("def f(n):\n    return f(n + 1)\nf(0)\n", &cfg_rec, &mut t_rec)
+        .await
+        .unwrap();
+    assert!(!rep_rec.completed);
+    assert!(
+        rep_rec.error.as_deref().is_some_and(|e| e.contains("RecursionError")),
+        "expected RecursionError, got {:?}",
+        rep_rec.error
+    );
+
+    // 3. Script starts a foreground flight and dies immediately (simulated OOM/crash):
+    //    the daemon finishes the active order under guard without pausing.
+    let order_req = ScriptRequest::Fly {
+        script_id: "dying-script".into(),
+        claim_seq: None,
+        order_id: "dying-script:1".into(),
+        steps: parse_mission_str(r#"[{"do": "travel", "point": [800.0, 0.0, 0.0]}]"#).unwrap(),
+        requires: Default::default(),
+        when_attacked: None,
+        max_death_chance: None,
+        avoid_zones: Vec::new(),
+        allow_rights: routine_rights(),
+        mode: ClaimMode::Normal,
+    };
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let submit = async {
+        let resp = ipc.round_trip("die-1", order_req, Duration::from_secs(5)).await.unwrap();
+        assert!(matches!(resp, ScriptResponse::Accepted { .. }), "{resp:?}");
+        // Script process "dies" right here (never polls again). Wait until daemon finishes order.
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(saved) = ArbiterState::load(&config.status_file.with_file_name("daemon_state.json"))
+                && saved.order_outcomes.contains_key("dying-script:1")
+            {
+                let _ = stop_tx.send(());
+                break;
+            }
+        }
+    };
+    let ((), state) = tokio::join!(submit, run_daemon_until(&mut game, &config, &overlay, stop_rx));
+    assert_eq!(state.order_outcomes["dying-script:1"].state, OrderState::Done);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn script_sleeps_one_hour_without_tripping_limits_and_keeps_claim() {
+    let (dir, config) = in_folder("script_sleep_hour");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+
+    let source = r#"
+r1 = fly(travel(point=[200.0, 0.0, 0.0]))
+assert r1.done
+sleep(3600)
+r2 = fly(travel(point=[400.0, 0.0, 0.0]))
+assert r2.done
+"#;
+    let cfg = ScriptRunConfig {
+        script_id: "sleeper".into(),
+        max_turn_duration: Duration::from_secs(2),
+        heartbeat_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut t1 = fast_transport(ipc.clone(), &cfg.script_id, ClaimMode::Normal, routine_rights());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let script = async {
+        let rep = run_script(source, &cfg, &mut t1).await.unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (_state, report) = tokio::join!(daemon, script);
+    assert!(report.completed, "1-hour sleep must succeed without eviction or timeout: {report:?}");
+    assert_eq!(report.orders_sent, 2);
+    assert!(report.outcomes.iter().all(|o| o.state == OrderState::Done));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew() {
+    let (dir, config) = in_folder("script_lapse");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [600.0, 0.0, 0.0], 40.0);
+
+    let fly_req = |sid: &str, oid: &str, x: f64, seq: Option<u64>| ScriptRequest::Fly {
+        script_id: sid.into(),
+        claim_seq: seq,
+        order_id: oid.into(),
+        steps: parse_mission_str(&format!(r#"[{{"do": "travel", "point": [{x}, 0.0, 0.0]}}]"#)).unwrap(),
+        requires: Default::default(),
+        when_attacked: None,
+        max_death_chance: None,
+        avoid_zones: Vec::new(),
+        allow_rights: routine_rights(),
+        mode: ClaimMode::Normal,
+    };
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+
+    let driver = async {
+        // Case A: Script A flies order 1, finishes, goes silent > 5 minutes, nobody else flies -> reclaims.
+        let resp = ipc.round_trip("a1", fly_req("script-a", "a:1", 200.0, None), Duration::from_secs(5)).await.unwrap();
+        let ScriptResponse::Accepted { claim_seq, .. } = resp else { panic!("{resp:?}") };
+        let seq_a = claim_seq.expect("foreground travel must acquire a ship claim");
+
+        // Wait for a:1 to finish.
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if matches!(ipc.peek_poll_state("script-a", "a:1"), Some(ScriptResponse::Outcome { .. })) {
+                break;
+            }
+        }
+
+        // Advance past CLAIM_LAPSE_MS (5 minutes + 10 s) with zero heartbeats.
+        tokio::time::sleep(Duration::from_millis(CLAIM_LAPSE_MS + 10_000)).await;
+
+        // Nobody else flew -> Script A reclaims with its old claim_seq.
+        let resp_reclaim = ipc.round_trip("a2", fly_req("script-a", "a:2", 300.0, Some(seq_a)), Duration::from_secs(30)).await.unwrap();
+        assert!(matches!(resp_reclaim, ScriptResponse::Accepted { claim_seq: Some(s), .. } if s == seq_a), "{resp_reclaim:?}");
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if matches!(ipc.peek_poll_state("script-a", "a:2"), Some(ScriptResponse::Outcome { .. })) {
+                break;
+            }
+        }
+
+        // Case B: Script A lapses again, Script B flies while A is silent -> Script A returns and is evicted (claim_lost).
+        tokio::time::sleep(Duration::from_millis(CLAIM_LAPSE_MS + 10_000)).await;
+        let resp_b = ipc.round_trip("b1", fly_req("script-b", "b:1", 400.0, None), Duration::from_secs(30)).await.unwrap();
+        assert!(matches!(resp_b, ScriptResponse::Accepted { .. }), "{resp_b:?}");
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if matches!(ipc.peek_poll_state("script-b", "b:1"), Some(ScriptResponse::Outcome { .. })) {
+                break;
+            }
+        }
+        // Script B releases its claim cleanly; now Script A tries to return with stale seq_a.
+        let _ = ipc.round_trip("b-rel", ScriptRequest::Release { script_id: "script-b".into(), claim_seq: None }, Duration::from_secs(30)).await;
+        let resp_a_late = ipc.round_trip("a3", fly_req("script-a", "a:3", 500.0, Some(seq_a)), Duration::from_secs(30)).await.unwrap();
+        assert!(
+            matches!(resp_a_late, ScriptResponse::Evicted { .. }),
+            "returning script after another flew must be evicted: {resp_a_late:?}"
+        );
+        let _ = stop_tx.send(());
+    };
+
+    let (_state, ()) = tokio::join!(daemon, driver);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn go_home_at_home_ends_at_once_as_done_with_zero_casts_or_flights() {
+    let (dir, config) = in_folder("script_go_home");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let home = [10_000.0, 0.0, 0.0];
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(SYS_A);
+    overlay.fuel.home_point = Some(home);
+    let mut game = LeapGame::new(home, [500_000.0, 0.0, 0.0], 0.0);
+
+    let cfg = ScriptRunConfig { script_id: "home-check".into(), ..Default::default() };
+    let mut transport = fast_transport(ipc.clone(), &cfg.script_id, ClaimMode::Normal, routine_rights());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let script = async {
+        let rep = run_script("r = fly(go_home())\nassert r.done\n", &cfg, &mut transport)
+            .await
+            .unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (_state, report) = tokio::join!(daemon, script);
+    assert!(report.completed, "{report:?}");
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(report.outcomes[0].state, OrderState::Done);
+    assert!(game.casts.is_empty(), "must cast 0 times when already at home");
+    assert_eq!(game.position, home, "must not move when already at home");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_scripts_contention_refuse_next_and_replace() {
+    let (dir, config) = in_folder("script_contention");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    // Script 1 claims ship with a foreground travel and sleeps 3 s; Script 2 (Normal) is refused
+    // with ship_claimed; Script 3 (--next) queues until Script 1 finishes and then succeeds;
+    // Script 4 claims ship, then Script 5 (--replace) evicts Script 4.
+    let s1_src = "r = fly(travel(point=[100.0, 0.0, 0.0]))\nassert r.done\nsleep(3)\n";
+    let s2_src = "r = fly(travel(point=[200.0, 0.0, 0.0]))\nassert r.state == 'refused' and r.reason == 'ship_claimed', f'{r.state}:{r.reason}'\n";
+    let s3_src = "r = fly(travel(point=[250.0, 0.0, 0.0]))\nassert r.done\n";
+
+    let mut t1 = fast_transport(ipc.clone(), "s1", ClaimMode::Normal, routine_rights());
+    let mut t2 = fast_transport(ipc.clone(), "s2", ClaimMode::Normal, routine_rights());
+    let mut t3 = fast_transport(ipc.clone(), "s3", ClaimMode::Next, routine_rights());
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let scripts = async {
+        let c1 = ScriptRunConfig { script_id: "s1".into(), ..Default::default() };
+        let c2 = ScriptRunConfig { script_id: "s2".into(), ..Default::default() };
+        let c3 = ScriptRunConfig { script_id: "s3".into(), ..Default::default() };
+
+        let f1 = run_script(s1_src, &c1, &mut t1);
+        let f23 = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let r2 = run_script(s2_src, &c2, &mut t2).await.unwrap();
+            let r3 = run_script(s3_src, &c3, &mut t3).await.unwrap();
+            (r2, r3)
+        };
+        let (r1, (r2, r3)) = tokio::join!(f1, f23);
+        let r1 = r1.unwrap();
+        assert!(r1.completed, "s1: {r1:?}");
+        assert!(r2.completed, "s2 should observe refused/ship_claimed: {r2:?}");
+        assert!(r3.completed, "s3 (--next) should run after s1 releases: {r3:?}");
+
+        // Now test --replace: s4 takes ship and sleeps; s5 (--replace) evicts s4.
+        let mut t4 = fast_transport(ipc.clone(), "s4", ClaimMode::Normal, routine_rights());
+        let mut t5 = fast_transport(ipc.clone(), "s5", ClaimMode::Replace, routine_rights());
+        let c4 = ScriptRunConfig { script_id: "s4".into(), heartbeat_interval: Duration::from_millis(200), ..Default::default() };
+        let c5 = ScriptRunConfig { script_id: "s5".into(), ..Default::default() };
+        let f4 = run_script("fly(travel(point=[300.0, 0.0, 0.0]))\nsleep(5)\nfly(travel(point=[350.0, 0.0, 0.0]))\n", &c4, &mut t4);
+        let f5 = async {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            run_script("r = fly(travel(point=[400.0, 0.0, 0.0]))\nassert r.done\n", &c5, &mut t5).await.unwrap()
+        };
+        let (r4, r5) = tokio::join!(f4, f5);
+        let r4 = r4.unwrap();
+        assert!(r4.evicted_reason.is_some(), "s4 must be evicted by --replace: {r4:?}");
+        assert!(r5.completed, "s5 (--replace) must complete: {r5:?}");
+        let _ = stop_tx.send(());
+    };
+
+    let (_state, ()) = tokio::join!(daemon, scripts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_craft_runs_beside_claimed_flight_without_claim() {
+    let (dir, config) = in_folder("script_bg_craft");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let scripts = async {
+        // Script A holds the ship claim with a foreground travel while sleeping.
+        let mut ta = fast_transport(ipc.clone(), "holder", ClaimMode::Normal, routine_rights());
+        let mut tb = fast_transport(ipc.clone(), "bg-printer", ClaimMode::Normal, routine_rights());
+        let ca = ScriptRunConfig { script_id: "holder".into(), ..Default::default() };
+        let cb = ScriptRunConfig { script_id: "bg-printer".into(), ..Default::default() };
+
+        let fa = run_script("fly(travel(point=[100.0, 0.0, 0.0]))\nsleep(3)\n", &ca, &mut ta);
+        let fb = async {
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            // Background machine-only step requires no claim and runs right beside holder!
+            run_script("r = fly(finish_orders())\nassert r.state != 'refused' or r.reason != 'ship_claimed', f'{r.state}:{r.reason}'\n", &cb, &mut tb).await.unwrap()
+        };
+        let (ra, rb) = tokio::join!(fa, fb);
+        assert!(ra.unwrap().completed);
+        assert!(rb.completed, "background machine step must not be blocked by ship_claimed: {rb:?}");
+        let _ = stop_tx.send(());
+    };
+    let (_state, ()) = tokio::join!(daemon, scripts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_takeover_via_stop_and_stack_evicts_script_with_owner_stopped() {
+    let (dir, config) = in_folder("script_owner_takeover");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    // Owner adds a foreground mission to stack.toml while a script holds the ship -> script evicted.
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let script_and_owner = async {
+        let mut t = fast_transport(ipc.clone(), "owned-script", ClaimMode::Normal, routine_rights());
+        let cfg = ScriptRunConfig {
+            script_id: "owned-script".into(),
+            heartbeat_interval: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let run = run_script(
+            "fly(travel(point=[100.0, 0.0, 0.0]))\nsleep(5)\nfly(travel(point=[200.0, 0.0, 0.0]))\n",
+            &cfg,
+            &mut t,
+        );
+        let takeover = async {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            put_on_stack(&dir, r#"[{"do": "travel", "point": [300.0, 0.0, 0.0]}]"#);
+        };
+        let (rep, ()) = tokio::join!(run, takeover);
+        let rep = rep.unwrap();
+        assert!(rep.evicted_reason.is_some(), "owner stack takeover must evict active script: {rep:?}");
+        let _ = stop_tx.send(());
+    };
+    let (_state, ()) = tokio::join!(daemon, script_and_owner);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Simulated flaky comms transport that drops the link after `Fly` is delivered and reconnects
+/// on poll, verifying the daemon finishes the order under guard and never flies it twice.
+struct FlakyCommsTransport {
+    inner: LocalDaemonTransport,
+    drops_remaining: Arc<AtomicUsize>,
+    fly_calls: Arc<AtomicUsize>,
+}
+
+impl ScriptTransport for FlakyCommsTransport {
+    async fn fly(
+        &mut self,
+        order_id: &str,
+        steps: Vec<MissionStep>,
+        opts: FlyOptions,
+    ) -> Result<OrderOutcome> {
+        self.fly_calls.fetch_add(1, Ordering::Relaxed);
+        // Simulate first Fly reaching the daemon while the return reply is dropped on the link:
+        // send Fly once directly, drop the reply, then re-enter LocalDaemonTransport::fly with the
+        // EXACT SAME order_id (matching CommsScriptTransport's reconnect retry).
+        let req = ScriptRequest::Fly {
+            script_id: self.inner.script_id.clone(),
+            claim_seq: self.inner.claim_seq,
+            order_id: order_id.to_owned(),
+            steps: steps.clone(),
+            requires: opts.requires.clone(),
+            when_attacked: opts.when_attacked,
+            max_death_chance: opts.max_death_chance,
+            avoid_zones: opts.avoid_zones.clone(),
+            allow_rights: self.inner.allow_rights.clone(),
+            mode: self.inner.mode,
+        };
+        let _dropped_reply = self
+            .inner
+            .ipc
+            .round_trip("flaky-initial", req, Duration::from_secs(5))
+            .await?;
+        if self.drops_remaining.load(Ordering::Relaxed) > 0 {
+            self.drops_remaining.fetch_sub(1, Ordering::Relaxed);
+            // Link is offline while the remote ship finishes the order under its own guard.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        // Reconnect and re-send/poll with the exact same order_id -> daemon returns stored outcome.
+        self.inner.fly(order_id, steps, opts).await
+    }
+
+    async fn see(&mut self, what: &str) -> Result<Value> {
+        self.inner.see(what).await
+    }
+
+    async fn heartbeat(&mut self) -> Result<HeartbeatStatus> {
+        self.inner.heartbeat().await
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        self.inner.release().await
+    }
+
+    fn has_claim(&self) -> bool {
+        self.inner.has_claim()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn link_lost_mid_order_reconnects_under_same_order_id_without_double_flying() {
+    let (dir, config) = in_folder("script_link_lost");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [800.0, 0.0, 0.0], 40.0);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let mut flaky = FlakyCommsTransport {
+        inner: fast_transport(ipc.clone(), "remote-script", ClaimMode::Normal, routine_rights()),
+        drops_remaining: Arc::new(AtomicUsize::new(1)),
+        fly_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let cfg = ScriptRunConfig { script_id: "remote-script".into(), ..Default::default() };
+    let script = async {
+        let rep = run_script("r = fly(travel(point=[800.0, 0.0, 0.0]))\nassert r.done\n", &cfg, &mut flaky)
+            .await
+            .unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (state, rep) = tokio::join!(daemon, script);
+    assert!(rep.completed, "{rep:?}");
+    assert_eq!(rep.orders_sent, 1);
+    assert_eq!(state.order_outcomes["remote-script:1"].state, OrderState::Done);
+    assert!(norm(sub(game.position, [800.0, 0.0, 0.0])) < 250.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn attack_player_refused_without_right_and_json_wrapper_fuel_advisory_unknown_step() {
+    let (dir, config) = in_folder("script_rights_and_json");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(SYS_A);
+    overlay.fuel.home_point = Some([500_000.0, 0.0, 0.0]);
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 40.0);
+    game.fuel_kg = 100.0; // Below return-home reserve -> triggers fuel advisory without refusing.
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let checks = async {
+        // 1. Attack on a player without Right::AttackPlayer is refused with missing_right.
+        let mut t_no_right = fast_transport(ipc.clone(), "pvp-denied", ClaimMode::Normal, routine_rights());
+        let cfg1 = ScriptRunConfig { script_id: "pvp-denied".into(), ..Default::default() };
+        let rep1 = run_script(
+            "r = fly(kite_drill(pilot=42))\nassert r.state == 'refused' and r.reason == 'missing_right', f'{r.state}:{r.reason}'\n",
+            &cfg1,
+            &mut t_no_right,
+        )
+        .await
+        .unwrap();
+        assert!(rep1.completed, "attack without right must be refused as missing_right: {rep1:?}");
+
+        // 2. Unknown step name and unknown field are refused with valid names/fields.
+        let mut t_bad = fast_transport(ipc.clone(), "bad-step", ClaimMode::Normal, routine_rights());
+        let cfg2 = ScriptRunConfig { script_id: "bad-step".into(), ..Default::default() };
+        let rep2 = run_script(
+            "r = fly(wait(bogus_field=1))\n",
+            &cfg2,
+            &mut t_bad,
+        )
+        .await
+        .unwrap();
+        assert!(!rep2.completed);
+        assert!(
+            rep2.error.as_deref().is_some_and(|e| e.contains("valid fields")),
+            "unknown field must name valid fields: {:?}",
+            rep2.error
+        );
+
+        // 3. Existing JSON step list with `requires` gets the same requirement check.
+        let json_path = dir.join("req.json");
+        std::fs::write(
+            &json_path,
+            r#"{"requires": {"modules": ["Nonexistent Supermodule"]}, "steps": [{"do": "wait", "seconds": 1}]}"#,
+        )
+        .unwrap();
+        let (wrapped_src, wrapped_args) = load_script_or_json(&json_path).unwrap();
+        let mut t_req = fast_transport(ipc.clone(), "json-req", ClaimMode::Normal, routine_rights());
+        let cfg3 = ScriptRunConfig {
+            script_id: "json-req".into(),
+            args: wrapped_args,
+            ..Default::default()
+        };
+        let rep3 = run_script(&wrapped_src, &cfg3, &mut t_req).await.unwrap();
+        assert!(!rep3.completed);
+        assert_eq!(rep3.outcomes[0].state, OrderState::Refused);
+        assert_eq!(rep3.outcomes[0].reason, "missing_requirement");
+
+        // 4. Valid JSON step list runs and carries fuel-home advisory in text without refusing.
+        let ok_path = dir.join("ok.json");
+        std::fs::write(&ok_path, r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+        let (ok_src, ok_args) = load_script_or_json(&ok_path).unwrap();
+        let mut t_ok = fast_transport(ipc.clone(), "json-ok", ClaimMode::Normal, routine_rights());
+        let cfg4 = ScriptRunConfig {
+            script_id: "json-ok".into(),
+            args: ok_args,
+            ..Default::default()
+        };
+        let rep4 = run_script(&ok_src, &cfg4, &mut t_ok).await.unwrap();
+        assert!(rep4.completed, "{rep4:?}");
+        assert_eq!(rep4.outcomes[0].state, OrderState::Done);
+        assert!(
+            rep4.outcomes[0].text.contains("fuel advisory"),
+            "expected fuel advisory in text, got {:?}",
+            rep4.outcomes[0].text
+        );
+
+        // 5. see("ship") returns structured telemetry without touching the game directly.
+        let mut t_see = fast_transport(ipc.clone(), "see-test", ClaimMode::Normal, routine_rights());
+        let cfg5 = ScriptRunConfig { script_id: "see-test".into(), ..Default::default() };
+        let rep5 = run_script(
+            "s = see('ship')\nassert s['in_space'] is True and 'fuel_kg' in s\n",
+            &cfg5,
+            &mut t_see,
+        )
+        .await
+        .unwrap();
+        assert!(rep5.completed, "{rep5:?}");
+
+        let _ = stop_tx.send(());
+    };
+    let (_state, ()) = tokio::join!(daemon, checks);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn harvest_zero_gain_fails_with_nothing_to_harvest() {
+    let (dir, config) = in_folder("script_harvest_zero");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    // Add an online Cutting Laser so harvest runs the search and finds 0 rocks -> nothing_to_harvest.
+    game.mock.set_default(
+        "list_modules",
+        json!({"modules": [{"module_id": "laser-1", "type_name": "Cutting Laser", "online": true}]}),
+    );
+    game.mock.set_default(
+        "list_charges",
+        json!({"loaded": {"type_name": "M-Lens", "health": 1.0}, "available": []}),
+    );
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let script = async {
+        let mut t = fast_transport(ipc.clone(), "miner", ClaimMode::Normal, routine_rights());
+        let cfg = ScriptRunConfig { script_id: "miner".into(), ..Default::default() };
+        let rep = run_script(
+            "r = fly(harvest(kind='Spar', max_cuts=1))\nassert r.state == 'failed' and r.reason == 'nothing_to_harvest', f'{r.state}:{r.reason}:{r.text}'\n",
+            &cfg,
+            &mut t,
+        )
+        .await
+        .unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (_state, rep) = tokio::join!(daemon, script);
+    assert!(rep.completed, "script should observe failed/nothing_to_harvest: {rep:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_killed_after_start_job_accepted_recovers_without_starting_twice() {
+    // 1. Craft crash: daemon dispatches `start_job` (game accepts and starts printing), then
+    //    daemon is hard-killed (dropped WITHOUT calling state.save()) BEFORE booking the answer.
+    //    Fresh daemon loads only what was persisted before dispatch, adopts the live printer job,
+    //    collects once, and NEVER calls `start_job` a second time.
+    let (dir, config) = in_folder("script_craft_crash");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(8.0);
+        p.is_for_emergencies = true;
+    }
+    let printer = Rc::clone(&game.printer);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon_task = async {
+        // Phase 1: run until `start_job` is accepted by the game (printer.started.len() == 1),
+        // then drop the session immediately WITHOUT calling state.save()!
+        {
+            let mut s1 = begin(&mut game, &config, &overlay).await;
+            tokio::select! {
+                _ = s1.run() => {}
+                _ = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if !printer.borrow().started.is_empty() {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        }
+        // Phase 2: fresh daemon starts from disk only, adopts the running job, collects it once.
+        run_daemon_until(&mut game, &config, &overlay, stop_rx).await
+    };
+    let script_task = async {
+        let mut t = fast_transport(ipc.clone(), "crafter", ClaimMode::Normal, routine_rights());
+        let cfg = ScriptRunConfig { script_id: "crafter".into(), ..Default::default() };
+        let rep = run_script(
+            "r = fly(craft(module='Emergency Printer', recipe_id=300, runs=1))\nassert r.done, f'{r.state}:{r.reason}:{r.text}'\n",
+            &cfg,
+            &mut t,
+        )
+        .await
+        .unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (_state, rep) = tokio::join!(daemon_task, script_task);
+    assert!(rep.completed, "craft script should recover cleanly after crash: {rep:?}");
+    assert_eq!(
+        game.printer.borrow().started.len(),
+        1,
+        "start_job must be called ONCE across mid-craft daemon crash, got {:?}",
+        game.printer.borrow().started
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Non-idempotent step crash (`can_put`): simulate persisted state where `can_put` was
+    //    marked `in_flight` right before the daemon died; restarted daemon must refuse to run
+    //    `can_put` a second time and fail the order with `outcome_unknown`.
+    let (dir2, config2) = in_folder("script_can_put_crash");
+    let state_path2 = config2.status_file.with_file_name("daemon_state.json");
+    let mut pre = ArbiterState {
+        file: Some(state_path2.clone()),
+        ..ArbiterState::default()
+    };
+    let mut goal = mission_to_active_goal(
+        "canner:1",
+        2,
+        "order-canner:1",
+        &parse_mission_str(r#"[{"do": "can_put", "items": {"Water": 50}}]"#).unwrap(),
+    )
+    .unwrap();
+    goal.order_id = Some("canner:1".into());
+    goal.script_id = Some("canner".into());
+    let can_put_step = match &goal.goal {
+        GoalKind::DelegatedStep { step, .. } => {
+            assert!(crate::arbiter::step_is_non_idempotent(step));
+            step.clone()
+        }
+        other => panic!("expected DelegatedStep, got {other:?}"),
+    };
+    pre.goals.push(goal);
+    let fake_win = CommandProposal {
+        priority: 2,
+        goal_id: "canner:1".into(),
+        resource: ResourceSlot::CargoTransfer,
+        command: ShipCommand::ExecuteStep {
+            step: can_put_step,
+            known_wrecks: Vec::new(),
+            drill_reach_m: None,
+            drill_standoff_m: None,
+            has_following_drill: false,
+            next_drill_pilot: None,
+        },
+        reason: "test".into(),
+    };
+    crate::arbiter::mark_goal_in_flight(&mut pre.goals, &fake_win);
+    pre.save().unwrap();
+
+    let mut game2 = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    let (stop2_tx, stop2_rx) = oneshot::channel::<()>();
+    let waiter = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(saved) = ArbiterState::load(&state_path2)
+                && saved.order_outcomes.contains_key("canner:1")
+            {
+                let _ = stop2_tx.send(());
+                break;
+            }
+        }
+    };
+    let (final2, ()) = tokio::join!(run_daemon_until(&mut game2, &config2, &overlay, stop2_rx), waiter);
+    let out2 = final2.order_outcomes.get("canner:1").expect("outcome recorded");
+    assert_eq!(out2.state, OrderState::Failed);
+    assert_eq!(out2.reason, "outcome_unknown", "{out2:?}");
+    assert_eq!(game2.calls.get("jettison"), None, "must never re-jettison after crash");
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn real_step_errors_produce_expected_reason_codes() {
+    let (dir, config) = in_folder("script_real_reasons");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(SYS_A);
+    overlay.fuel.home_point = Some([500_000.0, 0.0, 0.0]);
+    overlay.fuel.home_mission = Some("route".into());
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    game.fuel_kg = 0.0; // Empty tank -> cast fails with low_fuel.
+    game.mock.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 501, "name": "Emergency Printer", "job": null}]}),
+    );
+    game.mock.set_default(
+        "list_modules",
+        json!({"modules": [
+            {"module_id": "laser-1", "type_name": "Cutting Laser", "online": true},
+            {"module_id": 501, "type_name": "Emergency Printer", "online": true}
+        ]}),
+    );
+    game.mock.set_default(
+        "list_charges",
+        json!({"loaded": {"type_name": "M-Lens", "health": 1.0}, "available": []}),
+    );
+    game.mock.set_default(
+        "list_cargo",
+        json!({
+            "items": [{"item_id": 9001, "type_name": "Pyroxenite", "quantity": 10.0, "volume": 5.0, "container_id": 1}],
+            "containers": [{"container_id": 1, "capacity": 100.0, "free": 95.0, "dedicated": false}]
+        }),
+    );
+    game.mock.set_default(
+        "list_recipes",
+        json!({"recipes": [
+            {
+                "recipe_id": 700,
+                "name": "Short Recipe",
+                "inputs_per_run": [{"name": "Pyroxenite", "per_run": 50.0, "stacks": [{"item_id": 9001, "type_name": "Pyroxenite", "quantity": 10.0}]}],
+                "outputs_per_run": [{"type_name": "Widget", "per_run": 1.0, "volume": 10.0}]
+            },
+            {
+                "recipe_id": 701,
+                "name": "Giant Hold",
+                "inputs_per_run": [{"name": "Pyroxenite", "per_run": 1.0, "stacks": [{"item_id": 9001, "type_name": "Pyroxenite", "quantity": 10.0}]}],
+                "outputs_per_run": [{"type_name": "Cargo Hold", "per_run": 1.0, "volume": 384.0}]
+            }
+        ]}),
+    );
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let script = async {
+        let mut t = fast_transport(ipc.clone(), "real-reasons", ClaimMode::Normal, routine_rights());
+        let cfg = ScriptRunConfig { script_id: "real-reasons".into(), ..Default::default() };
+        let src = r#"
+r_harv = fly(harvest(kind='Spar', max_cuts=1))
+assert r_harv.state == 'failed' and r_harv.reason == 'nothing_to_harvest', f'harv: {r_harv.state}:{r_harv.reason}:{r_harv.text}'
+
+r_far = fly(travel(point=[5.0e12, 0.0, 0.0]))
+assert r_far.state == 'failed' and r_far.reason == 'way_blocked', f'far: {r_far.state}:{r_far.reason}:{r_far.text}'
+
+r_gone = fly(travel(target={'assembly': 'Nonexistent Hull XYZ'}))
+assert r_gone.state == 'failed' and r_gone.reason == 'target_gone', f'gone: {r_gone.state}:{r_gone.reason}:{r_gone.text}'
+
+r_fuel = fly(cast(point=[1.0e12, 0.0, 0.0], refuel=False))
+assert r_fuel.state == 'failed' and r_fuel.reason == 'low_fuel', f'fuel: {r_fuel.state}:{r_fuel.reason}:{r_fuel.text}'
+
+r_mat = fly(craft(module='Emergency Printer', recipe_id=700, runs=1))
+assert r_mat.state == 'failed' and r_mat.reason == 'missing_materials', f'mat: {r_mat.state}:{r_mat.reason}:{r_mat.text}'
+
+r_big = fly(craft(module='Emergency Printer', recipe_id=701, runs=1))
+assert r_big.state == 'failed' and r_big.reason == 'hold_full', f'big: {r_big.state}:{r_big.reason}:{r_big.text}'
+"#;
+        let rep = run_script(src, &cfg, &mut t).await.unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (_state, rep) = tokio::join!(daemon, script);
+    assert!(rep.completed, "real step errors must produce expected reason codes: {rep:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn craft_with_when_attacked_claims_and_releases_and_owner_stack_cancels_in_flight_script_step() {
+    let (dir, config) = in_folder("script_claim_and_cancel");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [100_000.0, 0.0, 0.0], 40.0);
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(1.0);
+        p.is_for_emergencies = true;
+    }
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let run = async {
+        // 1. A background `craft` with `when_attacked='fight'` acquires a ship claim via daemon
+        //    claim_seq and releases it cleanly on script exit (verifying has_claim() tracks daemon).
+        let mut t1 = fast_transport(
+            ipc.clone(),
+            "combat-craft",
+            ClaimMode::Normal,
+            Right::ALL.to_vec(),
+        );
+        let cfg1 = ScriptRunConfig { script_id: "combat-craft".into(), ..Default::default() };
+        let rep1 = run_script(
+            "r = fly(craft(module='Emergency Printer', recipe_id=300, runs=1), when_attacked='fight')\nassert r.done, f'{r.state}:{r.reason}:{r.text}'\n",
+            &cfg1,
+            &mut t1,
+        )
+        .await
+        .unwrap();
+        assert!(rep1.completed, "{rep1:?}");
+        assert!(!t1.has_claim(), "claim must be released when script exits");
+        let saved1 = ArbiterState::load(&config.status_file.with_file_name("daemon_state.json")).unwrap();
+        assert!(saved1.script_claim.is_none(), "daemon claim must be released cleanly: {:?}", saved1.script_claim);
+
+        // 2. Owner stacking a foreground mission while a long script flight step is running inside
+        //    MachineWork::beside cancels the script step promptly and evicts with owner_stopped.
+        let mut t2 = fast_transport(ipc.clone(), "long-flight", ClaimMode::Normal, routine_rights());
+        let cfg2 = ScriptRunConfig { script_id: "long-flight".into(), ..Default::default() };
+        let started = Instant::now();
+        let flight = run_script(
+            "r = fly(travel(point=[500000.0, 0.0, 0.0]))\n",
+            &cfg2,
+            &mut t2,
+        );
+        let owner_takeover = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            put_on_stack(&dir, r#"[{"do": "travel", "point": [300.0, 0.0, 0.0]}]"#);
+        };
+        let (rep2, ()) = tokio::join!(flight, owner_takeover);
+        let rep2 = rep2.unwrap();
+        assert!(
+            rep2.evicted_reason.is_some()
+                || rep2.outcomes.iter().any(|o| o.reason == "owner_stopped"),
+            "owner stack takeover must evict in-flight script step: {rep2:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "evicted script step should cancel promptly instead of flying all 100 km, elapsed {:?}",
+            started.elapsed()
+        );
+        let _ = stop_tx.send(());
+    };
+    let (_state, ()) = tokio::join!(daemon, run);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeating_wreck_round_returns_immediately_and_yields_to_claimed_script() {
+    let (dir, config) = in_folder("script_wreck_round");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let script = async {
+        let mut t = fast_transport(ipc.clone(), "wr-launcher", ClaimMode::Normal, routine_rights());
+        let cfg = ScriptRunConfig { script_id: "wr-launcher".into(), ..Default::default() };
+        let rep = run_script(
+            "r = fly(wreck_round(repeat=True, lookouts=[{'point': [200.0, 0.0, 0.0], 'beacons': []}]))\nassert r.done\n",
+            &cfg,
+            &mut t,
+        )
+        .await
+        .unwrap();
+        let _ = stop_tx.send(());
+        rep
+    };
+    let (state, rep) = tokio::join!(daemon, script);
+    assert!(rep.completed, "repeating wreck_round must return immediately as done: {rep:?}");
+    assert_eq!(rep.outcomes[0].state, OrderState::Done);
+    assert!(
+        state.script_claim.is_none(),
+        "launching repeating wreck_round must not hold an exclusive script claim"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

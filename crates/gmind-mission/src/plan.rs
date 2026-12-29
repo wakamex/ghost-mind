@@ -9,7 +9,7 @@ use crate::exec::jump::{Gate, casts_to_gate};
 use crate::exec::pace::{Patience, SOON};
 use crate::exec::shade;
 use crate::fuel::tank_fuel_kg;
-use crate::mission::{PermissionBlock, Requirements};
+use crate::mission::{Requirements, derive_mission_permissions};
 use crate::overlay::LocalOverlay;
 use crate::resolve::{
     DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, norm, resolve_mining_module, resolve_module,
@@ -17,7 +17,7 @@ use crate::resolve::{
 };
 use crate::runner::{RunOptions, RunReport, check_steps, fly_or_preview, look_before};
 use crate::safety::{SafetySnapshot, ensure_certified};
-use crate::stack::{MergedStep, ResourceConflict, StackedMission, StackedMissionSummary, merge_mission_stack, needs_of, vet};
+use crate::stack::{MergedStep, ResourceConflict, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
 use crate::step::{MissionStep, Step, Target};
 use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
@@ -38,8 +38,12 @@ pub struct ExecutionPlan {
     pub format: u32,
     pub plan_sha256: String,
     pub missions: Vec<StackedMissionSummary>,
-    /// What the steps need.
-    pub allow: PermissionBlock,
+    /// Scopes used by the planned steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Actions used by the planned steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
     pub conflicts: Vec<ResourceConflict>,
     pub planned_at_epoch_s: u64,
     pub solar_system_id: u64,
@@ -95,7 +99,13 @@ pub async fn build_plan(
     options: &RunOptions,
 ) -> Result<ExecutionPlan> {
     vet(missions, true, options)?;
-    let allow = needs_of(missions);
+    let all_steps: Vec<MissionStep> = missions
+        .iter()
+        .flat_map(|sm| sm.mission.steps.iter().cloned())
+        .collect();
+    let (scopes_set, actions_set) = derive_mission_permissions(&all_steps);
+    let scopes: Vec<String> = scopes_set.into_iter().collect();
+    let actions: Vec<String> = actions_set.into_iter().collect();
     let (missions, mut steps, conflicts) = merge_mission_stack(missions)?;
     let snap = look(client, &missions, &steps, options).await?;
     check_all_requirements(client, &missions).await?;
@@ -114,7 +124,8 @@ pub async fn build_plan(
         format: PLAN_FORMAT,
         plan_sha256: String::new(),
         missions,
-        allow,
+        scopes,
+        actions,
         conflicts,
         planned_at_epoch_s: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs()),
         solar_system_id: snap.solar_system_id,
@@ -818,7 +829,6 @@ pub async fn apply_plan(
 ) -> Result<RunReport> {
     plan.verify_hash()?;
     let steps: Vec<_> = plan.steps.iter().map(|planned| MissionStep::new(planned.step.clone())).collect();
-    plan.allow.cover(&steps)?;
     check_steps(&steps, options)?;
 
     let overlay = &options.overlay;
@@ -891,10 +901,10 @@ pub struct PlanDiff {
 /// resolved destination or target deltas before applying.
 pub fn diff_plans(old: &ExecutionPlan, new: &ExecutionPlan) -> PlanDiff {
     use std::collections::BTreeSet;
-    let old_scopes: BTreeSet<&str> = old.allow.scopes.iter().map(String::as_str).collect();
-    let new_scopes: BTreeSet<&str> = new.allow.scopes.iter().map(String::as_str).collect();
-    let old_actions: BTreeSet<&str> = old.allow.actions.iter().map(String::as_str).collect();
-    let new_actions: BTreeSet<&str> = new.allow.actions.iter().map(String::as_str).collect();
+    let old_scopes: BTreeSet<&str> = old.scopes.iter().map(String::as_str).collect();
+    let new_scopes: BTreeSet<&str> = new.scopes.iter().map(String::as_str).collect();
+    let old_actions: BTreeSet<&str> = old.actions.iter().map(String::as_str).collect();
+    let new_actions: BTreeSet<&str> = new.actions.iter().map(String::as_str).collect();
 
     let scopes_added: Vec<String> = new_scopes
         .difference(&old_scopes)
@@ -1164,7 +1174,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let mission = alone(
-            "mission \"Safe Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
+            r#"{"name": "Safe Shade", "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#,
         );
         let overlay = LocalOverlay {
             avoid_zones: vec![AvoidZone {
@@ -1195,20 +1205,23 @@ mod tests {
         let salves = json!({"items": [{"type_name": "Thermal Salve", "quantity": 3.0}], "containers": [{"free": 500.0}]});
         client.set_default("list_cargo", salves);
         client.set_default("list_modules", json!({"modules": []}));
-        let mission = |id: &str, requires: &str, step: &str| {
-            let text = format!("mission \"{id}\"\nallow scopes observe, nav, ship\n{requires}\n---\n{step}\n");
+        let mission = |id: &str, requires: Value, steps: Value| {
+            let text = json!({"name": id, "requires": requires, "steps": steps}).to_string();
             let mission = parse_mission_doc_str(&text).unwrap();
             StackedMission { assignment_id: None, id: id.into(), priority: 1, source: None, mission }
         };
-        let shade = "travel category:Asteroid shade";
+        let shade = json!({"do": "travel", "target": {"category": "Asteroid"}, "shade": true});
         let options = RunOptions::default();
-        let both = [mission("one", "require salves >= 1", shade), mission("two", "require salves >= 3", shade)];
+        let both = [
+            mission("one", json!({"min_salves": 1}), json!([shade])),
+            mission("two", json!({"min_salves": 3}), json!([shade])),
+        ];
         assert_eq!(build_plan(&mut client, &both, &options).await.unwrap().required_salves, 3);
         for (other, refusal) in [
-            (mission("two", "require module \"Refinery\"", shade), "mission \"two\": mission requirement not met"),
-            (mission("two", "", &format!("{shade}\ntravel type:Stargate shade")), "planning step 2 of \"two\": "),
+            (mission("two", json!({"modules": ["Refinery"]}), json!([shade])), "mission \"two\": mission requirement not met"),
+            (mission("two", json!({}), json!([shade, {"do": "travel", "target": {"type": "Stargate"}, "shade": true}])), "planning step 2 of \"two\": "),
         ] {
-            let error = build_plan(&mut client, &[mission("one", "", shade), other], &options).await.unwrap_err();
+            let error = build_plan(&mut client, &[mission("one", json!({}), json!([shade])), other], &options).await.unwrap_err();
             assert!(format!("{error:#}").starts_with(refusal), "{error:#}");
         }
     }
@@ -1218,7 +1231,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let mission = alone(
-            "mission \"Safe Shade\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
+            r#"{"name": "Safe Shade", "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#,
         );
         let opts = RunOptions {
             poll_interval: Duration::ZERO,
@@ -1235,13 +1248,6 @@ mod tests {
         tampered.steps[0].destination = Some([99_999.0, 0.0, 0.0]);
         let why = format!("{:#}", apply_plan(&mut client, &tampered, &opts).await.unwrap_err());
         assert!(why.contains("integrity check failed"), "{why}");
-
-        // Its steps may not need more than it allows, also when the hash is right.
-        let mut narrow = plan.clone();
-        narrow.allow.scopes = vec!["observe".into()];
-        narrow.plan_sha256 = narrow.compute_hash().unwrap();
-        let why = format!("{:#}", apply_plan(&mut client, &narrow, &opts).await.unwrap_err());
-        assert!(why.contains("scope \"nav\""), "{why}");
 
         // Applying cleanly flies to the exact frozen coordinates.
         let report = apply_plan(&mut client, &plan, &opts)
@@ -1260,9 +1266,14 @@ mod tests {
     async fn a_plan_keeps_each_way_and_names_the_object_in_whose_shade_a_travel_ends() {
         let mut client = MockClient::new();
         seed_space(&mut client);
-        let steps = "travel point 20000 0 0\nroute 20000 0 0\nshade clearance=400\ntravel category:Asteroid shade";
-        let mission = format!("mission \"Ways\"\nallow scopes observe, nav, ship\n---\n{steps}\n");
-        let mission = alone(&mission);
+        let mission = alone(
+            r#"{"name": "Ways", "steps": [
+                {"do": "travel", "point": [20000, 0, 0]},
+                {"do": "route", "point": [20000, 0, 0]},
+                {"do": "shade", "clearance": 400},
+                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true}
+            ]}"#,
+        );
         let opts = RunOptions::default();
         let plan = build_plan(&mut client, &mission, &opts).await.unwrap();
         let ways: Vec<_> = plan.steps.iter().map(|planned| match &planned.step {
@@ -1283,7 +1294,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let sunlit_mission = alone(
-            "mission \"Unsafe Sunlit\"\nallow scopes observe, nav, ship\n---\nroute 20000 0 0\n",
+            r#"{"name": "Unsafe Sunlit", "steps": [{"do": "route", "point": [20000, 0, 0]}]}"#,
         );
         let err = build_plan(&mut client, &sunlit_mission, &RunOptions::default())
             .await
@@ -1309,7 +1320,7 @@ mod tests {
             }),
         );
         let harvest_mission = alone(
-            "mission \"Overfull\"\nallow scopes observe, nav, cargo, ship, industry\n---\nharvest Silicate stock=500 yields=\"Silica:1\"\nshade\n",
+            r#"{"name": "Overfull", "steps": [{"do": "harvest", "kind": "Silicate", "stock": 500, "yields": {"Silica": 1}}, {"do": "shade"}]}"#,
         );
         let err2 = build_plan(&mut client2, &harvest_mission, &RunOptions::default())
             .await
@@ -1327,7 +1338,7 @@ mod tests {
             }),
         );
         let long_sun_mission = alone(
-            "mission \"Long Sunlit Leg\"\nrequire salves >= 3\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\n",
+            r#"{"name": "Long Sunlit Leg", "requires": {"min_salves": 3}, "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#,
         );
         let err3 = build_plan(&mut client3, &long_sun_mission, &RunOptions::default())
             .await
@@ -1403,10 +1414,10 @@ mod tests {
             {"module_id": 3, "type_name": "Leap Twin Booster", "online": true},
         ]);
         let leg_130km = alone(
-            "mission \"130km\"\nallow scopes observe, nav, ship\n---\ntravel point 140000 0 0\nshade\n",
+            r#"{"name": "130km", "steps": [{"do": "travel", "point": [140000, 0, 0]}, {"do": "shade"}]}"#,
         );
         let leg_200km = alone(
-            "mission \"200km\"\nallow scopes observe, nav, ship\n---\ntravel point 210000 0 0\nshade\n",
+            r#"{"name": "200km", "steps": [{"do": "travel", "point": [210000, 0, 0]}, {"do": "shade"}]}"#,
         );
 
         let mut cold_starter = make_client(15.0, 0.0, starter_mods.clone());

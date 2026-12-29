@@ -699,7 +699,7 @@ mod tests {
     use super::*;
     use crate::exec::leap_game::{LeapGame, Shield};
     use crate::lint::{LintOptions, Severity, lint_mission};
-    use crate::mission::{format_mission_text, parse_mission_doc_str};
+    use crate::mission::parse_mission_doc_str;
     use crate::runner::run_steps;
     use crate::step::parse_mission_str;
     use ghost_world::shapes::add;
@@ -801,16 +801,14 @@ mod tests {
     }
 
     #[test]
-    fn duo_cast_plain_text_round_trips_and_passes_strict_lint() {
-        let src = "\
-mission \"Duo Hop\"
-format 1
-allow scopes observe, nav, ship
-allow actions duo_cast
----
-duo_cast carry partner=\"Wingman\" point 100000 0 0 refuel gap_m=30 wait_s=120
-duo_cast ride partner=\"Lead\" gate_to \"SYS-B\"
-";
+    fn duo_cast_json_round_trips_and_passes_strict_lint() {
+        let src = r#"{
+            "name": "Duo Hop",
+            "steps": [
+                {"do": "duo_cast", "role": "carry", "partner": "Wingman", "point": [100000.0, 0.0, 0.0], "refuel": true, "gap_m": 30.0, "wait_s": 120},
+                {"do": "duo_cast", "role": "ride", "partner": "Lead", "gate_to": "SYS-B"}
+            ]
+        }"#;
         let doc = parse_mission_doc_str(src).unwrap();
         let report = lint_mission(&doc, LintOptions { strict: true });
         assert!(
@@ -818,9 +816,8 @@ duo_cast ride partner=\"Lead\" gate_to \"SYS-B\"
             "{:?}",
             report.diagnostics
         );
-        let formatted = format_mission_text(&doc).unwrap();
-        let reparsed = parse_mission_doc_str(&formatted).unwrap();
-        assert_eq!(doc.steps, reparsed.steps);
+        let round = parse_mission_doc_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(doc.steps, round.steps);
     }
 
     #[tokio::test(start_paused = true)]

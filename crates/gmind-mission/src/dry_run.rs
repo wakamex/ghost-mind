@@ -546,7 +546,6 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             point,
             refuel,
             shade,
-            if_below_kg,
         } => {
             json!({
                 "action": "go_home",
@@ -555,7 +554,6 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "point": point.or(options.overlay.fuel.home_point),
                 "refuel": refuel,
                 "shade": shade,
-                "if_below_kg": if_below_kg,
             })
         }
         Step::CrecheExit { outfit, require_leap, take_all } => {

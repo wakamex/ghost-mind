@@ -2337,14 +2337,12 @@ mod tests {
         let step_mission = json!({
             "format": 1,
             "name": "Step Avoid Bad Field",
-            "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["wreck_round"]},
             "steps": [{"do": "wreck_round", "refuel": false, "return_to": HERE, "avoid_zones": [zone]}]
         })
         .to_string();
         let header_mission = json!({
             "format": 1,
             "name": "Avoid Bad Field",
-            "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["wreck_round"]},
             "avoid_zones": [zone],
             "steps": [{"do": "wreck_round", "refuel": false, "return_to": HERE}]
         })

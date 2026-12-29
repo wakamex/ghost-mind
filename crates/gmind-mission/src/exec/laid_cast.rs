@@ -1304,14 +1304,11 @@ mod tests {
         assert!(locked.is_shielded(), "shield must stay up when player attacks/locks: {err:#}");
         assert_eq!(locked.laid.torches, 6);
 
-        // 4. Plain-text and JSON missions with beside_parked pass lint_single_order (usable over comms fly).
-        let text = "mission \"Breakout\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions shield, laid_cast\n---\nshield down beside_parked\nlaid_cast system=\"30000002\" beside_parked\n";
+        // 4. JSON missions with beside_parked pass lint_single_order (usable over comms fly).
+        let text = r#"{"name": "Breakout", "steps": [{"do": "shield", "up": false, "beside_parked": true}, {"do": "laid_cast", "system": "30000002", "beside_parked": true}]}"#;
         let doc = crate::mission::parse_mission_doc_str(text).unwrap();
         let lint = crate::lint::lint_single_order(&doc);
         assert!(!lint.has_errors(), "comms single-order lint must accept beside_parked: {:?}", lint.diagnostics);
-        let formatted = crate::mission::format_mission_text(&doc).unwrap();
-        assert!(formatted.contains("shield down beside_parked"), "{formatted}");
-        assert!(formatted.contains("beside_parked"), "{formatted}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1358,13 +1355,11 @@ mod tests {
             .unwrap();
         assert_eq!((via_home.system_id(), via_home.laid.torches), (SYS_B, 5));
 
-        // 4. Plain-text and JSON round-trip + comms single-order lint accept `one_way`.
-        let text = "mission \"Onward\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions laid_cast\n---\nlaid_cast system=\"30000002\" along=\"Partner\" one_way\n";
+        // 4. JSON round-trip + comms single-order lint accept `one_way`.
+        let text = r#"{"name": "Onward", "steps": [{"do": "laid_cast", "system": "30000002", "along": ["Partner"], "one_way": true}]}"#;
         let doc = crate::mission::parse_mission_doc_str(text).unwrap();
         let lint = crate::lint::lint_single_order(&doc);
         assert!(!lint.has_errors(), "single-order lint must accept one_way: {:?}", lint.diagnostics);
-        let formatted = crate::mission::format_mission_text(&doc).unwrap();
-        assert!(formatted.contains("one_way"), "{formatted}");
     }
 
     #[tokio::test]
@@ -1675,15 +1670,13 @@ mod tests {
         assert_eq!(miss_then_hit.system_id(), SYS_B);
         assert_eq!(done["torches_left"], json!(0.0));
 
-        // 4. Plain-text and JSON round-trip + lint accept valid min_chance and reject out-of-range.
-        let text = "mission \"Far\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions laid_cast\n---\nlaid_cast system=\"SYS-B\" size_ls=50000 one_way min_chance=0.65\n";
+        // 4. JSON round-trip + lint accept valid min_chance and reject out-of-range.
+        let text = r#"{"name": "Far", "steps": [{"do": "laid_cast", "system": "SYS-B", "size_ls": 50000.0, "one_way": true, "min_chance": 0.65}]}"#;
         let doc = crate::mission::parse_mission_doc_str(text).unwrap();
         let lint = crate::lint::lint_single_order(&doc);
         assert!(!lint.has_errors(), "valid min_chance must pass lint: {:?}", lint.diagnostics);
-        let formatted = crate::mission::format_mission_text(&doc).unwrap();
-        assert!(formatted.contains("min_chance=0.65"), "{formatted}");
 
-        let bad_text = "mission \"Bad\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions laid_cast\n---\nlaid_cast system=\"SYS-B\" min_chance=0\n";
+        let bad_text = r#"{"name": "Bad", "steps": [{"do": "laid_cast", "system": "SYS-B", "min_chance": 0.0}]}"#;
         let bad_doc = crate::mission::parse_mission_doc_str(bad_text).unwrap();
         let bad_lint = crate::lint::lint_single_order(&bad_doc);
         assert!(

@@ -829,15 +829,14 @@ mod tests {
         let roster: TribeRoster = toml::from_str(&roster_toml).unwrap();
         assert_eq!(roster.officers.len(), 1);
 
-        let mission_src = r#"
-mission "Belt Shade Run"
-format 1
-allow scopes observe, nav, ship
-allow actions travel, wait
-param wait_s: seconds = 30 [5..120]
----
-travel category:Asteroid shade
-wait $wait_s
+        let mission_src = r#"{
+  "format": 1,
+  "name": "Belt Shade Run",
+  "steps": [
+    {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+    {"do": "wait", "seconds": 30}
+  ]
+}
 "#;
         let signed = kp.sign_mission_text(mission_src, None).unwrap();
         assert!(signed.contains(SIG_BLOCK_START));
@@ -860,7 +859,7 @@ wait $wait_s
         assert!(verify_signed_mission_text(&crlf_wrapped, &roster).is_ok());
 
         // Tampering with even one byte of the mission body fails verification.
-        let tampered = signed.replace("wait $wait_s", "wait 10");
+        let tampered = signed.replace("\"seconds\": 30", "\"seconds\": 10");
         let err = verify_signed_mission_text(&tampered, &roster).unwrap_err();
         assert!(format!("{err:#}").contains("INVALID SIGNATURE"));
 

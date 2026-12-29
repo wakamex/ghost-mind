@@ -98,7 +98,7 @@ const LANDING_HOLD_S: f64 = 7.1;
 /// weapons cannot fire while the Displacement Shield is raised).
 pub(crate) const MIN_SHIELD_DROP_S: f64 = 8.0;
 /// The ship leaves once its chance of dying, if they all attack, is above this.
-pub(crate) const MAX_DEATH_CHANCE: f64 = 0.10;
+pub const MAX_DEATH_CHANCE: f64 = 0.10;
 /// Loss/death probability threshold above which a newcomer would probably beat us during an active fight.
 pub(crate) const PROBABLE_LOSS: f64 = 0.50;
 /// Highest `group_fire` death-chance limit a mission, order, or overlay may set (1.0 turns off leaving).

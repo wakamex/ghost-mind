@@ -2278,6 +2278,8 @@ fn upcoming_can_put_fuel_kg_reserves_fuel_and_stops_at_board_ship() {
                     completed: false,
                     next: None,
                     progress: Value::Null,
+                    in_flight: false,
+                    recovered_in_flight: false,
                 })
                 .collect(),
             cursor: 0,
@@ -2565,7 +2567,6 @@ async fn shield_down_respects_mission_max_death_chance_and_reports_stationary_ho
         &mission1,
         json!({
             "format": 1,
-            "allow": {"scopes": ["observe", "nav", "ship"], "actions": ["shield", "wait"]},
             "steps": [{"do": "shield", "up": false}, {"do": "wait", "seconds": 1}]
         })
         .to_string(),
@@ -2647,7 +2648,6 @@ async fn shield_down_respects_mission_max_death_chance_and_reports_stationary_ho
         json!({
             "format": 1,
             "max_death_chance": 0.50,
-            "allow": {"scopes": ["observe", "nav", "ship"], "actions": ["shield", "wait"]},
             "steps": [{"do": "shield", "up": false}, {"do": "wait", "seconds": 1}]
         })
         .to_string(),
@@ -2714,7 +2714,6 @@ async fn laid_cast_in_caustic_and_same_system_miss_stop_without_burning_torches(
         &mission1,
         json!({
             "format": 1,
-            "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["laid_cast"]},
             "steps": [{"do": "laid_cast", "system": "SYS-B", "size_ls": 32000, "one_way": true, "min_chance": 0.70}]
         })
         .to_string(),
@@ -2771,7 +2770,6 @@ async fn laid_cast_in_caustic_and_same_system_miss_stop_without_burning_torches(
         &mission2,
         json!({
             "format": 1,
-            "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["laid_cast"]},
             "steps": [{"do": "laid_cast", "system": "SYS-B", "size_ls": 50000, "one_way": true, "min_chance": 0.65}]
         })
         .to_string(),

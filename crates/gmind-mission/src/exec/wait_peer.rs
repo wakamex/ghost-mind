@@ -252,7 +252,7 @@ pub(crate) async fn execute_wait_peer(
 mod tests {
     use super::*;
     use crate::lint::{LintOptions, Severity, lint_mission};
-    use crate::mission::{format_mission_text, parse_mission_doc_str};
+    use crate::mission::parse_mission_doc_str;
     use crate::runner::{RunOptions, run_steps};
     use crate::spar::{Answer, Messenger, Received, parse_peer_state_records};
     use crate::step::parse_mission_str;
@@ -426,16 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn wait_peer_plain_text_round_trips_and_passes_strict_lint() {
-        let src = "\
-mission \"Follow Wingman\"
-format 1
-allow scopes observe
-allow actions wait_peer
----
-wait_peer peer=\"Wingman\" at_rest within_m=500 timeout_s=300
-wait_peer peer=\"Wingman\" mission=\"leg-1\" fail_on_peer_error system=\"SYS-B\" timeout_s=600
-";
+    fn wait_peer_json_round_trips_and_passes_strict_lint() {
+        let src = r#"{
+            "name": "Follow Wingman",
+            "steps": [
+                {"do": "wait_peer", "peer": "Wingman", "at_rest": true, "within_m": 500.0, "timeout_s": 300},
+                {"do": "wait_peer", "peer": "Wingman", "mission": "leg-1", "fail_on_peer_error": true, "system": "SYS-B", "timeout_s": 600}
+            ]
+        }"#;
         let doc = parse_mission_doc_str(src).unwrap();
         let report = lint_mission(&doc, LintOptions { strict: true });
         assert!(
@@ -443,8 +441,7 @@ wait_peer peer=\"Wingman\" mission=\"leg-1\" fail_on_peer_error system=\"SYS-B\"
             "{:?}",
             report.diagnostics
         );
-        let formatted = format_mission_text(&doc).unwrap();
-        let reparsed = parse_mission_doc_str(&formatted).unwrap();
+        let reparsed = parse_mission_doc_str(&serde_json::to_string(&doc).unwrap()).unwrap();
         assert_eq!(doc.steps, reparsed.steps);
     }
 }

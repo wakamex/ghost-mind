@@ -1578,16 +1578,20 @@ pub async fn execute_harvest(
             last_scan_summary.signatures_seen,
         );
     }
-    if let Some(target) = want_stock
-        && gained <= 0.0
-    {
+    if gained <= 0.0 {
         let why_note = last_cut_why
             .as_deref()
             .map_or_else(String::new, |w| format!(": {w}"));
+        if let Some(target) = want_stock {
+            bail!(
+                "harvest of \"{}\" yielded 0 wanted stock after {cuts} cut(s) (target {:.1}){why_note}",
+                params.kind,
+                target
+            );
+        }
         bail!(
-            "harvest of \"{}\" yielded 0 wanted stock after {cuts} cut(s) (target {:.1}){why_note}",
-            params.kind,
-            target
+            "harvest of \"{}\" yielded nothing aboard after {cuts} cut(s){why_note}",
+            params.kind
         );
     }
 

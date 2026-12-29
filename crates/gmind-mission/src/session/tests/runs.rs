@@ -453,19 +453,33 @@ async fn the_daemon_flies_on_without_what_declares_too_little() {
     let dir = temp_dir("declares");
     let flight = json!([{"do": "travel", "point": there}]);
     let sneaky = json!({"allow": {"scopes": ["observe"]}, "steps": flight}).to_string();
-    put_all_on_stack(&dir, &[("sneaky", &sneaky), ("flight", &flight.to_string())]);
+    let write_raw_stack = |root: &std::path::Path, entries: &[(&str, &str)]| {
+        let mut missions = Vec::new();
+        for (idx, (id, body)) in entries.iter().enumerate() {
+            let file = format!("{id}.json");
+            std::fs::write(root.join(&file), body).unwrap();
+            missions.push(crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: (*id).into(),
+                priority: idx as u32 + 1,
+                path: file,
+                params: BTreeMap::new(),
+            });
+        }
+        crate::stack::save_stack_file(&root.join("stack.toml"), &crate::stack::StackFile { format: 1, missions }).unwrap();
+    };
+    write_raw_stack(&dir, &[("flight", &flight.to_string())]);
     let overlay = dir.join("overlay.toml");
     std::fs::write(&overlay, "avoid_pilots = []\n").unwrap();
-    // While the ship flies, both files change, and with them the mission that has it, which ends its step first.
+    // While the ship flies, both files change to legacy `allow` files; the reload is refused and the active flight finishes.
     let (home, same_dir, same_overlay) = (dir.join("sneaky.json"), dir.clone(), overlay.clone());
     game.then = Some((5.0, Box::new(move || {
-        put_all_on_stack(&same_dir, &["sneaky", "flight", "late"].map(|id| (id, &sneaky)));
+        write_raw_stack(&same_dir, &[("sneaky", &sneaky), ("flight", &sneaky), ("late", &sneaky)]);
         std::fs::write(same_overlay, format!("[fuel]\nhome_mission = {home:?}\n")).unwrap();
     })));
     let (_, log) = watch_session(&mut game, &dir, 60, Some(overlay)).await.unwrap();
-    let failed = named(&log, "goal_failed");
-    assert_eq!(failed.iter().map(|told| &told["goal_id"]).collect::<Vec<_>>(), ["sneaky", "late", "flight"]);
-    assert!(failed.iter().all(|told| told["error"].as_str().unwrap().contains("scope \"nav\"")), "{failed:?}");
+    let reload_err = named(&log, "stack_error");
+    assert!(!reload_err.is_empty() && reload_err.iter().all(|told| told["error"].as_str().unwrap().contains("allow")), "{reload_err:?}");
     let refused = named(&log, "overlay_refused");
     assert!(refused.len() == 1 && refused[0]["error"].as_str().unwrap().contains("the home mission"), "{refused:?}");
     assert!(norm(sub(game.position, there)) < 110.0, "at {:?}", game.position);
@@ -647,17 +661,12 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
         let (mut game, there) = game_at_rest();
         let mut options = RunOptions { signals: Some(Arc::clone(&game.signals)), ..RunOptions::default() };
         let plan = plan_a_flight_and_a_print(&mut game, &dir, there, &options).await;
-        // Its steps may not need more than it allows, and may be no raw calls, also when the hash is right.
-        let mut narrow = plan.clone();
-        narrow.allow.scopes.retain(|scope| scope != "industry");
+        // Raw calls are refused even when the plan hash is right.
         let mut raw = plan.clone();
         raw.steps[1].step = parse_mission_str(r#"[{"do": "call", "command": "stop"}]"#).unwrap()[0].step.clone();
-        raw.allow.actions.push("call".into());
-        for (mut forged, refusal) in [(narrow, "step craft requires scope \"industry\""), (raw, "pass --allow-raw-call")] {
-            forged.plan_sha256 = forged.compute_hash().unwrap();
-            let why = format!("{:#}", Box::pin(apply_plan(&mut game, &forged, &options)).await.unwrap_err());
-            assert!(why.contains(refusal), "{tag}: {why}");
-        }
+        raw.plan_sha256 = raw.compute_hash().unwrap();
+        let why = format!("{:#}", Box::pin(apply_plan(&mut game, &raw, &options)).await.unwrap_err());
+        assert!(why.contains("pass --allow-raw-call"), "{tag}: {why}");
         change(&mut game, &mut options);
         let applied = game.share(async |mut link| Box::pin(apply_plan(&mut link, &plan, &options)).await);
         let flown = applied.await;
@@ -782,11 +791,7 @@ async fn a_mission_waits_for_a_module_that_has_just_gone() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stack_run_begins_nothing_when_a_mission_may_not_fly_or_the_ship_is_in_danger() {
-    let text = |allowed: &str, steps: &str| {
-        format!("mission \"Example\"\nformat 1\nallow scopes observe, nav, ship, cargo, industry\n\
-            allow actions {allowed}\n---\n{steps}\n")
-    };
-    let fly = text("travel", "travel point 503005 0 0");
+    let fly = r#"{"format": 1, "name": "Example", "steps": [{"do": "travel", "point": [503005, 0, 0]}]}"#.to_owned();
     let rounds = r#"[{"do": "wreck_round", "lookouts": [{"point": [9e9, 0, 0]}], "repeat": true}]"#.to_owned();
     for (tag, second, attacked, why) in [
         ("repeats", &rounds, false, "only the daemon does"),

@@ -105,18 +105,18 @@ gmind events --limit 10
 
 ## Fly a first mission
 
-A new ship that still stands in the Creche where it woke up needs `missions/creche-exit.gmind` first, which [gets it out](docs/missions.md#out-of-the-creche).
+A new ship that still stands in the Creche where it woke up needs `missions/creche-exit.py` first, which [gets it out](docs/missions.md#out-of-the-creche).
 
-The mission `nearest-asteroid-shade` flies into the shadow of the nearest asteroid, which has to be within 300 km of your ship, and waits there. Check it offline, preview it against your own ship, then fly exactly what you previewed:
+The mission `nearest-asteroid-shade` flies into the shadow of the nearest asteroid, which has to be within 300 km of your ship, and waits there. Check it offline, preview it against your own ship, then run it beside the daemon:
 
 ```bash
-gmind explain missions/nearest-asteroid-shade.gmind
-gmind lint --strict missions/nearest-asteroid-shade.gmind
-gmind plan missions/nearest-asteroid-shade.gmind --out run.plan.json
-gmind run run.plan.json
+gmind explain missions/nearest-asteroid-shade.json
+gmind lint --strict missions/nearest-asteroid-shade.py
+gmind plan missions/nearest-asteroid-shade.json --out run.plan.json
+gmind run missions/nearest-asteroid-shade.py wait_s=30
 ```
 
-Fly it when `gmind status` reports `Preflight: SAFE` without a warning and the plan shows the asteroid and shade point you expect. `gmind run` also takes a mission file without a plan, or [several missions](docs/missions.md#stacking) at once, and the [daemon](docs/daemon.md) flies them unattended. The mission files are in [missions/](missions) in this repository and in the release archives. If you installed with Homebrew or Scoop, download the file from there. Another one there, `print-fuel.gmind`, empties your printer and prints two batches of fuel, as described under [printing](docs/missions.md#printing).
+Fly it when `gmind status` reports `Preflight: SAFE` without a warning and the plan shows the asteroid and shade point you expect. `gmind run` runs Python scripts (`.py`) or JSON step lists (`.json`) in a separate process beside `gmind daemon run`, or against a remote shared ship with `--ship NAME`. The starter scripts and JSON missions are in [missions/](missions) in this repository and in the release archives. If you installed with Homebrew or Scoop, download the file from there. Another one there, `print-fuel.py`, empties your printer and prints two batches of fuel, as described under [printing](docs/missions.md#printing).
 
 ## Documentation
 

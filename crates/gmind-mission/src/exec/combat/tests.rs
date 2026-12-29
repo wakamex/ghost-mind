@@ -2508,23 +2508,15 @@ async fn a_pilot_drill_refuses_on_tribe_list_error_and_protects_live_tribe_membe
 #[tokio::test(start_paused = true)]
 async fn hunt_players_enforces_standing_rule_and_engages_flying_solo_target_with_or_without_duel_table() {
     use crate::lint::{LintOptions, Severity, lint_mission};
-    use crate::mission::{format_mission_text, parse_mission_doc_str};
+    use crate::mission::parse_mission_doc_str;
 
-    // 1. Plain-text round-trip, strict lint, and attack_player permission check.
-    let src = "\
-mission \"Auto Hunt\"
-format 1
-allow scopes observe, nav, ship, combat
-allow actions attack_player
----
-kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
-";
+    // 1. JSON round-trip, strict lint, and attack_player warning check.
+    let src = r#"{"name": "Auto Hunt", "steps": [{"do": "kite_drill", "hunt_players": true, "min_hours": 20.0, "watch_s": 15.0, "max_shots": 1}]}"#;
     let doc = parse_mission_doc_str(src).unwrap();
-    doc.check_allow().unwrap();
     let lint = lint_mission(&doc, LintOptions { strict: true });
     assert!(lint.diagnostics.iter().all(|d| d.severity != Severity::Error), "{:?}", lint.diagnostics);
     assert!(lint.diagnostics.iter().any(|d| d.code == "elevated_action"));
-    let reparsed = parse_mission_doc_str(&format_mission_text(&doc).unwrap()).unwrap();
+    let reparsed = parse_mission_doc_str(&serde_json::to_string(&doc).unwrap()).unwrap();
     assert_eq!(doc.steps, reparsed.steps);
 
     let step: crate::step::Step = serde_json::from_value(json!({
@@ -2741,25 +2733,18 @@ kite_drill hunt_players min_hours=20 watch_s=15 max_shots=1
 #[tokio::test(start_paused = true)]
 async fn kite_drill_max_death_chance_raises_group_fire_limit_up_to_one_and_rejects_above() {
     use crate::lint::{LintOptions, Severity, lint_mission};
-    use crate::mission::{format_mission_text, parse_mission_doc_str};
+    use crate::mission::parse_mission_doc_str;
 
-    // 1. Plain-text round-trip and lint validation (accepts <= 1.0, rejects > 1.0 and < 0.0).
-    let src = "\
-mission \"Risk Drill\"
-format 1
-allow scopes observe, nav, ship, combat
-allow actions kite_drill
----
-kite_drill max_death_chance=1 max_shots=1
-";
+    // 1. JSON round-trip and lint validation (accepts <= 1.0, rejects > 1.0 and < 0.0).
+    let src = r#"{"name": "Risk Drill", "steps": [{"do": "kite_drill", "max_death_chance": 1.0, "max_shots": 1}]}"#;
     let doc = parse_mission_doc_str(src).unwrap();
     let report = lint_mission(&doc, LintOptions { strict: true });
     assert!(report.diagnostics.iter().all(|d| d.severity != Severity::Error), "{:?}", report.diagnostics);
-    let reparsed = parse_mission_doc_str(&format_mission_text(&doc).unwrap()).unwrap();
+    let reparsed = parse_mission_doc_str(&serde_json::to_string(&doc).unwrap()).unwrap();
     assert_eq!(doc.steps, reparsed.steps);
 
     let bad_doc = parse_mission_doc_str(
-        "mission \"Too Risky\"\nformat 1\nallow scopes observe, nav, ship, combat\nallow actions kite_drill\n---\nkite_drill max_death_chance=1.1 max_shots=1\n",
+        r#"{"name": "Too Risky", "steps": [{"do": "kite_drill", "max_death_chance": 1.1, "max_shots": 1}]}"#,
     )
     .unwrap();
     let bad_lint = lint_mission(&bad_doc, LintOptions { strict: false });

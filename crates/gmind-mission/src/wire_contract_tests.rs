@@ -1457,7 +1457,6 @@ async fn harvest_parked_ok_verifies_null_speed_ships_and_blocks_movers_or_excess
         r#"{
             "format": 1,
             "name": "Parked Harvest",
-            "allow": {"scopes": ["observe", "nav", "cargo", "industry", "ship"]},
             "steps": [
                 {
                     "do": "harvest",
@@ -1832,7 +1831,7 @@ async fn cast_refuses_unreachable_arrival_zero_destination_and_enforces_split_fu
 #[tokio::test]
 async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_and_lint() {
     use crate::lint::{LintOptions, lint_steps};
-    use crate::mission::{format_mission_text, parse_mission_doc_str};
+    use crate::mission::parse_mission_doc_str;
     use crate::resolve::resolve_assembly;
 
     let mut client = MockClient::new();
@@ -1987,19 +1986,17 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
         bad_lint.diagnostics
     );
 
-    // 4. Plain-text `.gmind` round-trip for Assembly steps and targets.
-    let gmind_src = r#"mission "Assembly Ops"
-format 1
-allow scopes observe, nav, ship
-allow actions dock, board_ship, set_assembly_power, set_assembly_module_online
----
-dock assembly:"Depot Hull" stay
-set_assembly_power ship_item_id:1000000000889 on
-set_assembly_module_online assembly:"Depot Hull" "Mass Displacement Shield" online
-board_ship assembly:"Depot Hull"
-"#;
-    let parsed_doc = parse_mission_doc_str(gmind_src).unwrap();
-    let formatted = format_mission_text(&parsed_doc).unwrap();
-    let reparsed = parse_mission_doc_str(&formatted).unwrap();
+    // 4. JSON round-trip for Assembly steps and targets.
+    let json_src = r#"{
+        "name": "Assembly Ops",
+        "steps": [
+            {"do": "dock", "target": {"assembly": "Depot Hull"}, "stay": true},
+            {"do": "set_assembly_power", "target": {"ship_item_id": 1000000000889}, "on": true},
+            {"do": "set_assembly_module_online", "target": {"assembly": "Depot Hull"}, "module": "Mass Displacement Shield", "online": true},
+            {"do": "board_ship", "target": {"assembly": "Depot Hull"}}
+        ]
+    }"#;
+    let parsed_doc = parse_mission_doc_str(json_src).unwrap();
+    let reparsed = parse_mission_doc_str(&serde_json::to_string(&parsed_doc).unwrap()).unwrap();
     assert_eq!(parsed_doc.steps, reparsed.steps);
 }

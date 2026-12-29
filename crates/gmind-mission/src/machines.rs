@@ -6,8 +6,8 @@
 
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, GoalFailure, GoalKind, GoalTick, IndustryJobState, IndustrySlot, Outcome,
-    ShipCommand, StackWatch, arbitrate, book_craft, book_jobs_gone, current_step, log_order, parse_industry_slots,
-    retire,
+    ShipCommand, StackWatch, arbitrate, book_craft, book_jobs_gone, clear_goal_in_flight, current_step, log_order,
+    mark_goal_in_flight, parse_industry_slots, retire,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::exec::dock::{free_room_m3, room_needed_m3};
@@ -53,6 +53,8 @@ pub(crate) struct MachineWork<'a> {
     pub outcome: Option<&'a mut Outcome>,
     /// The goal that the step belongs to.
     pub flying: &'a str,
+    /// True when `flying` is a script order, so owner stack eviction inside `beside` cancels it promptly.
+    pub flying_is_script: bool,
     /// What the daemon saw before the step.
     pub world: &'a ArbiterWorld,
     /// Whether the daemon wants the Emergency Printer for fuel.
@@ -71,7 +73,8 @@ pub(crate) struct MachineWork<'a> {
 
 /// How a step ended, and what the machines did meanwhile.
 pub(crate) struct Flown<T> {
-    pub step: T,
+    /// `None` when a script step was evicted by an owner stack takeover while running.
+    pub step: Option<T>,
     /// The goals that got nothing done, because the game refused their order or a connection for it.
     pub refused: HashSet<String>,
     /// What the hooks are to be told of the goals that were finished. A hook would hold up the step.
@@ -89,7 +92,7 @@ impl MachineWork<'_> {
     /// or loses meanwhile counts at once, but for the step's own goal.
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
-            operations, state, failures, slots, stack, status, mut outcome, flying, world, wants_fuel, daemon, recipes, refusals,
+            operations, state, failures, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
             options, signals, stacks,
         } = self;
         let mut step = pin!(step);
@@ -131,7 +134,7 @@ impl MachineWork<'_> {
             };
             tokio::select! {
                 biased;
-                ended = &mut step => break ended,
+                ended = &mut step => break Some(ended),
                 event = signals.feed.next(&mut seen, &[JOB_READY, LANDED]) => {
                     match event["event"].as_str() {
                         Some(JOB_READY) => {}
@@ -144,6 +147,7 @@ impl MachineWork<'_> {
                 }
                 answer = answer => {
                     let Some(UnderWay { order: Order { win, action, .. }, .. }) = under_way.take() else { continue };
+                    clear_goal_in_flight(&mut state.goals, &win.goal_id);
                     if let Some(action) = action { action.finish(&answer); }
                     match answer {
                         Ok(found) => {
@@ -195,12 +199,19 @@ impl MachineWork<'_> {
                     if let Some(outcome) = &mut outcome {
                         outcome.reloads.extend(changes);
                     }
+                    if flying_is_script && !state.goals.iter().any(|g| g.id == flying) {
+                        // Evicted by an owner foreground stack mission; cancel the in-flight script step promptly.
+                        if under_way.as_ref().is_some_and(|u| u.order.win.goal_id == flying) {
+                            under_way = None;
+                        }
+                        break None;
+                    }
                     continue;
                 }
             }
             let looked = tokio::select! {
                 biased;
-                ended = &mut step => break ended,
+                ended = &mut step => break Some(ended),
                 looked = look_at_machines(other, refines || stocks_fuel, options) => looked,
             };
             look_at = Instant::now() + LOOK_AGAIN;
@@ -299,6 +310,8 @@ impl MachineWork<'_> {
             // A Leap can have begun since.
             if !signals.needs_answers() {
                 log_order(&state.goals, &win, options);
+                mark_goal_in_flight(&mut state.goals, &win);
+                let _ = state.save();
                 let action = options.log.as_ref().map(|log| operations.begin(&win, log));
                 under_way = Some(UnderWay::new(Order::new(win, options.clone(), action), &world, 0.0, client));
             }

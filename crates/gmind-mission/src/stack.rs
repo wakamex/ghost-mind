@@ -8,7 +8,8 @@ use crate::arbiter::{ActiveGoal, ArbiterState, mission_to_active_goal};
 use crate::daemon::{now_ms, read_daemon_status};
 use crate::lint::{LintOptions, lint_mission};
 use crate::mission::{
-    Mission, PermissionBlock, Requirements, beyond_routine, describe_step, mission_sha256, parse_mission_doc_file,
+    Mission, Requirements, beyond_routine, derive_mission_permissions, describe_step,
+    mission_sha256, parse_mission_doc_file,
 };
 use crate::runner::{RunOptions, check_steps};
 use crate::step::{MissionStep, ModuleTarget, Step};
@@ -68,8 +69,8 @@ pub struct StackedMission {
 
 impl StackedMission {
     /// Reads the mission in a file, which has the name that it gives itself, or that of the file.
-    pub fn from_file(path: &Path, params: &BTreeMap<String, String>, priority: u32) -> Result<Self> {
-        let mission = parse_mission_doc_file(path, params)?;
+    pub fn from_file(path: &Path, _params: &BTreeMap<String, String>, priority: u32) -> Result<Self> {
+        let mission = parse_mission_doc_file(path)?;
         let stem = || path.file_stem().map(|stem| stem.to_string_lossy().into_owned());
         let id = mission.name.clone().or_else(stem).context("the mission has no name")?;
         Ok(Self { assignment_id: None, id, priority, source: Some(path.display().to_string()), mission })
@@ -222,8 +223,7 @@ pub struct NewMission {
 pub fn add_to_stack(file: &Path, saved: &SavedWork, new: NewMission) -> Result<(String, Vec<String>)> {
     let NewMission { path, id, priority, params, renews_file, queue_next } = new;
     let is_named = id.is_some();
-    let loaded = parse_mission_doc_file(&path, &params)?;
-    loaded.check_allow().with_context(|| format!("not put on the stack: {}", path.display()))?;
+    let loaded = parse_mission_doc_file(&path)?;
     let stem = || path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned);
     let id = id.or(loaded.name).or_else(stem).context("the mission has no name: give it an --id")?;
     // The daemon looks for it from the folder of the stack file.
@@ -633,12 +633,10 @@ pub(crate) fn merge_mission_stack(
             mission_sha256: mission_sha256(&sm.mission)?,
             name: sm.mission.name.clone(),
             source: sm.source.clone(),
-            allowed_scopes: sm
-                .mission
-                .allow
-                .as_ref()
-                .map(|allow| allow.scopes.clone())
-                .unwrap_or_default(),
+            allowed_scopes: derive_mission_permissions(&sm.mission.steps)
+                .0
+                .into_iter()
+                .collect(),
             requires: sm.mission.requires.clone(),
             when_attacked: sm.mission.when_attacked,
             max_death_chance: sm.mission.max_death_chance,
@@ -726,7 +724,13 @@ pub(crate) fn merge_mission_stack(
 /// Tells in plain English what several missions do together, in which order they come to their steps, and what they need.
 pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> Result<String> {
     let (summaries, merged, conflicts) = merge_mission_stack(missions)?;
-    let needs = needs_of(missions);
+    let all_steps: Vec<MissionStep> = missions
+        .iter()
+        .flat_map(|sm| sm.mission.steps.iter().cloned())
+        .collect();
+    let (scopes_set, actions_set) = derive_mission_permissions(&all_steps);
+    let scopes: Vec<String> = scopes_set.into_iter().collect();
+    let actions: Vec<String> = actions_set.into_iter().collect();
 
     let mut out = String::new();
     out.push_str("Stacked Mission Schedule (P0 Safety always preempts all missions)\n");
@@ -740,17 +744,17 @@ pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> 
             &s.mission_sha256[..12]
         ));
     }
-    out.push_str(&format!("Combined scopes: {}\n", needs.scopes.join(", ")));
-    out.push_str(&format!("Combined actions: {}\n", needs.actions.join(", ")));
+    out.push_str(&format!("Combined scopes: {}\n", scopes.join(", ")));
+    out.push_str(&format!("Combined actions: {}\n", actions.join(", ")));
 
-    let elevated = beyond_routine(&needs.scopes, routine_scopes);
+    let elevated = beyond_routine(&scopes, routine_scopes);
     if !elevated.is_empty() {
         out.push_str(&format!(
             "ATTENTION - elevated scopes above routine baseline: {}\n",
             elevated.join(", ")
         ));
     }
-    if needs.actions.iter().any(|action| action == "attack_player") {
+    if actions.iter().any(|action| action == "attack_player") {
         out.push_str("ATTENTION - elevated action: attack_player (targets a player ship)\n");
     }
 
@@ -778,11 +782,6 @@ pub fn explain_stack(missions: &[StackedMission], routine_scopes: &[String]) -> 
     }
 
     Ok(out)
-}
-
-/// The scopes and actions that the steps of these missions need.
-pub(crate) fn needs_of(missions: &[StackedMission]) -> PermissionBlock {
-    PermissionBlock::of(&missions.iter().flat_map(|sm| sm.mission.steps.clone()).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -874,23 +873,18 @@ mod tests {
         let mut for_safety = stack(&[("a", &[WAIT])]);
         for_safety[0].priority = 0;
         assert!(error(&for_safety).contains("reserved for safety"));
-        let mut silent = stack(&[("a", &[WAIT])]);
-        silent[0].mission.allow = None;
-        assert!(error(&silent).contains("`allow actions wait`"));
         assert!(error(&[]).contains("no mission"));
-        // A pilot drill surfaces attack_player in explain_stack and refuses missing attack_player in vet.
-        let mut attack = stack(&[("hit", &[r#"{"do": "kite_drill", "pilot": 42001}"#])]);
+        // A pilot drill surfaces attack_player in explain_stack.
+        let attack = stack(&[("hit", &[r#"{"do": "kite_drill", "pilot": 42001}"#])]);
         let explained = explain_stack(&attack, &[]).unwrap();
         assert!(explained.contains("Combined actions: attack_player") && explained.contains("elevated action: attack_player"), "{explained}");
-        attack[0].mission.allow.as_mut().unwrap().actions = vec!["kite_drill".into()];
-        assert!(error(&attack).contains("attack_player"));
     }
 
     #[test]
     fn failed_mission_reports_failed_state_and_skips_as_previously_failed() {
         let dir = tempfile::tempdir().unwrap();
         let mission_path = dir.path().join("home.json");
-        let mission_json = r#"{"format": 1, "name": "go-home-try", "allow": {"scopes": ["observe", "nav"], "actions": ["wait"]}, "steps": [{"do": "wait", "seconds": 1}]}"#;
+        let mission_json = r#"{"format": 1, "name": "go-home-try", "steps": [{"do": "wait", "seconds": 1}]}"#;
         std::fs::write(&mission_path, mission_json).unwrap();
         let stack_path = dir.path().join("stack.toml");
         let entry = StackFileEntry {
@@ -951,7 +945,7 @@ mod tests {
         let stack_path = dir.path().join("stack.toml");
         std::fs::write(
             &mission_path,
-            r#"{"format":1,"name":"rearrange","allow":{"scopes":["observe","nav"],"actions":["wait"]},"steps":[{"do":"wait","seconds":5}]}"#,
+            r#"{"format":1,"name":"rearrange","steps":[{"do":"wait","seconds":5}]}"#,
         )
         .unwrap();
         let entry = StackFileEntry {
@@ -984,7 +978,7 @@ mod tests {
         let before_toml = std::fs::read_to_string(&stack_path).unwrap();
         std::fs::write(
             &mission_path,
-            r#"{"format":1,"name":"rearrange","allow":{"scopes":["observe","nav"],"actions":["wait"]},"steps":[{"do":"wait","seconds":10}]}"#,
+            r#"{"format":1,"name":"rearrange","steps":[{"do":"wait","seconds":10}]}"#,
         )
         .unwrap();
         let after_toml = std::fs::read_to_string(&stack_path).unwrap();

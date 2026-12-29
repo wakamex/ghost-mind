@@ -43,7 +43,8 @@ pub(crate) fn stop_asked(options: &RunOptions) -> Option<String> {
             return Some(format!("daemon park requested: {reason}"));
         }
     }
-    if let (Some(stack_path), Some(goal_id)) = (&options.stack_file, &options.active_goal_id)
+    if !options.is_script_order
+        && let (Some(stack_path), Some(goal_id)) = (&options.stack_file, &options.active_goal_id)
         && options.stack_cache.is_removed(stack_path, goal_id)
     {
         return Some(format!("mission \"{goal_id}\" removed from stack manifest"));

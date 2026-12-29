@@ -4,7 +4,7 @@
 //! invariants, portability (warning or failing on hardcoded IDs and raw `call` steps), and safe
 //! shaded endings.
 
-use crate::mission::{Mission, check_mission_permissions};
+use crate::mission::Mission;
 use crate::step::{MissionStep, Step, Target};
 use anyhow::{Result, ensure};
 use gmind_client::WALLET_COMMANDS;
@@ -128,10 +128,9 @@ impl LintReport {
     }
 }
 
-/// Lints a full `Mission` (steps plus top-of-file `allow` permission/scope block).
+/// Lints a full `Mission`.
 pub fn lint_mission(mission: &Mission, options: LintOptions) -> LintReport {
     let mut report = lint_steps(mission.steps.clone(), options);
-    report.diagnostics.extend(check_mission_permissions(mission));
     if let Some(limit) = mission.max_death_chance
         && (!limit.is_finite() || !(0.0..=crate::group_fire::MAX_ORDER_DEATH_CHANCE).contains(&limit))
     {
@@ -1445,14 +1444,10 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_unused".into(), message });
                 }
             }
-            Step::GoHome { point, if_below_kg, .. } => {
-                if let Some(p) = point {
-                    check_vec3(p, idx, "point", &mut diagnostics);
-                }
-                if let Some(kg) = if_below_kg {
-                    check_positive(*kg, idx, "if_below_kg", &mut diagnostics);
-                }
+            Step::GoHome { point: Some(p), .. } => {
+                check_vec3(p, idx, "point", &mut diagnostics);
             }
+            Step::GoHome { point: None, .. } => {}
             Step::Call {
                 command, arguments, ..
             } => {
@@ -1523,11 +1518,7 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
     for ms in steps {
         match &ms.step {
             Step::Shade { .. } => shaded = true,
-            Step::GoHome { shade, if_below_kg, .. } => {
-                if if_below_kg.is_none() {
-                    shaded = *shade;
-                }
-            }
+            Step::GoHome { shade, .. } => shaded = *shade,
             Step::Travel { shade, .. } => shaded = *shade == Some(true),
             Step::Dock { stay, .. } => shaded = *stay,
             Step::Wait { .. }

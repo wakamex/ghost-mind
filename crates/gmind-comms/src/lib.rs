@@ -45,8 +45,9 @@ pub use relay_health::{
     set_auto_relays,
 };
 pub use copilot::{
-    Answer, Cockpit, Order, ShieldSender, StepResult, order_ship, order_ship_waiting, order_step, send_shields,
-    stream_shields_stdin, watch_shields_file,
+    Answer, Cockpit, CommsScriptTransport, Order, ShieldSender, StepResult, order_ship,
+    order_ship_waiting, order_step, send_shields, stream_shields_stdin,
+    validate_remote_script_request, watch_shields_file,
 };
 pub use fetch::{
     FetchOutcome, MAX_FETCH_BYTES, VerifiedNip98, fetch_once, nip98_auth_header, nip98_auth_header_with_payload,

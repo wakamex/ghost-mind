@@ -1252,13 +1252,7 @@ mod tests {
         assert_eq!(game.scans.len(), 10);
         assert_eq!(report.steps[0].detail["scans_completed"], 10);
 
-        // Plain-text parsing, formatting, and strict lint on numeric scanner_id.
-        let doc = crate::mission::parse_mission_doc_str(
-            "mission \"Scan\"\nformat 1\nallow scopes observe, ship\nallow actions scan_around\n---\nscan_around\n",
-        )
-        .unwrap();
-        let formatted = crate::mission::format_mission_text(&doc).unwrap();
-        assert!(formatted.contains("\nscan_around\n"), "{formatted}");
+        // Strict lint rejects numeric scanner_id.
         let strict = crate::lint::lint_steps(
             parse_mission_str(r#"[{"do": "scan_around", "scanner_id": 105}]"#).unwrap(),
             crate::lint::LintOptions { strict: true },

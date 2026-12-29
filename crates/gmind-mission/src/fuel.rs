@@ -267,8 +267,7 @@ impl FuelPolicy {
 
     fn load_policy_mission(path: Option<&str>, label: &str) -> Result<Option<Mission>> {
         let Some(path) = path else { return Ok(None) };
-        let mission = parse_mission_doc_file(Path::new(path), &BTreeMap::new());
-        let mission = mission.and_then(|mission| mission.check_allow().map(|()| mission));
+        let mission = parse_mission_doc_file(Path::new(path));
         mission.map(Some).with_context(|| format!("the {label} {path}"))
     }
 
@@ -951,7 +950,6 @@ pub fn check_bingo_fuel_for_cast(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mission::declared;
     use serde_json::json;
 
     #[test]
@@ -977,14 +975,15 @@ mod tests {
         for no_file in [FuelPolicy::default(), policy("route")] {
             assert_eq!(no_file.load_home_mission().unwrap(), None);
         }
-        let bare = r#"[{"do": "go_home"}]"#;
+        let legacy = r#"{"allow": {"scopes": ["observe"]}, "steps": [{"do": "go_home"}]}"#;
+        let valid = r#"[{"do": "go_home"}]"#;
         let read = |text: &str| {
             std::fs::write(&path, text).unwrap();
             policy(&path.display().to_string()).load_home_mission()
         };
-        let why = format!("{:#}", read(bare).unwrap_err());
-        assert!(why.contains("the home mission") && why.contains("allow actions go_home"), "{why}");
-        assert_eq!(read(&declared(bare)).unwrap().unwrap().steps.len(), 1);
+        let why = format!("{:#}", read(legacy).unwrap_err());
+        assert!(why.contains("the home mission") && why.contains("allow"), "{why}");
+        assert_eq!(read(valid).unwrap().unwrap().steps.len(), 1);
         std::fs::remove_file(&path).unwrap();
         assert!(policy(&path.display().to_string()).load_home_mission().is_err(), "there is no file");
     }

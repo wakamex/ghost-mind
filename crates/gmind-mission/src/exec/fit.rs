@@ -2130,7 +2130,6 @@ mod tests {
         let raw = r#"{
             "format": 1,
             "name": "pair-swap",
-            "allow": { "scopes": ["observe", "ship"] },
             "steps": [
                 { "do": "uninstall", "module_id": 42, "type": "Railgun" },
                 { "do": "uninstall", "module_id": 43 },
@@ -2252,7 +2251,7 @@ mod tests {
 
         // Empty uninstall type is refused by both lint and execution.
         let empty_doc = parse_mission_doc_str(
-            r#"{"format": 1, "name": "bad", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "uninstall", "type": ""}]}"#,
+            r#"{"format": 1, "name": "bad", "steps": [{"do": "uninstall", "type": ""}]}"#,
         )
         .unwrap();
         let empty_report = lint_mission(&empty_doc, LintOptions { strict: true });
@@ -2925,7 +2924,6 @@ mod tests {
         let valid = r#"{
             "format": 1,
             "name": "section-assembly",
-            "allow": { "scopes": ["observe", "cargo", "ship"] },
             "steps": [
                 { "do": "deliver_section", "module": "Assembler", "section_id": 200 },
                 { "do": "install", "type": "Cargo Hold", "from_module": "Assembler", "spot": { "section_id": 300, "level": 0, "x": -2, "y": -5, "rotation": 0 } },
@@ -2946,7 +2944,7 @@ mod tests {
         );
 
         let missing_expect = parse_mission_doc_str(
-            r#"{"format": 1, "name": "bad-detach", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "detach_section", "section_id": 200, "connector_id": 2, "confirm": true}]}"#,
+            r#"{"format": 1, "name": "bad-detach", "steps": [{"do": "detach_section", "section_id": 200, "connector_id": 2, "confirm": true}]}"#,
         )
         .unwrap();
         let r = lint_mission(&missing_expect, LintOptions { strict: true });
@@ -2954,7 +2952,7 @@ mod tests {
 
         // Dry-run detach_section named by module_id alone (confirm omitted -> false) passes strict lint.
         let dry_by_mod = parse_mission_doc_str(
-            r#"{"format": 1, "name": "dry-detach", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "detach_section", "module_id": 8801}]}"#,
+            r#"{"format": 1, "name": "dry-detach", "steps": [{"do": "detach_section", "module_id": 8801}]}"#,
         )
         .unwrap();
         let r_dry = lint_mission(&dry_by_mod, LintOptions { strict: true });
@@ -2965,7 +2963,7 @@ mod tests {
         );
 
         let bad_rot = parse_mission_doc_str(
-            r#"{"format": 1, "name": "bad-rot", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "move_module", "module": "Fuel Bay", "spot": {"section_id": 300, "level": 0, "x": 0, "y": 0, "rotation": 45}}]}"#,
+            r#"{"format": 1, "name": "bad-rot", "steps": [{"do": "move_module", "module": "Fuel Bay", "spot": {"section_id": 300, "level": 0, "x": 0, "y": 0, "rotation": 45}}]}"#,
         )
         .unwrap();
         let r = lint_mission(&bad_rot, LintOptions { strict: true });

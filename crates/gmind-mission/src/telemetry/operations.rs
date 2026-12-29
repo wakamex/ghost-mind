@@ -418,24 +418,7 @@ impl Drop for Interval {
 }
 
 fn failure_code(error: &str) -> &'static str {
-    let error = error.to_ascii_lowercase();
-    if error.contains("gave no answer")
-        || error.contains("timeout")
-        || error.contains("timed out")
-        || error.contains("deadline")
-    {
-        "timeout"
-    } else if error.contains("cooldown") {
-        "cooldown"
-    } else if error.contains("cargo") && (error.contains("space") || error.contains("room")) {
-        "insufficient_cargo_space"
-    } else if error.contains("fuel") || error.contains("requires") {
-        "missing_resources"
-    } else if error.contains("invalid_params") {
-        "invalid_params"
-    } else {
-        "execution_error"
-    }
+    crate::script_ipc::classify_reason(error)
 }
 
 #[derive(Clone)]

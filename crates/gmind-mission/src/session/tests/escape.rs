@@ -842,7 +842,6 @@ async fn a_pilot_drill_after_break_off_has_the_escape_see_the_target_as_an_attac
     let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 6, "moves": ["when time > 4 s: leave", "otherwise: hold"]});
     let mission = json!({
         "format": 1,
-        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
         "steps": [drill, {"do": "wait", "seconds": 100}]
     })
     .to_string();
@@ -872,7 +871,6 @@ async fn a_pilot_drill_after_break_off_has_the_escape_see_the_target_as_an_attac
     let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1});
     let mission = json!({
         "format": 1,
-        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
         "steps": [drill, {"do": "wait", "seconds": 100}]
     })
     .to_string();
@@ -916,7 +914,6 @@ async fn a_pilot_or_unarmed_drill_does_not_switch_guns_on_before_checks_pass() {
         game.hits = vec![];
         let mission = json!({
             "format": 1,
-            "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
             "steps": [drill]
         })
         .to_string();
@@ -936,7 +933,6 @@ async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
     (game.npcs, game.hits) = (vec![], vec![]);
     let multi = json!({
         "format": 1,
-        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
         "steps": [
             {"do": "kite_drill", "pilot": 42001, "max_shots": 2},
             {"do": "wait", "seconds": 1}
@@ -959,7 +955,6 @@ async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
     let ally_id = crate::exec::leap_game::pilot_id("Ally");
     let mission = json!({
         "format": 1,
-        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
         "steps": [{"do": "kite_drill", "pilot": ally_id, "max_shots": 2}]
     })
     .to_string();
@@ -972,7 +967,6 @@ async fn a_pilot_drill_refusal_or_ship_change_is_not_retried() {
 
     let mission = json!({
         "format": 1,
-        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player"]},
         "steps": [{"do": "kite_drill", "pilot": 42001, "max_shots": 2}]
     })
     .to_string();
@@ -1009,7 +1003,6 @@ async fn a_pilot_drill_target_that_already_locks_or_is_avoided_does_not_stop_the
     let drill = json!({"do": "kite_drill", "pilot": 42001, "max_shots": 1});
     let mission = json!({
         "format": 1,
-        "allow": {"scopes": ["observe", "nav", "ship", "combat"], "actions": ["attack_player", "wait"]},
         "steps": [drill.clone()]
     })
     .to_string();

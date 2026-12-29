@@ -32,6 +32,8 @@ pub mod spar;
 pub mod resolve;
 pub mod runner;
 pub mod safety;
+pub mod script;
+pub mod script_ipc;
 mod session;
 pub mod shields;
 pub mod sightings;
@@ -116,10 +118,9 @@ pub use lint::{
     single_step_mission_json,
 };
 pub use mission::{
-    Mission, MissionDiff, ParamSpec, ParamType, PermissionBlock, Requirements,
-    check_mission_permissions, derive_mission_permissions, diff_missions, explain_mission,
-    format_mission_diff, format_mission_text, mission_sha256, parse_mission_doc_file,
-    parse_mission_doc_str, parse_mission_with_params, printable, step_required_scopes, verify_safe_ascii,
+    Mission, MissionDiff, Requirements, derive_mission_permissions, diff_missions, explain_mission,
+    format_mission_diff, mission_sha256, parse_mission_doc_file, parse_mission_doc_str, printable,
+    step_required_scopes, verify_safe_ascii,
 };
 pub use overlay::{
     AvoidZone, CastCapability, DEFAULT_ARMED_UNKNOWN_RADIUS_M, DEFAULT_FETCH_INTERVAL_S,
@@ -149,6 +150,17 @@ pub use safety::{
     build_live_world_state_from_tick, certify_jump_live, certify_start_mining_live,
     craft_player_hold, ensure_certified, evaluate_backup_decision,
     evaluate_preflight, player_refusal_reason, read_live_tick_batch, read_safety_snapshot,
+};
+pub use script::{
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_IPC_TIMEOUT, DEFAULT_MAX_MEMORY_BYTES,
+    DEFAULT_MAX_RECURSION_DEPTH, DEFAULT_MAX_TURN_DURATION, DEFAULT_POLL_INTERVAL, FlyOptions,
+    HeartbeatStatus, LocalDaemonTransport, SEE_TOPICS, ScriptReport, ScriptRunConfig,
+    ScriptTransport, check_script_syntax, load_script_or_json, run_script, validate_step_call,
+};
+pub use script_ipc::{
+    CLAIM_LAPSE_MS, ClaimMode, IpcEnvelope, MAX_STORED_OUTCOMES, OrderOutcome, OrderState,
+    REASON_CODES, SCRIPT_IPC_DIR, ScriptClaim, ScriptIpcPaths, ScriptRequest, ScriptResponse,
+    classify_reason, record_outcome, remember_evicted,
 };
 pub use session::run_arbiter_daemon_session;
 pub use shields::{

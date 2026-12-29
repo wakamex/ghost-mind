@@ -1116,13 +1116,6 @@ pub enum Step {
         refuel: bool,
         #[serde(default = "default_true")]
         shade: bool,
-        /// Optional ready-fuel floor (kg, tanks plus D-Fuel in hold). When set and ready fuel is
-        /// at least this floor, `go_home` skips itself and the mission continues; when ready fuel
-        /// is below this floor, `go_home` flies home and finishes the mission early so later
-        /// outbound legs do not run.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[schemars(extend("exclusiveMinimum" = 0))]
-        if_below_kg: Option<f64>,
     },
     Call {
         command: String,
@@ -2115,8 +2108,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "go_home",
         executable: true,
-        fields: "system_id? | system_name?, point?, refuel?, shade?, if_below_kg?",
-        summary: "Cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in shade; with if_below_kg, skips if ready fuel meets the floor and ends the mission early when it goes home",
+        fields: "system_id? | system_name?, point?, refuel?, shade?",
+        summary: "Cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in shade; ends as done at once when already at home",
     },
 ];
 
@@ -2127,8 +2120,7 @@ pub fn mission_json_schema() -> Value {
     schema["title"] = json!("gmind mission");
     schema["description"] = json!("Portable EVE Frontier Ghost Protocol mission");
     schema["properties"]["steps"]["minItems"] = json!(1);
-    // `gmind lint` reads a mission that declares nothing, and says what is missing.
-    schema["required"] = json!(["allow", "steps"]);
+    schema["required"] = json!(["steps"]);
     // What a step of any kind can have besides its own fields.
     let mut common = json!(schema_for!(RiskOverrides))["properties"].take();
     common["note"] = json!({"type": ["string", "null"]});
@@ -2299,12 +2291,11 @@ mod tests {
         for (field, value, now) in [("room", "40", "`hold_full`"), ("only_wanted", "false", "`yields`")] {
             let harvest = r#"{"do": "harvest", "kind": "Grist", "stock": 9, "yields": {"Floe": 1}"#;
             let steps = format!(r#"[{{"do": "undock"}}, {harvest}, "{field}": {value}}}]"#);
-            let text = format!("harvest Grist stock=9 yields=\"Floe:1\" {field}");
-            for mission in [steps.clone(), format!(r#"{{"format": 1, "steps": {steps}}}"#), text] {
+            for mission in [steps.clone(), format!(r#"{{"format": 1, "steps": {steps}}}"#)] {
                 let err = format!("{:#}", read(&mission).unwrap_err());
                 let is_told = err.contains(&format!("no longer takes `{field}`")) && err.contains(now);
                 assert!(is_told, "{mission}: {err}");
-                assert_eq!(err.contains("at index 1"), !mission.starts_with("harvest"), "{err}");
+                assert!(err.contains("at index 1"), "{err}");
             }
             read(&steps.replace(&format!(r#", "{field}": {value}"#), "")).unwrap();
         }
@@ -2345,17 +2336,13 @@ mod tests {
             ("cast_check_s", "2", "`left_out`"),
             ("scanner", r#"{"type": "Directional Scanner"}"#, "`scanner_id`"),
         ];
-        let steps = [
-            (drill, r#"kite_drill types="Frail Mycena""#, &of_drill[..]),
-            (round, "wreck_round room=40", &of_round[..]),
-        ];
-        for (step, text, old) in steps {
+        let steps = [(drill, &of_drill[..]), (round, &of_round[..])];
+        for (step, old) in steps {
             for (field, value, now) in old {
-                for mission in [format!(r#"[{step}, "{field}": {value}}}]"#), format!("{text} {field}=1")] {
-                    let err = format!("{:#}", read(&mission).unwrap_err());
-                    let is_told = err.contains(&format!("no longer takes `{field}`")) && err.contains(now);
-                    assert!(is_told, "{mission}: {err}");
-                }
+                let mission = format!(r#"[{step}, "{field}": {value}}}]"#);
+                let err = format!("{:#}", read(&mission).unwrap_err());
+                let is_told = err.contains(&format!("no longer takes `{field}`")) && err.contains(now);
+                assert!(is_told, "{mission}: {err}");
             }
             read(&format!("[{step}}}]")).unwrap();
         }
@@ -2457,9 +2444,7 @@ mod tests {
         }
         let ok = json!({"do": "kite_drill", "ship": "Bench", "unarmed": true, "moves": ["otherwise: keep 4 km, circle"]});
         assert!(parse_mission_values(&[ok]).is_ok());
-        assert!(crate::mission::parse_mission_doc_str("mission \"Bad\"\n---\nkite_drill ship=\"Bench\"\n").is_err());
-        assert!(crate::mission::parse_mission_doc_str("mission \"Bad\"\n---\nkite_drill unarmed=true ship=\"Bench\" types=\"Frail Mycena\"\n").is_err());
-        assert!(crate::mission::parse_mission_doc_str("mission \"Ok\"\nallow scopes observe, nav, ship\nallow actions kite_drill\n---\nkite_drill unarmed=true ship=\"Bench\"\n").is_ok());
+        assert!(crate::mission::parse_mission_doc_str(r#"{"name": "Ok", "steps": [{"do": "kite_drill", "unarmed": true, "ship": "Bench"}]}"#).is_ok());
     }
 
     #[test]

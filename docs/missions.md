@@ -4,26 +4,25 @@ A mission is a list of steps, such as "travel to the nearest asteroid's shade, t
 
 ## Format
 
-A mission is a strict ASCII plain-text `.gmind` file or a JSON object with the same parts. At its top it declares which of the game's permissions, called scopes, its steps need. It can take bounded parameters (`missions/nearest-asteroid-shade.gmind`):
+A mission is either a Python script (`.py`) executed by `gmind run` in its own embedded [monty](https://github.com/pydantic/monty) interpreter process beside the daemon, or a JSON step list (`.json`) for simple declarative sequences.
 
-```text
-mission "Nearest Asteroid Shade"
-description "Fly into the anti-sun shadow behind the nearest asteroid and hold"
-format 1
-allow scopes observe, nav, ship
-allow actions travel, wait
-param wait_s: seconds = 30 [5..180]
----
-travel category:Asteroid shade
-wait $wait_s
+Example Python mission script (`missions/nearest-asteroid-shade.py`):
+
+```python
+wait_s = int(args.get("wait_s", 30))
+r = fly(
+    travel(target={"category": "Asteroid"}, shade=True),
+    wait(seconds=wait_s),
+)
+if not r.done:
+    raise RuntimeError(f"{r.reason}: {r.text}")
 ```
 
-The same mission without the parameter in JSON:
+The same mission as a declarative JSON mission (`missions/nearest-asteroid-shade.json`):
 
 ```json
 {
   "format": 1,
-  "allow": {"scopes": ["observe", "nav", "ship"], "actions": ["travel", "wait"]},
   "steps": [
     {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
     {"do": "wait", "seconds": 30}
@@ -31,33 +30,48 @@ The same mission without the parameter in JSON:
 }
 ```
 
-ghost-mind flies no mission that declares nothing or whose steps need more than it declares, whichever way it comes in: `plan`, `run`, a stack file, also one that you edit by hand while the daemon runs, or a home mission that your overlay names. `gmind lint` says which lines are missing, and `gmind fmt` prints a mission with them. The daemon gives up only the mission that it refuses, with the reason in its log, and flies the others. Without `allow actions`, a step of any kind may use the scopes, except a `kite_drill` with `pilot`, which always requires `attack_player` in `allow actions`. A raw `call` needs `observe` and the scope of its command, and `unknown` when this version of ghost-mind does not know the command. A step that you type yourself with [`gmind stack add --step`](#stacking) has to declare nothing.
+Scripts have four host bindings (`fly`, `see`, `sleep`, and `args`) plus one builder function per step kind listed by `gmind steps`. Every `fly(...)` call carries a unique `order_id`, is stored in `daemon_state.json` before its first step, survives daemon restarts and swaps without flying a step twice, and returns a `Trip` with `state` (`"done"`, `"failed"`, or `"refused"`), `done`, `reason` (a comparable code such as `"nothing_to_harvest"`, `"hold_full"`, `"low_fuel"`, `"missing_right"`, or `"ship_claimed"`), `text`, `step`, and `order_id`.
 
-Lines such as `require module "Cutting Laser"`, `require salves >= 5` and `require fuel >= 300` above the `---` name what the ship has to have before the mission begins (in JSON, `"requires": {"modules": ["Cutting Laser"], "min_salves": 5, "min_fuel": 300}`). `gmind plan` and a dry run refuse a mission when the ship lacks it now. In flight such a mission waits for the ones before it, which may load or make what it lacks, and is given up once it is the first.
+Attacking a player requires passing `--allow attack-player` to `gmind run` (and an owner grant when running remotely with `--ship NAME`). Plain-text `.gmind` files, written `allow` blocks, `params`, mission-level `repeat`, and `if_below_kg` have been removed and are refused with a migration error.
 
-Check, explain, hash, or format a mission offline before connecting to the game, list every supported step kind, or export a JSON Schema for editor validation:
+Requirements such as `"requires": {"modules": ["Cutting Laser"], "min_salves": 5, "min_fuel": 300}` (or `fly(..., requires={...})` in Python) are checked against the ship before step 1 runs.
+
+Check, explain, or hash a mission offline before connecting to the game, syntax-check a Python script, list every supported step kind, or export a JSON Schema for editor validation:
 
 ```bash
-gmind lint --strict missions/nearest-asteroid-shade.gmind
-gmind explain missions/nearest-asteroid-shade.gmind
-gmind hash missions/nearest-asteroid-shade.gmind
-gmind fmt missions/nearest-asteroid-shade.gmind
+gmind lint --strict missions/nearest-asteroid-shade.py
+gmind lint --strict missions/nearest-asteroid-shade.json
+gmind explain missions/nearest-asteroid-shade.json
+gmind hash missions/nearest-asteroid-shade.json
 gmind steps
 gmind steps --schema > gmind-mission.schema.json
 ```
 
-`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, a mission without an `allow` block, and any step whose required scopes or action exceed it. That counts what a step does on its way: a flight can Leap, and a cast can refuel or be broken off, so both need the `ship` scope besides `nav`. Only `undock` and `backtrack` move the ship without it. With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields. A `kite_drill` with `"pilot": NUMBER` targets one player by `pilot_id` (cannot stand beside `spar` or raider kinds), counts as the `attack_player` action in `allow.actions`, is flagged as an elevated action by `lint` and `explain`, and requires the `attack-player` right over comms. It refuses a `kite_drill` field that the drill's other fields leave unused, such as a `move_up_m` without `hop_trigger_m` or `min_range_m`, and warns of a step that works with what is around the ship, such as a `kite_drill`, a `loot_nearby` or a travel to a type, right after a `wreck_round` or `extract` that ends at its `return_to`, as that step then starts at `return_to`.
+`lint` refuses unknown step kinds, unknown fields, non-ASCII or Unicode bidirectional override characters, and legacy removed fields (`allow`, `params`, `repeat`). With `--strict`, it also rejects hardcoded ball or module IDs, raw `call` steps, and risk-override fields. A `kite_drill` with `"pilot": NUMBER` targets one player by `pilot_id` (cannot stand beside `spar` or raider kinds), is flagged as an elevated action by `lint` and `explain`, and requires `--allow attack-player` (and the `attack-player` grant over comms). It refuses a `kite_drill` field that the drill's other fields leave unused, such as a `move_up_m` without `hop_trigger_m` or `min_range_m`, and warns of a step that works with what is around the ship, such as a `kite_drill`, a `loot_nearby` or a travel to a type, right after a `wreck_round` or `extract` that ends at its `return_to`, as that step then starts at `return_to`.
+
+## Running scripts beside the daemon
+
+Start `gmind daemon run` once per ship, then run scripts or JSON step lists beside it in their own process:
+
+```bash
+gmind run missions/nearest-asteroid-shade.py wait_s=45
+gmind run missions/nearest-asteroid-shade.py --next
+gmind run missions/nearest-asteroid-shade.py --replace
+gmind run missions/nearest-asteroid-shade.py --ship wingman wait_s=30
+```
+
+The first hull-moving `fly(...)` claims the ship until the script ends; another script is refused (`ship_claimed`), queued (`--next`), or replaces the holder (`--replace`). Machine-only steps (`craft`, `finish_orders`, `refine`) need no claim and run beside an active flight. With `--ship NAME`, the Python script still runs on your local machine and only typed orders cross comms under the owner's `[[shares]]` grants.
 
 ## Local overlay and planning
 
-Manage your private local overlay (`~/.config/gmind/overlay.toml` on Linux, `~/Library/Application Support/gmind/overlay.toml` on macOS, `%LOCALAPPDATA%\gmind\overlay.toml` on Windows) without hand-editing TOML, then preview (or diff) what a mission will do against live space telemetry without claiming a writer lease or moving the ship:
+Manage your private local overlay (`~/.config/gmind/overlay.toml` on Linux, `~/Library/Application Support/gmind/overlay.toml` on macOS, `%LOCALAPPDATA%\gmind\overlay.toml` on Windows) without hand-editing TOML, then preview (or diff) what a JSON mission will do against live space telemetry without claiming a writer lease or moving the ship:
 
 ```bash
 gmind overlay init
 gmind overlay show
 gmind overlay add-avoid --name "Hostile Camp" --x 12000 --y 0 --z 0 --radius 25000
-gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=20 --out run.plan.json
-gmind plan missions/nearest-asteroid-shade.gmind --param wait_s=45 --diff run.plan.json
+gmind plan missions/nearest-asteroid-shade.json --out run.plan.json
+gmind plan missions/seek-shade.json --diff run.plan.json
 ```
 
 When `gmind status` reports `Preflight: SAFE` without a warning and the plan shows the asteroid and the shade point that you expect, fly it:
@@ -79,13 +93,13 @@ Optionally sign and verify tribe missions offline with post-quantum hybrid `mlds
 ```bash
 gmind keygen --name FleetLead --role fc --out ~/.config/gmind/officer.key.json | gmind roster add --from-file -
 gmind roster list
-gmind sign missions/nearest-asteroid-shade.gmind --key ~/.config/gmind/officer.key.json --out shade.signed.gmind
-gmind verify shade.signed.gmind
+gmind sign missions/nearest-asteroid-shade.json --key ~/.config/gmind/officer.key.json --out shade.signed.json
+gmind verify shade.signed.json
 gmind verify - < message.txt
-gmind diff old.gmind new.gmind
+gmind diff old.json new.json
 ```
 
-Signatures prove authorship only; they never bypass strict lint, the top `allow` block, your local `overlay.toml`, or `ghost-world` safety checks.
+Signatures prove authorship only; they never bypass strict lint, your local `overlay.toml`, or `ghost-world` safety checks.
 
 ## Private mission packs
 
@@ -114,8 +128,8 @@ A member of your tribe can also send you a single mission as a message. It [wait
 `explain`, `plan` and `run` take several missions at once, the most urgent first, so that a batch of prints goes on beside a flight without a mission file that splices the two:
 
 ```bash
-gmind explain missions/nearest-asteroid-shade.gmind missions/craft-salves.gmind
-gmind plan missions/nearest-asteroid-shade.gmind missions/craft-salves.gmind --out run.plan.json
+gmind explain missions/nearest-asteroid-shade.json missions/seek-shade.json
+gmind plan missions/nearest-asteroid-shade.json missions/seek-shade.json --out run.plan.json
 gmind run run.plan.json
 ```
 
@@ -124,8 +138,8 @@ The first mission is `P1` and goes before `P2`, and safety is `P0` and goes befo
 A `stack.toml` lists missions with a priority and parameters of their own. The daemon flies the missions of one, and takes up a change of it within a second, also in the middle of a long step. Only the mission that the step belongs to changes after it:
 
 ```bash
-gmind stack add stack.toml missions/nearest-asteroid-shade.gmind
-gmind stack add stack.toml missions/print-fuel.gmind
+gmind stack add stack.toml missions/nearest-asteroid-shade.json
+gmind stack add stack.toml missions/seek-shade.json
 gmind stack list stack.toml
 gmind stack remove stack.toml "Print Fuel"
 ```
@@ -142,10 +156,10 @@ One mission at a time has the ship: the one with the smallest number, until the 
 
 A new ship wakes up inside a Creche, with one Section and no Leap. To fly straight outside the enclosing structure under sublight without outfitting, run `route outside` (JSON `{"do": "route", "outside": true}`), which powers the ship on, undocks if needed, finds the known exit or derives a point outside the enclosing collision hull, and routes out through the detour hook when configured.
 
-To outfit on the way out, `missions/creche-exit.gmind` runs `creche_exit`:
+To outfit on the way out, `missions/creche-exit.py` runs `creche_exit`:
 
 ```bash
-gmind run missions/creche-exit.gmind
+gmind run missions/creche-exit.py
 ```
 
 The step turns on the ship's power, logs each stage as it goes (`enter`, `start`, `outfit`, `assembly`, `merge`, `loot`, `fitted`, `fuel`, `leave`, `out`), and merges the ship with the Keeper's Assemblies (three at most) and empties nearby Cargo Containers until it has a Thruster, a Leap and Leap Boosters. By default, if no mergeable Keeper Assembly yields a Leap within the bounded search, the step fits whatever it collected and flies out under sublight so the ship does not stay trapped inside; pass `require_leap` (`{"do": "creche_exit", "require_leap": true}`) to fail instead when a part is missing, `no_outfit` (`"outfit": false`) to skip outfitting, or `take_all` (`"take_all": true`) to merge all reachable Keeper Assemblies (up to three), empty every reachable Cargo Container, fit as many Leaps and boosters as interior cells and Leap link ports allow, and carry the rest out in cargo.
@@ -160,12 +174,12 @@ To fill in a `harvest` step, look up which asteroids carry the ore you want, and
 
 ## Printing
 
-A `craft` step takes out what the printer has made, or waits for the job it is still working on, then starts its recipe and collects the result. With `fit` at the end of its line it also fits what it made into the ship, which needs the `ship` scope; without a place for it, or when the generator cannot feed it, that stays in the hold. `keep="Platinoids,Salts"` names materials that the job must not use up: each input then takes the material aboard that is enough for the most runs, without those and without one that another input takes, and when nothing is left for an input, the step fails before the job starts. A printer takes one job at a time, and the game limits the runs of each, so a step with more runs than that goes on in the next job until all of them are made. `missions/print-fuel.gmind` prints two batches of D-Fuel:
+A `craft` step takes out what the printer has made, or waits for the job it is still working on, then starts its recipe and collects the result. With `fit` at the end of its line it also fits what it made into the ship, which needs the `ship` scope; without a place for it, or when the generator cannot feed it, that stays in the hold. `keep="Platinoids,Salts"` names materials that the job must not use up: each input then takes the material aboard that is enough for the most runs, without those and without one that another input takes, and when nothing is left for an input, the step fails before the job starts. A printer takes one job at a time, and the game limits the runs of each, so a step with more runs than that goes on in the next job until all of them are made. `missions/print-fuel.py` prints two batches of D-Fuel:
 
 ```bash
 gmind pair --scopes observe,nav,cargo,ship,industry
-gmind run missions/print-fuel.gmind
-gmind run missions/print-fuel.gmind --param "printer=Printer" --param runs=3
+gmind run missions/print-fuel.py
+gmind run missions/print-fuel.py printer=Printer runs=3
 ```
 
 `printer` is the name of the machine, `Emergency Printer` unless you say otherwise. The fuel goes into the hold, and the ship stays where it is. When materials run out or the hold is full, the mission ends with the game's reason, and a batch that did not fit waits in the printer.

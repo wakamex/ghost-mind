@@ -130,6 +130,9 @@ pub struct RunOptions {
     /// Mission ID in `stack_file` currently executing this delegated step. Leave unset for goals
     /// that are never listed there, such as the daemon's own `bingo-home` return.
     pub active_goal_id: Option<String>,
+    /// True when `active_goal_id` is an `order_id`-backed script order (not listed in `stack.toml`,
+    /// so `stop_asked` skips the `stack.toml` removal check while `MachineWork::beside` still runs).
+    pub is_script_order: bool,
     /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
     /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
     pub allowed_scopes: Vec<String>,
@@ -208,6 +211,7 @@ impl Default for RunOptions {
             stack_file: None,
             stack_cache: Arc::default(),
             active_goal_id: None,
+            is_script_order: false,
             allowed_scopes: Vec::new(),
             when_attacked_override: None,
             exempt_from_bingo: false,
@@ -1224,7 +1228,6 @@ async fn execute_step_inner(
             point,
             refuel,
             shade,
-            if_below_kg,
         } => {
             on_heap(|| execute_go_home(
                 client,
@@ -1233,7 +1236,6 @@ async fn execute_step_inner(
                 *point,
                 *refuel,
                 *shade,
-                *if_below_kg,
                 baseline_hull_damage,
                 options,
             ))
@@ -1791,7 +1793,6 @@ pub(crate) mod tests {
             point: Some(dest),
             refuel: false,
             shade: true,
-            if_below_kg: None,
         };
         let opts = RunOptions { has_following_drill: true, ..RunOptions::default() };
         execute_step(&mut game, &step, 0.0, &opts).await.unwrap();

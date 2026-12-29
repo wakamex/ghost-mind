@@ -1,5 +1,8 @@
 //! CLI toolkit for playing EVE Frontier through Ghost Protocol.
 
+#[global_allocator]
+static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
+
 mod connections;
 #[cfg(feature = "comms")]
 mod public;
@@ -32,7 +35,7 @@ use gmind_mission::{
     build_officer_entry, build_plan, check_daemon_health, clear_control_file, default_atlas_path,
     default_daemon_dir, default_missions_dir, default_overlay_path, default_roster_path,
     diff_missions, diff_plans, edit_overlay_at, evaluate_preflight, execute_daemon_swap, explain_mission,
-    explain_stack, format_mission_diff, format_mission_text, format_plan_diff, ghost_world,
+    explain_stack, format_mission_diff, format_plan_diff, ghost_world,
     import_pack, lint_mission, list_pack_missions, load_auto_update, load_default_atlas,
     load_default_overlay, load_default_roster, load_overlay_from, load_roster_from,
     load_stack_file, load_stacked_missions_from_file, lock_overlay_file, lock_stack_file, mission_json_schema,
@@ -77,12 +80,9 @@ struct Cli {
 /// The missions that a command is about.
 #[derive(Args)]
 struct MissionArgs {
-    /// Mission files (.gmind or .json), the most urgent first, or one stack.toml that lists them.
+    /// Mission files (.json), the most urgent first, or one stack.toml that lists them.
     #[arg(required = true, value_name = "FILE")]
     files: Vec<PathBuf>,
-    /// Parameter bindings of a single mission as KEY=VALUE (repeatable).
-    #[arg(long = "param", value_name = "KEY=VALUE")]
-    params: Vec<String>,
 }
 
 impl MissionArgs {
@@ -91,14 +91,11 @@ impl MissionArgs {
         let is_stack = |file: &&PathBuf| file.extension().is_some_and(|ending| ending == "toml");
         if let Some(stack) = self.files.iter().find(is_stack) {
             ensure!(self.files.len() == 1, "{} lists its missions itself, so give no other file", stack.display());
-            ensure!(self.params.is_empty(), "{} has the parameters of its missions, so give no --param", stack.display());
             return Ok((load_stacked_missions_from_file(stack)?, Some(stack)));
         }
-        let is_one = self.files.len() == 1;
-        ensure!(is_one || self.params.is_empty(), "--param is for a single mission; a stack.toml has one for each");
-        let params = parse_cli_params(&self.params)?;
+        let empty = BTreeMap::new();
         let load = |(file, priority): (&PathBuf, u32)| {
-            StackedMission::from_file(&resolve_cli_mission(file)?, &params, priority)
+            StackedMission::from_file(&resolve_cli_mission(file)?, &empty, priority)
         };
         Ok((self.files.iter().zip(1..).map(load).collect::<Result<_>>()?, None))
     }
@@ -232,13 +229,10 @@ enum Command {
         command: Vec<String>,
     },
 
-    /// Parse and lint a mission file (.gmind plain text or .json) offline.
+    /// Parse and lint a mission (.json) or syntax-check a Python script (.py) offline.
     Lint {
-        /// Path to the mission file (.gmind or .json).
+        /// Path to the mission file (.json) or Python script (.py).
         mission: PathBuf,
-        /// Parameter bindings as KEY=VALUE (repeatable).
-        #[arg(long = "param", value_name = "KEY=VALUE")]
-        params: Vec<String>,
         /// Promote portability warnings (hardcoded IDs, raw call, risk overrides) to errors.
         #[arg(long)]
         strict: bool,
@@ -247,19 +241,10 @@ enum Command {
         json: bool,
     },
 
-    /// Normalize and format a mission file into canonical ASCII plain-text `.gmind` format.
-    Fmt {
-        /// Path to the mission file (.gmind or .json).
-        mission: PathBuf,
-    },
-
     /// Print the canonical SHA-256 hash of a mission file.
     Hash {
-        /// Path to the mission file (.gmind or .json).
+        /// Path to the mission file (.json).
         mission: PathBuf,
-        /// Parameter bindings as KEY=VALUE (repeatable).
-        #[arg(long = "param", value_name = "KEY=VALUE")]
-        params: Vec<String>,
     },
 
     /// Tell in plain English what missions do and which permissions they need, without the game.
@@ -305,15 +290,12 @@ enum Command {
         json: bool,
     },
 
-    /// Compare two mission files offline (highlighting added scopes, actions, params, and steps).
+    /// Compare two mission files offline (highlighting added scopes, actions, and steps).
     Diff {
-        /// Path to the previous mission file (.gmind or .json).
+        /// Path to the previous mission file (.json).
         old_mission: PathBuf,
-        /// Path to the updated mission file (.gmind or .json).
+        /// Path to the updated mission file (.json).
         new_mission: PathBuf,
-        /// Parameter bindings as KEY=VALUE (repeatable).
-        #[arg(long = "param", value_name = "KEY=VALUE")]
-        params: Vec<String>,
         /// Output diff as JSON.
         #[arg(long)]
         json: bool,
@@ -590,16 +572,41 @@ enum Command {
         action: StackCommand,
     },
 
-    /// Fly missions until all are done. The first that needs the ship has it, and prints go on beside it.
+    /// Run a Python mission script (or JSON step list) in its own process beside the daemon.
     ///
-    /// FILE can also be a plan that `gmind plan --out` has saved.
+    /// With --ship NAME, runs locally and sends only typed orders to that shared ship over comms.
+    /// Saved plans from `gmind plan --out` and `--dry-run` on JSON missions are also supported.
     Run {
-        #[command(flatten)]
-        missions: MissionArgs,
-        /// Tell what each step would do, without moving the ship.
+        /// Script (.py) or mission (.json / saved plan / stack.toml) file to run.
+        script: PathBuf,
+        /// Optional script arguments: a JSON object, @args.json, or key=value pairs.
+        #[arg(value_name = "ARG")]
+        args: Vec<String>,
+        /// Run against a remote shared ship over comms instead of the local daemon.
+        #[arg(long)]
+        ship: Option<String>,
+        /// Queue behind the active script or flight instead of failing with ship_claimed.
+        #[arg(long, conflicts_with = "replace")]
+        next: bool,
+        /// Evict the active script or flight and take the ship immediately.
+        #[arg(long, conflicts_with = "next")]
+        replace: bool,
+        /// Grant an extra right for this run (for example `--allow attack-player`).
+        #[arg(long = "allow", value_name = "RIGHT")]
+        allow: Vec<String>,
+        /// Daemon status file (defaults to GMIND_DAEMON_DIR/daemon.status.json).
+        #[arg(long)]
+        status: Option<PathBuf>,
+        /// Optional comms config path (used with --ship).
+        #[arg(long)]
+        comms_config: Option<PathBuf>,
+        /// Optional roster path (used with --ship).
+        #[arg(long)]
+        roster: Option<PathBuf>,
+        /// Tell what each step would do, without moving the ship (for JSON missions).
         #[arg(long)]
         dry_run: bool,
-        /// Allow untyped `{"do": "call", ...}` steps in the missions.
+        /// Allow untyped `{"do": "call", ...}` steps in JSON missions.
         #[arg(long)]
         allow_raw_call: bool,
         /// In danger, only stop the ship and end all missions, instead of getting the ship away.
@@ -608,12 +615,18 @@ enum Command {
         /// End the missions that fly after any escape, instead of going on with them once the ship is safe.
         #[arg(long)]
         no_auto_resume: bool,
-        /// Optional `watch.ndjson` telemetry log path (records polls and `psf_snapshot` decisions).
+        /// Optional `watch.ndjson` telemetry log path (for saved plans / dry-run).
         #[arg(long)]
         log: Option<PathBuf>,
         /// Optional `ghost.shields.v1` JSON file of external target shield readings.
         #[arg(long)]
         shields: Option<PathBuf>,
+        /// Maximum interpreter memory limit in MiB (default 64).
+        #[arg(long, hide = true)]
+        max_memory_mb: Option<usize>,
+        /// Maximum single-turn compute limit in milliseconds (default 5000).
+        #[arg(long, hide = true)]
+        max_turn_ms: Option<u64>,
         /// Output the run report as JSON.
         #[arg(long)]
         json: bool,
@@ -653,12 +666,9 @@ enum StackCommand {
         /// Optional short mission identifier (defaults to the mission's name or its file stem).
         #[arg(long)]
         id: Option<String>,
-        /// Parameter bindings as KEY=VALUE (repeatable).
-        #[arg(long = "param", value_name = "KEY=VALUE")]
-        params: Vec<String>,
-        /// A step to fly, without a mission file: a line of a plain-text mission or a JSON step object
-        /// (repeatable). Takes the place of what was last added this way.
-        #[arg(long = "step", value_name = "STEP", conflicts_with_all = ["mission", "params"])]
+        /// A JSON step object to fly without a mission file (repeatable). Takes the place of what
+        /// was last added this way.
+        #[arg(long = "step", value_name = "STEP", conflicts_with = "mission")]
         steps: Vec<String>,
         /// Status file of the daemon, which tells what it is done with (defaults to GMIND_DAEMON_DIR/daemon.status.json).
         #[arg(long)]
@@ -1638,12 +1648,10 @@ fn run() -> Result<()> {
         } => cmd_steps(executable_only, schema, as_json),
         Command::Lint {
             mission,
-            params,
             strict,
             json: as_json,
-        } => cmd_lint(&mission, &params, strict, as_json),
-        Command::Fmt { mission } => cmd_fmt(&mission),
-        Command::Hash { mission, params } => cmd_hash(&mission, &params),
+        } => cmd_lint(&mission, strict, as_json),
+        Command::Hash { mission } => cmd_hash(&mission),
         Command::Explain(missions) => cmd_explain(&missions),
         Command::Keygen { name, role, out } => cmd_keygen(&name, &role, &out),
         Command::Sign {
@@ -1660,9 +1668,8 @@ fn run() -> Result<()> {
         Command::Diff {
             old_mission,
             new_mission,
-            params,
             json: as_json,
-        } => cmd_diff(&old_mission, &new_mission, &params, as_json),
+        } => cmd_diff(&old_mission, &new_mission, as_json),
         Command::Apply(_) => bail!("`gmind apply` is now `gmind run`, which flies a saved plan too"),
         Command::Stack { action } => cmd_stack(action),
         Command::Roster { action } => cmd_roster(action),
@@ -2043,27 +2050,80 @@ async fn rt_dispatch(
             .await
         }
         Command::Run {
-            missions,
+            script,
+            args,
+            ship,
+            next,
+            replace,
+            allow,
+            status,
+            comms_config,
+            roster,
             dry_run,
             allow_raw_call,
             stop_only,
             no_auto_resume,
             log,
             shields,
+            max_memory_mb,
+            max_turn_ms,
             json: as_json,
         } => {
-            let mut options = RunOptions {
-                dry_run,
-                allow_raw_call,
-                auto_escape: !stop_only,
-                auto_resume: !no_auto_resume,
-                tell: (!as_json).then_some(|line| eprintln!("{line}")),
-                ..default_options()?
-            };
-            if let Some(path) = shields {
-                options.limits.shield_feed = Some(Arc::new(ShieldFeed::new(path)));
+            let ext_is_py = script
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("py"));
+            let has_script_flags = ship.is_some()
+                || next
+                || replace
+                || !allow.is_empty()
+                || status.is_some()
+                || max_memory_mb.is_some()
+                || max_turn_ms.is_some();
+            let daemon_running = !dry_run
+                && ship.is_none()
+                && daemon_status_file(None)
+                    .ok()
+                    .is_some_and(|p| check_daemon_health(&p, None, 15).healthy);
+            let is_stack_or_plan = ship.is_none()
+                && (dry_run
+                    || script.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                    || (script.exists() && saved_plan(&script)?.is_some()));
+            let use_script_runner =
+                ext_is_py || has_script_flags || (!is_stack_or_plan && daemon_running);
+            if use_script_runner {
+                cmd_run_script(
+                    &script,
+                    &args,
+                    ship.as_deref(),
+                    next,
+                    replace,
+                    &allow,
+                    status,
+                    comms_config,
+                    roster,
+                    max_memory_mb,
+                    max_turn_ms,
+                    as_json,
+                )
+                .await
+            } else {
+                let mut files = vec![script];
+                files.extend(args.into_iter().map(PathBuf::from));
+                let missions = MissionArgs { files };
+                let mut options = RunOptions {
+                    dry_run,
+                    allow_raw_call,
+                    auto_escape: !stop_only,
+                    auto_resume: !no_auto_resume,
+                    tell: (!as_json).then_some(|line| eprintln!("{line}")),
+                    ..default_options()?
+                };
+                if let Some(path) = shields {
+                    options.limits.shield_feed = Some(Arc::new(ShieldFeed::new(path)));
+                }
+                cmd_run(&program, character.as_deref(), pid, &missions, options, log.as_deref(), as_json).await
             }
-            cmd_run(&program, character.as_deref(), pid, &missions, options, log.as_deref(), as_json).await
         }
         _ => unreachable!("offline commands are handled synchronously"),
     }
@@ -2227,17 +2287,6 @@ fn shown_to() -> Vec<String> {
 #[cfg(not(feature = "comms"))]
 fn shown_to() -> Vec<String> {
     Vec::new()
-}
-
-fn parse_cli_params(raw: &[String]) -> Result<BTreeMap<String, String>> {
-    let mut map = BTreeMap::new();
-    for item in raw {
-        let (k, v) = item
-            .split_once('=')
-            .with_context(|| format!("invalid --param \"{item}\"; expected KEY=VALUE"))?;
-        map.insert(k.trim().to_owned(), v.trim().to_owned());
-    }
-    Ok(map)
 }
 
 fn resolve_cli_mission(path: &Path) -> Result<PathBuf> {

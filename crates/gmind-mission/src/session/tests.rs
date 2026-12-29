@@ -51,6 +51,7 @@ mod fight;
 mod machines;
 mod rounds;
 mod runs;
+mod script;
 
 use escape::game_beside_a_raider;
 use fight::{RAIDER_HITS, attacked, fight_policy, watch_by_policy};

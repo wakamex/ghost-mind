@@ -29,7 +29,6 @@ fn help_prints_subcommands() {
         "catalog",
         "call",
         "lint",
-        "fmt",
         "hash",
         "explain",
         "keygen",
@@ -115,18 +114,21 @@ fn when_ends_with_what_a_log_shows_or_at_the_latest_when_its_time_is_up() {
 }
 
 #[test]
-fn plain_text_mission_fmt_hash_explain_and_lint() {
-    let path = workspace_root().join("missions/nearest-asteroid-shade.gmind");
-    let lint = Command::new(gmind_bin())
-        .args(["lint", "--strict"])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stderr));
+fn mission_json_and_python_script_lint_hash_and_explain() {
+    let json_path = workspace_root().join("missions/nearest-asteroid-shade.json");
+    let py_path = workspace_root().join("missions/nearest-asteroid-shade.py");
+    for path in [&json_path, &py_path] {
+        let lint = Command::new(gmind_bin())
+            .args(["lint", "--strict"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(lint.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&lint.stderr));
+    }
 
     let hash = Command::new(gmind_bin())
         .args(["hash"])
-        .arg(&path)
+        .arg(&json_path)
         .output()
         .unwrap();
     assert!(hash.status.success());
@@ -134,21 +136,35 @@ fn plain_text_mission_fmt_hash_explain_and_lint() {
 
     let explain = Command::new(gmind_bin())
         .args(["explain"])
-        .arg(&path)
+        .arg(&json_path)
         .output()
         .unwrap();
     assert!(explain.status.success());
     let text = String::from_utf8_lossy(&explain.stdout);
-    assert!(text.contains("Nearest Asteroid Shade"));
-    assert!(text.contains("Scopes used: nav, observe"));
+    assert!(text.contains("Scopes used: nav, observe"), "{text}");
 
-    let fmt = Command::new(gmind_bin())
-        .args(["fmt"])
-        .arg(&path)
+    // Real child-process isolation: memory bomb and endless loop die cleanly in `gmind run`.
+    let tmp = std::env::temp_dir().join(format!("gmind-script-proc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bomb = tmp.join("bomb.py");
+    std::fs::write(&bomb, "data = []\nwhile True:\n    data.append('x' * 1000000)\n").unwrap();
+    let bomb_out = Command::new(gmind_bin())
+        .args(["run", "--max-memory-mb", "8", "--max-turn-ms", "2000"])
+        .arg(&bomb)
         .output()
         .unwrap();
-    assert!(fmt.status.success());
-    assert!(String::from_utf8_lossy(&fmt.stdout).contains("allow scopes"));
+    assert!(!bomb_out.status.success(), "memory bomb subprocess must exit non-zero");
+
+    let looper = tmp.join("loop.py");
+    std::fs::write(&looper, "while True:\n    pass\n").unwrap();
+    let loop_out = Command::new(gmind_bin())
+        .args(["run", "--max-turn-ms", "150"])
+        .arg(&looper)
+        .output()
+        .unwrap();
+    assert!(!loop_out.status.success(), "endless loop subprocess must exit non-zero");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -167,7 +183,7 @@ fn steps_and_doctor_run_offline() {
         .unwrap();
     assert!(schema.status.success());
     let schema_json: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
-    assert_eq!(schema_json["required"], serde_json::json!(["allow", "steps"]), "{schema_json}");
+    assert_eq!(schema_json["required"], serde_json::json!(["steps"]), "{schema_json}");
     assert_eq!(schema_json["$defs"]["Step"]["oneOf"].as_array().map(Vec::len), parsed.as_array().map(Vec::len));
 
     let doc = Command::new(gmind_bin())
@@ -234,8 +250,8 @@ fn keygen_sign_and_verify_cli_round_trip_file_and_stdin() {
 
     let key_path = tmp.join("officer.key.json");
     let roster_path = tmp.join("roster.toml");
-    let signed_path = tmp.join("signed.gmind");
-    let mission_src = workspace_root().join("missions/nearest-asteroid-shade.gmind");
+    let signed_path = tmp.join("signed.json");
+    let mission_src = workspace_root().join("missions/nearest-asteroid-shade.json");
 
     let keygen = Command::new(gmind_bin())
         .args(["keygen", "--name", "FleetLead", "--role", "fc", "--out"])
@@ -267,7 +283,7 @@ fn keygen_sign_and_verify_cli_round_trip_file_and_stdin() {
     // Whoever has the officer's key learns from `explain` who has signed.
     for (missions, told) in [
         (vec![&signed_path], "Signature: VERIFIED (mldsa44-ed25519, officer \"FleetLead\" [fc]"),
-        (vec![&signed_path, &workspace_root().join("missions/craft-salves.gmind")], "Signature of \"Nearest Asteroid Shade\": VERIFIED"),
+        (vec![&signed_path, &workspace_root().join("missions/seek-shade.json")], "Signature of \"signed\": VERIFIED"),
     ] {
         let explain = Command::new(gmind_bin()).arg("explain").args(missions).env("GMIND_ROSTER", &roster_path).output().unwrap();
         let said = String::from_utf8_lossy(&explain.stdout);
@@ -305,10 +321,10 @@ fn keygen_sign_and_verify_cli_round_trip_file_and_stdin() {
     assert!(String::from_utf8_lossy(&verify_stdin.stdout).contains("VERIFIED:"));
 
     // Tampered mission fails verify.
-    let tampered_path = tmp.join("tampered.gmind");
+    let tampered_path = tmp.join("tampered.json");
     let tampered = String::from_utf8(signed_bytes)
         .unwrap()
-        .replace("wait $wait_s", "wait 10");
+        .replace("\"seconds\": 30", "\"seconds\": 10");
     std::fs::write(&tampered_path, tampered).unwrap();
     let bad_verify = Command::new(gmind_bin())
         .args(["verify"])
@@ -332,8 +348,10 @@ fn diff_roster_and_overlay_cli_helpers_work_offline() {
     std::fs::create_dir_all(&tmp).unwrap();
 
     // 1. Offline mission diff catches newly added scopes and actions.
-    let shade = workspace_root().join("missions/nearest-asteroid-shade.gmind");
-    let mine = workspace_root().join("missions/mine-and-shade.gmind");
+    let shade = tmp.join("shade.json");
+    let mine = tmp.join("mine.json");
+    std::fs::write(&shade, r#"{"steps": [{"do": "shade"}, {"do": "wait", "seconds": 15}]}"#).unwrap();
+    std::fs::write(&mine, r#"{"steps": [{"do": "harvest", "kind": "Bone", "stock": 1000, "yields": {"Lampblack": 800}}, {"do": "shade"}, {"do": "wait", "seconds": 15}]}"#).unwrap();
     let diff_out = Command::new(gmind_bin())
         .args(["diff"])
         .arg(&shade)
@@ -442,8 +460,13 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     std::fs::create_dir_all(&tmp).unwrap();
 
     let stack_path = tmp.join("active.toml");
-    let shade = workspace_root().join("missions/nearest-asteroid-shade.gmind");
-    let craft = workspace_root().join("missions/craft-salves.gmind");
+    let shade = workspace_root().join("missions/nearest-asteroid-shade.json");
+    let craft = tmp.join("craft-salves.json");
+    std::fs::write(
+        &craft,
+        r#"{"name": "Craft Thermal Salves", "requires": {"modules": ["Emergency Printer"]}, "steps": [{"do": "craft", "module": "Emergency Printer", "recipe_id": 121, "runs": 2}]}"#,
+    )
+    .unwrap();
 
     let add1 = Command::new(gmind_bin())
         .env("GMIND_DAEMON_DIR", &tmp)
@@ -494,19 +517,18 @@ fn stack_cli_add_explain_and_remove_work_offline() {
         (out.status.success(), stack, String::from_utf8_lossy(&out.stderr).into_owned())
     };
     let steps = || std::fs::read_to_string(tmp.join("by-hand.json")).unwrap();
-    let (added, stack, err) = by_hand(&["--step", "creche_exit"]);
+    let (added, stack, err) = by_hand(&["--step", r#"{"do": "creche_exit"}"#]);
     assert!(added && stack.contains("\"creche_exit-") && steps().contains("creche_exit"), "{stack}\n{err}");
     let travel = r#"{"do": "travel", "target": "12345", "gap": 500}"#;
-    let (added, stack, err) = by_hand(&["--step", "undock", "--step", travel]);
+    let (added, stack, err) = by_hand(&["--step", r#"{"do": "undock"}"#, "--step", travel]);
     assert!(added && stack.contains("\"undock-") && !stack.contains("creche_exit"), "{stack}\n{err}");
     assert!(stack.contains("shade-run"), "the missions stay: {stack}");
     let flown = steps();
     assert!(flown.find("undock").unwrap() < flown.find("12345").unwrap(), "{flown}");
     for (wrong, why) in [
-        (&["--step", "fly there"][..], "unknown plain-text step verb"),
+        (&["--step", "fly there"][..], "plain-text `.gmind`"),
         (&["--step", r#"{"do": "travel"}"#], "travel_missing_destination"),
-        (&["--step", "# nothing"], "--step holds no step"),
-        (&["--step", "undock", "missions/x.gmind"], "cannot be used with"),
+        (&["--step", r#"{"do": "undock"}"#, "missions/x.json"], "cannot be used with"),
         (&[], "required arguments"),
     ] {
         let (added, now, err) = by_hand(wrong);
@@ -556,31 +578,27 @@ fn a_command_that_is_gone_names_the_one_that_does_it_now() {
 fn missions_are_given_one_by_one_or_in_a_stack_file() {
     let (dir, gmind) = gmind_in("several");
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
-    write("hold.gmind", "mission \"Hold\"\nallow scopes observe\nallow actions wait\nparam s: seconds = 5\n---\nwait $s\n");
-    write("away.gmind", "allow scopes observe, nav\nallow actions undock\n---\nundock\n");
-    write("stack.toml", "format = 1\n[[missions]]\nid = \"out\"\npriority = 1\npath = \"away.gmind\"\n\
-        [[missions]]\nid = \"rest\"\npriority = 2\npath = \"hold.gmind\"\nparams = { s = \"7\" }\n");
+    write("hold.json", r#"{"name": "Hold", "steps": [{"do": "wait", "seconds": 7}]}"#);
+    write("away.json", r#"{"steps": [{"do": "undock"}]}"#);
+    write("stack.toml", "format = 1\n[[missions]]\nid = \"out\"\npriority = 1\npath = \"away.json\"\n\
+        [[missions]]\nid = \"rest\"\npriority = 2\npath = \"hold.json\"\n");
     for (args, told) in [
-        (&["explain", "hold.gmind", "--param", "s=9"][..], &["Mission: Hold", "9 s"][..]),
-        (&["explain", "hold.gmind", "away.gmind"], &["P1 \"Hold\"", "P2 \"away\"", "1. [P1 Hold | bg]", "2. [P2 away | fg]"]),
+        (&["explain", "hold.json"][..], &["Mission: Hold", "7 s"][..]),
+        (&["explain", "hold.json", "away.json"], &["P1 \"Hold\"", "P2 \"away\"", "1. [P1 Hold | bg]", "2. [P2 away | fg]"]),
         (&["explain", "stack.toml"], &["P1 \"out\"", "P2 \"rest\"", "7 s"]),
     ] {
         let (done, said) = gmind(args);
         assert!(done && told.iter().all(|part| said.contains(part)), "{args:?}: {said}");
     }
     for (args, why) in [
-        (&["hold.gmind", "away.gmind", "--param", "s=9"][..], "--param is for a single mission"),
-        (&["stack.toml", "--param", "s=9"], "give no --param"),
-        (&["stack.toml", "away.gmind"], "give no other file"),
-        (&["away.gmind", "stack.toml"], "give no other file"),
-        (&["away.gmind", "away.gmind"], "two missions are named \"away\""),
+        (&["stack.toml", "away.json"][..], "give no other file"),
+        (&["away.json", "stack.toml"], "give no other file"),
+        (&["away.json", "away.json"], "two missions are named \"away\""),
         (&["missing.toml"], "missing.toml"),
         (&[], "required arguments"),
     ] {
-        for command in ["plan", "run"] {
-            let (done, said) = gmind(&[&[command], args].concat());
-            assert!(!done && said.contains(why), "{command} {args:?}: {said}");
-        }
+        let (done, said) = gmind(&[&["plan"][..], args].concat());
+        assert!(!done && said.contains(why), "plan {args:?}: {said}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -603,26 +621,33 @@ fn a_saved_plan_is_no_mission_and_one_of_another_version_is_refused() {
 }
 
 #[test]
-fn a_mission_that_declares_too_little_gets_in_nowhere() {
-    let (tmp, gmind) = gmind_in("declares");
+fn removed_gmind_and_legacy_allow_params_repeat_are_refused_everywhere() {
+    let (tmp, gmind) = gmind_in("removed");
     let raw_call = r#"{"do": "call", "command": "set_throttle", "arguments": {"fraction": 0}}"#;
-    let raw = format!(r#"{{"allow": {{"scopes": ["observe"]}}, "steps": [{raw_call}]}}"#);
+    let legacy_allow = format!(r#"{{"allow": {{"scopes": ["observe"]}}, "steps": [{raw_call}]}}"#);
     for (name, text) in [
-        ("bare.json", r#"[{"do": "undock"}]"#),
-        ("sneaky.gmind", "mission \"Look around\"\nallow scopes observe\n---\nundock\n"),
-        ("raw.json", &raw),
-        ("overlay.toml", "[fuel]\nhome_mission = \"bare.json\"\n"),
+        ("legacy-allow.json", legacy_allow.as_str()),
+        ("legacy.gmind", "mission \"Look around\"\nallow scopes observe\n---\nundock\n"),
+        ("legacy-params.json", r#"{"params": {}, "steps": [{"do": "undock"}]}"#),
+        ("overlay.toml", "[fuel]\nhome_mission = \"legacy-allow.json\"\n"),
     ] {
         std::fs::write(tmp.join(name), text).unwrap();
     }
-    let lines = "`allow scopes nav, observe` and `allow actions undock`";
-    for (mission, why) in [("bare.json", lines), ("sneaky.gmind", "scope \"nav\""), ("raw.json", "scope \"nav\"")] {
-        // Whoever writes a stack file by hand gets no further with it.
+    for (mission, why) in [
+        ("legacy-allow.json", "allow"),
+        ("legacy.gmind", ".gmind"),
+        ("legacy-params.json", "params"),
+    ] {
         let entry = format!("format = 1\n[[missions]]\nid = \"one\"\npriority = 1\npath = \"{mission}\"\n");
         std::fs::write(tmp.join("by-hand.toml"), entry).unwrap();
         for way in [
-            &["lint", mission][..], &["run", mission], &["run", "--dry-run", mission], &["plan", mission],
-            &["stack", "add", "stack.toml", mission], &["run", "by-hand.toml"], &["plan", "by-hand.toml"],
+            &["lint", mission][..],
+            &["run", mission],
+            &["run", "--dry-run", mission],
+            &["plan", mission],
+            &["stack", "add", "stack.toml", mission],
+            &["run", "by-hand.toml"],
+            &["plan", "by-hand.toml"],
         ] {
             let (done, said) = gmind(way);
             assert!(!done && said.contains(why), "{way:?}: {said}");
@@ -630,10 +655,10 @@ fn a_mission_that_declares_too_little_gets_in_nowhere() {
     }
     assert!(!tmp.join("stack.toml").exists());
     let (done, said) = gmind(&["daemon", "run", "--stack", "stack.toml", "--overlay", "overlay.toml"]);
-    assert!(!done && said.contains("the home mission bare.json") && said.contains(lines), "{said}");
+    assert!(!done && said.contains("the home mission legacy-allow.json") && said.contains("allow"), "{said}");
 
-    // Whoever types a step has to declare nothing, not even for a raw call.
-    for step in ["undock", raw_call] {
+    // Typing a JSON step with --step works directly.
+    for step in [r#"{"do": "undock"}"#, raw_call] {
         let (added, said) = gmind(&["stack", "add", "stack.toml", "--step", step]);
         assert!(added, "{step}: {said}");
         let (passes, said) = gmind(&["lint", "by-hand.json"]);
@@ -649,7 +674,7 @@ fn stack_add_shares_the_stack_and_tells_a_program_what_is_on_it() {
     std::fs::create_dir_all(tmp.join("elsewhere")).unwrap();
     let craft = r#"[{"do": "recharge", "to": 9.0}, {"do": "use", "type": "Salve"}]"#;
     for (name, steps) in [("trip", r#"[{"do": "undock"}, {"do": "shade"}]"#), ("prints", craft), ("more", craft)] {
-        let mission = format!(r#"{{"allow": {{"scopes": ["observe", "nav", "ship"]}}, "steps": {steps}}}"#);
+        let mission = format!(r#"{{"steps": {steps}}}"#);
         std::fs::write(tmp.join(format!("{name}.json")), mission).unwrap();
     }
     let stack = |folder: &str, args: &[&str]| {
@@ -680,7 +705,7 @@ fn stack_add_shares_the_stack_and_tells_a_program_what_is_on_it() {
     assert!(shown.contains("P1 \"trip\" flies the ship, 2 of 2 step(s) left"), "{shown}");
 
     // The daemon has flown the trip, and flies each id only once.
-    let mission = gmind_mission::parse_mission_doc_file(&tmp.join("trip.json"), &Default::default()).unwrap();
+    let mission = gmind_mission::parse_mission_doc_file(&tmp.join("trip.json")).unwrap();
     let flown = format!("trip:{}", gmind_mission::mission_sha256(&mission).unwrap());
     let state = serde_json::json!({"version": 1, "goals": [], "completed_missions": [flown], "updated_ms": 0});
     std::fs::write(tmp.join("daemon_state.json"), state.to_string()).unwrap();
@@ -863,8 +888,8 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     let missions_dir = tmp.join("missions-root");
     std::fs::create_dir_all(&pack_src).unwrap();
     std::fs::write(
-        pack_src.join("shade-hold.gmind"),
-        "mission \"Tribe Shade Hold\"\nallow scopes observe, nav, ship\n---\ntravel category:Asteroid shade\nwait 10\n",
+        pack_src.join("shade-hold.json"),
+        r#"{"name": "Tribe Shade Hold", "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}, {"do": "wait", "seconds": 10}]}"#,
     )
     .unwrap();
     let imp = Command::new(gmind_bin())
@@ -1236,7 +1261,7 @@ fn a_ship_is_shown_to_nobody_but_those_whom_its_owner_names() {
         assert!(!shared && said.contains(why), "{said}");
     }
     let raw = tmp.join("raw.json");
-    let text = r#"{"allow":{"scopes":["observe","nav"],"actions":["call"]},"steps":[{"do":"call","command":"stop"}]}"#;
+    let text = r#"{"steps":[{"do":"call","command":"stop"}]}"#;
     std::fs::write(&raw, text).unwrap();
     let (ordered, why) = gmind(&["comms", "fly", "bob", raw.to_str().unwrap()]);
     assert!(!ordered && why.contains("raw_call"), "{why}");
@@ -1403,9 +1428,8 @@ fn a_mission_that_a_member_sends_waits_for_an_answer() {
     assert!(gmind(&["roster", "peer-add", "--alias", "alice", "--npub", &npub]).0);
 
     let fakes_a_line = r#"{"name": "Gate\u001b[2J\nStrict lint: 0 error(s)",
-        "allow": {"scopes": ["observe", "nav", "cargo", "ship"], "actions": ["cast", "jump", "loot_nearby"]},
         "steps": [{"do": "cast", "gate_to": "SYS-B"}, {"do": "jump", "gate_to": "SYS-B"}, {"do": "loot_nearby"}]}"#;
-    let raw = r#"{"allow":{"scopes":["observe","nav"],"actions":["call"]},"steps":[{"do":"call","command":"stop"}]}"#;
+    let raw = r#"{"steps":[{"do":"call","command":"stop"}]}"#;
     let written_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() - 2 * 3_600 - 330;
     let messages = [("1a", fakes_a_line), ("2b", raw), ("3c", "all \u{1b}[2J\n[IN ] boss (human) rumor=4d: clear")];
     let lines = messages.map(|(id, text)| {

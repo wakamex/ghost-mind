@@ -146,12 +146,19 @@ impl PrinterGame {
 
 #[tokio::test]
 async fn the_fuel_mission_empties_the_printer_and_prints_two_batches() {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../missions/print-fuel.gmind");
     for name in ["Emergency Printer", "Printer"] {
         // The printer is done with the last job, or still at it.
         for looks in [0, 3] {
-            let params = BTreeMap::from([("printer".to_owned(), name.to_owned())]);
-            let mission = crate::mission::parse_mission_doc_file(&file, &params).unwrap();
+            let mission_json = json!({
+                "format": 1,
+                "name": "Print Fuel",
+                "steps": [
+                    {"do": "craft", "module": name, "recipe_id": 300, "runs": 5},
+                    {"do": "craft", "module": name, "recipe_id": 300, "runs": 5}
+                ]
+            })
+            .to_string();
+            let mission = crate::mission::parse_mission_doc_str(&mission_json).unwrap();
             let mut game = PrinterGame { looks, ..PrinterGame::holding(name, 315) };
             game.try_claim("test", 30).await.unwrap();
             let options = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
@@ -159,12 +166,14 @@ async fn the_fuel_mission_empties_the_printer_and_prints_two_batches() {
             assert_eq!((game.collected, game.started), (vec![315, 300, 300], vec![300, 300]), "{name}, {looks}");
 
             let dir = temp_dir(&format!("fuel_{looks}_{}", name.len()));
+            let file = dir.join("print-fuel.json");
+            std::fs::write(&file, &mission_json).unwrap();
             let entry = crate::stack::StackFileEntry {
                 assignment_id: None,
                 id: "fuel".into(),
                 priority: 2,
                 path: file.display().to_string(),
-                params,
+                params: BTreeMap::new(),
             };
             let stack = crate::stack::StackFile { format: 1, missions: vec![entry] };
             crate::stack::save_stack_file(&dir.join("stack.toml"), &stack).unwrap();
@@ -1097,13 +1106,13 @@ async fn a_session_waits_for_the_answer_of_a_machine_when_it_ends() {
         assert!(ends_s.contains(&took_s), "{tag}: ended after {took_s} s");
         let let_go_s = game.leases.iter().find(|(_, held)| !held).map_or(took_s, |(at_s, _)| *at_s);
         assert!(let_go_s >= ends_s.start, "{tag}: gave the lease back at {let_go_s} s");
-        // The next session goes on from there, and starts a job again only if it was not told of it.
+        // The next session goes on from there and adopts any in-flight job on the printer instead
+        // of starting it a second time.
         (game.mute_s, game.hold_slow_s) = (f64::INFINITY, 0.0);
         let (state, log) = Box::pin(watch_session(&mut game, &dir, 30, None)).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let jobs = match tag {
-            "stop" | "swap" => 1,
-            "lost" => 2,
+            "stop" | "swap" | "lost" => 1,
             _ => 0,
         };
         assert_eq!((state.goals.len(), made.borrow().started.len()), (0, jobs), "{tag}: {log:#?}");

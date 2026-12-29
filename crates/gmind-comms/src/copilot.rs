@@ -14,9 +14,11 @@ use crate::{connect_client, load_nostr_keys, parse_nostr_pubkey, pubkey_to_npub}
 use anyhow::{Context, Result, bail, ensure};
 use gmind_mission::ghost_world::{atomic_write_file, lock_sibling_file};
 use gmind_mission::{
-    LintOptions, NewMission, Right, SavedWork, StackFile, StackFileEntry, add_to_stack, lint_mission, load_stack_file,
-    lock_stack_file, parse_mission_doc_file, parse_mission_doc_str, parse_shield_readings, printable,
-    sanitize_pack_name, single_step_mission_json, take_off_stack,
+    ClaimMode, FlyOptions, HeartbeatStatus, LintOptions, NewMission, OrderOutcome, Right,
+    SEE_TOPICS, SavedWork, ScriptIpcPaths, ScriptRequest, ScriptResponse, ScriptTransport,
+    StackFile, StackFileEntry, add_to_stack, lint_mission, lint_steps, load_stack_file,
+    lock_stack_file, parse_mission_doc_file, parse_mission_doc_str, parse_shield_readings,
+    printable, sanitize_pack_name, single_step_mission_json, take_off_stack,
 };
 use nostr::prelude::{Event, Keys, PublicKey};
 use nostr_sdk::prelude::{ClientNotification, StreamExt};
@@ -42,7 +44,7 @@ const FOLDER: &str = "copilot";
 const ANSWER: &str = "copilot_order";
 
 /// What a co-pilot wants the ship to do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Order {
     /// To fly the mission in this text.
@@ -54,6 +56,10 @@ pub enum Order {
     Step(String),
     /// To fly this mission no longer, or none at all.
     Stop(Option<String>),
+    /// A typed script request (`fly`, `poll`, `heartbeat`, `release`, `see`) from a remote
+    /// `gmind run SCRIPT --ship NAME` process. Only typed steps and queries cross comms; Python
+    /// code never runs on the ship's machine.
+    Script(ScriptRequest),
 }
 
 /// Terminal outcome of an ordered mission or single step reported by the remote ship's daemon.
@@ -75,7 +81,7 @@ struct Given {
 }
 
 /// What came of an order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     /// Who gave it, as the owner calls them.
     pub from: String,
@@ -89,6 +95,9 @@ pub struct Answer {
     /// Why nothing came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Structured response to an [`Order::Script`] request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_response: Option<ScriptResponse>,
 }
 
 impl fmt::Display for Answer {
@@ -96,7 +105,20 @@ impl fmt::Display for Answer {
         let flies = self.flies.iter().map(|id| format!("\"{id}\" is on the stack"));
         let off = (!self.took_off.is_empty()).then(|| format!("off the stack: {}", self.took_off.join(", ")));
         let refused = self.refused.iter().map(|why| format!("refused: {why}"));
-        let parts: Vec<String> = flies.chain(off).chain(refused).collect();
+        let script = self.script_response.as_ref().map(|r| match r {
+            ScriptResponse::Accepted { order_id, .. } => format!("script order \"{order_id}\" accepted"),
+            ScriptResponse::Pending { order_id, .. } => format!("script order \"{order_id}\" in flight"),
+            ScriptResponse::Queued { holder } => format!("script order queued behind \"{holder}\""),
+            ScriptResponse::Outcome { outcome, .. } => {
+                format!("script order \"{}\" {}", outcome.order_id, outcome.state.as_str())
+            }
+            ScriptResponse::HeartbeatOk { .. } => "script heartbeat ok".to_owned(),
+            ScriptResponse::Released => "script claim released".to_owned(),
+            ScriptResponse::Seen { .. } => "script see answered".to_owned(),
+            ScriptResponse::Evicted { reason } => format!("script evicted: {reason}"),
+            ScriptResponse::Error { reason, text } => format!("script error ({reason}): {text}"),
+        });
+        let parts: Vec<String> = flies.chain(off).chain(refused).chain(script).collect();
         // Either side reads what the other has written.
         f.write_str(&if parts.is_empty() { "the stack was empty".into() } else { printable(&parts.join("; ")) })
     }
@@ -145,6 +167,9 @@ pub async fn order_ship_waiting(
             prepare_step_order(step_input, at_ms)?;
         }
         Order::Stop(_) => {}
+        Order::Script(req) => {
+            validate_remote_script_request(req)?;
+        }
     }
     send_order_waiting(config, roster, name, Given { at_ms, order }, wait).await
 }
@@ -338,24 +363,40 @@ impl Cockpit {
         self.try_crew().unwrap_or_default()
     }
 
-    /// Takes the missions of co-pilots off the stack that they may no longer fly. `tell` gets a record of that for the
-    /// daemon's log, by its name, and the same in words.
+    /// Takes the missions of co-pilots off the stack (and evicts any active remote script claim
+    /// or orders in `daemon_state.json`) that they may no longer fly. `tell` gets a record of that
+    /// for the daemon's log, by its name, and the same in words.
     pub async fn take_off_lapsed(&self, tell: &impl Fn(&str, Value, &str)) -> Result<()> {
         const ERROR_RETRIES: usize = 5;
-        // The daemon flies nothing from a stack file that it cannot read.
-        let Ok(stack) = load_stack_file(&self.stack) else { return Ok(()) };
-        let check = |stack: &StackFile, viewers: &Result<Vec<Viewer>>| -> Vec<(String, String)> {
+        let state_path = self.status.with_file_name("daemon_state.json");
+        let stack_opt = load_stack_file(&self.stack).ok();
+        let state_opt = gmind_mission::ArbiterState::load(&state_path).ok();
+        if stack_opt.is_none() && state_opt.is_none() {
+            return Ok(());
+        }
+        let check_stack = |stack: Option<&StackFile>, viewers: &Result<Vec<Viewer>>| -> Vec<(String, String)> {
             stack
-                .missions
-                .iter()
-                .filter_map(|entry| {
-                    lapse_reason(&self.stack, entry, self.is_seen, viewers)
-                        .map(|why| (entry.id.clone(), why))
+                .map(|s| {
+                    s.missions
+                        .iter()
+                        .filter_map(|entry| {
+                            lapse_reason(&self.stack, entry, self.is_seen, viewers)
+                                .map(|why| (entry.id.clone(), why))
+                        })
+                        .collect()
                 })
-                .collect()
+                .unwrap_or_default()
         };
+        let check_scripts =
+            |state: Option<&gmind_mission::ArbiterState>, viewers: &Result<Vec<Viewer>>| -> BTreeMap<String, String> {
+                state
+                    .map(|st| lapsed_remote_script_npubs(st, self.is_seen, viewers))
+                    .unwrap_or_default()
+            };
         let initial_viewers = ship_viewers(&self.config, &self.roster);
-        if check(&stack, &initial_viewers).is_empty() {
+        if check_stack(stack_opt.as_ref(), &initial_viewers).is_empty()
+            && check_scripts(state_opt.as_ref(), &initial_viewers).is_empty()
+        {
             return Ok(());
         }
         // Settings or mission files being written or momentarily locked (e.g. on Windows) can look
@@ -365,27 +406,54 @@ impl Cockpit {
         for attempt in 0..ERROR_RETRIES {
             tokio::time::sleep(WRITTEN_WITHIN).await;
             viewers = ship_viewers(&self.config, &self.roster);
-            let Ok(latest_stack) = load_stack_file(&self.stack) else { return Ok(()) };
-            let reasons = check(&latest_stack, &viewers);
-            if reasons.is_empty() {
+            let latest_stack = load_stack_file(&self.stack).ok();
+            let latest_state = gmind_mission::ArbiterState::load(&state_path).ok();
+            let stack_reasons = check_stack(latest_stack.as_ref(), &viewers);
+            let script_reasons = check_scripts(latest_state.as_ref(), &viewers);
+            if stack_reasons.is_empty() && script_reasons.is_empty() {
                 return Ok(());
             }
             let transient_io = viewers.is_err()
-                || reasons.iter().any(|(_, why)| why.starts_with("mission_unreadable:"));
+                || stack_reasons.iter().any(|(_, why)| why.starts_with("mission_unreadable:"));
             if !transient_io || attempt + 1 >= ERROR_RETRIES {
                 break;
             }
         }
-        let reason_by_id = std::cell::RefCell::new(BTreeMap::<String, String>::new());
-        let gone = take_off_stack(&self.stack, |entry| {
-            if let Some(why) = lapse_reason(&self.stack, entry, self.is_seen, &viewers) {
-                reason_by_id.borrow_mut().insert(entry.id.clone(), why);
-                true
-            } else {
-                false
+        let mut reason_by_id = BTreeMap::<String, String>::new();
+        let mut gone = Vec::<String>::new();
+        if self.stack.exists() {
+            let reason_cell = std::cell::RefCell::new(BTreeMap::<String, String>::new());
+            let stack_gone = take_off_stack(&self.stack, |entry| {
+                if let Some(why) = lapse_reason(&self.stack, entry, self.is_seen, &viewers) {
+                    reason_cell.borrow_mut().insert(entry.id.clone(), why);
+                    true
+                } else {
+                    false
+                }
+            })?;
+            gone.extend(stack_gone);
+            reason_by_id.extend(reason_cell.into_inner());
+        }
+        if let Ok(latest_state) = gmind_mission::ArbiterState::load(&state_path) {
+            let lapsed_npubs = lapsed_remote_script_npubs(&latest_state, self.is_seen, &viewers);
+            if !lapsed_npubs.is_empty() {
+                let ipc = ScriptIpcPaths::from_status_file(&self.status);
+                let ts = now_unix_ms();
+                for (idx, (npub, why)) in lapsed_npubs.into_iter().enumerate() {
+                    let prefix = remote_script_prefix(&npub);
+                    let req_id = format!("comms-evict-{ts}-{idx}");
+                    let req = ScriptRequest::EvictPrefix {
+                        prefix,
+                        reason: "owner_stopped".to_owned(),
+                        text: format!("co-pilot share lapsed or revoked ({why})"),
+                    };
+                    let _ = ipc.round_trip(&req_id, req, Duration::from_secs(5)).await;
+                    let label = format!("script:{npub}");
+                    gone.push(label.clone());
+                    reason_by_id.insert(label, why);
+                }
             }
-        })?;
-        let reason_by_id = reason_by_id.into_inner();
+        }
         if !gone.is_empty() {
             let summary: Vec<String> = gone
                 .iter()
@@ -449,7 +517,7 @@ impl Cockpit {
                 Ok(Some(ClientNotification::Event { event, .. })) => {
                     if event.tags.identifier().as_deref() == Some(SHIELDS) {
                         self.take_shields(&keys, &event, &mut last_shields_ms, &mut shields_told, tell);
-                    } else if let Some(answer) = self.take(&cfg, &keys, &event) {
+                    } else if let Some(answer) = self.take(&cfg, &keys, &event).await {
                         let words = format!("{}'s order: {answer}", printable(&answer.from));
                         tell(ANSWER, json!(answer), &words);
                     }
@@ -610,7 +678,7 @@ impl Cockpit {
 
     /// Does what an order says. `None` for anything else: what somebody sent who may not fly, and an order that is not
     /// newer than the last one of the same co-pilot, such as one that a relay hands over again.
-    fn take(&self, cfg: &CommsConfig, keys: &Keys, event: &Event) -> Option<Answer> {
+    async fn take(&self, cfg: &CommsConfig, keys: &Keys, event: &Event) -> Option<Answer> {
         let live_cfg = CommsConfig::load(&self.config).unwrap_or_else(|_| cfg.clone());
         let roster = effective_ship_roster(&live_cfg, &self.roster).ok()?;
         let (from, text) = open(keys, &roster, event)?;
@@ -619,16 +687,87 @@ impl Cockpit {
         let pilot = self.crew().into_iter().find(|viewer| viewer.key == key)?;
         let npub = pubkey_to_npub(&key).ok()?;
         let mut answer = Answer { from: pilot.alias.clone(), at_ms: given.at_ms, ..Answer::default() };
-        let done = match is_new(&cfg.inbox_path.with_file_name("orders.json"), &npub, given.at_ms) {
+        match is_new(&cfg.inbox_path.with_file_name("orders.json"), &npub, given.at_ms) {
             Ok(false) => return None,
-            Ok(true) => self.carry_out(&pilot, &npub, given),
-            Err(why) => Err(why),
-        };
-        match done {
-            Ok((flies, took_off)) => (answer.flies, answer.took_off) = (flies, took_off),
+            Ok(true) => match given.order {
+                Order::Script(req) => match self.carry_out_script(&pilot, &npub, given.at_ms, req).await {
+                    Ok(resp) => answer.script_response = Some(resp),
+                    Err(why) => answer.refused = Some(format!("{why:#}")),
+                },
+                other => match self.carry_out(&pilot, &npub, Given { at_ms: given.at_ms, order: other }) {
+                    Ok((flies, took_off)) => (answer.flies, answer.took_off) = (flies, took_off),
+                    Err(why) => answer.refused = Some(format!("{why:#}")),
+                },
+            },
             Err(why) => answer.refused = Some(format!("{why:#}")),
         }
         Some(answer)
+    }
+
+    /// Validates a remote [`ScriptRequest`] against strict lint and the owner's `[[shares]]`
+    /// grants, clamps `allow_rights` strictly to what `pilot` holds, namespaces `script_id` and
+    /// `order_id` under the verified `npub` so co-pilots cannot spoof or release another holder's
+    /// claim, and forwards the request to the local daemon over `script_ipc`.
+    async fn carry_out_script(
+        &self,
+        pilot: &Viewer,
+        npub: &str,
+        at_ms: u64,
+        mut req: ScriptRequest,
+    ) -> Result<ScriptResponse> {
+        validate_remote_script_request(&req)?;
+        if let ScriptRequest::Fly {
+            ref order_id,
+            ref steps,
+            when_attacked,
+            max_death_chance,
+            ref mut allow_rights,
+            ..
+        } = req
+        {
+            let mut needed = Right::needed_by(steps);
+            let widens_fight = when_attacked.is_some_and(|w| w != gmind_mission::WhenAttacked::Leave)
+                || max_death_chance.is_some_and(|v| v > gmind_mission::group_fire::MAX_DEATH_CHANCE);
+            if widens_fight {
+                for extra in [Right::Fire, Right::AttackPlayer] {
+                    if !needed.contains(&extra) {
+                        needed.push(extra);
+                    }
+                }
+            }
+            let lacks: Vec<&str> = needed
+                .iter()
+                .filter(|r| !pilot.has(**r))
+                .map(|r| r.as_str())
+                .collect();
+            if !lacks.is_empty() {
+                let outcome = OrderOutcome::refused(
+                    order_id,
+                    "missing_right",
+                    format!("it needs what the owner has not granted: {}", lacks.join(", ")),
+                    0,
+                );
+                return Ok(ScriptResponse::Outcome { outcome, claim_seq: None });
+            }
+            // Clamp allow_rights strictly to the intersection of what the caller requested and what
+            // the owner granted in [[shares]].
+            allow_rights.retain(|r| pilot.has(*r));
+        }
+
+        let prefix = remote_script_prefix(npub);
+        namespace_script_request(&prefix, &mut req);
+
+        let ipc = ScriptIpcPaths::from_status_file(&self.status);
+        let mut resp = if let ScriptRequest::Poll { ref script_id, ref order_id, .. } = req
+            && let Some(peeked) = ipc.peek_poll_state(script_id, order_id)
+        {
+            peeked
+        } else {
+            let req_id = format!("comms-{}-{at_ms}", sanitize_pack_name(&pilot.alias)?);
+            ipc.round_trip(&req_id, req, Duration::from_secs(15)).await?
+        };
+        strip_prefix_from_response(&prefix, &mut resp);
+        Ok(resp)
     }
 
     /// Returns the id of the mission that is on the stack for it, and the ids that are off the stack.
@@ -651,11 +790,12 @@ impl Cockpit {
                 ensure!(id.is_none() || !gone.is_empty(), "no mission on the stack has this id");
                 return Ok((None, gone));
             }
+            Order::Script(_) => bail!("script orders are handled asynchronously"),
         };
         let lacks: Vec<&str> = needed.iter().filter(|r| !pilot.has(**r)).map(|r| r.as_str()).collect();
         ensure!(lacks.is_empty(), "it needs what the owner has not granted: {}", lacks.join(", "));
 
-        let kind = if text.trim_start().starts_with('{') { "json" } else { "gmind" };
+        let kind = "json";
         let folder = self.missions.join(FOLDER).join(npub);
         let path = folder.join(format!("{}-{}.{kind}", sanitize_pack_name(&pilot.alias)?, given.at_ms));
         std::fs::create_dir_all(&folder)
@@ -695,7 +835,7 @@ fn lapse_reason(
     if pilot.fly.is_none() {
         return Some("view_only".into());
     }
-    let mission = match parse_mission_doc_file(&entry.file(stack), &entry.params) {
+    let mission = match parse_mission_doc_file(&entry.file(stack)) {
         Ok(doc) => doc,
         Err(err) => return Some(format!("mission_unreadable: {err:#}")),
     };
@@ -867,21 +1007,357 @@ pub async fn watch_shields_file(config: &Path, roster: &Path, to: &[String], fil
     }
 }
 
+/// Validates a remote [`ScriptRequest`] before sending or before handing it to the local daemon.
+pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
+    match req {
+        ScriptRequest::Fly { steps, .. } => {
+            lint_steps(steps.clone(), LintOptions { strict: true }).refuse_errors()?;
+            Ok(())
+        }
+        ScriptRequest::See { what } => {
+            ensure!(
+                SEE_TOPICS.contains(&what.as_str()),
+                "unknown see() topic \"{what}\"; valid topics: {}",
+                SEE_TOPICS.join(", ")
+            );
+            Ok(())
+        }
+        ScriptRequest::Poll { .. }
+        | ScriptRequest::Heartbeat { .. }
+        | ScriptRequest::Release { .. } => Ok(()),
+        ScriptRequest::EvictPrefix { .. } => {
+            bail!("evict_prefix is an internal daemon request and cannot be sent remotely")
+        }
+    }
+}
+
+fn remote_script_prefix(npub: &str) -> String {
+    format!("remote:{npub}:")
+}
+
+fn remote_npub_of_id(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("remote:")?;
+    let (npub, _) = rest.split_once(':')?;
+    (!npub.is_empty()).then_some(npub)
+}
+
+fn namespace_script_request(prefix: &str, req: &mut ScriptRequest) {
+    match req {
+        ScriptRequest::Fly { script_id, order_id, .. }
+        | ScriptRequest::Poll { script_id, order_id, .. } => {
+            *script_id = format!("{prefix}{script_id}");
+            *order_id = format!("{prefix}{order_id}");
+        }
+        ScriptRequest::Heartbeat { script_id, .. }
+        | ScriptRequest::Release { script_id, .. } => {
+            *script_id = format!("{prefix}{script_id}");
+        }
+        ScriptRequest::See { .. } | ScriptRequest::EvictPrefix { .. } => {}
+    }
+}
+
+fn strip_prefix_from_response(prefix: &str, resp: &mut ScriptResponse) {
+    match resp {
+        ScriptResponse::Accepted { order_id, .. } | ScriptResponse::Pending { order_id, .. } => {
+            if let Some(stripped) = order_id.strip_prefix(prefix) {
+                *order_id = stripped.to_owned();
+            }
+        }
+        ScriptResponse::Outcome { outcome, .. } => {
+            if let Some(stripped) = outcome.order_id.strip_prefix(prefix) {
+                outcome.order_id = stripped.to_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lapsed_remote_script_npubs(
+    state: &gmind_mission::ArbiterState,
+    is_seen: bool,
+    viewers: &Result<Vec<Viewer>>,
+) -> BTreeMap<String, String> {
+    let mut npubs = std::collections::BTreeSet::<String>::new();
+    if let Some(claim) = &state.script_claim
+        && let Some(npub) = remote_npub_of_id(&claim.script_id)
+    {
+        npubs.insert(npub.to_owned());
+    }
+    for goal in &state.goals {
+        if let Some(npub) = goal
+            .script_id
+            .as_deref()
+            .and_then(remote_npub_of_id)
+            .or_else(|| goal.order_id.as_deref().and_then(remote_npub_of_id))
+        {
+            npubs.insert(npub.to_owned());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for npub in npubs {
+        if !is_seen {
+            out.insert(npub, "ship_sharing_disabled".to_owned());
+            continue;
+        }
+        let Ok(list) = viewers else {
+            out.insert(npub, "share_config_unreadable".to_owned());
+            continue;
+        };
+        let Ok(key) = parse_nostr_pubkey(&npub) else {
+            out.insert(npub, "invalid_copilot_key".to_owned());
+            continue;
+        };
+        let Some(viewer) = list.iter().find(|v| v.key == key) else {
+            out.insert(npub, "share_expired_or_revoked".to_owned());
+            continue;
+        };
+        if viewer.fly.is_none() {
+            out.insert(npub, "fly_right_revoked".to_owned());
+        }
+    }
+    out
+}
+
+/// [`ScriptTransport`] backed by encrypted Nostr comms orders (`Order::Script`) to a remote ship.
+///
+/// The Python script executes locally on the caller's machine; only typed step lists, status
+/// queries, heartbeats, and polls cross comms, enforced on the owner's machine against strict lint
+/// and `[[shares]]` grants. On link loss or relay timeout, the transport reconnects and retries
+/// under the exact same `order_id` so the remote ship finishes its order under guard and never
+/// flies an order twice.
+#[derive(Debug, Clone)]
+pub struct CommsScriptTransport {
+    pub config: PathBuf,
+    pub roster: PathBuf,
+    pub ship_name: String,
+    pub script_id: String,
+    pub claim_seq: Option<u64>,
+    pub mode: ClaimMode,
+    pub allow_rights: Vec<Right>,
+    pub poll_interval: Duration,
+    pub retry_delay: Duration,
+    pub max_link_retries: usize,
+    last_at_ms: u64,
+}
+
+impl CommsScriptTransport {
+    pub fn new(
+        config: PathBuf,
+        roster: PathBuf,
+        ship_name: impl Into<String>,
+        script_id: impl Into<String>,
+        mode: ClaimMode,
+        allow_rights: Vec<Right>,
+    ) -> Self {
+        Self {
+            config,
+            roster,
+            ship_name: ship_name.into(),
+            script_id: script_id.into(),
+            claim_seq: None,
+            mode,
+            allow_rights,
+            poll_interval: Duration::from_secs(2),
+            retry_delay: Duration::from_secs(3),
+            max_link_retries: 20,
+            last_at_ms: 0,
+        }
+    }
+
+    fn next_at_ms(&mut self) -> u64 {
+        let now = now_unix_ms();
+        let next = now.max(self.last_at_ms.saturating_add(1));
+        self.last_at_ms = next;
+        next
+    }
+
+    async fn round_trip(&mut self, request: ScriptRequest) -> Result<ScriptResponse> {
+        validate_remote_script_request(&request)?;
+        let mut last_err = None;
+        for attempt in 0..=self.max_link_retries {
+            if attempt > 0 {
+                tokio::time::sleep(self.retry_delay).await;
+            }
+            let at_ms = self.next_at_ms();
+            let given = Given { at_ms, order: Order::Script(request.clone()) };
+            match send_order_waiting(&self.config, &self.roster, &self.ship_name, given, None).await {
+                Ok((answer, _)) => {
+                    if let Some(resp) = answer.script_response {
+                        return Ok(resp);
+                    }
+                    if let Some(why) = answer.refused {
+                        return Ok(ScriptResponse::Error {
+                            reason: gmind_mission::classify_reason(&why).to_owned(),
+                            text: why,
+                        });
+                    }
+                    bail!(
+                        "{}'s ship answered without a script_response (it may need an updated gmind daemon)",
+                        answer.from
+                    );
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("remote comms link lost")))
+    }
+}
+
+impl ScriptTransport for CommsScriptTransport {
+    async fn fly(
+        &mut self,
+        order_id: &str,
+        steps: Vec<gmind_mission::MissionStep>,
+        opts: FlyOptions,
+    ) -> Result<OrderOutcome> {
+        let mut advisory: Option<String> = None;
+        loop {
+            let req = ScriptRequest::Fly {
+                script_id: self.script_id.clone(),
+                claim_seq: self.claim_seq,
+                order_id: order_id.to_owned(),
+                steps: steps.clone(),
+                requires: opts.requires.clone(),
+                when_attacked: opts.when_attacked,
+                max_death_chance: opts.max_death_chance,
+                avoid_zones: opts.avoid_zones.clone(),
+                allow_rights: self.allow_rights.clone(),
+                mode: self.mode,
+            };
+            match self.round_trip(req).await? {
+                ScriptResponse::Accepted { claim_seq, advisory: note, .. } => {
+                    if claim_seq.is_some() {
+                        self.claim_seq = claim_seq;
+                    }
+                    advisory = note;
+                    break;
+                }
+                ScriptResponse::Queued { .. } => {
+                    tokio::time::sleep(self.poll_interval).await;
+                }
+                ScriptResponse::Outcome { mut outcome, claim_seq } => {
+                    if claim_seq.is_some() {
+                        self.claim_seq = claim_seq;
+                    }
+                    if let Some(note) = advisory.as_deref().filter(|s| !s.is_empty())
+                        && !outcome.text.contains(note)
+                    {
+                        if outcome.text.is_empty() {
+                            outcome.text = note.to_owned();
+                        } else {
+                            outcome.text.push_str("; ");
+                            outcome.text.push_str(note);
+                        }
+                    }
+                    return Ok(outcome);
+                }
+                ScriptResponse::Evicted { reason } => {
+                    return Ok(OrderOutcome::refused(order_id, "claim_lost", reason, -1));
+                }
+                ScriptResponse::Error { reason, text } => {
+                    return Ok(OrderOutcome::refused(order_id, &reason, text, -1));
+                }
+                other => bail!("unexpected remote response to fly: {other:?}"),
+            }
+        }
+
+        loop {
+            tokio::time::sleep(self.poll_interval).await;
+            let req = ScriptRequest::Poll {
+                script_id: self.script_id.clone(),
+                claim_seq: self.claim_seq,
+                order_id: order_id.to_owned(),
+            };
+            match self.round_trip(req).await? {
+                ScriptResponse::Pending { claim_seq, .. } => {
+                    if claim_seq.is_some() {
+                        self.claim_seq = claim_seq;
+                    }
+                }
+                ScriptResponse::Outcome { mut outcome, claim_seq } => {
+                    if claim_seq.is_some() {
+                        self.claim_seq = claim_seq;
+                    }
+                    if let Some(note) = advisory.as_deref().filter(|s| !s.is_empty())
+                        && !outcome.text.contains(note)
+                    {
+                        if outcome.text.is_empty() {
+                            outcome.text = note.to_owned();
+                        } else {
+                            outcome.text.push_str("; ");
+                            outcome.text.push_str(note);
+                        }
+                    }
+                    return Ok(outcome);
+                }
+                ScriptResponse::Evicted { reason } => {
+                    return Ok(OrderOutcome::refused(order_id, "claim_lost", reason, -1));
+                }
+                ScriptResponse::Error { reason, text } => {
+                    return Ok(OrderOutcome::refused(order_id, &reason, text, -1));
+                }
+                other => bail!("unexpected remote response to poll: {other:?}"),
+            }
+        }
+    }
+
+    async fn see(&mut self, what: &str) -> Result<Value> {
+        let req = ScriptRequest::See { what: what.to_owned() };
+        match self.round_trip(req).await? {
+            ScriptResponse::Seen { data } => Ok(data),
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected remote response to see({what}): {other:?}"),
+        }
+    }
+
+    async fn heartbeat(&mut self) -> Result<HeartbeatStatus> {
+        let req = ScriptRequest::Heartbeat {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+        };
+        match self.round_trip(req).await? {
+            ScriptResponse::HeartbeatOk { claim_seq } => {
+                if claim_seq.is_some() {
+                    self.claim_seq = claim_seq;
+                }
+                Ok(HeartbeatStatus::Alive)
+            }
+            ScriptResponse::Evicted { reason } => Ok(HeartbeatStatus::Evicted(reason)),
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected remote response to heartbeat: {other:?}"),
+        }
+    }
+
+    async fn release(&mut self) -> Result<()> {
+        let req = ScriptRequest::Release {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+        };
+        let _ = self.round_trip(req).await;
+        self.claim_seq = None;
+        Ok(())
+    }
+
+    fn has_claim(&self) -> bool {
+        self.claim_seq.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ship::{reports_for, seal, share_ship, show_ship, unshare_ship};
     use crate::tests::{Member, relay};
-    use gmind_mission::{LogSink, derive_mission_permissions, parse_mission_values};
+    use gmind_mission::LogSink;
     use nostr::prelude::{Filter, MatchEventOptions};
     use nostr_sdk::local_relay::LocalRelayBuilder;
     use std::cell::RefCell;
 
-    /// A mission file of these steps that declares what they need.
+    /// A format-1 JSON mission file wrapping these steps.
     fn mission(name: &str, steps: Value) -> String {
-        let parsed = parse_mission_values(steps.as_array().unwrap()).unwrap();
-        let (scopes, actions) = derive_mission_permissions(&parsed);
-        json!({"format": 1, "name": name, "allow": {"scopes": scopes, "actions": actions}, "steps": steps}).to_string()
+        json!({"format": 1, "name": name, "steps": steps}).to_string()
     }
 
     fn wait() -> Value {
@@ -928,8 +1404,8 @@ mod tests {
         }
 
         /// What Alice makes of an order that Bob gave then.
-        fn gets(&self, order: Order, at_ms: u64) -> Option<Answer> {
-            self.opens(&self.gives(order, at_ms))
+        async fn gets(&self, order: Order, at_ms: u64) -> Option<Answer> {
+            self.opens(&self.gives(order, at_ms)).await
         }
 
         fn gives(&self, order: Order, at_ms: u64) -> Event {
@@ -941,10 +1417,10 @@ mod tests {
             seal(&member.keys(), &self.alice.keys().public_key(), ORDER, &text).unwrap()
         }
 
-        fn opens(&self, event: &Event) -> Option<Answer> {
+        async fn opens(&self, event: &Event) -> Option<Answer> {
             let cfg = CommsConfig::load(&self.alice.config).unwrap();
             // Each time as a daemon that has just begun.
-            self.cockpit.clone().take(&cfg, &self.alice.keys(), event)
+            self.cockpit.clone().take(&cfg, &self.alice.keys(), event).await
         }
 
         fn stack(&self) -> Vec<String> {
@@ -967,7 +1443,7 @@ mod tests {
         let jump = json!({"do": "jump", "gate_to": "SYS-B"});
         let circle = json!({"do": "kite_drill", "unarmed": true, "ship": "Bench", "moves": ["otherwise: keep 4 km, circle"]});
         let shield = json!({"do": "shield", "up": false});
-        let undeclared = json!([{"do": "wait", "seconds": 5}]).to_string();
+        let legacy_allow = json!({"format": 1, "allow": {"scopes": ["observe"]}, "steps": [{"do": "wait", "seconds": 5}]}).to_string();
         for (tag, text, granted, refused) in [
             ("a wait", mission("a wait", wait()), &[][..], None),
             ("circle", mission("circle", json!([circle])), &[][..], None),
@@ -982,7 +1458,6 @@ mod tests {
                 serde_json::json!({
                     "format": 1,
                     "name": "Hunt Transit",
-                    "allow": {"scopes": ["observe"], "actions": ["wait"]},
                     "when_attacked": "fight",
                     "max_death_chance": 1.0,
                     "steps": [{"do": "wait", "seconds": 1}]
@@ -996,7 +1471,6 @@ mod tests {
                 serde_json::json!({
                     "format": 1,
                     "name": "fight settings allowed with fire and attack-player",
-                    "allow": {"scopes": ["observe"], "actions": ["wait"]},
                     "when_attacked": "fight",
                     "max_death_chance": 1.0,
                     "steps": [{"do": "wait", "seconds": 1}]
@@ -1005,7 +1479,7 @@ mod tests {
                 &[Right::Fire, Right::AttackPlayer],
                 None,
             ),
-            ("undeclared", undeclared, &Right::ALL, Some("allow")),
+            ("legacy allow", legacy_allow, &Right::ALL, Some("allow")),
             ("raw", mission("raw", json!([{"do": "call", "command": "stop"}])), &Right::ALL, Some("raw")),
             ("path", mission("path", json!([{"do": "backtrack", "log_path": "x"}])), &Right::ALL, Some("log_path")),
             ("nonsense", "fly me home".into(), &Right::ALL, Some("")),
@@ -1013,7 +1487,7 @@ mod tests {
             let crew = Crew::new().await;
             crew.grants(granted);
             let at_ms = now_unix_ms();
-            let answer = crew.gets(Order::Fly(text.clone()), at_ms).unwrap();
+            let answer = crew.gets(Order::Fly(text.clone()), at_ms).await.unwrap();
             assert_eq!((&*answer.from, answer.at_ms), ("bob", at_ms), "{tag}");
             let Some(why) = refused else {
                 assert_eq!((answer.flies.as_deref(), answer.refused), (Some(tag), None));
@@ -1038,24 +1512,24 @@ mod tests {
         let is_heard_by = |filter: Filter| filter.match_event(&first, MatchEventOptions::new());
         let alice = crew.alice.keys().public_key();
         assert!(is_heard_by(sealed_for(alice, &[ORDER])) && !is_heard_by(reports_for(alice)));
-        assert_eq!(crew.opens(&first).unwrap().flies.as_deref(), Some("first"));
+        assert_eq!(crew.opens(&first).await.unwrap().flies.as_deref(), Some("first"));
         // A relay hands the last one over again at each connection.
-        assert_eq!(crew.opens(&first), None);
-        assert_eq!(crew.gets(Order::Stop(None), now_ms - 4_000).unwrap().took_off, ["first"]);
+        assert_eq!(crew.opens(&first).await, None);
+        assert_eq!(crew.gets(Order::Stop(None), now_ms - 4_000).await.unwrap().took_off, ["first"]);
         // The same one again, the same in another wrapping, and one from before it that comes late.
-        assert_eq!(crew.opens(&first), None);
-        assert_eq!(crew.gets(fly("first"), now_ms - 5_000), None);
-        assert_eq!(crew.gets(fly("late"), now_ms - 6_000), None);
+        assert_eq!(crew.opens(&first).await, None);
+        assert_eq!(crew.gets(fly("first"), now_ms - 5_000).await, None);
+        assert_eq!(crew.gets(fly("late"), now_ms - 6_000).await, None);
 
         let holds_ms = ORDER_HOLDS_S * 1_000;
-        let ahead = crew.gets(fly("ahead"), now_ms + holds_ms + 60_000).unwrap().refused.unwrap();
+        let ahead = crew.gets(fly("ahead"), now_ms + holds_ms + 60_000).await.unwrap().refused.unwrap();
         assert!(ahead.contains("ahead of this clock"), "{ahead}");
         assert_eq!(crew.stack(), [""; 0]);
         // That one does not keep those with the right time out.
-        assert_eq!(crew.gets(fly("second"), now_ms - 3_000).unwrap().flies.as_deref(), Some("second"));
+        assert_eq!(crew.gets(fly("second"), now_ms - 3_000).await.unwrap().flies.as_deref(), Some("second"));
 
         let crew = Crew::new().await;
-        let old = crew.gets(fly("old"), now_ms - holds_ms - 60_000).unwrap().refused.unwrap();
+        let old = crew.gets(fly("old"), now_ms - holds_ms - 60_000).await.unwrap().refused.unwrap();
         assert!(old.contains("was given 11 min ago") && crew.stack().is_empty(), "{old}");
     }
 
@@ -1063,21 +1537,24 @@ mod tests {
     async fn a_co_pilot_takes_missions_off_the_stack_one_or_all() {
         let crew = Crew::new().await;
         let mut at_ms = now_unix_ms() - 60_000;
-        let mut gets = |order: Order| {
+        let empty = {
             at_ms += 1_000;
-            crew.gets(order, at_ms).unwrap()
+            crew.gets(Order::Stop(None), at_ms).await.unwrap()
         };
-        let empty = gets(Order::Stop(None));
         assert_eq!((&*empty.to_string(), crew.stack()), ("the stack was empty", vec![]));
         crew.flies_her_own("hers");
-        gets(Order::Fly(mission("his", wait())));
+        at_ms += 1_000;
+        crew.gets(Order::Fly(mission("his", wait())), at_ms).await.unwrap();
         assert_eq!(crew.stack().len(), 2);
-        let unknown = gets(Order::Stop(Some("theirs".into())));
+        at_ms += 1_000;
+        let unknown = crew.gets(Order::Stop(Some("theirs".into())), at_ms).await.unwrap();
         assert!(unknown.refused.unwrap().contains("no mission on the stack has this id"));
-        assert_eq!(gets(Order::Stop(Some("hers".into()))).to_string(), "off the stack: hers");
+        at_ms += 1_000;
+        assert_eq!(crew.gets(Order::Stop(Some("hers".into())), at_ms).await.unwrap().to_string(), "off the stack: hers");
         assert_eq!(crew.stack(), ["his"]);
         crew.flies_her_own("hers");
-        let mut all = gets(Order::Stop(None)).took_off;
+        at_ms += 1_000;
+        let mut all = crew.gets(Order::Stop(None), at_ms).await.unwrap().took_off;
         all.sort();
         assert_eq!((all, crew.stack()), (vec!["hers".to_owned(), "his".to_owned()], vec![]));
     }
@@ -1087,10 +1564,6 @@ mod tests {
         let crew = Crew::new().await;
         let (config, roster) = (&crew.alice.config, &crew.alice.roster);
         let mut at_ms = now_unix_ms() - 60_000;
-        let mut gets = || {
-            at_ms += 1_000;
-            crew.gets(Order::Fly(mission("his", wait())), at_ms)
-        };
         let only_sees = || share_ship(config, roster, "bob", 1, None).unwrap();
         let is_not_named = || unshare_ship(config, roster, "bob").unwrap();
         let time_is_over = || {
@@ -1107,10 +1580,12 @@ mod tests {
         ] {
             crew.alice.knows(&[("bob", &crew.bob)]);
             crew.grants(&[]);
-            assert!(gets().unwrap().flies.is_some(), "{tag}: before");
+            at_ms += 1_000;
+            assert!(crew.gets(Order::Fly(mission("his", wait())), at_ms).await.unwrap().flies.is_some(), "{tag}: before");
             take_off_stack(&crew.cockpit.stack, |_| true).unwrap();
             change();
-            assert_eq!((gets(), crew.stack()), (None, vec![]), "{tag}");
+            at_ms += 1_000;
+            assert_eq!((crew.gets(Order::Fly(mission("his", wait())), at_ms).await, crew.stack()), (None, vec![]), "{tag}");
         }
 
         // Nor somebody else who sees the ship while Bob flies it.
@@ -1119,12 +1594,12 @@ mod tests {
         crew.grants(&[]);
         share_ship(config, roster, "eve", 1, None).unwrap();
         let hers = crew.gives_as(&eve, Order::Fly(mission("eve", wait())), now_unix_ms());
-        assert_eq!((crew.opens(&hers), crew.stack()), (None, vec![]));
+        assert_eq!((crew.opens(&hers).await, crew.stack()), (None, vec![]));
 
         // Nobody flies a ship that they cannot see.
         let cockpit = Cockpit { is_seen: false, ..crew.cockpit.clone() };
         let event = crew.gives(Order::Fly(mission("his", wait())), now_unix_ms());
-        assert_eq!(cockpit.take(&CommsConfig::load(config).unwrap(), &crew.alice.keys(), &event), None);
+        assert_eq!(cockpit.take(&CommsConfig::load(config).unwrap(), &crew.alice.keys(), &event).await, None);
     }
 
     #[tokio::test]
@@ -1147,7 +1622,7 @@ mod tests {
             crew.flies_her_own("hers");
             crew.grants(&[Right::LeaveSystem]);
             for (n, text) in [&jumps, &waits].into_iter().enumerate() {
-                assert!(crew.gets(Order::Fly(text.clone()), now_unix_ms() - 5_000 + n as u64).unwrap().flies.is_some());
+                assert!(crew.gets(Order::Fly(text.clone()), now_unix_ms() - 5_000 + n as u64).await.unwrap().flies.is_some());
             }
             let told = RefCell::new(Vec::new());
             let tell = |name: &str, record: Value, words: &str| {
@@ -1179,7 +1654,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn settings_that_are_just_being_written_take_nothing_off_the_stack() {
         let crew = Crew::new().await;
-        crew.gets(Order::Fly(mission("his", wait())), now_unix_ms()).unwrap();
+        crew.gets(Order::Fly(mission("his", wait())), now_unix_ms()).await.unwrap();
         let whole = std::fs::read(&crew.alice.config).unwrap();
         std::fs::write(&crew.alice.config, "").unwrap();
         let writes = async {
@@ -1502,7 +1977,7 @@ mod tests {
         share_ship(&alice.config, &alice.roster, "bob", 1, Some(vec![])).unwrap();
         let given = Given { at_ms: now_unix_ms(), order: Order::Fly(mission("chain-fly", wait())) };
         let event = crate::ship::seal(&bob.keys(), &alice.keys().public_key(), ORDER, &serde_json::to_string(&given).unwrap()).unwrap();
-        let ans = cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event).unwrap();
+        let ans = cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event).await.unwrap();
         assert_eq!(ans.flies.as_deref(), Some("chain-fly"));
         unshare_ship(&alice.config, &alice.roster, "bob").unwrap();
 
@@ -1522,7 +1997,7 @@ mod tests {
         share_ship(&alice.config, &alice.roster, &fc.npub, 1, Some(vec![])).unwrap();
         let given_fc = Given { at_ms: now_unix_ms() + 1_000, order: Order::Fly(mission("direct-fly", wait())) };
         let event_fc = crate::ship::seal(&fc.keys(), &alice.keys().public_key(), ORDER, &serde_json::to_string(&given_fc).unwrap()).unwrap();
-        let ans_fc = cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event_fc).unwrap();
+        let ans_fc = cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event_fc).await.unwrap();
         assert_eq!(ans_fc.flies.as_deref(), Some("direct-fly"));
 
         // Revoking the direct key in roster.toml immediately drops ship_viewers and blocks Cockpit::take.
@@ -1538,7 +2013,198 @@ mod tests {
         assert!(ship_viewers(&alice.config, &alice.roster).unwrap().is_empty());
         let given_after = Given { at_ms: now_unix_ms() + 2_000, order: Order::Fly(mission("revoked-fly", wait())) };
         let event_after = crate::ship::seal(&fc.keys(), &alice.keys().public_key(), ORDER, &serde_json::to_string(&given_after).unwrap()).unwrap();
-        assert!(cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event_after).is_none());
+        assert!(cockpit.take(&CommsConfig::load(&alice.config).unwrap(), &alice.keys(), &event_after).await.is_none());
         assert!(share_ship(&alice.config, &alice.roster, &fc.npub, 1, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_script_order_enforces_owner_rights_and_strict_lint() {
+        let crew = Crew::new().await;
+        // Bob is allowed to fly, but NOT granted AttackPlayer.
+        crew.grants(&[Right::Fire]);
+        let attack_req = ScriptRequest::Fly {
+            script_id: "remote-1".into(),
+            claim_seq: None,
+            order_id: "remote-1:1".into(),
+            steps: gmind_mission::parse_mission_str(r#"[{"do": "kite_drill", "pilot": 42}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
+            allow_rights: vec![Right::AttackPlayer],
+            mode: ClaimMode::Normal,
+        };
+        let ans = crew.gets(Order::Script(attack_req), now_unix_ms()).await.unwrap();
+        let ScriptResponse::Outcome { outcome, .. } = ans.script_response.unwrap() else {
+            panic!("expected refused Outcome for missing AttackPlayer right");
+        };
+        assert_eq!(outcome.state, gmind_mission::OrderState::Refused);
+        assert_eq!(outcome.reason, "missing_right");
+
+        // Raw call is rejected by strict lint before reaching daemon IPC.
+        let raw_req = ScriptRequest::Fly {
+            script_id: "remote-2".into(),
+            claim_seq: None,
+            order_id: "remote-2:1".into(),
+            steps: gmind_mission::parse_mission_str(r#"[{"do": "call", "command": "stop"}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            allow_rights: Vec::new(),
+            mode: ClaimMode::Normal,
+        };
+        let ans_raw = crew.gets(Order::Script(raw_req), now_unix_ms() + 1_000).await.unwrap();
+        assert!(ans_raw.refused.as_deref().is_some_and(|r| r.contains("raw_call")), "{ans_raw:?}");
+
+        // Internal EvictPrefix is refused remotely.
+        let evict_req = ScriptRequest::EvictPrefix {
+            prefix: "remote:any:".into(),
+            reason: "owner_stopped".into(),
+            text: "spoof".into(),
+        };
+        let ans_evict = crew.gets(Order::Script(evict_req), now_unix_ms() + 2_000).await.unwrap();
+        assert!(ans_evict.refused.as_deref().is_some_and(|r| r.contains("internal")), "{ans_evict:?}");
+    }
+
+    #[tokio::test]
+    async fn remote_scripts_are_isolated_by_npub_and_evicted_on_share_revocation() {
+        let crew = Crew::new().await;
+        let carol = Member::new(crew.dir.path(), "carol", &["ws://127.0.0.1:1"]).await;
+        crew.alice.knows(&[("bob", &crew.bob), ("carol", &carol)]);
+        carol.knows(&[("alice", &crew.alice)]);
+        share_ship(&crew.alice.config, &crew.alice.roster, "bob", 1, Some(vec![])).unwrap();
+        share_ship(&crew.alice.config, &crew.alice.roster, "carol", 1, Some(vec![])).unwrap();
+
+        let state_path = crew.cockpit.status.with_file_name("daemon_state.json");
+        let ipc = ScriptIpcPaths::from_status_file(&crew.cockpit.status);
+        let bob_prefix = remote_script_prefix(&crew.bob.npub);
+        let carol_prefix = remote_script_prefix(&carol.npub);
+
+        // Minimal local daemon IPC loop exercising claim namespace isolation and EvictPrefix.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let ipc_bg = ipc.clone();
+        let state_bg = state_path.clone();
+        let daemon_loop = tokio::spawn(async move {
+            let mut state = gmind_mission::ArbiterState::load(&state_bg).unwrap_or_default();
+            state.file = Some(state_bg);
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                for env in ipc_bg.drain_requests() {
+                    let resp = match env.request {
+                        ScriptRequest::Fly { script_id, order_id, .. } => {
+                            if let Some(claim) = &state.script_claim
+                                && claim.script_id != script_id
+                            {
+                                ScriptResponse::Outcome {
+                                    outcome: OrderOutcome::refused(&order_id, "ship_claimed", "held by another", -1),
+                                    claim_seq: None,
+                                }
+                            } else {
+                                state.claim_epoch += 1;
+                                let seq = state.claim_epoch;
+                                state.script_claim = Some(gmind_mission::ScriptClaim {
+                                    script_id,
+                                    claim_seq: seq,
+                                    last_seen_ms: now_unix_ms(),
+                                    has_active_order: true,
+                                });
+                                let _ = state.save();
+                                ScriptResponse::Accepted {
+                                    order_id,
+                                    claim_seq: Some(seq),
+                                    advisory: None,
+                                }
+                            }
+                        }
+                        ScriptRequest::Release { script_id, .. } => {
+                            if state.script_claim.as_ref().is_some_and(|c| c.script_id == script_id) {
+                                state.script_claim = None;
+                                let _ = state.save();
+                            }
+                            ScriptResponse::Released
+                        }
+                        ScriptRequest::EvictPrefix { prefix, .. } => {
+                            if state.script_claim.as_ref().is_some_and(|c| c.script_id.starts_with(&prefix)) {
+                                state.script_claim = None;
+                                let _ = state.save();
+                            }
+                            ScriptResponse::Released
+                        }
+                        _ => ScriptResponse::Released,
+                    };
+                    let _ = ipc_bg.write_response(&env.req_id, &resp);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            state
+        });
+
+        // 1. Bob claims the ship under script_id "shared-name".
+        let bob_fly = ScriptRequest::Fly {
+            script_id: "shared-name".into(),
+            claim_seq: None,
+            order_id: "shared-name:1".into(),
+            steps: gmind_mission::parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            allow_rights: Vec::new(),
+            mode: ClaimMode::Normal,
+        };
+        let bob_ans = crew.gets(Order::Script(bob_fly.clone()), now_unix_ms()).await.unwrap();
+        let ScriptResponse::Accepted { order_id, claim_seq: Some(_), .. } = bob_ans.script_response.unwrap() else {
+            panic!("Bob's script order should be accepted");
+        };
+        // Returned order_id has the internal remote:<npub>: prefix stripped cleanly.
+        assert_eq!(order_id, "shared-name:1");
+
+        // 2. Carol attempts to spoof Bob's script_id with Release (claim_seq: None) and Fly.
+        let cfg = CommsConfig::load(&crew.alice.config).unwrap();
+        let carol_release = Given {
+            at_ms: now_unix_ms() + 100,
+            order: Order::Script(ScriptRequest::Release {
+                script_id: "shared-name".into(),
+                claim_seq: None,
+            }),
+        };
+        let ev_rel = seal(&carol.keys(), &crew.alice.keys().public_key(), ORDER, &serde_json::to_string(&carol_release).unwrap()).unwrap();
+        let _ = crew.cockpit.take(&cfg, &crew.alice.keys(), &ev_rel).await.unwrap();
+        // Bob's claim must still be intact under Bob's npub prefix.
+        let saved = gmind_mission::ArbiterState::load(&state_path).unwrap();
+        assert_eq!(
+            saved.script_claim.as_ref().map(|c| c.script_id.as_str()),
+            Some(format!("{bob_prefix}shared-name").as_str()),
+            "Carol must not be able to release Bob's claim (carol prefix={carol_prefix})"
+        );
+
+        let carol_fly = Given { at_ms: now_unix_ms() + 200, order: Order::Script(bob_fly) };
+        let ev_fly = seal(&carol.keys(), &crew.alice.keys().public_key(), ORDER, &serde_json::to_string(&carol_fly).unwrap()).unwrap();
+        let carol_ans = crew.cockpit.take(&cfg, &crew.alice.keys(), &ev_fly).await.unwrap();
+        let ScriptResponse::Outcome { outcome, .. } = carol_ans.script_response.as_ref().unwrap() else {
+            panic!("Carol must be refused with ship_claimed, got {carol_ans:?}");
+        };
+        assert_eq!(outcome.reason, "ship_claimed");
+        assert_eq!(outcome.order_id, "shared-name:1");
+
+        // 3. Owner revokes Bob's share -> take_off_lapsed evicts Bob's active remote script claim.
+        unshare_ship(&crew.alice.config, &crew.alice.roster, "bob").unwrap();
+        let ended = RefCell::new(Vec::<String>::new());
+        crew.cockpit
+            .take_off_lapsed(&|name, payload, _| {
+                if name == "copilot_ended" {
+                    ended.borrow_mut().push(payload.to_string());
+                }
+            })
+            .await
+            .unwrap();
+        let after = gmind_mission::ArbiterState::load(&state_path).unwrap();
+        assert!(after.script_claim.is_none(), "revoking Bob's share must evict Bob's active script claim");
+        assert!(!ended.borrow().is_empty(), "take_off_lapsed should emit copilot_ended");
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = daemon_loop.await;
     }
 }

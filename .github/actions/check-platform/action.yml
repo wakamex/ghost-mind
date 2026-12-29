@@ -41,7 +41,7 @@ runs:
       run: |
         set -euo pipefail
         shopt -s nullglob
-        missions=(missions/*.gmind missions/*.json)
+        missions=(missions/*.py missions/*.json)
         test "${#missions[@]}" -gt 0
         for m in "${missions[@]}"; do
           "./target/release/${BIN}" lint --strict "$m"
