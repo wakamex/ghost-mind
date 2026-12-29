@@ -11,12 +11,14 @@ use crate::arbiter::{ArbiterWorld, CommandProposal, ResourceSlot, ShipCommand, e
 use crate::daemon::{EventSignals, now_ms};
 use crate::group_fire::{Arms, Exposure};
 use crate::runner::RunOptions;
-use crate::safety::SafetySnapshot;
+use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use crate::step::Step;
 use anyhow::Result;
+use ghost_world::shapes::{Vec3, norm, sub};
 use gmind_client::GhostClient;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
@@ -113,21 +115,195 @@ pub(crate) fn usual_s(order: &CommandProposal, stacks: usize) -> f64 {
     }
 }
 
+/// How long a stationary ship may hold a mission before a `hold_stuck` notice is emitted.
+pub(crate) const HOLD_STUCK_AFTER: Duration = Duration::from_secs(180);
+/// Minimum interval between repeated `hold_stuck` notices for the same stationary blocker.
+const HOLD_STUCK_REPEAT: Duration = Duration::from_secs(600);
+/// Position/distance change (m) above which a holding ship counts as having moved.
+const STATIONARY_MOVE_M: f64 = 50.0;
+/// Speed (m/s) above which a holding ship counts as moving rather than parked.
+const STATIONARY_SPEED_MPS: f64 = 1.0;
+
+/// One ship currently holding up a mission step (shield drop or long machine order).
+#[derive(Debug, Clone)]
+pub(crate) struct HoldBlocker {
+    pub ball_id: String,
+    pub name: String,
+    pub distance_m: f64,
+    pub position: Option<Vec3>,
+    pub speed_mps: f64,
+    pub death_chance: f64,
+    pub max_death_chance: f64,
+}
+
+/// Actionable notice emitted when the same stationary ship holds a mission for [`HOLD_STUCK_AFTER`].
+#[derive(Debug, Clone)]
+pub(crate) struct HoldStuckNotice {
+    pub goal_id: String,
+    pub ball_id: String,
+    pub ship_name: String,
+    pub distance_m: f64,
+    pub stationary_s: u64,
+    pub death_chance: f64,
+    pub current_max_death_chance: f64,
+    pub suggested_max_death_chance: f64,
+    pub message: String,
+}
+
+impl HoldStuckNotice {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "goal_id": self.goal_id,
+            "ball_id": self.ball_id,
+            "ship_name": self.ship_name,
+            "distance_m": self.distance_m.round(),
+            "stationary_s": self.stationary_s,
+            "death_chance": (self.death_chance * 1000.0).round() / 1000.0,
+            "max_death_chance": (self.current_max_death_chance * 1000.0).round() / 1000.0,
+            "suggested_max_death_chance": self.suggested_max_death_chance,
+            "message": self.message,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedBlocker {
+    first_seen: Instant,
+    anchor_pos: Option<Vec3>,
+    anchor_dist_m: f64,
+    last_notified: Option<Instant>,
+}
+
+/// Tracks stationary ships holding missions so a wait that cannot end on its own is reported with
+/// the ship's name, how long it has stood still, the estimated death chance, and how to proceed.
+#[derive(Debug, Default)]
+pub(crate) struct HoldStuckTracker {
+    entries: HashMap<(String, String), TrackedBlocker>,
+}
+
+impl HoldStuckTracker {
+    /// Updates stationary-blocker tracking for `goal_id` on the current tick and returns any
+    /// notices that are newly due.
+    pub(crate) fn observe(
+        &mut self,
+        goal_id: &str,
+        blockers: &[HoldBlocker],
+        now: Instant,
+    ) -> Vec<HoldStuckNotice> {
+        let current_ids: HashSet<&str> = blockers.iter().map(|b| b.ball_id.as_str()).collect();
+        self.entries
+            .retain(|(g, b), _| g != goal_id || current_ids.contains(b.as_str()));
+
+        let mut notices = Vec::new();
+        for b in blockers {
+            let key = (goal_id.to_owned(), b.ball_id.clone());
+            let moved = b.speed_mps >= STATIONARY_SPEED_MPS
+                || self.entries.get(&key).is_some_and(|prev| match (prev.anchor_pos, b.position) {
+                    (Some(a), Some(p)) => norm(sub(p, a)) >= STATIONARY_MOVE_M,
+                    _ => (b.distance_m - prev.anchor_dist_m).abs() >= STATIONARY_MOVE_M,
+                });
+            let entry = self.entries.entry(key).or_insert_with(|| TrackedBlocker {
+                first_seen: now,
+                anchor_pos: b.position,
+                anchor_dist_m: b.distance_m,
+                last_notified: None,
+            });
+            if moved {
+                entry.first_seen = now;
+                entry.anchor_pos = b.position;
+                entry.anchor_dist_m = b.distance_m;
+                entry.last_notified = None;
+                continue;
+            }
+            let elapsed = now.saturating_duration_since(entry.first_seen);
+            if elapsed >= HOLD_STUCK_AFTER
+                && entry
+                    .last_notified
+                    .is_none_or(|at| now.saturating_duration_since(at) >= HOLD_STUCK_REPEAT)
+            {
+                entry.last_notified = Some(now);
+                let stationary_s = elapsed.as_secs();
+                let mins = stationary_s as f64 / 60.0;
+                let pct = (b.death_chance * 100.0).ceil();
+                let limit_pct = b.max_death_chance * 100.0;
+                let suggested = (((b.death_chance * 100.0).ceil() / 100.0) + 0.05).min(1.0);
+                let suggested = (suggested * 100.0).round() / 100.0;
+                let dist_km = b.distance_m / 1_000.0;
+                let message = format!(
+                    "mission \"{goal_id}\" has been held for {mins:.1} min by stationary ship \"{}\" ({dist_km:.1} km away, {:.0}% estimated chance of dying vs {:.0}% limit): set max_death_chance above {pct:.0}% (for example {suggested:.2}, up to 1.0) on the mission to proceed, or wait until the ship leaves",
+                    b.name,
+                    b.death_chance * 100.0,
+                    limit_pct,
+                );
+                notices.push(HoldStuckNotice {
+                    goal_id: goal_id.to_owned(),
+                    ball_id: b.ball_id.clone(),
+                    ship_name: b.name.clone(),
+                    distance_m: b.distance_m,
+                    stationary_s,
+                    death_chance: b.death_chance,
+                    current_max_death_chance: b.max_death_chance,
+                    suggested_max_death_chance: suggested,
+                    message,
+                });
+            }
+        }
+        notices
+    }
+
+    /// Drops tracking entries for any goals not currently held.
+    pub(crate) fn retain_goals(&mut self, held_goals: &HashSet<String>) {
+        self.entries.retain(|(g, _), _| held_goals.contains(g));
+    }
+}
+
 /// Why a ship among other players cannot spare the `busy_s` in which it could not leave: if they attacked now, they might
 /// kill it before it got away.
-pub(crate) fn danger_meanwhile(snap: &SafetySnapshot, arms: &Arms, busy_s: f64) -> Option<String> {
-    danger_meanwhile_for(&snap.all_players, snap, arms, busy_s)
+pub(crate) fn danger_meanwhile(snap: &SafetySnapshot, limits: &SafetyLimits, busy_s: f64) -> Option<String> {
+    danger_meanwhile_for(&snap.all_players, snap, &limits.arms, busy_s, limits.max_death_chance)
 }
 
 pub(crate) fn danger_meanwhile_for(
-    players: &[crate::safety::NearbyShipSummary],
+    players: &[NearbyShipSummary],
     snap: &SafetySnapshot,
     arms: &Arms,
     busy_s: f64,
+    max_death_chance: f64,
 ) -> Option<String> {
+    danger_meanwhile_detail(players, snap, arms, busy_s, max_death_chance).map(|(why, _)| why)
+}
+
+pub(crate) fn danger_meanwhile_detail(
+    players: &[NearbyShipSummary],
+    snap: &SafetySnapshot,
+    arms: &Arms,
+    busy_s: f64,
+    max_death_chance: f64,
+) -> Option<(String, Vec<HoldBlocker>)> {
     let now = snap.danger.as_ref()?;
-    let danger = Exposure::with_dodge(players, arms, now.hull_left, now.leap_out_mps, busy_s, snap.dodge_profile());
-    danger.must_leave().then(|| format!("the ship could not leave for {busy_s:.1} s, and {}", danger.reason()))
+    let danger = Exposure::with_dodge(players, arms, now.hull_left, now.leap_out_mps, busy_s, snap.dodge_profile())
+        .with_max_death_chance(max_death_chance);
+    if !danger.must_leave() {
+        return None;
+    }
+    let blockers = danger
+        .attackers
+        .iter()
+        .map(|att| {
+            let ship = players.iter().find(|p| p.ball_id == att.ball_id);
+            HoldBlocker {
+                ball_id: att.ball_id.clone(),
+                name: att.name.clone(),
+                distance_m: att.distance_m,
+                position: ship.and_then(|s| s.position),
+                speed_mps: ship.map_or(0.0, |s| s.speed_mps),
+                death_chance: danger.death_chance,
+                max_death_chance: danger.max_death_chance,
+            }
+        })
+        .collect();
+    let why = format!("the ship could not leave for {busy_s:.1} s, and {}", danger.reason());
+    Some((why, blockers))
 }
 
 pub(crate) fn refuels(order: &CommandProposal) -> bool {
@@ -136,4 +312,55 @@ pub(crate) fn refuels(order: &CommandProposal) -> bool {
 
 pub(crate) fn is_for_machine(order: &CommandProposal) -> bool {
     matches!(order.resource, ResourceSlot::Printer { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parked_blocker(name: &str, pos: [f64; 3], speed_mps: f64) -> HoldBlocker {
+        HoldBlocker {
+            ball_id: "b-1".into(),
+            name: name.into(),
+            distance_m: 26_400.0,
+            position: Some(pos),
+            speed_mps,
+            death_chance: 0.11,
+            max_death_chance: 0.10,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_stuck_tracker_reports_stationary_blocker_after_threshold_and_resets_on_motion() {
+        let mut tracker = HoldStuckTracker::default();
+        let t0 = Instant::now();
+        let b = parked_blocker("GateWatcher", [26_400.0, 0.0, 0.0], 0.0);
+
+        assert!(tracker.observe("miner-go", std::slice::from_ref(&b), t0).is_empty());
+        let t_before = t0 + HOLD_STUCK_AFTER - Duration::from_secs(1);
+        assert!(tracker.observe("miner-go", std::slice::from_ref(&b), t_before).is_empty());
+
+        let t_due = t0 + HOLD_STUCK_AFTER;
+        let due = tracker.observe("miner-go", std::slice::from_ref(&b), t_due);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].ship_name, "GateWatcher");
+        assert_eq!(due[0].stationary_s, HOLD_STUCK_AFTER.as_secs());
+        assert!(due[0].message.contains("GateWatcher"), "{}", due[0].message);
+        assert!(due[0].message.contains("max_death_chance"), "{}", due[0].message);
+
+        // Suppressed until repeat interval.
+        assert!(tracker.observe("miner-go", std::slice::from_ref(&b), t_due + Duration::from_secs(60)).is_empty());
+
+        // Moving resets the stationary clock.
+        let moved = parked_blocker("GateWatcher", [26_500.0, 0.0, 0.0], 0.0);
+        assert!(tracker.observe("miner-go", &[moved], t_due + Duration::from_secs(120)).is_empty());
+        let still_again = parked_blocker("GateWatcher", [26_500.0, 0.0, 0.0], 0.0);
+        assert!(tracker.observe("miner-go", std::slice::from_ref(&still_again), t_due + Duration::from_secs(200)).is_empty());
+        let after_reset = tracker.observe(
+            "miner-go",
+            &[still_again],
+            t_due + Duration::from_secs(120) + HOLD_STUCK_AFTER,
+        );
+        assert_eq!(after_reset.len(), 1);
+    }
 }

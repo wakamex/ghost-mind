@@ -2546,3 +2546,158 @@ async fn daemon_refuses_mission_before_step_one_when_craft_inputs_are_short() {
     assert!(failed[0].contains("\"attempts\":1"), "must fail on attempt 1: {}", failed[0]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(start_paused = true)]
+async fn shield_down_respects_mission_max_death_chance_and_reports_stationary_hold_stuck() {
+    use crate::exec::leap_game::{LeapGame, Shield};
+    let arms: crate::group_fire::Arms = serde_json::from_str(
+        r#"{"pilots": {"GateWatcher": {"Cutting Laser": 2}}}"#,
+    )
+    .unwrap();
+
+    // 1. Default max_death_chance (0.10): stationary ship at 26.4 km holds shield down and emits
+    //    hold_stuck once stationary >= 3 min.
+    let dir1 = temp_dir("shield_hold_stuck");
+    let stack1 = dir1.join("stack.toml");
+    let mission1 = dir1.join("leave.json");
+    let log1 = dir1.join("watch.ndjson");
+    std::fs::write(
+        &mission1,
+        json!({
+            "format": 1,
+            "allow": {"scopes": ["observe", "nav", "ship"], "actions": ["shield", "wait"]},
+            "steps": [{"do": "shield", "up": false}, {"do": "wait", "seconds": 1}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &stack1,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "leave-default".into(),
+                priority: 1,
+                path: mission1.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let mut game1 = LeapGame::new([0.0; 3], [100_000.0, 0.0, 0.0], 0.0);
+    game1.sunny_k = 200.0;
+    game1.ship.hull_damage = 760.0; // 2,100 - 760 = 1,340 HP left
+    game1.shield = Some(Shield::up());
+    game1.players = vec![("GateWatcher", [23_000.0, 0.0, 0.0], [0.0; 3])];
+    let mut cfg1 = DaemonConfig::with_defaults(stack1).unwrap();
+    cfg1.status_file = dir1.join("status.json");
+    cfg1.control_file = dir1.join("control.json");
+    cfg1.atlas_path = Some(dir1.join("atlas.json"));
+    cfg1.tick_interval = Duration::from_secs(60);
+    cfg1.max_ticks = 6;
+    let sink1 = crate::telemetry::LogSink::spawn(&log1, "test").unwrap();
+    let opts1 = RunOptions {
+        poll_interval: Duration::from_secs(1),
+        log: Some(sink1.clone()),
+        ..RunOptions::by(LocalOverlay {
+            arms: std::sync::Arc::new(arms.clone()),
+            ..LocalOverlay::default()
+        })
+    };
+    run_arbiter_daemon_session(
+        &mut game1,
+        &cfg1,
+        &opts1,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink1.flush();
+    drop(opts1);
+    drop(sink1);
+    assert!(game1.is_shielded(), "default 0.10 limit must keep shield up");
+    let text1 = std::fs::read_to_string(&log1).unwrap_or_default();
+    let stuck: Vec<Value> = text1
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &Value| v["name"] == "hold_stuck")
+        .collect();
+    assert_eq!(stuck.len(), 1, "expected 1 hold_stuck notice after >= 3 min: {text1}");
+    assert_eq!(stuck[0]["payload"]["ship_name"], "GateWatcher");
+    assert!(stuck[0]["payload"]["stationary_s"].as_u64().unwrap_or(0) >= 180);
+    assert!(
+        stuck[0]["payload"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_death_chance"),
+        "{}",
+        stuck[0]
+    );
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // 2. Mission max_death_chance = 0.25 lets the exact same shield down order go through.
+    let dir2 = temp_dir("shield_hold_override");
+    let stack2 = dir2.join("stack.toml");
+    let mission2 = dir2.join("leave_override.json");
+    std::fs::write(
+        &mission2,
+        json!({
+            "format": 1,
+            "max_death_chance": 0.50,
+            "allow": {"scopes": ["observe", "nav", "ship"], "actions": ["shield", "wait"]},
+            "steps": [{"do": "shield", "up": false}, {"do": "wait", "seconds": 1}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &stack2,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "leave-override".into(),
+                priority: 1,
+                path: mission2.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let mut game2 = LeapGame::new([0.0; 3], [100_000.0, 0.0, 0.0], 0.0);
+    game2.sunny_k = 200.0;
+    game2.ship.hull_damage = 760.0; // 2,100 - 760 = 1,340 HP left
+    game2.shield = Some(Shield::up());
+    game2.players = vec![("GateWatcher", [23_000.0, 0.0, 0.0], [0.0; 3])];
+    let mut cfg2 = DaemonConfig::with_defaults(stack2).unwrap();
+    cfg2.status_file = dir2.join("status.json");
+    cfg2.control_file = dir2.join("control.json");
+    cfg2.atlas_path = Some(dir2.join("atlas.json"));
+    cfg2.tick_interval = Duration::from_secs(2);
+    cfg2.max_ticks = 4;
+    let opts2 = RunOptions {
+        poll_interval: Duration::from_millis(500),
+        ..RunOptions::by(LocalOverlay {
+            arms: std::sync::Arc::new(arms),
+            ..LocalOverlay::default()
+        })
+    };
+    run_arbiter_daemon_session(
+        &mut game2,
+        &cfg2,
+        &opts2,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !game2.is_shielded(),
+        "mission max_death_chance=0.25 must lower shield and proceed"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}

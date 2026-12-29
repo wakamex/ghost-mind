@@ -84,7 +84,10 @@ use crate::safety::{
     hull_base, is_cast_plotted, is_system_loading, leap_from_left, mark_raid, place_ships, read_live_tick_batch,
 };
 use crate::step::{MissionStep, RiskOverrides, Step};
-use crate::under_way::{Order, UnderWay, danger_meanwhile, drive, is_for_machine, refuels, takes_long, usual_s};
+use crate::under_way::{
+    HoldBlocker, HoldStuckTracker, Order, UnderWay, danger_meanwhile_detail, drive, is_for_machine,
+    refuels, takes_long, usual_s,
+};
 use anyhow::Result;
 use ghost_world::atlas::{Atlas, AtlasShade, WreckVisit};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
@@ -748,6 +751,7 @@ struct Session<'a, G: GhostClient> {
     auto_update: AutoUpdateWatch,
     auto_respawn: crate::exec::shell::AutoRespawn,
     craft_checked: HashSet<(String, usize)>,
+    hold_stuck: HoldStuckTracker,
 }
 
 /// How often a daemon writes a compact `grid_look` summary to `watch.ndjson` even when no players enter or leave.
@@ -1423,6 +1427,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             auto_update: AutoUpdateWatch::default(),
             auto_respawn: crate::exec::shell::AutoRespawn::default(),
             craft_checked: HashSet::new(),
+            hold_stuck: HoldStuckTracker::default(),
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -5118,14 +5123,26 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
         }
         let mut held = std::mem::take(&mut tick.held);
+        let mut held_goal_ids: HashSet<String> = HashSet::new();
+        let now = Instant::now();
+        let mut stuck_notices = Vec::new();
         winners.retain(|win| {
-            let why = self.why_to_wait(win, &tick.world);
-            if let Some(reason) = &why {
+            let held_detail = self.why_to_wait(win, &tick.world);
+            if let Some((reason, blockers)) = &held_detail {
+                held_goal_ids.insert(win.goal_id.clone());
                 self.operations.block(&win.goal_id, Wait::SafetyIntervention, json!({"detail":reason}));
+                held.push(format!("{}: {reason}", win.goal_id));
+                if !blockers.is_empty() {
+                    stuck_notices.extend(self.hold_stuck.observe(&win.goal_id, blockers, now));
+                }
             }
-            held.extend(why.iter().map(|why| format!("{}: {why}", win.goal_id)));
-            why.is_none()
+            held_detail.is_none()
         });
+        self.hold_stuck.retain_goals(&held_goal_ids);
+        for notice in stuck_notices {
+            self.options.log_decision("hold_stuck", notice.to_json());
+            self.options.say(&notice.message);
+        }
         // The distances and temperatures in a reason differ from tick to tick.
         let what: String = held.join("; ").chars().filter(|c| !c.is_ascii_digit()).collect();
         self.client.log_change("held", &what, json!({"goals": held}));
@@ -5182,19 +5199,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Why an order has to wait until others have gone. They could harm the ship if its shield came down, or it would not
     /// get away from the players among them in time if it could give its next order only after the answer to this one.
-    fn why_to_wait(&self, win: &CommandProposal, world: &ArbiterWorld) -> Option<String> {
+    fn why_to_wait(&self, win: &CommandProposal, world: &ArbiterWorld) -> Option<(String, Vec<HoldBlocker>)> {
+        let mut limits = self.options.limits.clone();
+        if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
+            let goal_limit = self
+                .state
+                .goals
+                .iter()
+                .find(|g| g.id == win.goal_id)
+                .and_then(|g| g.max_death_chance);
+            if let Some(limit) = goal_limit
+                .or_else(|| (win.priority == 0).then(|| self.active_max_death_chance_override(world.snap.solar_system_id)).flatten())
+            {
+                limits.max_death_chance = limit;
+            }
+        }
         if let ShipCommand::ExecuteStep { step, .. } = &win.command
             && let Step::Shield { up: false, beside_parked } = **step
         {
-            let mut limits = self.options.limits.clone();
             limits.beside_parked = beside_parked == Some(true)
                 || active_step_beside_parked(&self.state.goals, world.snap.solar_system_id);
-            return shield::why_it_stays_up(&world.snap, &limits);
+            return shield::shield_hold_detail(&world.snap, &limits);
         }
         if !takes_long(win) || world.is_held_still() {
             return None;
         }
-        danger_meanwhile(&world.snap, &self.options.limits.arms, usual_s(win, self.polls.stacks()))
+        danger_meanwhile_detail(
+            &world.snap.all_players,
+            &world.snap,
+            &limits.arms,
+            usual_s(win, self.polls.stacks()),
+            limits.max_death_chance,
+        )
     }
 
     /// Claims the lease unless it is held. While another program has it, that one acts on the ship, and the next look

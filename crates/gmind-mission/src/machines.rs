@@ -278,7 +278,16 @@ impl MachineWork<'_> {
             }
             let mut held = Vec::new();
             let win = arbitrate(orders, &HashSet::new()).into_iter().find(|win| {
-                let why = danger_meanwhile(&snap, &options.limits.arms, usual_s(win, stacks));
+                let mut eff_limits = options.limits.clone();
+                if let Some(limit) = state
+                    .goals
+                    .iter()
+                    .find(|g| g.id == win.goal_id)
+                    .and_then(|g| g.max_death_chance)
+                {
+                    eff_limits.max_death_chance = limit;
+                }
+                let why = danger_meanwhile(&snap, &eff_limits, usual_s(win, stacks));
                 held.extend(why.iter().map(|why| format!("{}: {why}", win.goal_id)));
                 why.is_none()
             });

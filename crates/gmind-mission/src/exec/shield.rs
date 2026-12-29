@@ -9,7 +9,7 @@ use crate::runner::RunOptions;
 use crate::safety::{
     SafetyLimits, SafetySnapshot, player_refusal_reason, players_for_limits, stronger_in_view,
 };
-use crate::under_way::danger_meanwhile_for;
+use crate::under_way::{HoldBlocker, danger_meanwhile_detail};
 use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -63,21 +63,70 @@ pub(crate) fn can_raise(modules: &Value) -> bool {
 /// Why the shield has to stay up: somebody attacks the ship, or could harm it before it got away, for which the shield
 /// has to drop first.
 pub(crate) fn why_it_stays_up(snap: &SafetySnapshot, limits: &SafetyLimits) -> Option<String> {
-    let attacker = snap.aggressors.first().map(|ship| format!("{} attacks or locks the ship", ship.label()));
-    let raiders = || snap.raiders_are_dangerous.then(|| "the raiders in view could do the ship great harm".to_owned());
-    let stronger = || stronger_in_view(snap, limits).first().map(Stronger::reason);
-    let players = || {
-        let active = players_for_limits(&snap.all_players, limits);
-        match snap.danger {
-            // Live-verified: a ship behind its own raised Displacement Shield cannot fire until it drops
-            // its shield (at least MIN_SHIELD_DROP_S = 8.0 s, counted in Exposure::with_dodge).
-            Some(_) => danger_meanwhile_for(&active, snap, &limits.arms, DROPS_S),
-            // Without a Leap to get away by, their distance decides.
-            None => active.iter().find_map(|player| player_refusal_reason(player, limits)),
+    shield_hold_detail(snap, limits).map(|(why, _)| why)
+}
+
+/// Returns both the hold reason and any non-attacking ships holding the shield up (so persistent
+/// stationary blockers can be surfaced with actionable remediation).
+pub(crate) fn shield_hold_detail(
+    snap: &SafetySnapshot,
+    limits: &SafetyLimits,
+) -> Option<(String, Vec<HoldBlocker>)> {
+    if let Some(ship) = snap.aggressors.first() {
+        return Some((
+            format!("the shield stays up: {} attacks or locks the ship", ship.label()),
+            Vec::new(),
+        ));
+    }
+    if snap.raiders_are_dangerous {
+        return Some((
+            "the shield stays up: the raiders in view could do the ship great harm".to_owned(),
+            Vec::new(),
+        ));
+    }
+    let stronger_list = stronger_in_view(snap, limits);
+    if let Some(first) = stronger_list.first() {
+        let ceiling = if limits.in_fight {
+            crate::group_fire::PROBABLE_LOSS.max(limits.leave_on_sight_above)
+        } else {
+            limits.leave_on_sight_above
+        }
+        .max(limits.max_death_chance);
+        let blockers = stronger_list
+            .iter()
+            .map(|s| {
+                let ship = snap.all_players.iter().find(|p| p.ball_id == s.ball_id);
+                HoldBlocker {
+                    ball_id: s.ball_id.clone(),
+                    name: s.name.clone(),
+                    distance_m: s.distance_m,
+                    position: ship.and_then(|p| p.position),
+                    speed_mps: ship.map_or(0.0, |p| p.speed_mps),
+                    death_chance: s.loss,
+                    max_death_chance: ceiling,
+                }
+            })
+            .collect();
+        return Some((format!("the shield stays up: {}", Stronger::reason(first)), blockers));
+    }
+    let active = players_for_limits(&snap.all_players, limits);
+    let (why, blockers) = match snap.danger {
+        // Live-verified: a ship behind its own raised Displacement Shield cannot fire until it drops
+        // its shield (at least MIN_SHIELD_DROP_S = 8.0 s, counted in Exposure::with_dodge).
+        Some(_) => danger_meanwhile_detail(
+            &active,
+            snap,
+            &limits.arms,
+            DROPS_S,
+            limits.max_death_chance,
+        )?,
+        // Without a Leap to get away by, their distance decides.
+        None => {
+            let reason = active.iter().find_map(|player| player_refusal_reason(player, limits))?;
+            (reason, Vec::new())
         }
     };
-    let why = attacker.or_else(raiders).or_else(stronger).or_else(players)?;
-    Some(format!("the shield stays up: {why}"))
+    Some((format!("the shield stays up: {why}"), blockers))
 }
 
 /// A shield, and whether the ship can move.
@@ -272,5 +321,44 @@ mod tests {
         let why = why_it_stays_up(&snap, &limits)
             .expect("close quad-laser ship must still keep shield up even with +8 s drop delay");
         assert!(why.contains("the shield stays up"), "{why}");
+
+        // Raising limits.max_death_chance above the estimate lets shield down proceed;
+        // a known raised shield (+8 s drop delay) on the same ship drops the estimate below 10%.
+        let mut game2 = ship(Shield::up());
+        game2.ship.hull_damage = 760.0; // 2,100 - 760 = 1,340 HP left
+        game2.players = vec![("GateWatcher", [23_000.0, 0.0, 0.0], [0.0; 3])];
+        let arms2: crate::group_fire::Arms = serde_json::from_str(
+            r#"{"pilots": {"GateWatcher": {"Cutting Laser": 2}}}"#,
+        )
+        .unwrap();
+        let default_limits = SafetyLimits { arms: std::sync::Arc::new(arms2), ..SafetyLimits::default() };
+        let mut snap2 = read_safety_snapshot(&mut game2, &default_limits).await.unwrap();
+        let (held_reason, blockers) = shield_hold_detail(&snap2, &default_limits)
+            .expect("default 10% limit must hold for unshielded 2-laser ship at 23.0 km on 1340 HP");
+        assert!(held_reason.contains("the shield stays up"), "{held_reason}");
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].name, "GateWatcher");
+
+        let raised_limits = SafetyLimits {
+            max_death_chance: 0.50,
+            ..default_limits.clone()
+        };
+        assert!(
+            why_it_stays_up(&snap2, &raised_limits).is_none(),
+            "raised max_death_chance must allow shield down to proceed"
+        );
+
+        // When target_shield is known Raised (+8 s drop delay), even default 10% limit proceeds.
+        snap2.all_players[0].target_shield = Some(TargetShieldReading {
+            state: ShieldState::Raised,
+            age_s: Some(1.0),
+            power_left_s: Some(3_600.0),
+            read_ms: Some(1_000),
+            power_until_ms: Some(3_601_000),
+        });
+        assert!(
+            why_it_stays_up(&snap2, &default_limits).is_none(),
+            "known raised target shield (+8 s) at 23.0 km must let shield down proceed at default 10%"
+        );
     }
 }
