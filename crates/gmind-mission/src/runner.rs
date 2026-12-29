@@ -908,10 +908,21 @@ async fn execute_step_inner(
         Step::InstallExterior {
             module_type,
             facing,
+            section_id,
             spot,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| execute_install_exterior(client, module_type, facing.as_deref(), spot.as_ref(), &mut ctx)).await?
+            on_heap(|| {
+                execute_install_exterior(
+                    client,
+                    module_type,
+                    facing.as_deref(),
+                    *section_id,
+                    spot.as_ref(),
+                    &mut ctx,
+                )
+            })
+            .await?
         }
         Step::MoveModule {
             module,
@@ -1169,6 +1180,9 @@ async fn execute_step_inner(
         Step::Look { range_m } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::scan::execute_look(client, *range_m, &mut ctx)).await?
+        }
+        Step::Inspect { command, arguments } => {
+            crate::exec::scan::execute_inspect(client, command, arguments, options).await?
         }
         Step::CastQuote { system, point, target_id, lanterns } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);

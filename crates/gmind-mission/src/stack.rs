@@ -539,7 +539,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
             let what = format!("{}:{}", target.describe(), module.describe());
             claims.push(ResourceClaim::Machine(what.to_ascii_lowercase()));
         }
-        Step::Wait { .. } | Step::RenameShip { .. } => {}
+        Step::Wait { .. } | Step::RenameShip { .. } | Step::Inspect { .. } => {}
         Step::Shield { .. } | Step::WaitPeer { .. } => claims.push(ResourceClaim::Hull),
         Step::Cast { .. }
         | Step::LaidCast { .. }

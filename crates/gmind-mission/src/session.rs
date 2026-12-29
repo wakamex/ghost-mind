@@ -1302,6 +1302,7 @@ fn step_needs_shield_down(step: &Step) -> bool {
             | Step::Use { .. }
             | Step::CreateCrown { .. }
             | Step::CrownShell { .. }
+            | Step::Inspect { .. }
             | Step::Refuel { .. }
             | Step::Install { .. }
             | Step::InstallExterior { .. }

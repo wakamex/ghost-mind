@@ -1072,6 +1072,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             Ok(Step::InstallExterior {
                 module_type: tokens[1].clone(),
                 facing,
+                section_id: None,
                 spot: None,
             })
         }
@@ -2253,10 +2254,11 @@ fn format_plain_step(step: &Step) -> Result<String> {
         Step::InstallExterior {
             module_type,
             facing,
+            section_id,
             spot,
         } => {
-            if spot.is_some() {
-                bail!("cannot format install_exterior with an exact spot into portable plain text");
+            if spot.is_some() || section_id.is_some() {
+                bail!("cannot format install_exterior with section_id or an exact spot into portable plain text");
             }
             match facing {
                 Some(f) => Ok(format!("install_exterior \"{module_type}\" facing={f}")),
@@ -2587,6 +2589,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             Some(r) => format!("look range_m={r}"),
             None => "look".into(),
         }),
+        Step::Inspect { .. } => bail!("cannot format inspect into portable plain text"),
         Step::CastQuote { system, target_id, lanterns, .. } => {
             let mut s = "cast_quote".to_owned();
             if let Some(sys) = system {
@@ -3210,13 +3213,18 @@ pub(crate) fn describe_step(step: &Step) -> String {
         Step::InstallExterior {
             module_type,
             facing,
+            section_id,
             spot,
-        } => match spot {
-            Some(s) => format!(
+        } => match (spot, section_id) {
+            (Some(s), _) => format!(
                 "Install exterior module \"{module_type}\" at section {} level {} ({}, {}) rotation {:?}",
                 s.section_id, s.level, s.x, s.y, s.rotation
             ),
-            None => format!(
+            (None, Some(sec)) => format!(
+                "Install exterior module \"{module_type}\" on section {sec} (facing {:?})",
+                facing
+            ),
+            (None, None) => format!(
                 "Install exterior module \"{module_type}\" (facing {:?})",
                 facing
             ),

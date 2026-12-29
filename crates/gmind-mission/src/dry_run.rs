@@ -273,8 +273,15 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::InstallExterior {
             module_type,
             facing,
+            section_id,
             spot,
-        } => json!({"action": "install_exterior_module", "type": module_type, "facing": facing, "spot": spot}),
+        } => json!({
+            "action": "install_exterior_module",
+            "type": module_type,
+            "facing": facing,
+            "section_id": section_id,
+            "spot": spot,
+        }),
         Step::MoveModule {
             module,
             section_id,
@@ -509,6 +516,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         }
         Step::Look { range_m } => {
             json!({"action": "look", "range_m": range_m.unwrap_or(crate::exec::scan::MAX_LOOK_RANGE_M)})
+        }
+        Step::Inspect { command, arguments } => {
+            json!({"action": "inspect", "command": command, "arguments": arguments})
         }
         Step::CastQuote { system, point, target_id, lanterns } => {
             json!({"action": "cast_quote", "system": system, "point": point, "target_id": target_id, "lanterns": lanterns})

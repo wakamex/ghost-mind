@@ -417,7 +417,24 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::InstallExterior { spot: Some(spot), .. } => {
+            Step::InstallExterior {
+                section_id,
+                spot: Some(spot),
+                ..
+            } => {
+                if let Some(sid) = section_id
+                    && spot.section_id != *sid
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "install_exterior_section_mismatch".into(),
+                        message: format!(
+                            "install_exterior section_id ({sid}) does not match spot.section_id ({})",
+                            spot.section_id
+                        ),
+                    });
+                }
                 if let Some(rot) = spot.rotation
                     && !(0..=3).contains(&rot)
                 {
@@ -908,6 +925,26 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             }
             Step::Look { range_m: Some(r) } => {
                 check_positive(*r, idx, "range_m", &mut diagnostics);
+            }
+            Step::Inspect { command, arguments } => {
+                if !crate::exec::scan::is_read_only_observe_command(command) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "inspect_not_read_only".into(),
+                        message: format!(
+                            "inspect only allows read-only observe commands, not \"{command}\""
+                        ),
+                    });
+                }
+                if !arguments.is_object() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "inspect_invalid_arguments".into(),
+                        message: "inspect arguments must be a JSON object".into(),
+                    });
+                }
             }
             Step::CastQuote { system, point, target_id, .. } => {
                 if system.is_none() && point.is_none() && target_id.is_none() {

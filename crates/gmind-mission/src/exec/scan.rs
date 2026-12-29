@@ -510,6 +510,116 @@ pub async fn execute_cast_quote(
     Ok(detail)
 }
 
+/// Whether `command` is a strictly read-only Ghost Protocol `observe`-scope query safe to run via
+/// `Step::Inspect` (including in strict/co-pilot missions). Excludes `observe`-scope commands that
+/// dismiss UI state, answer prompts, or build transactions.
+pub fn is_read_only_observe_command(command: &str) -> bool {
+    let cmd = command.trim();
+    if gmind_client::catalog::scope_of(cmd) != Some("observe") {
+        return false;
+    }
+    if matches!(
+        cmd,
+        "answer_prompt"
+            | "build_move_call"
+            | "dismiss_keeper_message"
+            | "get_chain_account"
+            | "get_wallet"
+            | "get_wallet_overview"
+            | "list_contacts"
+            | "list_keys"
+            | "list_notifications"
+            | "list_wallet_transactions"
+            | "read_dapp_page"
+            | "restart_tutorial"
+            | "skip_objective"
+            | "skip_tutorial"
+    ) {
+        return false;
+    }
+    cmd.starts_with("get_")
+        || cmd.starts_with("list_")
+        || matches!(
+            cmd,
+            "available_commands"
+                | "audit_tribe_member"
+                | "check_placement"
+                | "find_character"
+                | "find_services"
+                | "look_around"
+                | "preview_recipe"
+                | "show_info"
+        )
+}
+
+/// Maximum serialized byte size of an `inspect` result embedded verbatim in a comms `NEWS` record.
+const MAX_INSPECT_LOG_BYTES: usize = 24_000;
+
+fn cap_inspect_result_for_log(result: &Value) -> Value {
+    let raw = result.to_string();
+    if raw.len() <= MAX_INSPECT_LOG_BYTES {
+        return result.clone();
+    }
+    let mut end = 20_000.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    json!({
+        "truncated": true,
+        "bytes": raw.len(),
+        "preview": &raw[..end],
+    })
+}
+
+/// Executes `Step::Inspect`: runs a strictly read-only `observe` command (such as
+/// `list_exterior_spots` or `get_merge_preview`) without moving or mutating state, and logs the
+/// exact result or refusal in a shared `inspect` decision record forwarded over comms `NEWS`.
+pub async fn execute_inspect(
+    client: &mut impl GhostClient,
+    command: &str,
+    arguments: &Value,
+    options: &crate::runner::RunOptions,
+) -> Result<Value> {
+    let cmd = command.trim();
+    anyhow::ensure!(
+        is_read_only_observe_command(cmd),
+        "inspect only allows read-only observe commands, not \"{cmd}\""
+    );
+    anyhow::ensure!(
+        arguments.is_object(),
+        "inspect arguments must be a JSON object"
+    );
+    match client.call(cmd, arguments.clone()).await {
+        Ok(result) => {
+            options.log_decision(
+                "inspect",
+                json!({
+                    "ok": true,
+                    "command": cmd,
+                    "arguments": arguments,
+                    "result": cap_inspect_result_for_log(&result),
+                }),
+            );
+            Ok(json!({
+                "ok": true,
+                "command": cmd,
+                "arguments": arguments,
+                "result": result,
+            }))
+        }
+        Err(err) => {
+            let detail = json!({
+                "ok": false,
+                "command": cmd,
+                "arguments": arguments,
+                "error": format!("{err:#}"),
+            });
+            options.log_decision("inspect", detail.clone());
+            Ok(detail)
+        }
+    }
+}
+
 /// Executes `Step::Look`: queries `list_nearby` up to `range_m` (default and max 500 km) without
 /// moving the ship, sorts objects by distance, logs a shared `look_around` decision, and returns
 /// the list.
@@ -1373,5 +1483,77 @@ mod tests {
         let rep = execute_scan_around(&mut mock2, None, &mut ctx2).await.unwrap();
         assert_eq!(rep["scans_completed"], 10);
         assert_eq!(rep["scans_failed"], 0);
+    }
+
+    #[tokio::test]
+    async fn inspect_runs_read_only_observe_commands_and_refuses_mutations() {
+        for ok_cmd in ["list_exterior_spots", "get_merge_preview", "list_fit_spots", "list_nest", "get_character_sheet", "preview_recipe", "check_placement"] {
+            assert!(is_read_only_observe_command(ok_cmd), "{ok_cmd} must be allowed");
+        }
+        for bad_cmd in [
+            "answer_prompt",
+            "dismiss_keeper_message",
+            "skip_tutorial",
+            "build_move_call",
+            "read_dapp_page",
+            "get_wallet",
+            "get_wallet_overview",
+            "list_wallet_transactions",
+            "get_chain_account",
+            "list_keys",
+            "list_contacts",
+            "list_notifications",
+            "detach_section",
+            "jettison",
+            "self_destruct",
+            "sign_dapp_transaction",
+            "unknown_rpc",
+        ] {
+            assert!(!is_read_only_observe_command(bad_cmd), "{bad_cmd} must be refused");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let opts = crate::runner::RunOptions {
+            log: Some(crate::telemetry::LogSink::spawn(&log_path, "test").unwrap()),
+            ..crate::runner::RunOptions::default()
+        };
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "list_exterior_spots",
+            json!({"spots": [{"section_id": 200, "x": 1, "y": 2, "facing": "y+"}]}),
+        );
+        let out = execute_inspect(&mut client, "list_exterior_spots", &json!({"item_id": 910}), &opts)
+            .await
+            .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["result"]["spots"][0]["section_id"], 200);
+
+        let err = execute_inspect(&mut client, "detach_section", &json!({}), &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only allows read-only observe commands"), "{err}");
+
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        drop(opts);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("\"name\":\"inspect\"") && logged.contains("list_exterior_spots"), "{logged}");
+
+        // Strict lint accepts inspect with read-only commands and rejects mutating commands.
+        let good_steps = crate::step::parse_mission_str(
+            r#"[{"do": "inspect", "command": "get_merge_preview", "arguments": {}}]"#,
+        )
+        .unwrap();
+        let good = crate::lint::lint_steps(good_steps, crate::lint::LintOptions { strict: true });
+        assert!(!good.has_errors(), "{:?}", good.diagnostics);
+        let bad_steps = crate::step::parse_mission_str(
+            r#"[{"do": "inspect", "command": "answer_prompt", "arguments": {}}]"#,
+        )
+        .unwrap();
+        let bad = crate::lint::lint_steps(bad_steps, crate::lint::LintOptions { strict: true });
+        assert!(bad.diagnostics.iter().any(|d| d.code == "inspect_not_read_only"));
     }
 }

@@ -516,6 +516,7 @@ pub(crate) async fn execute_install_exterior(
     client: &mut impl GhostClient,
     module_type: &str,
     facing: Option<&str>,
+    section_id: Option<u64>,
     want_spot: Option<&ExteriorSpot>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
@@ -567,9 +568,13 @@ pub(crate) async fn execute_install_exterior(
         .map(|m| (m.len(), count_fitted_type(m, module_type)));
     let started = tokio::time::Instant::now();
     let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
-    let mut outcome = ExteriorFitOutcome::NoSpot { total_listed: 0, facings: Vec::new() };
+    let mut outcome = ExteriorFitOutcome::NoSpot {
+        total_listed: 0,
+        facings: Vec::new(),
+        sections: Vec::new(),
+    };
     for attempt in 0..=FIT_BUSY_RETRIES {
-        match fit_outside_named(client, &item_id, Some(module_type), facing, want_spot).await {
+        match fit_outside_named(client, &item_id, Some(module_type), facing, section_id, want_spot).await {
             Ok(res) => {
                 outcome = res;
                 break;
@@ -586,9 +591,15 @@ pub(crate) async fn execute_install_exterior(
                 .is_some()
                     && break_cloak(client, ctx, "install_exterior refused while cloaked").await? =>
             {
-                outcome =
-                    fit_outside_named(client, &item_id, Some(module_type), facing, want_spot)
-                        .await?;
+                outcome = fit_outside_named(
+                    client,
+                    &item_id,
+                    Some(module_type),
+                    facing,
+                    section_id,
+                    want_spot,
+                )
+                .await?;
                 break;
             }
             Err(err) => return Err(err),
@@ -596,7 +607,11 @@ pub(crate) async fn execute_install_exterior(
     }
     let (spot, result) = match outcome {
         ExteriorFitOutcome::Fitted(spot, result) => (spot, result),
-        ExteriorFitOutcome::NoSpot { total_listed, facings } => match want_spot {
+        ExteriorFitOutcome::NoSpot {
+            total_listed,
+            facings,
+            sections,
+        } => match want_spot {
             Some(want) => bail!(
                 "requested exterior fit spot (section_id={}, level={}, x={}, y={}, rotation={:?}) is not among the game's listed fit spots for \"{module_type}\" ({total_listed} listed)",
                 want.section_id,
@@ -611,11 +626,19 @@ pub(crate) async fn execute_install_exterior(
                 } else {
                     facings.join(", ")
                 };
-                match facing {
-                    Some(f) => bail!(
+                match (section_id, facing) {
+                    (Some(sid), Some(f)) => bail!(
+                        "no exterior fit spot available for \"{module_type}\" on section {sid} with facing \"{f}\" ({total_listed} spot(s) listed across sections {:?}, facings: {shown})",
+                        sections
+                    ),
+                    (Some(sid), None) => bail!(
+                        "no exterior fit spot available for \"{module_type}\" on section {sid} ({total_listed} spot(s) listed across sections {:?}, facings: {shown})",
+                        sections
+                    ),
+                    (None, Some(f)) => bail!(
                         "no exterior fit spot available for \"{module_type}\" with facing \"{f}\" ({total_listed} spot(s) listed across facings: {shown})"
                     ),
-                    None => bail!(
+                    (None, None) => bail!(
                         "no exterior fit spot available for \"{module_type}\" ({total_listed} spot(s) listed across facings: {shown})"
                     ),
                 }
@@ -1779,11 +1802,15 @@ pub(crate) async fn fit_inside(client: &mut impl GhostClient, item_id: &Value) -
     Ok(fit_inside_at(client, item_id, None, None, true).await?.map(|(_, reply)| reply))
 }
 
-/// Result of [`fit_outside_named`], carrying diagnostic spot counts and seen facings when no spot
-/// matches so callers can explain why placement failed.
+/// Result of [`fit_outside_named`], carrying diagnostic spot counts, seen sections, and seen
+/// facings when no spot matches so callers can explain why placement failed.
 pub(crate) enum ExteriorFitOutcome {
     Fitted(Value, Value),
-    NoSpot { total_listed: usize, facings: Vec<String> },
+    NoSpot {
+        total_listed: usize,
+        facings: Vec<String>,
+        sections: Vec<u64>,
+    },
 }
 
 /// Fits an item of the hold onto the outside of the ship, at `want_spot` when one is given (must
@@ -1796,19 +1823,21 @@ pub(crate) async fn fit_outside(
     facing: Option<&str>,
     want_spot: Option<&ExteriorSpot>,
 ) -> Result<Option<(Value, Value)>> {
-    match fit_outside_named(client, item_id, None, facing, want_spot).await? {
+    match fit_outside_named(client, item_id, None, facing, None, want_spot).await? {
         ExteriorFitOutcome::Fitted(spot, reply) => Ok(Some((spot, reply))),
         ExteriorFitOutcome::NoSpot { .. } => Ok(None),
     }
 }
 
-/// Same as [`fit_outside`], additionally preferring the facing of an already-fitted online module
-/// of `module_type` when `facing` is omitted and returning spot/facing diagnostics when none match.
+/// Same as [`fit_outside`], additionally filtering to `section_id` when given, preferring the
+/// facing of an already-fitted online module of `module_type` when `facing` is omitted, and
+/// returning spot/section/facing diagnostics when none match.
 pub(crate) async fn fit_outside_named(
     client: &mut impl GhostClient,
     item_id: &Value,
     module_type: Option<&str>,
     facing: Option<&str>,
+    section_id: Option<u64>,
     want_spot: Option<&ExteriorSpot>,
 ) -> Result<ExteriorFitOutcome> {
     check_power(client, item_id).await?;
@@ -1862,6 +1891,8 @@ pub(crate) async fn fit_outside_named(
     let mut matched: Option<Value> = None;
     let mut total_listed: usize = 0;
     let mut seen_facings: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_sections: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let want_section = want_spot.map(|s| s.section_id).or(section_id);
     let mut offset: usize = 0;
     while offset < 6_000 {
         let order = json!({"item_id": item_id, "offset": offset});
@@ -1873,14 +1904,18 @@ pub(crate) async fn fit_outside_named(
             if let Some(f) = s["facing"].as_str() {
                 seen_facings.insert(f.to_owned());
             }
+            if let Some(sid) = parse_u64_id(&s["section_id"]) {
+                seen_sections.insert(sid);
+            }
         }
         let truncated = page["truncated"].as_bool();
         let filtered = listed.into_iter().filter(|s| {
-            facing.is_none_or(|f| {
-                s["facing"]
-                    .as_str()
-                    .is_some_and(|sf| sf.eq_ignore_ascii_case(f))
-            })
+            want_section.is_none_or(|sid| parse_u64_id(&s["section_id"]) == Some(sid))
+                && facing.is_none_or(|f| {
+                    s["facing"]
+                        .as_str()
+                        .is_some_and(|sf| sf.eq_ignore_ascii_case(f))
+                })
         });
         if let Some(want) = want_spot {
             if let Some(found) = filtered.into_iter().find(|spot| matches_want(spot, want)) {
@@ -1955,6 +1990,7 @@ pub(crate) async fn fit_outside_named(
         return Ok(ExteriorFitOutcome::NoSpot {
             total_listed,
             facings: seen_facings.into_iter().collect(),
+            sections: seen_sections.into_iter().collect(),
         });
     };
     let quarter_turns = spot_rotation(&spot)
@@ -2183,7 +2219,7 @@ mod tests {
         );
         let list_calls_before = client.history().iter().filter(|c| c.command == "list_exterior_spots").count();
         let want = ExteriorSpot { section_id: 2, level: 1, x: 6, y: 5, rotation: Some(2) };
-        let fitted = execute_install_exterior(&mut client, "Railgun", None, Some(&want), &mut ctx).await.unwrap();
+        let fitted = execute_install_exterior(&mut client, "Railgun", None, None, Some(&want), &mut ctx).await.unwrap();
         assert_eq!(fitted["spot"]["quarter_turns"], 2);
         let list_calls_after = client.history().iter().filter(|c| c.command == "list_exterior_spots").count();
         assert_eq!(list_calls_after - list_calls_before, 1, "should stop paging as soon as want_spot matches");
@@ -2202,14 +2238,14 @@ mod tests {
             }),
         );
         let rot_want = ExteriorSpot { section_id: 2, level: 1, x: 7, y: 5, rotation: Some(3) };
-        execute_install_exterior(&mut client, "Railgun", None, Some(&rot_want), &mut ctx).await.unwrap();
+        execute_install_exterior(&mut client, "Railgun", None, None, Some(&rot_want), &mut ctx).await.unwrap();
         let install_call = client.history().iter().rfind(|c| c.command == "install_exterior_module").unwrap();
         assert_eq!(install_call.arguments["quarter_turns"], 3);
 
         // Unlisted spot is refused without calling install_exterior_module.
         let calls_before = client.history().iter().filter(|c| c.command == "install_exterior_module").count();
         let unlisted = ExteriorSpot { section_id: 2, level: 1, x: 9, y: 9, rotation: Some(0) };
-        let err = execute_install_exterior(&mut client, "Railgun", None, Some(&unlisted), &mut ctx).await.unwrap_err();
+        let err = execute_install_exterior(&mut client, "Railgun", None, None, Some(&unlisted), &mut ctx).await.unwrap_err();
         assert!(err.to_string().contains("not among the game's listed fit spots"), "{err}");
         let calls_after = client.history().iter().filter(|c| c.command == "install_exterior_module").count();
         assert_eq!(calls_after, calls_before);
@@ -3071,7 +3107,7 @@ mod tests {
         client.push_reply("list_modules", held);
         client.set_default("list_modules", online);
         let mut ctx = ExecContext::new(0.0, &opts);
-        let out = execute_install_exterior(&mut client, "Leap Booster", None, None, &mut ctx)
+        let out = execute_install_exterior(&mut client, "Leap Booster", None, None, None, &mut ctx)
             .await
             .unwrap();
         assert_eq!(out["spot"]["facing"], "y-");
@@ -3096,7 +3132,7 @@ mod tests {
             ], "truncated": false}),
         );
         let mut ctx2 = ExecContext::new(0.0, &opts);
-        let err = execute_install_exterior(&mut no_face, "Leap Booster", Some("y-"), None, &mut ctx2)
+        let err = execute_install_exterior(&mut no_face, "Leap Booster", Some("y-"), None, None, &mut ctx2)
             .await
             .unwrap_err()
             .to_string();
@@ -3133,7 +3169,7 @@ mod tests {
             ]}),
         );
         let mut ctx3 = ExecContext::new(0.0, &opts);
-        let err3 = execute_install_exterior(&mut bad_face, "Leap Booster", None, None, &mut ctx3)
+        let err3 = execute_install_exterior(&mut bad_face, "Leap Booster", None, None, None, &mut ctx3)
             .await
             .unwrap_err()
             .to_string();
@@ -3171,7 +3207,7 @@ mod tests {
         );
         client.set_default("install_exterior_module", json!({"ok": true}));
         let mut ctx = ExecContext::new(0.0, &opts);
-        let out = execute_install_exterior(&mut client, "Cast Torch", None, None, &mut ctx).await.unwrap();
+        let out = execute_install_exterior(&mut client, "Cast Torch", None, None, None, &mut ctx).await.unwrap();
         assert_eq!(out["spot"]["facing"], "y-", "2nd Cast Torch must prefer opposite face y-: {out}");
 
         // 2. Existing Cast Torches on y+ and y-: 3rd Cast Torch must pick unused facing x+.
@@ -3203,7 +3239,7 @@ mod tests {
         );
         third.set_default("install_exterior_module", json!({"ok": true}));
         let mut ctx2 = ExecContext::new(0.0, &opts);
-        let out2 = execute_install_exterior(&mut third, "Cast Torch", None, None, &mut ctx2).await.unwrap();
+        let out2 = execute_install_exterior(&mut third, "Cast Torch", None, None, None, &mut ctx2).await.unwrap();
         assert_eq!(out2["spot"]["facing"], "x+", "3rd Cast Torch must pick unused face x+: {out2}");
     }
 
@@ -3241,7 +3277,7 @@ mod tests {
             json!({"modules": [{"module_id": 701, "type_name": "Cast Torch", "online": true}]}),
         );
         let mut ctx = ExecContext::new(0.0, &opts);
-        let out = execute_install_exterior(&mut wait_on, "Cast Torch", None, None, &mut ctx).await.unwrap();
+        let out = execute_install_exterior(&mut wait_on, "Cast Torch", None, None, None, &mut ctx).await.unwrap();
         assert_eq!(out["type"], "Cast Torch");
 
         // 2. Retry when cargo is empty because the torch is already fitted and waiting to come online.
@@ -3257,8 +3293,73 @@ mod tests {
             json!({"modules": [{"module_id": 701, "type_name": "Cast Torch", "online": true}]}),
         );
         let mut ctx2 = ExecContext::new(0.0, &opts);
-        let out2 = execute_install_exterior(&mut retry, "Cast Torch", None, None, &mut ctx2).await.unwrap();
+        let out2 = execute_install_exterior(&mut retry, "Cast Torch", None, None, None, &mut ctx2).await.unwrap();
         assert_eq!(out2["already_fitted"], true);
         assert_eq!(out2["online"], true);
+    }
+
+    #[tokio::test]
+    async fn install_exterior_with_section_id_picks_anchor_only_on_requested_section() {
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("show_info", json!({"attributes": []}));
+        client.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        client.set_default("list_cargo", json!({"items": [{"item_id": 910, "type_name": "Hatch"}]}));
+        client.set_default("get_ship_stats", json!({"power_available": 100.0, "power_used": 10.0}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Command Module", "online": true, "placement": {"section_id": 100, "level": 0, "x": 0, "y": 0}}
+            ]}),
+        );
+        client.set_default(
+            "list_exterior_spots",
+            json!({
+                "truncated": false,
+                "spots": [
+                    {"section_id": 100, "level": 0, "x": 1, "y": 0, "facing": "x+", "quarter_turns": 0},
+                    {"section_id": 200, "level": 1, "x": 2, "y": -1, "facing": "y+", "quarter_turns": 1}
+                ]
+            }),
+        );
+        client.set_default("install_exterior_module", json!({"installed": true}));
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_install_exterior(&mut client, "Hatch", None, Some(200), None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["spot"]["section_id"], 200);
+        let call = client
+            .history()
+            .iter()
+            .find(|c| c.command == "install_exterior_module")
+            .unwrap();
+        assert_eq!(call.arguments["section_id"], 200);
+        assert_eq!(call.arguments["x"], 2);
+
+        // Requesting a section_id with no listed spots fails cleanly and names the sections that DO have spots.
+        let mut missing = MockClient::new();
+        missing.set_default("list_abilities", json!({"modules": []}));
+        missing.set_default("show_info", json!({"attributes": []}));
+        missing.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        missing.set_default("list_cargo", json!({"items": [{"item_id": 910, "type_name": "Hatch"}]}));
+        missing.set_default("get_ship_stats", json!({"power_available": 100.0, "power_used": 10.0}));
+        missing.set_default("list_modules", json!({"modules": []}));
+        missing.set_default(
+            "list_exterior_spots",
+            json!({
+                "truncated": false,
+                "spots": [{"section_id": 100, "level": 0, "x": 1, "y": 0, "facing": "x+", "quarter_turns": 0}]
+            }),
+        );
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let err = execute_install_exterior(&mut missing, "Hatch", None, Some(300), None, &mut ctx2)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("on section 300") && err.contains("100"), "{err}");
     }
 }

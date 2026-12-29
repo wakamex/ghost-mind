@@ -410,6 +410,8 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         facing: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        section_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         spot: Option<ExteriorSpot>,
     },
     MoveModule {
@@ -661,6 +663,13 @@ pub enum Step {
         target_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lanterns: Option<u32>,
+    },
+    /// Run a strictly read-only Ghost Protocol `observe` command (such as `list_exterior_spots` or
+    /// `get_merge_preview`) and log the answer over comms `NEWS` without moving or mutating state.
+    Inspect {
+        command: String,
+        #[serde(default = "default_empty_object")]
+        arguments: Value,
     },
     Backtrack {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1228,6 +1237,7 @@ impl Step {
             Step::ScanAround { .. } => base("scan_around", OBS_SHIP, HullMotion),
             Step::Look { .. } => base("look", OBS, ShipSystem),
             Step::CastQuote { .. } => base("cast_quote", OBS, ShipSystem),
+            Step::Inspect { .. } => StepSpec { background: true, ..base("inspect", OBS, ShipSystem) },
             Step::Backtrack { .. } => base("backtrack", OBS_NAV, HullMotion),
             Step::CrecheExit {} => StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) },
             Step::Recharge { .. } => StepSpec { background: true, ..base("recharge", OBS, HullMotion) },
@@ -1831,8 +1841,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "install_exterior",
         executable: true,
-        fields: "type, facing?, spot?",
-        summary: "Fit an exterior module from cargo by type name on an optional hull facing or exact listed fit spot",
+        fields: "type, facing?, section_id?, spot?",
+        summary: "Fit an exterior module from cargo by type name on an optional section_id, hull facing, or exact listed fit spot",
     },
     StepDoc {
         kind: "move_module",
@@ -1989,6 +1999,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         executable: true,
         fields: "range_m?",
         summary: "List nearby objects up to range_m (default/max 500 km) with distances without moving the ship",
+    },
+    StepDoc {
+        kind: "inspect",
+        executable: true,
+        fields: "command, arguments?",
+        summary: "Run a read-only observe command (such as list_exterior_spots or get_merge_preview) and log its answer over comms NEWS",
     },
     StepDoc {
         kind: "cast_quote",
@@ -2317,6 +2333,7 @@ mod tests {
                 {"do": "finish_orders"}, {"do": "cast", "point": [1, 2, 3], "along": ["Barge"]}, {"do": "scout_system"},
                 {"do": "scan_around"},
             {"do": "look", "range_m": 500000},
+            {"do": "inspect", "command": "get_merge_preview"},
             {"do": "cast_quote", "system": 30000001, "lanterns": 3}, {"do": "look"},
                 {"do": "backtrack"}, {"do": "creche_exit"}, {"do": "extract"}, {"do": "call", "command": "stop"},
                 {"do": "acquire", "item": "Control Frame"},
@@ -2445,6 +2462,7 @@ mod tests {
             json!({"do": "set_assembly_module_online", "target": hull, "module": "Thruster"}),
             json!({"do": "install", "type": "Thruster"}),
             json!({"do": "install_exterior", "type": "Cast Torch"}),
+            json!({"do": "inspect", "command": "get_merge_preview"}),
             json!({"do": "uninstall", "type": "Thruster"}),
             json!({"do": "set_module_online", "module": "Thruster", "online": true}),
             json!({"do": "load_charge", "module": "Cutting Laser", "charge": "M-Lens"}),
