@@ -746,6 +746,7 @@ struct Session<'a, G: GhostClient> {
     dodge: crate::exec::dodge::DodgeOverlay,
     dodge_fast_tick: bool,
     auto_update: AutoUpdateWatch,
+    auto_respawn: crate::exec::shell::AutoRespawn,
 }
 
 /// How often a daemon writes a compact `grid_look` summary to `watch.ndjson` even when no players enter or leave.
@@ -1419,6 +1420,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             dodge: crate::exec::dodge::DodgeOverlay::new(now_ms()),
             dodge_fast_tick: false,
             auto_update: AutoUpdateWatch::default(),
+            auto_respawn: crate::exec::shell::AutoRespawn::default(),
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -2402,6 +2404,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.signals.take_industry_job_ready() {
             self.ship.machines_tick = 0;
         }
+        if self.daemon.is_some()
+            && self.signals.take_respawn_event()
+            && self
+                .auto_respawn
+                .handle_respawn_or_char_select(
+                    self.client,
+                    self.options.character_name.as_deref(),
+                    self.options.limits.self_character_id,
+                    false,
+                    &self.options,
+                )
+                .await
+        {
+            self.status.last_event = Some("auto_respawn_wait".into());
+            self.write_status();
+            self.signals.wait_or_timeout(self.tick_interval).await;
+            return Ok(None);
+        }
 
         // Engage or release the Leap under way first, because at 7 km/s a late release overshoots.
         if let Some(leap) = self.ship.leap.take() {
@@ -2466,9 +2486,30 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if let Some(log) = &self.options.log {
                     log.look(Look::Respawn);
                 }
+                if self.daemon.is_some()
+                    && err.downcast_ref::<gmind_client::GameError>().is_some()
+                    && self
+                        .auto_respawn
+                        .handle_respawn_or_char_select(
+                            self.client,
+                            self.options.character_name.as_deref(),
+                            self.options.limits.self_character_id,
+                            true,
+                            &self.options,
+                        )
+                        .await
+                {
+                    self.status.last_event = Some("auto_respawn_wait".into());
+                    self.write_status();
+                    self.signals.wait_or_timeout(self.tick_interval).await;
+                    return Ok(None);
+                }
                 return Err(err);
             }
-            Ok(look) => look,
+            Ok(look) => {
+                self.auto_respawn.note_healthy_tick();
+                look
+            }
         };
         if let (Some(log), Some(id)) = (&self.options.log, self.polls.ship_item_id()) {
             log.ship(id);

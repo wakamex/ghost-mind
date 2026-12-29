@@ -8,7 +8,7 @@ use crate::runner::RunOptions;
 use crate::safety::{SafetyLimits, SafetySnapshot};
 use crate::step::ModuleTarget;
 use anyhow::{Context, Result, anyhow, ensure};
-use gmind_client::GhostClient;
+use gmind_client::{GameError, GhostClient};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -309,6 +309,370 @@ pub(crate) async fn execute_crown_shell(
     }
 }
 
+/// Minimum spacing between automatic `sever_connection`, `respawn_at`, or `enter_game` calls so
+/// slow server transitions never double-fire.
+const AUTO_RESPAWN_COOLDOWN: Duration = Duration::from_secs(8);
+
+/// One selectable respawn destination parsed from `get_respawn_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RespawnChoice {
+    pub solar_system_id: u64,
+    pub solar_system_name: String,
+    pub title: String,
+    pub method: String,
+    pub spawn_index: u64,
+    pub method_index: u64,
+}
+
+/// One character entry parsed from `list_characters`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CharacterChoice {
+    pub character_id: u64,
+    pub name: String,
+}
+
+/// Picks an available "Emergency Shell" destination from a `get_respawn_state` payload in
+/// `choosing_location` phase. Returns `None` if no available Emergency Shell is offered so the
+/// caller never falls back to a Creche silently.
+pub(crate) fn pick_emergency_shell_location(respawn_state: &Value) -> Option<RespawnChoice> {
+    if respawn_state["phase"].as_str() != Some("choosing_location") {
+        return None;
+    }
+    let locations = respawn_state["locations"].as_array()?;
+    let parse_loc = |loc: &Value| -> Option<RespawnChoice> {
+        if loc["available"].as_bool() != Some(true) {
+            return None;
+        }
+        let title = loc["title"].as_str()?.trim();
+        let solar_system_id = parse_u64_id(&loc["solar_system_id"])?;
+        let spawn_index = parse_u64_id(&loc["spawn_index"])?;
+        let method_index = parse_u64_id(&loc["method_index"])?;
+        Some(RespawnChoice {
+            solar_system_id,
+            solar_system_name: loc["solar_system_name"].as_str().unwrap_or("").trim().to_owned(),
+            title: title.to_owned(),
+            method: loc["method"].as_str().unwrap_or("").trim().to_owned(),
+            spawn_index,
+            method_index,
+        })
+    };
+    let available: Vec<RespawnChoice> = locations.iter().filter_map(parse_loc).collect();
+    available
+        .iter()
+        .find(|loc| loc.title.eq_ignore_ascii_case("Emergency Shell"))
+        .or_else(|| {
+            available
+                .iter()
+                .find(|loc| loc.title.to_ascii_lowercase().contains("emergency shell"))
+        })
+        .cloned()
+}
+
+/// Picks a character to enter from a `list_characters` payload when `in_game` is null.
+/// Matches `preferred_id`, then case-insensitive `preferred_name`, and only falls back to the sole
+/// listed character when neither preference was set.
+pub(crate) fn pick_character_to_enter(
+    list_chars: &Value,
+    preferred_name: Option<&str>,
+    preferred_id: Option<u64>,
+) -> Option<CharacterChoice> {
+    if !list_chars["in_game"].is_null() {
+        return None;
+    }
+    let chars: Vec<CharacterChoice> = list_chars["characters"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| {
+            let character_id = parse_u64_id(&c["character_id"])?;
+            let name = c["name"].as_str()?.trim().to_owned();
+            Some(CharacterChoice { character_id, name })
+        })
+        .collect();
+    if let Some(want_id) = preferred_id
+        && let Some(hit) = chars.iter().find(|c| c.character_id == want_id)
+    {
+        return Some(hit.clone());
+    }
+    if let Some(want_name) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return chars
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(want_name));
+    }
+    if preferred_id.is_none() && chars.len() == 1 {
+        return chars.into_iter().next();
+    }
+    None
+}
+
+fn is_character_scope_refusal(err: &anyhow::Error) -> bool {
+    if let Some(ge) = err.downcast_ref::<GameError>() {
+        let low_err = ge.reason.to_ascii_lowercase();
+        let low_msg = ge.message.to_ascii_lowercase();
+        if low_err.contains("scope")
+            || low_err.contains("unauthorized")
+            || low_err.contains("forbidden")
+            || low_msg.contains("scope")
+            || low_msg.contains("unauthorized")
+            || low_msg.contains("forbidden")
+            || low_msg.contains("not allowed")
+        {
+            return true;
+        }
+    }
+    let low = err.to_string().to_ascii_lowercase();
+    low.contains("missing scope") || low.contains("scope_required") || low.contains("requires scope")
+}
+
+fn is_respawn_transition_err(err: &anyhow::Error, code: &str) -> bool {
+    if let Some(ge) = err.downcast_ref::<GameError>()
+        && (ge.reason.eq_ignore_ascii_case(code)
+            || ge.message.to_ascii_lowercase().contains(&code.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    err.to_string().to_ascii_lowercase().contains(&code.to_ascii_lowercase())
+}
+
+/// Unattended recovery controller for the daemon loop: answers `death_screen` via
+/// `sever_connection`, picks an available "Emergency Shell" on `choosing_location` via
+/// `respawn_at` (reporting rather than silently choosing a Creche when absent), and enters the
+/// game from character selection via `list_characters` + `enter_game`.
+#[derive(Debug, Default)]
+pub(crate) struct AutoRespawn {
+    last_action: Option<(&'static str, Instant)>,
+    scope_denied: bool,
+    reported_no_emergency: Option<String>,
+    reported_ambiguous_chars: bool,
+    last_error_key: Option<String>,
+}
+
+impl AutoRespawn {
+    /// Clears per-incident deduplication flags once a normal in-space/docked tick succeeds.
+    pub(crate) fn note_healthy_tick(&mut self) {
+        self.reported_no_emergency = None;
+        self.reported_ambiguous_chars = false;
+        self.last_error_key = None;
+    }
+
+    fn cooling_down(&self, command: &str) -> bool {
+        self.last_action
+            .is_some_and(|(cmd, at)| cmd == command && at.elapsed() < AUTO_RESPAWN_COOLDOWN)
+    }
+
+    fn note_scope_denied(&mut self, command: &str, err: &anyhow::Error, options: &RunOptions) {
+        if !self.scope_denied {
+            self.scope_denied = true;
+            let reason = format!("{err:#}");
+            options.log_decision(
+                "auto_respawn_scope_missing",
+                json!({
+                    "command": command,
+                    "scope": "character",
+                    "error": reason,
+                }),
+            );
+            options.say(&format!(
+                "auto-respawn cannot run {command} without the character pairing scope: {reason}"
+            ));
+        }
+    }
+
+    fn note_error(&mut self, command: &str, err: &anyhow::Error, options: &RunOptions) {
+        let reason = format!("{err:#}");
+        let key = format!("{command}:{reason}");
+        if self.last_error_key.as_deref() != Some(key.as_str()) {
+            self.last_error_key = Some(key);
+            options.log_decision(
+                "auto_respawn_error",
+                json!({
+                    "command": command,
+                    "error": reason,
+                }),
+            );
+        }
+    }
+
+    /// Inspects `get_respawn_state` (and, when `check_char_select` is true and no death/respawn
+    /// phase is active, `list_characters`) to recover from death or character selection without
+    /// manual intervention. Returns `true` when the client is actively in a death/respawn or
+    /// character-select state so the daemon stays connected and waits instead of disconnecting.
+    pub(crate) async fn handle_respawn_or_char_select(
+        &mut self,
+        client: &mut impl GhostClient,
+        preferred_name: Option<&str>,
+        preferred_id: Option<u64>,
+        check_char_select: bool,
+        options: &RunOptions,
+    ) -> bool {
+        if let Ok(state) = client.call("get_respawn_state", json!({})).await {
+            match state["phase"].as_str().unwrap_or("") {
+                "dying" => return true,
+                "death_screen" => {
+                    if self.scope_denied || self.cooling_down("sever_connection") {
+                        return true;
+                    }
+                    match client.call("sever_connection", json!({})).await {
+                        Ok(reply) => {
+                            self.last_action = Some(("sever_connection", Instant::now()));
+                            self.last_error_key = None;
+                            options.log_decision(
+                                "auto_respawn_severed",
+                                json!({
+                                    "death": state["death"],
+                                    "reply": reply,
+                                }),
+                            );
+                            options.say("death screen detected; severed connection to open respawn map");
+                        }
+                        Err(err) if is_character_scope_refusal(&err) => {
+                            self.note_scope_denied("sever_connection", &err, options);
+                        }
+                        Err(err) if is_respawn_transition_err(&err, "no_death_screen") => {}
+                        Err(err) => {
+                            self.last_action = Some(("sever_connection", Instant::now()));
+                            self.note_error("sever_connection", &err, options);
+                        }
+                    }
+                    return true;
+                }
+                "choosing_location" => {
+                    if let Some(choice) = pick_emergency_shell_location(&state) {
+                        if self.scope_denied || self.cooling_down("respawn_at") {
+                            return true;
+                        }
+                        let args = json!({
+                            "solar_system_id": choice.solar_system_id,
+                            "spawn_index": choice.spawn_index,
+                            "method_index": choice.method_index,
+                        });
+                        match client.call("respawn_at", args).await {
+                            Ok(reply) => {
+                                self.last_action = Some(("respawn_at", Instant::now()));
+                                self.reported_no_emergency = None;
+                                self.last_error_key = None;
+                                options.log_decision(
+                                    "auto_respawned",
+                                    json!({
+                                        "title": choice.title,
+                                        "method": choice.method,
+                                        "solar_system_id": choice.solar_system_id,
+                                        "solar_system_name": choice.solar_system_name,
+                                        "spawn_index": choice.spawn_index,
+                                        "method_index": choice.method_index,
+                                        "reply": reply,
+                                    }),
+                                );
+                                options.say(&format!(
+                                    "respawning at {} in {}",
+                                    choice.title, choice.solar_system_name
+                                ));
+                            }
+                            Err(err) if is_character_scope_refusal(&err) => {
+                                self.note_scope_denied("respawn_at", &err, options);
+                            }
+                            Err(err) if is_respawn_transition_err(&err, "not_choosing") => {}
+                            Err(err) => {
+                                self.last_action = Some(("respawn_at", Instant::now()));
+                                self.note_error("respawn_at", &err, options);
+                            }
+                        }
+                    } else {
+                        let offered: Vec<Value> = state["locations"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|loc| {
+                                json!({
+                                    "title": loc["title"],
+                                    "method": loc["method"],
+                                    "solar_system_id": loc["solar_system_id"],
+                                    "solar_system_name": loc["solar_system_name"],
+                                    "available": loc["available"],
+                                })
+                            })
+                            .collect();
+                        let key = serde_json::to_string(&offered).unwrap_or_default();
+                        if self.reported_no_emergency.as_deref() != Some(key.as_str()) {
+                            self.reported_no_emergency = Some(key);
+                            options.log_decision(
+                                "auto_respawn_no_emergency_shell",
+                                json!({
+                                    "offered": offered,
+                                    "reason": "no available Emergency Shell on respawn map; refusing to pick a Creche silently",
+                                }),
+                            );
+                            options.say(
+                                "respawn map has no available Emergency Shell; waiting instead of picking a Creche silently",
+                            );
+                        }
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if !check_char_select {
+            return false;
+        }
+        let Ok(chars) = client.call("list_characters", json!({})).await else {
+            return false;
+        };
+        if !chars["in_game"].is_null() {
+            return false;
+        }
+        if let Some(choice) = pick_character_to_enter(&chars, preferred_name, preferred_id) {
+            if self.scope_denied || self.cooling_down("enter_game") {
+                return true;
+            }
+            match client
+                .call("enter_game", json!({"character_id": choice.character_id}))
+                .await
+            {
+                Ok(reply) => {
+                    self.last_action = Some(("enter_game", Instant::now()));
+                    self.reported_ambiguous_chars = false;
+                    self.last_error_key = None;
+                    options.log_decision(
+                        "auto_enter_game",
+                        json!({
+                            "character_id": choice.character_id,
+                            "name": choice.name,
+                            "reply": reply,
+                        }),
+                    );
+                    options.say(&format!(
+                        "character select detected; entering game as {} ({})",
+                        choice.name, choice.character_id
+                    ));
+                }
+                Err(err) if is_character_scope_refusal(&err) => {
+                    self.note_scope_denied("enter_game", &err, options);
+                }
+                Err(err) if is_respawn_transition_err(&err, "already_in_game") => {}
+                Err(err) => {
+                    self.last_action = Some(("enter_game", Instant::now()));
+                    self.note_error("enter_game", &err, options);
+                }
+            }
+        } else if !self.reported_ambiguous_chars {
+            self.reported_ambiguous_chars = true;
+            options.log_decision(
+                "auto_enter_game_ambiguous",
+                json!({
+                    "preferred_name": preferred_name,
+                    "preferred_id": preferred_id,
+                    "characters": chars["characters"],
+                }),
+            );
+            options.say(
+                "character select detected, but multiple characters or no matching preference; waiting without guessing",
+            );
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +781,255 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("crown_shell refused:") && err.contains("limit reached"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_respawn_severs_and_prefers_emergency_shell_over_creche() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let opts = RunOptions {
+            log: Some(LogSink::spawn(&log_path, "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let mut client = MockClient::new();
+        client.push_reply(
+            "get_respawn_state",
+            json!({
+                "phase": "death_screen",
+                "death": {
+                    "title": "Shell Destroyed",
+                    "died_at": 1700000000,
+                    "solar_system_name": "TEST-1",
+                    "cause": "hull_loss"
+                },
+                "locations": null
+            }),
+        );
+        client.set_default("sever_connection", json!({"issued": true, "pending": true}));
+        client.push_reply(
+            "get_respawn_state",
+            json!({
+                "phase": "choosing_location",
+                "death": null,
+                "locations": [
+                    {
+                        "solar_system_id": 1001,
+                        "solar_system_name": "CRECHE-SYS",
+                        "title": "Creche",
+                        "method": "creche",
+                        "spawn_index": 0,
+                        "method_index": 0,
+                        "available": true,
+                        "ship_type_id": null
+                    },
+                    {
+                        "solar_system_id": 2002,
+                        "solar_system_name": "HOME-SYS",
+                        "title": "Emergency Shell",
+                        "method": "emergency_shell",
+                        "spawn_index": 1,
+                        "method_index": 2,
+                        "available": true,
+                        "ship_type_id": 500
+                    }
+                ]
+            }),
+        );
+        client.set_default(
+            "respawn_at",
+            json!({"issued": true, "pending": true, "solar_system_name": "HOME-SYS"}),
+        );
+
+        let mut auto = AutoRespawn::default();
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, true, &opts).await);
+        // Advance past cooldown for the next phase transition.
+        tokio::time::advance(AUTO_RESPAWN_COOLDOWN + Duration::from_secs(1)).await;
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, true, &opts).await);
+
+        let sever_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "sever_connection")
+            .collect();
+        assert_eq!(sever_calls.len(), 1);
+        let respawn_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "respawn_at")
+            .collect();
+        assert_eq!(respawn_calls.len(), 1);
+        assert_eq!(
+            respawn_calls[0].arguments,
+            json!({"solar_system_id": 2002, "spawn_index": 1, "method_index": 2})
+        );
+
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        drop(opts);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("\"name\":\"auto_respawn_severed\""), "{logged}");
+        assert!(logged.contains("\"name\":\"auto_respawned\"") && logged.contains("HOME-SYS"), "{logged}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_respawn_reports_and_never_picks_creche_when_no_emergency_shell_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let opts = RunOptions {
+            log: Some(LogSink::spawn(&log_path, "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_respawn_state",
+            json!({
+                "phase": "choosing_location",
+                "death": null,
+                "locations": [
+                    {
+                        "solar_system_id": 1001,
+                        "solar_system_name": "CRECHE-SYS",
+                        "title": "Creche",
+                        "method": "creche",
+                        "spawn_index": 0,
+                        "method_index": 0,
+                        "available": true,
+                        "ship_type_id": null
+                    },
+                    {
+                        "solar_system_id": 2002,
+                        "solar_system_name": "HOME-SYS",
+                        "title": "Emergency Shell",
+                        "method": "emergency_shell",
+                        "spawn_index": 1,
+                        "method_index": 0,
+                        "available": false,
+                        "ship_type_id": null
+                    }
+                ]
+            }),
+        );
+
+        let mut auto = AutoRespawn::default();
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, true, &opts).await);
+        // Repeated tick with the same locations stays deduped and still never calls respawn_at.
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, true, &opts).await);
+
+        assert!(
+            client.history().iter().all(|c| c.command != "respawn_at"),
+            "must never call respawn_at when no Emergency Shell is available"
+        );
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        drop(opts);
+        let records: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|v: &Value| v["name"] == "auto_respawn_no_emergency_shell")
+            .collect();
+        assert_eq!(records.len(), 1, "expected deduped single report: {records:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_enter_game_selects_preferred_or_sole_character_and_refuses_ambiguous() {
+        let opts = RunOptions::default();
+
+        // 1. Multiple characters + preferred_name -> enters matching character.
+        let mut client = MockClient::new();
+        client.push_error("get_respawn_state", GameError::new(-32000, "not_in_game", "Not in game"));
+        client.set_default(
+            "list_characters",
+            json!({
+                "in_game": null,
+                "characters": [
+                    {"character_id": 111, "name": "Alpha"},
+                    {"character_id": 222, "name": "Bravo"}
+                ]
+            }),
+        );
+        client.set_default(
+            "enter_game",
+            json!({"issued": true, "pending": true, "character_id": 222}),
+        );
+        let mut auto = AutoRespawn::default();
+        assert!(
+            auto.handle_respawn_or_char_select(&mut client, Some("bravo"), None, true, &opts)
+                .await
+        );
+        let enters: Vec<_> = client.history().iter().filter(|c| c.command == "enter_game").collect();
+        assert_eq!(enters.len(), 1);
+        assert_eq!(enters[0].arguments, json!({"character_id": 222}));
+
+        // 2. Multiple characters + no preference -> never guesses.
+        let mut ambig = MockClient::new();
+        ambig.set_default("get_respawn_state", json!({"phase": "none", "death": null, "locations": null}));
+        ambig.set_default(
+            "list_characters",
+            json!({
+                "in_game": null,
+                "characters": [
+                    {"character_id": 111, "name": "Alpha"},
+                    {"character_id": 222, "name": "Bravo"}
+                ]
+            }),
+        );
+        let mut auto2 = AutoRespawn::default();
+        assert!(auto2.handle_respawn_or_char_select(&mut ambig, None, None, true, &opts).await);
+        assert!(ambig.history().iter().all(|c| c.command != "enter_game"));
+
+        // 3. Already in game -> returns false so normal error handling runs.
+        let mut ingame = MockClient::new();
+        ingame.set_default("get_respawn_state", json!({"phase": "none", "death": null, "locations": null}));
+        ingame.set_default(
+            "list_characters",
+            json!({"in_game": 111, "characters": [{"character_id": 111, "name": "Alpha"}]}),
+        );
+        let mut auto3 = AutoRespawn::default();
+        assert!(!auto3.handle_respawn_or_char_select(&mut ingame, Some("Alpha"), None, true, &opts).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_respawn_latches_scope_refusal_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let opts = RunOptions {
+            log: Some(LogSink::spawn(&log_path, "test").unwrap()),
+            ..RunOptions::default()
+        };
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_respawn_state",
+            json!({"phase": "death_screen", "death": {"title": "Dead"}, "locations": null}),
+        );
+        client.push_error(
+            "sever_connection",
+            GameError::new(-32003, "scope_required", "Command sever_connection requires scope character"),
+        );
+
+        let mut auto = AutoRespawn::default();
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, true, &opts).await);
+        tokio::time::advance(AUTO_RESPAWN_COOLDOWN + Duration::from_secs(5)).await;
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, true, &opts).await);
+
+        let sever_calls = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "sever_connection")
+            .count();
+        assert_eq!(sever_calls, 1, "scope refusal must latch without retrying");
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        drop(opts);
+        let records: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|v: &Value| v["name"] == "auto_respawn_scope_missing")
+            .collect();
+        assert_eq!(records.len(), 1);
     }
 }

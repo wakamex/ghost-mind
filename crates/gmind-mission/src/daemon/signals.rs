@@ -26,6 +26,8 @@ pub struct EventSignals {
     pub object_changed: AtomicBool,
     pub dock_changed: AtomicBool,
     pub scan_finished: AtomicBool,
+    /// Whether a `death_screen` or `respawn_map` event arrived on Pipe 1.
+    pub respawn_event: AtomicBool,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
     /// How many [`NeedsAnswers`] there are.
@@ -222,6 +224,10 @@ impl EventSignals {
             | "status_effect_triggered" | "shell_injured" | "fuel_low" => {
                 urgent_wake = true;
             }
+            "death_screen" | "respawn_map" => {
+                self.respawn_event.store(true, Ordering::Release);
+                urgent_wake = true;
+            }
             _ => {}
         }
         if let Ok(mut wrecks) = self.wrecks.lock() {
@@ -296,6 +302,10 @@ impl EventSignals {
 
     pub fn take_scan_finished(&self) -> bool {
         self.scan_finished.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_respawn_event(&self) -> bool {
+        self.respawn_event.swap(false, Ordering::AcqRel)
     }
 
     /// The system a cast has come down in since the last call, 0 when the game did not say.

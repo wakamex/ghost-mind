@@ -425,6 +425,53 @@ async fn serve_shares(
     Ok(())
 }
 
+/// Connects the daemon to a live client matching `(character, pid)`. When `character` is set
+/// and no in-game client matches by name yet, checks live clients sitting at character selection
+/// (`character_name == None`) via `list_characters` so the daemon can enter the game unattended.
+async fn connect_daemon_authenticated(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+) -> Result<(Instance, Client)> {
+    match connect_authenticated(program, character, pid).await {
+        Ok(conn) => Ok(conn),
+        Err(err) => {
+            let Some(want_char) = character.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(err);
+            };
+            if pid.is_some() {
+                return Err(err);
+            }
+            let Ok(list) = instances() else {
+                return Err(err);
+            };
+            let Ok(record) = load_token(program, Some(want_char)) else {
+                return Err(err);
+            };
+            for inst in list.into_iter().filter(|i| i.character_name.is_none()) {
+                let Ok(mut client) = Client::connect(&inst).await else {
+                    continue;
+                };
+                client.login_record(&record);
+                if let Ok(lf) = lease_file(&record) {
+                    client.lend_through(lf);
+                }
+                if let Ok(chars) = client.call("list_characters", json!({})).await
+                    && chars["in_game"].is_null()
+                    && chars["characters"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|c| c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(want_char)))
+                {
+                    return Ok((inst, client));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_daemon_run(
     program: &str,
@@ -579,7 +626,7 @@ pub(crate) async fn cmd_daemon_run(
         // The session claims the lease only while something is under way.
         // Before opening control pipes, claim the canonical per-game-client OS lock so a second
         // daemon (even from a different binary or --status path) never flies the same ship.
-        let opened = match connect_authenticated(program, pinned_character.as_deref(), pid).await {
+        let opened = match connect_daemon_authenticated(program, pinned_character.as_deref(), pid).await {
             Ok((inst, client)) => {
                 let endpoint = inst.endpoint.to_string();
                 let game_lock_path = gmind_mission::daemon_game_lock_path(inst.pid, &endpoint)?;
@@ -633,7 +680,7 @@ pub(crate) async fn cmd_daemon_run(
                     messenger: messenger(),
                     instance_id: flown.instance_id.clone(),
                     client_pid: flown.client_pid,
-                    character_name: flown.character_name.clone(),
+                    character_name: flown.character_name.clone().or_else(|| pinned_character.clone()),
                     ..RunOptions::by(overlay.clone())
                 };
                 options.limits.self_character_id = flown.character_id;

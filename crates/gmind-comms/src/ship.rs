@@ -86,7 +86,7 @@ const STATE: [&str; 9] = [
 /// Sensitive local records that a ship-log receiver never stores, even from a future sender.
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 106] = [
+const NEWS: [&str; 113] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -97,6 +97,13 @@ const NEWS: [&str; 106] = [
     "lease",
     "look_around",
     "attacked_by",
+    "auto_enter_game",
+    "auto_enter_game_ambiguous",
+    "auto_respawn_error",
+    "auto_respawn_no_emergency_shell",
+    "auto_respawn_scope_missing",
+    "auto_respawn_severed",
+    "auto_respawned",
     "auto_update_check_error",
     "auto_update_staged",
     "auto_update_swap_error",

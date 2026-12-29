@@ -2303,3 +2303,133 @@ fn upcoming_can_put_fuel_kg_reserves_fuel_and_stops_at_board_ship() {
     ]"#);
     assert_eq!(upcoming_can_put_fuel_kg(&lifted_non_fuel), 0.0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn daemon_session_recovers_from_death_screen_via_emergency_shell_without_disconnecting() {
+    let dir = temp_dir("auto_respawn_e2e");
+    let stack_path = dir.join("stack.toml");
+    let log_path = dir.join("watch.ndjson");
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let mut client = MockClient::new();
+    // Tick 1: ship dead -> get_ship_state GameError -> get_respawn_state death_screen -> sever_connection.
+    client.push_error(
+        "get_ship_state",
+        gmind_client::GameError::new(-32000, "no_ship", "No active ship"),
+    );
+    client.push_reply(
+        "get_respawn_state",
+        json!({
+            "phase": "death_screen",
+            "death": {"title": "Shell Lost", "solar_system_name": "TEST-1", "cause": "hull_loss"},
+            "locations": null
+        }),
+    );
+    client.set_default("sever_connection", json!({"issued": true, "pending": true}));
+    // Tick 2..4: choosing_location; picks Emergency Shell on tick 2 and stays on cooldown on ticks 3..4.
+    for _ in 0..3 {
+        client.push_error(
+            "get_ship_state",
+            gmind_client::GameError::new(-32000, "no_ship", "No active ship"),
+        );
+    }
+    client.set_default(
+        "get_respawn_state",
+        json!({
+            "phase": "choosing_location",
+            "death": null,
+            "locations": [
+                {
+                    "solar_system_id": 1001,
+                    "solar_system_name": "CRECHE-1",
+                    "title": "Creche",
+                    "method": "creche",
+                    "spawn_index": 0,
+                    "method_index": 0,
+                    "available": true,
+                    "ship_type_id": null
+                },
+                {
+                    "solar_system_id": 2002,
+                    "solar_system_name": "HOME-1",
+                    "title": "Emergency Shell",
+                    "method": "emergency_shell",
+                    "spawn_index": 1,
+                    "method_index": 2,
+                    "available": true,
+                    "ship_type_id": 500
+                }
+            ]
+        }),
+    );
+    client.set_default(
+        "respawn_at",
+        json!({"issued": true, "pending": true, "solar_system_name": "HOME-1"}),
+    );
+    // Tick 7+: alive again in shade!
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 2002, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 1_000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 200.0, "fuel": 500.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("get_beam_state", json!({"firing": false}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": [], "containers": []}));
+    client.set_default("list_landmarks", json!({"landmarks": []}));
+    client.set_default("list_nearby", json!({"objects": []}));
+    client.set_default("list_industry", json!({"modules": []}));
+
+    let mut cfg = DaemonConfig::with_defaults(stack_path).unwrap();
+    cfg.status_file = dir.join("status.json");
+    cfg.control_file = dir.join("control.json");
+    cfg.atlas_path = Some(dir.join("atlas.json"));
+    cfg.tick_interval = Duration::from_secs(2);
+    cfg.max_ticks = 8;
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let opts = RunOptions {
+        poll_interval: Duration::from_secs(2),
+        log: Some(sink.clone()),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    let rep = run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .expect("daemon session must stay alive through death/respawn without disconnecting");
+    assert!(rep.stopped_cleanly);
+    sink.flush();
+    drop(opts);
+    drop(sink);
+
+    let sever_calls = client.history().iter().filter(|c| c.command == "sever_connection").count();
+    let respawn_calls: Vec<_> = client.history().iter().filter(|c| c.command == "respawn_at").collect();
+    assert_eq!(sever_calls, 1, "expected 1 sever_connection");
+    assert_eq!(respawn_calls.len(), 1, "expected 1 respawn_at");
+    assert_eq!(
+        respawn_calls[0].arguments,
+        json!({"solar_system_id": 2002, "spawn_index": 1, "method_index": 2})
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
