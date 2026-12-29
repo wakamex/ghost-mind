@@ -77,7 +77,7 @@ const STATE: [&str; 6] =
 /// Sensitive local records that a ship-log receiver never stores, even from a future sender.
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 83] = [
+const NEWS: [&str; 90] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -97,6 +97,7 @@ const NEWS: [&str; 83] = [
     "can_take",
     "cast_arrived",
     "cast_completed",
+    "cast_waiting",
     "cast_way_blocked",
     "collision",
     "contact",
@@ -117,6 +118,12 @@ const NEWS: [&str; 83] = [
     "drill_shot",
     "drill_summary",
     "duel_policy_mismatch",
+    "duo_cast_after",
+    "duo_cast_done",
+    "duo_cast_intermediate_leg",
+    "duo_cast_waiting",
+    "duo_cast_waiting_catchup",
+    "duo_cast_waiting_payload",
     "fetch_error",
     "fetch_ok",
     "fight_or_leave",

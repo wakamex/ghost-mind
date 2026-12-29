@@ -194,6 +194,12 @@ pub(crate) async fn cast_near(
         };
         let (what, is_blocked_here) = (err.to_string(), err.to_string().contains(CAST_WAY_BLOCKED));
         if !options.along.is_empty() {
+            if is_blocked_here {
+                let snap = read_safety_snapshot(client, &options.limits).await?;
+                let (world, chain) = evaluate_guard_chain(client, &snap, baseline_hull_damage, None, options).await;
+                via = on_heap(|| go_round(client, point, &snap, &world, &chain, &mut left, &mut ctx)).await?;
+                continue;
+            }
             return Err(err);
         }
         if (what.contains(TOO_NEAR) || what.contains(WOULD_CARRY)) && left.len() < FLIGHTS_ASIDE {
@@ -485,6 +491,20 @@ async fn execute_cast_depth(
             | CastQuoteVerdict::WaitCooldown { seconds }
                 if attempt < 11 =>
             {
+                let wait_reason = if matches!(verdict, CastQuoteVerdict::WaitSettle { .. }) {
+                    "settle"
+                } else {
+                    "cooldown"
+                };
+                options.log_decision(
+                    "cast_waiting",
+                    json!({
+                        "label": label,
+                        "reason": wait_reason,
+                        "wait_s": seconds.round(),
+                        "attempt": attempt + 1,
+                    }),
+                );
                 let wait_total = if options.poll_interval.is_zero() {
                     Duration::ZERO
                 } else {
@@ -1347,7 +1367,15 @@ async fn why_not_now(
     }
     let mut replies = client.call_batch(&asked).await.unwrap_or_default().into_iter().map(Result::unwrap_or_default);
     let mut reply = || replies.next().unwrap_or_default();
-    let (quote, ship, stats) = (reply(), reply(), reply());
+    let (mut quote, ship, stats) = (reply(), reply(), reply());
+    // A plotted point hop carries its weighed payload on `status["plot"]["quote"]["payload_kg"]`,
+    // whereas an unplotted `get_cast_quote` for `target_id: 0` can omit carried ships.
+    if let Some(plot_payload) = status["plot"]["quote"]["payload_kg"].as_f64() {
+        let cur_payload = quote["payload_kg"].as_f64().unwrap_or(0.0);
+        if plot_payload > cur_payload {
+            quote["payload_kg"] = json!(plot_payload);
+        }
+    }
     let from_here = blocked(&quote, label);
     if from_here.is_some() {
         return from_here;
@@ -1426,7 +1454,12 @@ async fn wrong_company(
     let ship = LeapShipParams::from_ship_stats_json(&stats, 0.0, false, 0);
     let own_kg = ship.context("get_ship_stats tells no mass")?.mass_kg;
     let Some(payload_kg) = quote["payload_kg"].as_f64().filter(|kg| *kg > (1.0 + PAYLOAD_SLACK) * own_kg) else {
-        let is_alone = || format!("the game does not count {} in, who is {STAYS_BEHIND}", along.join(" or "));
+        let is_alone = || format!(
+            "the game does not count {} in, who is {STAYS_BEHIND} (payload={:.0} kg, own={:.0} kg)",
+            along.join(" or "),
+            quote["payload_kg"].as_f64().unwrap_or(0.0),
+            own_kg,
+        );
         return Ok((!along.is_empty()).then(is_alone));
     };
     let Some(ship) = unnamed(&beside, along) else { return Ok(None) };
@@ -1497,7 +1530,11 @@ async fn go_round(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<Vec3>> {
     let options = ctx.options;
-    if left.len() < FLIGHTS_ASIDE && chain.is_closed() && can_leap_aside(world, &options.limits, LONGEST_LOOK_M) {
+    if options.along.is_empty()
+        && left.len() < FLIGHTS_ASIDE
+        && chain.is_closed()
+        && can_leap_aside(world, &options.limits, LONGEST_LOOK_M)
+    {
         let line = to.zip(snap.position).and_then(|(to, here)| normalize(sub(to, here)));
         return match fly_aside(client, snap, line, left, ctx).await {
             Err(err) if !err.is::<NoWay>() => Err(err),
@@ -1514,6 +1551,7 @@ async fn go_round(
     let via = cast_to_cold_space(client, world, options)
         .await
         .with_context(|| format!("{CAST_WAY_BLOCKED}, and open space is out of reach"))?;
+    has_come_along(client, &options.along, "open space", options).await?;
     if let Some(ref sink) = options.log {
         sink.write("decision", "cast_way_blocked", json!({"via": via, "by": "cast"}));
     }
@@ -2389,6 +2427,7 @@ mod tests {
             (|game| {
                 put_beside(game, FRIEND, 0.038);
                 game.snag = Some(([500_000.0, 0.0, 3_000.0], 1_000.0));
+                game.fuel_kg = 200.0;
             }, 0, CAST_WAY_BLOCKED),
             (|game| {
                 put_beside(game, FRIEND, 0.038);
@@ -3632,5 +3671,75 @@ mod tests {
             .to_string();
         assert!(c4.onlined_ids.is_empty(), "must not online modules without ship scope");
         assert!(err.contains("1 of 3 cast emitter module(s) offline"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn why_not_now_uses_plotted_payload_kg_when_point_quote_omits_carried_ship() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_stats",
+            json!({"sections": [{"stats": [{"label": "Mass", "value": 2_000_000.0}]}]}),
+        );
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-1", "npc": false, "pilot_name": "Partner", "distance": 15.0}]}),
+        );
+        // Unplotted point-hop quote returns only own ship mass (2,000,000 kg), while the active
+        // plot status carries the weighed 2-ship payload (3,500,000 kg).
+        client.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "payload_kg": 2_000_000.0, "distance": 1.0e11}),
+        );
+        let status = json!({
+            "charging": false,
+            "plot": {
+                "aligned": true,
+                "quote": {"castable": true, "arrival": 1.0, "payload_kg": 3_500_000.0, "distance": 1.0e11}
+            }
+        });
+        let opts = RunOptions {
+            along: vec!["Partner".into()],
+            ..RunOptions::default()
+        };
+        let why = why_not_now(
+            &mut client,
+            &json!({"target_id": 0, "x": 0.0, "y": 1.0e11, "z": 0.0, "distance": 1.0e11}),
+            &status,
+            None,
+            "point",
+            &opts,
+        )
+        .await;
+        assert!(why.is_none(), "plotted payload_kg must satisfy along check: {why:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_carry_cast_doglegs_through_open_space_without_flying_aside() {
+        const HERE: Vec3 = [60.0e9, 0.0, 0.0];
+        const DEST: Vec3 = [82.0e9, 0.0, 0.0];
+        let mut game = LeapGame::new(HERE, DEST, 40.0);
+        game.ship.internal_k = 40.0;
+        game.tribe = Some(vec!["Partner"]);
+        game.players = vec![("Partner", add(HERE, [0.0, 20.0, 0.0]), [0.0; 3])];
+        // Place a body directly on the initial cast line so the direct carry is blocked from HERE,
+        // forcing go_round -> cast_to_cold_space (without fly_aside) -> second leg to DEST.
+        game.cover = Some((add(HERE, [5_000.0, 0.0, 0.0]), 2_000.0));
+        let opts = RunOptions {
+            along: vec!["Partner".into()],
+            ..RunOptions::default()
+        };
+        let out = execute_cast(&mut game, None, Some(DEST), None, false, 0.0, &opts)
+            .await
+            .expect("blocked carry cast must dogleg through open space carrying Partner");
+        assert!(out["via"].is_array(), "expected open-space dogleg via: {out}");
+        assert_eq!(out["legs"], json!(2), "{out}");
+        assert!(game.flown_from.is_empty(), "carry must not fly_aside and leave partner behind");
+        assert!(
+            game.carried.contains(&"Partner"),
+            "partner must be carried along on dogleg + final cast: {:?}",
+            game.carried
+        );
+        assert!(norm(sub(game.position, DEST)) < 1_000.0);
     }
 }

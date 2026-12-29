@@ -197,7 +197,7 @@ async fn execute_carry(
             {
                 ctx.options.log_decision(
                     "duo_cast_waiting_payload",
-                    json!({"partner": partner, "distance_m": dist.round()}),
+                    json!({"partner": partner, "distance_m": dist.round(), "error": err.to_string()}),
                 );
                 let tighter_m = gap_m.min(25.0);
                 if let Some(cur) = find_partner(client, partner).await?
