@@ -43,6 +43,21 @@ struct CargoStack {
     id: u64,
     type_name: String,
     quantity: f64,
+    container_id: Option<u64>,
+    volume_m3: f64,
+}
+
+fn parse_container_free(answer: &Value) -> BTreeMap<u64, f64> {
+    let mut free = BTreeMap::new();
+    for c in answer["containers"].as_array().into_iter().flatten() {
+        let cid = c["container_id"]
+            .as_u64()
+            .or_else(|| c["container_id"].as_str().and_then(|s| s.parse().ok()));
+        if let (Some(cid), Some(f)) = (cid, c["free"].as_f64().filter(|v| v.is_finite())) {
+            free.insert(cid, f);
+        }
+    }
+    free
 }
 
 fn parse_stacks(answer: &Value) -> Result<Vec<CargoStack>> {
@@ -55,10 +70,20 @@ fn parse_stacks(answer: &Value) -> Result<Vec<CargoStack>> {
             .or_else(|| item["item_id"].as_str()?.parse().ok())?;
         let type_name = item["type_name"].as_str()?.to_owned();
         let quantity = item["quantity"].as_f64().filter(|q| q.is_finite())?;
+        let container_id = item["container_id"]
+            .as_u64()
+            .or_else(|| item["container_id"].as_str().and_then(|s| s.parse().ok()));
+        let volume_m3 = item["volume"]
+            .as_f64()
+            .or_else(|| item["volume_m3"].as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
         Some(CargoStack {
             id,
             type_name,
             quantity,
+            container_id,
+            volume_m3,
         })
     };
     items
@@ -98,21 +123,87 @@ async fn nearby_cans(client: &mut impl GhostClient) -> Result<Vec<(String, f64)>
 }
 
 /// Whole stacks (largest first) plus at most one `(item_id, quantity)` split to match `quantity`.
-fn pick_stacks(mut stacks: Vec<CargoStack>, quantity: f64) -> (Vec<u64>, Option<(u64, f64)>) {
+/// When a split is needed across multiple candidate stacks, prefers a stack in a container with
+/// free room so `split_stack` does not fail on an over-capacity hold.
+fn pick_stacks(
+    mut stacks: Vec<CargoStack>,
+    quantity: f64,
+    container_free: &BTreeMap<u64, f64>,
+) -> (Vec<u64>, Option<(u64, f64)>) {
     stacks.sort_by(|a, b| b.quantity.total_cmp(&a.quantity));
-    let (mut whole, mut split_from, mut left) = (Vec::new(), None, quantity);
+    let (mut whole, mut split_candidates, mut left) = (Vec::new(), Vec::new(), quantity);
     for stack in stacks {
         if stack.quantity <= left + ROUNDING {
             left -= stack.quantity;
             whole.push(stack.id);
         } else {
-            split_from = Some(stack.id);
+            split_candidates.push(stack);
         }
     }
-    (
-        whole,
-        split_from.filter(|_| left > ROUNDING).map(|id| (id, left)),
-    )
+    let split = (left > ROUNDING).then(|| {
+        split_candidates.sort_by(|a, b| {
+            let fa = a.container_id.and_then(|c| container_free.get(&c)).copied().unwrap_or(0.0);
+            let fb = b.container_id.and_then(|c| container_free.get(&c)).copied().unwrap_or(0.0);
+            let a_ok = fa >= -ROUNDING;
+            let b_ok = fb >= -ROUNDING;
+            b_ok.cmp(&a_ok)
+                .then_with(|| fb.total_cmp(&fa))
+                .then_with(|| a.quantity.total_cmp(&b.quantity))
+        });
+        split_candidates.first().map(|s| (s.id, left))
+    }).flatten();
+    (whole, split)
+}
+
+fn is_split_space_error(err: &anyhow::Error) -> bool {
+    let low = format!("{err:#}").to_ascii_lowercase();
+    low.contains("notenoughcargospace")
+        || low.contains("not enough cargo")
+        || low.contains("cargo space")
+        || low.contains("available -")
+}
+
+/// Moves `item_id` into another cargo container with enough free space so `split_stack` can split
+/// it out of an over-capacity hold. Returns `true` if a move succeeded.
+async fn move_stack_to_roomy_hold(
+    client: &mut impl GhostClient,
+    item_id: u64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let stacks = parse_stacks(&cargo)?;
+    let Some(target) = stacks.into_iter().find(|s| s.id == item_id) else {
+        return Ok(false);
+    };
+    let free_map = parse_container_free(&cargo);
+    let need_m3 = target.volume_m3.max(0.1);
+    let mut dests: Vec<(u64, f64)> = free_map
+        .into_iter()
+        .filter(|&(cid, free)| Some(cid) != target.container_id && cid != 0 && free >= need_m3)
+        .collect();
+    dests.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let poll = up_to(Duration::from_millis(250), ctx.options.poll_interval);
+    for (dest_cid, _) in dests {
+        let Ok(moved) = client
+            .call("move_to_container", json!({"item_id": item_id, "container_id": dest_cid}))
+            .await
+        else {
+            continue;
+        };
+        if moved["pending"] == true {
+            for _ in 0..6 {
+                ctx.watch(client, &[], poll, "waiting for stack move before split").await?;
+                if let Ok(fresh) = client.call("list_cargo", json!({})).await
+                    && let Ok(fresh_stacks) = parse_stacks(&fresh)
+                    && fresh_stacks.iter().any(|s| s.id == item_id && s.container_id == Some(dest_cid))
+                {
+                    break;
+                }
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn format_goods(goods: &BTreeMap<String, f64>) -> String {
@@ -206,7 +297,8 @@ pub(crate) async fn execute_can_put(
         "nothing jettisoned: no friendly ship within {CAN_REACH_M:.0} m to take the can"
     );
 
-    let mut hold = parse_stacks(&client.call("list_cargo", json!({})).await?)?;
+    let mut cargo_reply = client.call("list_cargo", json!({})).await?;
+    let mut hold = parse_stacks(&cargo_reply)?;
     let has_split_requested = items.keys().any(|want| {
         hold.iter().filter(|s| s.type_name == *want).count() > 1
     });
@@ -215,8 +307,10 @@ pub(crate) async fn execute_can_put(
         let mut prev_count = hold.len();
         for _ in 0..6 {
             ctx.watch(client, &[], look, "waiting for stack_all to settle").await?;
-            let next = parse_stacks(&client.call("list_cargo", json!({})).await?)?;
+            let reply = client.call("list_cargo", json!({})).await?;
+            let next = parse_stacks(&reply)?;
             let next_count = next.len();
+            cargo_reply = reply;
             hold = next;
             if next_count == prev_count {
                 break;
@@ -224,6 +318,7 @@ pub(crate) async fn execute_can_put(
             prev_count = next_count;
         }
     }
+    let container_free = parse_container_free(&cargo_reply);
     let mut by_type: BTreeMap<String, Vec<CargoStack>> = BTreeMap::new();
     for stack in hold {
         by_type.entry(stack.type_name.clone()).or_default().push(stack);
@@ -247,16 +342,29 @@ pub(crate) async fn execute_can_put(
             "only {total:.3} \"{item}\" in cargo, not {qty:.3}"
         );
         placed.insert(item.clone(), qty);
-        plan.push(pick_stacks(have, qty));
+        plan.push(pick_stacks(have, qty, &container_free));
     }
 
     let mut ids = Vec::new();
     for (whole, split) in plan {
         ids.extend(whole);
         if let Some((item_id, quantity)) = split {
-            let answer = client
+            let answer = match client
                 .call("split_stack", json!({"item_id": item_id, "quantity": quantity}))
-                .await?;
+                .await
+            {
+                Ok(ans) => ans,
+                Err(err) if is_split_space_error(&err) => {
+                    if move_stack_to_roomy_hold(client, item_id, ctx).await? {
+                        client
+                            .call("split_stack", json!({"item_id": item_id, "quantity": quantity}))
+                            .await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             let new_id = answer["new_item_id"]
                 .as_u64()
                 .or_else(|| answer["new_item_id"].as_str()?.parse().ok())
@@ -885,5 +993,63 @@ mod tests {
         assert!((54.5..65.0).contains(&elapsed_s), "expected ~55 s rate-limit wait, got {elapsed_s:.1} s");
         let jettisons = game.calls.iter().filter(|(c, _)| c == "jettison").count();
         assert_eq!(jettisons, 2, "expected 1 refused + 1 retried jettison");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_prefers_roomy_hold_and_moves_over_capacity_stack_before_split_stack() {
+        // 1. When two stacks exist, pick_stacks prefers splitting from the container with free space.
+        let free = BTreeMap::from([(1u64, -0.42), (2u64, 220.0)]);
+        let stacks = vec![
+            CargoStack { id: 10, type_name: "Pyroxenite".into(), quantity: 25.0, container_id: Some(1), volume_m3: 25.0 },
+            CargoStack { id: 11, type_name: "Pyroxenite".into(), quantity: 30.0, container_id: Some(2), volume_m3: 30.0 },
+        ];
+        let (whole, split) = pick_stacks(stacks, 18.0, &free);
+        assert!(whole.is_empty());
+        assert_eq!(split, Some((11, 18.0)));
+
+        // 2. When the only stack sits in an over-capacity hold and split_stack fails with
+        //    NotEnoughCargoSpace, can_put moves it to the roomy ore hold and retries split_stack.
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "capacity": 100.0, "free": -0.416, "dedicated": false},
+                    {"container_id": 2, "capacity": 300.0, "free": 220.0, "dedicated": true}
+                ],
+                "items": [
+                    {"item_id": 901, "type_name": "Pyroxenite", "quantity": 25.0, "container_id": 1, "volume": 25.0}
+                ]
+            }),
+        );
+        client.push_error(
+            "split_stack",
+            gmind_client::GameError::new(-32000, "game_error", "NotEnoughCargoSpace available -0.416"),
+        );
+        client.set_default("move_to_container", json!({"ok": true}));
+        client.set_default("split_stack", json!({"new_item_id": 902}));
+        client.set_default("jettison", json!({"issued": true}));
+        client.push_reply("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "888001", "group_name": "Cargo Container", "distance": 50.0}]}),
+        );
+
+        let opts = test_options(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let items = BTreeMap::from([("Pyroxenite".to_owned(), CanAmount::Quantity(18.0))]);
+        let res = execute_can_put(&mut client, &items, false, &mut ctx).await.unwrap();
+        assert_eq!(res["ball_id"], "888001");
+        assert!(
+            client.history().iter().any(|c| c.command == "move_to_container" && c.arguments["container_id"] == json!(2)),
+            "expected move_to_container into roomy hold 2"
+        );
+        assert_eq!(client.history().iter().filter(|c| c.command == "split_stack").count(), 2);
     }
 }

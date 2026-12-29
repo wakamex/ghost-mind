@@ -1454,12 +1454,26 @@ async fn wrong_company(
     let ship = LeapShipParams::from_ship_stats_json(&stats, 0.0, false, 0);
     let own_kg = ship.context("get_ship_stats tells no mass")?.mass_kg;
     let Some(payload_kg) = quote["payload_kg"].as_f64().filter(|kg| *kg > (1.0 + PAYLOAD_SLACK) * own_kg) else {
-        let is_alone = || format!(
-            "the game does not count {} in, who is {STAYS_BEHIND} (payload={:.0} kg, own={:.0} kg)",
-            along.join(" or "),
-            quote["payload_kg"].as_f64().unwrap_or(0.0),
-            own_kg,
-        );
+        let is_alone = || {
+            let mut details = format!(
+                "payload={:.0} kg, own={:.0} kg",
+                quote["payload_kg"].as_f64().unwrap_or(0.0),
+                own_kg,
+            );
+            if let Some(cap) = quote["capacity_kg"].as_f64() {
+                details.push_str(&format!(", capacity={cap:.0} kg"));
+            }
+            if let Some(over) = quote["over_capacity"].as_bool() {
+                details.push_str(&format!(", over_capacity={over}"));
+            }
+            if let Some(dist) = quote["distance"].as_f64() {
+                details.push_str(&format!(", distance={dist:.0} m"));
+            }
+            format!(
+                "the game does not count {} in, who is {STAYS_BEHIND} ({details})",
+                along.join(" or "),
+            )
+        };
         return Ok((!along.is_empty()).then(is_alone));
     };
     let Some(ship) = unnamed(&beside, along) else { return Ok(None) };

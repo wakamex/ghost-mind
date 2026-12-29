@@ -5,7 +5,7 @@
 use crate::exec::ExecContext;
 use crate::exec::cast::{NOT_WITHIN_CARRY, SHIELDED, STAYS_BEHIND, execute_cast, hop, surroundings_listed};
 use crate::exec::escape::Interrupted;
-use crate::exec::flight::fly_object_guarded;
+use crate::exec::flight::{RendezvousOutcome, rendezvous_with_ship};
 use crate::exec::laid_cast::{BESIDE_M, LEFT_BEHIND, distance_m, is_called};
 use crate::exec::leap::COASTED_MPS;
 use crate::exec::pace::up_to;
@@ -42,8 +42,11 @@ const LEFT_BEHIND_CONFIRM_S: f64 = 6.0;
 const CATCHUP_WAIT_S: u64 = 90;
 /// Distance drop between polls (m) that indicates the partner is actively closing in.
 const PARTNER_CLOSING_DELTA_M: f64 = 15.0;
-/// Distance within which the carrier holds still while the partner is actively closing in.
-const PARTNER_CLOSING_HOLD_M: f64 = 5_000.0;
+/// Distance within which the carrier pauses briefly if the passenger is already closing in.
+const PARTNER_CLOSING_HOLD_M: f64 = 1_500.0;
+/// Grace period (s) the passenger holds station at rest for the carrier to close in before
+/// initiating its own rendezvous (prevents both ships leaping toward stale positions at once).
+const RIDE_HOLD_FOR_CARRIER_S: f64 = 6.0;
 /// Distance jump (m) from the starting anchor that proves a long cast transit occurred.
 const CARRY_JUMP_M: f64 = 100_000.0;
 /// Per-poll displacement (m) outside close-up flight that proves even a short carry hop (< 100 km) occurred.
@@ -121,12 +124,20 @@ async fn execute_carry(
     let ready_m = (gap_m + 20.0).clamp(55.0, BESIDE_M - 10.0);
     let deadline = Instant::now() + Duration::from_secs(wait_s);
     let mut prev_dist: Option<f64> = None;
+    let mut last_wait_reason: Option<&'static str> = None;
 
     loop {
         ctx.look(client, "preparing duo cast").await?;
         let Some(ship) = find_partner(client, partner).await? else {
             if Instant::now() >= deadline {
                 bail!("duo_cast (carry) timed out: {partner} not in view within {wait_s}s");
+            }
+            if last_wait_reason != Some("partner_not_in_view") {
+                last_wait_reason = Some("partner_not_in_view");
+                ctx.options.log_decision(
+                    "duo_cast_waiting",
+                    json!({"role": "carry", "partner": partner, "reason": "partner_not_in_view"}),
+                );
             }
             let waited_from = Instant::now();
             ctx.watch(client, &["object_added"], up_to(DUO_POLL, ctx.options.poll_interval), "waiting for duo cast partner")
@@ -141,9 +152,15 @@ async fn execute_carry(
         let dist = distance_m(&ship);
         if dist > ready_m {
             let closing = prev_dist.is_some_and(|prev| prev - dist >= PARTNER_CLOSING_DELTA_M);
-            let first_near = prev_dist.is_none() && dist <= PARTNER_CLOSING_HOLD_M;
             prev_dist = Some(dist);
-            if (closing || first_near) && dist <= PARTNER_CLOSING_HOLD_M && Instant::now() < deadline {
+            if closing && dist <= PARTNER_CLOSING_HOLD_M && Instant::now() < deadline {
+                if last_wait_reason != Some("partner_closing") {
+                    last_wait_reason = Some("partner_closing");
+                    ctx.options.log_decision(
+                        "duo_cast_waiting",
+                        json!({"role": "carry", "partner": partner, "distance_m": dist.round(), "reason": "partner_closing"}),
+                    );
+                }
                 ctx.watch(
                     client,
                     &[],
@@ -154,12 +171,14 @@ async fn execute_carry(
                 continue;
             }
             if let Some(ball_id) = object_ball_id(&ship) {
-                close_up_to_partner(client, &ball_id, gap_m, ctx).await?;
+                last_wait_reason = None;
+                close_up_to_partner(client, &ball_id, gap_m, ready_m, false, ctx).await?;
                 prev_dist = None;
                 continue;
             }
         }
         prev_dist = None;
+        last_wait_reason = None;
         come_to_rest(client, ctx).await?;
 
         let carry_options = RunOptions { along: vec![partner.to_owned()], ..ctx.options.clone() };
@@ -204,7 +223,7 @@ async fn execute_carry(
                     && distance_m(&cur) > tighter_m + 5.0
                     && let Some(ball_id) = object_ball_id(&cur)
                 {
-                    close_up_to_partner(client, &ball_id, tighter_m, ctx).await?;
+                    close_up_to_partner(client, &ball_id, tighter_m, tighter_m + 10.0, false, ctx).await?;
                 } else {
                     ctx.watch(
                         client,
@@ -250,6 +269,7 @@ async fn execute_ride(
     ensure_shield_down(client, "ride", ctx).await?;
     let ready_m = (gap_m + 15.0).clamp(50.0, BESIDE_M - 10.0);
     let mut anchor = ctx.look(client, "starting duo cast as passenger").await?;
+    let can_cast = can_self_cast(client, anchor.position).await;
     let mut prev_pos = anchor.position;
     let initial_point_dist = params
         .point
@@ -260,6 +280,9 @@ async fn execute_ride(
     let mut was_close = false;
     let mut woke_cast_event = false;
     let mut partner_gone_since: Option<Instant> = None;
+    let mut partner_far_since: Option<Instant> = None;
+    let mut prev_partner_dist: Option<f64> = None;
+    let mut last_wait_reason: Option<&'static str> = None;
 
     let cast_after_reason = loop {
         let snap = ctx.look(client, "waiting for duo cast").await?;
@@ -279,17 +302,33 @@ async fn execute_ride(
         prev_pos = snap.position;
 
         if carried_jump || at_point {
-            let is_intermediate = params.point.zip(snap.position).is_some_and(|(p, now)| {
+            if params.gate_to.is_some() || params.target_id.is_some() {
+                surroundings_listed(client, ctx.options).await;
+            }
+            let (is_intermediate, remaining_m) = if let Some((p, now)) = params.point.zip(snap.position) {
                 let rem = norm(sub(p, now));
-                rem > INTERMEDIATE_POINT_M
-                    && initial_point_dist.is_some_and(|init| rem > init * 0.25)
-            });
+                let inter = rem > INTERMEDIATE_POINT_M
+                    && initial_point_dist.is_some_and(|init| rem > init * 0.25);
+                (inter, Some(rem))
+            } else if let Some(g) = params.gate_to {
+                let rem = resolve_stargate(client, g).await.ok().map(|gate| gate.distance_m);
+                (rem.is_some_and(|d| d > INTERMEDIATE_POINT_M), rem)
+            } else if let Some(tid) = params.target_id {
+                let rem = client
+                    .call("get_direction", json!({"ball_id": tid.to_string()}))
+                    .await
+                    .ok()
+                    .and_then(|d| d["distance"].as_f64());
+                (rem.is_some_and(|d| d > INTERMEDIATE_POINT_M), rem)
+            } else {
+                (false, None)
+            };
             if is_intermediate {
                 ctx.options.log_decision(
                     "duo_cast_intermediate_leg",
                     json!({
                         "partner": partner,
-                        "remaining_m": params.point.zip(snap.position).map(|(p, now)| norm(sub(p, now)).round()),
+                        "remaining_m": remaining_m.map(f64::round),
                     }),
                 );
                 anchor = snap;
@@ -297,9 +336,13 @@ async fn execute_ride(
                 deadline = Instant::now() + Duration::from_secs(wait_s);
                 was_close = false;
                 partner_gone_since = None;
+                partner_far_since = None;
+                prev_partner_dist = None;
                 continue;
             }
-            surroundings_listed(client, ctx.options).await;
+            if params.gate_to.is_none() && params.target_id.is_none() {
+                surroundings_listed(client, ctx.options).await;
+            }
             let partner_dist = wait_for_partner_arrival(client, partner, 4, ctx).await?;
             let (cooldown_s, settle_left_s) = probe_post_carry_cooldown(client, anchor.position, snap.position).await;
             let summary = json!({
@@ -323,7 +366,7 @@ async fn execute_ride(
             if dist <= BESIDE_M {
                 was_close = true;
             }
-            if was_close && dist >= CARRY_JUMP_M {
+            if can_cast && was_close && dist >= CARRY_JUMP_M {
                 // Re-check our own position before assuming we were left behind: a carry landing
                 // between ctx.look() and list_ships() moves both ships together.
                 let fresh = ctx.look(client, "verifying carry after partner jump").await?;
@@ -340,19 +383,63 @@ async fn execute_ride(
                 }
                 break "partner cast away without carrying this ship";
             }
-            if dist > ready_m
-                && let Some(ball_id) = object_ball_id(&ship)
-            {
-                close_up_to_partner(client, &ball_id, gap_m, ctx).await?;
-                prev_pos = ctx.look(client, "closed up to duo cast partner").await?.position;
-                continue;
+            if dist > ready_m {
+                if snap.speed > COASTED_MPS {
+                    come_to_rest(client, ctx).await?;
+                    prev_pos = ctx.look(client, "holding station for duo cast carrier").await?.position;
+                    continue;
+                }
+                let partner_closing = prev_partner_dist.is_some_and(|prev| prev - dist >= PARTNER_CLOSING_DELTA_M);
+                prev_partner_dist = Some(dist);
+                if partner_closing {
+                    partner_far_since = Some(Instant::now());
+                    if last_wait_reason != Some("carrier_closing") {
+                        last_wait_reason = Some("carrier_closing");
+                        ctx.options.log_decision(
+                            "duo_cast_waiting",
+                            json!({"role": "ride", "partner": partner, "distance_m": dist.round(), "reason": "carrier_closing"}),
+                        );
+                    }
+                } else {
+                    let since = *partner_far_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_secs_f64(RIDE_HOLD_FOR_CARRIER_S) {
+                        if last_wait_reason != Some("holding_for_carrier") {
+                            last_wait_reason = Some("holding_for_carrier");
+                            ctx.options.log_decision(
+                                "duo_cast_waiting",
+                                json!({"role": "ride", "partner": partner, "distance_m": dist.round(), "reason": "holding_for_carrier"}),
+                            );
+                        }
+                    } else if let Some(ball_id) = object_ball_id(&ship) {
+                        last_wait_reason = None;
+                        let outcome = close_up_to_partner(client, &ball_id, gap_m, ready_m, true, ctx).await?;
+                        prev_pos = ctx.look(client, "after duo cast close-up").await?.position;
+                        if matches!(outcome, RendezvousOutcome::PartnerClosing(_)) {
+                            partner_far_since = Some(Instant::now());
+                            prev_partner_dist = None;
+                            last_wait_reason = Some("yielded_to_carrier");
+                            ctx.options.log_decision(
+                                "duo_cast_waiting",
+                                json!({"role": "ride", "partner": partner, "reason": "yielded_to_carrier"}),
+                            );
+                        } else {
+                            partner_far_since = None;
+                            prev_partner_dist = None;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                partner_far_since = None;
+                prev_partner_dist = Some(dist);
+                last_wait_reason = None;
+                if snap.speed > COASTED_MPS {
+                    come_to_rest(client, ctx).await?;
+                    prev_pos = ctx.look(client, "at rest beside duo cast partner").await?.position;
+                    continue;
+                }
             }
-            if snap.speed > COASTED_MPS {
-                come_to_rest(client, ctx).await?;
-                prev_pos = ctx.look(client, "at rest beside duo cast partner").await?.position;
-                continue;
-            }
-        } else if was_close {
+        } else if can_cast && was_close {
             let in_transit = client
                 .call("get_cast_status", json!({}))
                 .await
@@ -365,6 +452,10 @@ async fn execute_ride(
                     break "partner departed without carrying this ship";
                 }
             }
+        } else if !can_cast && snap.speed > COASTED_MPS {
+            come_to_rest(client, ctx).await?;
+            prev_pos = ctx.look(client, "holding still while waiting for carrier").await?.position;
+            continue;
         }
 
         if Instant::now() >= deadline {
@@ -396,6 +487,22 @@ async fn execute_ride(
             }
         }
     };
+
+    if !can_cast {
+        come_to_rest(client, ctx).await?;
+        ctx.options.log_decision(
+            "duo_cast_after",
+            json!({
+                "partner": partner,
+                "reason": cast_after_reason,
+                "can_cast": false,
+                "skipped": true,
+            }),
+        );
+        bail!(
+            "duo_cast (ride) {cast_after_reason} after {wait_s}s (ship has no online Cast Vector Controller to cast after)"
+        );
+    }
 
     ctx.options.log_decision(
         "duo_cast_after",
@@ -477,11 +584,22 @@ async fn close_up_to_partner(
     client: &mut impl GhostClient,
     ball_id: &str,
     gap_m: f64,
+    ready_m: f64,
+    yield_if_partner_closing: bool,
     ctx: &mut ExecContext<'_>,
-) -> Result<()> {
-    fly_object_guarded(client, ball_id, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
+) -> Result<RendezvousOutcome> {
+    let outcome = rendezvous_with_ship(
+        client,
+        ball_id,
+        gap_m,
+        ready_m,
+        yield_if_partner_closing,
+        ctx.baseline_hull_damage,
+        ctx.options,
+    )
+    .await?;
     come_to_rest(client, ctx).await?;
-    Ok(())
+    Ok(outcome)
 }
 
 async fn already_at_destination(
@@ -537,6 +655,19 @@ async fn wait_for_partner_arrival(
         if waited_from.elapsed() < floor {
             ctx.watch(client, &[], floor - waited_from.elapsed(), "pacing duo cast arrival check")
                 .await?;
+        }
+    }
+}
+
+/// Checks whether this ship can execute a solo in-system cast (has an online Cast Vector Controller).
+async fn can_self_cast(client: &mut impl GhostClient, here: Option<Vec3>) -> bool {
+    let Some(pos) = here else { return true };
+    let target = [pos[0] + 50_000.0, pos[1], pos[2]];
+    match client.call("get_cast_quote", hop(pos, target)).await {
+        Ok(_) => true,
+        Err(err) => {
+            let low = format!("{err:#}").to_ascii_lowercase();
+            !(low.contains("cast vector controller") || low.contains("refusenocastingvector"))
         }
     }
 }
@@ -717,7 +848,8 @@ duo_cast ride partner=\"Lead\" gate_to \"SYS-B\"
             }),
         ];
         let report = run_steps(&mut two_leg, &steps, &RunOptions::default()).await.unwrap();
-        assert_eq!(report.steps[0].detail["carried"], true);
+        let detail = &report.steps[0].detail;
+        assert_eq!(detail["carried"], true, "{detail}");
         assert!(norm(sub(two_leg.position, DEST)) < 1_000.0, "must wait through midpoint until DEST");
         assert_eq!(two_leg.casts.len(), 0);
 
@@ -735,7 +867,8 @@ duo_cast ride partner=\"Lead\" gate_to \"SYS-B\"
             game.landed_s = game.time_s;
         })];
         let report = run_steps(&mut short_hop, &short_steps, &RunOptions::default()).await.unwrap();
-        assert_eq!(report.steps[0].detail["carried"], true);
+        let detail = &report.steps[0].detail;
+        assert_eq!(detail["carried"], true, "{detail}");
         assert_eq!(short_hop.casts.len(), 0);
 
         // 3. Unshielded ship with max_speed == 0.0 does not stall 15 s in ensure_shield_down.
@@ -747,6 +880,128 @@ duo_cast ride partner=\"Lead\" gate_to \"SYS-B\"
         let started = Instant::now();
         ensure_shield_down(&mut unshielded, "ride", &mut ctx).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(1), "unshielded ship must not stall");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duo_cast_ride_holds_station_while_carrier_closes_in() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        const DEST: Vec3 = [500_000.0, 0.0, 5.0e10];
+        let step_json =
+            json!([{"do": "duo_cast", "role": "ride", "partner": "Carrier", "point": DEST}]).to_string();
+        let steps = parse_mission_str(&step_json).unwrap();
+
+        let mut game = LeapGame::new(HERE, DEST, 0.0);
+        game.shield = Some(Shield::down());
+        game.tribe = Some(vec!["Carrier"]);
+        // Carrier starts 2 km away and flies in steadily at 150 m/s until arriving at t=14s, then casts both at t=18s.
+        game.players = vec![("Carrier", add(HERE, [2_000.0, 0.0, 0.0]), [-150.0, 0.0, 0.0])];
+        game.later = vec![
+            (13.0, |game| {
+                game.players[0].1 = add(game.position, [30.0, 0.0, 0.0]);
+                game.players[0].2 = [0.0; 3];
+            }),
+            (18.0, |game| {
+                game.position = DEST;
+                game.players[0].1 = add(DEST, [30.0, 0.0, 0.0]);
+                game.landed_s = game.time_s;
+            }),
+        ];
+
+        let report = run_steps(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        let detail = &report.steps[0].detail;
+        assert_eq!(detail["carried"], true, "{detail}");
+        assert_eq!(game.flown_from.len(), 0, "rider must not fly toward a closing carrier");
+        assert_eq!(game.engaged.len(), 0, "rider must not Leap while carrier closes in");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duo_cast_carry_tracks_and_hugs_moving_partner() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        const DEST: Vec3 = [500_000.0, 0.0, 5.0e10];
+        let step_json =
+            json!([{"do": "duo_cast", "role": "carry", "partner": "Partner", "point": DEST}]).to_string();
+        let steps = parse_mission_str(&step_json).unwrap();
+
+        let mut game = LeapGame::new(HERE, DEST, 0.0);
+        game.tribe = Some(vec!["Partner"]);
+        // Partner drifts laterally at 18 m/s for 20 s from 1.2 km out, then settles at rest to be carried.
+        game.players = vec![("Partner", add(HERE, [1_200.0, 200.0, 0.0]), [0.0, 18.0, 0.0])];
+        game.later = vec![(20.0, |game| {
+            game.players[0].2 = [0.0; 3];
+        })];
+
+        let report = run_steps(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        let detail = &report.steps[0].detail;
+        assert_eq!(detail["role"], "carry");
+        assert_eq!(detail["carried"], true, "{detail}");
+        assert_eq!(game.carried, vec!["Partner"]);
+        assert_eq!(game.casts.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duo_cast_ride_without_cast_drive_holds_still_and_times_out_without_casting() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        const DEST: Vec3 = [500_000.0, 0.0, 5.0e10];
+        let step_json =
+            json!([{"do": "duo_cast", "role": "ride", "partner": "Carrier", "point": DEST, "wait_s": 12}])
+                .to_string();
+        let steps = parse_mission_str(&step_json).unwrap();
+
+        let mut game = LeapGame::new(HERE, DEST, 0.0);
+        game.no_cast_drive = true;
+        game.tribe = Some(vec!["Carrier"]);
+        // Carrier starts beside us, then leaves at t=4s; without a Cast Vector Controller the
+        // rider must hold still until wait_s=12s rather than breaking early to cast after.
+        game.players = vec![("Carrier", add(HERE, [30.0, 0.0, 0.0]), [0.0; 3])];
+        game.later = vec![(4.0, |game| game.players.clear())];
+
+        let started = Instant::now();
+        let err = run_steps(&mut game, &steps, &RunOptions::default()).await.unwrap_err();
+        assert!(started.elapsed() >= Duration::from_secs(12), "must wait full wait_s before timing out: {err:#}");
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(err.to_string().contains("Cast Vector Controller"), "{err:#}");
+        assert_eq!(game.plots.len(), 0, "must never attempt cast_plot without a Cast Vector Controller");
+        assert_eq!(game.casts.len(), 0, "must never attempt cast_commit without a Cast Vector Controller");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duo_cast_ride_gate_to_stays_through_cold_space_dogleg() {
+        const HERE: Vec3 = [6.0e10, 0.0, 0.0];
+        const COLD: Vec3 = [6.0e10, 1.5e11, 0.0];
+        const GATE: Vec3 = [-6.0e10, 0.0, 0.0];
+        let gate_land: Vec3 = add(GATE, [20_000.0, 0.0, 0.0]);
+        let step_json =
+            json!([{"do": "duo_cast", "role": "ride", "partner": "Carrier", "gate_to": "SYS-B"}]).to_string();
+        let steps = parse_mission_str(&step_json).unwrap();
+
+        let mut game = LeapGame::new(HERE, gate_land, 0.0);
+        game.gate = Some((GATE, 18_200.0));
+        game.tribe = Some(vec!["Carrier"]);
+        game.players = vec![("Carrier", add(HERE, [30.0, 0.0, 0.0]), [0.0; 3])];
+        // Leg 1 at t=4s: carrier doglegs both ships to cold space (far from GATE).
+        // Leg 2 at t=14s: carrier casts both ships to gate_land (20 km from gate centre, outside 18.2 km radius).
+        game.later = vec![
+            (4.0, |game| {
+                game.position = COLD;
+                game.players[0].1 = add(COLD, [30.0, 0.0, 0.0]);
+                game.landed_s = game.time_s;
+            }),
+            (14.0, |game| {
+                let land = add(GATE, [20_000.0, 0.0, 0.0]);
+                game.position = land;
+                game.players[0].1 = add(land, [30.0, 0.0, 0.0]);
+                game.landed_s = game.time_s;
+            }),
+        ];
+        let report = run_steps(&mut game, &steps, &RunOptions::default()).await.unwrap();
+        let detail = &report.steps[0].detail;
+        assert_eq!(detail["carried"], true, "{detail}");
+        assert!(
+            norm(sub(game.position, gate_land)) < 1_000.0,
+            "rider must wait through cold-space dogleg until landing at GATE, ended at {:?}",
+            game.position
+        );
+        assert_eq!(game.casts.len(), 0);
     }
 
     fn intent(ship: &str, depart_at_ms: u64, mass_t: f64, solo_cast_kg: f64, total_fuel_kg: f64, bingo_floor_kg: f64) -> CastIntent {

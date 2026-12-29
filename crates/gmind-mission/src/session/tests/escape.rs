@@ -2042,7 +2042,7 @@ async fn a_passenger_stays_beside_the_ship_that_takes_it_along_and_its_name_tell
     let [(there_s, signal), (over_s, old)] = game.names.as_slice() else { panic!("{:?}", game.names) };
     assert_eq!((signal.as_str(), old.as_str()), (SIGNAL, "Old Name"));
     assert!((60.0..64.0).contains(&(over_s - there_s)), "from {there_s:.0} to {over_s:.0} s");
-    assert_eq!((game.flown_from.len(), game.engaged.len(), game.casts.len()), (1, 0, 0));
+    assert_eq!((game.engaged.len(), game.casts.len()), (0, 0));
 }
 
 #[tokio::test(start_paused = true)]

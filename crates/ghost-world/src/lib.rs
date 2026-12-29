@@ -10,6 +10,7 @@ pub mod flight;
 pub mod hunter;
 pub mod lead;
 pub mod leap;
+pub mod rendezvous;
 pub mod safety_filter;
 pub mod shadow;
 pub mod shapes;
@@ -47,6 +48,7 @@ pub use leap::{
     escape_leap_cap_reserve_mj, estimate_leg_cost, leap_hold_left_s, leap_ramp,
     plan_shaded_transit, simulate_leap_leg,
 };
+pub use rendezvous::{Rendezvous, RendezvousLook, RendezvousOrder};
 pub use safety_filter::{
     BackupPrimitive, ChainState, DEFAULT_COVER_RADIUS_M, NearbyPlayer, PLAYER_KILL_ZONE_RADIUS_M,
     ProposedAction, RiskEnvelope, SafetyCalibration, SafetyContact, SafetyDecision, WorldState,

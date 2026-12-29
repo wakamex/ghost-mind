@@ -973,6 +973,8 @@ pub(crate) struct LeapGame {
     pub goes_around: bool,
     last_end: Value,
     wire: Wire,
+    /// Whether the ship has no online Cast Vector Controller (`get_cast_quote` and `cast_plot` refuse).
+    pub no_cast_drive: bool,
     /// The clock at `time_s`.
     clock: Instant,
 }
@@ -1277,6 +1279,7 @@ impl LeapGame {
             goes_around: false,
             last_end: Value::Null,
             wire: Wire::default(),
+            no_cast_drive: false,
             clock: Instant::now(),
         }
     }
@@ -1803,9 +1806,9 @@ impl LeapGame {
     /// Flies one step by `flyer`'s rules of flight, with the keys, the Leap and the throttle that the ship holds.
     fn fly_by(&mut self, flyer: Flyer) {
         let keys = Keys { pitch: self.pitch, yaw: self.yaw };
-        let held = Held { keys, leap: self.leaping(), engines: self.throttle >= 1.0, ..Held::default() };
+        let held = Held { keys, leap: self.leaping(), engines: self.throttle > 0.0, ..Held::default() };
         let moving = Moving { at: self.position, velocity: self.velocity, nose: self.nose, turns: self.turns };
-        let moved = flyer.flies(&moving, &held, STEP_S);
+        let moved = flyer.flies_at(&moving, &held, self.throttle, STEP_S);
         (self.position, self.velocity, self.nose, self.turns) = (moved.at, moved.velocity, moved.nose, moved.turns);
         if self.leaping() {
             self.capacitor_mj -= 2.0 * STEP_S;
@@ -1813,6 +1816,13 @@ impl LeapGame {
                 self.end_leap();
             }
         }
+    }
+
+    /// Where held yaw/pitch keys turn the nose when `self.flyer` is unset.
+    fn keyed_to(&self) -> Vec3 {
+        let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
+        let up = cross(right, self.nose);
+        normalize(add(scale(right, -self.yaw), scale(up, -self.pitch))).unwrap_or(self.nose)
     }
 
     /// Where the held yaw key turns the nose: square to it, to the left for 1.
@@ -1851,10 +1861,23 @@ impl LeapGame {
         for _ in 0..(seconds / STEP_S).round() as usize {
             self.time_s += STEP_S;
             let mut push = [0.0; 3];
-            let by_rules = self.flyer.filter(|_| self.guided.is_none() && !self.assisted);
+            let by_rules = if self.guided.is_none() && !self.assisted {
+                Some(self.flyer.unwrap_or_else(|| Flyer {
+                    leap_mps: self.leap_mps,
+                    engine_mps: self.cruises_at_mps(),
+                    tau_s: tau.max(0.5),
+                    drag_aside: self.across_drag,
+                    turns_rad_s: crate::exec::combat::helm::TURNS_RAD_S,
+                    turn_lag_s: ghost_world::safety_filter::ASSEMBLY_ANGULAR_AGILITY * tau.max(0.5),
+                }))
+            } else {
+                None
+            };
             if let Some(flyer) = by_rules {
                 self.fly_by(flyer);
-            } else if self.leaping() {
+            } else {
+                self.turns = [0.0; 2];
+                if self.leaping() {
                 self.steer(if self.yaw == 0.0 { self.steered_to } else { self.yawed_to() });
                 push = scale(self.nose, self.leap_mps);
                 self.capacitor_mj -= 2.0 * STEP_S;
@@ -1886,10 +1909,11 @@ impl LeapGame {
                     push = scale(self.nose, self.cruise_mps);
                 }
             } else if self.guided.is_none() {
-                if self.yaw != 0.0 {
-                    self.steer(self.yawed_to());
+                if self.yaw != 0.0 || self.pitch != 0.0 {
+                    self.steer(self.keyed_to());
                 }
-                push = scale(self.nose, self.throttle * self.cruise_mps);
+                    push = scale(self.nose, self.throttle * self.cruise_mps);
+                }
             }
             if !self.leaping() {
                 self.capacitor_mj = (self.capacitor_mj + 2.0 * STEP_S).min(250.0);
@@ -2578,6 +2602,10 @@ impl LeapGame {
                 {"label": "Mass", "value": self.mass_kg},
                 {"label": "Inertia Modifier", "value": 2.1 * self.inertia_times}
             ]}]}),
+            "get_cast_quote" if self.no_cast_drive => {
+                let why = "Your ship has no online Cast Vector Controller: fit and online one with Emitters (formerly Lanterns).";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
+            }
             "get_cast_quote" if args["target_id"] == 0 && args["distance"].as_f64().is_some_and(|hop_m| hop_m < 1_000.0) => {
                 return Some(Err(anyhow!(GameError::new(-32000, "game_error", "too_close: a hop is at least 1,000 m"))));
             }
@@ -2612,6 +2640,10 @@ impl LeapGame {
             "set_ship_power" if self.is_dark => {
                 self.is_dark = false;
                 json!({"changed": true, "issued": true, "on": true, "pending": true})
+            }
+            "cast_plot" if self.no_cast_drive => {
+                let why = "Your ship has no online Cast Vector Controller: fit and online one with Emitters (formerly Lanterns).";
+                return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
             "cast_plot" if self.is_dark => {
                 let why = "The game refused it (RefuseNoCastingVector)";

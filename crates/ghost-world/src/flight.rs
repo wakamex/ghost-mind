@@ -224,12 +224,22 @@ impl Flyer {
 
     /// How the ship moves after `seconds` in which it holds what `held` says.
     pub fn flies(&self, moving: &Moving, held: &Held, seconds: f64) -> Moving {
+        self.flies_at(moving, held, if held.engines { 1.0 } else { 0.0 }, seconds)
+    }
+
+    /// How the ship moves after `seconds` with continuous engine `throttle` in `0.0..=1.0`
+    /// (ignored while `held.leap` is true, when Leap drives at `leap_mps`).
+    pub fn flies_at(&self, moving: &Moving, held: &Held, throttle: f64, seconds: f64) -> Moving {
         let parts = (seconds / PART_S).ceil().max(1.0);
         let part_s = seconds / parts;
         let (keeps, keeps_aside) = ((-part_s / self.tau_s).exp(), (-part_s * self.drag_aside / self.tau_s).exp());
         let keeps_turning = (-part_s / self.turn_lag_s).exp();
         let (coasts, coasts_aside) = (self.tau_s * (1.0 - keeps), self.tau_s / self.drag_aside * (1.0 - keeps_aside));
-        let push = if held.leap { self.leap_mps } else if held.engines { self.engine_mps } else { 0.0 };
+        let push = if held.leap {
+            self.leap_mps
+        } else {
+            self.engine_mps * throttle.clamp(0.0, 1.0)
+        };
         let strafe = scale(held.strafe, self.engine_mps);
         let mut now = *moving;
         for _ in 0..parts as u32 {

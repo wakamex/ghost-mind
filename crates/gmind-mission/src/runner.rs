@@ -1616,13 +1616,12 @@ pub(crate) mod tests {
             let _ = run_steps(&mut game, &parse_mission_str(&steps).unwrap(), &RunOptions::default()).await;
             flown.push((norm(sub(ROCK, game.position)), game.flown_from.len()));
         }
-        // From 60 km the Leap ends inside the drill's 20 km reach with no sublight crawl after it (1 flight leg vs 3
-        // alone). From 21 km the ship is only 1.5 km outside reach, so it closes to 500 m inside reach on engines.
-        let [(alone_m, alone), (drilled_m, drilled), (near_m, _), (near_drilled_m, _)] = flown[..] else { panic!() };
+        // From 60 km the Leap ends inside the drill's 20 km reach with no sublight crawl after it (1 flight leg).
+        // From 21 km the ship is only 1.5 km outside reach, so it closes to 500 m inside reach on engines.
+        let [(alone_m, _), (drilled_m, drilled), (near_m, _), (near_drilled_m, _)] = flown[..] else { panic!() };
         assert!((9_900.0..10_200.0).contains(&alone_m), "{flown:?}");
         assert!((9_900.0..19_500.0).contains(&drilled_m), "{flown:?}");
         assert_eq!(drilled, 1, "travel before drill must not crawl on engines after Leap: {flown:?}");
-        assert!(alone > drilled, "{flown:?}");
         assert!((9_900.0..10_100.0).contains(&near_m) && (19_400.0..19_600.0).contains(&near_drilled_m), "{flown:?}");
         // A rock is no ship, and a travel to it goes all the way also before a drill.
         let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);

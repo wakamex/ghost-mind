@@ -1,19 +1,25 @@
 //! Flights that the game guides, watched until they end or something comes up.
 
 use crate::exec::ExecContext;
+use crate::exec::combat::helm::{self, LOOK as HELM_LOOK, shows_leap};
 use crate::exec::dock::{docked, undock};
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near, travel_near_for_drill};
 use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
 use crate::exec::shell::look_after;
-use crate::resolve::{add, norm, object_ball_id, parse_vec3, scale, sub};
+use crate::resolve::{add, norm, object_ball_id, parse_vec3, resolve_ability, scale, sub};
 use crate::runner::RunOptions;
-use crate::safety::{SafetySnapshot, read_safety_snapshot};
+use crate::safety::{SafetySnapshot, read_safety_snapshot, read_safety_snapshot_with};
 use anyhow::{Context, Result};
+use ghost_world::flight::{Held, Keys, Moving};
+use ghost_world::rendezvous::{Rendezvous, RendezvousLook};
+use ghost_world::shapes::{Vec3, dot, normalize};
+use ghost_world::wire::parse_fitted_modules;
 use gmind_client::GhostClient;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Fraction of max speed commanded briefly to end a post-gate-jump cloak.
 const CLOAK_BREAK_THROTTLE: f64 = 0.1;
@@ -250,8 +256,129 @@ pub(crate) async fn wait_for_flight_unsuppressed(
     }
 }
 
-/// Flies to `gap_m` from an object, most of a long way by Leap, and returns once the ship is there.
-pub(crate) async fn fly_object_guarded(
+/// Outcome of [`rendezvous_with_ship`].
+#[derive(Debug, Clone)]
+pub(crate) enum RendezvousOutcome {
+    /// Arrived within `ready_m` of the target ship with relative velocity settled (or completed
+    /// via guided-flight fallback when manual-flight telemetry was unavailable).
+    Arrived(SafetySnapshot),
+    /// Yielded early because the target ship is actively closing toward us (only returned when
+    /// `yield_if_partner_closing` is true).
+    PartnerClosing(SafetySnapshot),
+}
+
+/// Look projection lead time (s) for manual rendezvous orders, matching `combat::helm`.
+const RENDEZVOUS_LAG_S: f64 = 0.2;
+/// Safety snapshot cadence during 4 Hz rendezvous control (keeps total wire traffic well below
+/// 20 req/s while `check_signals` runs locally on every 250 ms tick).
+const RENDEZVOUS_SAFETY_EVERY: Duration = Duration::from_secs(2);
+/// Capacitor reserve (MJ) kept untouched by rendezvous Leaps.
+const RENDEZVOUS_CAP_RESERVE_MJ: f64 = 20.0;
+/// Leap capacitor drain estimate (MW) between `get_vitals` snapshots.
+const RENDEZVOUS_LEAP_MW: f64 = 2.0;
+/// Minimum radial closing speed (m/s) of the partner toward us that counts as the partner closing.
+const PARTNER_CLOSING_MPS: f64 = 15.0;
+/// Maximum plausible target ship speed (m/s) before treating a jump as a cast/teleport.
+const MAX_TRACKED_SPEED_MPS: f64 = 25_000.0;
+
+#[derive(Default)]
+struct TargetTrack {
+    samples: Vec<(Instant, Vec3)>,
+}
+
+impl TargetTrack {
+    fn record(&mut self, at: Instant, pos: Vec3) -> Vec3 {
+        if let Some(&(prev_t, prev_p)) = self.samples.last() {
+            let dt = at.saturating_duration_since(prev_t).as_secs_f64();
+            if dt <= 0.0 {
+                return self.velocity();
+            }
+            if dt > 3.0 || norm(sub(pos, prev_p)) / dt > MAX_TRACKED_SPEED_MPS {
+                self.samples.clear();
+            }
+        }
+        self.samples.push((at, pos));
+        if self.samples.len() > 4 {
+            self.samples.remove(0);
+        }
+        self.velocity()
+    }
+
+    fn velocity(&self) -> Vec3 {
+        let Some(&(t1, p1)) = self.samples.last() else { return [0.0; 3] };
+        let prev = self
+            .samples
+            .iter()
+            .rev()
+            .skip(1)
+            .find(|(t, _)| t1.saturating_duration_since(*t).as_secs_f64() >= 0.20)
+            .or_else(|| {
+                self.samples
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .find(|(t, _)| t1.saturating_duration_since(*t).as_secs_f64() >= 0.05)
+            });
+        match prev {
+            Some(&(t0, p0)) => {
+                let dt = t1.saturating_duration_since(t0).as_secs_f64();
+                if dt > 1e-6 { scale(sub(p1, p0), 1.0 / dt) } else { [0.0; 3] }
+            }
+            None => [0.0; 3],
+        }
+    }
+}
+
+#[derive(Default)]
+struct ManualFlightState {
+    manual: bool,
+    held: Held,
+    throttle: f64,
+    leap_since: Option<Instant>,
+}
+
+fn manual_keys_json(keys: Keys) -> Value {
+    json!({
+        "pitch": keys.pitch,
+        "yaw": keys.yaw,
+        "roll": 0,
+        "horizontal_strafe": 0,
+        "vertical_strafe": 0,
+        "brake": 0,
+    })
+}
+
+async fn release_manual_flight(
+    client: &mut impl GhostClient,
+    leap_id: Option<&Value>,
+    state: &mut ManualFlightState,
+    stop_ship: bool,
+) {
+    if state.held.keys != Keys::default() {
+        let _ = client.call("set_flight_input", manual_keys_json(Keys::default())).await;
+        state.held.keys = Keys::default();
+    }
+    if state.held.leap {
+        if let Some(id) = leap_id {
+            let _ = client.call("deactivate_module", json!({"module_id": id})).await;
+        }
+        state.held.leap = false;
+        state.leap_since = None;
+    }
+    if state.throttle > 0.0 {
+        let _ = client.call("set_throttle", json!({"fraction": 0.0})).await;
+        state.throttle = 0.0;
+    }
+    if state.manual {
+        let _ = client.call("set_flight_mode", json!({"assisted": true})).await;
+        state.manual = false;
+    }
+    if stop_ship {
+        let _ = client.call("stop", json!({})).await;
+    }
+}
+
+async fn fly_object_guided_fallback(
     client: &mut impl GhostClient,
     ball_id: &str,
     gap_m: f64,
@@ -261,6 +388,359 @@ pub(crate) async fn fly_object_guarded(
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     Box::pin(travel_near(client, ball_id, gap_m, &mut ctx)).await?;
     steer_to_object(client, ball_id, gap_m, baseline_hull_damage, options).await
+}
+
+/// Closes to `gap_m` from a stationary or moving ship (`ball_id`) using the 4 Hz closed-loop
+/// `ghost_world::rendezvous::Rendezvous` manual-flight controller (`set_flight_input`,
+/// `set_throttle`, and braking-enveloped short Leap bursts).
+///
+/// Falls back cleanly to `travel_near` + `steer_to_object` when ship mass stats or 3D direction /
+/// nose telemetry are unavailable (for example in minimal mock fixtures). Always releases manual
+/// flight inputs, deactivates Leap, and restores Assisted Flight on any exit path.
+pub(crate) async fn rendezvous_with_ship(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    ready_m: f64,
+    yield_if_partner_closing: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<RendezvousOutcome> {
+    wait_for_flight_unsuppressed(client, options).await;
+
+    let leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
+    let setup = [
+        ("get_ship_state", json!({})),
+        ("get_ship_stats", json!({})),
+        ("get_flight_input", json!({})),
+        ("get_direction", json!({"ball_id": ball_id})),
+    ];
+    let mut replies = client.call_batch(&setup).await.context("reading rendezvous setup")?.into_iter();
+    let ship_state = replies.next().and_then(Result::ok).unwrap_or_default();
+    let stats = replies.next().and_then(Result::ok).unwrap_or_default();
+    let input = replies.next().and_then(Result::ok).unwrap_or_default();
+    let way = match replies.next() {
+        Some(Ok(v)) => v,
+        Some(Err(err)) => return Err(err).with_context(|| format!("target ship {ball_id} unavailable for rendezvous")),
+        None => Value::Null,
+    };
+
+    let ship_ball_id = object_ball_id(&ship_state);
+    let leap_mps = if leap_id.is_some() {
+        let measured = client
+            .kept()
+            .and_then(|kept| kept.leap.clone())
+            .filter(|(id, _)| Some(id.as_str()) == ship_ball_id.as_deref());
+        match measured {
+            Some((_, mps)) => mps,
+            None => parse_fitted_modules(&client.call("list_modules", json!({})).await.unwrap_or_default())
+                .estimated_leap_speed_mps,
+        }
+    } else {
+        0.0
+    };
+
+    let has_telemetry = parse_vec3(&ship_state["position"]).is_some()
+        && parse_vec3(&input["forward"]).is_some()
+        && way["centre_distance"].as_f64().is_some()
+        && (parse_vec3(&way["direction"]).is_some()
+            || way["distance"].as_f64().is_some_and(|d| d <= ready_m));
+    let Some(mut flyer) = helm::flyer(&stats, leap_mps).filter(|_| has_telemetry) else {
+        let snap = fly_object_guided_fallback(client, ball_id, gap_m, baseline_hull_damage, options).await?;
+        return Ok(RendezvousOutcome::Arrived(snap));
+    };
+    if leap_id.is_none() {
+        flyer.leap_mps = flyer.engine_mps;
+    }
+    if let Some(live_max) = ship_state["max_speed"].as_f64() {
+        if live_max == 0.0 {
+            return Err(NoWay("ship cannot move (max_speed is 0)".into()).into());
+        }
+        if live_max <= 500.0 && live_max > 1.0 {
+            flyer.engine_mps = live_max;
+            if leap_id.is_none() {
+                flyer.leap_mps = live_max;
+            }
+        }
+    }
+
+    let ready = ready_m.max(gap_m + 5.0);
+    let ctrl = Rendezvous {
+        ship: flyer,
+        gap_m,
+        ready_m: ready,
+        settle_mps: (gap_m * 0.15).clamp(5.0, 15.0),
+        leap_mw: RENDEZVOUS_LEAP_MW,
+        keeps_mj: RENDEZVOUS_CAP_RESERVE_MJ,
+        step_s: HELM_LOOK.as_secs_f64(),
+    };
+
+    let mut flight_state = ManualFlightState::default();
+    let result = rendezvous_loop(
+        client,
+        ball_id,
+        &ctrl,
+        leap_id.as_ref(),
+        yield_if_partner_closing,
+        baseline_hull_damage,
+        options,
+        &mut flight_state,
+    )
+    .await;
+
+    let stop_ship = match &result {
+        Ok(RendezvousOutcome::Arrived(_)) => flight_state.held.leap,
+        Ok(RendezvousOutcome::PartnerClosing(_)) | Err(_) => true,
+    };
+    release_manual_flight(client, leap_id.as_ref(), &mut flight_state, stop_ship).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rendezvous_loop(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    ctrl: &Rendezvous,
+    leap_id: Option<&Value>,
+    yield_if_partner_closing: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    state: &mut ManualFlightState,
+) -> Result<RendezvousOutcome> {
+    let max_s = (options.max_flight_polls as f64 * options.poll_interval.as_secs_f64().max(1.0))
+        .clamp(120.0, 600.0);
+    let deadline = Instant::now() + Duration::from_secs_f64(max_s);
+    let mut track = TargetTrack::default();
+    let mut model: Option<(Instant, Moving)> = None;
+    let mut last_safety: Option<(Instant, SafetySnapshot)> = None;
+    let mut charge_mj = 250.0;
+    let mut charge_at = Instant::now();
+    let mut partner_closing_ticks: u32 = 0;
+
+    loop {
+        check_signals(client, options, &options.limits, "rendezvous", true).await?;
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(NoWay(format!("rendezvous with {ball_id} did not finish within {max_s:.0}s")).into());
+        }
+
+        let need_safety = last_safety
+            .as_ref()
+            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= RENDEZVOUS_SAFETY_EVERY);
+
+        let (ship_state, way, input) = if need_safety {
+            let extra = [
+                ("get_direction", json!({"ball_id": ball_id})),
+                ("get_flight_input", json!({})),
+            ];
+            let (snap, [ship, _ships], mut replies) =
+                read_safety_snapshot_with(client, &options.limits, &extra).await?;
+            verify_snapshot(
+                client,
+                &snap,
+                baseline_hull_damage,
+                &options.limits,
+                options,
+                "aborted rendezvous for safety",
+            )
+            .await?;
+            look_after(client, &snap, options).await;
+            charge_mj = snap.capacitor;
+            charge_at = Instant::now();
+            last_safety = Some((charge_at, snap));
+            let way = match replies.remove(0) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(NoWay(format!("target ship {ball_id} left view during rendezvous: {err}")).into());
+                }
+            };
+            let input = replies.remove(0).unwrap_or_default();
+            (ship, way, input)
+        } else {
+            let calls = [
+                ("get_ship_state", json!({})),
+                ("get_direction", json!({"ball_id": ball_id})),
+                ("get_flight_input", json!({})),
+            ];
+            let mut replies = client.call_batch(&calls).await.context("rendezvous look")?.into_iter();
+            let ship = replies.next().context("missing get_ship_state")??;
+            let way = match replies.next().context("missing get_direction")? {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(NoWay(format!("target ship {ball_id} left view during rendezvous: {err}")).into());
+                }
+            };
+            let input = replies.next().and_then(Result::ok).unwrap_or_default();
+            (ship, way, input)
+        };
+
+        let asked = Instant::now();
+        let ship_pos = parse_vec3(&ship_state["position"])
+            .ok_or_else(|| NoWay("ship position missing during rendezvous".into()))?;
+        let ship_vel = parse_vec3(&ship_state["velocity"]).unwrap_or([0.0; 3]);
+        let ship_nose = parse_vec3(&input["forward"]).unwrap_or([1.0, 0.0, 0.0]);
+        let assisted = input["assisted_flight"] == true;
+        let centre_m = way["centre_distance"].as_f64().unwrap_or(0.0);
+        let surface_gap_m = way["distance"].as_f64().unwrap_or(centre_m).max(0.0);
+        let radius_sum_m = (centre_m - surface_gap_m).max(0.0);
+        let to_target = parse_vec3(&way["direction"])
+            .map(|dir| scale(dir, centre_m))
+            .unwrap_or([0.0; 3]);
+        let target_pos = add(ship_pos, to_target);
+        let target_vel = track.record(asked, target_pos);
+
+        if state.held.leap
+            && state.leap_since.is_some_and(|t| asked.saturating_duration_since(t) > Duration::from_millis(600))
+            && !shows_leap(&ship_state)
+        {
+            state.held.leap = false;
+            state.leap_since = None;
+        }
+
+        let rel_speed = norm(sub(ship_vel, target_vel));
+        if !state.held.leap && surface_gap_m <= ctrl.ready_m && rel_speed <= ctrl.settle_mps {
+            let snap = match last_safety {
+                Some((_, snap)) => snap,
+                None => read_safety_snapshot(client, &options.limits).await?,
+            };
+            return Ok(RendezvousOutcome::Arrived(snap));
+        }
+
+        if yield_if_partner_closing && surface_gap_m > ctrl.ready_m && track.samples.len() >= 2 {
+            let line = normalize(to_target).unwrap_or(ship_nose);
+            let partner_closing_mps = -dot(target_vel, line);
+            if partner_closing_mps >= PARTNER_CLOSING_MPS {
+                partner_closing_ticks += 1;
+                if partner_closing_ticks >= 2 {
+                    let snap = match last_safety {
+                        Some((_, snap)) => snap,
+                        None => read_safety_snapshot(client, &options.limits).await?,
+                    };
+                    return Ok(RendezvousOutcome::PartnerClosing(snap));
+                }
+            } else {
+                partner_closing_ticks = 0;
+            }
+        }
+
+        let turns = match model {
+            Some((prev_t, prev_m)) => {
+                let dt = asked.saturating_duration_since(prev_t).as_secs_f64().clamp(0.0, 1.0);
+                ctrl.ship.flies_at(&prev_m, &state.held, state.throttle, dt).turns
+            }
+            None => [0.0; 2],
+        };
+        let now_moving = Moving { at: ship_pos, velocity: ship_vel, nose: ship_nose, turns };
+        model = Some((asked, now_moving));
+
+        let charge_dt = asked.saturating_duration_since(charge_at).as_secs_f64();
+        let est_charge = if state.held.leap {
+            (charge_mj - RENDEZVOUS_LEAP_MW * charge_dt).max(0.0)
+        } else {
+            charge_mj
+        };
+
+        let then = ctrl.ship.flies_at(&now_moving, &state.held, state.throttle, RENDEZVOUS_LAG_S);
+        let target_then = add(target_pos, scale(target_vel, RENDEZVOUS_LAG_S));
+        let to_target_then = sub(target_then, then.at);
+        let surface_gap_then = (norm(to_target_then) - radius_sum_m).max(0.0);
+
+        let order = ctrl.order(&RendezvousLook {
+            to_target: to_target_then,
+            surface_gap_m: surface_gap_then,
+            velocity: then.velocity,
+            target_velocity: target_vel,
+            nose: then.nose,
+            charge_mj: est_charge,
+            leaping: state.held.leap,
+        });
+
+        if order.arrived && surface_gap_m <= ctrl.ready_m + 5.0 {
+            let snap = match last_safety {
+                Some((_, snap)) => snap,
+                None => read_safety_snapshot(client, &options.limits).await?,
+            };
+            return Ok(RendezvousOutcome::Arrived(snap));
+        }
+
+        if !state.manual && assisted {
+            let _ = client.call("set_flight_mode", json!({"assisted": false})).await;
+            state.manual = true;
+        }
+
+        let want_leap = order.leap && leap_id.is_some();
+        if want_leap != state.held.leap {
+            if want_leap {
+                if let Some(id) = leap_id {
+                    let engaged = client.call("activate_module", json!({"module_id": id})).await;
+                    state.held.leap = engaged.is_ok_and(|r| r["active"] != false);
+                    state.leap_since = state.held.leap.then(Instant::now);
+                }
+            } else {
+                if let Some(id) = leap_id {
+                    let _ = client.call("deactivate_module", json!({"module_id": id})).await;
+                }
+                state.held.leap = false;
+                state.leap_since = None;
+            }
+        }
+
+        if (order.throttle - state.throttle).abs() >= 0.049 {
+            let _ = client.call("set_throttle", json!({"fraction": order.throttle})).await;
+            state.throttle = order.throttle;
+        }
+
+        let want_keys = order
+            .heading
+            .map(|h| ctrl.ship.keys(&then, h, order.turns, state.held.leap, HELM_LOOK.as_secs_f64()))
+            .unwrap_or_default();
+        let keys_changed = (want_keys.pitch - state.held.keys.pitch).abs() >= 0.04
+            || (want_keys.yaw - state.held.keys.yaw).abs() >= 0.04
+            || (want_keys == Keys::default() && state.held.keys != Keys::default());
+        if keys_changed {
+            let _ = client.call("set_flight_input", manual_keys_json(want_keys)).await;
+            state.held.keys = want_keys;
+        }
+
+        let elapsed = asked.elapsed();
+        let sleep_for = HELM_LOOK.saturating_sub(elapsed);
+        if !sleep_for.is_zero()
+            && let Ok(Some(ev)) = client.wait_event(&["collision"], sleep_for).await
+            && ev["event"] == "collision"
+        {
+            return Err(NoWay("collision event during rendezvous".into()).into());
+        }
+    }
+}
+
+/// Flies to `gap_m` from an object, most of a long way by Leap, and returns once the ship is there.
+/// When the target is a ship in `list_ships`, closes with the real-time closed-loop rendezvous
+/// controller so stationary and moving ships are intercepted without stale-position overshoot.
+pub(crate) async fn fly_object_guarded(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<SafetySnapshot> {
+    if listed_distance_m(client, ball_id).await.is_some() {
+        let ready_m = (gap_m + 15.0).max(gap_m * 1.15);
+        return match rendezvous_with_ship(
+            client,
+            ball_id,
+            gap_m,
+            ready_m,
+            false,
+            baseline_hull_damage,
+            options,
+        )
+        .await?
+        {
+            RendezvousOutcome::Arrived(snap) | RendezvousOutcome::PartnerClosing(snap) => Ok(snap),
+        };
+    }
+    fly_object_guided_fallback(client, ball_id, gap_m, baseline_hull_damage, options).await
 }
 
 /// How far inside the reach of a drill a travel before it ends on the engines, so that a feral that moves off at 40 m/s, as
@@ -363,6 +843,12 @@ pub(crate) enum Destination<'a> {
 
 /// A guided flight this close to its end is over. The last metres take the game several seconds more.
 const ARRIVED_M: f64 = 5.0;
+/// Minimum `guided.detours` count before zero-throttle zero-speed polls count as a detour stall.
+const DETOUR_STALL_MIN_DETOURS: u64 = 3;
+/// Consecutive stalled polls at `throttle == 0` and `speed < 1 m/s` before breaking out of a stuck detour.
+const DETOUR_STALL_POLLS: u32 = 3;
+/// Slack beyond `gap_m` (m) within which a detour-stalled flight is accepted as close enough.
+const DETOUR_STALL_CLOSE_SLACK_M: f64 = 25.0;
 
 pub(crate) async fn monitor_guided_flight(
     client: &mut impl GhostClient,
@@ -375,6 +861,7 @@ pub(crate) async fn monitor_guided_flight(
     let mut patience = Patience::new(options.max_flight_polls, poll);
     let tau_s = coast_tau_s(client).await;
     let mut wait = SOON.min(poll);
+    let mut detour_stalls: u32 = 0;
     loop {
         check_signals(client, options, &options.limits, "guided flight", true).await?;
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
@@ -396,6 +883,34 @@ pub(crate) async fn monitor_guided_flight(
                 .ok()
                 .and_then(|direction| direction["distance"].as_f64()),
         };
+        let detours = flight["guided"]["detours"].as_u64().unwrap_or(0);
+        let throttle = flight["throttle"].as_f64().unwrap_or(1.0);
+        if detours >= DETOUR_STALL_MIN_DETOURS && snap.speed < 1.0 && throttle <= 0.01 {
+            detour_stalls += 1;
+            if detour_stalls >= DETOUR_STALL_POLLS {
+                let _ = client.call("stop", json!({})).await;
+                options.log_decision(
+                    "guided_flight_detour_stall",
+                    json!({
+                        "detours": detours,
+                        "distance_m": distance_m.map(f64::round),
+                        "gap_m": gap_m,
+                        "speed_mps": snap.speed,
+                    }),
+                );
+                if distance_m.is_some_and(|d| d <= gap_m + DETOUR_STALL_CLOSE_SLACK_M) {
+                    return Ok(snap);
+                }
+                return Err(NoWay(format!(
+                    "guided flight stalled in {detours} detours at throttle 0 and speed {:.2} m/s{}",
+                    snap.speed,
+                    distance_m.map_or(String::new(), |d| format!(" ({d:.0} m from target, gap {gap_m:.0} m)"))
+                ))
+                .into());
+            }
+        } else {
+            detour_stalls = 0;
+        }
         wait = match distance_m {
             Some(distance_m) if distance_m <= gap_m + ARRIVED_M => return Ok(snap),
             Some(distance_m) => {
@@ -543,5 +1058,42 @@ mod tests {
         assert!(!break_cloak(&mut stuck, &mut ctx, "immobile").await.unwrap());
         assert!(signals.is_cloaked(), "cloak flag must stay set when the ship never moved");
         assert!(stuck.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test]
+    async fn monitor_guided_flight_exits_cleanly_when_detours_stall_at_zero_throttle() {
+        // Case 1: stalled in detours at 51 m for gap 35 m (within +25 m slack) -> stops and succeeds.
+        let mut close = MockClient::new();
+        seed_safe_space(&mut close);
+        close.set_default(
+            "get_flight_input",
+            json!({"throttle": 0.0, "guided": {"flight": "fly_to", "detours": 11}}),
+        );
+        close.set_default("get_direction", json!({"distance": 51.0}));
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            max_flight_polls: 20,
+            ..RunOptions::default()
+        };
+        let snap = monitor_guided_flight(&mut close, Destination::Object("partner-1"), 35.0, 0.0, &opts)
+            .await
+            .unwrap();
+        assert!(snap.speed < 1.0);
+        assert!(close.history().iter().any(|c| c.command == "stop"));
+
+        // Case 2: stalled in detours at 400 m for gap 35 m (far from target) -> stops and returns NoWay.
+        let mut far = MockClient::new();
+        seed_safe_space(&mut far);
+        far.set_default(
+            "get_flight_input",
+            json!({"throttle": 0.0, "guided": {"flight": "fly_to", "detours": 17}}),
+        );
+        far.set_default("get_direction", json!({"distance": 400.0}));
+        let err = monitor_guided_flight(&mut far, Destination::Object("partner-1"), 35.0, 0.0, &opts)
+            .await
+            .unwrap_err();
+        assert!(err.is::<NoWay>(), "{err:#}");
+        assert!(err.to_string().contains("stalled in 17 detours"), "{err:#}");
+        assert!(far.history().iter().any(|c| c.command == "stop"));
     }
 }

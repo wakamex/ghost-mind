@@ -10,7 +10,7 @@ use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, up_to};
 use crate::fuel::{MIN_LOADABLE_FUEL_STACK_KG, tank_fuel_kg};
 use crate::mission::format_amounts;
-use crate::resolve::{ball_id_json_value, resolve_target};
+use crate::resolve::{ball_id_json_value, object_ball_id, resolve_target};
 use crate::runner::RunOptions;
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
@@ -1144,13 +1144,50 @@ pub async fn execute_dock(
 /// Maximum boarding distance (m) before approaching an empty Assembly (`CantBoardTooFar` is 6,550 m).
 const BOARD_SHIP_APPROACH_LIMIT_M: f64 = 6_000.0;
 
+/// Returns `(ball_id, ship_name)` if the pilot is already aboard the target Assembly/ship.
+async fn already_aboard_target(
+    client: &mut impl GhostClient,
+    target: &Target,
+) -> Option<(String, String)> {
+    let state = client.call("get_ship_state", json!({})).await.ok()?;
+    let cur_ball = object_ball_id(&state).unwrap_or_default();
+    let cur_name = state["ship_name"]
+        .as_str()
+        .or_else(|| state["name"].as_str())
+        .unwrap_or("")
+        .trim();
+    let cur_item_id = state["ship_item_id"]
+        .as_u64()
+        .or_else(|| state["ship_item_id"].as_str().and_then(|s| s.parse::<u64>().ok()));
+    let matches = match target {
+        Target::ByAssembly(a) => match (a.ship_item_id, cur_item_id) {
+            (Some(want), Some(cur)) => cur == want,
+            (_, _) => !cur_name.is_empty() && cur_name.eq_ignore_ascii_case(a.assembly.trim()),
+        },
+        Target::ByShipItemId(s) => cur_item_id == Some(s.ship_item_id),
+        Target::ByBallId(id) => !cur_ball.is_empty() && cur_ball == id.trim(),
+        Target::ByType(_) | Target::ByCategory(_) => false,
+    };
+    matches.then(|| (cur_ball, cur_name.to_owned()))
+}
+
 /// Executes `Step::BoardShip`: resolves the target Assembly by name / `ship_item_id` / type,
 /// approaches within boarding range if needed, checks in-flight safety, and calls `board_ship`.
+/// Succeeds immediately as a no-op when the pilot is already aboard the requested ship.
 pub async fn execute_board_ship(
     client: &mut impl GhostClient,
     target: &Target,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    if let Some((ball_id, name)) = already_aboard_target(client, target).await {
+        return Ok(json!({
+            "target_ball_id": ball_id,
+            "target_name": name,
+            "already_aboard": true,
+            "skipped": true,
+        }));
+    }
+
     let resolved = resolve_target(client, target).await?;
     let bid_val = ball_id_json_value(&resolved.ball_id);
     if resolved.distance_m > BOARD_SHIP_APPROACH_LIMIT_M {
@@ -1462,6 +1499,46 @@ mod tests {
             let ordered = client.history().iter().any(|call| call.command == "board_ship");
             assert_eq!((aboard.is_ok(), ordered), (!attacked, !attacked), "{aboard:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn board_ship_succeeds_as_noop_when_already_aboard_target_assembly() {
+        let mut client = MockClient::new();
+        seed_clean(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({
+                "ball_id": "42",
+                "ship_name": "Hauler 5",
+                "ship_item_id": 5005,
+                "position": [0.0, 0.0, 0.0],
+                "speed": 0.0,
+            }),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+
+        let opts = fast_opts();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let by_name = Target::ByAssembly(crate::step::AssemblyTarget {
+            assembly: "Hauler 5".into(),
+            ship_item_id: None,
+            max_distance: None,
+        });
+        let out = execute_board_ship(&mut client, &by_name, &mut ctx).await.unwrap();
+        assert_eq!(out["already_aboard"], true);
+        assert_eq!(out["skipped"], true);
+        assert_eq!(out["target_name"], "Hauler 5");
+        assert!(!client.history().iter().any(|c| c.command == "board_ship"));
+
+        // Mismatched ship_item_id with the same name must not falsely match.
+        let wrong_id = Target::ByAssembly(crate::step::AssemblyTarget {
+            assembly: "Hauler 5".into(),
+            ship_item_id: Some(9999),
+            max_distance: None,
+        });
+        assert!(execute_board_ship(&mut client, &wrong_id, &mut ctx).await.is_err());
     }
 
     #[tokio::test]
