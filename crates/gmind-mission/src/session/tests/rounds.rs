@@ -1866,3 +1866,57 @@ async fn is_mission_over_does_not_hang_when_docked_or_shielded_after_refine_coll
     assert_eq!(named(&log, "mission_done").len(), 1, "docked run must finish cleanly without hanging");
 }
 
+#[tokio::test(start_paused = true)]
+async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_at_rest() {
+    // 1. Mission lowers the shield then fails on a later step in open cold space (not shaded)
+    // with shield_at_rest = false: daemon must raise the Displacement Shield back up automatically
+    // once cooldown clears instead of leaving the hull unshielded.
+    let dir = temp_dir("shield_after_fail");
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "shield_at_rest = false\n").unwrap();
+    let (mut game, _) = game_at_rest();
+    // Cold open space (external_k = 120 K: above sunlit_k = 50 K so not shaded, below overheat).
+    game.sunny_k = 120.0;
+    game.shield = Some(Shield::up());
+    let mission = json!([
+        {"do": "shield", "up": false},
+        {"do": "travel", "point": [500_000_000.0, 0.0, 0.0]}
+    ])
+    .to_string();
+    put_on_stack(&dir, &mission);
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(named(&log, "goal_failed").len(), 1, "travel past TRAVEL_MAX_M must fail");
+    assert_eq!(
+        named(&log, "shield_after_failure").len(),
+        1,
+        "must log shield_after_failure when a mission fails after lowering the shield: {log:?}"
+    );
+    assert!(
+        game.is_shielded(),
+        "daemon must automatically raise the Displacement Shield back up after failure"
+    );
+
+    // 2. Non-threat failure on a Leap-capable ship with shield already down, no shield down step,
+    // and shield_at_rest = false (even with a harmless 0% exposure reading on snap.danger): must
+    // NOT trigger shield_after_failure or raise the shield.
+    let dir2 = temp_dir("shield_not_raised_on_non_threat");
+    let overlay2 = dir2.join("overlay.toml");
+    std::fs::write(&overlay2, "shield_at_rest = false\n").unwrap();
+    let (mut game2, _) = game_at_rest();
+    game2.shield = Some(Shield::down());
+    let mission2 = json!([{"do": "travel", "point": [500_000_000.0, 0.0, 0.0]}]).to_string();
+    put_on_stack(&dir2, &mission2);
+    let (_, log2) = Box::pin(watch_session(&mut game2, &dir2, 30, Some(overlay2))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir2);
+    assert_eq!(named(&log2, "goal_failed").len(), 1);
+    assert!(
+        named(&log2, "shield_after_failure").is_empty(),
+        "non-threat failure without shield down must not log shield_after_failure: {log2:?}"
+    );
+    assert!(
+        !game2.is_shielded(),
+        "non-threat failure with shield_at_rest = false must not raise the shield"
+    );
+}
+

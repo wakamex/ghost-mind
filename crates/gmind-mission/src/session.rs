@@ -194,6 +194,46 @@ pub(crate) fn should_emit_client_stuck(
         && last_alert.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
 }
 
+/// True when `goal`'s last completed `shield` step left the shield lowered (`up: false`).
+fn goal_lowered_shield(goal: &ActiveGoal) -> bool {
+    goal.steps()
+        .iter()
+        .take(goal.steps_done())
+        .filter_map(|step| match step {
+            GoalKind::DelegatedStep { step, .. } => match **step {
+                Step::Shield { up, .. } => Some(up),
+                _ => None,
+            },
+            _ => None,
+        })
+        .next_back()
+        == Some(false)
+}
+
+/// True when a goal failed due to a player/raider threat refusal or while a live threat is in view.
+fn is_threat_refusal(error: &str, snap: &SafetySnapshot) -> bool {
+    if snap.danger.as_ref().is_some_and(|d| d.must_leave())
+        || !snap.stronger.is_empty()
+        || !snap.aggressors.is_empty()
+        || snap.raiders_are_dangerous
+    {
+        return true;
+    }
+    let lower = error.to_ascii_lowercase();
+    [
+        "estimated chance of dying",
+        "chance of dying",
+        "player",
+        "raider",
+        "hostile",
+        "too close",
+        "danger",
+        "escape",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 fn is_session_loading_refusal(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     error.contains("WalletAddressMissing")
@@ -705,6 +745,9 @@ struct Session<'a, G: GhostClient> {
     step_waits: bool,
     /// Why the ship is to find shade.
     seek_shade: Option<String>,
+    /// Why the daemon is to raise a fitted Displacement Shield back up after a mission failed
+    /// (having lowered the shield or been refused for a threat), even without `shield_at_rest`.
+    raise_shield: Option<String>,
 
     atlas: Atlas,
     polls: StaggeredPollCache,
@@ -1396,6 +1439,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             under_way: Rc::default(),
             step_waits: false,
             seek_shade: None,
+            raise_shield: None,
             atlas: atlas.unwrap_or_default(),
             polls: StaggeredPollCache::new(),
             contacts: ContactTracker::default(),
@@ -3710,6 +3754,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "contact": contact,
                     "error": why,
                 });
+                let lowered_shield = goal_lowered_shield(&goal);
+                if lowered_shield
+                    && self
+                        .polls
+                        .cached_abilities()
+                        .is_none_or(|ab| shield::has_shield(ab) && !shield::is_up(ab))
+                {
+                    self.raise_shield = Some(format!("post-escape shield raise ({})", goal.id));
+                }
                 if let Some(outcome) = &mut self.outcome {
                     outcome.give_up(&goal, &why);
                 }
@@ -4796,12 +4849,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.client.log_change("held_still", stays, json!({"reason": stays}));
     }
 
-    /// When `shield_at_rest` is enabled in the overlay, raises a fitted Displacement Shield while
-    /// resting with nothing about to move, cast, or repair, and lowers it before any order that
-    /// needs the ship to move, cast, or repair so that order is never refused.
+    /// When `shield_at_rest` is enabled in the overlay (or a mission failed after lowering the
+    /// shield / hit a threat refusal and latched `self.raise_shield`), raises a fitted Displacement
+    /// Shield while resting with nothing about to move, cast, or repair. When `shield_at_rest` is
+    /// enabled, also lowers it before any order that needs the ship to move, cast, or repair so
+    /// that order is never refused.
     fn watch_shield(&mut self, tick: &mut Tick) {
         if self.daemon.is_none()
-            || !self.options.overlay.shield_at_rest
+            || (!self.options.overlay.shield_at_rest && self.raise_shield.is_none())
             || self.escape.active
             || tick.world.ws.docked
             || !tick.world.ws.ship_powered
@@ -4811,6 +4866,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let Some(abilities) = self.polls.cached_abilities() else { return };
         if !shield::has_shield(abilities) {
+            self.raise_shield = None;
             return;
         }
         let has_explicit_shield_step = tick.orders.iter().any(|order| {
@@ -4822,6 +4878,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let snap = &tick.world.snap;
         let shield_up = shield::is_up(abilities);
         if shield_up {
+            self.raise_shield = None;
+            if !self.options.overlay.shield_at_rest {
+                return;
+            }
             let mission_moves = tick.orders.iter().any(order_needs_shield_down);
             let wants_hull_repair = wants_repair(snap) && fitted_idle_repair_unit(abilities).is_some();
             if mission_moves || tick.held_own_move || wants_hull_repair {
@@ -4847,25 +4907,41 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             return;
         }
+        let wants_move = want_ship(&self.state.goals, snap.solar_system_id).next().is_some();
+        if wants_move || self.ship.flown_by_hand {
+            self.raise_shield = None;
+            return;
+        }
+        let urgent_post_fail = self.raise_shield.is_some();
+        let shade_blocks = if urgent_post_fail {
+            // After a failed mission, still raise the shield in cold/safe space (for example at a
+            // gate beside a threat); only defer if external heat is already at or above overheat.
+            snap.external_k >= snap.overheat_at_k
+        } else {
+            !snap.is_shaded(self.options.limits.sunlit_k)
+        };
+        let repair_blocks = !urgent_post_fail && is_damaged(snap) && has_repair_unit(abilities);
         if !shield::can_raise(abilities)
             || snap.cannot_move()
             || self.state.breaks_off_from.is_some()
             || self.ship.leap.is_some()
-            || self.ship.flown_by_hand
             || self.is_order_out()
             || snap.speed >= CRAFT_PARKED_SPEED_MPS
-            || !snap.is_shaded(self.options.limits.sunlit_k)
+            || shade_blocks
             || tick.held_own_move
             || tick.orders.iter().any(order_needs_shield_down)
-            || want_ship(&self.state.goals, snap.solar_system_id).next().is_some()
             || self.drop_ready_now()
             || self.signals.is_cloaked()
             || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight)
             || running_repair_unit(abilities).is_some()
-            || (is_damaged(snap) && has_repair_unit(abilities))
+            || repair_blocks
         {
             return;
         }
+        let reason = self
+            .raise_shield
+            .clone()
+            .unwrap_or_else(|| "raise Displacement Shield at rest".to_owned());
         let cmd = ShipCommand::ExecuteStep {
             step: Box::new(Step::Shield { up: true, beside_parked: None }),
             known_wrecks: Vec::new(),
@@ -4878,7 +4954,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             SHIELDING,
             ResourceSlot::ShipSystem,
             cmd,
-            "raise Displacement Shield at rest".to_owned(),
+            reason,
         ));
     }
 
@@ -5774,9 +5850,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         self.status.last_event = Some(format!("{what}: {goal_id}: {error}"));
         self.failures.remove(goal_id);
+        let mut dropped_lowered_shield = false;
         if !comes_back && let Some(at) = self.state.goals.iter().position(|goal| goal.id == goal_id) {
             self.operations.fail(goal_id, error);
             let dropped = self.state.goals.remove(at);
+            dropped_lowered_shield = goal_lowered_shield(&dropped);
             if let Some(outcome) = &mut self.outcome {
                 outcome.give_up(&dropped, error);
             }
@@ -5830,8 +5908,39 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.emit_fuel_unsolved(&headroom, target_kg, Some(kind), None, dedup_key, reason);
             }
         }
+        let threat_fail = is_threat_refusal(error, &world.snap);
+        let shield_is_down_or_unknown = self
+            .polls
+            .cached_abilities()
+            .is_none_or(|ab| shield::has_shield(ab) && !shield::is_up(ab));
+        let needs_shield_raise = (dropped_lowered_shield && shield_is_down_or_unknown)
+            || (threat_fail
+                && self
+                    .polls
+                    .cached_abilities()
+                    .is_some_and(|ab| shield::has_shield(ab) && !shield::is_up(ab)));
+        if !comes_back && needs_shield_raise {
+            let why = format!("post-failure shield raise ({goal_id})");
+            self.raise_shield = Some(why);
+            self.options.log_decision(
+                "shield_after_failure",
+                json!({
+                    "goal_id": goal_id,
+                    "lowered_shield": dropped_lowered_shield,
+                    "threat_refusal": threat_fail,
+                    "error": error,
+                }),
+            );
+            self.options.say(&format!(
+                "{goal_id}: raising Displacement Shield after mission failure"
+            ));
+        }
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
-            self.seek_shade = Some(format!("post-failure shade seek ({goal_id})"));
+            let prefer_shield_over_shade =
+                self.raise_shield.is_some() && threat_fail && world.snap.external_k < world.snap.overheat_at_k;
+            if !prefer_shield_over_shade {
+                self.seek_shade = Some(format!("post-failure shade seek ({goal_id})"));
+            }
             if self.state.goals.is_empty()
                 && world.snap.in_space
                 && !world.ws.docked
