@@ -568,6 +568,32 @@ pub enum Step {
         #[schemars(extend("minimum" = 10))]
         wait_s: Option<u64>,
     },
+    /// Wait for a peer ship event over gmind comms (and/or local `list_ships`): mission done or
+    /// failed, peer at rest, peer within a distance, or peer in a solar system, with a timeout.
+    WaitPeer {
+        /// Comms roster alias or ship/pilot name of the peer ship.
+        peer: String,
+        /// Optional peer mission `goal_id` to wait for (`"*"` matches any mission finishing/failing).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mission: Option<String>,
+        /// When `true` and the awaited peer mission reports `goal_failed`, fail this step too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fail_on_peer_error: Option<bool>,
+        /// Wait until the peer is within this distance (m) in the same solar system.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0))]
+        within_m: Option<f64>,
+        /// Wait until the peer is at rest (`speed <= 1 m/s`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_rest: Option<bool>,
+        /// Wait until the peer is in this solar system (name or numeric `solar_system_id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
+        /// Maximum seconds to wait before failing (default 600 s).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("minimum" = 1))]
+        timeout_s: Option<u64>,
+    },
     StaticCast { target: Target },
     Jump {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1155,6 +1181,7 @@ impl Step {
             Step::DuoCast { .. } => {
                 StepSpec { goes_far: true, ..base("duo_cast", OBS_NAV_SHIP, CastSlot) }
             }
+            Step::WaitPeer { .. } => base("wait_peer", OBS, HullMotion),
             Step::StaticCast { .. } => {
                 StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("static_cast", OBS_NAV_SHIP, CastSlot) }
             }
@@ -1879,6 +1906,12 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Close up into carry range with a partner, verify shield is down and carry weight is in plot, carry to the destination, and cast after if left behind",
     },
     StepDoc {
+        kind: "wait_peer",
+        executable: true,
+        fields: "peer, mission?, fail_on_peer_error?, within_m?, at_rest?, system?, timeout_s?",
+        summary: "Wait for a peer ship event over gmind comms (mission done or failed, at rest, within distance, or in solar system) with a timeout",
+    },
+    StepDoc {
         kind: "static_cast",
         executable: true,
         fields: "target",
@@ -2225,7 +2258,7 @@ mod tests {
         for (needed, steps) in [
             (&[][..], json!([
                 {"do": "travel", "point": [1, 2, 3]}, {"do": "route", "point": [1, 2, 3]}, {"do": "shade"},
-                {"do": "wait", "seconds": 5}, {"do": "recharge", "to": 0.9}, {"do": "use", "type": "Salve"},
+                {"do": "wait", "seconds": 5}, {"do": "wait_peer", "peer": "Wing", "at_rest": true}, {"do": "recharge", "to": 0.9}, {"do": "use", "type": "Salve"},
                 {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "can_take", "ball_id": "9001"}, {"do": "dock", "target": hull}, {"do": "undock"},
                 {"do": "install", "type": "Thruster"}, {"do": "install_exterior", "type": "Shell"},
                 {"do": "uninstall", "type": "Thruster"}, {"do": "set_module_online", "module": "Thruster"},
@@ -2345,61 +2378,62 @@ mod tests {
     fn step_spec_is_exhaustive_and_consistent_with_schema_and_step_docs() {
         let hull = json!({"assembly": "Hull"});
         let spar = json!({"with": "mate", "pilot": "Mate", "min_hull": 1_000, "max_slug_damage": 600});
-        let samples = json!([
-            {"do": "travel", "point": [1.0, 2.0, 3.0]},
-            {"do": "route", "point": [1.0, 2.0, 3.0]},
-            {"do": "shade"},
-            {"do": "wait", "seconds": 1},
-            {"do": "use", "type": "Thermal Salve"},
-            {"do": "refuel"},
-            {"do": "dock", "target": hull},
-            {"do": "undock"},
-            {"do": "board_ship", "target": hull},
-            {"do": "set_assembly_power", "target": hull},
-            {"do": "set_assembly_module_online", "target": hull, "module": "Thruster"},
-            {"do": "install", "type": "Thruster"},
-            {"do": "install_exterior", "type": "Cast Torch"},
-            {"do": "uninstall", "type": "Thruster"},
-            {"do": "set_module_online", "module": "Thruster", "online": true},
-            {"do": "load_charge", "module": "Cutting Laser", "charge": "M-Lens"},
-            {"do": "rename_ship", "name": "Scout"},
-            {"do": "move_module", "module": "Fuel Bay", "section_id": 1001},
-            {"do": "deliver_section", "module": "Assembler"},
-            {"do": "detach_section", "section_id": 1001, "connector_id": 2, "expected_sections_leaving": 1},
-            {"do": "link_modules", "source": "Handling Room", "target": "Cutting Laser"},
-            {"do": "unlink_modules", "source": "Handling Room", "target": "Cutting Laser"},
-            {"do": "move_cargo", "type": "Thruster", "container_id": 5001},
-            {"do": "merge_section"},
-            {"do": "shield", "up": true},
-            {"do": "craft", "recipe_id": 1},
-            {"do": "finish_orders"},
-            {"do": "cast", "point": [1.0, 2.0, 3.0]},
-            {"do": "laid_cast", "system": "SYS-B"},
-            {"do": "duo_cast", "role": "carry", "partner": "Wing", "point": [1.0, 2.0, 3.0]},
-            {"do": "static_cast", "target": {"type": "Static Caster"}},
-            {"do": "jump", "gate_to": "SYS-B"},
-            {"do": "scout_system"},
-            {"do": "scan_around"},
-            {"do": "look", "range_m": 500000},
-            {"do": "cast_quote", "system": 30000001, "lanterns": 3},
-            {"do": "backtrack"},
-            {"do": "creche_exit"},
-            {"do": "recharge", "to": 100.0},
-            {"do": "take_nearby", "type": "Ore"},
-            {"do": "loot_nearby"},
-            {"do": "can_put", "items": {"Water": 50}},
-            {"do": "can_take", "ball_id": "9001"},
-            {"do": "acquire", "item": "Control Frame"},
-            {"do": "harvest", "kind": "Silicate", "stock": 100, "yields": {"Silicate Ore": 1}},
-            {"do": "extract"},
-            {"do": "wreck_round"},
-            {"do": "kite_drill"},
-            {"do": "weave", "spar": spar},
-            {"do": "leap_bursts"},
-            {"do": "go_home"},
-            {"do": "call", "command": "get_ship_state"}
-        ]);
-        let parsed = parse_mission_values(samples.as_array().unwrap()).unwrap();
+        let samples: Vec<Value> = vec![
+            json!({"do": "travel", "point": [1.0, 2.0, 3.0]}),
+            json!({"do": "route", "point": [1.0, 2.0, 3.0]}),
+            json!({"do": "shade"}),
+            json!({"do": "wait", "seconds": 1}),
+            json!({"do": "wait_peer", "peer": "Wing", "at_rest": true}),
+            json!({"do": "use", "type": "Thermal Salve"}),
+            json!({"do": "refuel"}),
+            json!({"do": "dock", "target": hull}),
+            json!({"do": "undock"}),
+            json!({"do": "board_ship", "target": hull}),
+            json!({"do": "set_assembly_power", "target": hull}),
+            json!({"do": "set_assembly_module_online", "target": hull, "module": "Thruster"}),
+            json!({"do": "install", "type": "Thruster"}),
+            json!({"do": "install_exterior", "type": "Cast Torch"}),
+            json!({"do": "uninstall", "type": "Thruster"}),
+            json!({"do": "set_module_online", "module": "Thruster", "online": true}),
+            json!({"do": "load_charge", "module": "Cutting Laser", "charge": "M-Lens"}),
+            json!({"do": "rename_ship", "name": "Scout"}),
+            json!({"do": "move_module", "module": "Fuel Bay", "section_id": 1001}),
+            json!({"do": "deliver_section", "module": "Assembler"}),
+            json!({"do": "detach_section", "section_id": 1001, "connector_id": 2, "expected_sections_leaving": 1}),
+            json!({"do": "link_modules", "source": "Handling Room", "target": "Cutting Laser"}),
+            json!({"do": "unlink_modules", "source": "Handling Room", "target": "Cutting Laser"}),
+            json!({"do": "move_cargo", "type": "Thruster", "container_id": 5001}),
+            json!({"do": "merge_section"}),
+            json!({"do": "shield", "up": true}),
+            json!({"do": "craft", "recipe_id": 1}),
+            json!({"do": "finish_orders"}),
+            json!({"do": "cast", "point": [1.0, 2.0, 3.0]}),
+            json!({"do": "laid_cast", "system": "SYS-B"}),
+            json!({"do": "duo_cast", "role": "carry", "partner": "Wing", "point": [1.0, 2.0, 3.0]}),
+            json!({"do": "static_cast", "target": {"type": "Static Caster"}}),
+            json!({"do": "jump", "gate_to": "SYS-B"}),
+            json!({"do": "scout_system"}),
+            json!({"do": "scan_around"}),
+            json!({"do": "look", "range_m": 500000}),
+            json!({"do": "cast_quote", "system": 30000001, "lanterns": 3}),
+            json!({"do": "backtrack"}),
+            json!({"do": "creche_exit"}),
+            json!({"do": "recharge", "to": 100.0}),
+            json!({"do": "take_nearby", "type": "Ore"}),
+            json!({"do": "loot_nearby"}),
+            json!({"do": "can_put", "items": {"Water": 50}}),
+            json!({"do": "can_take", "ball_id": "9001"}),
+            json!({"do": "acquire", "item": "Control Frame"}),
+            json!({"do": "harvest", "kind": "Silicate", "stock": 100, "yields": {"Silicate Ore": 1}}),
+            json!({"do": "extract"}),
+            json!({"do": "wreck_round"}),
+            json!({"do": "kite_drill"}),
+            json!({"do": "weave", "spar": spar}),
+            json!({"do": "leap_bursts"}),
+            json!({"do": "go_home"}),
+            json!({"do": "call", "command": "get_ship_state"}),
+        ];
+        let parsed = parse_mission_values(&samples).unwrap();
         let mut seen = std::collections::BTreeSet::new();
         for ms in &parsed {
             let spec = ms.step.spec();

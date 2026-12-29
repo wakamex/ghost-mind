@@ -1324,6 +1324,51 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let partner = partner.context("duo_cast requires partner=\"...\"")?;
             Ok(Step::DuoCast { role, partner, gate_to, point, target_id: None, refuel, gap_m, wait_s })
         }
+        "wait_peer" => {
+            let mut peer = None;
+            let mut mission = None;
+            let mut fail_on_peer_error = None;
+            let mut within_m = None;
+            let mut at_rest = None;
+            let mut system = None;
+            let mut timeout_s = None;
+            for tok in &tokens[1..] {
+                let value = |key: &str| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix(['=', ':']));
+                if let Some(v) = value("peer") {
+                    peer = Some(v.to_owned());
+                } else if let Some(v) = value("mission") {
+                    mission = Some(v.to_owned());
+                } else if tok == "fail_on_peer_error" {
+                    fail_on_peer_error = Some(true);
+                } else if let Some(v) = value("fail_on_peer_error") {
+                    fail_on_peer_error = Some(v.parse().context("invalid fail_on_peer_error boolean")?);
+                } else if let Some(v) = value("within_m") {
+                    within_m = Some(v.parse().context("invalid within_m")?);
+                } else if tok == "at_rest" {
+                    at_rest = Some(true);
+                } else if let Some(v) = value("at_rest") {
+                    at_rest = Some(v.parse().context("invalid at_rest boolean")?);
+                } else if let Some(v) = value("system") {
+                    system = Some(v.to_owned());
+                } else if let Some(v) = value("timeout_s") {
+                    timeout_s = Some(v.parse().context("invalid timeout_s")?);
+                } else if peer.is_none() && !tok.contains('=') {
+                    peer = Some(tok.clone());
+                } else {
+                    bail!("unknown wait_peer token \"{tok}\"");
+                }
+            }
+            let peer = peer.context("wait_peer requires peer=\"...\"")?;
+            Ok(Step::WaitPeer {
+                peer,
+                mission,
+                fail_on_peer_error,
+                within_m,
+                at_rest,
+                system,
+                timeout_s,
+            })
+        }
         "jump" => {
             let mut gate_to = None;
             let mut target = None;
@@ -2485,6 +2530,36 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
+        Step::WaitPeer {
+            peer,
+            mission,
+            fail_on_peer_error,
+            within_m,
+            at_rest,
+            system,
+            timeout_s,
+        } => {
+            let mut s = format!("wait_peer peer=\"{peer}\"");
+            if let Some(m) = mission {
+                s.push_str(&format!(" mission=\"{m}\""));
+            }
+            if *fail_on_peer_error == Some(true) {
+                s.push_str(" fail_on_peer_error");
+            }
+            if let Some(w) = within_m {
+                s.push_str(&format!(" within_m={w}"));
+            }
+            if *at_rest == Some(true) {
+                s.push_str(" at_rest");
+            }
+            if let Some(sys) = system {
+                s.push_str(&format!(" system=\"{sys}\""));
+            }
+            if let Some(t) = timeout_s {
+                s.push_str(&format!(" timeout_s={t}"));
+            }
+            Ok(s)
+        }
         Step::StaticCast { target } => Ok(format!("static_cast {}", format_plain_target(target)?)),
         Step::ScoutSystem {
             expect_system,
@@ -3306,6 +3381,23 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 crate::step::DuoCastRole::Carry => format!("Close up with \"{partner}\", verify carry weight, and cast together to {dest}"),
                 crate::step::DuoCastRole::Ride => format!("Verify shield is down, close up with \"{partner}\", ride cast to {dest}, or cast after if left behind"),
             }
+        }
+        Step::WaitPeer { peer, mission, within_m, at_rest, system, timeout_s, .. } => {
+            let mut conds = Vec::new();
+            if let Some(m) = mission {
+                conds.push(format!("mission \"{m}\""));
+            }
+            if *at_rest == Some(true) {
+                conds.push("at rest".into());
+            }
+            if let Some(w) = within_m {
+                conds.push(format!("within {w:.0} m"));
+            }
+            if let Some(s) = system {
+                conds.push(format!("in system \"{s}\""));
+            }
+            let t = timeout_s.unwrap_or(crate::exec::wait_peer::DEFAULT_WAIT_PEER_TIMEOUT_S);
+            format!("Wait up to {t} s for peer \"{peer}\" ({})", conds.join(", "))
         }
         Step::Cast {
             gate_to: Some(g),

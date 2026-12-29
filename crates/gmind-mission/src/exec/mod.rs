@@ -47,6 +47,7 @@ pub(crate) mod shade;
 pub(crate) mod shell;
 pub(crate) mod shield;
 pub(crate) mod unseen;
+pub(crate) mod wait_peer;
 pub mod wreck;
 pub mod weave;
 pub mod wreck_clock;

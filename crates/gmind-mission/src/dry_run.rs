@@ -385,6 +385,24 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "wait_s": wait_s.unwrap_or(crate::exec::duo_cast::DEFAULT_WAIT_S),
             })
         }
+        Step::WaitPeer {
+            peer,
+            mission,
+            fail_on_peer_error,
+            within_m,
+            at_rest,
+            system,
+            timeout_s,
+        } => json!({
+            "action": "wait_peer",
+            "peer": peer,
+            "mission": mission,
+            "fail_on_peer_error": fail_on_peer_error.unwrap_or(false),
+            "within_m": within_m,
+            "at_rest": at_rest.unwrap_or(false),
+            "system": system,
+            "timeout_s": timeout_s.unwrap_or(crate::exec::wait_peer::DEFAULT_WAIT_PEER_TIMEOUT_S),
+        }),
         Step::Jump { gate_to, target } => {
             let gate = Gate::find(client, gate_to.as_deref(), target.as_ref()).await?;
             let dest = json!({"gate_to": gate_to, "ball_id": gate.ball_id, "distance_m": gate.distance_m});

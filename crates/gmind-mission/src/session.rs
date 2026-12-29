@@ -1053,6 +1053,11 @@ struct Aboard {
     in_duel: bool,
     /// Last logged `(shooter_ball_id, rounded_hull_damage)` for deduplicating `friendly_fire_graze` alerts.
     last_friendly_graze: Option<(String, i64)>,
+    /// Stationary throttle tracker `(first_at, last_stuck_at, origin, stuck_ticks)` when
+    /// throttle >= 0.1 produces zero motion (`speed < 0.25 m/s`) at the same position.
+    immobile_since: Option<(Instant, Instant, Vec3, u32)>,
+    /// Last timestamp a `ship_immobile` diagnostic (with `get_dock_status`) was logged.
+    immobile_logged_at: Option<Instant>,
     /// Latched `(cargo_fuel_tenths_kg, docked, bay_fuel_tenths_kg)` after `P1:fuel_guard` failed
     /// on missing/incompatible fuel or loaded 0 kg, suppressing repeated lease-churning refuel
     /// retries until cargo fuel increases, dock state changes, or bay fuel rises by > 5 kg.
@@ -1442,6 +1447,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.ask_goals(&mut tick);
             }
             self.hold_place(&mut tick).await;
+            self.watch_immobile(&tick).await;
             self.watch_shield(&mut tick);
             self.hold_refused(&mut tick);
             self.log_mode(&tick.world);
@@ -3686,6 +3692,103 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let why = format!("stop: another window is in front, and the throttle is open ({throttle:.4}) without an order");
             tick.orders.push(own_order(HOLDING, ResourceSlot::HullMotion, ShipCommand::Stop, why));
         }
+    }
+
+    /// Detects an immobile ship when throttle is open (`>= 0.1`) in space with normal `max_speed`
+    /// but `speed < 0.25 m/s` and `< 1 m` position change (sustained for at least 2 s or repeated
+    /// on at least 2 ticks within 60 s). Calls `get_dock_status` and logs `ship_immobile`
+    /// (throttled to once per 60 s) so stuck `approach.state=captured` or throttle stalls are
+    /// captured in both local and shared comms logs.
+    async fn watch_immobile(&mut self, tick: &Tick) {
+        const IMMOBILE_CONFIRM_S: f64 = 2.0;
+        const IMMOBILE_RESET_IDLE_S: f64 = 60.0;
+        const IMMOBILE_COOLDOWN_S: f64 = 60.0;
+
+        let snap = &tick.world.snap;
+        let can_check = snap.in_space
+            && !tick.world.ws.docked
+            && !tick.world.is_held_still()
+            && snap.max_speed.is_some_and(|m| m > 1.0);
+        let Some(pos) = snap.position.filter(|_| can_check) else {
+            self.ship.immobile_since = None;
+            return;
+        };
+        let now = Instant::now();
+        // Any real movement clears the stationary throttle tracker immediately.
+        if snap.speed >= 0.25 {
+            self.ship.immobile_since = None;
+            return;
+        }
+        let throttle_now = snap.throttle.unwrap_or(0.0);
+        if throttle_now < 0.1 {
+            if let Some((_, last_stuck, origin, _)) = self.ship.immobile_since
+                && (norm(sub(pos, origin)) >= 1.0
+                    || now.saturating_duration_since(last_stuck).as_secs_f64() > IMMOBILE_RESET_IDLE_S)
+            {
+                self.ship.immobile_since = None;
+            }
+            return;
+        }
+        let (first_at, stuck_ticks) = match self.ship.immobile_since {
+            Some((first, last_stuck, origin, count))
+                if norm(sub(pos, origin)) < 1.0
+                    && now.saturating_duration_since(last_stuck).as_secs_f64() <= IMMOBILE_RESET_IDLE_S =>
+            {
+                let next = count.saturating_add(1);
+                self.ship.immobile_since = Some((first, now, origin, next));
+                (first, next)
+            }
+            _ => {
+                self.ship.immobile_since = Some((now, now, pos, 1));
+                return;
+            }
+        };
+        let stall_s = now.saturating_duration_since(first_at).as_secs_f64();
+        if stall_s < IMMOBILE_CONFIRM_S && stuck_ticks < 2 {
+            return;
+        }
+        if self
+            .ship
+            .immobile_logged_at
+            .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() < IMMOBILE_COOLDOWN_S)
+        {
+            return;
+        }
+
+        let asks = [("get_flight_input", json!({})), ("get_dock_status", json!({}))];
+        let Ok(replies) = self.client.call_batch(&asks).await else {
+            return;
+        };
+        let mut iter = replies.into_iter();
+        let flight = iter.next().and_then(Result::ok).unwrap_or_default();
+        let dock = iter.next().and_then(Result::ok).unwrap_or_default();
+        let suppressed = flight["suppressed"].as_bool() == Some(true);
+        if suppressed {
+            self.ship.immobile_since = None;
+            return;
+        }
+        let throttle = flight["throttle"]
+            .as_f64()
+            .map(|t| t.max(throttle_now))
+            .unwrap_or(throttle_now);
+        let cause = crate::exec::flight::classify_immobile_dock_status(&dock);
+        self.ship.immobile_logged_at = Some(now);
+        self.options.log_decision(
+            "ship_immobile",
+            json!({
+                "source": "daemon",
+                "cause": cause,
+                "stall_s": (stall_s * 10.0).round() / 10.0,
+                "stuck_ticks": stuck_ticks,
+                "throttle": throttle,
+                "speed_mps": snap.speed,
+                "max_speed_mps": snap.max_speed,
+                "suppressed": suppressed,
+                "guided": flight["guided"],
+                "position": pos,
+                "dock_status": dock,
+            }),
+        );
     }
 
     /// Holds back an order of the daemon's own that the game has refused, or done nothing with, for as long as it has

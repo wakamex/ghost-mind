@@ -14,7 +14,7 @@ use crate::{connect_client, load_nostr_keys, parse_nostr_pubkey, pubkey_to_npub}
 use anyhow::{Context, Result, bail, ensure};
 use gmind_mission::ghost_world::{atomic_write_file, lock_sibling_file};
 use gmind_mission::{
-    LintOptions, NewMission, Right, SavedWork, StackFileEntry, add_to_stack, lint_mission, load_stack_file,
+    LintOptions, NewMission, Right, SavedWork, StackFile, StackFileEntry, add_to_stack, lint_mission, load_stack_file,
     lock_stack_file, parse_mission_doc_file, parse_mission_doc_str, parse_shield_readings, printable,
     sanitize_pack_name, single_step_mission_json, take_off_stack,
 };
@@ -326,28 +326,83 @@ pub struct Cockpit {
 }
 
 impl Cockpit {
+    /// Who may fly now, propagating read/parse errors from comms settings or roster.
+    fn try_crew(&self) -> Result<Vec<Viewer>> {
+        let mut crew = ship_viewers(&self.config, &self.roster)?;
+        crew.retain(|viewer| self.is_seen && viewer.fly.is_some());
+        Ok(crew)
+    }
+
     /// Who may fly now. Settings that cannot be read let nobody.
     fn crew(&self) -> Vec<Viewer> {
-        let mut crew = ship_viewers(&self.config, &self.roster).unwrap_or_default();
-        crew.retain(|viewer| self.is_seen && viewer.fly.is_some());
-        crew
+        self.try_crew().unwrap_or_default()
     }
 
     /// Takes the missions of co-pilots off the stack that they may no longer fly. `tell` gets a record of that for the
     /// daemon's log, by its name, and the same in words.
     pub async fn take_off_lapsed(&self, tell: &impl Fn(&str, Value, &str)) -> Result<()> {
-        let goes = |crew: Vec<Viewer>| move |entry: &StackFileEntry| !may_stay(&self.stack, entry, &crew);
+        const ERROR_RETRIES: usize = 5;
         // The daemon flies nothing from a stack file that it cannot read.
         let Ok(stack) = load_stack_file(&self.stack) else { return Ok(()) };
-        if !stack.missions.iter().any(goes(self.crew())) {
+        let check = |stack: &StackFile, viewers: &Result<Vec<Viewer>>| -> Vec<(String, String)> {
+            stack
+                .missions
+                .iter()
+                .filter_map(|entry| {
+                    lapse_reason(&self.stack, entry, self.is_seen, viewers)
+                        .map(|why| (entry.id.clone(), why))
+                })
+                .collect()
+        };
+        let initial_viewers = ship_viewers(&self.config, &self.roster);
+        if check(&stack, &initial_viewers).is_empty() {
             return Ok(());
         }
-        // Settings that are being written at this moment can look empty.
-        tokio::time::sleep(WRITTEN_WITHIN).await;
-        let gone = take_off_stack(&self.stack, goes(self.crew()))?;
+        // Settings or mission files being written or momentarily locked (e.g. on Windows) can look
+        // empty or unreadable. Wait briefly once on any apparent revocation, and retry up to
+        // ERROR_RETRIES times when settings/files hit read/parse errors before failing closed.
+        let mut viewers = initial_viewers;
+        for attempt in 0..ERROR_RETRIES {
+            tokio::time::sleep(WRITTEN_WITHIN).await;
+            viewers = ship_viewers(&self.config, &self.roster);
+            let Ok(latest_stack) = load_stack_file(&self.stack) else { return Ok(()) };
+            let reasons = check(&latest_stack, &viewers);
+            if reasons.is_empty() {
+                return Ok(());
+            }
+            let transient_io = viewers.is_err()
+                || reasons.iter().any(|(_, why)| why.starts_with("mission_unreadable:"));
+            if !transient_io || attempt + 1 >= ERROR_RETRIES {
+                break;
+            }
+        }
+        let reason_by_id = std::cell::RefCell::new(BTreeMap::<String, String>::new());
+        let gone = take_off_stack(&self.stack, |entry| {
+            if let Some(why) = lapse_reason(&self.stack, entry, self.is_seen, &viewers) {
+                reason_by_id.borrow_mut().insert(entry.id.clone(), why);
+                true
+            } else {
+                false
+            }
+        })?;
+        let reason_by_id = reason_by_id.into_inner();
         if !gone.is_empty() {
-            let words = format!("off the stack, since whoever ordered them may no longer fly them: {}", gone.join(", "));
-            tell("copilot_ended", json!({"took_off": gone}), &printable(&words));
+            let summary: Vec<String> = gone
+                .iter()
+                .map(|id| match reason_by_id.get(id) {
+                    Some(why) => format!("{id} ({why})"),
+                    None => id.clone(),
+                })
+                .collect();
+            let words = format!(
+                "off the stack, since whoever ordered them may no longer fly them: {}",
+                summary.join(", ")
+            );
+            tell(
+                "copilot_ended",
+                json!({"took_off": gone, "reasons": reason_by_id}),
+                &printable(&words),
+            );
         }
         Ok(())
     }
@@ -415,8 +470,8 @@ impl Cockpit {
                     self.spawn_relay_maintenance_if_due(&mut relay_job, connected < 2);
                     next_relay_check = Instant::now() + Duration::from_secs(60);
                 }
-                let is_same = CommsConfig::load(&self.config).is_ok_and(|now| now.relays == cfg.relays);
-                if self.crew().is_empty() || !is_same {
+                let is_same = CommsConfig::load(&self.config).map_or(true, |now| now.relays == cfg.relays);
+                if self.try_crew().is_ok_and(|c| c.is_empty()) || !is_same {
                     break;
                 }
                 next_look = Instant::now() + LOOK_EVERY;
@@ -617,13 +672,43 @@ impl Cockpit {
     }
 }
 
-/// Whether a mission on this stack is the owner's own, or that of a co-pilot who still may fly it.
-fn may_stay(stack: &Path, entry: &StackFileEntry, crew: &[Viewer]) -> bool {
-    let Some(npub) = co_pilot_of(&entry.path) else { return true };
+/// Returns `Some(reason)` when a co-pilot mission on `stack` may no longer stay, or `None` when it
+/// is the owner's own mission or the co-pilot still holds all required rights.
+fn lapse_reason(
+    stack: &Path,
+    entry: &StackFileEntry,
+    is_seen: bool,
+    viewers: &Result<Vec<Viewer>>,
+) -> Option<String> {
+    let npub = co_pilot_of(&entry.path)?;
+    if !is_seen {
+        return Some("not_seen".into());
+    }
+    let viewers = match viewers {
+        Ok(list) => list,
+        Err(err) => return Some(format!("config_unreadable: {err:#}")),
+    };
     let is_theirs = |viewer: &&Viewer| pubkey_to_npub(&viewer.key).is_ok_and(|theirs| theirs == npub);
-    let Some(pilot) = crew.iter().find(is_theirs) else { return false };
-    let mission = parse_mission_doc_file(&entry.file(stack), &entry.params);
-    mission.is_ok_and(|mission| mission.needed_rights().into_iter().all(|right| pilot.has(right)))
+    let Some(pilot) = viewers.iter().find(is_theirs) else {
+        return Some("not_in_crew".into());
+    };
+    if pilot.fly.is_none() {
+        return Some("view_only".into());
+    }
+    let mission = match parse_mission_doc_file(&entry.file(stack), &entry.params) {
+        Ok(doc) => doc,
+        Err(err) => return Some(format!("mission_unreadable: {err:#}")),
+    };
+    let missing: Vec<&str> = mission
+        .needed_rights()
+        .into_iter()
+        .filter(|right| !pilot.has(*right))
+        .map(Right::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!("missing_rights:{}", missing.join(",")));
+    }
+    None
 }
 
 /// The npub of the co-pilot whose mission is in this file.
@@ -1081,8 +1166,12 @@ mod tests {
             let told = told.into_inner();
             assert_eq!(told.len(), usize::from(!gone.is_empty()), "{tag}: {told:?}");
             for (name, record, words) in told {
-                let is_told = gone.iter().all(|id| words.contains(id) && record["took_off"].to_string().contains(id));
-                assert!(name == "copilot_ended" && is_told, "{tag}: {words}");
+                let is_told = gone.iter().all(|id| {
+                    words.contains(id)
+                        && record["took_off"].to_string().contains(id)
+                        && record["reasons"][id].as_str().is_some_and(|r| !r.is_empty())
+                });
+                assert!(name == "copilot_ended" && is_told, "{tag}: {words} ({record})");
             }
         }
     }
@@ -1094,7 +1183,8 @@ mod tests {
         let whole = std::fs::read(&crew.alice.config).unwrap();
         std::fs::write(&crew.alice.config, "").unwrap();
         let writes = async {
-            tokio::time::sleep(WRITTEN_WITHIN / 2).await;
+            // Even a 500 ms write/lock glitch (> WRITTEN_WITHIN) must not drop co-pilot missions.
+            tokio::time::sleep(Duration::from_millis(500)).await;
             std::fs::write(&crew.alice.config, whole).unwrap();
         };
         let tell = |_: &str, _: Value, words: &str| panic!("{words}");

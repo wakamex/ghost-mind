@@ -60,8 +60,8 @@ pub use envelope::{
 pub use offers::{Offer, accept_offer, decline_offer, waiting_offers};
 pub use room::{Member, Room, our_room};
 pub use ship::{
-    REPORT_EVERY, ShipAccess, Viewer, format_utc_timestamp, latest_ship_access, share_ship, share_ship_for,
-    ship_viewers, show_ship, unshare_ship,
+    REPORT_EVERY, ShipAccess, Viewer, format_utc_timestamp, latest_peer_report, latest_ship_access,
+    share_ship, share_ship_for, ship_viewers, show_ship, unshare_ship,
 };
 pub use tribe::{Joined, join, joined, keep_proof, leave, new_claim, shut_out};
 

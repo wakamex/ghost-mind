@@ -14,6 +14,81 @@ use std::pin::Pin;
 /// What a [`Messenger`] answers, later.
 pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 
+/// Latest ship telemetry and recent mission outcomes observed from a peer's shared comms report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeerState {
+    /// Timestamp (ms since epoch) of the newest record seen in the peer's report.
+    pub observed_ms: u64,
+    /// Peer's current solar system ID, from the newest `get_ship_state`.
+    pub solar_system_id: Option<u64>,
+    /// Peer's current 3D position, from the newest `get_ship_state`.
+    pub position: Option<[f64; 3]>,
+    /// Peer's current speed (m/s), from the newest `get_ship_state`.
+    pub speed_mps: Option<f64>,
+    /// Peer's ship name, if reported.
+    pub ship_name: Option<String>,
+    /// Recent terminal mission outcomes `(ts_ms, goal_id, completed, error)`.
+    pub outcomes: Vec<(u64, String, bool, Option<String>)>,
+}
+
+/// Parses newline-delimited JSON ship-report records (as written by `gmind comms watch` or carried
+/// in a Nostr `NOW` report) into a [`PeerState`].
+pub fn parse_peer_state_records(records: &str) -> PeerState {
+    let mut state = PeerState::default();
+    let mut state_ts = 0u64;
+    for line in records.lines() {
+        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let ts_ms = rec["ts_ms"].as_u64().unwrap_or(0);
+        if ts_ms > state.observed_ms {
+            state.observed_ms = ts_ms;
+        }
+        let name = rec["name"].as_str().unwrap_or("");
+        match name {
+            "get_ship_state" => {
+                if ts_ms >= state_ts {
+                    state_ts = ts_ms;
+                    let res = &rec["result"];
+                    if let Some(sys) = res["solar_system_id"].as_u64() {
+                        state.solar_system_id = Some(sys);
+                    }
+                    if let Some(pos) = res["position"].as_array()
+                        && pos.len() == 3
+                        && let (Some(x), Some(y), Some(z)) =
+                            (pos[0].as_f64(), pos[1].as_f64(), pos[2].as_f64())
+                    {
+                        state.position = Some([x, y, z]);
+                    }
+                    if let Some(spd) = res["speed"].as_f64() {
+                        state.speed_mps = Some(spd);
+                    }
+                    if let Some(sn) = res["ship_name"].as_str()
+                        && !sn.trim().is_empty()
+                    {
+                        state.ship_name = Some(sn.trim().to_owned());
+                    }
+                }
+            }
+            "mission_done" | "goal_failed" => {
+                let payload = &rec["payload"];
+                if let Some(goal_id) = payload["goal_id"].as_str() {
+                    let completed = name == "mission_done";
+                    let err = (!completed).then(|| {
+                        payload["error"]
+                            .as_str()
+                            .unwrap_or("goal failed")
+                            .to_owned()
+                    });
+                    state.outcomes.push((ts_ms, goal_id.to_owned(), completed, err));
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
 /// A message from a peer whose key signed it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Received {
@@ -30,6 +105,11 @@ pub trait Messenger: Send + Sync {
     fn received<'a>(&'a self, from: &'a str, since_s: u64) -> Answer<'a, Vec<Received>>;
     /// Seconds since 1970 by this side's clock.
     fn now_s(&self) -> f64;
+    /// Latest ship telemetry and mission outcomes shared by `peer` over gmind comms, if available.
+    fn peer_state<'a>(&'a self, peer: &'a str) -> Answer<'a, Option<PeerState>> {
+        let _ = peer;
+        Box::pin(async { Ok(None) })
+    }
 }
 
 impl fmt::Debug for dyn Messenger {

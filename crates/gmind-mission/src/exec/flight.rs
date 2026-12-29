@@ -849,6 +849,25 @@ const DETOUR_STALL_MIN_DETOURS: u64 = 3;
 const DETOUR_STALL_POLLS: u32 = 3;
 /// Slack beyond `gap_m` (m) within which a detour-stalled flight is accepted as close enough.
 const DETOUR_STALL_CLOSE_SLACK_M: f64 = 25.0;
+/// Consecutive guided-flight polls with open throttle (>= 0.1), speed < 0.25 m/s, and < 1 m
+/// displacement before probing `get_dock_status` and reporting `ship_immobile`.
+const GUIDED_IMMOBILE_POLLS: u32 = 5;
+
+/// Classifies the cause of an immobile ship from `get_dock_status`.
+pub(crate) fn classify_immobile_dock_status(dock: &Value) -> &'static str {
+    if dock["docked"] == true {
+        "docked"
+    } else if dock["approach"]["state"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("captured"))
+    {
+        "dock_status_captured"
+    } else if dock["docking_mode"] == true {
+        "docking_mode"
+    } else {
+        "throttle_no_motion"
+    }
+}
 
 pub(crate) async fn monitor_guided_flight(
     client: &mut impl GhostClient,
@@ -862,6 +881,8 @@ pub(crate) async fn monitor_guided_flight(
     let tau_s = coast_tau_s(client).await;
     let mut wait = SOON.min(poll);
     let mut detour_stalls: u32 = 0;
+    let mut immobile_polls: u32 = 0;
+    let mut immobile_origin: Option<Vec3> = None;
     loop {
         check_signals(client, options, &options.limits, "guided flight", true).await?;
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
@@ -885,6 +906,7 @@ pub(crate) async fn monitor_guided_flight(
         };
         let detours = flight["guided"]["detours"].as_u64().unwrap_or(0);
         let throttle = flight["throttle"].as_f64().unwrap_or(1.0);
+        let suppressed = flight["suppressed"].as_bool() == Some(true);
         if detours >= DETOUR_STALL_MIN_DETOURS && snap.speed < 1.0 && throttle <= 0.01 {
             detour_stalls += 1;
             if detour_stalls >= DETOUR_STALL_POLLS {
@@ -910,6 +932,57 @@ pub(crate) async fn monitor_guided_flight(
             }
         } else {
             detour_stalls = 0;
+        }
+        if !suppressed
+            && throttle >= 0.1
+            && snap.speed < 0.25
+            && snap.max_speed.is_none_or(|m| m > 1.0)
+            && let Some(pos) = snap.position
+        {
+            let origin = *immobile_origin.get_or_insert(pos);
+            if norm(sub(pos, origin)) < 1.0 {
+                immobile_polls += 1;
+                if immobile_polls >= GUIDED_IMMOBILE_POLLS {
+                    let dock = client.call("get_dock_status", json!({})).await.unwrap_or_default();
+                    let cause = classify_immobile_dock_status(&dock);
+                    options.log_decision(
+                        "ship_immobile",
+                        json!({
+                            "source": "guided_flight",
+                            "cause": cause,
+                            "polls": immobile_polls,
+                            "throttle": throttle,
+                            "speed_mps": snap.speed,
+                            "max_speed_mps": snap.max_speed,
+                            "suppressed": suppressed,
+                            "guided": flight["guided"],
+                            "position": pos,
+                            "dock_status": dock,
+                        }),
+                    );
+                    let _ = client.call("stop", json!({})).await;
+                    if cause == "dock_status_captured" {
+                        return Err(NoWay(
+                            "ship will not move: get_dock_status shows approach.state=captured with docked=false (restart game client)".into(),
+                        )
+                        .into());
+                    }
+                    if cause == "docked" {
+                        let _ = undock(client, options).await;
+                    }
+                    return Err(NoWay(format!(
+                        "guided flight stalled ({cause}): throttle {throttle:.2} with speed {:.2} m/s and no motion",
+                        snap.speed
+                    ))
+                    .into());
+                }
+            } else {
+                immobile_origin = Some(pos);
+                immobile_polls = 0;
+            }
+        } else {
+            immobile_origin = None;
+            immobile_polls = 0;
         }
         wait = match distance_m {
             Some(distance_m) if distance_m <= gap_m + ARRIVED_M => return Ok(snap),
@@ -1095,5 +1168,44 @@ mod tests {
         assert!(err.is::<NoWay>(), "{err:#}");
         assert!(err.to_string().contains("stalled in 17 detours"), "{err:#}");
         assert!(far.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test]
+    async fn monitor_guided_flight_probes_dock_status_and_reports_captured_immobility() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({"position": [100.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7, "in_space": true}),
+        );
+        client.set_default(
+            "get_flight_input",
+            json!({"throttle": 1.0, "suppressed": false, "guided": {"flight": "fly_to", "detours": 0}}),
+        );
+        client.set_default("get_direction", json!({"distance": 5_000.0}));
+        client.set_default(
+            "get_dock_status",
+            json!({"docked": false, "docking_mode": false, "approach": {"state": "captured"}}),
+        );
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            max_flight_polls: 20,
+            ..RunOptions::default()
+        };
+        let err = monitor_guided_flight(&mut client, Destination::Object("gate-1"), 50.0, 0.0, &opts)
+            .await
+            .unwrap_err();
+        assert!(err.is::<NoWay>(), "{err:#}");
+        assert!(err.to_string().contains("approach.state=captured"), "{err:#}");
+        assert_eq!(
+            classify_immobile_dock_status(&json!({"docked": true, "approach": {"state": "captured"}})),
+            "docked"
+        );
+        assert_eq!(
+            classify_immobile_dock_status(&json!({"docked": false, "approach": {"state": "captured"}})),
+            "dock_status_captured"
+        );
+        assert!(client.history().iter().any(|c| c.command == "get_dock_status"));
+        assert!(client.history().iter().any(|c| c.command == "stop"));
     }
 }

@@ -1998,3 +1998,99 @@ async fn displaced_mission_persists_failed_state_and_error_for_stack_list() {
         "stack list must report displaced-by-escape reason: {progress:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn daemon_watch_immobile_probes_dock_status_and_logs_captured_on_stationary_throttle() {
+    use crate::telemetry::LogSink;
+
+    let dir = temp_dir("watch_immobile_captured");
+    let log_path = dir.join("watch.ndjson");
+    let sink = LogSink::spawn(&log_path, "test").unwrap();
+
+    let mut client = gmind_client::MockClient::new();
+    // Simulate brief manual throttle pushes (0.5, 0.0, 0.7) while speed stays 0 and position never moves.
+    client.push_reply("get_ship_state", json!({
+        "in_space": true, "ball_id": "self-1", "solar_system_id": 42,
+        "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "speed_fraction": 0.5, "max_speed": 77.0, "mode": 16
+    }));
+    client.push_reply("get_ship_state", json!({
+        "in_space": true, "ball_id": "self-1", "solar_system_id": 42,
+        "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "speed_fraction": 0.0, "max_speed": 77.0, "mode": 16
+    }));
+    client.set_default("get_ship_state", json!({
+        "in_space": true, "ball_id": "self-1", "solar_system_id": 42,
+        "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "speed_fraction": 0.7, "max_speed": 77.0, "mode": 16
+    }));
+    client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default("get_vitals", json!({
+        "hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0,
+        "fuel": 500.0, "fuel_capacity": 1500.0
+    }));
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({
+        "docked": false,
+        "docking_mode": false,
+        "approach": {"state": "captured", "port_id": 999}
+    }));
+    client.set_default("get_flight_input", json!({
+        "throttle": 0.7,
+        "suppressed": false,
+        "guided": {"flight": null}
+    }));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::from_secs(1),
+        max_ticks: 6,
+    };
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        log: Some(sink.clone()),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(opts);
+    drop(sink);
+
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let immobile_lines: Vec<&str> = log_text
+        .lines()
+        .filter(|line| line.contains("\"name\":\"ship_immobile\""))
+        .collect();
+    assert_eq!(
+        immobile_lines.len(),
+        1,
+        "expected exactly 1 cooldown-gated ship_immobile decision: {log_text}"
+    );
+    assert!(
+        immobile_lines[0].contains("\"cause\":\"dock_status_captured\""),
+        "expected dock_status_captured cause: {}",
+        immobile_lines[0]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

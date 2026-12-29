@@ -77,7 +77,7 @@ const STATE: [&str; 6] =
 /// Sensitive local records that a ship-log receiver never stores, even from a future sender.
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 91] = [
+const NEWS: [&str; 93] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -160,6 +160,7 @@ const NEWS: [&str; 91] = [
     "scan_event",
     "server_shutdown",
     "shell_injured",
+    "ship_immobile",
     "ship_lost",
     "slug_dodge",
     "slugs_low",
@@ -168,6 +169,7 @@ const NEWS: [&str; 91] = [
     "status_effect_triggered",
     "target_opportunity",
     "target_switch",
+    "wait_peer_done",
     "wrecks_opened",
 ];
 
@@ -901,6 +903,7 @@ pub async fn show_ship(
                         | "daemon_stopped"
                         | "mission_done"
                         | "goal_failed"
+                        | "ship_immobile"
                         | "target_opportunity"
                         | "target_switch"
                 ) {
@@ -941,6 +944,89 @@ pub async fn show_ship(
             }
         }
     }
+}
+
+/// Reads the trailing `tail_bytes` of an NDJSON file as UTF-8, discarding any partial first line
+/// (including mid-UTF-8 byte sequences) when the file is larger than `tail_bytes`.
+fn read_ndjson_tail(path: &Path, tail_bytes: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mut file = std::fs::File::open(path).ok()?;
+    let truncated = len > tail_bytes;
+    if truncated {
+        file.seek(SeekFrom::Start(len - tail_bytes)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let slice = if truncated {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => &bytes[pos + 1..],
+            None => &bytes[..],
+        }
+    } else {
+        &bytes[..]
+    };
+    if slice.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+/// Picks the newest `NOW` ship report from `theirs` among sealed relay events addressed to `ours`.
+/// Ship reports are signed by a derived per-pair key, so authentication uses `unsealed(ours, theirs, ...)`.
+fn newest_peer_now_report<'a>(
+    ours: &Keys,
+    theirs: &PublicKey,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for event in events {
+        let Some(records) = unsealed(ours, theirs, &event.content) else {
+            continue;
+        };
+        let created = event.created_at.as_secs();
+        if best.as_ref().is_none_or(|(ts, _)| created >= *ts) {
+            best = Some((created, records));
+        }
+    }
+    best.map(|(_, records)| records)
+}
+
+/// Returns the newest shared ship-report NDJSON records for peer `name`: reads the tail of
+/// `<comms>/ships/<alias>.ndjson` when `gmind comms watch` updated it within 30 s, and otherwise
+/// fetches the peer's latest encrypted `NOW` report directly from the configured Nostr relays.
+pub async fn latest_peer_report(config: &Path, roster: &Path, name: &str) -> Result<Option<String>> {
+    const LOCAL_FRESH_S: u64 = 30;
+    const TAIL_BYTES: u64 = 65_536;
+
+    let cfg = CommsConfig::load(config)?;
+    let (owner_alias, theirs, _) = resolve_ship_peer(&cfg, roster, name)?;
+
+    if let Ok(safe_name) = sanitize_pack_name(&owner_alias) {
+        let local_path = cfg.inbox_path.with_file_name("ships").join(format!("{safe_name}.ndjson"));
+        if let Ok(meta) = std::fs::metadata(&local_path)
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|age| age.as_secs() <= LOCAL_FRESH_S)
+            && let Some(text) = read_ndjson_tail(&local_path, TAIL_BYTES)
+        {
+            return Ok(Some(text));
+        }
+    }
+
+    let keys = load_nostr_keys(&cfg.key_path)?;
+    let ears = connect_client(&keys, &cfg.relays).await?;
+    // Ship reports are authored by a per-pair key derived from the sender's secret, not by `theirs`,
+    // so filter by our recipient pubkey + NOW identifier and authenticate `theirs` via `unsealed`.
+    let filter = sealed_for(keys.public_key(), &[NOW]);
+    let fetched = ears.fetch_events(filter).timeout(RELAY_ANSWERS_WITHIN).await;
+    ears.shutdown().await;
+    let events = fetched?;
+    Ok(newest_peer_now_report(&keys, &theirs, events.iter()))
 }
 
 /// The logs of the ships that others show us, one for each of them.
@@ -1648,5 +1734,54 @@ mod tests {
             .to_string();
             assert_eq!(Record::of(&line).map(|r| r.topic), Some(NOW), "{name} must be shared");
         }
+    }
+
+    #[test]
+    fn latest_peer_report_helpers_decrypt_sealed_pair_key_and_read_multibyte_tail() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let carol = Keys::generate();
+
+        // Real seal() uses a derived per-pair author key (event.pubkey != sender pubkey).
+        let older = addressed(
+            &author(&bob, &alice.public_key()).unwrap(),
+            &alice.public_key(),
+            NOW,
+            sealed_text(&bob, &alice.public_key(), "{\"ts_ms\":1000,\"name\":\"get_ship_state\"}\n").unwrap(),
+            100,
+            KEPT_S,
+        )
+        .unwrap();
+        let newer = addressed(
+            &author(&bob, &alice.public_key()).unwrap(),
+            &alice.public_key(),
+            NOW,
+            sealed_text(&bob, &alice.public_key(), "{\"ts_ms\":2000,\"name\":\"get_ship_state\"}\n").unwrap(),
+            200,
+            KEPT_S,
+        )
+        .unwrap();
+        let other = seal(&carol, &alice.public_key(), NOW, "{\"ts_ms\":9000,\"name\":\"get_ship_state\"}\n").unwrap();
+        assert_ne!(newer.pubkey, bob.public_key(), "sealed reports must use per-pair derived author key");
+
+        let picked = newest_peer_now_report(&alice, &bob.public_key(), [&older, &other, &newer]).unwrap();
+        assert!(picked.contains("2000"), "expected newest report from bob, got: {picked}");
+        assert!(!picked.contains("9000"), "must ignore carol's event");
+
+        // Local tail seek past > 64 KiB landing mid-multibyte UTF-8 sequence must skip partial first line cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wingman.ndjson");
+        let mut content = Vec::new();
+        // Repeat a line with a 4-byte emoji so the cut lands mid-UTF-8 or mid-line reliably.
+        let line = "{\"msg\":\"🚀 café pad 0123456789\"}\n".as_bytes();
+        while content.len() < 80_000 {
+            content.extend_from_slice(line);
+        }
+        content.extend_from_slice(b"{\"ts_ms\":42000,\"name\":\"mission_done\"}\n");
+        std::fs::write(&path, &content).unwrap();
+
+        let tail = read_ndjson_tail(&path, 65_536).unwrap();
+        assert!(tail.starts_with('{'), "tail must start on a complete line boundary: {:?}", &tail[..40.min(tail.len())]);
+        assert!(tail.contains("\"ts_ms\":42000"), "tail must preserve final record");
     }
 }

@@ -1058,6 +1058,27 @@ async fn execute_step_inner(
             };
             on_heap(|| crate::exec::duo_cast::execute_duo_cast(client, &params, &mut ctx)).await?
         }
+        Step::WaitPeer {
+            peer,
+            mission,
+            fail_on_peer_error,
+            within_m,
+            at_rest,
+            system,
+            timeout_s,
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            let params = crate::exec::wait_peer::WaitPeerParams {
+                peer,
+                mission: mission.as_deref(),
+                fail_on_peer_error: *fail_on_peer_error == Some(true),
+                within_m: *within_m,
+                at_rest: *at_rest == Some(true),
+                system: system.as_deref(),
+                timeout_s: timeout_s.unwrap_or(crate::exec::wait_peer::DEFAULT_WAIT_PEER_TIMEOUT_S),
+            };
+            on_heap(|| crate::exec::wait_peer::execute_wait_peer(client, &params, &mut ctx)).await?
+        }
         Step::Jump { gate_to, target } => {
             on_heap(|| execute_jump(
                 client,

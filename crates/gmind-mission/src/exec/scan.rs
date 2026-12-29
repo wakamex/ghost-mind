@@ -39,6 +39,14 @@ const BURST_CAPTURE_INTERVAL: Duration = Duration::from_millis(350);
 const ENERGY_RETRY_WAIT: Duration = Duration::from_secs(4);
 /// Maximum retries per cone on `NOT_ENOUGH_ENERGY`.
 const MAX_ENERGY_RETRIES: usize = 2;
+/// Wait before retrying a cone when the scanner reports it is busy with an in-flight scan.
+const BUSY_RETRY_WAIT: Duration = Duration::from_secs(3);
+/// Maximum retries per cone when the scanner reports it is busy.
+const MAX_BUSY_RETRIES: usize = 4;
+
+fn is_scanner_busy_error(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("busy")
+}
 
 /// One player ship captured during `Step::ScanAround`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -282,8 +290,9 @@ where
 
     let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
     let mut retries = 0usize;
+    let mut busy_retries = 0usize;
     let mut broke_cloak = false;
-    let overall_end = Instant::now() + max_wait;
+    let mut overall_end = Instant::now() + max_wait;
     loop {
         wait_for_flight_unsuppressed(client, ctx.options).await;
         let _ = client.wait_event(&[], Duration::ZERO).await;
@@ -298,6 +307,29 @@ where
         if let Err(err) = client.call("directional_scan", cone).await {
             let err_text = format!("{err:#}");
             let within = scan_started.elapsed().min(SCAN_LONGEST);
+            if is_scanner_busy_error(&err_text) && busy_retries < MAX_BUSY_RETRIES {
+                busy_retries += 1;
+                let wait = up_to(BUSY_RETRY_WAIT, ctx.options.poll_interval);
+                let _ = ctx
+                    .watch(
+                        client,
+                        &["scan_finished", "object_added"],
+                        wait,
+                        "waiting for busy scanner",
+                    )
+                    .await?;
+                if let Ok(ships) = client.call("list_ships", json!({})).await
+                    && matches_ships(&ships)
+                {
+                    ctx.options.log_decision(
+                        "drill_scan",
+                        json!({"why": why, "cone": cone_idx + 1, "found": true}),
+                    );
+                    return Ok(ConeScanOutcome::Found);
+                }
+                overall_end = Instant::now() + max_wait;
+                continue;
+            }
             if !broke_cloak
                 && is_cloak_refusal(client, Some(&err_text), within).is_some()
                 && break_cloak(client, ctx, why).await?
@@ -591,6 +623,7 @@ pub async fn execute_scan_around(
 
     for [x, y, z] in dirs {
         let mut retries = 0usize;
+        let mut busy_retries = 0usize;
         loop {
             wait_for_flight_unsuppressed(client, ctx.options).await;
             let _ = client.wait_event(&[], Duration::ZERO).await;
@@ -605,6 +638,33 @@ pub async fn execute_scan_around(
             if let Err(err) = client.call("directional_scan", cone).await {
                 let err_text = format!("{err:#}");
                 let within = scan_started.elapsed().min(SCAN_LONGEST);
+                if is_scanner_busy_error(&err_text) && busy_retries < MAX_BUSY_RETRIES {
+                    busy_retries += 1;
+                    let wait = up_to(BUSY_RETRY_WAIT, ctx.options.poll_interval);
+                    if let Err(wait_err) = ctx
+                        .watch(
+                            client,
+                            &["scan_finished", "object_added"],
+                            wait,
+                            "waiting for busy scanner",
+                        )
+                        .await
+                    {
+                        let partial = build_report(
+                            solar_system_id,
+                            position,
+                            dirs.len(),
+                            scans_completed,
+                            scans_failed,
+                            true,
+                            &seen,
+                        );
+                        ctx.options.log_decision("scan_around", partial);
+                        return Err(wait_err);
+                    }
+                    capture_player_ships(client, &mut seen, &mut known_npcs).await;
+                    continue;
+                }
                 if !broke_cloak
                     && is_cloak_refusal(client, Some(&err_text), within).is_some()
                 {
@@ -1241,5 +1301,77 @@ mod tests {
         assert_eq!(pt_detail["args"]["z"], 4_000.0);
         assert_eq!(pt_detail["args"]["distance"], 5_000.0);
         assert_eq!(pt_detail["args"]["lanterns"], 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_one_cone_and_scan_around_wait_and_retry_when_scanner_is_busy() {
+        let mut mock = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut mock);
+        mock.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 5001, "type_name": "Gravity Sensor", "online": true},
+                {"module_id": 5002, "type_name": "Directional Scanner", "online": true}
+            ]}),
+        );
+        mock.set_default("get_flight_input", json!({"suppressed": false, "guided": {"flight": null}}));
+        // First two directional_scan calls fail busy; third succeeds and target appears in list_ships.
+        mock.push_error(
+            "directional_scan",
+            gmind_client::GameError::new(-32000, "game_error", "No fitted module can scan right now: module 5002 busy"),
+        );
+        mock.push_error(
+            "directional_scan",
+            gmind_client::GameError::new(-32000, "game_error", "No fitted module can scan right now: module 5002 busy"),
+        );
+        mock.set_default("directional_scan", json!({"ok": true}));
+        // list_ships is empty during busy waits, then reveals pilot 77777 on the retried scan.
+        mock.push_reply("list_ships", json!({"ships": []}));
+        mock.push_reply("list_ships", json!({"ships": []}));
+        mock.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "9001", "name": "Target", "pilot_id": 77777, "npc": false, "distance": 25000.0}]}),
+        );
+
+        let mut opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        opts.limits.player_clearance_m = 0.0;
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let found = scan_until_target(&mut mock, &mut ctx, "pilot_preflight", |listed| {
+            listed["ships"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|s| s["pilot_id"].as_u64() == Some(77777))
+        })
+        .await
+        .unwrap();
+        assert!(found, "scan_until_target must wait and retry when scanner is busy");
+        let scans = mock.history().iter().filter(|c| c.command == "directional_scan").count();
+        assert_eq!(scans, 3, "expected 2 busy retries + 1 successful scan, got {scans}");
+
+        // Also verify execute_scan_around retries a busy scanner instead of aborting.
+        let mut mock2 = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut mock2);
+        mock2.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 5001, "type_name": "Gravity Sensor", "online": true},
+                {"module_id": 5002, "type_name": "Directional Scanner", "online": true}
+            ]}),
+        );
+        mock2.set_default("get_flight_input", json!({"suppressed": false, "guided": {"flight": null}}));
+        mock2.push_error(
+            "directional_scan",
+            gmind_client::GameError::new(-32000, "game_error", "No fitted module can scan right now: module 5002 busy"),
+        );
+        mock2.set_default("directional_scan", json!({"ok": true}));
+        mock2.set_default("list_ships", json!({"ships": []}));
+        for _ in 0..11 {
+            mock2.push_wait("scan_finished", true);
+        }
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let rep = execute_scan_around(&mut mock2, None, &mut ctx2).await.unwrap();
+        assert_eq!(rep["scans_completed"], 10);
+        assert_eq!(rep["scans_failed"], 0);
     }
 }

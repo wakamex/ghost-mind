@@ -694,6 +694,41 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::WaitPeer { peer, mission, within_m, at_rest, system, timeout_s, .. } => {
+                if peer.trim().is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "wait_peer_missing_peer".into(),
+                        message: "wait_peer step requires a non-empty peer name".into(),
+                    });
+                }
+                if mission.is_none()
+                    && within_m.is_none()
+                    && *at_rest != Some(true)
+                    && system.is_none()
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "wait_peer_missing_condition".into(),
+                        message: "wait_peer step requires at least one condition: mission, within_m, at_rest, or system".into(),
+                    });
+                }
+                if let Some(w) = within_m {
+                    check_positive(*w, idx, "within_m", &mut diagnostics);
+                }
+                if let Some(t) = timeout_s
+                    && *t == 0
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "wait_peer_timeout".into(),
+                        message: "wait_peer timeout_s must be at least 1 s".into(),
+                    });
+                }
+            }
             Step::Cast {
                 target_id,
                 point,

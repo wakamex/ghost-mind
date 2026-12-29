@@ -2144,6 +2144,15 @@ impl gmind_mission::spar::Messenger for Comms {
     fn now_s(&self) -> f64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
     }
+
+    fn peer_state<'a>(&'a self, peer: &'a str) -> gmind_mission::spar::Answer<'a, Option<gmind_mission::spar::PeerState>> {
+        Box::pin(async move {
+            let Some(records) = gmind_comms::latest_peer_report(&self.config, &self.roster, peer).await? else {
+                return Ok(None);
+            };
+            Ok(Some(gmind_mission::spar::parse_peer_state_records(&records)))
+        })
+    }
 }
 
 /// Has `flight` fly the ship on the connections that the daemon uses too, and gives the lease back afterwards.
