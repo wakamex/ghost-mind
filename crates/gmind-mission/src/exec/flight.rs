@@ -241,10 +241,21 @@ pub(crate) async fn fly_point_guarded(
             }
             GuidedOutcome::StoppedCloseEnough(snap) => return Ok(snap),
             GuidedOutcome::DetourStalled(err) => {
-                if retry == 0
-                    && try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await?
-                {
-                    continue;
+                if retry == 0 {
+                    match try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await? {
+                        OverlapClear::Cleared => continue,
+                        OverlapClear::NoOverlap => return Err(err.into()),
+                        OverlapClear::Blocked {
+                            blocker_name,
+                            blocker_id,
+                            reason,
+                        } => {
+                            return Err(NoWay(format!(
+                                "{err}; blocked by {blocker_name} ({blocker_id}): {reason}"
+                            ))
+                            .into());
+                        }
+                    }
                 }
                 return Err(err.into());
             }
@@ -932,11 +943,24 @@ async fn steer_to_object_inner(
                 GuidedOutcome::Finished(snap) => (snap, false),
                 GuidedOutcome::StoppedCloseEnough(snap) => (snap, true),
                 GuidedOutcome::DetourStalled(err) => {
-                    if !cleared_overlap
-                        && try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await?
-                    {
-                        cleared_overlap = true;
-                        continue;
+                    if !cleared_overlap {
+                        match try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await? {
+                            OverlapClear::Cleared => {
+                                cleared_overlap = true;
+                                continue;
+                            }
+                            OverlapClear::NoOverlap => return Err(err.into()),
+                            OverlapClear::Blocked {
+                                blocker_name,
+                                blocker_id,
+                                reason,
+                            } => {
+                                return Err(NoWay(format!(
+                                    "{err}; blocked by {blocker_name} ({blocker_id}): {reason}"
+                                ))
+                                .into());
+                            }
+                        }
                     }
                     return Err(err.into());
                 }
@@ -1011,22 +1035,32 @@ enum GuidedOutcome {
     DetourStalled(NoWay),
 }
 
+enum OverlapClear {
+    NoOverlap,
+    Cleared,
+    Blocked {
+        blocker_name: String,
+        blocker_id: String,
+        reason: &'static str,
+    },
+}
+
 /// When `go_around: true` stalls in detours at zero throttle/speed because another hull or object
 /// sits right against our ship (surface distance <= 15 m, such as a freshly detached section),
 /// flies a short straight-line (`go_around: false`) leg away from that blocker so the normal
-/// guided flight can resume cleanly. Returns `Ok(true)` if the ship moved clear.
+/// guided flight can resume cleanly.
 async fn try_clear_overlapping_obstacle(
     client: &mut impl GhostClient,
     to: Destination<'_>,
     baseline_hull_damage: f64,
     options: &RunOptions,
-) -> Result<bool> {
+) -> Result<OverlapClear> {
     let state = client.call("get_ship_state", json!({})).await.unwrap_or_default();
     let Some(start_pos) = parse_vec3(&state["position"]) else {
-        return Ok(false);
+        return Ok(OverlapClear::NoOverlap);
     };
     if state["max_speed"].as_f64() == Some(0.0) {
-        return Ok(false);
+        return Ok(OverlapClear::NoOverlap);
     }
     let self_ball_id = object_ball_id(&state);
     let target_ball_id = match to {
@@ -1075,7 +1109,7 @@ async fn try_clear_overlapping_obstacle(
         }
     }
     let Some((blocker_id, blocker_name, blocker_dist0)) = blocker else {
-        return Ok(false);
+        return Ok(OverlapClear::NoOverlap);
     };
 
     let away = client
@@ -1109,8 +1143,7 @@ async fn try_clear_overlapping_obstacle(
 
     let clear_m = (own_radius * 3.0).clamp(150.0, 300.0);
     let poll = up_to(Duration::from_millis(500), options.poll_interval);
-    let mut best_moved = 0.0f64;
-    let mut best_gap = blocker_dist0;
+    let mut any_collision = false;
 
     for (idx, dir) in dirs.into_iter().enumerate() {
         let cur_pos = client
@@ -1143,12 +1176,15 @@ async fn try_clear_overlapping_obstacle(
             continue;
         }
         let mut collided = false;
+        let mut leg_moved = 0.0f64;
+        let mut leg_gap = blocker_dist0;
         for step in 0..24 {
             check_signals(client, options, &options.limits, "clearing overlapping obstacle", true).await?;
             if let Ok(Some(ev)) = client.wait_event(&["came_to_rest", "collision"], poll).await
                 && ev["event"] == "collision"
             {
                 collided = true;
+                any_collision = true;
                 let _ = client.call("stop", json!({})).await;
                 break;
             }
@@ -1163,7 +1199,7 @@ async fn try_clear_overlapping_obstacle(
             )
             .await?;
             let moved = snap.position.map_or(0.0, |p| norm(sub(p, start_pos)));
-            best_moved = best_moved.max(moved);
+            leg_moved = moved;
             let gap = client
                 .call("get_direction", json!({"ball_id": blocker_id}))
                 .await
@@ -1171,7 +1207,7 @@ async fn try_clear_overlapping_obstacle(
                 .and_then(|d| d["distance"].as_f64())
                 .filter(|d| d.is_finite());
             if let Some(g) = gap {
-                best_gap = best_gap.max(g);
+                leg_gap = g;
             }
             if moved >= OVERLAP_CLEARED_MOVE_M || gap.is_some_and(|g| g >= OVERLAP_CLEARED_GAP_M) {
                 let _ = client.call("stop", json!({})).await;
@@ -1184,7 +1220,7 @@ async fn try_clear_overlapping_obstacle(
                         "blocker_distance_m": gap.map(|g| (g * 10.0).round() / 10.0),
                     }),
                 );
-                return Ok(true);
+                return Ok(OverlapClear::Cleared);
             }
             let flight = client.call("get_flight_input", json!({})).await.unwrap_or_default();
             if flight["guided"]["flight"].is_null() {
@@ -1195,22 +1231,30 @@ async fn try_clear_overlapping_obstacle(
                 break;
             }
         }
-        if !collided && (best_moved >= 25.0 || best_gap >= 20.0) {
+        if !collided && (leg_moved >= 25.0 || leg_gap >= 20.0) {
             let _ = client.call("stop", json!({})).await;
             options.log_decision(
                 "guided_flight_cleared_overlap",
                 json!({
                     "blocker_ball_id": blocker_id,
                     "blocker_name": blocker_name,
-                    "moved_m": best_moved.round(),
-                    "blocker_distance_m": (best_gap * 10.0).round() / 10.0,
+                    "moved_m": leg_moved.round(),
+                    "blocker_distance_m": (leg_gap * 10.0).round() / 10.0,
                 }),
             );
-            return Ok(true);
+            return Ok(OverlapClear::Cleared);
         }
     }
     let _ = client.call("stop", json!({})).await;
-    Ok(false)
+    Ok(OverlapClear::Blocked {
+        blocker_name,
+        blocker_id,
+        reason: if any_collision {
+            "collision"
+        } else {
+            "no separation progress"
+        },
+    })
 }
 
 pub(crate) async fn monitor_guided_flight(
@@ -1759,5 +1803,58 @@ mod tests {
                 .all(|c| c.arguments["go_around"] == true),
             "no go_around: false leg when no overlapping obstacle exists"
         );
+
+        // 3. When the way out is genuinely blocked (ship cannot move away from the overlapping
+        //    hull on any escape leg), stop cleanly and name the blocker instead of retrying.
+        let mut boxed_in = MockClient::new();
+        seed_safe_space(&mut boxed_in);
+        boxed_in.set_default("list_nearby", json!({"objects": []}));
+        boxed_in.set_default(
+            "list_ships",
+            json!({
+                "ships": [{
+                    "ball_id": "detached-1",
+                    "name": "Assembly #SPLIT",
+                    "type_name": "Assembly",
+                    "npc": false,
+                    "pilot_id": null,
+                    "distance": 0.0,
+                    "speed": 0.0
+                }]
+            }),
+        );
+        boxed_in.set_default(
+            "get_ship_state",
+            json!({"ball_id": "self-1", "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7, "radius": 38.75, "in_space": true}),
+        );
+        boxed_in.set_default(
+            "get_direction",
+            json!({"ball_id": "detached-1", "distance": 0.0, "centre_distance": 30.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        boxed_in.push_reply("get_flight_input", json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": null}}));
+        boxed_in.set_default(
+            "get_flight_input",
+            json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": "fly_to", "detours": 5}}),
+        );
+        boxed_in.set_default("fly_to", json!({"issued": true}));
+        let blocked_err = fly_point_guarded(&mut boxed_in, target, 50.0, 0.0, &opts)
+            .await
+            .unwrap_err();
+        assert!(blocked_err.is::<NoWay>(), "{blocked_err:#}");
+        let msg = blocked_err.to_string();
+        assert!(
+            msg.contains("Assembly #SPLIT") && msg.contains("detached-1"),
+            "truly blocked overlap clear must name the blocker: {msg}"
+        );
+        assert_eq!(
+            boxed_in
+                .history()
+                .iter()
+                .filter(|c| c.command == "fly_to" && c.arguments["go_around"] == true)
+                .count(),
+            1,
+            "must not retry go_around: true when overlap clear was blocked"
+        );
+        assert!(boxed_in.history().last().is_some_and(|c| c.command == "stop"));
     }
 }
