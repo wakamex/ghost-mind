@@ -212,6 +212,28 @@ fn pilot_listed(snap: &crate::safety::SafetySnapshot, pilot_id: u64) -> bool {
         .any(|ship| ship.pilot_id == Some(pilot_id))
 }
 
+/// Returns an error string when `step` is `Step::GoHome` with no destination in either
+/// the step itself or `overlay.fuel`.
+pub(crate) fn go_home_missing_destination(
+    step: &crate::step::Step,
+    fuel: &crate::fuel::FuelPolicy,
+) -> Option<&'static str> {
+    let crate::step::Step::GoHome { system_id, system_name, point, .. } = step else {
+        return None;
+    };
+    if system_id.is_none()
+        && system_name.is_none()
+        && point.is_none()
+        && fuel.home_system_id.is_none()
+        && fuel.home_system_name.is_none()
+        && fuel.home_point.is_none()
+    {
+        Some("go_home requires home_system_id, home_system_name, or home_point (in step or [fuel] overlay)")
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_go_home(
     client: &mut impl GhostClient,

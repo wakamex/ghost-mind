@@ -1164,6 +1164,25 @@ fn waits_for(goal_id: &str) -> RangeInclusive<Duration> {
     }
 }
 
+/// Returns an error string when any remaining step in `goal` is `Step::GoHome` with no
+/// destination in either the step itself or `fuel` overlay.
+fn goal_missing_go_home_destination(
+    goal: &GoalKind,
+    fuel: &crate::fuel::FuelPolicy,
+) -> Option<&'static str> {
+    match goal {
+        GoalKind::DelegatedStep { step, completed: false, .. } => {
+            crate::exec::home::go_home_missing_destination(step, fuel)
+        }
+        GoalKind::Sequence { steps, cursor } => steps
+            .get(*cursor..)
+            .into_iter()
+            .flatten()
+            .find_map(|sub| goal_missing_go_home_destination(sub, fuel)),
+        _ => None,
+    }
+}
+
 /// Returns the asteroid/debris `kind` of the next upcoming `Step::Harvest` in `goal_id`'s
 /// remaining sequence when no earlier step after the current cursor can change hold room or
 /// switch ships. Used to refuse casts/transit before spending fuel when no accepting hold has room.
@@ -4749,6 +4768,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
         let (mut is_first, mut failed) = (true, None);
         for goal in &mut self.state.goals {
+            if is_first
+                && failed.is_none()
+                && let Some(why) = goal_missing_go_home_destination(&goal.goal, &self.options.overlay.fuel)
+            {
+                failed = Some((goal.id.clone(), why.to_owned()));
+            }
             // While it waits, the readings at hand tell when it is worth asking.
             let seems_met = || {
                 let (modules, cargo) = self.polls.cached_modules().zip(self.polls.cached_cargo())?;
@@ -5517,6 +5542,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "held_still",
                 "no harvestable",
                 "no hold has room for another unit of ",
+                "go_home requires home_system_id",
                 UNMET,
                 NO_TARGET,
                 NO_SHIP,

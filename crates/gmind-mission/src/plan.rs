@@ -779,6 +779,12 @@ async fn resolve_step(
                 }),
             )
         }
+        Step::GoHome { .. } => {
+            if let Some(why) = crate::exec::home::go_home_missing_destination(step, &overlay.fuel) {
+                bail!("{why}");
+            }
+            (step.clone(), None, json!({"action": step.kind()}))
+        }
         other => (other.clone(), None, json!({"action": other.kind()})),
     };
 

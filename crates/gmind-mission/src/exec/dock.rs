@@ -10,7 +10,7 @@ use crate::exec::nav::order_flight;
 use crate::exec::pace::{Patience, SOON, up_to};
 use crate::fuel::{MIN_LOADABLE_FUEL_STACK_KG, tank_fuel_kg};
 use crate::mission::format_amounts;
-use crate::resolve::{ball_id_json_value, object_ball_id, resolve_target};
+use crate::resolve::{ball_id_json_value, object_ball_id, resolve_target_settling};
 use crate::runner::RunOptions;
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
@@ -1134,7 +1134,7 @@ pub async fn execute_dock(
     stay: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let resolved = resolve_target(client, target).await?;
+    let resolved = resolve_target_settling(client, target, ctx).await?;
     let id = &resolved.ball_id;
     if resolved.distance_m > BESIDE_M {
         fly_object_guarded(client, id, BESIDE_M, ctx.baseline_hull_damage, ctx.options)
@@ -1204,7 +1204,7 @@ pub async fn execute_board_ship(
         }));
     }
 
-    let resolved = resolve_target(client, target).await?;
+    let resolved = resolve_target_settling(client, target, ctx).await?;
     let bid_val = ball_id_json_value(&resolved.ball_id);
     if resolved.distance_m > BOARD_SHIP_APPROACH_LIMIT_M {
         let id = &resolved.ball_id;
@@ -1232,9 +1232,9 @@ pub async fn execute_set_assembly_power(
     client: &mut impl GhostClient,
     target: &Target,
     on: bool,
-    _ctx: &mut ExecContext<'_>,
+    ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let resolved = resolve_target(client, target).await?;
+    let resolved = resolve_target_settling(client, target, ctx).await?;
     let bid_val = ball_id_json_value(&resolved.ball_id);
     if let Ok(panel) = client
         .call("get_assembly_panel", json!({"ball_id": bid_val}))
@@ -1268,9 +1268,9 @@ pub async fn execute_set_assembly_module_online(
     target: &Target,
     module: &ModuleTarget,
     online: bool,
-    _ctx: &mut ExecContext<'_>,
+    ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let resolved = resolve_target(client, target).await?;
+    let resolved = resolve_target_settling(client, target, ctx).await?;
     let bid_val = ball_id_json_value(&resolved.ball_id);
     let panel = client
         .call("get_assembly_panel", json!({"ball_id": bid_val}))

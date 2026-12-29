@@ -6,6 +6,7 @@ use ghost_world::shadow::{ShadowCandidate, ShadowOptions, shadow_candidates_mult
 use ghost_world::shapes::{Sphere, Vec3};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 /// Where a `get_direction` reply puts an object for a ship at `here`, and how large it is.
 pub(crate) fn place_told(way: &Value, here: Vec3) -> Option<Sphere> {
@@ -224,6 +225,51 @@ pub(crate) fn landmark_anti_sun_point(
         .min_by(|a, b| norm(sub(*a, landmark.position)).total_cmp(&norm(sub(*b, landmark.position))))?;
     let radius_m = landmark.radius_m.unwrap_or(500.0).max(0.0);
     anti_sun_point(landmark.position, radius_m, nearest_sun, clearance_m)
+}
+
+/// How long to wait for a newly arrived grid to populate an Assembly/ship target in `list_ships`
+/// (live cast/jump arrivals can leave `list_ships` empty or unresolved for several seconds).
+const ASSEMBLY_GRID_SETTLE_WAIT: Duration = Duration::from_secs(8);
+const ASSEMBLY_GRID_SETTLE_TIMEOUTS: usize = 8;
+const ASSEMBLY_GRID_SETTLE_MAX_CHECKS: usize = 64;
+
+/// Resolves `target` against live space objects, waiting briefly for the grid to populate when
+/// targeting a named Assembly or `ship_item_id` that is not yet listed (for example right after
+/// a cast or gate jump). Combat and stop signals abort the wait immediately via `ctx.watch`.
+pub async fn resolve_target_settling(
+    client: &mut impl GhostClient,
+    target: &Target,
+    ctx: &mut crate::exec::ExecContext<'_>,
+) -> Result<ResolvedTarget> {
+    let first = resolve_target(client, target).await;
+    if first.is_ok()
+        || !matches!(target, Target::ByAssembly(_) | Target::ByShipItemId(_))
+        || ctx.options.poll_interval.is_zero()
+    {
+        return first;
+    }
+    let deadline = tokio::time::Instant::now() + ASSEMBLY_GRID_SETTLE_WAIT;
+    let slice = crate::exec::pace::up_to(Duration::from_secs(1), ctx.options.poll_interval);
+    let mut last_err = first.unwrap_err();
+    let mut timeouts = 0usize;
+    for _ in 0..ASSEMBLY_GRID_SETTLE_MAX_CHECKS {
+        let now = tokio::time::Instant::now();
+        if now >= deadline || timeouts >= ASSEMBLY_GRID_SETTLE_TIMEOUTS {
+            return Err(last_err);
+        }
+        let wait = slice.min(deadline - now);
+        let event = ctx
+            .watch(client, &["object_added"], wait, "waiting for assembly on grid")
+            .await?;
+        if event.is_none() {
+            timeouts += 1;
+        }
+        match resolve_target(client, target).await {
+            Ok(found) => return Ok(found),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 /// Resolves `target` against live space objects, preferring the nearest match.
@@ -991,5 +1037,54 @@ mod tests {
         let gate = resolve_stargate(&mut client, "SYS-NEXT").await.unwrap();
         assert_eq!(gate.ball_id.as_deref(), Some("9000000000000000501"));
         assert_eq!(gate.target_id, Some(9_000_000_000_000_000_502u64));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_target_settling_waits_for_post_cast_grid_population() {
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"ball_id": "self-1"}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        // Simulate 4 s post-cast grid load where list_ships is initially empty/unresolved,
+        // then populates the target assembly on poll 5.
+        for _ in 0..4 {
+            client.push_reply("list_ships", json!({"ships": []}));
+        }
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{
+                "ball_id": "9000000000000000777",
+                "name": "Assembly #PEER-1",
+                "type_name": "Assembly",
+                "distance": 90_591.2,
+                "pilot_id": 1002
+            }]}),
+        );
+
+        let target = Target::ByAssembly(crate::step::AssemblyTarget {
+            assembly: "Assembly #PEER-1".into(),
+            ship_item_id: None,
+            max_distance: None,
+        });
+        let opts = crate::runner::RunOptions {
+            poll_interval: Duration::from_secs(1),
+            ..crate::runner::RunOptions::default()
+        };
+        let mut ctx = crate::exec::ExecContext::new(0.0, &opts);
+        let found = resolve_target_settling(&mut client, &target, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(found.ball_id, "9000000000000000777");
+        assert_eq!(found.name, "Assembly #PEER-1");
+
+        // When the assembly never appears within 8 s, returns the normal missing-assembly error.
+        let mut absent = MockClient::new();
+        absent.set_default("get_ship_state", json!({"ball_id": "self-1"}));
+        absent.set_default("list_ships", json!({"ships": []}));
+        absent.set_default("list_nearby", json!({"objects": []}));
+        let err = resolve_target_settling(&mut absent, &target, &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("no assembly \"Assembly #PEER-1\" in view."), "{err}");
     }
 }

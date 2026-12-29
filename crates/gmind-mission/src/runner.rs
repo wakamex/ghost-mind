@@ -39,7 +39,8 @@ use crate::overlay::AvoidZone;
 use crate::overlay::{LocalOverlay, avoided};
 use crate::plan::check_all_requirements;
 use crate::resolve::{
-    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty, resolve_target,
+    DEFAULT_SHADE_CLEARANCE_M, compute_anti_sun_shade_point, count_cargo_qty,
+    resolve_target_settling,
 };
 use crate::safety::{
     SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_preflight, read_safety_snapshot,
@@ -533,74 +534,74 @@ async fn execute_step_inner(
             point: _,
             gap,
             shade,
-        } => match resolve_target(client, target).await {
-            Ok(resolved) => {
-                if *shade == Some(true) {
-                    let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
-                    let place = compute_anti_sun_shade_point(client, &resolved.ball_id, clearance_m).await?;
-                    let mut ctx = ExecContext::new(baseline_hull_damage, options);
-                    let flight = on_heap(|| fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx));
-                    let mut flown = flight.await?;
-                    flown["target_ball_id"] = json!(resolved.ball_id);
-                    flown["target_type"] = json!(resolved.type_name);
-                    flown
-                } else {
-                    let mut ctx = ExecContext::new(baseline_hull_damage, options);
-                    on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
-                    let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
-                    let arrival = match options.drill_reach_m {
-                        Some(reach_m) => {
-                            on_heap(|| {
-                                fly_into_drill_reach(
-                                    client,
-                                    ball_id,
-                                    gap_m,
-                                    gap.is_some(),
-                                    reach_m,
-                                    options.drill_standoff_m,
-                                    baseline_hull_damage,
-                                    options,
-                                )
-                            })
-                            .await?
-                        }
-                        None => {
-                            let arrival = on_heap(|| fly_object_guarded(client, ball_id, gap_m, baseline_hull_damage, options));
-                            let arrival = arrival.await?;
-                            ensure_arrived(client).await?;
-                            arrival
-                        }
+        } => {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            match resolve_target_settling(client, target, &mut ctx).await {
+                Ok(resolved) => {
+                    if *shade == Some(true) {
+                        let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
+                        let place = compute_anti_sun_shade_point(client, &resolved.ball_id, clearance_m).await?;
+                        let flight = on_heap(|| fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx));
+                        let mut flown = flight.await?;
+                        flown["target_ball_id"] = json!(resolved.ball_id);
+                        flown["target_type"] = json!(resolved.type_name);
+                        flown
+                    } else {
+                        on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
+                        let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
+                        let arrival = match options.drill_reach_m {
+                            Some(reach_m) => {
+                                on_heap(|| {
+                                    fly_into_drill_reach(
+                                        client,
+                                        ball_id,
+                                        gap_m,
+                                        gap.is_some(),
+                                        reach_m,
+                                        options.drill_standoff_m,
+                                        baseline_hull_damage,
+                                        options,
+                                    )
+                                })
+                                .await?
+                            }
+                            None => {
+                                let arrival = on_heap(|| fly_object_guarded(client, ball_id, gap_m, baseline_hull_damage, options));
+                                let arrival = arrival.await?;
+                                ensure_arrived(client).await?;
+                                arrival
+                            }
+                        };
+                        json!({
+                            "target_ball_id": resolved.ball_id,
+                            "target_type": resolved.type_name,
+                            "external_k": arrival.external_k,
+                        })
+                    }
+                }
+                Err(live_err) => {
+                    let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+                    let sys_id = ship["solar_system_id"].as_u64().unwrap_or(0);
+                    let Some(lm) = crate::resolve::resolve_landmark_fallback(options.atlas.as_ref(), sys_id, target) else {
+                        return Err(live_err);
                     };
-                    json!({
-                        "target_ball_id": resolved.ball_id,
-                        "target_type": resolved.type_name,
-                        "external_k": arrival.external_k,
-                    })
+                    let dest = if *shade == Some(true) {
+                        let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
+                        crate::resolve::landmark_anti_sun_point(options.atlas.as_ref(), sys_id, &lm, clearance_m)
+                            .unwrap_or(lm.position)
+                    } else {
+                        lm.position
+                    };
+                    options.check_destination(sys_id, dest)?;
+                    let gap_m = if *shade == Some(true) { POINT_GAP_M } else { gap.unwrap_or(OBJECT_GAP_M) };
+                    let mut flown = on_heap(|| fly_point(client, dest, gap_m, &mut ctx)).await?;
+                    flown["source"] = json!("landmarks");
+                    flown["landmark_kind"] = json!(lm.kind);
+                    flown["landmark_name"] = json!(lm.name);
+                    flown
                 }
             }
-            Err(live_err) => {
-                let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
-                let sys_id = ship["solar_system_id"].as_u64().unwrap_or(0);
-                let Some(lm) = crate::resolve::resolve_landmark_fallback(options.atlas.as_ref(), sys_id, target) else {
-                    return Err(live_err);
-                };
-                let dest = if *shade == Some(true) {
-                    let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
-                    crate::resolve::landmark_anti_sun_point(options.atlas.as_ref(), sys_id, &lm, clearance_m)
-                        .unwrap_or(lm.position)
-                } else {
-                    lm.position
-                };
-                options.check_destination(sys_id, dest)?;
-                let mut ctx = ExecContext::new(baseline_hull_damage, options);
-                let gap_m = if *shade == Some(true) { POINT_GAP_M } else { gap.unwrap_or(OBJECT_GAP_M) };
-                let mut flown = on_heap(|| fly_point(client, dest, gap_m, &mut ctx)).await?;
-                flown["source"] = json!("landmarks");
-                flown["landmark_kind"] = json!(lm.kind);
-                flown["landmark_name"] = json!(lm.name);
-                flown
-            }
-        },
+        }
         Step::Travel {
             point: Some(point),
             gap,
