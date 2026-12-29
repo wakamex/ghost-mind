@@ -1417,6 +1417,14 @@ async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
     let locking = json!({"ships": [{"ball_id": "p-2", "npc": false, "name": "WingHull", "pilot_id": 7777, "pilot_name": "Wingman", "distance": 15_000.0, "speed": 0.0, "targeting_me": true, "attacking_me": false}]});
     let (_, st) = run_case(2.7, locking, false, vec![7777]).await;
     assert_ne!(st.state, "ready_for_swap", "locking player must block auto-swap even if never_attack: {st:?}");
+
+    // 7. Distant unresolved/unpiloted hulls beyond 100 km (122 km and 182 km) -> do NOT block auto-swap.
+    let far_hulls = json!({"ships": [
+        {"ball_id": "p-far-1", "npc": false, "resolved": false, "name": "", "pilot_id": null, "owner_id": null, "distance": 122_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false},
+        {"ball_id": "p-far-2", "npc": false, "resolved": false, "name": "", "pilot_id": null, "owner_id": null, "distance": 182_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false},
+    ]});
+    let (_, st) = run_case(2.7, far_hulls, false, vec![]).await;
+    assert_eq!(st.state, "ready_for_swap", "distant >100 km ships/hulls must not block auto-swap: {st:?}");
 }
 
 #[tokio::test]

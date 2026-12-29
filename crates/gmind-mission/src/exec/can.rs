@@ -25,7 +25,7 @@ use std::time::Duration;
 const CAN_REACH_M: f64 = 2_500.0;
 /// Maximum distance (m) at which a non-friend ship could reach a jettisoned can before our nearby
 /// friendly ship loots it (100 km, matching the standard grid weapon/lock horizon).
-const CAN_THREAT_RANGE_M: f64 = 100_000.0;
+pub(crate) const CAN_THREAT_RANGE_M: f64 = 100_000.0;
 /// Maximum number of 1 s polls while waiting for a new can or for looted stacks to reach the hold.
 const CAN_LOOKS: usize = 90;
 /// Interval between polls while waiting for a can or looted cargo.
