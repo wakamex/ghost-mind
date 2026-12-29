@@ -1470,7 +1470,7 @@ async fn wrong_company(
                 details.push_str(&format!(", distance={dist:.0} m"));
             }
             format!(
-                "the game does not count {} in, who is {STAYS_BEHIND} ({details})",
+                "the game does not count {} in, who is {STAYS_BEHIND} ({details}; whole passenger hull must fit inside the cast field, or be docked/merged, or share overlapping online Cast Torches)",
                 along.join(" or "),
             )
         };

@@ -2932,8 +2932,13 @@ impl LeapGame {
                 let way = normalize(to);
                 let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
                 let along = |axis: Vec3| way.map(|way| dot(way, axis));
+                let distance = if self.laid.hulls.iter().any(|h| h.0 == id) {
+                    (norm(to) - radius - HULL_M).max(0.0)
+                } else {
+                    norm(to) - radius
+                };
                 json!({
-                    "direction": way, "centre_distance": norm(to), "distance": norm(to) - radius,
+                    "direction": way, "centre_distance": norm(to), "distance": distance,
                     "ahead": along(self.nose), "right": along(right), "up": along(cross(right, self.nose))
                 })
             }

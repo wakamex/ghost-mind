@@ -2121,13 +2121,17 @@ async fn the_daemon_counts_a_catch_by_our_own_locus_as_arrival_and_ends_a_missio
 
 #[tokio::test(start_paused = true)]
 async fn the_daemon_casts_to_another_star_and_ends_the_mission_when_a_hull_stays_behind() {
-    for (tag, distance_m, fails, lays, end) in [
-        ("star", 15.0, None, 1, "mission_done"),
-        ("left_behind", 44.0, None, 1, "goal_failed"),
-        ("nowhere", 15.0, Some("nowhere"), 2, "goal_failed"),
+    for (tag, distance_m, drifts_out, fails, lays, there, end) in [
+        ("star", 15.0, false, None, 1, 4, "mission_done"),
+        ("too_wide", 44.0, false, None, 0, 0, "goal_failed"),
+        ("left_behind", 15.0, true, None, 1, 4, "goal_failed"),
+        ("nowhere", 15.0, false, Some("nowhere"), 2, 0, "goal_failed"),
     ] {
         let mut game = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
         (game.laid.torches, game.laid.hulls, game.laid.fails) = (6, vec![("Barge", distance_m)], fails);
+        if drifts_out {
+            game.later = vec![(5.0, |game| game.laid.hulls[0].1 = 44.0)];
+        }
         let dir = temp_dir(tag);
         put_on_stack(&dir, r#"[{"do": "laid_cast", "system": "SYS-B", "along": ["Barge"]}]"#);
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
@@ -2135,7 +2139,6 @@ async fn the_daemon_casts_to_another_star_and_ends_the_mission_when_a_hull_stays
         let _ = std::fs::remove_dir_all(&dir);
         let count = |name: &str| named(&log, name).len();
         assert_eq!((count("mission_done") + count("goal_failed"), count(end)), (1, 1), "{tag}");
-        let there = if fails.is_none() { 4 } else { 0 };
         assert_eq!((game.laid.laid.len(), game.jump_stage()), (lays, there), "{tag}");
         assert_eq!(atlas.shortest_gate_route(30_000_001, 30_000_002), None, "a cast is no gate");
         assert_eq!(count("gate_jump"), 0);

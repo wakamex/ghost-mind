@@ -16,7 +16,7 @@ use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, fly_aside};
 use crate::exec::pace::{FIRST_OBJECT, Patience, due_in, up_to};
 use crate::exec::route::come_to_rest;
-use crate::resolve::{count_cargo_qty, parse_vec3};
+use crate::resolve::{count_cargo_qty, object_ball_id, parse_vec3};
 use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot, is_flown_by_another, list_ships};
 use anyhow::{Context, Result, bail};
@@ -24,9 +24,12 @@ use ghost_world::cast::{
     CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance,
     parse_cast_quote, parse_cast_status,
 };
+use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, norm, normalize, parse_id_string, sub};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const TORCH: &str = "Cast Torch";
 /// The game lays up to three. From one Torch, a cast between two stars scatters over the whole way.
@@ -34,6 +37,13 @@ const TORCHES: usize = 3;
 /// A ship nearer than this might lie in the ring: ten times as far as the Torches lay. A fitted cast took one 38 m away
 /// along, and none from 346 m on.
 pub(crate) const BESIDE_M: f64 = 500.0;
+/// Outer reach (m) from the caster's centre of a 3-Torch deployed cast ring (49.4 m measured in live casts).
+/// Any undocked passenger hull extending beyond this straddles the field boundary and is pushed clear instead of carried.
+const LAID_RING_REACH_M: f64 = 50.0;
+/// Tolerance above own ship mass required to confirm a passenger is counted in a cast quote's `payload_kg`.
+const PAYLOAD_SLACK: f64 = 0.02;
+/// Charging time (s) allowed for a laid cast status quote to update `payload_kg` before aborting an uncounted carry.
+const LAID_WEIGH_WAIT: Duration = Duration::from_secs(4);
 /// Error of a cast that would start nearer than [its clearance](SafetyLimits::cast_clearance_m) to somebody whom it does
 /// not take along.
 pub(crate) const TOO_NEAR: &str = "is too near for a cast";
@@ -121,7 +131,7 @@ pub(crate) async fn execute_laid_cast(
         _ if to_system.is_some_and(|id| last["solar_system_id"] == id) => JUMP_LOOKS,
         _ => 0,
     };
-    if looks == 0 || !comes_down(client, &goal, &from, last, looks, ctx).await? {
+    if looks == 0 || !comes_down(client, &goal, &from, last, looks, along, !along.is_empty(), ctx).await? {
         if client
             .call("list_abilities", json!({}))
             .await
@@ -131,8 +141,10 @@ pub(crate) async fn execute_laid_cast(
             crate::exec::shield::execute_shield(client, false, ctx).await?;
         }
         from = come_to_rest(client, ctx).await?;
-        from = lay(client, &goal, from, along, one_way, ctx).await?;
-        if !comes_down(client, &goal, &from, last, LOOKS, ctx).await? {
+        let (laid_from, all_berthed) = lay(client, &goal, from, along, one_way, ctx).await?;
+        from = laid_from;
+        let check_payload = !along.is_empty() && !all_berthed;
+        if !comes_down(client, &goal, &from, last, LOOKS, along, check_payload, ctx).await? {
             bail!("laid cast to {} failed: the ship did not get there", goal.label);
         }
     }
@@ -225,10 +237,10 @@ async fn lay(
     along: &[String],
     one_way: bool,
     ctx: &mut ExecContext<'_>,
-) -> Result<SafetySnapshot> {
+) -> Result<(SafetySnapshot, bool)> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
-    let order = loop {
+    let (order, all_berthed) = loop {
         let ready = ready_to_lay(client, goal, &from, along, one_way, ctx).await;
         if along.is_empty()
             && left.len() < FLIGHTS_ASIDE
@@ -239,9 +251,9 @@ async fn lay(
             from = come_to_rest(client, ctx).await?;
             continue;
         }
-        let (order, is_clear) = ready?;
+        let (order, is_clear, all_berthed) = ready?;
         if is_clear {
-            break order;
+            break (order, all_berthed);
         }
         if !along.is_empty() {
             bail!(
@@ -266,11 +278,11 @@ async fn lay(
         let _ = client.call("cast_abort", json!({})).await;
         bail!("laid cast to {label} aborted: the game laid {count} of {TORCHES} Torches");
     }
-    Ok(from)
+    Ok((from, all_berthed))
 }
 
-/// Checks what has to be known before the Torches are gone. Returns the order that lays them, and whether nothing
-/// is in the line of the cast.
+/// Checks what has to be known before the Torches are gone. Returns the order that lays them, whether nothing
+/// is in the line of the cast, and whether every passenger in `along` is berthed to this ship.
 async fn ready_to_lay(
     client: &mut impl GhostClient,
     goal: &Goal,
@@ -278,7 +290,7 @@ async fn ready_to_lay(
     along: &[String],
     one_way: bool,
     ctx: &mut ExecContext<'_>,
-) -> Result<(Value, bool)> {
+) -> Result<(Value, bool, bool)> {
     let label = &goal.label;
     let torches = count_cargo_qty(client, TORCH).await?;
     if torches < TORCHES as f64 {
@@ -315,13 +327,13 @@ async fn ready_to_lay(
     if !stays {
         check_way_back(client, goal, from, quoted_m, left, one_way, ctx.options).await?;
     }
-    check_company(client, label, along, &ctx.limits).await?;
+    let all_berthed = check_company(client, label, along, &ctx.limits).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
         let plan = json!({"destination": label, "landing_spread_m": quoted_m, "room_m": room_m,
             "chance": chance, "torches_left": left, "along": along});
         sink.write("decision", "laid_cast", plan);
     }
-    Ok((order, is_clear))
+    Ok((order, is_clear, all_berthed))
 }
 
 /// The scatter the game quotes for a laid cast, and whether nothing is in its line. Waits until a cast with a clear
@@ -484,12 +496,13 @@ pub(crate) async fn has_come_along(
 }
 
 /// Refuses a cast when not exactly the ships in `along` are beside this one, or somebody else is [too near](too_near).
+/// Returns `true` when `along` is non-empty and every named passenger is berthed/docked to this ship.
 async fn check_company(
     client: &mut impl GhostClient,
     label: &str,
     along: &[String],
     limits: &SafetyLimits,
-) -> Result<()> {
+) -> Result<bool> {
     let mut beside = ships_near(client, limits.cast_clearance_m).await?;
     if let Some(ship) = too_near(&beside, along, limits) {
         bail!("laid cast to {label} refused: {}", keeps_away(ship, limits));
@@ -506,23 +519,104 @@ async fn check_company(
     if let Some(name) = missing(&beside, along) {
         bail!("laid cast to {label} refused: {name} is not within {BESIDE_M:.0} m");
     }
-    Ok(())
+    if !along.is_empty() {
+        return check_along_fits_ring(client, label, along, &beside).await;
+    }
+    Ok(false)
+}
+
+/// Checks before deploying Torches that every ship named in `along` can fit strictly inside the
+/// deployed cast ring (unless berthed/docked to this ship). A free-floating hull whose far edge
+/// extends beyond the ring straddles the field boundary and is pushed clear instead of carried.
+/// Returns `true` when every ship in `along` is berthed to this ship.
+async fn check_along_fits_ring(
+    client: &mut impl GhostClient,
+    label: &str,
+    along: &[String],
+    beside: &[Value],
+) -> Result<bool> {
+    let ship_state = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+    let own_radius_m = ship_state["radius"].as_f64().unwrap_or(0.0).max(0.0);
+    let ring_reach_m = LAID_RING_REACH_M.max(own_radius_m + 22.0);
+    let own_ball_id = parse_id_string(&ship_state["ball_id"]);
+    let own_item_id = parse_id_string(&ship_state["ship_item_id"]);
+    let mut all_berthed = !along.is_empty();
+
+    for name in along {
+        let Some(ship) = beside.iter().find(|s| is_called(s, name)) else {
+            all_berthed = false;
+            continue;
+        };
+        let berthed_to_us = ship.get("berth_host_id").and_then(parse_id_string).is_some_and(|host| {
+            own_item_id.as_deref() == Some(host.as_str())
+                || own_ball_id.as_deref() == Some(host.as_str())
+        });
+        if berthed_to_us {
+            continue;
+        }
+        all_berthed = false;
+        let surface_m = distance_m(ship).max(0.0);
+        let dir = object_ball_id(ship)
+            .map(|id| client.call("get_direction", json!({"ball_id": id})));
+        let way = match dir {
+            Some(fut) => fut.await.ok(),
+            None => None,
+        };
+        let (centre_m, target_radius_m) = match way.as_ref().and_then(|w| w["centre_distance"].as_f64()) {
+            Some(centre) => {
+                let raw_dist = way.as_ref().and_then(|w| w["distance"].as_f64()).unwrap_or(surface_m);
+                let sum_radii = (centre - raw_dist).max(0.0);
+                let r = if own_radius_m > 0.0 {
+                    (sum_radii - own_radius_m).max(0.0)
+                } else {
+                    sum_radii
+                };
+                (centre, r)
+            }
+            None => (surface_m + own_radius_m, 0.0),
+        };
+        let far_edge_m = centre_m + target_radius_m;
+        if far_edge_m > ring_reach_m {
+            bail!(
+                "laid cast to {label} refused before laying Torches: {name} extends to {far_edge_m:.0} m from \
+                 this ship's centre (centre {centre_m:.0} m, hull radius {target_radius_m:.0} m), outside the \
+                 ~{ring_reach_m:.0} m deployed Torch ring; an undocked passenger must fit wholly inside \
+                 the field or be docked/merged to come along"
+            );
+        }
+    }
+    Ok(all_berthed)
 }
 
 /// Waits until the ship has come down, and returns whether it has within so many `looks`. The step does
 /// nothing else for the ship meanwhile: it would miss the cast if it moved, and the cast takes it out of any
 /// danger.
+#[allow(clippy::too_many_arguments)]
 async fn comes_down(
     client: &mut impl GhostClient,
     goal: &Goal,
     from: &SafetySnapshot,
     last_arrival: &Value,
     looks: usize,
+    along: &[String],
+    check_payload: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     let (label, poll) = (&goal.label, ctx.options.poll_interval);
     let mut patience = Patience::new(looks, poll);
     let mut charged = false;
+    let mut abort_tried = false;
+    let mut charged_since: Option<Instant> = None;
+    let own_kg = if check_payload {
+        client
+            .call("get_ship_stats", json!({}))
+            .await
+            .ok()
+            .and_then(|s| LeapShipParams::from_ship_stats_json(&s, 0.0, false, 0))
+            .map(|p| p.mass_kg)
+    } else {
+        None
+    };
     loop {
         let ship = client.call("get_ship_state", json!({})).await?;
         let is_down = has_come_down(from, &ship);
@@ -535,7 +629,30 @@ async fn comes_down(
             if charged && cast.was_stopped() {
                 bail!("laid cast to {label} failed: the game stopped the charge");
             }
-            charged |= cast.charging;
+            if cast.charging {
+                charged = true;
+                let since = *charged_since.get_or_insert_with(Instant::now);
+                if check_payload
+                    && !abort_tried
+                    && cast.phase_name.as_deref() != Some("formation")
+                    && since.elapsed() >= LAID_WEIGH_WAIT
+                    && let Some(own) = own_kg
+                    && let Some(payload_kg) = status["plot"]["quote"]["payload_kg"]
+                        .as_f64()
+                        .or_else(|| status["quote"]["payload_kg"].as_f64())
+                    && payload_kg > 0.0
+                    && payload_kg <= (1.0 + PAYLOAD_SLACK) * own
+                {
+                    abort_tried = true;
+                    if client.call("cast_abort", json!({})).await.is_ok() {
+                        bail!(
+                            "laid cast to {label} aborted before jump: the game does not count {} in \
+                             (payload={payload_kg:.0} kg, own={own:.0} kg)",
+                            along.join(" or ")
+                        );
+                    }
+                }
+            }
             watch_cast(client, &format!("the laid cast to {label}"), &cast, FORMS_S, ctx.options).await?;
             if cast.arrival_outcome.as_deref() == Some("broke") && status["arrival"] != *last_arrival {
                 let reason = landing_failure(client, &cast).await.unwrap_or_default();
@@ -787,7 +904,7 @@ mod tests {
     async fn a_named_hull_has_to_be_there_before_and_after_the_cast() {
         for (distance_m, laid, why) in [
             (15.0, 1, None),
-            (44.0, 1, Some("Barge did not come along to SYS-B")),
+            (44.0, 0, Some("refused before laying Torches: Barge extends to 60 m")),
             (700.0, 0, Some("Barge is not within 500 m")),
         ] {
             let mut game = ship();
@@ -795,10 +912,13 @@ mod tests {
             // The game has told of it before, but does not any more when the step looks who will come along.
             game.later = vec![(0.05, |game| game.untold = Some("Barge"))];
             let done = cast(&mut game, NEXT, &["Barge"], &options()).await;
-            assert_eq!(game.laid.laid.len(), laid, "{distance_m} m");
+            assert_eq!(game.laid.laid.len(), laid, "{distance_m} m: {done:?}");
             match why {
                 None => assert_eq!(done.unwrap()["along"], json!(["Barge"])),
-                Some(why) => assert!(done.unwrap_err().to_string().contains(why)),
+                Some(why) => {
+                    let err = done.unwrap_err().to_string();
+                    assert!(err.contains(why), "{distance_m} m: {err}");
+                }
             }
         }
     }
@@ -1141,5 +1261,173 @@ mod tests {
         assert!(!lint.has_errors(), "single-order lint must accept one_way: {:?}", lint.diagnostics);
         let formatted = crate::mission::format_mission_text(&doc).unwrap();
         assert!(formatted.contains("one_way"), "{formatted}");
+    }
+
+    #[tokio::test]
+    async fn laid_cast_refuses_oversized_touching_passenger_before_laying_torches() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("get_ship_state", json!({"ball_id": "10", "ship_item_id": 100, "radius": 27.1}));
+        client.set_default(
+            "get_direction",
+            json!({"centre_distance": 65.8, "distance": 0.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        let beside = vec![json!({
+            "ball_id": "20",
+            "name": "WidePassenger",
+            "npc": false,
+            "distance": 0.0,
+        })];
+        let err = check_along_fits_ring(&mut client, "SYS-B", &["WidePassenger".into()], &beside)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refused before laying Torches"), "{err}");
+        assert!(err.contains("104 m") || err.contains("105 m"), "{err}");
+        assert!(!client.history().iter().any(|c| c.command == "deploy_cast"));
+
+        // Berthed passenger bypasses free-floating ring check (including string ship_item_id).
+        let berthed = vec![json!({
+            "ball_id": "20",
+            "name": "WidePassenger",
+            "npc": false,
+            "distance": 0.0,
+            "berth_host_id": "100",
+        })];
+        assert!(
+            check_along_fits_ring(&mut client, "SYS-B", &["WidePassenger".into()], &berthed)
+                .await
+                .unwrap()
+        );
+
+        // Small passenger tucked close to a concave carrier (centre=26 m, distance=0, own_radius=28.3 m)
+        // must not have target_radius inflated to 26 m (far_edge stays <= 50 m).
+        let mut tucked = gmind_client::MockClient::new();
+        tucked.set_default("get_ship_state", json!({"ball_id": "10", "ship_item_id": "100", "radius": 28.3}));
+        tucked.set_default(
+            "get_direction",
+            json!({"centre_distance": 26.0, "distance": 0.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        let small = vec![json!({"ball_id": "21", "name": "Pod", "npc": false, "distance": 0.0})];
+        assert!(
+            !check_along_fits_ring(&mut tucked, "SYS-B", &["Pod".into()], &small)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_comes_down_aborts_uncounted_charge_only_when_positive_and_abortable() {
+        let goal = Goal { label: "SYS-B".into(), to: Place::System { id: SYS_B, size_m: Some(1.0e12) } };
+        let opts = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() };
+        let along = vec!["Partner".to_owned()];
+
+        let make_client = |phase: &str, payload_kg: f64, abort_ok: bool| {
+            let mut c = gmind_client::MockClient::new();
+            crate::runner::tests::seed_safe_space(&mut c);
+            c.set_default(
+                "get_ship_stats",
+                json!({"sections": [{"stats": [{"label": "Mass", "value": 4_000_000.0}]}]}),
+            );
+            // 1 initial snapshot poll + enough charging polls (comes_down + watch_cast) to pass LAID_WEIGH_WAIT before landing.
+            for _ in 0..16 {
+                c.push_reply(
+                    "get_ship_state",
+                    json!({"ball_id": "10", "solar_system_id": SYS_A, "position": HERE, "speed": 0.0}),
+                );
+            }
+            c.set_default(
+                "get_ship_state",
+                json!({"ball_id": "99", "solar_system_id": SYS_B, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+            );
+            c.set_default(
+                "get_cast_status",
+                json!({
+                    "charging": true,
+                    "phase": {"name": phase, "left_s": 5.0},
+                    "plot": {"quote": {"payload_kg": payload_kg}}
+                }),
+            );
+            if abort_ok {
+                c.set_default("cast_abort", json!({"aborted": true}));
+            } else {
+                c.push_error(
+                    "cast_abort",
+                    gmind_client::GameError::new(-32000, "game_error", "too late to abort"),
+                );
+            }
+            c
+        };
+
+        // Wrapper client that advances the paused tokio clock on wait_event.
+        struct ClockMock(gmind_client::MockClient);
+        impl gmind_client::GhostClient for ClockMock {
+            type Beside = Self;
+            async fn beside(&self) -> Result<Self> {
+                bail!("ClockMock has one connection")
+            }
+            fn holds_lease(&self) -> bool {
+                self.0.holds_lease()
+            }
+            async fn try_claim(&mut self, id: &str, ttl: u32) -> Result<Value> {
+                self.0.try_claim(id, ttl).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.0.release().await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.0.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.0.since_landing()
+            }
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.0.recent_events(name, within)
+            }
+            fn set_harmless(&self, ships: std::collections::HashSet<String>) {
+                self.0.set_harmless(ships);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.0.is_in_front()
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                self.0.call(command, arguments).await
+            }
+            async fn wait_event(&mut self, events: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                tokio::time::advance(timeout).await;
+                self.0.wait_event(events, timeout).await
+            }
+        }
+
+        // 1. Positive uncounted payload_kg during "charge" -> aborts cleanly before jump.
+        let mut cm1 = ClockMock(make_client("charge", 3_950_000.0, true));
+        let from1 = crate::safety::read_safety_snapshot(&mut cm1, &opts.limits).await.unwrap();
+        let mut ctx1 = ExecContext::new(0.0, &opts);
+        let err1 = comes_down(&mut cm1, &goal, &from1, &Value::Null, 20, &along, true, &mut ctx1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("aborted before jump") && err1.contains("3950000"), "{err1}");
+        assert!(cm1.0.history().iter().any(|c| c.command == "cast_abort"));
+
+        // 2. payload_kg == 0.0 (unpopulated) during "charge" -> must NOT abort, lands cleanly.
+        let mut cm2 = ClockMock(make_client("charge", 0.0, true));
+        let from2 = crate::safety::read_safety_snapshot(&mut cm2, &opts.limits).await.unwrap();
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        assert!(comes_down(&mut cm2, &goal, &from2, &Value::Null, 20, &along, true, &mut ctx2).await.unwrap());
+        assert!(!cm2.0.history().iter().any(|c| c.command == "cast_abort"));
+
+        // 3. phase == "formation" -> must NOT call cast_abort, lands cleanly.
+        let mut cm3 = ClockMock(make_client("formation", 3_950_000.0, true));
+        let from3 = crate::safety::read_safety_snapshot(&mut cm3, &opts.limits).await.unwrap();
+        let mut ctx3 = ExecContext::new(0.0, &opts);
+        assert!(comes_down(&mut cm3, &goal, &from3, &Value::Null, 20, &along, true, &mut ctx3).await.unwrap());
+        assert!(!cm3.0.history().iter().any(|c| c.command == "cast_abort"));
+
+        // 4. cast_abort fails during "charge" -> does NOT falsely report aborted, finishes tracking jump.
+        let mut cm4 = ClockMock(make_client("charge", 3_950_000.0, false));
+        let from4 = crate::safety::read_safety_snapshot(&mut cm4, &opts.limits).await.unwrap();
+        let mut ctx4 = ExecContext::new(0.0, &opts);
+        assert!(comes_down(&mut cm4, &goal, &from4, &Value::Null, 20, &along, true, &mut ctx4).await.unwrap());
+        assert_eq!(cm4.0.history().iter().filter(|c| c.command == "cast_abort").count(), 1);
     }
 }
