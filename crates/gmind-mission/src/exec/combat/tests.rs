@@ -3419,6 +3419,8 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         allowed_types: &[],
         weapon: "Railgun".into(),
         weapons: vec![Weapon::new(weapon)],
+        is_beam: false,
+        beam_after: None,
         idle: Vec::new(),
         arm_all_offline: false,
         capacitor_mj: 250.0,
@@ -3429,6 +3431,7 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         judged_close: Vec::new(),
         ship_mps: 0.0,
         sighted: None,
+        last_sight: None,
         eyes,
         ahead: BTreeMap::new(),
         slow_since: None,
@@ -4755,4 +4758,279 @@ async fn kite_drill_hunt_default_skips_babies_and_creche_new_spawns_without_hour
         adv.iter().any(|p| p.to_string().contains("baby")),
         "expected baby advisory warning, got: {adv:?}"
     );
+}
+
+fn laser_game(count: usize) -> LeapGame {
+    let mut game = LeapGame::new(SHIP, [0.0; 3], 0.0);
+    game.gear.retain(|(_, name)| *name != "Cutting Laser");
+    game.rock = Some((sub(SHIP, [90_000.0, 0.0, 0.0]), 60_000.0));
+    game.capacitor_mj = 250.0;
+    let mut lasers: Vec<Gun> = (0..count).map(|i| Gun::cutting_laser(200 + i as u64)).collect();
+    if !lasers.is_empty() {
+        game.gun = Some(lasers.remove(0));
+    }
+    if !lasers.is_empty() {
+        game.second_gun = Some(lasers.remove(0));
+    }
+    game.extra_guns = lasers;
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn cutting_laser_pilot_drill_fires_all_lasers_tracks_moving_target_and_stops_on_kill() {
+    // 3 Cutting Lasers (2 online + 1 offline with loaded lens) vs a moving pilot 8 km away.
+    // The target moves 60 m/s tangentially (~120 m over 2 s, > 25 m hit radius), so continuous
+    // `aim_weapon` updates are required to keep hitting and finish the kill.
+    let mut game = laser_game(3);
+    game.extra_guns[0].online_s = f64::INFINITY;
+    let mut target = Npc::player("p-target", "TargetPilot", 42100, add(SHIP, [0.0, 8_000.0, 0.0]));
+    target.velocity = [60.0, 0.0, 0.0];
+    target.hull = 600.0;
+    game.npcs = vec![target];
+
+    let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+    let mut opts = RunOptions::by(overlay);
+    opts.limits.self_character_id = Some(OUR_PILOT);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("watch.ndjson");
+    let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+    opts.log = Some(sink.clone());
+    opts.signals = Some(game.signals.clone());
+
+    let step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "pilot": 42100,
+        "weapon": "Cutting Laser",
+        "max_kills": 1,
+        "watch_s": 10.0,
+        "loot_kills": false,
+        "offline_after": false
+    }))
+    .unwrap();
+
+    let out = game
+        .share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await)
+        .await
+        .unwrap();
+    sink.flush();
+
+    assert_eq!(out["kills"], json!(1), "expected kill: {out}");
+    assert!(out["hits"].as_u64().unwrap_or(0) >= 15, "expected beam hits: {out}");
+    assert!(out["damage"].as_f64().unwrap_or(0.0) >= 600.0, "expected >= 600 dmg: {out}");
+    assert!(out["shots_fired"].as_u64().unwrap_or(0) >= 2, "expected multiple lasers fired: {out}");
+
+    let all_guns: Vec<&Gun> = game
+        .gun
+        .iter()
+        .chain(game.second_gun.iter())
+        .chain(game.extra_guns.iter())
+        .collect();
+    assert_eq!(all_guns.len(), 3);
+    // At least the 2 initially online lasers fired, updated aim across target movement, and stopped cleanly.
+    // The 3rd (offline) laser also gets armed by arm_drill_weapons.
+    assert!(all_guns[0].online_s.is_finite() && all_guns[1].online_s.is_finite() && all_guns[2].online_s.is_finite());
+    for (idx, g) in all_guns.iter().enumerate() {
+        assert!(!g.beam_firing, "laser {idx} must be stopped via stop_weapon on drill end");
+        if !g.shots.is_empty() {
+            assert!(!g.stops.is_empty(), "laser {idx} fired but never called stop_weapon");
+            assert!(g.aims.len() >= 2, "laser {idx} must track moving target with aim_weapon, got {:?}", g.aims);
+            let first_aim = g.aims.first().unwrap().1;
+            let last_aim = g.aims.last().unwrap().1;
+            assert!(
+                norm(sub(last_aim, first_aim)) > 1e-3,
+                "laser {idx} aim_weapon must follow moving target: first={first_aim:?} last={last_aim:?}"
+            );
+        }
+    }
+    assert!(!all_guns[0].shots.is_empty() && !all_guns[1].shots.is_empty(), "both online lasers must fire together");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cutting_laser_drill_keeps_firing_when_extra_lasers_hit_concurrent_cap() {
+    // 5 online Cutting Lasers with a 2-beam concurrent cap (matching 2 Handling Rooms / 0 FCU):
+    // refusals on lasers 3..5 must not abort the drill on misfires; lasers 1..2 finish the kill and stop cleanly.
+    let mut game = laser_game(5);
+    game.max_concurrent_beams = Some(2);
+    let mut target = Npc::player("p-cap", "CapTarget", 42101, add(SHIP, [0.0, 7_000.0, 0.0]));
+    target.velocity = [30.0, 0.0, 0.0];
+    target.hull = 320.0;
+    game.npcs = vec![target];
+
+    let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+    let mut opts = RunOptions::by(overlay);
+    opts.limits.self_character_id = Some(OUR_PILOT);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("watch.ndjson");
+    let sink = LogSink::spawn(&path, "gmind-test").unwrap();
+    opts.log = Some(sink.clone());
+    opts.signals = Some(game.signals.clone());
+
+    let step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "pilot": 42101,
+        "weapon": "Cutting Laser",
+        "max_kills": 1,
+        "watch_s": 10.0,
+        "loot_kills": false,
+        "offline_after": false
+    }))
+    .unwrap();
+
+    let out = game
+        .share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await)
+        .await
+        .unwrap();
+    sink.flush();
+    let log: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert_eq!(out["kills"], json!(1), "2 active lasers must finish kill despite extra refusals: {out}");
+    assert!(
+        decisions(&log, "drill_beam_skipped").len() >= 3,
+        "expected drill_beam_skipped for capped lasers 3..5"
+    );
+    let g0 = game.gun.as_ref().unwrap();
+    let g1 = game.second_gun.as_ref().unwrap();
+    assert!(!g0.shots.is_empty() && !g1.shots.is_empty(), "first 2 lasers must fire");
+    assert!(!g0.stops.is_empty() && !g1.stops.is_empty(), "first 2 lasers must call stop_weapon");
+    assert!(!g0.beam_firing && !g1.beam_firing);
+    for g in &game.extra_guns {
+        assert!(g.shots.is_empty(), "capped laser {} should not have fired", g.id);
+        assert!(!g.beam_firing);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cutting_laser_drill_stops_beams_on_shield_hold_and_friend_in_line() {
+    // 1. Target shield raised -> beams hold fire and call stop_weapon immediately; once shield clears,
+    //    beams resume and finish the kill.
+    let mut game = laser_game(2);
+    let mut target = Npc::player("p-shield", "ShieldedTarget", 42102, add(SHIP, [0.0, 6_000.0, 0.0]));
+    target.hull = 10_000.0;
+    game.npcs = vec![target];
+
+    let dir = tempfile::tempdir().unwrap();
+    let shields_path = dir.path().join("shields.json");
+    let now = now_ms();
+    let doc = json!({
+        "schema": "ghost.shields.v1",
+        "written_ms": now,
+        "ships": [{
+            "pilot_id": 42102,
+            "ship": "ShieldedTarget",
+            "item_id": null,
+            "shield": "raised",
+            "read_ms": now.saturating_sub(1_000),
+            "power_until_ms": now + 60_000
+        }]
+    });
+    std::fs::write(&shields_path, doc.to_string()).unwrap();
+    let feed = Arc::new(crate::shields::ShieldFeed::new(shields_path));
+    let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+    let mut opts = RunOptions::by(overlay.clone());
+    opts.limits.self_character_id = Some(OUR_PILOT);
+    opts.limits.shield_feed = Some(feed);
+    opts.signals = Some(game.signals.clone());
+
+    let step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "pilot": 42102,
+        "weapon": "Cutting Laser",
+        "max_kills": 1,
+        "watch_s": 2.0,
+        "loot_kills": false,
+        "offline_after": false
+    }))
+    .unwrap();
+
+    let out = game
+        .share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await)
+        .await
+        .unwrap();
+    assert_eq!(out["shots_fired"], json!(0), "raised shield must hold opening beam fire: {out}");
+    assert_eq!(out["held_for_shield"]["state"], json!("raised"), "expected raised held_for_shield: {out}");
+    assert!(game.gun.as_ref().unwrap().shots.is_empty());
+
+    // 2. Mid-fight player crosses the line of fire / helm breaks off -> active beams call stop_weapon immediately.
+    let mut game2 = laser_game(2);
+    let mut target2 = Npc::player("p-mid", "MidTarget", 42103, add(SHIP, [0.0, 7_000.0, 0.0]));
+    target2.hull = 10_000.0;
+    game2.npcs = vec![target2];
+    game2.later.push((1.2, |g| {
+        // Place a ship directly on the beam ray at 3 km.
+        g.players = vec![("Mate", add(SHIP, [0.0, 3_000.0, 0.0]), [0.0; 3])];
+    }));
+    let mut opts2 = RunOptions::by(overlay);
+    opts2.limits.self_character_id = Some(OUR_PILOT);
+    opts2.limits.avoid_pilots = vec!["Mate".to_owned()];
+    opts2.signals = Some(game2.signals.clone());
+    let step2: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "pilot": 42103,
+        "weapon": "Cutting Laser",
+        "moves": ["when time >= 2s: leave", "otherwise: keep 7 km"],
+        "watch_s": 3.0,
+        "loot_kills": false,
+        "offline_after": false
+    }))
+    .unwrap();
+    let _out2 = game2
+        .share(async |mut link| execute_step(&mut link, &step2, 0.0, &opts2).await)
+        .await
+        .unwrap();
+    let g0 = game2.gun.as_ref().unwrap();
+    let g1 = game2.second_gun.as_ref().unwrap();
+    assert!(!g0.shots.is_empty() && !g1.shots.is_empty(), "both lasers must open fire before hold/break-off");
+    assert!(!g0.stops.is_empty() && !g1.stops.is_empty(), "both lasers must call stop_weapon on hold/break-off");
+    assert!(!g0.beam_firing && !g1.beam_firing, "no beam may remain firing after drill ends");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cutting_laser_hunt_players_uses_laser_reach_closes_and_tracks_with_aim_weapon() {
+    // Verify Step::drill_reach_m / drill_standoff_m use 12 km for Cutting Laser, not 43 km.
+    let step: crate::step::Step = serde_json::from_value(json!({
+        "do": "kite_drill",
+        "hunt_players": true,
+        "weapon": "Cutting Laser",
+        "moves": ["otherwise: keep my reach - 3 km, circle"],
+        "max_kills": 1,
+        "watch_s": 6.0,
+        "loot_kills": false,
+        "offline_after": false
+    }))
+    .unwrap();
+    assert_eq!(step.drill_reach_m(), Some(ghost_world::cast::LASER_KILL_RANGE_M));
+    assert_eq!(step.drill_standoff_m(), Some(9_000.0));
+
+    // Hunt a flying player 25 km away (outside 12 km Cutting Laser reach, inside default 86 km move-up).
+    let mut game = laser_game(2);
+    let mut quarry = Npc::player("p-hunt", "HuntQuarry", 42104, add(SHIP, [0.0, 25_000.0, 0.0]));
+    quarry.velocity = [35.0, 0.0, 0.0];
+    quarry.hull = 320.0;
+    game.npcs = vec![quarry];
+
+    let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+    let mut opts = RunOptions::by(overlay);
+    opts.limits.self_character_id = Some(OUR_PILOT);
+    opts.signals = Some(game.signals.clone());
+
+    let out = game
+        .share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await)
+        .await
+        .unwrap();
+    assert_eq!(out["hunt_players"], json!(true), "{out}");
+    assert_eq!(out["pilot"], json!(42104), "{out}");
+    assert_eq!(out["kills"], json!(1), "hunt_players with Cutting Laser must close and kill: {out}");
+    assert!(out["hits"].as_u64().unwrap_or(0) >= 8, "{out}");
+    let g0 = game.gun.as_ref().unwrap();
+    let g1 = game.second_gun.as_ref().unwrap();
+    assert!(!g0.shots.is_empty() && !g1.shots.is_empty(), "both lasers must fire");
+    assert!(!g0.aims.is_empty() && !g1.aims.is_empty(), "both lasers must track with aim_weapon");
+    assert!(!g0.stops.is_empty() && !g1.stops.is_empty(), "both lasers must call stop_weapon");
+    assert!(!g0.beam_firing && !g1.beam_firing);
 }

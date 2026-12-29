@@ -888,9 +888,12 @@ pub(crate) struct LeapGame {
     pub refuses: &'static [&'static str],
     /// What an Armilla among the `raiders` brings to the pilot's shell. Without it, one does nothing.
     pub corruption: Option<Corruption>,
-    /// A gun on the ship, with NPC ships around, and a second one of the same kind.
+    /// A gun on the ship, with NPC ships around, a second one, and optional extra guns (e.g. 5 Cutting Lasers).
     pub gun: Option<Gun>,
     pub second_gun: Option<Gun>,
+    pub extra_guns: Vec<Gun>,
+    /// Optional cap on simultaneously firing beam weapons (returns `game_error: refused` above cap).
+    pub max_concurrent_beams: Option<usize>,
     pub npcs: Vec<Npc>,
     /// Time from which on the game answers nothing, and how long the client waits for the first answer.
     pub mute_s: f64,
@@ -914,7 +917,7 @@ pub(crate) struct LeapGame {
     pub refiner: Option<Refiner>,
     /// Times after `jumped_s` of the steps of a jump, as in `JUMP_S`.
     pub jump_times: [f64; 4],
-    gear: Vec<(u64, &'static str)>,
+    pub(crate) gear: Vec<(u64, &'static str)>,
     plotted: Option<Plot>,
     /// Where the ship was as it plotted the cast to a point that is under way.
     cast_from: Option<Vec3>,
@@ -1215,6 +1218,8 @@ impl LeapGame {
             corruption: None,
             gun: None,
             second_gun: None,
+            extra_guns: Vec::new(),
+            max_concurrent_beams: None,
             npcs: Vec::new(),
             mute_s: f64::INFINITY,
             gives_up_after: Some(Duration::from_secs(45)),
@@ -3268,8 +3273,8 @@ impl LeapGame {
             "collect_output" => COLLECT_S + self.hold_slow_s,
             "stack_all" => self.order_s + self.hold_slow_s,
             "look_around" => READ_S,
-            // The gun takes a new aim as soon as the game hears of it.
-            "aim_weapon" => READ_S,
+            // The gun takes a new aim (and releases a held beam) as soon as the game hears of it.
+            "aim_weapon" | "stop_weapon" => READ_S,
             "activate_module" => self.engaged_s,
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
@@ -3352,7 +3357,7 @@ impl LeapGame {
     /// The first of the named events that has come since the last wait. The others are over then.
     fn next_event(&mut self, names: &[&str]) -> Option<Value> {
         let (now_s, mut emptied) = (self.time_s, RAILGUN_ID);
-        for gun in self.gun.iter_mut().chain(self.second_gun.iter_mut()) {
+        for gun in self.gun.iter_mut().chain(self.second_gun.iter_mut()).chain(self.extra_guns.iter_mut()) {
             if gun.empty_s.is_some_and(|at_s| now_s >= at_s) {
                 (gun.empty_s, emptied) = (None, gun.id);
                 self.events.push("module_empty");

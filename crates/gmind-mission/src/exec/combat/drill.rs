@@ -1027,11 +1027,48 @@ pub(super) struct Weapon {
     pub(super) cycle: Option<(Instant, bool)>,
     /// How soon after a shot it could fire again, at the soonest that the drill has seen.
     pub(super) ready_after_s: Option<f64>,
+    /// Whether this held-beam weapon is currently firing via `fire_weapon` and needs `aim_weapon` / `stop_weapon`.
+    pub(super) beam_firing: bool,
+    /// When the current beam firing session started.
+    pub(super) beam_started: Option<Instant>,
+    /// Epoch timestamp (ms) when the current beam firing session started.
+    pub(super) beam_started_ms: Option<u64>,
+    /// Target ship snapshot when the beam started firing.
+    pub(super) beam_target: Option<Value>,
+    /// Last aim direction sent to this beam via `fire_weapon` or `aim_weapon`.
+    pub(super) beam_aim: Option<Vec3>,
+    /// Number of successful `aim_weapon` updates sent during the current beam hold.
+    pub(super) beam_aim_updates: usize,
+    /// Target range (m) when the beam started firing.
+    pub(super) beam_range_m: f64,
+    /// Cumulative `drill.hits` when this beam hold began, to judge whether any hit landed during it.
+    pub(super) beam_hits_at_start: usize,
+    /// Earliest instant to retry firing this beam after a cooldown, heat, energy, or battery-cap refusal.
+    pub(super) beam_retry_at: Option<Instant>,
+    /// Whether a battery-cap refusal for this extra laser has already been logged.
+    pub(super) beam_skip_logged: bool,
 }
 
 impl Weapon {
     pub(super) fn new(module: ResolvedModule) -> Self {
-        Self { module, slugs: None, loading: false, spent: false, cycle: None, ready_after_s: None }
+        Self {
+            module,
+            slugs: None,
+            loading: false,
+            spent: false,
+            cycle: None,
+            ready_after_s: None,
+            beam_firing: false,
+            beam_started: None,
+            beam_started_ms: None,
+            beam_target: None,
+            beam_aim: None,
+            beam_aim_updates: 0,
+            beam_range_m: 0.0,
+            beam_hits_at_start: 0,
+            beam_retry_at: None,
+            beam_skip_logged: false,
+        }
     }
 }
 
@@ -1068,6 +1105,10 @@ pub(super) struct Drill<'a> {
     /// The guns to fire, each at its own pace, and the name of the first.
     pub(super) weapons: Vec<Weapon>,
     pub(super) weapon: String,
+    /// True when the drill's weapons are held beams (`Cutting Laser`, `Needle`, or `fire_mode == "beam"`).
+    pub(super) is_beam: bool,
+    /// Game-clock baseline timestamp (`list_game_messages` `time`) for draining dealt beam hits.
+    pub(super) beam_after: Option<f64>,
     /// The other guns of the name, which join the drill once the game shows them online.
     pub(super) idle: Vec<ResolvedModule>,
     /// True when an armed non-spar drill started with every fitted gun of its name offline, so all loaded,
@@ -1087,6 +1128,9 @@ pub(super) struct Drill<'a> {
     pub(super) ship_mps: f64,
     /// When the drill last looked at its target, by a look of its own or of its eyes.
     pub(super) sighted: Option<Instant>,
+    /// Most recent sight taken for `(ball_id, sight)`, reused by `shoot_beams` when `Eyes` already
+    /// refreshed it on its dedicated connection to stay well inside the 20 req/s wire budget.
+    pub(super) last_sight: Option<(Value, Sight)>,
     pub(super) eyes: &'a Eyes,
     /// How far off the course of each look put a target [`AHEAD_S`] later, by kind.
     pub(super) ahead: BTreeMap<String, Vec<f64>>,
@@ -1794,11 +1838,6 @@ async fn run_drill_engagement(
 ) -> Result<Value> {
     ctx.unarmed = params.unarmed;
     ctx.drills = !params.unarmed && params.ship.is_none();
-    if params.moves.is_none() && !opens.is_empty() {
-        params.moves = Some(helm::drill_strategy(&opens)?);
-        // As for a drill with moves of its own, which keeps its distance by them and fires at any speed.
-        (params.max_ship_mps, params.min_range_m, params.cross_mps) = (f64::INFINITY, None, None);
-    }
     let frail = ["Frail Mycena".to_owned()];
     if let Some(name) = params.ship {
         anyhow::ensure!(!name.trim().is_empty(), "kite_drill ship must not be empty");
@@ -1809,32 +1848,38 @@ async fn run_drill_engagement(
         anyhow::ensure!(params.kills_wanted.is_empty(), "kite_drill with ship cannot set kills_wanted");
         anyhow::ensure!(params.target_ball_id.is_none(), "kite_drill cannot set both ship and target_ball_id");
     }
-    let (weapons, idle, arm_all_offline) = if params.ship.is_some() {
+    let (weapons, idle, arm_all_offline, is_beam) = if params.ship.is_some() {
         let virtual_gun = ResolvedModule {
             module_id: Value::Null,
             type_name: "unarmed".into(),
             group_name: String::new(),
             online: false,
         };
-        (vec![Weapon::new(virtual_gun)], Vec::new(), false)
+        (vec![Weapon::new(virtual_gun)], Vec::new(), false, false)
     } else {
         let fitted = resolve_modules(client, &params.weapon).await.context("kite_drill weapon not fitted")?;
+        let is_beam = fitted.first().is_some_and(|m| is_beam_weapon_name(&m.type_name));
         // Every gun of the name that is online, or else the first, which the drill switches on (and once a target is
-        // confirmed in reach, every loaded, generator-safe fitted gun if all of them started offline). Any other gun
+        // confirmed in reach, every loaded, generator-safe fitted gun if all of them started offline, or for beams
+        // whenever any extra beam is still offline, since `gun_power` does not auto-arm Cutting Lasers). Any other gun
         // joins once it comes online, as one does that a mission switched on just before. A spar fires one.
         let (mut online, mut idle): (Vec<_>, Vec<_>) = fitted.into_iter().partition(|module| module.online);
-        let arm_all_offline = online.is_empty() && !idle.is_empty() && !params.unarmed && params.spar.is_none();
+        let arm_all_offline = (online.is_empty() || is_beam)
+            && !idle.is_empty()
+            && !params.unarmed
+            && params.spar.is_none();
         if online.is_empty() && !idle.is_empty() {
             online.push(idle.remove(0));
         }
         if params.spar.is_some() {
             (online, idle) = (online.into_iter().take(1).collect(), Vec::new());
         }
-        (online.into_iter().map(Weapon::new).collect(), idle, arm_all_offline)
+        (online.into_iter().map(Weapon::new).collect(), idle, arm_all_offline, is_beam)
     };
+    let old_max_range_m = params.max_range_m;
     if !params.unarmed
         && params.ship.is_none()
-        && let Some(reach_m) = ghost_world::wire::combat_weapon_range_m(&weapons[0].module.type_name)
+        && let Some(reach_m) = drill_weapon_range_m(&weapons[0].module.type_name)
     {
         if params.max_range_m > reach_m {
             params.move_up_m = params.move_up_m.max(params.max_range_m);
@@ -1843,6 +1888,16 @@ async fn run_drill_engagement(
         if let Some(min_m) = params.min_range_m.as_mut() {
             *min_m = min_m.min((reach_m - 2_000.0).max(0.0));
         }
+    }
+    let opens = if params.max_range_m < old_max_range_m && opens == default_pilot_attack_moves(old_max_range_m) {
+        default_pilot_attack_moves(params.max_range_m)
+    } else {
+        opens
+    };
+    if params.moves.is_none() && !opens.is_empty() {
+        params.moves = Some(helm::drill_strategy(&opens)?);
+        // As for a drill with moves of its own, which keeps its distance by them and fires at any speed.
+        (params.max_ship_mps, params.min_range_m, params.cross_mps) = (f64::INFINITY, None, None);
     }
     let params = &params;
     if params.ship.is_some()
@@ -1884,6 +1939,8 @@ async fn run_drill_engagement(
         },
         weapon: weapons[0].module.type_name.clone(),
         weapons,
+        is_beam,
+        beam_after: None,
         idle,
         arm_all_offline,
         capacitor_mj: 0.0,
@@ -1894,6 +1951,7 @@ async fn run_drill_engagement(
         judged_close: Vec::new(),
         ship_mps: 0.0,
         sighted: None,
+        last_sight: None,
         eyes: &eyes,
         ahead: BTreeMap::new(),
         slow_since: None,
@@ -2124,13 +2182,20 @@ pub(super) async fn leap_speed_mps(client: &mut impl GhostClient, ship: Option<&
 }
 
 impl Drill<'_> {
-    /// Shoots until there is a reason to end, which it returns, and then counts and logs the shots still on their way,
-    /// with what is known of them by then.
+    /// Shoots until there is a reason to end, which it returns, and then counts and logs the shots still on their way
+    /// (or releases any active held beams with `stop_weapon`), with what is known of them by then.
     pub(super) async fn run(
         &mut self,
         client: &mut impl GhostClient,
         ctx: &mut ExecContext<'_>,
     ) -> Result<String> {
+        if self.is_beam {
+            let ended = on_heap(|| self.shoot_beams(client, ctx)).await.map(|why| self.broke_off(ctx).unwrap_or(why));
+            self.stop_all_beams(client, "drill ended", ctx).await;
+            self.drain_beam_messages(client, ended.is_ok(), ctx).await;
+            self.credit_beam_late_kills(ctx);
+            return ended;
+        }
         let mut pending = Vec::new();
         let ended = on_heap(|| self.shoot(client, &mut pending, ctx)).await.map(|why| self.broke_off(ctx).unwrap_or(why));
         self.log_rest(client, &mut pending, ended.is_ok(), ctx).await;
@@ -2263,142 +2328,8 @@ impl Drill<'_> {
                     self.move_up(client, from_m, point, ctx).await?;
                     continue;
                 }
-                let remaining = self.params.watch.saturating_sub(self.watch_from.elapsed());
-                if self.scan_cone >= 10 && self.last_scan.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
-                    self.scan_cone = 0;
-                }
-                if self.raiders.is_empty()
-                    && self.params.spar.is_none()
-                    && self.params.ship.is_none()
-                    && !self.scan_unavailable
-                    && self.scan_cone < 10
-                    && remaining >= Duration::from_secs(2)
-                {
-                    if let Some(started) = self.scan_in_flight {
-                        if started.elapsed() >= crate::exec::scan::SCAN_LONGEST {
-                            self.scan_in_flight = None;
-                            self.scan_cone += 1;
-                            if self.scan_cone >= 10 {
-                                self.last_scan = Some(Instant::now());
-                            }
-                        }
-                    } else if self.scan_retry_at.is_none_or(|at| Instant::now() >= at) {
-                        self.scan_retry_at = None;
-                        if self.scanner_id.is_none() {
-                            match client.call("list_modules", json!({})).await {
-                                Ok(modules) => {
-                                    if let Some(id) = crate::exec::scan::online_scanner_id(&modules) {
-                                        self.scanner_id = Some(id);
-                                    } else {
-                                        self.scan_unavailable = true;
-                                    }
-                                }
-                                Err(_) => self.scan_unavailable = true,
-                            }
-                        }
-                        if let Some(scanner) = self.scanner_id.clone() {
-                            let _ = crate::exec::flight::ensure_uncloaked(client, ctx, "kite_drill scan").await?;
-                            let _ = client.wait_event(&[], Duration::ZERO).await;
-                            let dirs = crate::exec::scan::all_around_directions();
-                            let [x, y, z] = dirs[self.scan_cone];
-                            let cone = json!({
-                                "module_id": scanner,
-                                "angle": crate::exec::scan::CONE_ANGLE_DEG,
-                                "x": x,
-                                "y": y,
-                                "z": z,
-                            });
-                            let scan_ordered = Instant::now();
-                            match client.call("directional_scan", cone.clone()).await {
-                                Ok(_) => {
-                                    self.scan_in_flight = Some(scan_ordered);
-                                    ctx.options.log_decision(
-                                        "drill_scan",
-                                        json!({"why": "kite_drill", "cone": self.scan_cone + 1}),
-                                    );
-                                }
-                                Err(err) if format!("{err:#}").to_ascii_lowercase().contains("busy") => {
-                                    self.scan_in_flight = Some(scan_ordered);
-                                }
-                                Err(err) => {
-                                    let err_text = format!("{err:#}");
-                                    let within = scan_ordered.elapsed().min(crate::exec::scan::SCAN_LONGEST);
-                                    let retried = if !self.scan_cloak_broken
-                                        && crate::exec::flight::is_cloak_refusal(client, Some(&err_text), within)
-                                            .is_some()
-                                    {
-                                        self.scan_cloak_broken = true;
-                                        crate::exec::flight::break_cloak(
-                                            client,
-                                            ctx,
-                                            "kite_drill scan refused while cloaked",
-                                        )
-                                        .await?
-                                    } else {
-                                        false
-                                    };
-                                    if retried {
-                                        self.scan_retry_at = Some(Instant::now());
-                                    } else {
-                                        self.scan_unavailable = true;
-                                        ctx.options.log_decision(
-                                            "drill_scan",
-                                            json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": err_text}),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 if self.watch_from.elapsed() < self.params.watch {
-                    if let Some(started) = self.scan_in_flight {
-                        if let Ok(Some(ev)) = client.wait_event(&["scan_finished"], LOOK).await
-                            && ev["event"] == "scan_finished"
-                        {
-                            self.scan_in_flight = None;
-                            let within = started.elapsed().min(crate::exec::scan::SCAN_LONGEST);
-                            let is_energy = ev["payload"]["outcome"] == "failed"
-                                && ev["payload"]["reason"] == "NOT_ENOUGH_ENERGY";
-                            if is_energy {
-                                self.scan_retry_at =
-                                    Some(Instant::now() + up_to(Duration::from_secs(4), ctx.options.poll_interval));
-                            } else if let Err(err) = crate::exec::harvest::check_scan_within(client, &ev, within) {
-                                let err_text = format!("{err:#}");
-                                let retried = if !self.scan_cloak_broken
-                                    && crate::exec::flight::is_cloak_refusal(client, Some(&err_text), within)
-                                        .is_some()
-                                {
-                                    self.scan_cloak_broken = true;
-                                    crate::exec::flight::break_cloak(
-                                        client,
-                                        ctx,
-                                        "kite_drill scan refused while cloaked",
-                                    )
-                                    .await?
-                                } else {
-                                    false
-                                };
-                                if retried {
-                                    self.scan_retry_at = Some(Instant::now());
-                                } else {
-                                    self.scan_unavailable = true;
-                                    ctx.options.log_decision(
-                                        "drill_scan",
-                                        json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": err_text}),
-                                    );
-                                }
-                            } else {
-                                self.scan_cloak_broken = false;
-                                self.scan_cone += 1;
-                                if self.scan_cone >= 10 {
-                                    self.last_scan = Some(Instant::now());
-                                }
-                            }
-                        }
-                    } else {
-                        wait_out(client, LOOK).await;
-                    }
+                    self.scan_or_wait_without_target(client, ctx).await?;
                     continue;
                 }
                 let reach_km = self.params.max_range_m / 1000.0;
@@ -2554,6 +2485,1053 @@ impl Drill<'_> {
         for mut fired in std::mem::take(pending) {
             if fired.outcome.is_some() || self.judge(client, &mut fired, stayed).await {
                 fired.log(ctx.options.log.as_ref());
+            }
+        }
+    }
+
+    /// Runs one directional-scan cone step or waits `LOOK` while watching an empty grid.
+    async fn scan_or_wait_without_target(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        let remaining = self.params.watch.saturating_sub(self.watch_from.elapsed());
+        if self.scan_cone >= 10 && self.last_scan.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
+            self.scan_cone = 0;
+        }
+        if self.raiders.is_empty()
+            && self.params.spar.is_none()
+            && self.params.ship.is_none()
+            && !self.scan_unavailable
+            && self.scan_cone < 10
+            && remaining >= Duration::from_secs(2)
+        {
+            if let Some(started) = self.scan_in_flight {
+                if started.elapsed() >= crate::exec::scan::SCAN_LONGEST {
+                    self.scan_in_flight = None;
+                    self.scan_cone += 1;
+                    if self.scan_cone >= 10 {
+                        self.last_scan = Some(Instant::now());
+                    }
+                }
+            } else if self.scan_retry_at.is_none_or(|at| Instant::now() >= at) {
+                self.scan_retry_at = None;
+                if self.scanner_id.is_none() {
+                    match client.call("list_modules", json!({})).await {
+                        Ok(modules) => {
+                            if let Some(id) = crate::exec::scan::online_scanner_id(&modules) {
+                                self.scanner_id = Some(id);
+                            } else {
+                                self.scan_unavailable = true;
+                            }
+                        }
+                        Err(_) => self.scan_unavailable = true,
+                    }
+                }
+                if let Some(scanner) = self.scanner_id.clone() {
+                    let _ = crate::exec::flight::ensure_uncloaked(client, ctx, "kite_drill scan").await?;
+                    let _ = client.wait_event(&[], Duration::ZERO).await;
+                    let dirs = crate::exec::scan::all_around_directions();
+                    let [x, y, z] = dirs[self.scan_cone];
+                    let cone = json!({
+                        "module_id": scanner,
+                        "angle": crate::exec::scan::CONE_ANGLE_DEG,
+                        "x": x,
+                        "y": y,
+                        "z": z,
+                    });
+                    let scan_ordered = Instant::now();
+                    match client.call("directional_scan", cone).await {
+                        Ok(_) => {
+                            self.scan_in_flight = Some(scan_ordered);
+                            ctx.options.log_decision(
+                                "drill_scan",
+                                json!({"why": "kite_drill", "cone": self.scan_cone + 1}),
+                            );
+                        }
+                        Err(err) if format!("{err:#}").to_ascii_lowercase().contains("busy") => {
+                            self.scan_in_flight = Some(scan_ordered);
+                        }
+                        Err(err) => {
+                            let err_text = format!("{err:#}");
+                            let within = scan_ordered.elapsed().min(crate::exec::scan::SCAN_LONGEST);
+                            let retried = if !self.scan_cloak_broken
+                                && crate::exec::flight::is_cloak_refusal(client, Some(&err_text), within).is_some()
+                            {
+                                self.scan_cloak_broken = true;
+                                crate::exec::flight::break_cloak(
+                                    client,
+                                    ctx,
+                                    "kite_drill scan refused while cloaked",
+                                )
+                                .await?
+                            } else {
+                                false
+                            };
+                            if retried {
+                                self.scan_retry_at = Some(Instant::now());
+                            } else {
+                                self.scan_unavailable = true;
+                                ctx.options.log_decision(
+                                    "drill_scan",
+                                    json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": err_text}),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(started) = self.scan_in_flight {
+            if let Ok(Some(ev)) = client.wait_event(&["scan_finished"], LOOK).await
+                && ev["event"] == "scan_finished"
+            {
+                self.scan_in_flight = None;
+                let within = started.elapsed().min(crate::exec::scan::SCAN_LONGEST);
+                let is_energy = ev["payload"]["outcome"] == "failed"
+                    && ev["payload"]["reason"] == "NOT_ENOUGH_ENERGY";
+                if is_energy {
+                    self.scan_retry_at =
+                        Some(Instant::now() + up_to(Duration::from_secs(4), ctx.options.poll_interval));
+                } else if let Err(err) = crate::exec::harvest::check_scan_within(client, &ev, within) {
+                    let err_text = format!("{err:#}");
+                    let retried = if !self.scan_cloak_broken
+                        && crate::exec::flight::is_cloak_refusal(client, Some(&err_text), within).is_some()
+                    {
+                        self.scan_cloak_broken = true;
+                        crate::exec::flight::break_cloak(
+                            client,
+                            ctx,
+                            "kite_drill scan refused while cloaked",
+                        )
+                        .await?
+                    } else {
+                        false
+                    };
+                    if retried {
+                        self.scan_retry_at = Some(Instant::now());
+                    } else {
+                        self.scan_unavailable = true;
+                        ctx.options.log_decision(
+                            "drill_scan",
+                            json!({"why": "kite_drill", "cone": self.scan_cone + 1, "refused": err_text}),
+                        );
+                    }
+                } else {
+                    self.scan_cloak_broken = false;
+                    self.scan_cone += 1;
+                    if self.scan_cone >= 10 {
+                        self.last_scan = Some(Instant::now());
+                    }
+                }
+            }
+        } else {
+            wait_out(client, LOOK).await;
+        }
+        Ok(())
+    }
+
+    /// Direct aim `(muzzle, unit_direction, centre_range_m)` for an instantaneous held beam from `sight`,
+    /// compensating for look age without slow-slug projectile lead.
+    fn beam_aim(sight: &Sight) -> Option<(Vec3, Vec3, f64)> {
+        let age_s = sight.at.elapsed().as_secs_f64();
+        let (muzzle, _) = coasted(sight, age_s);
+        let target_pos = sight.course.map_or(sight.target, |course| course.place_after(age_s));
+        let to_target = sub(target_pos, muzzle);
+        let range_m = norm(to_target);
+        let dir = normalize(to_target)?;
+        Some((muzzle, dir, range_m))
+    }
+
+    /// Represents an instantaneous beam ray of length `reach_m` as a `SlugWay` for player-clearance checks.
+    fn beam_slug_way(muzzle: Vec3, dir: Vec3, reach_m: f64) -> SlugWay {
+        SlugWay {
+            from: muzzle,
+            velocity: scale(dir, BEAM_SPEED_MPS),
+            leaves_in_s: 0.0,
+            flight_s: (reach_m / BEAM_SPEED_MPS).max(1e-6),
+        }
+    }
+
+    fn any_beam_firing(&self) -> bool {
+        self.weapons.iter().any(|w| w.beam_firing)
+    }
+
+    /// Stops one firing beam weapon (sending `stop_weapon` when `send_stop` is true and armed) and
+    /// logs its `drill_shot` record.
+    async fn stop_beam(
+        &mut self,
+        client: &mut impl GhostClient,
+        gun: usize,
+        reason: &str,
+        send_stop: bool,
+        ctx: &ExecContext<'_>,
+    ) {
+        if !self.weapons.get(gun).is_some_and(|w| w.beam_firing) {
+            return;
+        }
+        let module_id = self.weapons[gun].module.module_id.clone();
+        if send_stop && !self.params.unarmed {
+            let _ = client.call("stop_weapon", json!({"module_id": &module_id})).await;
+        }
+        self.record_stopped_beam(gun, reason, ctx);
+    }
+
+    fn record_stopped_beam(&mut self, gun: usize, reason: &str, ctx: &ExecContext<'_>) {
+        let Some(weapon) = self.weapons.get_mut(gun) else { return };
+        if !weapon.beam_firing {
+            return;
+        }
+        weapon.beam_firing = false;
+        let started = weapon.beam_started.take();
+        let started_ms = weapon.beam_started_ms.take().unwrap_or_else(now_ms);
+        let target = weapon.beam_target.take().unwrap_or(Value::Null);
+        let aim = weapon.beam_aim.take();
+        let aim_updates = std::mem::take(&mut weapon.beam_aim_updates);
+        let range_m = weapon.beam_range_m;
+        let hits_at_start = weapon.beam_hits_at_start;
+        let type_name = weapon.module.type_name.clone();
+        let module_id = weapon.module.module_id.clone();
+
+        self.shots += 1;
+        let hit = self.hits > hits_at_start;
+        if !hit && !self.params.unarmed {
+            self.misses += 1;
+        }
+        if let Some(sink) = ctx.options.log.as_ref() {
+            let record = json!({
+                "shot": self.shots,
+                "fired_ms": started_ms,
+                "weapon": type_name,
+                "module_id": module_id,
+                "target_ball_id": target["ball_id"],
+                "target_type": ship_type_label(&target),
+                "range_m": range_m,
+                "aim": aim,
+                "beam": true,
+                "duration_s": started.map_or(0.0, |at| at.elapsed().as_secs_f64()),
+                "aim_updates": aim_updates,
+                "hit": hit,
+                "stop_reason": reason,
+                "unarmed": self.params.unarmed.then_some(true),
+            });
+            sink.write("decision", "drill_shot", record);
+        }
+    }
+
+    /// Releases every actively firing beam with `stop_weapon` immediately, drains any final dealt hit
+    /// messages once, and logs the completed `drill_shot` records. Idempotent when no beam is firing.
+    async fn stop_all_beams(
+        &mut self,
+        client: &mut impl GhostClient,
+        reason: &str,
+        ctx: &ExecContext<'_>,
+    ) {
+        let active: Vec<usize> = self
+            .weapons
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.beam_firing)
+            .map(|(i, _)| i)
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        if !self.params.unarmed {
+            for &gun in &active {
+                let module_id = self.weapons[gun].module.module_id.clone();
+                let _ = client.call("stop_weapon", json!({"module_id": module_id})).await;
+            }
+        }
+        self.drain_beam_messages(client, true, ctx).await;
+        for gun in active {
+            self.record_stopped_beam(gun, reason, ctx);
+        }
+    }
+
+    /// Drains all unclaimed dealt combat messages since `self.beam_after`, updating `hits`, `damage`,
+    /// `bursts`, `last_hits`, and immediate kills.
+    async fn drain_beam_messages(
+        &mut self,
+        client: &mut impl GhostClient,
+        stayed: bool,
+        ctx: &ExecContext<'_>,
+    ) {
+        if self.params.unarmed || self.params.ship.is_some() {
+            return;
+        }
+        let messages = all_told_after(client, self.beam_after, &mut self.claimed).await;
+        if messages.is_empty() {
+            return;
+        }
+        let active_target = self
+            .target
+            .clone()
+            .or_else(|| self.weapons.iter().find_map(|w| w.beam_target.clone()));
+        let last_pos = self.track.seen.last().map(|s| s.target).unwrap_or([0.0; 3]);
+        for told in messages {
+            let hit = told["hit"] == true;
+            let damage = told["damage"].as_f64().unwrap_or(0.0);
+            let hit_ms = now_ms();
+            if hit {
+                self.misfires.clear();
+                self.hits += 1;
+                self.damage += damage;
+                self.hardest = self.hardest.max(damage);
+                self.first_hit_ms.get_or_insert(hit_ms);
+                (self.unmet, self.rounds, self.round_way) = (None, 0, None);
+                (self.spot_proved, self.unmet_blocked, self.spot_unmet_blocks) = (true, false, 0);
+                if let Some(ref target) = active_target {
+                    let ball_id = &target["ball_id"];
+                    self.doubted.take_if(|d| d == ball_id);
+                    if self.bursts.last().is_none_or(|b| b.ball_id != *ball_id || b.leaps != self.leap_pulses) {
+                        self.bursts.push(Burst {
+                            ball_id: ball_id.clone(),
+                            kind: ship_type_label(target).map(str::to_owned),
+                            leaps: self.leap_pulses,
+                            from_ms: hit_ms,
+                            to_ms: hit_ms,
+                            shots: 0,
+                            damage: Vec::new(),
+                        });
+                    }
+                    if let Some(burst) = self.bursts.last_mut() {
+                        burst.shots += 1;
+                        burst.to_ms = burst.to_ms.max(hit_ms);
+                        burst.damage.push(damage);
+                    }
+                    self.last_hits.retain(|(id, ..)| id != ball_id);
+                    self.last_hits.push((ball_id.clone(), hit_ms, last_pos));
+                }
+            }
+            if stayed
+                && told["kill"] == true
+                && let Some(ref target) = active_target
+                && !self.killed.contains(&target["ball_id"])
+            {
+                let ball_id = &target["ball_id"];
+                let record = json!({
+                    "target_ball_id": ball_id,
+                    "target_type": ship_type_label(target),
+                    "fired_ms": self.first_shot_ms.unwrap_or(hit_ms),
+                });
+                ctx.options.log_decision("drill_kill", record);
+                self.count_kill(target, last_pos);
+            }
+        }
+    }
+
+    /// Credits kills for targets hit by our beams that disappeared from `list_ships` while in reach.
+    fn credit_beam_late_kills(&mut self, ctx: &ExecContext<'_>) {
+        if self.params.unarmed {
+            self.dropped.clear();
+            return;
+        }
+        for target in std::mem::take(&mut self.dropped) {
+            let ball_id = &target["ball_id"];
+            if self.killed.contains(ball_id) {
+                continue;
+            }
+            let Some(&(_, fired_ms, at)) = self.last_hits.iter().find(|(id, ..)| id == ball_id) else {
+                continue;
+            };
+            let record = json!({
+                "target_ball_id": ball_id,
+                "target_type": ship_type_label(&target),
+                "fired_ms": fired_ms,
+            });
+            ctx.options.log_decision("drill_kill", record);
+            self.count_kill(&target, at);
+        }
+    }
+
+    /// Handles `beam_failed` and `module_empty` events for held beam weapons.
+    async fn handle_beam_event(
+        &mut self,
+        client: &mut impl GhostClient,
+        event: &Value,
+        ctx: &ExecContext<'_>,
+    ) {
+        if self.params.unarmed {
+            return;
+        }
+        let kind = event["event"].as_str().unwrap_or("");
+        let payload = &event["payload"];
+        let mid = &payload["module_id"];
+        let matched = (!mid.is_null() && *mid != json!(0))
+            .then(|| self.weapons.iter().position(|w| w.module.module_id == *mid))
+            .flatten();
+
+        if kind == "module_empty" {
+            if let Some(gun) = matched {
+                self.stop_beam(client, gun, "module empty", true, ctx).await;
+                let module_id = self.weapons[gun].module.module_id.clone();
+                if !self.weapons[gun].loading && !self.weapons[gun].spent {
+                    match load(client, &module_id).await {
+                        Some(true) => self.weapons[gun].loading = true,
+                        Some(false) => {}
+                        None => self.weapons[gun].spent = true,
+                    }
+                }
+                self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+            }
+            return;
+        }
+
+        if kind != "beam_failed" {
+            return;
+        }
+        let reason = payload["reason"].as_str().unwrap_or("beam_failed");
+        let lower = reason.to_ascii_lowercase();
+        ctx.options.log_decision(
+            "drill_beam_failed",
+            json!({"module_id": mid, "reason": reason, "cause": payload["cause"]}),
+        );
+        if let Some(gun) = matched {
+            self.stop_beam(client, gun, reason, true, ctx).await;
+            if lower.contains("nocharges") || lower.contains("empty") {
+                let module_id = self.weapons[gun].module.module_id.clone();
+                match load(client, &module_id).await {
+                    Some(true) => self.weapons[gun].loading = true,
+                    Some(false) => {}
+                    None => self.weapons[gun].spent = true,
+                }
+                self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+            } else if lower.contains("toohot") {
+                self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_HOT_BACKOFF);
+            } else {
+                self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+            }
+        } else if lower.contains("notenoughenergy") {
+            self.stop_all_beams(client, reason, ctx).await;
+            let retry_at = Instant::now() + BEAM_RETRY_AFTER;
+            for w in &mut self.weapons {
+                w.beam_retry_at = Some(retry_at);
+            }
+        } else if lower.contains("nocharges") {
+            let firing: Vec<usize> = self
+                .weapons
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.beam_firing)
+                .map(|(i, _)| i)
+                .collect();
+            for gun in firing {
+                let module_id = self.weapons[gun].module.module_id.clone();
+                if let Some(ch) = charges(client, &module_id).await
+                    && ch["loaded"].is_null()
+                {
+                    self.stop_beam(client, gun, reason, true, ctx).await;
+                    match load(client, &module_id).await {
+                        Some(true) => self.weapons[gun].loading = true,
+                        Some(false) => {}
+                        None => self.weapons[gun].spent = true,
+                    }
+                    self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+                }
+            }
+        } else if lower.contains("toohot") {
+            let held = self.held_up(client).await;
+            let to_stop: Vec<usize> = self
+                .weapons
+                .iter()
+                .enumerate()
+                .filter(|(i, w)| w.beam_firing && matches!(held.get(*i).and_then(Option::as_deref), Some("cooldown" | "offline" | "empty")))
+                .map(|(i, _)| i)
+                .collect();
+            for gun in to_stop {
+                self.stop_beam(client, gun, reason, true, ctx).await;
+                self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_HOT_BACKOFF);
+            }
+        }
+    }
+
+    /// Runs a held-beam combat drill (`Cutting Laser` / `Needle` / `fire_mode == "beam"`):
+    /// fires every runnable beam simultaneously with `fire_weapon`, keeps each active beam aimed at
+    /// the target with `aim_weapon`, and releases every active beam with `stop_weapon` whenever the
+    /// drill holds fire, switches targets, leaps, breaks off, or ends.
+    pub(super) async fn shoot_beams(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<String> {
+        let vitals = client.call("get_vitals", json!({})).await?;
+        ctx.baseline_hull_damage = vitals["hull_damage"].as_f64().unwrap_or(0.0);
+        if self.params.ship.is_none() {
+            self.beam_after = Some(
+                messages(client)
+                    .await
+                    .and_then(|told| told.last().and_then(|m| m["time"].as_f64()))
+                    .unwrap_or(0.0),
+            );
+        }
+        let weapon = self.weapon.clone();
+        let pause = SOON.min(ctx.options.poll_interval);
+        let mut patience = Patience::new(READY_LOOKS, pause);
+        let mut looked: Option<Instant> = None;
+        let mut last_msg_drain = Instant::now();
+        let mut switching = vec![false; self.weapons.len()];
+
+        loop {
+            self.eyes.set_fires(false);
+            self.take_in();
+            self.log_moved(ctx);
+
+            if let Some(why) = self.broke_off(ctx) {
+                self.stop_all_beams(client, "broke off", ctx).await;
+                return Ok(why);
+            }
+
+            // Drain any already-queued `beam_failed` / `module_empty` events without blocking.
+            for _ in 0..16 {
+                match client.wait_event(&["beam_failed", "module_empty"], Duration::ZERO).await {
+                    Ok(Some(ev)) => self.handle_beam_event(client, &ev, ctx).await,
+                    _ => break,
+                }
+            }
+
+            // Periodic 1 s look (safety, list_ships, capacitor, target presence, stack yield).
+            let did_look = if looked.is_none_or(|at| at.elapsed() >= LOOK) {
+                let prev_target = self.target.as_ref().map(|t| t["ball_id"].clone());
+                on_heap(|| self.look(client, ctx)).await?;
+                looked = Some(Instant::now());
+                self.drain_beam_messages(client, true, ctx).await;
+                last_msg_drain = Instant::now();
+                if self.target.as_ref().map(|t| &t["ball_id"]) != prev_target.as_ref() {
+                    self.stop_all_beams(client, "target changed or gone", ctx).await;
+                    self.credit_beam_late_kills(ctx);
+                } else if !self.dropped.is_empty() {
+                    self.credit_beam_late_kills(ctx);
+                }
+                true
+            } else {
+                false
+            };
+
+            if !did_look && self.any_beam_firing() && last_msg_drain.elapsed() >= LOOKS_EVERY {
+                self.drain_beam_messages(client, true, ctx).await;
+                last_msg_drain = Instant::now();
+            }
+
+            if let Some(why) = self.broke_off(ctx) {
+                self.stop_all_beams(client, "broke off", ctx).await;
+                return Ok(why);
+            }
+            if let Some(why) = self.pilot_ended.take() {
+                self.stop_all_beams(client, "pilot ended", ctx).await;
+                return Ok(why);
+            }
+            if let Some(why) = self.ship_refused.take() {
+                self.stop_all_beams(client, "ship refused", ctx).await;
+                self.eyes.set_steers(false);
+                self.eyes.watch(None);
+                self.eyes.let_go_first().await;
+                return Ok(why);
+            }
+            if let Some(id) = self.yields_to.take() {
+                self.stop_all_beams(client, "yielded to stack", ctx).await;
+                return Ok(format!("mission \"{id}\" was put on the stack"));
+            }
+            if !self.any_beam_firing() && self.misfires.len() >= MISFIRES {
+                return Ok(format!("the {weapon} does not fire: {}", self.misfires.join("; ")));
+            }
+            let done = if self.has_enough_kills() {
+                Some("enough targets destroyed")
+            } else if !self.any_beam_firing() && self.shots >= self.params.max_shots.max(1) {
+                Some("all shots fired")
+            } else {
+                None
+            };
+            if let Some(why) = done {
+                self.stop_all_beams(client, why, ctx).await;
+                self.eyes.set_steers(false);
+                self.eyes.let_go_first().await;
+                if let Some(why) = self.broke_off(ctx) {
+                    return Ok(why);
+                }
+                if self.loot_next(client, ctx).await? {
+                    looked = None;
+                    continue;
+                }
+                return Ok(why.into());
+            }
+            let near = self.params.abort_other_m.unwrap_or(0.0);
+            if let Some(label) = self
+                .others
+                .iter()
+                .find(|ship| within(ship, near))
+                .map(|ship| ship_type_label(ship).unwrap_or("another ship").to_owned())
+            {
+                self.stop_all_beams(client, "other ship too close", ctx).await;
+                return Ok(format!("{label} within {:.0} km", near / 1000.0));
+            }
+            if self.params.ship.is_none() && self.params.min_range_m.is_some() {
+                let min_m = self.params.min_range_m.unwrap_or(0.0);
+                let target_id = self.target.as_ref().map(|t| &t["ball_id"]);
+                let close_other_npc = self
+                    .raiders
+                    .iter()
+                    .chain(&self.others)
+                    .any(|s| s["npc"] == true && within(s, min_m) && target_id != Some(&s["ball_id"]));
+                if close_other_npc {
+                    self.stop_all_beams(client, "leaping from close raiders", ctx).await;
+                    if self.leap_out(client, ctx).await? {
+                        looked = None;
+                        continue;
+                    }
+                }
+            }
+
+            // No target currently in reach: stop beams, loot/go-round/move-up/scan/watch.
+            if self.target.is_none() {
+                self.stop_all_beams(client, "no target in reach", ctx).await;
+                self.eyes.let_go_first().await;
+                if let Some(why) = self.broke_off(ctx) {
+                    return Ok(why);
+                }
+                self.guards.retain(|guard| self.raiders.iter().any(|ship| ship["ball_id"] == *guard));
+                if self.loot_next(client, ctx).await? {
+                    looked = None;
+                    continue;
+                }
+                if let Some((_, what)) = self.blocked.first().cloned() {
+                    if self.go_round(client, ctx).await? {
+                        looked = None;
+                        continue;
+                    }
+                    return Ok(format!("line blocked by {what}"));
+                }
+                if self.params.ship.is_none()
+                    && let Some((from_m, point)) = self.plan_move_up(client, ctx).await
+                {
+                    self.move_up(client, from_m, point, ctx).await?;
+                    looked = None;
+                    continue;
+                }
+                if self.watch_from.elapsed() < self.params.watch {
+                    self.scan_or_wait_without_target(client, ctx).await?;
+                    looked = None;
+                    continue;
+                }
+                let reach_km = self.params.max_range_m / 1000.0;
+                if let Some(pilot_id) = self.params.pilot {
+                    return Ok(format!("pilot {pilot_id} is not within {reach_km:.0} km"));
+                }
+                if let Some(name) = self.params.ship {
+                    return Ok(format!("{NO_SHIP} \"{name}\" within {reach_km:.0} km"));
+                }
+                let types: Vec<_> = self.allowed_types.iter().filter(|kind| self.wants_kind(kind)).collect();
+                return Ok(format!("{NO_TARGET} {types:?} within {reach_km:.0} km"));
+            }
+
+            let target = self.target.clone().expect("checked Some above");
+
+            // Check target Displacement Shield (both before opening fire and mid-fight while beams run).
+            if !self.params.unarmed
+                && let Some(pilot_id) = self.params.pilot
+                && let Some(feed) = &ctx.limits.shield_feed
+            {
+                let ship_name = target["name"].as_str().unwrap_or("");
+                let reading = feed.lookup_fresh(pilot_id, ship_name, now_ms());
+                let who = target["pilot_name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("target");
+                if reading.state.is_raised() {
+                    self.stop_all_beams(client, "target shield raised", ctx).await;
+                    let summary = reading.summary();
+                    if !self.shield_hold_logged {
+                        self.shield_hold_logged = true;
+                        ctx.options.log_decision(
+                            "drill_shield_hold",
+                            json!({
+                                "pilot": pilot_id,
+                                "pilot_name": who,
+                                "ship": ship_name,
+                                "target_shield": reading,
+                            }),
+                        );
+                        ctx.options.say(&format!(
+                            "kite_drill holding fire on {who} ({ship_name}): shield {summary}"
+                        ));
+                    }
+                    let since = *self.shield_held_since.get_or_insert_with(Instant::now);
+                    self.held_for_shield = Some(reading);
+                    if self.params.watch.is_zero() || since.elapsed() >= self.params.watch {
+                        return Ok(format!("target shield is {summary} (held fire)"));
+                    }
+                    patience = Patience::new(READY_LOOKS, pause);
+                    tokio::select! {
+                        biased;
+                        () = self.eyes.broke.notified() => {}
+                        _ = client.wait_event(&[], LOOK) => {}
+                    }
+                    continue;
+                } else if self.shield_hold_logged {
+                    self.shield_hold_logged = false;
+                    self.shield_held_since = None;
+                    self.held_for_shield = None;
+                    let summary = reading.summary();
+                    ctx.options.log_decision(
+                        "drill_shield_clear",
+                        json!({
+                            "pilot": pilot_id,
+                            "pilot_name": who,
+                            "ship": ship_name,
+                            "target_shield": reading,
+                        }),
+                    );
+                    ctx.options.say(&format!(
+                        "kite_drill shield clear on {who} ({ship_name}): {summary}"
+                    ));
+                }
+            }
+
+            // Bring any offline Cutting Lasers with lenses and power headroom online once target is confirmed.
+            if self.arm_all_offline {
+                self.arm_all_offline = false;
+                let wanted: Vec<ResolvedModule> = self
+                    .weapons
+                    .iter()
+                    .map(|w| w.module.clone())
+                    .chain(self.idle.iter().cloned())
+                    .collect();
+                let why = if self.params.pilot.is_some() {
+                    "pilot drill passed checks"
+                } else {
+                    "a beam drill arms its lasers"
+                };
+                let armed = crate::exec::gun_power::arm_drill_weapons(client, &wanted, ctx.options, why).await;
+                if !armed.is_empty() {
+                    let (joined, rest): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut self.idle).into_iter().partition(|m| armed.contains(&m.module_id));
+                    self.idle = rest;
+                    self.weapons.extend(joined.into_iter().map(Weapon::new));
+                    switching.resize(self.weapons.len(), false);
+                }
+            }
+
+            // Do not hold beams across a helm Leap; release cleanly and resume as soon as the Leap drops.
+            if self.params.moves.is_some() && self.eyes.leaps.get() {
+                self.stop_all_beams(client, "helm leaping", ctx).await;
+                patience = Patience::new(READY_LOOKS, pause);
+                tokio::select! {
+                    biased;
+                    () = self.eyes.broke.notified() => {}
+                    _ = client.wait_event(&["beam_failed", "module_empty"], BEAM_AIM_EVERY) => {}
+                }
+                continue;
+            }
+
+            let (sight, used_cached_sight) = match self.last_sight.as_ref().filter(|(id, s)| {
+                *id == target["ball_id"] && s.at.elapsed() < Duration::from_millis(350)
+            }) {
+                Some((_, s)) => (Some(s.clone()), true),
+                None => (self.sight(client).await, false),
+            };
+            let Some(sight) = sight else {
+                self.stop_all_beams(client, "target out of sight", ctx).await;
+                looked = None;
+                continue;
+            };
+
+            if self.params.min_range_m.is_some_and(|min_m| self.leaps && norm(sub(sight.target, sight.ship)) < min_m) {
+                self.stop_all_beams(client, "backing off", ctx).await;
+                if self.back_off(client, &sight, ctx).await {
+                    looked = None;
+                    continue;
+                }
+            }
+
+            let Some((muzzle, aim_dir, range_m)) = Self::beam_aim(&sight) else {
+                self.stop_all_beams(client, "no aim direction", ctx).await;
+                continue;
+            };
+            let surface_m = (range_m - sight.target_radius_m).max(0.0);
+            if surface_m > self.params.max_range_m + 50.0 {
+                self.stop_all_beams(client, "target out of range", ctx).await;
+                looked = None;
+                continue;
+            }
+
+            if self.params.ship.is_none() {
+                let beam_way = [Self::beam_slug_way(muzzle, aim_dir, self.params.max_range_m)];
+                match (
+                    self.passers.clear_of(&beam_way, &self.others),
+                    self.passers.clear_of(&beam_way, &self.friends),
+                ) {
+                    (Some(false), _) => {
+                        self.stop_all_beams(client, "player ship near line of fire", ctx).await;
+                        return Ok("a player ship is near the line of fire".into());
+                    }
+                    (_, Some(false)) => {
+                        self.stop_all_beams(client, "friend near line of fire", ctx).await;
+                        self.pass_over(client).await;
+                        looked = None;
+                        continue;
+                    }
+                    (None, _) | (_, None) => {
+                        self.stop_all_beams(client, "waiting for passer course", ctx).await;
+                        wait_out(client, Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    (Some(true), Some(true)) => {}
+                }
+                let ball_id = target["ball_id"].clone();
+                if let Some(what) = slug_blocker(&sight, ctx.options) {
+                    self.stop_all_beams(client, "line blocked", ctx).await;
+                    self.block(ball_id, what, ctx);
+                    continue;
+                }
+                if !self.any_beam_firing()
+                    && let Some(what) = blocker(client, &ball_id, range_m).await
+                {
+                    self.block(ball_id, what, ctx);
+                    continue;
+                }
+            }
+
+            // Capacitor guard: drop beams before starving the escape Leap reserve.
+            if self.any_beam_firing() && self.capacitor_mj < BEAM_MIN_CAP_MJ {
+                self.stop_all_beams(client, "short of capacitor", ctx).await;
+                wait_for(client, &[], LOOK).await;
+                continue;
+            }
+
+            // Refresh aim on every currently firing beam when direction has moved.
+            let firing_indices: Vec<usize> = self
+                .weapons
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.beam_firing)
+                .map(|(i, _)| i)
+                .collect();
+            let mut aim_calls = 0usize;
+            for gun in firing_indices {
+                if self.eyes.breaks_off.borrow().is_some() {
+                    break;
+                }
+                let unchanged = self.weapons[gun]
+                    .beam_aim
+                    .is_some_and(|prev| dot(prev, aim_dir) >= 0.999_999_995);
+                if unchanged {
+                    continue;
+                }
+                if self.params.unarmed {
+                    self.weapons[gun].beam_aim = Some(aim_dir);
+                    self.weapons[gun].beam_aim_updates += 1;
+                    continue;
+                }
+                aim_calls += 1;
+                let module_id = self.weapons[gun].module.module_id.clone();
+                match client.call("aim_weapon", weapon_aim_order(&module_id, aim_dir)).await {
+                    Ok(_) => {
+                        self.weapons[gun].beam_aim = Some(aim_dir);
+                        self.weapons[gun].beam_aim_updates += 1;
+                    }
+                    Err(err) => {
+                        let lower = format!("{err:#}").to_ascii_lowercase();
+                        if lower.contains("not_firing") || lower.contains("not firing") {
+                            self.stop_beam(client, gun, "dropped by game", false, ctx).await;
+                            self.weapons[gun].beam_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                        }
+                    }
+                }
+            }
+
+            if self.eyes.breaks_off.borrow().is_some() {
+                continue;
+            }
+
+            // Check `list_abilities` when any idle laser is eligible to fire or on the 1 s look tick
+            // (to catch newly-online lasers or a firing laser that silently went empty/offline/cooldown).
+            let now = Instant::now();
+            let has_eligible_idle = self.weapons.iter().any(|w| {
+                !w.beam_firing && !w.spent && w.beam_retry_at.is_none_or(|at| now >= at)
+            });
+            let mut last_held_why: Option<String> = None;
+            if has_eligible_idle || did_look || !self.any_beam_firing() {
+                let held_up = self.held_up(client).await;
+                switching.resize(self.weapons.len(), false);
+
+                // Stop any firing laser that `list_abilities` reports empty/offline/cooldown after startup grace.
+                for (gun, held) in held_up.iter().enumerate() {
+                    if self.weapons[gun].beam_firing
+                        && self.weapons[gun]
+                            .beam_started
+                            .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
+                        && let Some(why @ ("empty" | "offline" | "cooldown")) = held.as_deref()
+                    {
+                        self.stop_beam(client, gun, why, true, ctx).await;
+                        self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+                    }
+                }
+
+                // Reload empty lasers and bring offline lasers online.
+                for ((weapon_slot, held), switching_slot) in
+                    self.weapons.iter_mut().zip(&held_up).zip(&mut switching)
+                {
+                    let why = held.as_deref();
+                    weapon_slot.loading &= why.is_some();
+                    if why == Some("empty") && !weapon_slot.loading && !weapon_slot.spent {
+                        let module_id = weapon_slot.module.module_id.clone();
+                        match load(client, &module_id).await {
+                            Some(true) => weapon_slot.loading = true,
+                            Some(false) => {}
+                            None => weapon_slot.spent = true,
+                        }
+                    }
+                    if why == Some("offline") && !*switching_slot {
+                        let module_id = weapon_slot.module.module_id.clone();
+                        let on = json!({"module_id": &module_id, "online": true});
+                        if client.call("set_module_online", on).await.is_ok() {
+                            *switching_slot = true;
+                            ctx.options.gun_power.note(std::slice::from_ref(&module_id), true);
+                        }
+                    }
+                }
+                if self.weapons.iter().all(|w| w.spent) && !self.any_beam_firing() {
+                    return Ok(format!("the {weapon} stays \"out of charges\""));
+                }
+
+                // Fire every runnable non-firing laser.
+                let can_open_more = self.capacitor_mj >= BEAM_START_CAP_MJ
+                    && self.ship_mps <= self.params.max_ship_mps
+                    && (self.any_beam_firing() || self.shots < self.params.max_shots.max(1));
+                let ready: Vec<usize> = if can_open_more {
+                    (0..self.weapons.len())
+                        .filter(|&gun| {
+                            !self.weapons[gun].beam_firing
+                                && !self.weapons[gun].spent
+                                && held_up[gun].is_none()
+                                && self.weapons[gun].beam_retry_at.is_none_or(|at| now >= at)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                if !ready.is_empty() {
+                    let mut pilot_ok = true;
+                    if !self.any_beam_firing()
+                        && let Some(pilot_id) = self.params.pilot
+                    {
+                        match self.verify_pilot_before_fire(client, pilot_id, &target, ctx).await {
+                            PilotCheck::Ok => {}
+                            PilotCheck::Hold => pilot_ok = false,
+                            PilotCheck::End(why) => {
+                                self.pilot_ended = Some(why);
+                                pilot_ok = false;
+                            }
+                        }
+                    }
+                    if pilot_ok {
+                        for gun in ready {
+                            if self.eyes.breaks_off.borrow().is_some() {
+                                break;
+                            }
+                            let module_id = self.weapons[gun].module.module_id.clone();
+                            let fired_ok = if self.params.unarmed {
+                                Ok(json!({"issued": true}))
+                            } else {
+                                client.call("fire_weapon", weapon_aim_order(&module_id, aim_dir)).await
+                            };
+                            match fired_ok {
+                                Ok(_) => {
+                                    let started_ms = now_ms();
+                                    let w = &mut self.weapons[gun];
+                                    w.beam_firing = true;
+                                    w.beam_started = Some(Instant::now());
+                                    w.beam_started_ms = Some(started_ms);
+                                    w.beam_target = Some(target.clone());
+                                    w.beam_aim = Some(aim_dir);
+                                    w.beam_aim_updates = 0;
+                                    w.beam_range_m = range_m;
+                                    w.beam_hits_at_start = self.hits;
+                                    w.beam_retry_at = None;
+                                    self.slugs_fired += 1;
+                                    self.first_shot_ms.get_or_insert(started_ms);
+                                    self.misfires.clear();
+                                }
+                                Err(err) => {
+                                    let msg = format!("{err:#}");
+                                    let lower = msg.to_ascii_lowercase();
+                                    if lower.contains("empty") || lower.contains("nocharges") {
+                                        match load(client, &module_id).await {
+                                            Some(true) => self.weapons[gun].loading = true,
+                                            Some(false) => {}
+                                            None => self.weapons[gun].spent = true,
+                                        }
+                                        self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+                                    } else if lower.contains("cooldown")
+                                        || lower.contains("toohot")
+                                        || lower.contains("active")
+                                    {
+                                        self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+                                    } else if self.any_beam_firing() {
+                                        // Another beam is already firing (for example concurrent battery / Handling
+                                        // Room cap reached on an extra laser): back off this laser cleanly without
+                                        // aborting the firing beams.
+                                        if !self.weapons[gun].beam_skip_logged {
+                                            self.weapons[gun].beam_skip_logged = true;
+                                            ctx.options.log_decision(
+                                                "drill_beam_skipped",
+                                                json!({"module_id": &module_id, "reason": &msg}),
+                                            );
+                                        }
+                                        self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_REFUSED_BACKOFF);
+                                    } else {
+                                        self.misfires.push(msg);
+                                        self.weapons[gun].beam_retry_at = Some(Instant::now() + BEAM_RETRY_AFTER);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !self.any_beam_firing() {
+                    if self.capacitor_mj < BEAM_START_CAP_MJ {
+                        last_held_why = Some("short of capacitor".into());
+                    } else if self.ship_mps > self.params.max_ship_mps {
+                        last_held_why = Some("ship moving too fast".into());
+                    } else {
+                        let mut whys: Vec<&str> = held_up.iter().filter_map(Option::as_deref).collect();
+                        whys.sort_unstable();
+                        whys.dedup();
+                        last_held_why = Some(if whys.is_empty() {
+                            "cooldown".into()
+                        } else {
+                            whys.join(", ")
+                        });
+                    }
+                }
+            }
+
+            if self.any_beam_firing() {
+                patience = Patience::new(READY_LOOKS, pause);
+                let calls_per_tick = aim_calls.max(1)
+                    + if used_cached_sight { 0 } else { 2 + self.players().len() };
+                let aim_pace = Duration::from_millis((calls_per_tick as u64 * 100).max(250));
+                let ev = tokio::select! {
+                    biased;
+                    () = self.eyes.broke.notified() => None,
+                    ev = client.wait_event(&["beam_failed", "module_empty"], aim_pace) => ev.ok().flatten(),
+                };
+                if let Some(ev) = ev {
+                    self.handle_beam_event(client, &ev, ctx).await;
+                }
+            } else {
+                if !patience.lasts(pause) {
+                    let why = last_held_why.unwrap_or_else(|| "not ready".into());
+                    return Ok(format!("the {weapon} stays \"{why}\""));
+                }
+                let ev = tokio::select! {
+                    biased;
+                    () = self.eyes.broke.notified() => None,
+                    ev = client.wait_event(&["beam_failed", "module_empty"], pause) => ev.ok().flatten(),
+                };
+                if let Some(ev) = ev {
+                    self.handle_beam_event(client, &ev, ctx).await;
+                }
             }
         }
     }
@@ -3803,6 +4781,7 @@ impl Drill<'_> {
                 }
             }
         }
+        self.last_sight = Some((ball_id.clone(), sight.clone()));
         Some(sight)
     }
 
@@ -3832,6 +4811,17 @@ impl Drill<'_> {
         let (joined, idle): (Vec<_>, Vec<_>) = std::mem::take(&mut self.idle).into_iter().partition(is_online);
         self.idle = idle;
         self.weapons.extend(joined.into_iter().map(Weapon::new));
+        if !self.is_beam
+            && abilities["modules"].as_array().is_some_and(|modules| {
+                self.weapons.iter().any(|w| {
+                    modules
+                        .iter()
+                        .any(|m| m["module_id"] == w.module.module_id && m["fire_mode"] == "beam")
+                })
+            })
+        {
+            self.is_beam = true;
+        }
         self.weapons.iter().map(|weapon| why_held_up(&abilities, &weapon.module.module_id)).collect()
     }
 

@@ -1380,7 +1380,9 @@ async fn execute_step_inner(
                 }
             }
             step.validate_kite_drill_ship()?;
-            let max_range_m = max_range_m.unwrap_or(combat::DRILL_MAX_RANGE_M);
+            let default_reach_m = combat::default_drill_reach_m(weapon.as_deref());
+            let max_range_m = max_range_m.unwrap_or(default_reach_m);
+            let is_beam_target = weapon.as_deref().is_some_and(combat::target_is_beam_weapon);
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             let frail_only = *frail_only == Some(true);
             // A drill that counts the kills wanted of each kind shoots at those kinds when no others are named.
@@ -1391,7 +1393,7 @@ async fn execute_step_inner(
                 allowed_types: &types.cloned().collect::<Vec<_>>(),
                 ship: ship.as_deref(),
                 target_ball_id: target_ball_id.as_deref(),
-                max_shots: max_shots.unwrap_or(5) as usize,
+                max_shots: max_shots.unwrap_or(if is_beam_target { combat::DEFAULT_BEAM_MAX_SHOTS as u32 } else { 5 }) as usize,
                 max_kills: *max_kills,
                 kills_wanted,
                 loot_kills: loot_kills.unwrap_or(
@@ -1402,7 +1404,11 @@ async fn execute_step_inner(
                 room_m3: room.unwrap_or(0.0),
                 min_range_m: hop_trigger_m.or(*min_range_m).filter(|_| *leap_backoff != Some(false)),
                 max_range_m,
-                move_up_m: move_up_m.unwrap_or(2.0 * max_range_m),
+                move_up_m: move_up_m.unwrap_or(if is_beam_target {
+                    2.0 * max_range_m.max(combat::DRILL_MAX_RANGE_M)
+                } else {
+                    2.0 * max_range_m
+                }),
                 watch: watch_s.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or(match (spar, pilot, *hunt_players == Some(true)) {
                     (Some(_), _, _) => Duration::from_secs(60),
                     (None, Some(_), _) => Duration::from_secs(5),

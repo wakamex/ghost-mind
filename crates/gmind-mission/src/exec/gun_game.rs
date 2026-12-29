@@ -101,6 +101,13 @@ impl Npc {
 
 pub(crate) struct Gun {
     pub id: u64,
+    pub name: &'static str,
+    pub group: &'static str,
+    pub power_draw: f64,
+    pub beam: bool,
+    pub beam_range_m: f64,
+    pub charge_type_id: u64,
+    pub charge_name: &'static str,
     /// When it is online.
     pub online_s: f64,
     /// When it goes offline.
@@ -119,6 +126,11 @@ pub(crate) struct Gun {
     /// Whether that slug has yet to leave. It leaves from where the ship is then, with the ship's velocity then on top of
     /// its own.
     pub leaving: bool,
+    /// Held-beam state when `beam` is true.
+    pub beam_firing: bool,
+    pub beam_aim: Vec3,
+    pub beam_next_hit_s: f64,
+    pub stops: Vec<f64>,
     /// Time and direction of each new aim that the gun took after an order to fire.
     pub aims: Vec<(f64, Vec3)>,
     /// Whether the game refuses every new aim.
@@ -133,7 +145,7 @@ pub(crate) struct Gun {
     /// Orders to fire still to come of which nothing leaves the gun, and those the game refuses.
     pub jams: usize,
     pub refusals: usize,
-    /// Time and direction of each slug, and the ship's place.
+    /// Time and direction of each slug (or beam activation), and the ship's place.
     pub shots: Vec<(f64, Vec3, Vec3)>,
     /// When each slug left, from where, and its velocity.
     pub flights: Vec<(f64, Vec3, Vec3)>,
@@ -152,6 +164,13 @@ impl Default for Gun {
     fn default() -> Self {
         Self {
             id: RAILGUN_ID,
+            name: "Railgun",
+            group: "Weapon",
+            power_draw: 2.61,
+            beam: false,
+            beam_range_m: 45_000.0,
+            charge_type_id: 98687,
+            charge_name: "Railgun Slug",
             online_s: f64::INFINITY,
             offline_s: f64::INFINITY,
             loaded: MAGAZINE,
@@ -162,6 +181,10 @@ impl Default for Gun {
             leaves_s: 0.0,
             launch_s: SLUG_LEAVES_S,
             leaving: false,
+            beam_firing: false,
+            beam_aim: [1.0, 0.0, 0.0],
+            beam_next_hit_s: 0.0,
+            stops: Vec::new(),
             aims: Vec::new(),
             refuses_aims: false,
             loaded_s: 0.0,
@@ -182,6 +205,26 @@ impl Default for Gun {
 }
 
 impl Gun {
+    /// A fitted Cutting Laser beam weapon with an M-Lens loaded.
+    pub fn cutting_laser(id: u64) -> Self {
+        Self {
+            id,
+            name: "Cutting Laser",
+            group: "Extractor",
+            power_draw: 0.05,
+            beam: true,
+            beam_range_m: ghost_world::cast::LASER_KILL_RANGE_M,
+            charge_type_id: 95639,
+            charge_name: "M-Lens",
+            online_s: 0.0,
+            loaded: 1,
+            spare: 1,
+            cycle_s: 0.4,
+            damage: 40.0,
+            ..Self::default()
+        }
+    }
+
     fn is_online(&self, time_s: f64) -> bool {
         (self.online_s..self.offline_s).contains(&time_s)
     }
@@ -233,8 +276,49 @@ impl LeapGame {
         })
     }
 
-    /// Lets the slug of the last order to fire leave once it is due, along the last aim that the gun took.
+    /// Lets the slug of the last order to fire leave once it is due, along the last aim that the gun took,
+    /// or steps an actively held beam weapon's continuous ray ticks.
     fn launch(&mut self, gun: &mut Gun) {
+        if gun.beam {
+            if !gun.beam_firing || self.time_s < gun.beam_next_hit_s {
+                return;
+            }
+            if !gun.is_online(self.time_s) || gun.loaded == 0 || self.capacitor_mj < 1.0 {
+                gun.beam_firing = false;
+                return;
+            }
+            gun.beam_next_hit_s = self.time_s + gun.cycle_s;
+            self.capacitor_mj = (self.capacitor_mj - gun.cycle_s).max(0.0);
+            let muzzle = self.position;
+            let aim = gun.beam_aim;
+            let reach = gun.beam_range_m;
+            let rocks = self.others.iter().filter(|other| other.0.starts_with("rock")).map(|other| (other.1, other.2));
+            let walls: Vec<(Vec3, f64)> = self.rock.into_iter().chain(rocks).chain(gun.walls.iter().copied()).collect();
+            let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);
+            let players = self.players.iter().map(|ship| ship.0);
+            let ships: Vec<&'static str> = npcs.chain(players).collect();
+            for id in ships {
+                let Some(pos) = self.ship_at(id, self.time_s) else { continue };
+                let rel = sub(pos, muzzle);
+                let along = dot(rel, aim);
+                if !(0.0..=reach + NPC_RADIUS_M).contains(&along) {
+                    continue;
+                }
+                let perp = norm(sub(rel, scale(aim, along)));
+                if perp > NPC_RADIUS_M {
+                    continue;
+                }
+                let blocked = walls.iter().any(|(centre, radius)| {
+                    let w_along = dot(sub(*centre, muzzle), aim).clamp(0.0, along);
+                    norm(sub(add(muzzle, scale(aim, w_along)), *centre)) <= *radius
+                });
+                if !blocked {
+                    gun.hits.push((self.time_s, id));
+                    break;
+                }
+            }
+            return;
+        }
         if self.time_s < gun.leaves_s {
             return;
         }
@@ -290,7 +374,7 @@ impl LeapGame {
                     }
                     npc.kind
                 });
-                gun.told.push((at + 0.2, format!("{} to {kind} - Railgun - Hits", gun.damage)));
+                gun.told.push((at + 0.2, format!("{} to {kind} - {} - Hits", gun.damage, gun.name)));
             }
             to_come
         });
@@ -299,6 +383,14 @@ impl LeapGame {
     fn held_up(&self, gun: &Gun) -> Option<&'static str> {
         if !gun.is_online(self.time_s) {
             Some("offline")
+        } else if gun.beam {
+            if gun.beam_firing {
+                Some("active")
+            } else if self.time_s < gun.ready_s {
+                Some("cooldown")
+            } else {
+                (gun.loaded == 0 || self.time_s < gun.loaded_s).then_some("empty")
+            }
         } else if self.time_s < gun.starts_s {
             // An order to fire is under way.
             None
@@ -313,25 +405,32 @@ impl LeapGame {
         }
     }
 
-    /// Lets the slugs of the guns leave in the step of the game in which they are due.
+    /// Lets the slugs of the guns leave (or held beams tick) in the step of the game in which they are due.
     pub(crate) fn launch_slugs(&mut self) {
         let mut guns = [self.gun.take(), self.second_gun.take()];
-        for gun in guns.iter_mut().flatten() {
+        let mut extras = std::mem::take(&mut self.extra_guns);
+        for gun in guns.iter_mut().flatten().chain(extras.iter_mut()) {
             self.launch(gun);
+            if gun.beam {
+                self.hit_npcs(gun);
+            }
         }
         [self.gun, self.second_gun] = guns;
+        self.extra_guns = extras;
     }
 
     /// The answer of the game to what a drill asks, when the ship has a gun.
     pub(crate) fn gun_reply(&mut self, command: &str, args: &Value) -> Option<Result<Value>> {
         let mut guns = vec![self.gun.take()?];
         guns.extend(self.second_gun.take());
+        guns.extend(std::mem::take(&mut self.extra_guns));
         for gun in &mut guns {
             self.hit_npcs(gun);
         }
         let reply = self.shoot(&mut guns, command, args);
         let mut guns = guns.into_iter();
         (self.gun, self.second_gun) = (guns.next(), guns.next());
+        self.extra_guns = guns.collect();
         reply
     }
 
@@ -343,10 +442,14 @@ impl LeapGame {
                 for gun in guns.iter() {
                     // As in the game, it tells what it draws online also while it is off.
                     let is_loaded = gun.loaded > 0 && now_s >= gun.loaded_s;
-                    let charge = is_loaded.then(|| json!({"quantity": gun.loaded, "type_id": 98687, "type_name": "Railgun Slug"}));
+                    let charge = is_loaded.then(|| json!({
+                        "quantity": gun.loaded,
+                        "type_id": gun.charge_type_id,
+                        "type_name": gun.charge_name,
+                    }));
                     modules.push(json!({
-                        "module_id": gun.id, "type_name": "Railgun", "group_name": "Weapon",
-                        "online": gun.is_online(now_s), "power_draw": 2.61, "charge": charge
+                        "module_id": gun.id, "type_name": gun.name, "group_name": gun.group,
+                        "online": gun.is_online(now_s), "power_draw": gun.power_draw, "charge": charge
                     }));
                 }
                 json!({"modules": modules})
@@ -362,16 +465,34 @@ impl LeapGame {
                 let guns = guns.iter().map(|gun| {
                     let held_up = self.held_up(gun);
                     let mut fire = json!({
-                        "ability": "activate_effect", "commands": ["fire_weapon"], "usable": held_up.is_none()
+                        "ability": "activate_effect",
+                        "commands": if gun.beam { json!(["fire_weapon", "start_mining"]) } else { json!(["fire_weapon"]) },
+                        "usable": held_up.is_none()
                     });
                     if let Some(why) = held_up {
                         fire["reason"] = json!(why);
                     }
-                    json!({"module_id": gun.id, "name": "Railgun", "online": gun.is_online(now_s),
-                        "cooldown": held_up == Some("cooldown"), "abilities": [
-                            {"ability": "online", "commands": ["set_module_online"], "usable": true},
-                            fire
-                        ]})
+                    let mut abilities = vec![
+                        json!({"ability": "online", "commands": ["set_module_online"], "usable": true}),
+                        fire,
+                    ];
+                    if gun.beam {
+                        abilities.push(json!({
+                            "ability": "deactivate_effect",
+                            "commands": ["stop_weapon", "stop_mining"],
+                            "usable": gun.beam_firing,
+                            "reason": if gun.beam_firing { Value::Null } else { json!("not_active") },
+                        }));
+                    }
+                    json!({
+                        "module_id": gun.id,
+                        "name": gun.name,
+                        "online": gun.is_online(now_s),
+                        "active": gun.beam_firing,
+                        "fire_mode": if gun.beam { "beam" } else { "single" },
+                        "cooldown": held_up == Some("cooldown"),
+                        "abilities": abilities,
+                    })
                 });
                 json!({"ship_powered": true, "modules": leaps.into_iter().chain(guns).collect::<Vec<_>>()})
             }
@@ -385,17 +506,18 @@ impl LeapGame {
                 json!({"messages": messages.collect::<Vec<_>>()})
             }
             _ => {
+                let active_beams = guns.iter().filter(|g| g.beam && g.beam_firing).count();
                 let gun = match args["module_id"].as_u64() {
                     Some(id) => guns.iter_mut().find(|gun| gun.id == id)?,
                     None => guns.first_mut()?,
                 };
-                return self.order(gun, command, args);
+                return self.order(gun, active_beams, command, args);
             }
         }))
     }
 
     /// The answer to an order for the gun `gun`.
-    fn order(&mut self, gun: &mut Gun, command: &str, args: &Value) -> Option<Result<Value>> {
+    fn order(&mut self, gun: &mut Gun, active_beams: usize, command: &str, args: &Value) -> Option<Result<Value>> {
         let refused = |why: &str| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
         let now_s = self.time_s;
         Some(Ok(match command {
@@ -406,20 +528,25 @@ impl LeapGame {
                     (gun.online_s, gun.offline_s) = (now_s + ONLINE_S, f64::INFINITY);
                 } else {
                     gun.offline_s = gun.offline_s.min(now_s + OFFLINE_S);
+                    gun.beam_firing = false;
                 }
                 json!({"issued": true, "online": was, "pending": true, "requested": on})
             }
             "list_charges" => {
-                let slugs = |quantity: u32| json!({"quantity": quantity, "type_id": 98687, "type_name": "Railgun Slug"});
+                let charges = |quantity: u32| json!({
+                    "quantity": quantity,
+                    "type_id": gun.charge_type_id,
+                    "type_name": gun.charge_name,
+                });
                 json!({
                     "module_id": gun.id,
                     // The slugs that it loads show once they are in.
-                    "loaded": (gun.loaded > 0 && now_s >= gun.loaded_s).then(|| slugs(gun.loaded)),
-                    "available": (gun.spare > 0).then(|| slugs(gun.spare)).into_iter().collect::<Vec<_>>()
+                    "loaded": (gun.loaded > 0 && now_s >= gun.loaded_s).then(|| charges(gun.loaded)),
+                    "available": (gun.spare > 0).then(|| charges(gun.spare)).into_iter().collect::<Vec<_>>()
                 })
             }
             "load_charge" => {
-                assert_eq!(args["type_id"], 98687);
+                assert_eq!(args["type_id"], gun.charge_type_id);
                 // Whatever it holds goes back to cargo, which could take back the slug of an order to fire that has
                 // yet to leave.
                 assert!(now_s >= gun.starts_s, "loaded at {now_s:.2} s, before the last order started its cycle");
@@ -428,8 +555,9 @@ impl LeapGame {
                 }
                 // What the game does with an order while the gun loads is not known. Here the gun loads anew,
                 // which is the worst for a drill that orders it again.
+                let cap = if gun.beam { 1 } else { MAGAZINE };
                 gun.spare += gun.loaded;
-                gun.loaded = gun.spare.min(MAGAZINE);
+                gun.loaded = gun.spare.min(cap);
                 gun.spare -= gun.loaded;
                 gun.loaded_s = now_s + LOAD_S;
                 gun.loads += 1;
@@ -438,6 +566,21 @@ impl LeapGame {
             "fire_weapon" if gun.refusals > 0 => {
                 gun.refusals -= 1;
                 return refused("The game refused it");
+            }
+            "fire_weapon" if gun.beam => {
+                if let Some(why) = self.held_up(gun) {
+                    return Some(Err(anyhow!(GameError::new(-32000, why, format!("beam cannot fire: {why}")))));
+                }
+                if self.max_concurrent_beams.is_some_and(|cap| active_beams >= cap) {
+                    return Some(Err(anyhow!(GameError::new(-32000, "refused", "concurrent beam limit reached"))));
+                }
+                let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
+                assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
+                gun.beam_firing = true;
+                gun.beam_aim = aim;
+                gun.beam_next_hit_s = now_s + gun.cycle_s;
+                gun.shots.push((now_s, aim, self.position));
+                json!({"issued": true})
             }
             "fire_weapon" => {
                 if let Some(why) = self.held_up(gun) {
@@ -466,6 +609,16 @@ impl LeapGame {
                 json!({"issued": true})
             }
             "aim_weapon" if gun.refuses_aims => return refused("The game refused it"),
+            "aim_weapon" if gun.beam => {
+                if !gun.beam_firing {
+                    return Some(Err(anyhow!(GameError::new(-32000, "not_firing", "The weapon is not firing"))));
+                }
+                let aim = ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap());
+                assert!((norm(aim) - 1.0).abs() < 1e-6, "{aim:?}");
+                gun.beam_aim = aim;
+                gun.aims.push((now_s, aim));
+                json!({"issued": true})
+            }
             "aim_weapon" => {
                 if now_s >= gun.ready_s {
                     return refused("The weapon is not firing");
@@ -476,6 +629,15 @@ impl LeapGame {
                 if gun.leaving {
                     gun.shots.last_mut().unwrap().1 = aim;
                 }
+                json!({"issued": true})
+            }
+            "stop_weapon" if gun.beam => {
+                if !gun.beam_firing {
+                    return Some(Err(anyhow!(GameError::new(-32000, "not_firing", "The weapon is not firing"))));
+                }
+                gun.beam_firing = false;
+                gun.stops.push(now_s);
+                gun.ready_s = now_s + 0.2;
                 json!({"issued": true})
             }
             _ => return None,

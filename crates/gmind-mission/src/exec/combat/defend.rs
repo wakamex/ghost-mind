@@ -50,6 +50,44 @@ pub(super) async fn messages(client: &mut impl GhostClient) -> Option<Vec<Value>
     told["messages"].as_array().cloned()
 }
 
+/// All unclaimed messages of the ship's own fire since `after`, in chronological order, fetched with one
+/// `list_game_messages` call. Used by continuous held-beam drills so multiple beam hits per tick do not
+/// re-poll `list_game_messages` per hit.
+pub(super) async fn all_told_after(client: &mut impl GhostClient, after: Option<f64>, claimed: &mut Vec<f64>) -> Vec<Value> {
+    let Some(after) = after else {
+        return Vec::new();
+    };
+    let Some(told) = messages(client).await else {
+        return Vec::new();
+    };
+    let mut seen_at: Vec<(f64, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for message in &told {
+        let Some(at) = message["time"].as_f64().filter(|&at| at > after) else {
+            continue;
+        };
+        let Some(dealt) = parse_combat_game_message(message).filter(|told| told["direction"] == "dealt") else {
+            continue;
+        };
+        let count = match seen_at.iter_mut().find(|(t, _)| *t == at) {
+            Some((_, n)) => {
+                *n += 1;
+                *n - 1
+            }
+            None => {
+                seen_at.push((at, 1));
+                0
+            }
+        };
+        let already = claimed.iter().filter(|&&t| t == at).count();
+        if count >= already {
+            claimed.push(at);
+            out.push(dealt);
+        }
+    }
+    out
+}
+
 /// What the game has told of the ship's own fire since `after`: the first message of a hit that no other shot took, by
 /// the times of those in `claimed`, which then holds this one too. Multiple hits sharing the same server message timestamp
 /// are claimed in order. The game tells of a hit and of no miss, so a slug that missed may take the message of a later

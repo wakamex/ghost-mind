@@ -1337,10 +1337,13 @@ impl Step {
         }
     }
 
-    /// How far the targets of a `kite_drill` may be: its `max_range_m`, or 43 km. `None` for a named ship.
+    /// How far the targets of a `kite_drill` may be: its `max_range_m`, or the weapon's default reach
+    /// (12 km for Cutting Laser, 43 km for Railgun). `None` for a named ship.
     pub fn drill_reach_m(&self) -> Option<f64> {
         match self {
-            Step::KiteDrill { ship: None, max_range_m, .. } => Some(max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M)),
+            Step::KiteDrill { ship: None, weapon, max_range_m, .. } => {
+                Some(max_range_m.unwrap_or_else(|| crate::exec::combat::default_drill_reach_m(weapon.as_deref())))
+            }
             _ => None,
         }
     }
@@ -1363,9 +1366,9 @@ impl Step {
     /// `distance < X: leave` floor), otherwise the midpoint of `min_range_m` / `hop_trigger_m` and
     /// `max_range_m`, or `None` when the drill names neither.
     pub(crate) fn drill_standoff_m(&self) -> Option<f64> {
+        let reach_m = self.drill_reach_m()?;
         let Step::KiteDrill {
             ship: None,
-            max_range_m,
             min_range_m,
             hop_trigger_m,
             leap_backoff,
@@ -1375,7 +1378,6 @@ impl Step {
         else {
             return None;
         };
-        let reach_m = max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M);
         let cap = (reach_m - 500.0).max(0.0).min(reach_m);
         let floor = 3_000.0_f64.min(cap);
         if let Some(lines) = moves.as_deref()

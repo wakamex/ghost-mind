@@ -86,6 +86,63 @@ pub const DEFAULT_SLUG_SPEED_MPS: f64 = 8_000.0;
 const SLUG_REACH_M: f64 = 45_000.0;
 /// The farthest target of a drill by default, short of the reach of a slug.
 pub(crate) const DRILL_MAX_RANGE_M: f64 = SLUG_REACH_M - 2_000.0;
+/// Default `max_shots` for held-beam drills (`Cutting Laser` / `Needle`) when omitted in the step,
+/// so multi-laser ships can re-engage after temporary holds (shield, friend in line, helm Leap).
+pub(crate) const DEFAULT_BEAM_MAX_SHOTS: usize = 50;
+/// Effective speed (m/s) used to represent an instantaneous beam segment in `SlugWay` clearance checks.
+const BEAM_SPEED_MPS: f64 = 1_000_000.0;
+/// Minimum capacitor (MJ) to keep held beams firing while preserving escape Leap headroom.
+const BEAM_MIN_CAP_MJ: f64 = ESCAPE_LEAP_MIN_CAP_MJ + 5.0;
+/// Minimum capacitor (MJ) to open or re-open held beams (5 MJ hysteresis above [`BEAM_MIN_CAP_MJ`]).
+const BEAM_START_CAP_MJ: f64 = ESCAPE_LEAP_MIN_CAP_MJ + 10.0;
+/// Cadence for refreshing `aim_weapon` on actively firing beams (5 Hz).
+const BEAM_AIM_EVERY: Duration = Duration::from_millis(200);
+/// Short backoff before retrying a beam that returned a transient cooldown, empty, or energy error.
+const BEAM_RETRY_AFTER: Duration = Duration::from_secs(2);
+/// Backoff before retrying an extra beam that was refused while other beams are already firing.
+const BEAM_REFUSED_BACKOFF: Duration = Duration::from_secs(10);
+/// Backoff before retrying a beam that dropped due to `TooHot`.
+const BEAM_HOT_BACKOFF: Duration = Duration::from_secs(10);
+
+pub(crate) fn is_cutting_laser_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("cutting laser")
+}
+
+pub(crate) fn is_beam_weapon_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("cutting laser") || lower.contains("needle")
+}
+
+pub(crate) fn target_is_beam_weapon(target: &ModuleTarget) -> bool {
+    match target {
+        ModuleTarget::ByName(name) => is_beam_weapon_name(name),
+        ModuleTarget::ByType(by) => is_beam_weapon_name(&by.type_name),
+        ModuleTarget::ById(_) => false,
+    }
+}
+
+/// Effective firing range (m) for a `kite_drill` weapon, including Cutting Lasers (`LASER_KILL_RANGE_M`).
+/// Kept separate from `ghost_world::wire::combat_weapon_range_m` so `gun_power` does not power down
+/// mining ships' Cutting Lasers at rest.
+pub(crate) fn drill_weapon_range_m(name: &str) -> Option<f64> {
+    if is_cutting_laser_name(name) {
+        Some(ghost_world::cast::LASER_KILL_RANGE_M)
+    } else {
+        ghost_world::wire::combat_weapon_range_m(name)
+    }
+}
+
+/// Default firing reach (m) for a `kite_drill` step when `max_range_m` is omitted.
+pub(crate) fn default_drill_reach_m(weapon: Option<&ModuleTarget>) -> f64 {
+    let name = match weapon {
+        Some(ModuleTarget::ByName(name)) => Some(name.as_str()),
+        Some(ModuleTarget::ByType(by)) => Some(by.type_name.as_str()),
+        Some(ModuleTarget::ById(_)) | None => None,
+    };
+    name.and_then(drill_weapon_range_m)
+        .map(|reach| reach.min(DRILL_MAX_RANGE_M))
+        .unwrap_or(DRILL_MAX_RANGE_M)
+}
 /// How a drill tells that it found nothing to shoot at, which another try at once does not change.
 pub(crate) const NO_TARGET: &str = "no ROE-allowed NPC";
 /// How a named-ship drill tells that no matching resting ship is in view.
