@@ -172,6 +172,10 @@ pub struct RunOptions {
     pub fight_track: Arc<FightTrack>,
     /// When the ship switched its gun on for a fight that may come, shared in the same way.
     pub gun_power: Arc<GunPower>,
+    /// Cargo fuel mass (kg) reserved for upcoming `can_put` delivery steps in the active mission.
+    /// When positive, casts skip opportunistic post-landing tank top-ups and cap pre-cast safety
+    /// refuels at the cast floor so delivery fuel is not drained into already-adequate fuel bays.
+    pub reserved_cargo_fuel_kg: f64,
     /// Which running game client this is, by the id in its registry entry. One that starts again gets another.
     pub instance_id: Option<String>,
 }
@@ -223,6 +227,7 @@ impl Default for RunOptions {
             progress: Arc::default(),
             fight_track: Arc::default(),
             gun_power: Arc::default(),
+            reserved_cargo_fuel_kg: 0.0,
             instance_id: None,
         }
     }
@@ -822,6 +827,7 @@ async fn execute_step_inner(
                 fuel_type: fuel_type.as_deref(),
                 floor_kg: *floor_kg,
                 to_kg: *to_kg,
+                ..FuelWanted::default()
             };
             on_heap(|| execute_refuel(client, wanted, options, Some(&mut ctx))).await?
         }

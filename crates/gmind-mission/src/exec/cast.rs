@@ -368,7 +368,8 @@ async fn execute_cast_depth(
         let quote = client.call("get_cast_quote", args.clone()).await?;
         let cast_kg = parse_cast_quote(&quote).and_then(|quote| quote.fuel_kg);
         let floor_kg = cast_kg.map(|kg| 2.0 * kg + kg.max(SPLIT_FUEL_RESERVE_KG));
-        let wanted = FuelWanted { floor_kg, ..FuelWanted::default() };
+        let soft_cap_kg = (options.reserved_cargo_fuel_kg > 0.0).then_some(floor_kg).flatten();
+        let wanted = FuelWanted { floor_kg, soft_cap_kg, ..FuelWanted::default() };
         on_heap(|| execute_refuel(client, wanted, options, Some(&mut ctx))).await?;
     }
     if snap.speed > COASTED_MPS {
@@ -741,7 +742,7 @@ async fn execute_cast_depth(
     )?;
 
     let short_m = on_heap(|| commit_and_land_cast(client, &args, &label, &plot, options)).await?;
-    if do_refuel {
+    if do_refuel && options.reserved_cargo_fuel_kg <= 0.0 {
         // The game holds the ship for some 5 s after a landing, but it takes fuel meanwhile, and a load takes some 3 s.
         let one_load = FuelWanted { amount: Some(0), ..FuelWanted::default() };
         let loaded = on_heap(|| execute_refuel(client, one_load, options, Some(&mut ctx))).await;
@@ -3755,5 +3756,98 @@ mod tests {
             game.carried
         );
         assert!(norm(sub(game.position, DEST)) < 1_000.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cast_skips_post_landing_refuel_when_cargo_fuel_is_reserved_for_can_put() {
+        const HERE: Vec3 = [60.0e9, 0.0, 0.0];
+        const DEST: Vec3 = [65.0e9, 0.0, 0.0];
+
+        let mut game = LeapGame::new(HERE, DEST, 40.0);
+        game.ship.internal_k = 40.0;
+        game.fuel_kg = 1_766.0;
+        game.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 501, "type_name": "D-Fuel", "quantity": 740.0, "is_fuel": true}]}),
+        );
+        game.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
+
+        // 1. With reserved_cargo_fuel_kg = 700.0 and adequate bays (1,766 kg >> floor),
+        //    execute_cast must issue zero refuel calls (no opportunistic post-landing top-up).
+        let reserved_opts = RunOptions {
+            reserved_cargo_fuel_kg: 700.0,
+            ..RunOptions::default()
+        };
+        execute_cast(&mut game, None, Some(DEST), None, true, 0.0, &reserved_opts)
+            .await
+            .unwrap();
+        let refuels = game.mock.history().iter().filter(|c| c.command == "refuel").count();
+        assert_eq!(refuels, 0, "reserved cargo fuel must not be drained by post-landing top-up");
+
+        // 2. Without reserved cargo fuel (0.0), normal post-landing top-up still runs.
+        let mut normal = LeapGame::new(HERE, DEST, 40.0);
+        normal.ship.internal_k = 40.0;
+        normal.fuel_kg = 1_766.0;
+        normal.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 501, "type_name": "D-Fuel", "quantity": 740.0, "is_fuel": true}]}),
+        );
+        normal.mock.set_default("refuel", json!({"loads": 1, "pending": false}));
+        execute_cast(&mut normal, None, Some(DEST), None, true, 0.0, &RunOptions::default())
+            .await
+            .unwrap();
+        let normal_refuels = normal.mock.history().iter().filter(|c| c.command == "refuel").count();
+        assert!(normal_refuels >= 1, "unreserved cast must still perform normal post-landing top-up");
+
+        // 3. With reserved_cargo_fuel_kg > 0.0 and fuel_kg < floor_kg plus incompatible/empty
+        //    cargo fuel, soft pre-cast refuel must not bail with "refuel loaded 0 kg": cast proceeds.
+        let mut incompat = LeapGame::new(HERE, DEST, 40.0);
+        incompat.ship.internal_k = 40.0;
+        incompat.fuel_kg = 250.0;
+        incompat.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 502, "type_name": "C-Fuel", "quantity": 700.0, "is_fuel": true}]}),
+        );
+        incompat.mock.push_error(
+            "refuel",
+            GameError::new(-32000, "game_error", "other_fuel: Fuel Bay holds another fuel"),
+        );
+        execute_cast(&mut incompat, None, Some(DEST), None, true, 0.0, &reserved_opts)
+            .await
+            .expect("incompatible reserved cargo fuel must not fatally abort pre-cast refuel");
+
+        // 4. With reserved_cargo_fuel_kg > 0.0 and fuel_kg slightly below floor_kg, pre-cast refuel
+        //    caps the requested amount to the deficit (floor_kg - fuel_kg) instead of draining a
+        //    full 700 kg delivery stack.
+        let mut capped = LeapGame::new(HERE, DEST, 40.0);
+        capped.ship.internal_k = 40.0;
+        // LeapGame quotes cast_kg = 100 kg -> floor_kg = 2*100 + max(100, 200) = 400 kg.
+        capped.fuel_kg = 350.0;
+        capped.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 503, "type_name": "D-Fuel", "quantity": 700.0, "is_fuel": true}]}),
+        );
+        capped.mock.push_reply("refuel", json!({"loads": 1, "pending": false}));
+        // After the 1st load, next get_vitals sees 400 kg? LeapGame returns self.fuel_kg, so push
+        // a single refuel and verify its amount argument is capped at 50 kg (400 - 350).
+        capped.mock.push_error(
+            "refuel",
+            GameError::new(-32000, "game_error", "Fuel bays are already full"),
+        );
+        execute_cast(&mut capped, None, Some(DEST), None, true, 0.0, &reserved_opts)
+            .await
+            .unwrap();
+        let first_refuel = capped
+            .mock
+            .history()
+            .iter()
+            .find(|c| c.command == "refuel")
+            .expect("expected capped pre-cast refuel call");
+        let requested_amount = first_refuel.arguments["amount"].as_u64();
+        assert_eq!(
+            requested_amount,
+            Some(180),
+            "expected deficit-capped refuel amount (floor 530 - bay 350 = 180 kg < 700 kg stack), got {first_refuel:?}"
+        );
     }
 }

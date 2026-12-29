@@ -1164,6 +1164,47 @@ fn waits_for(goal_id: &str) -> RangeInclusive<Duration> {
     }
 }
 
+/// Total cargo fuel mass (kg) reserved for upcoming `Step::CanPut` steps in `goal` before any
+/// `Step::BoardShip` switches hulls (`f64::INFINITY` when `"all"` of a fuel item is slated).
+fn upcoming_can_put_fuel_kg(goal: &GoalKind) -> f64 {
+    fn step_fuel_kg(step: &Step) -> f64 {
+        let Step::CanPut { items, .. } = step else {
+            return 0.0;
+        };
+        let mut total = 0.0;
+        for (name, amount) in items {
+            if !crate::safety::StaggeredPollCache::is_cargo_fuel_item(&json!({"type_name": name})) {
+                continue;
+            }
+            match amount {
+                crate::step::CanAmount::All(_) => return f64::INFINITY,
+                crate::step::CanAmount::Quantity(q) if q.is_finite() && *q > 0.0 => total += *q,
+                _ => {}
+            }
+        }
+        total
+    }
+    match goal {
+        GoalKind::DelegatedStep { step, completed: false, .. } => step_fuel_kg(step),
+        GoalKind::Sequence { steps, cursor } => {
+            let mut total = 0.0f64;
+            for sub in steps.get(*cursor..).into_iter().flatten() {
+                if let GoalKind::DelegatedStep { step, .. } = sub
+                    && matches!(step.as_ref(), Step::BoardShip { .. })
+                {
+                    break;
+                }
+                total += upcoming_can_put_fuel_kg(sub);
+                if total.is_infinite() {
+                    break;
+                }
+            }
+            total
+        }
+        _ => 0.0,
+    }
+}
+
 /// Returns an error string when any remaining step in `goal` is `Step::GoHome` with no
 /// destination in either the step itself or `fuel` overlay.
 fn goal_missing_go_home_destination(
@@ -4246,11 +4287,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     fn refuel(&mut self, fuel_kg: f64, home_tank_target: Option<f64>, refuel_for_departure: bool, tick: &mut Tick) {
         let max_bay_fill = self.options.overlay.fuel.effective_max_bay_fill_kg();
+        let reserved_cargo_fuel_kg: f64 = self
+            .state
+            .goals
+            .iter()
+            .filter(|g| g.needs_ship())
+            .map(|g| upcoming_can_put_fuel_kg(&g.goal))
+            .fold(0.0, |acc, v| acc + v);
         let under_bay_cap = max_bay_fill.is_none_or(|cap| fuel_kg + MIN_LOADABLE_FUEL_STACK_KG < cap);
-        let rest_top_up = ((self.options.overlay.fuel.effective_keep_ready_kg().is_some()
+        let rest_top_up = ((((self.options.overlay.fuel.effective_keep_ready_kg().is_some()
             && self.rests(tick.world.snap.solar_system_id)
             && tick.world.snap.fuel_missing_tank)
-            || home_tank_target.is_some()
+            || home_tank_target.is_some())
+            && reserved_cargo_fuel_kg <= 0.0)
             || refuel_for_departure)
             && under_bay_cap;
         let raw_cargo_kg = self.polls.cached_cargo_fuel_kg().unwrap_or(0.0);
@@ -5171,6 +5220,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.allowed_scopes = goal.map(|goal| goal.allowed_scopes.clone()).unwrap_or_default();
+        options.reserved_cargo_fuel_kg = goal.map_or(0.0, |g| upcoming_can_put_fuel_kg(&g.goal));
         if let Some(zones) = goal.map(|goal| &goal.avoid_zones).filter(|z| !z.is_empty()) {
             Arc::make_mut(&mut options.overlay).avoid_zones.extend(zones.iter().cloned());
         }
@@ -5543,6 +5593,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "no harvestable",
                 "no hold has room for another unit of ",
                 "go_home requires home_system_id",
+                "and travel covers ",
                 UNMET,
                 NO_TARGET,
                 NO_SHIP,

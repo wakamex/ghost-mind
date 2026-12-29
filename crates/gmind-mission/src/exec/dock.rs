@@ -862,6 +862,10 @@ pub struct FuelWanted<'a> {
     pub floor_kg: Option<f64>,
     /// Ends with this much in the bays, and fails when no stack in the hold gives any of it.
     pub to_kg: Option<f64>,
+    /// Soft cap (kg) on how much to fill the bays up to without failing when no matching cargo
+    /// fuel is available. When set and `amount` is `None`, each load requests only the remaining
+    /// deficit `(cap - fuel_kg).ceil()` so a single load does not drain a larger delivery stack.
+    pub soft_cap_kg: Option<f64>,
 }
 
 /// How many loads a refuelling orders at most.
@@ -877,7 +881,7 @@ pub async fn execute_refuel(
     mut ctx: Option<&mut ExecContext<'_>>,
 ) -> Result<Value> {
     const DOING: &str = "refuelling";
-    let FuelWanted { amount, fuel_type, floor_kg, to_kg } = wanted;
+    let FuelWanted { amount, fuel_type, floor_kg, to_kg, soft_cap_kg } = wanted;
     let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
     let mut fuel_kg = tank_fuel_kg(&vitals).unwrap_or(0.0);
     if let Some(floor) = floor_kg.filter(|floor| fuel_kg >= *floor) {
@@ -885,6 +889,9 @@ pub async fn execute_refuel(
     }
     if let Some(goal) = to_kg.filter(|goal| fuel_kg >= *goal) {
         return Ok(json!({"skipped": true, "fuel_kg": fuel_kg, "to_kg": goal}));
+    }
+    if let Some(cap) = soft_cap_kg.filter(|cap| fuel_kg >= *cap) {
+        return Ok(json!({"skipped": true, "fuel_kg": fuel_kg, "soft_cap_kg": cap}));
     }
     if fuel_bays_full(&vitals) {
         return Ok(json!({"skipped": true, "reason": "bays_full", "fuel_kg": fuel_kg}));
@@ -898,10 +905,15 @@ pub async fn execute_refuel(
         }
         let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
         fuel_kg = tank_fuel_kg(&vitals).unwrap_or(fuel_kg);
-        if fuel_bays_full(&vitals) || to_kg.is_some_and(|goal| fuel_kg >= goal) {
+        if fuel_bays_full(&vitals)
+            || to_kg.is_some_and(|goal| fuel_kg >= goal)
+            || soft_cap_kg.is_some_and(|cap| fuel_kg >= cap)
+        {
             break;
         }
-        let Some((order, stack)) = pick_cargo_fuel_args(client, fuel_type, amount, &skipped).await else {
+        let load_amount = amount
+            .or_else(|| soft_cap_kg.map(|cap| ((cap - fuel_kg).ceil().max(1.0)) as u64));
+        let Some((order, stack)) = pick_cargo_fuel_args(client, fuel_type, load_amount, &skipped).await else {
             break;
         };
         tried += 1;

@@ -2265,3 +2265,41 @@ async fn daemon_refuses_go_home_without_destination_before_step_one() {
     assert!(failed[0].contains("\"attempts\":1"), "must fail on attempt 1: {}", failed[0]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn upcoming_can_put_fuel_kg_reserves_fuel_and_stops_at_board_ship() {
+    let seq = |raw: &str| {
+        let steps = crate::parse_mission_str(raw).unwrap();
+        GoalKind::Sequence {
+            steps: steps
+                .into_iter()
+                .map(|s| GoalKind::DelegatedStep {
+                    step: Box::new(s.step),
+                    completed: false,
+                    next: None,
+                    progress: Value::Null,
+                })
+                .collect(),
+            cursor: 0,
+        }
+    };
+    let lifted = seq(r#"[
+        {"do": "cast", "point": [1000000, 0, 0]},
+        {"do": "can_put", "items": {"D-Fuel": 700, "Railgun Slug": 20}},
+        {"do": "board_ship", "target": {"assembly": "Other Hull"}},
+        {"do": "can_put", "items": {"D-Fuel": 500}}
+    ]"#);
+    assert_eq!(upcoming_can_put_fuel_kg(&lifted), 700.0);
+
+    let lifted_all = seq(r#"[
+        {"do": "cast", "point": [1000000, 0, 0]},
+        {"do": "can_put", "items": {"D-Fuel": "all"}}
+    ]"#);
+    assert!(upcoming_can_put_fuel_kg(&lifted_all).is_infinite());
+
+    let lifted_non_fuel = seq(r#"[
+        {"do": "cast", "point": [1000000, 0, 0]},
+        {"do": "can_put", "items": {"Fuel Bay": 1, "Pyroxenite": 20}}
+    ]"#);
+    assert_eq!(upcoming_can_put_fuel_kg(&lifted_non_fuel), 0.0);
+}
