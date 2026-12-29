@@ -581,6 +581,12 @@ pub enum Step {
         /// without requiring a Stargate or Torch return path back to the departure system.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         one_way: Option<bool>,
+        /// Optional minimum hit-chance floor `(0.0, 1.0]` below the default `0.95` (`LAID_CAST_SURE`).
+        /// When the quoted hit chance is below `0.95`, at least 3 spare Cast Torches must remain aboard
+        /// for a follow-up cast on a miss.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
+        min_chance: Option<f64>,
     },
     /// Coordinated two-ship cast: close up within carry range, ensure shield down on the
     /// passenger and carry weight in the carrier's cast plot, carry the partner, verify both
@@ -1964,7 +1970,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "laid_cast",
         executable: true,
-        fields: "system | point, size_ls?, along?, beside_parked?, one_way?",
+        fields: "system | point, size_ls?, along?, beside_parked?, one_way?, min_chance?",
         summary: "Lay 3 Cast Torches from the hold round the ship and cast to another system or a point",
     },
     StepDoc {

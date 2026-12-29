@@ -1052,7 +1052,7 @@ async fn execute_step_inner(
             ))
             .await?
         }
-        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way } => {
+        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way, min_chance } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             if *beside_parked == Some(true) {
                 ctx.limits.beside_parked = true;
@@ -1065,6 +1065,7 @@ async fn execute_step_inner(
                     *size_ls,
                     along,
                     *one_way == Some(true),
+                    *min_chance,
                     &mut ctx,
                 )
             })

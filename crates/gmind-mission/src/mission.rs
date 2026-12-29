@@ -1249,6 +1249,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let mut size_ls = None;
             let mut beside_parked = None;
             let mut one_way = None;
+            let mut min_chance = None;
             let mut i = 1;
             while i < tokens.len() {
                 let tok = tokens[i].as_str();
@@ -1265,6 +1266,8 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     one_way = Some(true);
                 } else if let Some(flag) = value("one_way") {
                     one_way = Some(flag.parse().context("invalid one_way")?);
+                } else if let Some(floor) = value("min_chance") {
+                    min_chance = Some(floor.parse().context("invalid min_chance")?);
                 } else if tok == "point" {
                     point = Some(parse_plain_point(&tokens[i + 1..])?);
                     i += 3;
@@ -1273,7 +1276,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 }
                 i += 1;
             }
-            Ok(Step::LaidCast { system, point, size_ls, along, beside_parked, one_way })
+            Ok(Step::LaidCast { system, point, size_ls, along, beside_parked, one_way, min_chance })
         }
         "duo_cast" => {
             let mut role = None;
@@ -2497,7 +2500,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             Ok(s)
         }
         Step::CrecheExit {} => Ok("creche_exit".into()),
-        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way } => {
+        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way, min_chance } => {
             let mut s = "laid_cast".to_owned();
             if let Some(name) = system {
                 s.push_str(&format!(" system=\"{name}\""));
@@ -2516,6 +2519,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if *one_way == Some(true) {
                 s.push_str(" one_way");
+            }
+            if let Some(floor) = min_chance {
+                s.push_str(&format!(" min_chance={floor}"));
             }
             Ok(s)
         }

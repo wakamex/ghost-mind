@@ -87,6 +87,7 @@ impl Goal {
 /// before it lays the Torches when the cast would scatter too far, when there is no way back, or when a ship
 /// beside this one is not named in `along`, by its name or its pilot's. The star map knows the size of the systems the
 /// pilot has been to; for the others `size_ls` has to give it. Fails when a ship that is named did not come along.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_laid_cast(
     client: &mut impl GhostClient,
     system: Option<&str>,
@@ -94,12 +95,18 @@ pub(crate) async fn execute_laid_cast(
     size_ls: Option<f64>,
     along: &[String],
     one_way: bool,
+    min_chance: Option<f64>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    if let Some(floor) = min_chance
+        && (!floor.is_finite() || floor <= 0.0 || floor > 1.0)
+    {
+        bail!("laid_cast min_chance must be between 0.0 (exclusive) and 1.0, got {floor}");
+    }
     let options = ctx.options;
     let mut from = ctx.look(client, "preparing a laid cast").await?;
     let goal = match (system, point) {
-        (Some(system), None) => system_goal(client, system, size_ls).await?,
+        (Some(system), None) => system_goal(client, system, size_ls, options).await?,
         (None, Some(point)) => {
             options.check_destination(from.solar_system_id, point)?;
             let Some(size_m) = size_here(client).await? else {
@@ -141,7 +148,7 @@ pub(crate) async fn execute_laid_cast(
             crate::exec::shield::execute_shield(client, false, ctx).await?;
         }
         from = come_to_rest(client, ctx).await?;
-        let (laid_from, all_berthed) = lay(client, &goal, from, along, one_way, ctx).await?;
+        let (laid_from, all_berthed) = lay(client, &goal, from, along, one_way, min_chance, ctx).await?;
         from = laid_from;
         let check_payload = !along.is_empty() && !all_berthed;
         if !comes_down(client, &goal, &from, last, LOOKS, along, check_payload, ctx).await? {
@@ -175,10 +182,16 @@ async fn system_goal(
     client: &mut impl GhostClient,
     system: &str,
     size_ls: Option<f64>,
+    options: &RunOptions,
 ) -> Result<Goal> {
     let told_m = size_ls.filter(|size| *size > 0.0).map(|size| size * LIGHT_SECOND_M);
     let map = client.call("get_map_info", json!({"system": system})).await;
-    if let (Err(_), Ok(id)) = (&map, system.parse()) {
+    if map.is_err()
+        && let Some(id) = system
+            .parse::<u64>()
+            .ok()
+            .or_else(|| options.atlas.as_ref().and_then(|at| at.system_id_by_name(system)))
+    {
         return Ok(Goal { label: system.to_owned(), to: Place::System { id, size_m: told_m } });
     }
     let map = map?;
@@ -236,12 +249,13 @@ async fn lay(
     mut from: SafetySnapshot,
     along: &[String],
     one_way: bool,
+    min_chance: Option<f64>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<(SafetySnapshot, bool)> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
     let (order, all_berthed) = loop {
-        let ready = ready_to_lay(client, goal, &from, along, one_way, ctx).await;
+        let ready = ready_to_lay(client, goal, &from, along, one_way, min_chance, ctx).await;
         if along.is_empty()
             && left.len() < FLIGHTS_ASIDE
             && let Err(refused) = &ready
@@ -289,9 +303,11 @@ async fn ready_to_lay(
     from: &SafetySnapshot,
     along: &[String],
     one_way: bool,
+    min_chance: Option<f64>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<(Value, bool, bool)> {
     let label = &goal.label;
+    let floor = min_chance.unwrap_or(LAID_CAST_SURE);
     let torches = count_cargo_qty(client, TORCH).await?;
     if torches < TORCHES as f64 {
         bail!("laid cast to {label} refused: it takes {TORCHES} Cast Torches, and the hold has {torches:.0}");
@@ -310,7 +326,15 @@ async fn ready_to_lay(
     };
     let (quoted_m, is_clear) = quoted_scatter(client, &order, label, ctx).await?;
     let chance = laid_cast_chance(room_m, quoted_m);
-    if chance < LAID_CAST_SURE {
+    if chance < floor {
+        if min_chance.is_some() {
+            bail!(
+                "laid cast to {label} refused: at a quoted landing spread of {quoted_m:.1e} m, the chance to come \
+                 down within the {room_m:.1e} m it has is {:.0}% (below min_chance {:.0}%)",
+                chance * 100.0,
+                floor * 100.0
+            );
+        }
         bail!(
             "laid cast to {label} refused: at a quoted landing spread of {quoted_m:.1e} m, the chance to come \
              down within the {room_m:.1e} m it has is {:.0}%",
@@ -318,19 +342,32 @@ async fn ready_to_lay(
         );
     }
     let left = torches - TORCHES as f64;
+    if chance < LAID_CAST_SURE && left < TORCHES as f64 {
+        bail!(
+            "laid cast to {label} refused: hit chance is {:.0}% (below default {:.0}%), which requires \
+             {TORCHES} spare Cast Torches aboard for a follow-up cast on a miss, and only {left:.0} would be left",
+            chance * 100.0,
+            LAID_CAST_SURE * 100.0
+        );
+    }
     let stays = match goal.to {
         Place::Point { at, edge_m } => {
             laid_cast_chance((edge_m - norm(at)).max(0.0), quoted_m) >= LAID_CAST_SURE
         }
         Place::System { .. } => false,
     };
+    let way_back_torches = if chance < LAID_CAST_SURE {
+        (left - TORCHES as f64).max(0.0)
+    } else {
+        left
+    };
     if !stays {
-        check_way_back(client, goal, from, quoted_m, left, one_way, ctx.options).await?;
+        check_way_back(client, goal, from, quoted_m, way_back_torches, one_way, ctx.options).await?;
     }
     let all_berthed = check_company(client, label, along, &ctx.limits).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
         let plan = json!({"destination": label, "landing_spread_m": quoted_m, "room_m": room_m,
-            "chance": chance, "torches_left": left, "along": along});
+            "chance": chance, "min_chance": floor, "torches_left": left, "along": along});
         sink.write("decision", "laid_cast", plan);
     }
     Ok((order, is_clear, all_berthed))
@@ -660,6 +697,14 @@ async fn comes_down(
             }
         }
         if is_down {
+            ctx.options.log_decision(
+                "laid_cast_missed",
+                json!({
+                    "destination": label,
+                    "landed_system_id": ship["solar_system_id"],
+                    "landed_position": ship["position"],
+                }),
+            );
             bail!("laid cast to {label} missed: the ship came down elsewhere");
         }
         if !patience.wait(client, &["cast_arrived", "jumped"], poll).await {
@@ -719,7 +764,7 @@ mod tests {
         options: &RunOptions,
     ) -> Result<Value> {
         let along: Vec<String> = along.iter().map(|name| (*name).to_owned()).collect();
-        execute_laid_cast(game, to.0, to.1, None, &along, false, &mut ExecContext::new(0.0, options)).await
+        execute_laid_cast(game, to.0, to.1, None, &along, false, None, &mut ExecContext::new(0.0, options)).await
     }
 
     const NEXT: (Option<&str>, Option<Vec3>) = (Some("SYS-B"), None);
@@ -832,7 +877,7 @@ mod tests {
             let (mut game, options) = (ship(), options());
             (game.laid.visited, game.laid.sizes[1]) = (visited, on_the_map);
             let mut ctx = ExecContext::new(0.0, &options);
-            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, size_ls, &[], false, &mut ctx).await;
+            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, size_ls, &[], false, None, &mut ctx).await;
             assert_eq!(game.laid.laid.len(), usize::from(why.is_none()), "{on_the_map} {size_ls:?}: {done:?}");
             if let Some(why) = why {
                 assert!(done.unwrap_err().to_string().contains(why));
@@ -1103,7 +1148,7 @@ mod tests {
             (game.laid.unread, game.laid.by_gates) = (unread, by_gates);
             let size_ls = to.0.map(|_| 50_000.0);
             let mut ctx = ExecContext::new(0.0, &options);
-            let done = execute_laid_cast(&mut game, to.0, to.1, size_ls, &[], false, &mut ctx).await;
+            let done = execute_laid_cast(&mut game, to.0, to.1, size_ls, &[], false, None, &mut ctx).await;
             let err = format!("{:#}", done.unwrap_err());
             assert!(err.contains("has not loaded yet"), "{unread}: {err}");
             assert_eq!(game.laid.torches, 3, "{unread}");
@@ -1224,7 +1269,7 @@ mod tests {
         let opts0 = options();
         let mut refused = setup();
         let mut ctx = ExecContext::new(0.0, &opts0);
-        let err = execute_laid_cast(&mut refused, NEXT.0, NEXT.1, None, &[], false, &mut ctx)
+        let err = execute_laid_cast(&mut refused, NEXT.0, NEXT.1, None, &[], false, None, &mut ctx)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("no way back is known"), "{err:#}");
@@ -1232,7 +1277,7 @@ mod tests {
         // 2. one_way = true: passes cleanly without requiring a way back to origin.
         let mut one_way_game = setup();
         let mut ctx = ExecContext::new(0.0, &opts0);
-        execute_laid_cast(&mut one_way_game, NEXT.0, NEXT.1, None, &[], true, &mut ctx)
+        execute_laid_cast(&mut one_way_game, NEXT.0, NEXT.1, None, &[], true, None, &mut ctx)
             .await
             .unwrap();
         assert_eq!((one_way_game.system_id(), one_way_game.laid.torches), (SYS_B, 5));
@@ -1249,7 +1294,7 @@ mod tests {
         atlas.record_gate_link(SYS_B, Some("SYS-B"), home_id, Some("HOME"), 1_000);
         opts.atlas = Some(atlas);
         let mut ctx = ExecContext::new(0.0, &opts);
-        execute_laid_cast(&mut via_home, NEXT.0, NEXT.1, None, &[], false, &mut ctx)
+        execute_laid_cast(&mut via_home, NEXT.0, NEXT.1, None, &[], false, None, &mut ctx)
             .await
             .unwrap();
         assert_eq!((via_home.system_id(), via_home.laid.torches), (SYS_B, 5));
@@ -1429,5 +1474,121 @@ mod tests {
         let mut ctx4 = ExecContext::new(0.0, &opts);
         assert!(comes_down(&mut cm4, &goal, &from4, &Value::Null, 20, &along, true, &mut ctx4).await.unwrap());
         assert_eq!(cm4.0.history().iter().filter(|c| c.command == "cast_abort").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_min_chance_requires_spare_torches_and_recovers_after_miss_from_beyond() {
+        // SYS-B default size in LeapGame is 50,000 LS (~1.499e13 m). Pick scatter giving ~75% chance.
+        let size_m = 50_000.0 * LIGHT_SECOND_M;
+        let scatter_75 = size_m * 0.212;
+        let c = laid_cast_chance(size_m, scatter_75);
+        assert!(c > 0.70 && c < 0.80, "expected ~75% chance, got {c:.3}");
+
+        // 1. Default (min_chance = None) still refuses a ~75% throw before laying Torches.
+        let opts = options();
+        let mut default_game = ship();
+        default_game.laid.scatter_m = scatter_75;
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_laid_cast(&mut default_game, NEXT.0, None, None, &[], true, None, &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("quoted landing spread"), "{err}");
+        assert_eq!(default_game.laid.torches, 6);
+
+        // 2. Lowered min_chance=0.65 with only 3 Torches (0 spare) refuses before laying Torches.
+        let mut no_spare = ship();
+        no_spare.laid.torches = 3;
+        no_spare.laid.scatter_m = scatter_75;
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err_spare = execute_laid_cast(&mut no_spare, NEXT.0, None, None, &[], true, Some(0.65), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_spare.contains("3 spare Cast Torches"), "{err_spare}");
+        assert_eq!(no_spare.laid.torches, 3);
+
+        // 2b. Non-one_way without a gate route back cannot double-count the 3 miss-recovery Torches
+        //     as return Torches (6 total leaves 0 for way back after reserving 3 spare for a miss).
+        let mut two_way = ship();
+        two_way.laid.torches = 6;
+        two_way.laid.by_gates = false;
+        two_way.laid.scatter_m = scatter_75;
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err_back = execute_laid_cast(&mut two_way, NEXT.0, None, None, &[], false, Some(0.65), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_back.contains("no way back is known"), "{err_back}");
+        assert_eq!(two_way.laid.torches, 6);
+
+        // 3. Lowered min_chance=0.65 with 6 Torches (3 spare) and one_way lays Torches; when Throw 1
+        //    misses into BEYOND (between stars), Throw 2 from BEYOND with the remaining 3 Torches
+        //    lands in SYS-B even when get_map_info is unavailable there (atlas resolves the system name).
+        let mut opts_with_atlas = options();
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        atlas.system_mut(SYS_B).system_name = "SYS-B".into();
+        opts_with_atlas.atlas = Some(atlas);
+
+        let mut miss_then_hit = ship();
+        miss_then_hit.laid.torches = 6;
+        miss_then_hit.laid.by_gates = false;
+        miss_then_hit.laid.out_there = OUT_THERE[0].1;
+        miss_then_hit.laid.scatter_m = scatter_75;
+        miss_then_hit.laid.misses = 1;
+        let mut ctx = ExecContext::new(0.0, &opts_with_atlas);
+        let err_miss = execute_laid_cast(
+            &mut miss_then_hit,
+            NEXT.0,
+            None,
+            Some(50_000.0),
+            &[],
+            true,
+            Some(0.65),
+            &mut ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_miss.contains("missed: the ship came down elsewhere"), "{err_miss}");
+        assert_eq!(miss_then_hit.system_id(), BEYOND);
+        assert_eq!(miss_then_hit.laid.torches, 3);
+
+        // Follow-up short cast from BEYOND (0.001 ly out -> small scatter, ~100% chance) works with
+        // the 3 remaining Torches (0 spare left after Throw 2) and lands cleanly in SYS-B.
+        miss_then_hit.laid.misses = 0;
+        miss_then_hit.laid.scatter_m = 100_000.0;
+        let mut ctx2 = ExecContext::new(0.0, &opts_with_atlas);
+        let done = execute_laid_cast(
+            &mut miss_then_hit,
+            NEXT.0,
+            None,
+            Some(50_000.0),
+            &[],
+            false,
+            Some(0.65),
+            &mut ctx2,
+        )
+        .await
+        .expect("follow-up laid_cast from between stars must succeed with the 3 spare Torches");
+        assert_eq!(miss_then_hit.system_id(), SYS_B);
+        assert_eq!(done["torches_left"], json!(0.0));
+
+        // 4. Plain-text and JSON round-trip + lint accept valid min_chance and reject out-of-range.
+        let text = "mission \"Far\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions laid_cast\n---\nlaid_cast system=\"SYS-B\" size_ls=50000 one_way min_chance=0.65\n";
+        let doc = crate::mission::parse_mission_doc_str(text).unwrap();
+        let lint = crate::lint::lint_single_order(&doc);
+        assert!(!lint.has_errors(), "valid min_chance must pass lint: {:?}", lint.diagnostics);
+        let formatted = crate::mission::format_mission_text(&doc).unwrap();
+        assert!(formatted.contains("min_chance=0.65"), "{formatted}");
+
+        let bad_text = "mission \"Bad\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions laid_cast\n---\nlaid_cast system=\"SYS-B\" min_chance=0\n";
+        let bad_doc = crate::mission::parse_mission_doc_str(bad_text).unwrap();
+        let bad_lint = crate::lint::lint_single_order(&bad_doc);
+        assert!(
+            bad_lint.diagnostics.iter().any(|d| d.code == "laid_cast_min_chance"),
+            "{:?}",
+            bad_lint.diagnostics
+        );
     }
 }

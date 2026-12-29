@@ -388,8 +388,8 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             };
             json!({"action": "cast", "destination": dest, "refuel": refuel, "along": along})
         }
-        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way } => {
-            json!({"action": "laid_cast", "system": system, "point": point, "size_ls": size_ls, "along": along, "beside_parked": beside_parked, "one_way": one_way})
+        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way, min_chance } => {
+            json!({"action": "laid_cast", "system": system, "point": point, "size_ls": size_ls, "along": along, "beside_parked": beside_parked, "one_way": one_way, "min_chance": min_chance})
         }
         Step::DuoCast { role, partner, gate_to, point, target_id, refuel, gap_m, wait_s } => {
             let dest = if let Some(g) = gate_to {

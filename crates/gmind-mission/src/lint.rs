@@ -692,9 +692,21 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::LaidCast { system, point, size_ls, .. } => {
+            Step::LaidCast { system, point, size_ls, min_chance, .. } => {
                 if let Some(size) = size_ls {
                     check_positive(*size, idx, "size_ls", &mut diagnostics);
+                }
+                if let Some(floor) = *min_chance
+                    && (!floor.is_finite() || floor <= 0.0 || floor > 1.0)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "laid_cast_min_chance".into(),
+                        message: format!(
+                            "laid_cast min_chance must be between 0.0 (exclusive) and 1.0, got {floor}"
+                        ),
+                    });
                 }
                 if system.is_some() == point.is_some() || (size_ls.is_some() && system.is_none()) {
                     diagnostics.push(Diagnostic {
