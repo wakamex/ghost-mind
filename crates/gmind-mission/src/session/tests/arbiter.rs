@@ -2433,3 +2433,116 @@ async fn daemon_session_recovers_from_death_screen_via_emergency_shell_without_d
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn daemon_refuses_mission_before_step_one_when_craft_inputs_are_short() {
+    let dir = temp_dir("craft_shortages_e2e");
+    let stack_path = dir.join("stack.toml");
+    let mission_path = dir.join("build_pod.json");
+    let log_path = dir.join("watch.ndjson");
+    let mission = r#"[
+        {"do": "cast", "point": [1000000000.0, 0.0, 0.0]},
+        {"do": "craft", "module": "Emergency Assembler", "recipe_id": 233, "runs": 1}
+    ]"#;
+    std::fs::write(&mission_path, declared(mission)).unwrap();
+    crate::stack::save_stack_file(
+        &stack_path,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "build-pod".into(),
+                priority: 1,
+                path: mission_path.display().to_string(),
+                params: BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default(
+        "get_vitals",
+        json!({"hull_hp": 1_000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 200.0, "fuel": 500.0}),
+    );
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+    client.set_default("get_beam_state", json!({"firing": false}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 1, "type_name": "Structural Plate", "quantity": 100.0, "volume": 10.0}], "containers": []}),
+    );
+    client.set_default("list_landmarks", json!({"landmarks": []}));
+    client.set_default("list_nearby", json!({"objects": []}));
+    client.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 50, "name": "Emergency Assembler", "job": {"state": "idle"}}]}),
+    );
+    client.set_default(
+        "list_recipes",
+        json!({"recipes": [{
+            "recipe_id": 233,
+            "name": "Command Pod",
+            "output_name": "Command Pod",
+            "output_qty": 1.0,
+            "inputs_per_run": [
+                {"type_name": "Structural Plate", "per_run": 300.0},
+                {"type_name": "Control Frame", "per_run": 3.0}
+            ]
+        }]}),
+    );
+
+    let mut cfg = DaemonConfig::with_defaults(stack_path).unwrap();
+    cfg.status_file = dir.join("status.json");
+    cfg.control_file = dir.join("control.json");
+    cfg.atlas_path = Some(dir.join("atlas.json"));
+    cfg.tick_interval = Duration::from_millis(5);
+    cfg.max_ticks = 4;
+
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        log: Some(sink.clone()),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(opts);
+    drop(sink);
+
+    assert!(
+        client
+            .history()
+            .iter()
+            .all(|c| c.command != "cast" && c.command != "start_job"),
+        "must refuse before step 1 casts or starts any job"
+    );
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(log_text.contains("\"name\":\"craft_shortages\""), "{log_text}");
+    let failed: Vec<&str> = log_text
+        .lines()
+        .filter(|l| l.contains("\"name\":\"goal_failed\""))
+        .collect();
+    assert_eq!(failed.len(), 1, "expected 1 fatal goal_failed: {log_text}");
+    assert!(failed[0].contains("Structural Plate") && failed[0].contains("Control Frame"), "{}", failed[0]);
+    assert!(failed[0].contains("\"attempts\":1"), "must fail on attempt 1: {}", failed[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

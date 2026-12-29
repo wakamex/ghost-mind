@@ -502,6 +502,15 @@ pub(crate) async fn check_pre_apply_safety(
         }
     }
 
+    let craft_checks = crate::exec::craft::collect_craft_checks_from_steps(
+        steps.iter().map(|ps| &ps.step),
+    );
+    if !craft_checks.is_empty() {
+        crate::exec::craft::check_mission_craft_inputs(client, &craft_checks, None, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("plan refused: {err}"))?;
+    }
+
     Ok(required_salves)
 }
 

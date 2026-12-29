@@ -2230,7 +2230,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
     })
 }
 
-fn module_target_machine_key(target: &ModuleTarget) -> String {
+pub(crate) fn module_target_machine_key(target: &ModuleTarget) -> String {
     match target {
         ModuleTarget::ByName(name) => format!("type:{}", name.to_ascii_lowercase()),
         ModuleTarget::ByType(by) => format!("type:{}", by.type_name.to_ascii_lowercase()),

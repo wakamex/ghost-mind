@@ -1,12 +1,14 @@
 //! Jobs in printers and other facilities.
 
+use crate::arbiter::{GoalKind, IndustrySlot, find_slot, module_target_machine_key, parse_industry_slots};
 use crate::exec::can::{is_split_space_error, roomy_holds_for_item};
 use crate::exec::dock::{is_full_hold_error, room_needed_m3};
 use crate::runner::RunOptions;
+use crate::step::Step;
 use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 /// Maximum `move_to_container` transfers attempted to consolidate fragmented free cargo space
@@ -855,6 +857,644 @@ pub(crate) fn is_deliver_only_error(err: &anyhow::Error) -> bool {
     low.contains("constructiondeliveronly") || low.contains("deliver_section")
 }
 
+/// Fatal error prefix returned when pre-mission cumulative craft-input verification finds shortages.
+pub(crate) const CRAFT_SHORTAGES_PREFIX: &str = "craft inputs short across mission";
+
+/// One upcoming craft step to check cumulatively against cargo before launching or starting crafts.
+#[derive(Debug, Clone)]
+pub(crate) struct CraftCheckEntry {
+    pub step_no: usize,
+    pub machine_key: String,
+    pub recipe_id: u64,
+    pub runs: u64,
+    pub keep: Vec<String>,
+}
+
+/// Whether a step can acquire new craft inputs into cargo or switch ships, ending the cumulative
+/// pre-check window for later craft steps.
+pub(crate) fn step_acquires_cargo_for_craft(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Harvest { .. }
+            | Step::Extract { .. }
+            | Step::LootNearby { .. }
+            | Step::TakeNearby { .. }
+            | Step::CanTake { .. }
+            | Step::Acquire { .. }
+            | Step::WreckRound { .. }
+            | Step::BoardShip { .. }
+            | Step::Dock { take: true, .. }
+            | Step::KiteDrill { loot_kills: Some(true), .. }
+            | Step::FinishOrders { .. }
+            | Step::Uninstall { .. }
+            | Step::Call { .. }
+    )
+}
+
+/// Collects all `Step::Craft` entries in `steps` before the first cargo-acquiring step.
+pub(crate) fn collect_craft_checks_from_steps<'a>(
+    steps: impl IntoIterator<Item = &'a Step>,
+) -> Vec<CraftCheckEntry> {
+    let mut out = Vec::new();
+    for (idx, step) in steps.into_iter().enumerate() {
+        if step_acquires_cargo_for_craft(step) {
+            break;
+        }
+        if let Step::Craft {
+            module,
+            module_id,
+            recipe_id,
+            runs,
+            keep,
+            ..
+        } = step
+        {
+            let machine_key = match (module, module_id) {
+                (Some(target), _) => module_target_machine_key(target),
+                (None, Some(id)) => format!("id:{id}"),
+                (None, None) => "type:printer".into(),
+            };
+            out.push(CraftCheckEntry {
+                step_no: idx + 1,
+                machine_key,
+                recipe_id: *recipe_id,
+                runs: runs.unwrap_or(1).max(1),
+                keep: keep.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Collects all unstarted `GoalKind::CraftOrder` entries remaining in `goal` before any
+/// cargo-acquiring step or already-running craft job.
+pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckEntry> {
+    let mut out = Vec::new();
+    match goal {
+        GoalKind::CraftOrder {
+            machine_key,
+            recipe_id,
+            runs,
+            keep,
+            target_batches,
+            completed_batches,
+            batch_started,
+            rest,
+            ..
+        } => {
+            if !*batch_started && *completed_batches < *target_batches {
+                let total_runs = if *rest > 0 {
+                    u64::from(*rest)
+                } else {
+                    u64::from(target_batches - completed_batches) * u64::from((*runs).max(1))
+                };
+                out.push(CraftCheckEntry {
+                    step_no: 1,
+                    machine_key: machine_key.clone(),
+                    recipe_id: *recipe_id,
+                    runs: total_runs,
+                    keep: keep.clone(),
+                });
+            }
+        }
+        GoalKind::Sequence { steps, cursor } => {
+            for (offset, sub) in steps.get(*cursor..).into_iter().flatten().enumerate() {
+                match sub {
+                    GoalKind::CraftOrder {
+                        machine_key,
+                        recipe_id,
+                        runs,
+                        keep,
+                        target_batches,
+                        completed_batches,
+                        batch_started,
+                        rest,
+                        ..
+                    } => {
+                        if *batch_started {
+                            break;
+                        }
+                        if *completed_batches < *target_batches {
+                            let total_runs = if *rest > 0 {
+                                u64::from(*rest)
+                            } else {
+                                u64::from(target_batches - completed_batches)
+                                    * u64::from((*runs).max(1))
+                            };
+                            out.push(CraftCheckEntry {
+                                step_no: cursor + offset + 1,
+                                machine_key: machine_key.clone(),
+                                recipe_id: *recipe_id,
+                                runs: total_runs,
+                                keep: keep.clone(),
+                            });
+                        }
+                    }
+                    GoalKind::FinishOrders => break,
+                    GoalKind::DelegatedStep {
+                        step,
+                        completed: false,
+                        ..
+                    } if step_acquires_cargo_for_craft(step) => break,
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Whether `goal`'s current step is an unstarted `GoalKind::CraftOrder`.
+pub(crate) fn goal_cursor_is_unstarted_craft(goal: &GoalKind) -> bool {
+    match goal {
+        GoalKind::CraftOrder {
+            batch_started,
+            completed_batches,
+            target_batches,
+            ..
+        } => !*batch_started && *completed_batches < *target_batches,
+        GoalKind::Sequence { steps, cursor } => matches!(
+            steps.get(*cursor),
+            Some(GoalKind::CraftOrder {
+                batch_started: false,
+                completed_batches,
+                target_batches,
+                ..
+            }) if completed_batches < target_batches
+        ),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CraftInputShortage {
+    step_no: usize,
+    recipe_id: u64,
+    recipe_name: String,
+    runs: u64,
+    input_name: String,
+    needed: f64,
+    have: f64,
+    material: Option<String>,
+    kept_only: bool,
+}
+
+impl CraftInputShortage {
+    fn format_short(&self) -> String {
+        let short = (self.needed - self.have).max(0.0);
+        let fmt_qty = |v: f64| {
+            if (v - v.round()).abs() < 1e-4 {
+                format!("{:.0}", v.round())
+            } else {
+                format!("{v:.1}")
+            }
+        };
+        let suffix = if self.kept_only {
+            "all matching materials are kept".to_owned()
+        } else if let Some(mat) = &self.material
+            && self.have > 1e-6
+        {
+            format!("have {} {mat}, short {}", fmt_qty(self.have), fmt_qty(short))
+        } else {
+            format!("have 0, short {}", fmt_qty(short))
+        };
+        format!(
+            "step {} ({} r{} x{}): {} needs {} ({})",
+            self.step_no,
+            self.recipe_name,
+            self.recipe_id,
+            self.runs,
+            self.input_name,
+            fmt_qty(self.needed),
+            suffix
+        )
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "step": self.step_no,
+            "recipe_id": self.recipe_id,
+            "recipe_name": self.recipe_name,
+            "runs": self.runs,
+            "input": self.input_name,
+            "needed": (self.needed * 100.0).round() / 100.0,
+            "have": (self.have * 100.0).round() / 100.0,
+            "short": ((self.needed - self.have).max(0.0) * 100.0).round() / 100.0,
+            "material": self.material,
+            "kept_only": self.kept_only,
+        })
+    }
+}
+
+fn input_accepts(input: &Value) -> (String, Vec<String>) {
+    let label = input["type_name"]
+        .as_str()
+        .or_else(|| input["name"].as_str())
+        .unwrap_or("input")
+        .trim()
+        .to_owned();
+    let mut accepts: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !list.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            list.push(trimmed.to_owned());
+        }
+    };
+    for q in input["qualifying_types"].as_array().into_iter().flatten() {
+        if let Some(s) = q.as_str().or_else(|| q["type_name"].as_str()) {
+            push_unique(&mut accepts, s);
+        }
+    }
+    for s in input["stacks"].as_array().into_iter().flatten() {
+        if let Some(tn) = s["type_name"].as_str() {
+            push_unique(&mut accepts, tn);
+        }
+    }
+    if let Some(trait_name) = input["name"].as_str()
+        && let Some((_, mats)) = ghost_world::chemistry::chemistry_data()
+            .traits
+            .iter()
+            .find(|(t, _)| t.eq_ignore_ascii_case(trait_name.trim()))
+    {
+        for mat in mats {
+            push_unique(&mut accepts, mat);
+        }
+    }
+    if accepts.is_empty() && !label.is_empty() {
+        push_unique(&mut accepts, &label);
+    }
+    (label, accepts)
+}
+
+fn input_per_run_for_material(input: &Value, cargo: &Value, material: &str) -> f64 {
+    let base = per_run_kg_for_material(input, cargo, material);
+    if base > 0.0 {
+        return base;
+    }
+    input["quantity"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn recipe_outputs(recipe: &Value) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    if let Some(arr) = recipe["outputs"].as_array() {
+        for o in arr {
+            if let Some(tn) = o["type_name"].as_str().or_else(|| o["name"].as_str()) {
+                let qty = o["quantity"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0);
+                if !tn.trim().is_empty() {
+                    out.push((tn.trim().to_owned(), qty));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let name = recipe["output_name"]
+            .as_str()
+            .or_else(|| recipe["output"]["type_name"].as_str())
+            .or_else(|| recipe["name"].as_str())
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() {
+            let qty = recipe["output_qty"]
+                .as_f64()
+                .or_else(|| recipe["output_quantity"].as_f64())
+                .or_else(|| recipe["output"]["quantity"].as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0);
+            out.push((name.to_owned(), qty));
+        }
+    }
+    out
+}
+
+async fn resolve_craft_module_id<C: GhostClient>(
+    client: &mut C,
+    machine_key: &str,
+    industry: Option<&HashMap<String, IndustrySlot>>,
+    owned_industry: &mut Option<HashMap<String, IndustrySlot>>,
+) -> Option<Value> {
+    if let Some(slots) = industry
+        && let Some(slot) = find_slot(slots, machine_key)
+    {
+        return Some(slot.module_id.clone());
+    }
+    if let Some(raw_id) = machine_key.strip_prefix("id:")
+        && let Ok(id) = raw_id.parse::<u64>()
+    {
+        return Some(json!(id));
+    }
+    if owned_industry.is_none()
+        && let Ok(ind) = client.call("list_industry", json!({})).await
+    {
+        *owned_industry = Some(parse_industry_slots(&ind));
+    }
+    owned_industry
+        .as_ref()
+        .and_then(|slots| find_slot(slots, machine_key))
+        .map(|slot| slot.module_id.clone())
+}
+
+/// Checks all upcoming craft steps in `entries` cumulatively against cargo (crediting outputs of
+/// earlier craft steps in the same mission) and fails with all shortages reported at once instead
+/// of letting the mission discover one short input per attempt.
+///
+/// Standalone `runs > 1` batches that can still complete at least 1 run (stock-clipped refining)
+/// are allowed unless a downstream craft step depends on their output and runs short.
+pub(crate) async fn check_mission_craft_inputs(
+    client: &mut impl GhostClient,
+    entries: &[CraftCheckEntry],
+    industry: Option<&HashMap<String, IndustrySlot>>,
+    options: Option<&RunOptions>,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let Ok(cargo) = client.call("list_cargo", json!({})).await else {
+        return Ok(());
+    };
+    let Some(cargo_items) = cargo["items"].as_array() else {
+        return Ok(());
+    };
+
+    let mut owned_industry: Option<HashMap<String, IndustrySlot>> = None;
+    let mut recipe_cache: HashMap<(String, u64), Option<Value>> = HashMap::new();
+    let mut resolved_steps: Vec<(&CraftCheckEntry, Value)> = Vec::new();
+    for entry in entries {
+        let Some(mid) =
+            resolve_craft_module_id(client, &entry.machine_key, industry, &mut owned_industry).await
+        else {
+            continue;
+        };
+        let cache_key = (mid.to_string(), entry.recipe_id);
+        let recipe = if let Some(cached) = recipe_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let found = client
+                .call(
+                    "list_recipes",
+                    json!({"module_id": mid, "recipe_id": entry.recipe_id}),
+                )
+                .await
+                .ok()
+                .and_then(|listed| {
+                    listed["recipes"]
+                        .as_array()?
+                        .iter()
+                        .find(|r| r["recipe_id"].as_u64() == Some(entry.recipe_id))
+                        .cloned()
+                });
+            recipe_cache.insert(cache_key, found.clone());
+            found
+        };
+        if let Some(recipe) = recipe
+            && recipe["inputs_per_run"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+        {
+            resolved_steps.push((entry, recipe));
+        }
+    }
+    if resolved_steps.is_empty() {
+        return Ok(());
+    }
+
+    // Initialize virtual stock from ship cargo, then merge the max with any stacks reported by
+    // list_recipes on first sight per material (covering stacks in reach or test fixtures without
+    // double-counting across steps).
+    let mut stock: BTreeMap<String, (String, f64)> = BTreeMap::new();
+    for item in cargo_items {
+        if let Some(tn) = item["type_name"].as_str()
+            && let Some(qty) = item["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)
+        {
+            let key = tn.trim().to_ascii_lowercase();
+            stock
+                .entry(key)
+                .and_modify(|(_, sum)| *sum += qty)
+                .or_insert_with(|| (tn.trim().to_owned(), qty));
+        }
+    }
+    let mut seen_recipe_mats: BTreeSet<String> = BTreeSet::new();
+    for (_, recipe) in &resolved_steps {
+        let mut by_mat: BTreeMap<String, (String, f64)> = BTreeMap::new();
+        for inp in recipe["inputs_per_run"].as_array().into_iter().flatten() {
+            let mut inp_sum: BTreeMap<String, (String, f64)> = BTreeMap::new();
+            for st in inp["stacks"].as_array().into_iter().flatten() {
+                if let Some(tn) = st["type_name"].as_str()
+                    && let Some(qty) = st["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)
+                {
+                    let key = tn.trim().to_ascii_lowercase();
+                    inp_sum
+                        .entry(key)
+                        .and_modify(|(_, sum)| *sum += qty)
+                        .or_insert_with(|| (tn.trim().to_owned(), qty));
+                }
+            }
+            for (k, (disp, qty)) in inp_sum {
+                by_mat
+                    .entry(k)
+                    .and_modify(|(_, cur)| *cur = cur.max(qty))
+                    .or_insert((disp, qty));
+            }
+        }
+        for (k, (disp, qty)) in by_mat {
+            if seen_recipe_mats.insert(k.clone()) {
+                stock
+                    .entry(k)
+                    .and_modify(|(_, cur)| *cur = cur.max(qty))
+                    .or_insert((disp, qty));
+            }
+        }
+    }
+
+    let mut hard_shortages: Vec<CraftInputShortage> = Vec::new();
+    let mut clipped_shortages: Vec<CraftInputShortage> = Vec::new();
+
+    for (entry, recipe) in &resolved_steps {
+        let recipe_name = recipe["name"]
+            .as_str()
+            .or_else(|| recipe["output_name"].as_str())
+            .unwrap_or("recipe")
+            .trim()
+            .to_owned();
+        let inputs = recipe["inputs_per_run"].as_array().map_or(&[][..], Vec::as_slice);
+        let is_kept = |mat: &str| {
+            entry
+                .keep
+                .iter()
+                .any(|k| k.trim().eq_ignore_ascii_case(mat.trim()))
+        };
+
+        // Evaluate inputs most-constrained-first (fewest un-kept qualifying materials currently
+        // present in stock), preserving recipe order on ties.
+        let parsed: Vec<(String, Vec<String>)> = inputs.iter().map(input_accepts).collect();
+        let mut order: Vec<usize> = (0..inputs.len()).collect();
+        order.sort_by_key(|&idx| {
+            let count = parsed[idx]
+                .1
+                .iter()
+                .filter(|m| {
+                    !is_kept(m)
+                        && stock
+                            .get(&m.to_ascii_lowercase())
+                            .is_some_and(|(_, q)| *q > 1e-6)
+                })
+                .count();
+            (count, idx)
+        });
+
+        let eval_runs = |base_stock: &BTreeMap<String, (String, f64)>, runs: u64| {
+            let mut next_stock = base_stock.clone();
+            let mut shortages: Vec<(usize, CraftInputShortage)> = Vec::new();
+            let mut min_achievable = runs;
+            for &idx in &order {
+                let inp = &inputs[idx];
+                let (ref label, ref accepts) = parsed[idx];
+                let mut best: Option<(String, String, f64, f64)> = None;
+                let mut had_kept_stock = false;
+                for mat in accepts {
+                    let key = mat.to_ascii_lowercase();
+                    let avail = next_stock.get(&key).map_or(0.0, |(_, q)| *q);
+                    if is_kept(mat) {
+                        if avail > 1e-6 {
+                            had_kept_stock = true;
+                        }
+                        continue;
+                    }
+                    let per_run = input_per_run_for_material(inp, &cargo, mat);
+                    if per_run <= 0.0 {
+                        continue;
+                    }
+                    let ratio = avail / per_run;
+                    let better = best
+                        .as_ref()
+                        .is_none_or(|(_, _, b_avail, b_per)| ratio > *b_avail / *b_per);
+                    if better {
+                        let disp = next_stock
+                            .get(&key)
+                            .map_or_else(|| mat.clone(), |(d, _)| d.clone());
+                        best = Some((key, disp, avail, per_run));
+                    }
+                }
+                let Some((key, disp, avail, per_run)) = best else {
+                    let fallback_per = inp["per_run"]
+                        .as_f64()
+                        .or_else(|| inp["quantity"].as_f64())
+                        .unwrap_or(0.0);
+                    if fallback_per > 0.0 {
+                        min_achievable = 0;
+                        shortages.push((
+                            idx,
+                            CraftInputShortage {
+                                step_no: entry.step_no,
+                                recipe_id: entry.recipe_id,
+                                recipe_name: recipe_name.clone(),
+                                runs,
+                                input_name: label.clone(),
+                                needed: fallback_per * runs as f64,
+                                have: 0.0,
+                                material: None,
+                                kept_only: had_kept_stock,
+                            },
+                        ));
+                    }
+                    continue;
+                };
+                let need_total = per_run * runs as f64;
+                let max_for_input = if avail + 1e-6 >= need_total {
+                    runs
+                } else {
+                    ((avail + 1e-6) / per_run).floor().max(0.0) as u64
+                };
+                min_achievable = min_achievable.min(max_for_input);
+                if avail + 1e-6 >= need_total {
+                    if let Some((_, q)) = next_stock.get_mut(&key) {
+                        *q = (*q - need_total).max(0.0);
+                    }
+                } else {
+                    if let Some((_, q)) = next_stock.get_mut(&key) {
+                        *q = 0.0;
+                    }
+                    shortages.push((
+                        idx,
+                        CraftInputShortage {
+                            step_no: entry.step_no,
+                            recipe_id: entry.recipe_id,
+                            recipe_name: recipe_name.clone(),
+                            runs,
+                            input_name: label.clone(),
+                            needed: need_total,
+                            have: avail,
+                            material: (avail > 1e-6).then_some(disp),
+                            kept_only: avail <= 1e-6 && had_kept_stock,
+                        },
+                    ));
+                }
+            }
+            shortages.sort_by_key(|(idx, _)| *idx);
+            let shortages: Vec<CraftInputShortage> = shortages.into_iter().map(|(_, s)| s).collect();
+            (next_stock, shortages, min_achievable)
+        };
+
+        let (next_stock, step_shortages, achievable) = eval_runs(&stock, entry.runs);
+        if step_shortages.is_empty() {
+            stock = next_stock;
+            for (out_name, out_qty) in recipe_outputs(recipe) {
+                let key = out_name.to_ascii_lowercase();
+                let added = out_qty * entry.runs as f64;
+                stock
+                    .entry(key)
+                    .and_modify(|(_, q)| *q += added)
+                    .or_insert((out_name, added));
+            }
+        } else if entry.runs > 1 && achievable >= 1 && achievable < entry.runs {
+            let (clipped_stock, _, _) = eval_runs(&stock, achievable);
+            stock = clipped_stock;
+            for (out_name, out_qty) in recipe_outputs(recipe) {
+                let key = out_name.to_ascii_lowercase();
+                let added = out_qty * achievable as f64;
+                stock
+                    .entry(key)
+                    .and_modify(|(_, q)| *q += added)
+                    .or_insert((out_name, added));
+            }
+            clipped_shortages.extend(step_shortages);
+        } else {
+            stock = next_stock;
+            hard_shortages.extend(step_shortages);
+        }
+    }
+
+    if hard_shortages.is_empty() {
+        return Ok(());
+    }
+    let mut all_shortages = clipped_shortages;
+    all_shortages.extend(hard_shortages);
+    let summary = all_shortages
+        .iter()
+        .map(CraftInputShortage::format_short)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Some(opts) = options {
+        opts.log_decision(
+            "craft_shortages",
+            json!({
+                "count": all_shortages.len(),
+                "shortages": all_shortages.iter().map(CraftInputShortage::to_json).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    bail!(
+        "{CRAFT_SHORTAGES_PREFIX} ({} short): {summary}",
+        all_shortages.len()
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1334,5 +1974,178 @@ pub(crate) mod tests {
             .to_string();
         assert!(err.contains("Nothing in reach fits"), "{err}");
         assert!(short.history().iter().all(|c| c.command != "split_stack"));
+    }
+
+    #[tokio::test]
+    async fn check_mission_craft_inputs_reports_all_shortages_cumulatively_and_credits_intermediates() {
+        // 1. Single craft step missing 2 distinct parts reports BOTH shortages in one error.
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 50, "name": "Emergency Assembler", "job": {"state": "idle"}}]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"item_id": 1, "type_name": "Structural Plate", "quantity": 100.0, "volume": 10.0},
+                {"item_id": 2, "type_name": "Conductor Winding", "quantity": 40.0, "volume": 4.0},
+            ]}),
+        );
+        client.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 233,
+                "name": "Command Pod",
+                "output_name": "Command Pod",
+                "output_qty": 1.0,
+                "inputs_per_run": [
+                    {"type_name": "Structural Plate", "per_run": 300.0},
+                    {"type_name": "Conductor Winding", "per_run": 40.0},
+                    {"type_name": "Control Frame", "per_run": 3.0},
+                ]
+            }]}),
+        );
+        let steps = crate::parse_mission_str(
+            r#"[{"do": "craft", "module": "Emergency Assembler", "recipe_id": 233, "runs": 1}]"#,
+        )
+        .unwrap();
+        let err = check_mission_craft_inputs(
+            &mut client,
+            &collect_craft_checks_from_steps(steps.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with(CRAFT_SHORTAGES_PREFIX), "{err}");
+        assert!(err.contains("2 short"), "expected both missing parts at once: {err}");
+        assert!(err.contains("Structural Plate") && err.contains("short 200"), "{err}");
+        assert!(err.contains("Control Frame") && err.contains("short 3"), "{err}");
+
+        // 2. Two craft steps cumulatively exceeding shared cargo report the second step's shortage upfront.
+        let mut cum = MockClient::new();
+        cum.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 50, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+        );
+        cum.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Logic Die", "quantity": 3.0, "volume": 0.3}]}),
+        );
+        cum.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 198,
+                "name": "Control Frame",
+                "output_name": "Control Frame",
+                "output_qty": 1.0,
+                "inputs_per_run": [{"type_name": "Logic Die", "per_run": 2.0}]
+            }]}),
+        );
+        let two_steps = crate::parse_mission_str(
+            r#"[
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 198, "runs": 1},
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 198, "runs": 1}
+            ]"#,
+        )
+        .unwrap();
+        let err2 = check_mission_craft_inputs(
+            &mut cum,
+            &collect_craft_checks_from_steps(two_steps.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("step 2") && err2.contains("have 1 Logic Die, short 1"), "{err2}");
+
+        // 3. Two-stage craft chain credits step 1's output into step 2 with zero false shortages.
+        let mut chain = MockClient::new();
+        chain.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 50, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+        );
+        chain.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Silica", "quantity": 50.0, "volume": 1.0}]}),
+        );
+        chain.set_default(
+            "list_recipes",
+            json!({"recipes": [
+                {
+                    "recipe_id": 197,
+                    "name": "Logic Die",
+                    "output_name": "Logic Die",
+                    "output_qty": 2.0,
+                    "inputs_per_run": [{"type_name": "Silica", "per_run": 10.0}]
+                },
+                {
+                    "recipe_id": 198,
+                    "name": "Control Frame",
+                    "output_name": "Control Frame",
+                    "output_qty": 1.0,
+                    "inputs_per_run": [{"type_name": "Logic Die", "per_run": 2.0}]
+                }
+            ]}),
+        );
+        let chain_steps = crate::parse_mission_str(
+            r#"[
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 197, "runs": 1},
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 198, "runs": 1}
+            ]"#,
+        )
+        .unwrap();
+        check_mission_craft_inputs(
+            &mut chain,
+            &collect_craft_checks_from_steps(chain_steps.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .expect("step 2 must see Logic Die credited from step 1");
+
+        // 4. Craft after can_take is skipped before cargo acquisition; standalone clipped runs > 1 passes.
+        let after_take = crate::parse_mission_str(
+            r#"[
+                {"do": "can_take"},
+                {"do": "craft", "module": "Refinery", "recipe_id": 2, "runs": 20}
+            ]"#,
+        )
+        .unwrap();
+        assert!(collect_craft_checks_from_steps(after_take.iter().map(|ps| &ps.step)).is_empty());
+
+        let mut clipped = MockClient::new();
+        clipped.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 60, "name": "Refinery", "job": {"state": "idle"}}]}),
+        );
+        clipped.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Pyroxenite", "quantity": 17.0, "volume": 17.0}]}),
+        );
+        clipped.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 2,
+                "name": "Refine Pyroxenite",
+                "output_name": "Nickel-iron",
+                "output_qty": 100.0,
+                "inputs_per_run": [{"type_name": "Pyroxenite", "per_run": 1.0}]
+            }]}),
+        );
+        let refine_steps = crate::parse_mission_str(
+            r#"[{"do": "craft", "module": "Refinery", "recipe_id": 2, "runs": 20}]"#,
+        )
+        .unwrap();
+        check_mission_craft_inputs(
+            &mut clipped,
+            &collect_craft_checks_from_steps(refine_steps.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .expect("standalone runs > 1 batch with >= 1 achievable run must allow stock clipping");
     }
 }

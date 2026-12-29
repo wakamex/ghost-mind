@@ -747,6 +747,7 @@ struct Session<'a, G: GhostClient> {
     dodge_fast_tick: bool,
     auto_update: AutoUpdateWatch,
     auto_respawn: crate::exec::shell::AutoRespawn,
+    craft_checked: HashSet<(String, usize)>,
 }
 
 /// How often a daemon writes a compact `grid_look` summary to `watch.ndjson` even when no players enter or leave.
@@ -1421,6 +1422,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             dodge_fast_tick: false,
             auto_update: AutoUpdateWatch::default(),
             auto_respawn: crate::exec::shell::AutoRespawn::default(),
+            craft_checked: HashSet::new(),
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -4880,6 +4882,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Checks what the missions require whose turn it is. One that lacks something waits for the missions before it, which
     /// may make or fit it, and is given up after them.
     async fn check_requirements(&mut self, world: &ArbiterWorld) {
+        let active_ids: HashSet<&str> = self.state.goals.iter().map(|g| g.id.as_str()).collect();
+        self.craft_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
         let system = world.snap.solar_system_id;
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
         let (mut is_first, mut failed) = (true, None);
@@ -4901,6 +4905,31 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     Ok(()) => goal.requires = Requirements::default(),
                     Err(error) if is_first => failed = Some((goal.id.clone(), format!("{error:#}"))),
                     Err(_) => {}
+                }
+            }
+            let cursor = goal.steps_done();
+            if cursor > 0 {
+                self.craft_checked.remove(&(goal.id.clone(), 0));
+            }
+            if is_first
+                && failed.is_none()
+                && (cursor == 0 || crate::exec::craft::goal_cursor_is_unstarted_craft(&goal.goal))
+                && !self.craft_checked.contains(&(goal.id.clone(), cursor))
+            {
+                let entries = crate::exec::craft::collect_craft_checks_from_goal(&goal.goal);
+                self.craft_checked.insert((goal.id.clone(), cursor));
+                if !entries.is_empty() {
+                    let industry = (!world.industry.is_empty()).then_some(&world.industry);
+                    if let Err(err) = crate::exec::craft::check_mission_craft_inputs(
+                        self.client,
+                        &entries,
+                        industry,
+                        Some(&self.options),
+                    )
+                    .await
+                    {
+                        failed = Some((goal.id.clone(), format!("{err:#}")));
+                    }
                 }
             }
             is_first &= goal.rests_until(Some(system)).is_some();
@@ -5670,6 +5699,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "kite_drill with pilot refused",
                 "create_crown refused:",
                 "crown_shell refused:",
+                crate::exec::craft::CRAFT_SHORTAGES_PREFIX,
                 "changed ship",
                 "no assembly ",
                 "no ship_item_id ",
