@@ -23,6 +23,9 @@ use std::time::Duration;
 
 /// Maximum distance (m) from which a ship can loot a jettisoned can.
 const CAN_REACH_M: f64 = 2_500.0;
+/// Maximum distance (m) at which a non-friend ship could reach a jettisoned can before our nearby
+/// friendly ship loots it (100 km, matching the standard grid weapon/lock horizon).
+const CAN_THREAT_RANGE_M: f64 = 100_000.0;
 /// Maximum number of 1 s polls while waiting for a new can or for looted stacks to reach the hold.
 const CAN_LOOKS: usize = 90;
 /// Interval between polls while waiting for a can or looted cargo.
@@ -169,7 +172,7 @@ pub(crate) async fn execute_can_put(
             if summary.distance_m <= CAN_REACH_M {
                 has_taker = true;
             }
-        } else {
+        } else if summary.distance_m <= CAN_THREAT_RANGE_M {
             let label = if !summary.name.is_empty() {
                 summary.name
             } else if !summary.ship_name.is_empty() {
@@ -182,7 +185,9 @@ pub(crate) async fn execute_can_put(
     }
     if strangers.is_empty() && !snap.all_players.is_empty() {
         for p in &snap.all_players {
-            strangers.push(p.label().to_owned());
+            if p.distance_m <= CAN_THREAT_RANGE_M {
+                strangers.push(p.label().to_owned());
+            }
         }
     }
     ensure!(
@@ -736,7 +741,22 @@ mod tests {
         let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
         assert!(err.contains("no friendly ship within 2500 m"), "{err}");
 
-        // 6. New distant (>2.5 km) and farther in-range cans with smaller ball_ids are skipped in favor of nearest <=2.5 km.
+        // 6. Distant unresolved/unpiloted ships beyond 100 km (e.g. 122 km and 189 km) cannot
+        // reach a jettisoned can before our ship takes it, so they must NOT block can_put.
+        let mut game = CanGame {
+            hold: vec![(1, "Water".into(), 100.0)],
+            ships: json!({"ships": [
+                {"ball_id": "200", "npc": false, "pilot_id": TRIBE_FRIEND, "pilot_name": "Mate", "name": "Barge", "type_name": "Barge", "distance": 56.0, "speed": 0.0},
+                {"ball_id": "301", "npc": false, "resolved": false, "pilot_id": null, "owner_id": null, "name": "", "type_name": "Assembly", "distance": 122_000.0, "speed": 0.0},
+                {"ball_id": "302", "npc": false, "resolved": false, "pilot_id": null, "owner_id": null, "name": "", "type_name": "Assembly", "distance": 189_000.0, "speed": 0.0},
+            ]}),
+            ..CanGame::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_put(&mut game, &items, false, &mut ctx).await.unwrap();
+        assert_eq!(res["ball_id"], "777001");
+
+        // 7. New distant (>2.5 km) and farther in-range cans with smaller ball_ids are skipped in favor of nearest <=2.5 km.
         let mut game = CanGame {
             hold: vec![(1, "Water".into(), 100.0)],
             extra_cans: vec![("100001".into(), 15_000.0), ("100002".into(), 2_200.0)],

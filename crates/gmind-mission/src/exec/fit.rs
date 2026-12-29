@@ -460,17 +460,23 @@ pub(crate) async fn execute_install_exterior(
     ensure_uncloaked(client, ctx, "install_exterior").await?;
     let item_id = in_the_hold(client, module_type).await?;
     wait_for_power(client, &item_id, ctx).await?;
-    let before_count = modules(client)
-        .await
-        .ok()
-        .map(|m| (m.len(), count_fitted_type(&m, module_type)));
+    let before_mods = modules(client).await.ok();
+    let before_ids: std::collections::HashSet<String> = before_mods
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|m| ghost_world::shapes::parse_id_string(&m["module_id"]))
+        .collect();
+    let before_count = before_mods
+        .as_deref()
+        .map(|m| (m.len(), count_fitted_type(m, module_type)));
     let started = tokio::time::Instant::now();
     let delay = ctx.options.poll_interval.min(Duration::from_millis(500));
-    let mut fitted = None;
+    let mut outcome = ExteriorFitOutcome::NoSpot { total_listed: 0, facings: Vec::new() };
     for attempt in 0..=FIT_BUSY_RETRIES {
-        match fit_outside(client, &item_id, facing, want_spot).await {
+        match fit_outside_named(client, &item_id, Some(module_type), facing, want_spot).await {
             Ok(res) => {
-                fitted = res;
+                outcome = res;
                 break;
             }
             Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
@@ -485,20 +491,42 @@ pub(crate) async fn execute_install_exterior(
                 .is_some()
                     && break_cloak(client, ctx, "install_exterior refused while cloaked").await? =>
             {
-                fitted = fit_outside(client, &item_id, facing, want_spot).await?;
+                outcome =
+                    fit_outside_named(client, &item_id, Some(module_type), facing, want_spot)
+                        .await?;
                 break;
             }
             Err(err) => return Err(err),
         }
     }
-    let (spot, result) = fitted
-        .with_context(|| match want_spot {
-            Some(want) => format!(
-                "requested exterior fit spot (section_id={}, level={}, x={}, y={}, rotation={:?}) is not among the game's listed fit spots for \"{module_type}\"",
-                want.section_id, want.level, want.x, want.y, want.rotation
+    let (spot, result) = match outcome {
+        ExteriorFitOutcome::Fitted(spot, result) => (spot, result),
+        ExteriorFitOutcome::NoSpot { total_listed, facings } => match want_spot {
+            Some(want) => bail!(
+                "requested exterior fit spot (section_id={}, level={}, x={}, y={}, rotation={:?}) is not among the game's listed fit spots for \"{module_type}\" ({total_listed} listed)",
+                want.section_id,
+                want.level,
+                want.x,
+                want.y,
+                want.rotation
             ),
-            None => format!("no exterior fit spot available for \"{module_type}\""),
-        })?;
+            None => {
+                let shown = if facings.is_empty() {
+                    "none".to_owned()
+                } else {
+                    facings.join(", ")
+                };
+                match facing {
+                    Some(f) => bail!(
+                        "no exterior fit spot available for \"{module_type}\" with facing \"{f}\" ({total_listed} spot(s) listed across facings: {shown})"
+                    ),
+                    None => bail!(
+                        "no exterior fit spot available for \"{module_type}\" ({total_listed} spot(s) listed across facings: {shown})"
+                    ),
+                }
+            }
+        },
+    };
     if let Some((before_total, before)) = before_count {
         wait_for_module_change(client, ctx, |mods| {
             mods.len() > before_total
@@ -507,7 +535,102 @@ pub(crate) async fn execute_install_exterior(
         })
         .await;
     }
-    Ok(json!({"type": module_type, "spot": spot, "result": result}))
+
+    // Check whether the game holds the newly installed exterior module offline (for example
+    // misaligned facing or missing module link). If it needs a link and a free online port exists,
+    // link it automatically; otherwise fail with the game's offline_reason instead of reporting an
+    // inert module as a clean success.
+    let mut linked_to: Option<Value> = None;
+    if let Ok(mut after) = modules(client).await {
+        let find_new = |mods: &[Value]| -> Option<Value> {
+            mods.iter()
+                .find(|m| {
+                    m["module_id"] == item_id
+                        || ghost_world::shapes::parse_id_string(&m["module_id"])
+                            .is_some_and(|id| !before_ids.contains(&id))
+                })
+                .cloned()
+        };
+        if let Some(mut fitted_mod) = find_new(&after) {
+            let reason = fitted_mod["offline_reason"].as_str().unwrap_or("").trim().to_owned();
+            if fitted_mod["online"] != true
+                && reason.to_ascii_lowercase().contains("link")
+                && let Some(target_id) = fitted_mod["module_id"].as_u64()
+                && let Some(src_id) = auto_link_exterior(client, target_id, &after).await
+            {
+                linked_to = Some(json!(src_id));
+                if let Ok(refreshed) = modules(client).await {
+                    after = refreshed;
+                    if let Some(updated) = find_new(&after) {
+                        fitted_mod = updated;
+                    }
+                }
+            }
+            let final_reason = fitted_mod["offline_reason"].as_str().unwrap_or("").trim();
+            if fitted_mod["online"] != true && !final_reason.is_empty() {
+                let face = spot["facing"].as_str().unwrap_or("unknown");
+                let mod_id = ghost_world::shapes::parse_id_string(&fitted_mod["module_id"]).unwrap_or_default();
+                bail!(
+                    "installed \"{module_type}\" (module_id={mod_id}, facing={face}) but the game holds it offline: {final_reason}"
+                );
+            }
+        }
+    }
+
+    let mut out = json!({"type": module_type, "spot": spot, "result": result});
+    if let Some(src) = linked_to {
+        out["linked_to"] = src;
+    }
+    Ok(out)
+}
+
+/// Attempts to link a newly fitted exterior module (`target_id`) to a free online source module
+/// reported by `list_module_links {"source_id": target_id}`. Returns the linked source `module_id`
+/// on success, or `None` when no free online port is available.
+async fn auto_link_exterior(
+    client: &mut impl GhostClient,
+    target_id: u64,
+    fitted_mods: &[Value],
+) -> Option<u64> {
+    let links = client
+        .call("list_module_links", json!({"source_id": target_id}))
+        .await
+        .ok()?;
+    let online_ids: std::collections::HashSet<u64> = fitted_mods
+        .iter()
+        .filter(|m| m["online"] == true)
+        .filter_map(|m| m["module_id"].as_u64())
+        .collect();
+    let entries = links["modules"]
+        .as_array()
+        .or_else(|| links["links"].as_array())
+        .or_else(|| links.as_array())?;
+    for entry in entries {
+        let Some(cand_id) = entry["module_id"].as_u64() else {
+            continue;
+        };
+        if cand_id == target_id || !online_ids.contains(&cand_id) {
+            continue;
+        }
+        let is_free = ["role", "link_mode", "state", "status"]
+            .into_iter()
+            .any(|k| entry[k].as_str().is_some_and(|v| v.eq_ignore_ascii_case("free")));
+        if !is_free {
+            continue;
+        }
+        if client
+            .call("link_modules", json!({"source_id": cand_id, "target_id": target_id}))
+            .await
+            .is_ok()
+            || client
+                .call("link_modules", json!({"source_id": target_id, "target_id": cand_id}))
+                .await
+                .is_ok()
+        {
+            return Some(cand_id);
+        }
+    }
+    None
 }
 
 /// Executes `Step::Uninstall`.
@@ -1236,6 +1359,13 @@ pub(crate) async fn fit_inside(client: &mut impl GhostClient, item_id: &Value) -
     Ok(fit_inside_at(client, item_id, None, None, true).await?.map(|(_, reply)| reply))
 }
 
+/// Result of [`fit_outside_named`], carrying diagnostic spot counts and seen facings when no spot
+/// matches so callers can explain why placement failed.
+pub(crate) enum ExteriorFitOutcome {
+    Fitted(Value, Value),
+    NoSpot { total_listed: usize, facings: Vec<String> },
+}
+
 /// Fits an item of the hold onto the outside of the ship, at `want_spot` when one is given (must
 /// match one of the spots returned by `list_exterior_spots`), or else as near to a module that is
 /// online as it goes, and on a side that faces `facing` when one is given. Returns the place and
@@ -1246,13 +1376,44 @@ pub(crate) async fn fit_outside(
     facing: Option<&str>,
     want_spot: Option<&ExteriorSpot>,
 ) -> Result<Option<(Value, Value)>> {
+    match fit_outside_named(client, item_id, None, facing, want_spot).await? {
+        ExteriorFitOutcome::Fitted(spot, reply) => Ok(Some((spot, reply))),
+        ExteriorFitOutcome::NoSpot { .. } => Ok(None),
+    }
+}
+
+/// Same as [`fit_outside`], additionally preferring the facing of an already-fitted online module
+/// of `module_type` when `facing` is omitted and returning spot/facing diagnostics when none match.
+pub(crate) async fn fit_outside_named(
+    client: &mut impl GhostClient,
+    item_id: &Value,
+    module_type: Option<&str>,
+    facing: Option<&str>,
+    want_spot: Option<&ExteriorSpot>,
+) -> Result<ExteriorFitOutcome> {
     check_power(client, item_id).await?;
     let place = |at: &Value| {
         Some((at["section_id"].as_u64()?, at["level"].as_i64()?, at["x"].as_i64()?, at["y"].as_i64()?))
     };
     let fitted = if want_spot.is_none() { modules(client).await.unwrap_or_default() } else { Vec::new() };
-    let online = fitted.iter().filter(|m| m["online"] == true);
-    let online: Vec<_> = online.filter_map(|m| place(&m["placement"])).collect();
+    let online: Vec<_> = fitted
+        .iter()
+        .filter(|m| m["online"] == true)
+        .filter_map(|m| place(&m["placement"]))
+        .collect();
+    let preferred_facings: Vec<String> = match (facing, module_type) {
+        (None, Some(want_type)) => fitted
+            .iter()
+            .filter(|m| {
+                m["online"] == true
+                    && m["type_name"]
+                        .as_str()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(want_type))
+            })
+            .filter_map(|m| m["placement"]["facing"].as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    };
 
     let spot_rotation = |spot: &Value| spot["quarter_turns"].as_i64().or_else(|| spot["rotation"].as_i64());
     let matches_want = |spot: &Value, want: &ExteriorSpot| {
@@ -1262,14 +1423,28 @@ pub(crate) async fn fit_outside(
 
     let mut spots: Vec<Value> = Vec::new();
     let mut matched: Option<Value> = None;
+    let mut total_listed: usize = 0;
+    let mut seen_facings: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut offset: usize = 0;
     while offset < 6_000 {
         let order = json!({"item_id": item_id, "offset": offset});
         let page = client.call("list_exterior_spots", order).await?;
         let listed = page["spots"].as_array().cloned().unwrap_or_default();
         let count = listed.len();
+        total_listed = total_listed.saturating_add(count);
+        for s in &listed {
+            if let Some(f) = s["facing"].as_str() {
+                seen_facings.insert(f.to_owned());
+            }
+        }
         let truncated = page["truncated"].as_bool();
-        let filtered = listed.into_iter().filter(|s| facing.is_none_or(|f| s["facing"] == f));
+        let filtered = listed.into_iter().filter(|s| {
+            facing.is_none_or(|f| {
+                s["facing"]
+                    .as_str()
+                    .is_some_and(|sf| sf.eq_ignore_ascii_case(f))
+            })
+        });
         if let Some(want) = want_spot {
             if let Some(found) = filtered.into_iter().find(|spot| matches_want(spot, want)) {
                 matched = Some(found);
@@ -1291,11 +1466,27 @@ pub(crate) async fn fit_outside(
                 let near = online.iter().filter(|at| at.0 == section);
                 near.map(|at| (at.1 - level).abs() * 100 + (at.2 - x).abs() + (at.3 - y).abs()).min()
             };
-            spots.into_iter().min_by_key(|spot| way_to_power(spot).unwrap_or(i64::MAX))
+            let facing_rank = |spot: &Value| -> u8 {
+                if preferred_facings.is_empty() {
+                    return 0;
+                }
+                let matches = spot["facing"].as_str().is_some_and(|sf| {
+                    preferred_facings
+                        .iter()
+                        .any(|pf| pf.eq_ignore_ascii_case(sf))
+                });
+                u8::from(!matches)
+            };
+            spots
+                .into_iter()
+                .min_by_key(|spot| (facing_rank(spot), way_to_power(spot).unwrap_or(i64::MAX)))
         }
     };
     let Some(spot) = chosen else {
-        return Ok(None);
+        return Ok(ExteriorFitOutcome::NoSpot {
+            total_listed,
+            facings: seen_facings.into_iter().collect(),
+        });
     };
     let quarter_turns = spot_rotation(&spot)
         .map(Value::from)
@@ -1310,7 +1501,7 @@ pub(crate) async fn fit_outside(
         "y": spot["y"],
     });
     let reply = client.call("install_exterior_module", order).await?;
-    Ok(Some((spot, reply)))
+    Ok(ExteriorFitOutcome::Fitted(spot, reply))
 }
 
 /// Fits the first thing that a collected job made. What does not fit stays in the hold.
@@ -2100,6 +2291,8 @@ mod tests {
     async fn link_modules_is_idempotent_when_already_linked() {
         let mut client = MockClient::new();
         client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
         client.set_default(
             "list_modules",
             json!({"modules": [
@@ -2123,5 +2316,129 @@ mod tests {
         .await
         .expect("link_modules must treat 'linked already' as idempotent success");
         assert_eq!(out["already_linked"], true);
+    }
+
+    #[tokio::test]
+    async fn install_exterior_prefers_existing_type_facing_reports_spots_and_checks_offline_reason() {
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+
+        // 1. With no facing given, prefers the y- facing of an already-fitted online Leap Booster
+        //    over a closer x+ spot, and auto-links if the newly fitted module needs a link.
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 502, "type_name": "Leap Booster", "quantity": 1}]}),
+        );
+        client.set_default("show_info", json!({"title": "Leap Booster", "attributes": []}));
+        client.set_default(
+            "list_exterior_spots",
+            json!({"spots": [
+                {"section_id": 10, "level": 0, "x": 1, "y": 0, "facing": "x+", "quarter_turns": 0},
+                {"section_id": 10, "level": 0, "x": 4, "y": 4, "facing": "y-", "quarter_turns": 3},
+            ], "truncated": false}),
+        );
+        client.set_default("install_exterior_module", json!({"ok": true}));
+        client.set_default(
+            "list_module_links",
+            json!({"modules": [{"module_id": 100, "role": "free"}]}),
+        );
+        client.set_default("link_modules", json!({"linked": true}));
+        // Initial list_modules before install, during wait_for_module_change, after install
+        // (held for link), and after auto-link (online).
+        let before = json!({"modules": [
+            {"module_id": 100, "type_name": "Leap", "online": true, "placement": {"section_id": 10, "level": 0, "x": 0, "y": 0}},
+            {"module_id": 501, "type_name": "Leap Booster", "online": true, "placement": {"section_id": 10, "level": 0, "x": 3, "y": 4, "facing": "y-", "quarter_turns": 3}},
+        ]});
+        let held = json!({"modules": [
+            {"module_id": 100, "type_name": "Leap", "online": true, "placement": {"section_id": 10, "level": 0, "x": 0, "y": 0}},
+            {"module_id": 501, "type_name": "Leap Booster", "online": true, "placement": {"section_id": 10, "level": 0, "x": 3, "y": 4, "facing": "y-", "quarter_turns": 3}},
+            {"module_id": 502, "type_name": "Leap Booster", "online": false, "offline_reason": "Held back: it needs a link from an online Module", "placement": {"section_id": 10, "level": 0, "x": 4, "y": 4, "facing": "y-", "quarter_turns": 3}},
+        ]});
+        let online = json!({"modules": [
+            {"module_id": 100, "type_name": "Leap", "online": true, "placement": {"section_id": 10, "level": 0, "x": 0, "y": 0}},
+            {"module_id": 501, "type_name": "Leap Booster", "online": true, "placement": {"section_id": 10, "level": 0, "x": 3, "y": 4, "facing": "y-", "quarter_turns": 3}},
+            {"module_id": 502, "type_name": "Leap Booster", "online": true, "offline_reason": null, "placement": {"section_id": 10, "level": 0, "x": 4, "y": 4, "facing": "y-", "quarter_turns": 3}},
+        ]});
+        client.push_reply("list_modules", before.clone());
+        client.push_reply("list_modules", before.clone());
+        client.push_reply("list_modules", before.clone());
+        client.push_reply("list_modules", before);
+        client.push_reply("list_modules", held.clone());
+        client.push_reply("list_modules", held);
+        client.set_default("list_modules", online);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = execute_install_exterior(&mut client, "Leap Booster", None, None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["spot"]["facing"], "y-");
+        assert_eq!(out["linked_to"], 100);
+
+        // 2. When requested facing is absent, error reports listed spot count and seen facings.
+        let mut no_face = MockClient::new();
+        no_face.set_default("list_abilities", json!({"modules": []}));
+        no_face.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        no_face.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        no_face.set_default("list_modules", json!({"modules": []}));
+        no_face.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 503, "type_name": "Leap Booster", "quantity": 1}]}),
+        );
+        no_face.set_default("show_info", json!({"title": "Leap Booster", "attributes": []}));
+        no_face.set_default(
+            "list_exterior_spots",
+            json!({"spots": [
+                {"section_id": 10, "level": 0, "x": 1, "y": 0, "facing": "x+", "quarter_turns": 0},
+                {"section_id": 10, "level": 0, "x": -1, "y": 0, "facing": "x-", "quarter_turns": 0},
+            ], "truncated": false}),
+        );
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let err = execute_install_exterior(&mut no_face, "Leap Booster", Some("y-"), None, &mut ctx2)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("facing \"y-\"") && err.contains("2 spot(s) listed") && err.contains("x+, x-"),
+            "{err}"
+        );
+
+        // 3. When the installed module stays held offline (for example misaligned), bail with reason.
+        let mut bad_face = MockClient::new();
+        bad_face.set_default("list_abilities", json!({"modules": []}));
+        bad_face.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        bad_face.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        bad_face.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 504, "type_name": "Leap Booster", "quantity": 1}]}),
+        );
+        bad_face.set_default("show_info", json!({"title": "Leap Booster", "attributes": []}));
+        bad_face.set_default(
+            "list_exterior_spots",
+            json!({"spots": [
+                {"section_id": 10, "level": 0, "x": 1, "y": 0, "facing": "x+", "quarter_turns": 0},
+            ], "truncated": false}),
+        );
+        bad_face.set_default("install_exterior_module", json!({"ok": true}));
+        bad_face.push_reply("list_modules", json!({"modules": []}));
+        bad_face.push_reply("list_modules", json!({"modules": []}));
+        bad_face.push_reply("list_modules", json!({"modules": []}));
+        bad_face.push_reply("list_modules", json!({"modules": []}));
+        bad_face.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 504, "type_name": "Leap Booster", "online": false, "offline_reason": "must face backward"}
+            ]}),
+        );
+        let mut ctx3 = ExecContext::new(0.0, &opts);
+        let err3 = execute_install_exterior(&mut bad_face, "Leap Booster", None, None, &mut ctx3)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("must face backward"), "{err3}");
     }
 }
