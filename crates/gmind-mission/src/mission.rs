@@ -2266,6 +2266,8 @@ fn format_plain_step(step: &Step) -> Result<String> {
         Step::MoveModule { .. } => bail!("cannot format move_module into portable plain text"),
         Step::DeliverSection { .. } => bail!("cannot format deliver_section into portable plain text"),
         Step::DetachSection { .. } => bail!("cannot format detach_section into portable plain text"),
+        Step::CreateCrown { .. } => bail!("cannot format create_crown into portable plain text"),
+        Step::CrownShell { .. } => bail!("cannot format crown_shell into portable plain text"),
         Step::LinkModules { .. } => bail!("cannot format link_modules into portable plain text"),
         Step::UnlinkModules { .. } => bail!("cannot format unlink_modules into portable plain text"),
         Step::MoveCargo { .. } => bail!("cannot format move_cargo into portable plain text"),
@@ -3268,6 +3270,23 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 )
             }
         }
+        Step::CreateCrown { memory_ids } => {
+            if memory_ids.is_empty() {
+                "Weave a Crown using default deepest memories".into()
+            } else {
+                format!("Weave a Crown from memory_ids {memory_ids:?}")
+            }
+        }
+        Step::CrownShell {
+            module,
+            item_id,
+            crown_id,
+        } => format!(
+            "Crown Shell {:?} in Nest {} with Crown {:?}",
+            item_id,
+            module.as_ref().map_or_else(|| "fitted Nest".into(), ModuleTarget::describe),
+            crown_id
+        ),
         Step::LinkModules {
             source,
             target,

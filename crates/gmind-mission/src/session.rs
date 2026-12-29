@@ -1300,6 +1300,8 @@ fn step_needs_shield_down(step: &Step) -> bool {
             | Step::Craft { .. }
             | Step::FinishOrders { .. }
             | Step::Use { .. }
+            | Step::CreateCrown { .. }
+            | Step::CrownShell { .. }
             | Step::Refuel { .. }
             | Step::Install { .. }
             | Step::InstallExterior { .. }
@@ -5624,6 +5626,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 CAUGHT_BY_OTHERS,
                 LEFT_BEHIND,
                 "kite_drill with pilot refused",
+                "create_crown refused:",
+                "crown_shell refused:",
                 "changed ship",
                 "no assembly ",
                 "no ship_item_id ",

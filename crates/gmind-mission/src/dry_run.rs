@@ -177,6 +177,20 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         }
         Step::Wait { seconds } => json!({"action": "wait", "seconds": seconds}),
         Step::Use { item_type } => json!({"action": "use_item", "type": item_type}),
+        Step::CreateCrown { memory_ids } => json!({
+            "action": "create_crown",
+            "memory_ids": memory_ids,
+        }),
+        Step::CrownShell {
+            module,
+            item_id,
+            crown_id,
+        } => json!({
+            "action": "crown_shell",
+            "module": module.as_ref().map(ModuleTarget::describe),
+            "item_id": item_id,
+            "crown_id": crown_id,
+        }),
         Step::Refuel { amount, fuel_type, .. } => {
             json!({"action": "refuel", "amount": amount, "fuel_type": fuel_type})
         }

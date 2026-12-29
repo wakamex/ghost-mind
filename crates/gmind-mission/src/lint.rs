@@ -464,6 +464,48 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
+            Step::CreateCrown { memory_ids } => {
+                if memory_ids.len() > 6 {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "create_crown_too_many_memories".into(),
+                        message: format!(
+                            "create_crown accepts at most 6 memory_ids, got {}",
+                            memory_ids.len()
+                        ),
+                    });
+                }
+                let mut seen = std::collections::HashSet::new();
+                for &id in memory_ids {
+                    if !seen.insert(id) {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "create_crown_duplicate_memory".into(),
+                            message: format!("create_crown has duplicate memory_id {id}"),
+                        });
+                    }
+                }
+            }
+            Step::CrownShell { item_id, crown_id, .. } => {
+                if *item_id == Some(0) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "crown_shell_invalid_item_id".into(),
+                        message: "crown_shell item_id must be a positive integer".into(),
+                    });
+                }
+                if *crown_id == Some(0) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "crown_shell_invalid_crown_id".into(),
+                        message: "crown_shell crown_id must be a positive integer".into(),
+                    });
+                }
+            }
             Step::DetachSection {
                 section_id,
                 module_id,

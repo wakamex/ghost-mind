@@ -25,7 +25,7 @@ use crate::exec::nav::{WaypointDetourHook, check_place, fly_into_shade, fly_poin
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
-use crate::exec::shell::use_item;
+use crate::exec::shell::{execute_create_crown, execute_crown_shell, use_item};
 use crate::exec::shield::execute_shield;
 use crate::exec::wreck_clock::WreckClock;
 use crate::exec::gate::StackManifestCache;
@@ -813,6 +813,12 @@ async fn execute_step_inner(
             }
             json!({"type": item_type, "result": result})
         }
+        Step::CreateCrown { memory_ids } => execute_create_crown(client, memory_ids, options).await?,
+        Step::CrownShell {
+            module,
+            item_id,
+            crown_id,
+        } => execute_crown_shell(client, module.as_ref(), *item_id, *crown_id, options).await?,
         Step::Refuel {
             amount,
             fuel_type,

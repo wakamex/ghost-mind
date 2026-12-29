@@ -342,6 +342,25 @@ pub enum Step {
         #[serde(rename = "type")]
         item_type: String,
     },
+    CreateCrown {
+        /// Optional memory IDs from `get_character_sheet` (at most 6, unique); omit or leave
+        /// empty for the Weave's default pick of deepest memories.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        memory_ids: Vec<u64>,
+    },
+    CrownShell {
+        /// Optional Nest module target; defaults to the ship's fitted Nest (preferring online).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module: Option<ModuleTarget>,
+        /// Optional Shell `item_id` inside the Nest (from `list_nest`); defaults to the first
+        /// uncrowned Shell owned by the pilot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<u64>,
+        /// Optional Crown `item_id` in ship cargo (from `list_cargo`); defaults to the first
+        /// Crown item in cargo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crown_id: Option<u64>,
+    },
     Refuel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         amount: Option<u64>,
@@ -1107,6 +1126,7 @@ impl Step {
     pub fn spec(&self) -> StepSpec {
         use StepResource::{CargoTransfer, CastSlot, HullMotion, ShipSystem};
         const OBS: &[&str] = &["observe"];
+        const OBS_CHAR: &[&str] = &["observe", "character"];
         const OBS_CARGO: &[&str] = &["observe", "cargo"];
         const OBS_NAV: &[&str] = &["observe", "nav"];
         const OBS_SHIP: &[&str] = &["observe", "ship"];
@@ -1148,6 +1168,8 @@ impl Step {
             Step::Shade { .. } => base("shade", OBS_NAV_SHIP, HullMotion),
             Step::Wait { .. } => StepSpec { background: true, ..base("wait", OBS, HullMotion) },
             Step::Use { .. } => StepSpec { background: true, ..base("use", OBS_SHIP, ShipSystem) },
+            Step::CreateCrown { .. } => StepSpec { background: true, ..base("create_crown", OBS_CHAR, ShipSystem) },
+            Step::CrownShell { .. } => StepSpec { background: true, ..base("crown_shell", OBS_CHAR, ShipSystem) },
             Step::Refuel { .. } => StepSpec { background: true, ..base("refuel", OBS_SHIP, ShipSystem) },
             Step::Dock { take: false, .. } => base("dock", OBS_NAV_SHIP, HullMotion),
             Step::Dock { .. } => base("dock", OBS_NAV_CARGO_SHIP, HullMotion),
@@ -1831,6 +1853,18 @@ pub const STEP_DOCS: &[StepDoc] = &[
         summary: "Dry-run a section detach (confirm:false, default) and log what would leave, or verify dry-run guards and detach with confirm:true logging the new ship",
     },
     StepDoc {
+        kind: "create_crown",
+        executable: true,
+        fields: "memory_ids?",
+        summary: "Run create_crown once (default Weave pick or up to 6 memory_ids) and log the crown_item_id and woven memories or exact refusal",
+    },
+    StepDoc {
+        kind: "crown_shell",
+        executable: true,
+        fields: "module?, item_id?, crown_id?",
+        summary: "Run crown_shell once on an uncrowned Shell in the ship's Nest with a Crown from cargo and log the Nest state or exact refusal",
+    },
+    StepDoc {
         kind: "link_modules",
         executable: true,
         fields: "source, target, swap_off?",
@@ -2274,6 +2308,7 @@ mod tests {
             (&[][..], json!([
                 {"do": "travel", "point": [1, 2, 3]}, {"do": "route", "point": [1, 2, 3]}, {"do": "shade"},
                 {"do": "wait", "seconds": 5}, {"do": "wait_peer", "peer": "Wing", "at_rest": true}, {"do": "recharge", "to": 0.9}, {"do": "use", "type": "Salve"},
+                {"do": "create_crown"}, {"do": "crown_shell"},
                 {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "can_take", "ball_id": "9001"}, {"do": "dock", "target": hull}, {"do": "undock"},
                 {"do": "install", "type": "Thruster"}, {"do": "install_exterior", "type": "Shell"},
                 {"do": "uninstall", "type": "Thruster"}, {"do": "set_module_online", "module": "Thruster"},
@@ -2400,6 +2435,8 @@ mod tests {
             json!({"do": "wait", "seconds": 1}),
             json!({"do": "wait_peer", "peer": "Wing", "at_rest": true}),
             json!({"do": "use", "type": "Thermal Salve"}),
+            json!({"do": "create_crown"}),
+            json!({"do": "crown_shell"}),
             json!({"do": "refuel"}),
             json!({"do": "dock", "target": hull}),
             json!({"do": "undock"}),

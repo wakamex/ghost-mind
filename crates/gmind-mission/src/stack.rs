@@ -477,6 +477,15 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         Step::Use { item_type } => {
             claims.push(ResourceClaim::Material(format!("item:{}", item_type.to_ascii_lowercase())));
         }
+        Step::CreateCrown { .. } => {
+            claims.push(ResourceClaim::Hull);
+        }
+        Step::CrownShell { module, .. } => {
+            let label = module
+                .as_ref()
+                .map_or_else(|| "nest".into(), |m| m.describe().to_ascii_lowercase());
+            claims.push(ResourceClaim::Machine(label));
+        }
         Step::Refuel { fuel_type, .. } => {
             let label = fuel_type.as_deref().unwrap_or("fuel").to_ascii_lowercase();
             claims.push(ResourceClaim::Material(format!("fuel:{label}")));
