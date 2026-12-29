@@ -14,7 +14,7 @@ use crate::safety::{SafetySnapshot, read_safety_snapshot, read_safety_snapshot_w
 use anyhow::{Context, Result};
 use ghost_world::flight::{Held, Keys, Moving};
 use ghost_world::rendezvous::{Rendezvous, RendezvousLook};
-use ghost_world::shapes::{Vec3, dot, normalize};
+use ghost_world::shapes::{Vec3, cross, dot, normalize};
 use ghost_world::wire::parse_fitted_modules;
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -231,9 +231,26 @@ pub(crate) async fn fly_point_guarded(
         "distance": gap_m,
         "go_around": true,
     });
-    order_flight(client, flight).await.context("fly_to point failed")?;
     let to = Destination::Point(point);
-    monitor_guided_flight(client, to, gap_m, baseline_hull_damage, options).await
+    for retry in 0..2 {
+        order_flight(client, flight.clone()).await.context("fly_to point failed")?;
+        match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options).await? {
+            GuidedOutcome::Finished(snap) => {
+                ensure_arrived(client).await?;
+                return Ok(snap);
+            }
+            GuidedOutcome::StoppedCloseEnough(snap) => return Ok(snap),
+            GuidedOutcome::DetourStalled(err) => {
+                if retry == 0
+                    && try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await?
+                {
+                    continue;
+                }
+                return Err(err.into());
+            }
+        }
+    }
+    unreachable!("loop returns on retry == 1")
 }
 
 /// Waits until the game gives the ship back (`suppressed`), which it does 6 s after a landing. Until
@@ -384,10 +401,15 @@ async fn fly_object_guided_fallback(
     gap_m: f64,
     baseline_hull_damage: f64,
     options: &RunOptions,
+    check_arrived: bool,
 ) -> Result<SafetySnapshot> {
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
     Box::pin(travel_near(client, ball_id, gap_m, &mut ctx)).await?;
-    steer_to_object(client, ball_id, gap_m, baseline_hull_damage, options).await
+    if check_arrived {
+        steer_to_object_checked(client, ball_id, gap_m, baseline_hull_damage, options).await
+    } else {
+        steer_to_object(client, ball_id, gap_m, baseline_hull_damage, options).await
+    }
 }
 
 /// Closes to `gap_m` from a stationary or moving ship (`ball_id`) using the 4 Hz closed-loop
@@ -405,6 +427,30 @@ pub(crate) async fn rendezvous_with_ship(
     yield_if_partner_closing: bool,
     baseline_hull_damage: f64,
     options: &RunOptions,
+) -> Result<RendezvousOutcome> {
+    rendezvous_with_ship_inner(
+        client,
+        ball_id,
+        gap_m,
+        ready_m,
+        yield_if_partner_closing,
+        baseline_hull_damage,
+        options,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rendezvous_with_ship_inner(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    ready_m: f64,
+    yield_if_partner_closing: bool,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    check_fallback_arrived: bool,
 ) -> Result<RendezvousOutcome> {
     wait_for_flight_unsuppressed(client, options).await;
 
@@ -424,6 +470,14 @@ pub(crate) async fn rendezvous_with_ship(
         Some(Err(err)) => return Err(err).with_context(|| format!("target ship {ball_id} unavailable for rendezvous")),
         None => Value::Null,
     };
+
+    if way["distance"].as_f64().is_some_and(|d| d <= ready_m)
+        && ship_state["speed"].as_f64().is_some_and(|s| s < 1.0)
+    {
+        let snap = read_safety_snapshot(client, &options.limits).await?;
+        verify_snapshot(client, &snap, baseline_hull_damage, &options.limits, options, "aborted rendezvous for safety").await?;
+        return Ok(RendezvousOutcome::Arrived(snap));
+    }
 
     let ship_ball_id = object_ball_id(&ship_state);
     let leap_mps = if leap_id.is_some() {
@@ -446,7 +500,15 @@ pub(crate) async fn rendezvous_with_ship(
         && (parse_vec3(&way["direction"]).is_some()
             || way["distance"].as_f64().is_some_and(|d| d <= ready_m));
     let Some(mut flyer) = helm::flyer(&stats, leap_mps).filter(|_| has_telemetry) else {
-        let snap = fly_object_guided_fallback(client, ball_id, gap_m, baseline_hull_damage, options).await?;
+        let snap = fly_object_guided_fallback(
+            client,
+            ball_id,
+            gap_m,
+            baseline_hull_damage,
+            options,
+            check_fallback_arrived,
+        )
+        .await?;
         return Ok(RendezvousOutcome::Arrived(snap));
     };
     if leap_id.is_none() {
@@ -724,9 +786,32 @@ pub(crate) async fn fly_object_guarded(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
+    fly_object_guarded_inner(client, ball_id, gap_m, baseline_hull_damage, options, false).await
+}
+
+/// Same as [`fly_object_guarded`], and checks [`ensure_arrived`] when a guided `fly_to` ran
+/// (never reading stale `guided.last_end` after manual closed-loop ship rendezvous).
+pub(crate) async fn fly_object_guarded_checked(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<SafetySnapshot> {
+    fly_object_guarded_inner(client, ball_id, gap_m, baseline_hull_damage, options, true).await
+}
+
+async fn fly_object_guarded_inner(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+    check_arrived: bool,
+) -> Result<SafetySnapshot> {
     if listed_distance_m(client, ball_id).await.is_some() {
         let ready_m = (gap_m + 15.0).max(gap_m * 1.15);
-        return match rendezvous_with_ship(
+        return match rendezvous_with_ship_inner(
             client,
             ball_id,
             gap_m,
@@ -734,13 +819,14 @@ pub(crate) async fn fly_object_guarded(
             false,
             baseline_hull_damage,
             options,
+            check_arrived,
         )
         .await?
         {
             RendezvousOutcome::Arrived(snap) | RendezvousOutcome::PartnerClosing(snap) => Ok(snap),
         };
     }
-    fly_object_guided_fallback(client, ball_id, gap_m, baseline_hull_damage, options).await
+    fly_object_guided_fallback(client, ball_id, gap_m, baseline_hull_damage, options, check_arrived).await
 }
 
 /// How far inside the reach of a drill a travel before it ends on the engines, so that a feral that moves off at 40 m/s, as
@@ -791,9 +877,7 @@ pub(crate) async fn fly_into_drill_reach(
         return read_safety_snapshot(client, &options.limits).await;
     }
     let to_m = if listed_m.is_some() { in_m } else { gap_m };
-    let arrival = steer_to_object(client, ball_id, to_m, baseline_hull_damage, options).await?;
-    ensure_arrived(client).await?;
-    Ok(arrival)
+    steer_to_object_checked(client, ball_id, to_m, baseline_hull_damage, options).await
 }
 
 /// How far away the game lists the ship `ball_id`, where it lists such a ship.
@@ -811,12 +895,55 @@ pub(crate) async fn steer_to_object(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
+    let (snap, _) = steer_to_object_inner(client, ball_id, gap_m, baseline_hull_damage, options).await?;
+    Ok(snap)
+}
+
+async fn steer_to_object_checked(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<SafetySnapshot> {
+    let (snap, stopped_close_enough) =
+        steer_to_object_inner(client, ball_id, gap_m, baseline_hull_damage, options).await?;
+    if !stopped_close_enough {
+        ensure_arrived(client).await?;
+    }
+    Ok(snap)
+}
+
+async fn steer_to_object_inner(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<(SafetySnapshot, bool)> {
     wait_for_flight_unsuppressed(client, options).await;
-    for attempt in 0..3 {
+    let mut cleared_overlap = false;
+    for attempt in 0..4 {
         let flight = json!({"ball_id": ball_id, "distance": gap_m, "go_around": true});
         order_flight(client, flight).await.context("fly_to target failed")?;
         let to = Destination::Object(ball_id);
-        let snap = monitor_guided_flight(client, to, gap_m, baseline_hull_damage, options).await?;
+        let (snap, stopped_close_enough) =
+            match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options).await? {
+                GuidedOutcome::Finished(snap) => (snap, false),
+                GuidedOutcome::StoppedCloseEnough(snap) => (snap, true),
+                GuidedOutcome::DetourStalled(err) => {
+                    if !cleared_overlap
+                        && try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await?
+                    {
+                        cleared_overlap = true;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            };
+        if stopped_close_enough {
+            return Ok((snap, true));
+        }
         let suppressed_abort = client
             .call("get_flight_input", json!({}))
             .await
@@ -827,12 +954,12 @@ pub(crate) async fn steer_to_object(
                         .as_str()
                         .is_some_and(|s| s.contains("the game took the ship"))
             });
-        if !suppressed_abort || attempt == 2 {
-            return Ok(snap);
+        if !suppressed_abort || attempt >= 2 {
+            return Ok((snap, false));
         }
         wait_for_flight_unsuppressed(client, options).await;
     }
-    unreachable!("the third attempt returns")
+    unreachable!("loop returns by attempt 3")
 }
 
 #[derive(Clone, Copy)]
@@ -869,6 +996,223 @@ pub(crate) fn classify_immobile_dock_status(dock: &Value) -> &'static str {
     }
 }
 
+/// Maximum surface distance (m) at which a neighboring ship or object is treated as overlapping
+/// our hull when `go_around: true` stalls at zero throttle in detours (e.g. after `detach_section`).
+const OVERLAP_BLOCKER_MAX_M: f64 = 15.0;
+/// Distance moved (m) during a straight-line (`go_around: false`) unstick leg that proves the ship
+/// is clear of an overlapping hull.
+const OVERLAP_CLEARED_MOVE_M: f64 = 60.0;
+/// Minimum surface separation (m) from the overlapping blocker that proves the ship is clear.
+const OVERLAP_CLEARED_GAP_M: f64 = 40.0;
+
+enum GuidedOutcome {
+    Finished(SafetySnapshot),
+    StoppedCloseEnough(SafetySnapshot),
+    DetourStalled(NoWay),
+}
+
+/// When `go_around: true` stalls in detours at zero throttle/speed because another hull or object
+/// sits right against our ship (surface distance <= 15 m, such as a freshly detached section),
+/// flies a short straight-line (`go_around: false`) leg away from that blocker so the normal
+/// guided flight can resume cleanly. Returns `Ok(true)` if the ship moved clear.
+async fn try_clear_overlapping_obstacle(
+    client: &mut impl GhostClient,
+    to: Destination<'_>,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<bool> {
+    let state = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+    let Some(start_pos) = parse_vec3(&state["position"]) else {
+        return Ok(false);
+    };
+    if state["max_speed"].as_f64() == Some(0.0) {
+        return Ok(false);
+    }
+    let self_ball_id = object_ball_id(&state);
+    let target_ball_id = match to {
+        Destination::Object(id) => Some(id),
+        Destination::Point(_) => None,
+    };
+    let own_radius = state["radius"].as_f64().filter(|r| r.is_finite() && *r > 0.0).unwrap_or(40.0);
+
+    // Prefer an overlapping ship/Assembly from `list_ships` (such as a detached section at 0 m),
+    // then fall back to `list_nearby` for other objects touching our hull.
+    let mut blocker: Option<(String, String, f64)> = None;
+    if let Ok(ships) = client.call("list_ships", json!({})).await {
+        for ship in ships["ships"].as_array().into_iter().flatten() {
+            let Some(bid) = object_ball_id(ship) else { continue };
+            if self_ball_id.as_deref() == Some(bid.as_str()) || target_ball_id == Some(bid.as_str()) {
+                continue;
+            }
+            let Some(dist) = ship["distance"].as_f64().filter(|d| d.is_finite() && *d <= OVERLAP_BLOCKER_MAX_M) else {
+                continue;
+            };
+            let name = ship["name"].as_str().unwrap_or("ship").to_owned();
+            if blocker.as_ref().is_none_or(|(_, _, best_d)| dist < *best_d) {
+                blocker = Some((bid, name, dist));
+            }
+        }
+    }
+    if blocker.is_none()
+        && let Ok(nearby) = client.call("list_nearby", json!({})).await
+    {
+        for obj in nearby["objects"].as_array().into_iter().flatten() {
+            let Some(bid) = object_ball_id(obj) else { continue };
+            if self_ball_id.as_deref() == Some(bid.as_str()) || target_ball_id == Some(bid.as_str()) {
+                continue;
+            }
+            let Some(dist) = obj["distance"].as_f64().filter(|d| d.is_finite() && *d <= OVERLAP_BLOCKER_MAX_M) else {
+                continue;
+            };
+            let name = obj["name"]
+                .as_str()
+                .or_else(|| obj["type_name"].as_str())
+                .unwrap_or("object")
+                .to_owned();
+            if blocker.as_ref().is_none_or(|(_, _, best_d)| dist < *best_d) {
+                blocker = Some((bid, name, dist));
+            }
+        }
+    }
+    let Some((blocker_id, blocker_name, blocker_dist0)) = blocker else {
+        return Ok(false);
+    };
+
+    let away = client
+        .call("get_direction", json!({"ball_id": blocker_id}))
+        .await
+        .ok()
+        .and_then(|dir| parse_vec3(&dir["direction"]))
+        .filter(|&v| norm(v) > 0.1)
+        .and_then(|v| normalize(scale(v, -1.0)))
+        .or_else(|| match to {
+            Destination::Point(pt) => normalize(sub(pt, start_pos)),
+            Destination::Object(_) => None,
+        })
+        .unwrap_or([0.0, 1.0, 0.0]);
+    let ref_axis = if away[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let mut dirs = vec![away];
+    if let Some(perp) = normalize(cross(away, ref_axis)) {
+        dirs.push(perp);
+    }
+    if let Destination::Point(pt) = to
+        && let Some(to_dir) = normalize(sub(pt, start_pos))
+        && dot(to_dir, away) > -0.2
+        && dot(to_dir, away) < 0.92
+    {
+        dirs.push(to_dir);
+    }
+
+    let clear_m = (own_radius * 3.0).clamp(150.0, 300.0);
+    let poll = up_to(Duration::from_millis(500), options.poll_interval);
+    let mut best_moved = 0.0f64;
+    let mut best_gap = blocker_dist0;
+
+    for (idx, dir) in dirs.into_iter().enumerate() {
+        let cur_pos = client
+            .call("get_ship_state", json!({}))
+            .await
+            .ok()
+            .and_then(|s| parse_vec3(&s["position"]))
+            .unwrap_or(start_pos);
+        let escape_pt = add(cur_pos, scale(dir, clear_m));
+        options.log_decision(
+            "guided_flight_clear_overlap",
+            json!({
+                "attempt": idx + 1,
+                "blocker_ball_id": blocker_id,
+                "blocker_name": blocker_name,
+                "blocker_distance_m": (blocker_dist0 * 10.0).round() / 10.0,
+                "clear_m": clear_m.round(),
+                "escape_point": escape_pt,
+            }),
+        );
+        let leg = json!({
+            "ball_id": 0,
+            "x": escape_pt[0],
+            "y": escape_pt[1],
+            "z": escape_pt[2],
+            "distance": 25.0,
+            "go_around": false,
+        });
+        if order_flight(client, leg).await.is_err() {
+            continue;
+        }
+        let mut collided = false;
+        for step in 0..24 {
+            check_signals(client, options, &options.limits, "clearing overlapping obstacle", true).await?;
+            if let Ok(Some(ev)) = client.wait_event(&["came_to_rest", "collision"], poll).await
+                && ev["event"] == "collision"
+            {
+                collided = true;
+                let _ = client.call("stop", json!({})).await;
+                break;
+            }
+            let snap = read_safety_snapshot(client, &options.limits).await?;
+            verify_snapshot(
+                client,
+                &snap,
+                baseline_hull_damage,
+                &options.limits,
+                options,
+                "aborted overlap clear for safety",
+            )
+            .await?;
+            let moved = snap.position.map_or(0.0, |p| norm(sub(p, start_pos)));
+            best_moved = best_moved.max(moved);
+            let gap = client
+                .call("get_direction", json!({"ball_id": blocker_id}))
+                .await
+                .ok()
+                .and_then(|d| d["distance"].as_f64())
+                .filter(|d| d.is_finite());
+            if let Some(g) = gap {
+                best_gap = best_gap.max(g);
+            }
+            if moved >= OVERLAP_CLEARED_MOVE_M || gap.is_some_and(|g| g >= OVERLAP_CLEARED_GAP_M) {
+                let _ = client.call("stop", json!({})).await;
+                options.log_decision(
+                    "guided_flight_cleared_overlap",
+                    json!({
+                        "blocker_ball_id": blocker_id,
+                        "blocker_name": blocker_name,
+                        "moved_m": moved.round(),
+                        "blocker_distance_m": gap.map(|g| (g * 10.0).round() / 10.0),
+                    }),
+                );
+                return Ok(true);
+            }
+            let flight = client.call("get_flight_input", json!({})).await.unwrap_or_default();
+            if flight["guided"]["flight"].is_null() {
+                break;
+            }
+            if step >= 7 && moved < 5.0 && snap.speed < 0.5 {
+                let _ = client.call("stop", json!({})).await;
+                break;
+            }
+        }
+        if !collided && (best_moved >= 25.0 || best_gap >= 20.0) {
+            let _ = client.call("stop", json!({})).await;
+            options.log_decision(
+                "guided_flight_cleared_overlap",
+                json!({
+                    "blocker_ball_id": blocker_id,
+                    "blocker_name": blocker_name,
+                    "moved_m": best_moved.round(),
+                    "blocker_distance_m": (best_gap * 10.0).round() / 10.0,
+                }),
+            );
+            return Ok(true);
+        }
+    }
+    let _ = client.call("stop", json!({})).await;
+    Ok(false)
+}
+
 pub(crate) async fn monitor_guided_flight(
     client: &mut impl GhostClient,
     to: Destination<'_>,
@@ -876,6 +1220,19 @@ pub(crate) async fn monitor_guided_flight(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<SafetySnapshot> {
+    match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options).await? {
+        GuidedOutcome::Finished(snap) | GuidedOutcome::StoppedCloseEnough(snap) => Ok(snap),
+        GuidedOutcome::DetourStalled(err) => Err(err.into()),
+    }
+}
+
+async fn monitor_guided_flight_outcome(
+    client: &mut impl GhostClient,
+    to: Destination<'_>,
+    gap_m: f64,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<GuidedOutcome> {
     let poll = options.poll_interval;
     let mut patience = Patience::new(options.max_flight_polls, poll);
     let tau_s = coast_tau_s(client).await;
@@ -894,7 +1251,7 @@ pub(crate) async fn monitor_guided_flight(
         look_after(client, &snap, options).await;
         let flight = client.call("get_flight_input", json!({})).await?;
         if flight["guided"]["flight"].is_null() {
-            return Ok(snap);
+            return Ok(GuidedOutcome::Finished(snap));
         }
         let distance_m = match to {
             Destination::Point(point) => snap.position.map(|pos| norm(sub(point, pos))),
@@ -921,14 +1278,13 @@ pub(crate) async fn monitor_guided_flight(
                     }),
                 );
                 if distance_m.is_some_and(|d| d <= gap_m + DETOUR_STALL_CLOSE_SLACK_M) {
-                    return Ok(snap);
+                    return Ok(GuidedOutcome::StoppedCloseEnough(snap));
                 }
-                return Err(NoWay(format!(
+                return Ok(GuidedOutcome::DetourStalled(NoWay(format!(
                     "guided flight stalled in {detours} detours at throttle 0 and speed {:.2} m/s{}",
                     snap.speed,
                     distance_m.map_or(String::new(), |d| format!(" ({d:.0} m from target, gap {gap_m:.0} m)"))
-                ))
-                .into());
+                ))));
             }
         } else {
             detour_stalls = 0;
@@ -985,7 +1341,9 @@ pub(crate) async fn monitor_guided_flight(
             immobile_polls = 0;
         }
         wait = match distance_m {
-            Some(distance_m) if distance_m <= gap_m + ARRIVED_M => return Ok(snap),
+            Some(distance_m) if distance_m <= gap_m + ARRIVED_M => {
+                return Ok(GuidedOutcome::Finished(snap));
+            }
             Some(distance_m) => {
                 arrival_due(distance_m - gap_m, ARRIVED_M, snap.speed, tau_s, poll)
             }
@@ -1207,5 +1565,199 @@ mod tests {
         );
         assert!(client.history().iter().any(|c| c.command == "get_dock_status"));
         assert!(client.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test]
+    async fn travel_to_nearby_ship_ignores_stale_guided_last_end_from_previous_flight() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({
+                "ball_id": "self-1",
+                "position": [0.0, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0,
+                "max_speed": 77.8,
+                "radius": 32.0,
+                "in_space": true
+            }),
+        );
+        client.set_default(
+            "get_ship_stats",
+            json!({
+                "total_mass": 4_000_000.0,
+                "max_speed": 77.8,
+                "thrust": 80_000_000.0,
+                "inertia_modifier": 2.0
+            }),
+        );
+        // Stale guided.last_end left over from an earlier unrelated flight.
+        client.set_default(
+            "get_flight_input",
+            json!({
+                "suppressed": false,
+                "throttle": 0.0,
+                "forward": [1.0, 0.0, 0.0],
+                "guided": {"flight": null, "last_end": "the target is gone", "detours": 0}
+            }),
+        );
+        client.set_default(
+            "list_ships",
+            json!({
+                "ships": [{
+                    "ball_id": "mate-9",
+                    "name": "Mate Hull",
+                    "type_name": "Assembly",
+                    "npc": false,
+                    "pilot_id": 222,
+                    "pilot_name": "Mate",
+                    "distance": 6.8,
+                    "speed": 0.0
+                }]
+            }),
+        );
+        client.set_default(
+            "list_tribe_members",
+            json!({"members": [{"character_id": 111}, {"character_id": 222}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({
+                "ball_id": "mate-9",
+                "distance": 6.8,
+                "centre_distance": 71.0,
+                "direction": [1.0, 0.0, 0.0]
+            }),
+        );
+        let mut opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            max_flight_polls: 20,
+            ..RunOptions::default()
+        };
+        opts.limits.self_character_id = Some(111);
+        opts.limits.player_clearance_m = 0.0;
+        let mission = parse_mission_str(
+            r#"[{"do": "travel", "target": {"assembly": "Mate Hull"}, "gap": 50}]"#,
+        )
+        .unwrap();
+        let report = run_mission(&mut client, &mission, &opts).await.unwrap();
+        assert_eq!(report.steps.len(), 1);
+        assert!(
+            client.history().iter().all(|c| c.command != "fly_to"),
+            "already-at-target ship rendezvous must not issue fly_to or fail on stale guided.last_end"
+        );
+    }
+
+    #[tokio::test]
+    async fn fly_point_guarded_clears_overlapping_detached_hull_on_detour_stall() {
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            max_flight_polls: 20,
+            ..RunOptions::default()
+        };
+        let target = [3_684.0, 0.0, 0.0];
+
+        // 1. Overlapping detached hull at distance 0.0 m blocks go_around: true in 5 detours ->
+        //    clears straight away (-dir) with go_around: false, then retries go_around: true and arrives.
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_ships",
+            json!({
+                "ships": [{
+                    "ball_id": "detached-1",
+                    "name": "Assembly #SPLIT",
+                    "type_name": "Assembly",
+                    "npc": false,
+                    "pilot_id": null,
+                    "distance": 0.0,
+                    "speed": 0.0
+                }]
+            }),
+        );
+        // Wait_for_flight_unsuppressed + 3 stalled polls of initial go_around: true flight.
+        client.push_reply("get_flight_input", json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": null}}));
+        for _ in 0..DETOUR_STALL_POLLS {
+            client.push_reply(
+                "get_flight_input",
+                json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": "fly_to", "detours": 5}}),
+            );
+        }
+        // After overlap clear moves the ship 80 m away, the retried go_around: true flight arrives cleanly.
+        client.set_default(
+            "get_flight_input",
+            json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": null, "last_end": "arrived"}}),
+        );
+        // Initial 3 stalled snapshots + start_pos + cur_pos at [0, 0, 0]; then clearing poll moves to [-80, 0, 0].
+        for _ in 0..(DETOUR_STALL_POLLS + 2) {
+            client.push_reply(
+                "get_ship_state",
+                json!({"ball_id": "self-1", "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7, "radius": 38.75, "in_space": true}),
+            );
+        }
+        client.set_default(
+            "get_ship_state",
+            json!({"ball_id": "self-1", "position": [-80.0, 0.0, 0.0], "speed": 20.0, "max_speed": 77.7, "radius": 38.75, "in_space": true}),
+        );
+        // First get_direction for detached-1 points +X (so away = -X); after moving -80 m, gap is 80 m.
+        client.push_reply(
+            "get_direction",
+            json!({"ball_id": "detached-1", "distance": 0.0, "centre_distance": 30.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"ball_id": "detached-1", "distance": 80.0, "centre_distance": 110.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        client.set_default("fly_to", json!({"issued": true}));
+
+        let snap = fly_point_guarded(&mut client, target, 50.0, 0.0, &opts).await.unwrap();
+        assert!(snap.in_space);
+        let flights: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "fly_to")
+            .collect();
+        assert_eq!(flights.len(), 3, "expected stalled go_around, go_around:false clear, and retried go_around: {flights:?}");
+        assert_eq!(flights[0].arguments["go_around"], true);
+        assert_eq!(flights[1].arguments["go_around"], false);
+        assert!(
+            flights[1].arguments["x"].as_f64().unwrap() < -100.0,
+            "clear leg must fly straight away (-X) from detached hull: {}",
+            flights[1].arguments
+        );
+        assert_eq!(flights[2].arguments["go_around"], true);
+        assert_eq!(flights[2].arguments["x"], 3_684.0);
+
+        // 2. With no overlapping obstacle within 15 m, detour stall still returns NoWay immediately
+        //    without issuing any go_around: false leg.
+        let mut clear_space = MockClient::new();
+        seed_safe_space(&mut clear_space);
+        clear_space.set_default("list_ships", json!({"ships": []}));
+        clear_space.set_default("list_nearby", json!({"objects": []}));
+        clear_space.set_default(
+            "get_ship_state",
+            json!({"ball_id": "self-1", "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7, "radius": 38.75, "in_space": true}),
+        );
+        clear_space.push_reply("get_flight_input", json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": null}}));
+        clear_space.set_default(
+            "get_flight_input",
+            json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": "fly_to", "detours": 5}}),
+        );
+        clear_space.set_default("fly_to", json!({"issued": true}));
+        let err = fly_point_guarded(&mut clear_space, target, 50.0, 0.0, &opts)
+            .await
+            .unwrap_err();
+        assert!(err.is::<NoWay>(), "{err:#}");
+        assert!(err.to_string().contains("stalled in 5 detours"), "{err:#}");
+        assert!(
+            clear_space
+                .history()
+                .iter()
+                .filter(|c| c.command == "fly_to")
+                .all(|c| c.arguments["go_around"] == true),
+            "no go_around: false leg when no overlapping obstacle exists"
+        );
     }
 }

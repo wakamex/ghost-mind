@@ -15,13 +15,13 @@ use crate::exec::fit::{
     execute_link_modules, execute_merge_section, execute_move_cargo, execute_move_module,
     execute_rename_ship, execute_set_module_online, execute_uninstall, execute_unlink_modules,
 };
-use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded};
+use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded_checked};
 use crate::exec::gun_power::GunPower;
 use crate::exec::harvest::RocksSeen;
 use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
-use crate::exec::nav::{WaypointDetourHook, check_place, ensure_arrived, fly_into_shade, fly_point};
+use crate::exec::nav::{WaypointDetourHook, check_place, fly_into_shade, fly_point};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
@@ -571,10 +571,8 @@ async fn execute_step_inner(
                                 .await?
                             }
                             None => {
-                                let arrival = on_heap(|| fly_object_guarded(client, ball_id, gap_m, baseline_hull_damage, options));
-                                let arrival = arrival.await?;
-                                ensure_arrived(client).await?;
-                                arrival
+                                let arrival = on_heap(|| fly_object_guarded_checked(client, ball_id, gap_m, baseline_hull_damage, options));
+                                arrival.await?
                             }
                         };
                         json!({

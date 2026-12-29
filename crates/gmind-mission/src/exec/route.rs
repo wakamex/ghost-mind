@@ -7,7 +7,7 @@ use crate::exec::ExecContext;
 use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    DetourQuery, DetourReply, Surroundings, WaypointDetourHook, ensure_arrived, fly_point, order_flight,
+    DetourQuery, DetourReply, Surroundings, WaypointDetourHook, fly_point, order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
 use crate::resolve::{parse_vec3, place_told};
@@ -69,7 +69,6 @@ pub(crate) async fn fly_by(
 ) -> Result<()> {
     if !matches!(fly_planned(client, point, gap_m, ctx).await?, Flight::Flown(_)) {
         fly_point_guarded(client, point, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
-        ensure_arrived(client).await?;
     }
     Ok(())
 }
