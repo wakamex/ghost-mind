@@ -520,7 +520,7 @@ async fn execute_step_inner(
         options
     };
     let named: Vec<[f64; 3]> = match step {
-        Step::Travel { point: Some(point), .. } | Step::Route { point, .. } => vec![*point],
+        Step::Travel { point: Some(point), .. } | Step::Route { point: Some(point), .. } => vec![*point],
         Step::WreckRound { lookouts: Some(lookouts), .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
         _ => Vec::new(),
     };
@@ -613,9 +613,23 @@ async fn execute_step_inner(
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| fly_point(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
         }
-        Step::Route { point, gap } => {
+        Step::Route { point: Some(point), outside: false, gap } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
+        }
+        Step::Route { point: None, outside: true, gap } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| {
+                crate::exec::creche::execute_route_outside(
+                    client,
+                    gap.unwrap_or(POINT_GAP_M),
+                    &mut ctx,
+                )
+            })
+            .await?
+        }
+        Step::Route { .. } => {
+            bail!("route requires either point [x, y, z] or outside: true (not both)");
         }
         Step::TakeNearby {
             object_type,
@@ -1225,9 +1239,18 @@ async fn execute_step_inner(
             ))
             .await?
         }
-        Step::CrecheExit {} => {
+        Step::CrecheExit { outfit, require_leap, take_all } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| crate::exec::creche::execute_creche_exit(client, &mut ctx)).await?
+            on_heap(|| {
+                crate::exec::creche::execute_creche_exit(
+                    client,
+                    outfit.unwrap_or(true),
+                    require_leap.unwrap_or(false),
+                    take_all.unwrap_or(false),
+                    &mut ctx,
+                )
+            })
+            .await?
         }
         Step::Extract {
             want,

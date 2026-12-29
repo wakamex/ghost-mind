@@ -148,6 +148,9 @@ pub struct ExecContext<'a> {
     pub(crate) drills: bool,
     /// Always-on projectile dodge overlay shared across blocking step loops.
     pub(crate) dodge: crate::exec::dodge::DodgeOverlay,
+    /// Cached static collision surroundings within a structure so consecutive legs do not repeat
+    /// rate-limited `get_collision_shapes` sweeps or redundant `come_to_rest` stops.
+    pub(crate) cached_surroundings: Option<crate::exec::route::CachedSurroundings>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -171,6 +174,7 @@ impl<'a> ExecContext<'a> {
             unarmed: false,
             drills: false,
             dodge: crate::exec::dodge::DodgeOverlay::new(crate::daemon::now_ms()),
+            cached_surroundings: None,
         }
     }
 

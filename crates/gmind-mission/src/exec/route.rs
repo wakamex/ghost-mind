@@ -13,26 +13,50 @@ use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
 use crate::resolve::{parse_vec3, place_told};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
-use ghost_world::shapes::{Vec3, add, norm, scale, sub};
+use ghost_world::safety_filter::point_to_segment_distance;
+use ghost_world::shapes::{Hull, Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::{GhostClient, rate_limit_wait};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// How often to plan a way before giving it up. A ship that missed a point has to plan again.
 const ROUTE_TRIES: usize = 6;
 /// Turning at a point any earlier cuts the corner, and a planned way keeps only some metres off the walls.
 const TURN_M: f64 = 18.0;
+/// Earlier waypoint switch on gentle bends (<= 25 deg) so sublight flight stays smooth instead of
+/// crawling down to a stop at every straight-corridor waypoint.
+const TURN_GENTLE_M: f64 = 60.0;
+const GENTLE_TURN_COS: f64 = 0.90;
+/// Collinear pruning thresholds for intermediate waypoints on a straight corridor (< 5 deg, <= 8 m).
+const COLLINEAR_COS: f64 = 0.996;
+const COLLINEAR_OFFSET_M: f64 = 8.0;
 const END_M: f64 = 40.0;
 /// Farther than this from a point, a wall may stand in front of the next one.
 pub(crate) const MISSED_M: f64 = 75.0;
 const BACK_OFF_M: f64 = 250.0;
 const LOOK_M: f64 = 5_000.0;
+/// Clearance beyond an enclosing structure's bounding box when deriving a fallback exit point.
+pub(crate) const EXIT_CLEARANCE_M: f64 = 2_000.0;
+/// How long and how far cached static structure surroundings remain reusable across legs.
+const SURROUNDINGS_CACHE_AGE: Duration = Duration::from_secs(300);
+const SURROUNDINGS_CACHE_MOVE_M: f64 = 20_000.0;
 /// A hook takes seconds to plan through a large structure.
 pub const PLAN_TIME: Duration = Duration::from_secs(60);
 const AT_REST_MPS: f64 = 2.0;
 /// An object of more parts than this can have an inside.
 const LARGE_PARTS: u64 = 20;
+
+/// Cached collision surroundings sampled at `sampled_at`, translated on demand as the ship moves.
+#[derive(Clone)]
+pub(crate) struct CachedSurroundings {
+    pub solar_system_id: u64,
+    pub sampled_at: Vec3,
+    pub sampled_time: Instant,
+    pub surroundings: Surroundings,
+    pub enclosing_only: bool,
+}
 
 /// Flies to a point near or inside a structure. Goes by the hook's plan when there is a hook and something
 /// large around, and leaves the way to the game otherwise. Fails when the hook finds no way.
@@ -96,7 +120,7 @@ pub(crate) async fn place_of(client: &mut impl GhostClient, ball_id: &str) -> Re
 }
 
 /// What came of a flight by the hook's plan.
-enum Flight {
+pub(crate) enum Flight {
     Flown(Value),
     /// There is no hook, nothing large stands around, or the hook knows of nothing in the way.
     Unplanned,
@@ -104,7 +128,7 @@ enum Flight {
     NoWay(String),
 }
 
-async fn fly_planned(
+pub(crate) async fn fly_planned(
     client: &mut impl GhostClient,
     point: Vec3,
     gap_m: f64,
@@ -203,18 +227,156 @@ pub(crate) async fn surroundings(
     client: &mut impl GhostClient,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<(Value, Surroundings)>> {
+    surroundings_inner(client, ctx, false).await
+}
+
+/// Like [`surroundings`], but only fetches `get_collision_shapes` for large structures that enclose
+/// the ship (`gap <= 0` or missing), avoiding minutes of rate-limited shape reads on nearby
+/// non-enclosing assemblies and docks when identifying a creche hull.
+pub(crate) async fn surroundings_enclosing(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<(Value, Surroundings)>> {
+    surroundings_inner(client, ctx, true).await
+}
+
+async fn surroundings_inner(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+    enclosing_only: bool,
+) -> Result<Option<(Value, Surroundings)>> {
+    if let Some(cached) = ctx.cached_surroundings.clone()
+        && cached.sampled_time.elapsed() <= SURROUNDINGS_CACHE_AGE
+        && (!cached.enclosing_only || enclosing_only)
+    {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let sys = ship["solar_system_id"].as_u64().unwrap_or(0);
+        if sys == cached.solar_system_id
+            && let Some(here) = parse_vec3(&ship["position"])
+            && norm(sub(here, cached.sampled_at)) <= SURROUNDINGS_CACHE_MOVE_M
+        {
+            let shifted = translate_surroundings(&cached.surroundings, sub(cached.sampled_at, here));
+            return Ok(Some((ship, shifted)));
+        }
+    }
     come_to_rest(client, ctx).await?;
     let listed = read_geometry(client, "list_collision_objects", json!({}), ctx).await?;
     let objects = listed["objects"].as_array().cloned().unwrap_or_default();
     let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
     let mut samples = Vec::new();
     // Loose rocks are listed as one object, which has no way of being turned.
-    for large in objects.iter().filter(|o| parts(o) > LARGE_PARTS && o["type_name"] != "Dungeon Decor") {
+    for large in objects.iter().filter(|o| {
+        parts(o) > LARGE_PARTS
+            && o["type_name"] != "Dungeon Decor"
+            && (!enclosing_only || !o["gap"].as_f64().is_some_and(|g| g > 0.0))
+    }) {
         let args = json!({"ball_id": large["ball_id"], "max_triangles": 100});
         samples.push(read_geometry(client, "get_collision_shapes", args, ctx).await?);
     }
     let ship = client.call("get_ship_state", json!({})).await?;
-    Ok((!samples.is_empty()).then_some((ship, Surroundings { objects, samples })))
+    if samples.is_empty() {
+        return Ok(None);
+    }
+    let around = Surroundings { objects, samples };
+    if let Some(sampled_at) = parse_vec3(&ship["position"]) {
+        ctx.cached_surroundings = Some(CachedSurroundings {
+            solar_system_id: ship["solar_system_id"].as_u64().unwrap_or(0),
+            sampled_at,
+            sampled_time: Instant::now(),
+            surroundings: around.clone(),
+            enclosing_only,
+        });
+    }
+    Ok(Some((ship, around)))
+}
+
+/// Translates cached ship-relative collision shapes by `shift` (`old_ship_pos - new_ship_pos`).
+fn translate_surroundings(around: &Surroundings, shift: Vec3) -> Surroundings {
+    if norm(shift) < 1e-6 {
+        return around.clone();
+    }
+    let shift_pt = |val: &mut Value| {
+        if let Some(arr) = val.as_array_mut()
+            && arr.len() >= 3
+            && let (Some(x), Some(y), Some(z)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+        {
+            arr[0] = json!(x + shift[0]);
+            arr[1] = json!(y + shift[1]);
+            arr[2] = json!(z + shift[2]);
+        }
+    };
+    let mut samples = around.samples.clone();
+    for sample in &mut samples {
+        for obj in sample["objects"].as_array_mut().into_iter().flatten() {
+            for b in obj["boxes"].as_array_mut().into_iter().flatten() {
+                if let Some(center) = b.get_mut(0) {
+                    shift_pt(center);
+                }
+            }
+            for s in obj["spheres"].as_array_mut().into_iter().flatten() {
+                shift_pt(s);
+            }
+            for f in obj["faces"].as_array_mut().into_iter().flatten() {
+                for pt in f.as_array_mut().into_iter().flatten() {
+                    shift_pt(pt);
+                }
+            }
+        }
+    }
+    Surroundings { objects: around.objects.clone(), samples }
+}
+
+/// Derives an exit coordinate strictly outside the world-space axis-aligned bounding box of
+/// enclosing structure `hulls`, projecting `EXIT_CLEARANCE_M` beyond the face closest to
+/// `ship_pos`. Returns `None` when `hulls` contains no collision primitives.
+pub(crate) fn derive_exit_point(hulls: &[Hull], ship_pos: Vec3) -> Option<Vec3> {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut expand = |pt: Vec3| {
+        for i in 0..3 {
+            min[i] = min[i].min(pt[i]);
+            max[i] = max[i].max(pt[i]);
+        }
+    };
+    for hull in hulls {
+        for b in &hull.boxes {
+            for corner in b.corners() {
+                expand(corner);
+            }
+        }
+        for s in &hull.spheres {
+            let r = s.radius.abs();
+            expand([s.center[0] - r, s.center[1] - r, s.center[2] - r]);
+            expand([s.center[0] + r, s.center[1] + r, s.center[2] + r]);
+        }
+        for f in &hull.faces {
+            for &corner in &f.corners {
+                expand(corner);
+            }
+        }
+    }
+    if !min[0].is_finite() || !max[0].is_finite() {
+        return None;
+    }
+    let mut best_dist = f64::INFINITY;
+    let mut best_exit = ship_pos;
+    for axis in 0..3 {
+        let neg_dist = ship_pos[axis] - min[axis];
+        if neg_dist < best_dist {
+            best_dist = neg_dist;
+            let mut pt = ship_pos;
+            pt[axis] = min[axis].min(ship_pos[axis]) - EXIT_CLEARANCE_M;
+            best_exit = pt;
+        }
+        let pos_dist = max[axis] - ship_pos[axis];
+        if pos_dist < best_dist {
+            best_dist = pos_dist;
+            let mut pt = ship_pos;
+            pt[axis] = max[axis].max(ship_pos[axis]) + EXIT_CLEARANCE_M;
+            best_exit = pt;
+        }
+    }
+    Some(best_exit)
 }
 
 /// Read-only surroundings collector for dry-run detour queries (`gmind detour`): reads
@@ -277,6 +439,31 @@ async fn read_geometry(
     }
 }
 
+/// Drops strictly collinear intermediate waypoints (< 5 deg deflection and <= 8 m off the chord)
+/// so straight corridors fly as one continuous leg without extra turn-in decelerations.
+pub(crate) fn simplify_waypoints(from: Vec3, waypoints: &[Vec3]) -> Vec<Vec3> {
+    if waypoints.len() <= 1 {
+        return waypoints.to_vec();
+    }
+    let mut kept: Vec<Vec3> = Vec::with_capacity(waypoints.len());
+    let mut prev = from;
+    for i in 0..waypoints.len() {
+        let cur = waypoints[i];
+        if i + 1 < waypoints.len() {
+            let next = waypoints[i + 1];
+            if let (Some(d1), Some(d2)) = (normalize(sub(cur, prev)), normalize(sub(next, cur)))
+                && dot(d1, d2) >= COLLINEAR_COS
+                && point_to_segment_distance(cur, prev, next) <= COLLINEAR_OFFSET_M
+            {
+                continue;
+            }
+        }
+        kept.push(cur);
+        prev = cur;
+    }
+    kept
+}
+
 /// Flies straight from point to point. False when the ship ended too far from one to go on.
 async fn fly_way(
     client: &mut impl GhostClient,
@@ -284,12 +471,43 @@ async fn fly_way(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
-    for (i, &point) in waypoints.iter().enumerate() {
-        let last = i + 1 == waypoints.len();
-        let near_m = if last { gap_m.max(END_M) } else { TURN_M };
+    let start_pos = match ctx.seen.as_ref().and_then(|s| s.position) {
+        Some(pos) => Some(pos),
+        None => client
+            .call("get_ship_state", json!({}))
+            .await
+            .ok()
+            .and_then(|s| parse_vec3(&s["position"])),
+    };
+    let simplified;
+    let chain: &[Vec3] = match start_pos {
+        Some(from) => {
+            simplified = simplify_waypoints(from, waypoints);
+            &simplified
+        }
+        None => waypoints,
+    };
+    let mut prev = start_pos;
+    for (i, &point) in chain.iter().enumerate() {
+        let last = i + 1 == chain.len();
+        let near_m = if last {
+            gap_m.max(END_M)
+        } else if let Some(from) = prev {
+            let next = chain[i + 1];
+            let leg_m = norm(sub(point, from));
+            match (normalize(sub(point, from)), normalize(sub(next, point))) {
+                (Some(d1), Some(d2)) if dot(d1, d2) >= GENTLE_TURN_COS => {
+                    (leg_m * 0.35).clamp(TURN_M, TURN_GENTLE_M)
+                }
+                _ => TURN_M,
+            }
+        } else {
+            TURN_M
+        };
         if fly_straight(client, point, near_m, ctx).await? > near_m.max(MISSED_M) {
             return Ok(false);
         }
+        prev = Some(point);
     }
     Ok(true)
 }
@@ -327,6 +545,7 @@ async fn fly_straight(
 
 /// Moves a ship that is stuck at a wall to where it has the most room.
 async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+    ctx.cached_surroundings = None;
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
     let radius_m = ship["radius"].as_f64().unwrap_or(30.0);
@@ -513,5 +732,37 @@ mod tests {
             assert_eq!((queries().len(), game.ship.flown_from.len()), (asked, 1));
             assert!(norm(sub(game.ship.position, END)) <= 100.0);
         }
+    }
+
+    #[test]
+    fn derive_exit_point_places_exit_outside_nearest_bounding_face() {
+        let hull = Hull {
+            ball_id: "1".into(),
+            type_name: "Creche 02".into(),
+            spheres: vec![],
+            boxes: vec![ghost_world::shapes::OrientedBox {
+                center: [100.0, 200.0, 300.0],
+                axes: [[1_000.0, 0.0, 0.0], [0.0, 400.0, 0.0], [0.0, 0.0, 1_500.0]],
+            }],
+            faces: vec![],
+        };
+        // Ship is near +Y face (200 + 400 = 600, distance 50 m) -> exits at Y = 600 + 2000 = 2600.
+        let exit = derive_exit_point(&[hull], [100.0, 550.0, 300.0]).unwrap();
+        assert_eq!(exit, [100.0, 2_600.0, 300.0]);
+        assert!(derive_exit_point(&[], [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn simplify_waypoints_drops_collinear_points_and_keeps_corners() {
+        let from = [0.0, 0.0, 0.0];
+        let chain = vec![
+            [1_000.0, 0.0, 0.0],
+            [2_000.0, 2.0, 0.0],  // nearly collinear with next
+            [3_000.0, 0.0, 0.0],  // corner turning +Y
+            [3_000.0, 1_500.0, 0.0],
+            [3_000.0, 3_000.0, 0.0],
+        ];
+        let kept = simplify_waypoints(from, &chain);
+        assert_eq!(kept, vec![[3_000.0, 0.0, 0.0], [3_000.0, 3_000.0, 0.0]]);
     }
 }

@@ -305,6 +305,10 @@ where
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One typed mission step. Every variant refuses unknown fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
@@ -321,7 +325,12 @@ pub enum Step {
         shade: Option<bool>,
     },
     Route {
-        point: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 3]>,
+        /// When `true`, power on / undock if needed, find or derive an exit point outside the
+        /// enclosing structure, and fly out under sublight without outfitting.
+        #[serde(default, skip_serializing_if = "is_false")]
+        outside: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 0.0))]
         gap: Option<f64>,
@@ -687,7 +696,21 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         log_path: Option<String>,
     },
-    CrecheExit {},
+    CrecheExit {
+        /// Whether to search Keeper Assemblies and containers before leaving (default `true`).
+        /// Set `false` to fly straight out under sublight without outfitting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outfit: Option<bool>,
+        /// When `true`, fail instead of leaving under sublight if outfitting cannot assemble a
+        /// Thruster, Leap, and working Leap Booster (default `false`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_leap: Option<bool>,
+        /// When `true`, merge with every reachable Keeper Assembly (up to 3) and loot every
+        /// Cargo Container in sight, fitting as many Leaps and Leap Boosters as ports and cells
+        /// allow and carrying the rest out in cargo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        take_all: Option<bool>,
+    },
     Recharge {
         #[schemars(extend("exclusiveMinimum" = 0))]
         to: f64,
@@ -1183,6 +1206,9 @@ impl Step {
 
         match self {
             Step::Travel { .. } => base("travel", OBS_NAV_SHIP, HullMotion),
+            Step::Route { outside: true, .. } => {
+                StepSpec { indoors: true, ..base("route", OBS_NAV_SHIP, HullMotion) }
+            }
             Step::Route { .. } => base("route", OBS_NAV_SHIP, HullMotion),
             Step::Shade { .. } => base("shade", OBS_NAV_SHIP, HullMotion),
             Step::Wait { .. } => StepSpec { background: true, ..base("wait", OBS, HullMotion) },
@@ -1254,7 +1280,12 @@ impl Step {
             Step::CastQuote { .. } => base("cast_quote", OBS, ShipSystem),
             Step::Inspect { .. } => StepSpec { background: true, ..base("inspect", OBS, ShipSystem) },
             Step::Backtrack { .. } => base("backtrack", OBS_NAV, HullMotion),
-            Step::CrecheExit {} => StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) },
+            Step::CrecheExit { outfit: Some(false), .. } => {
+                StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_SHIP, HullMotion) }
+            }
+            Step::CrecheExit { .. } => {
+                StepSpec { indoors: true, ..base("creche_exit", OBS_NAV_CARGO_SHIP, HullMotion) }
+            }
             Step::Recharge { .. } => StepSpec { background: true, ..base("recharge", OBS, HullMotion) },
             Step::TakeNearby { .. } => base("take_nearby", OBS_NAV_CARGO_SHIP, CargoTransfer),
             Step::LootNearby { .. } => {
@@ -1759,8 +1790,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "route",
         executable: true,
-        fields: "point [x,y,z], gap?",
-        summary: "Fly to a coordinate near or inside a structure, by the way the detour hook plans through it",
+        fields: "point [x,y,z] OR outside: true, gap?",
+        summary: "Fly to a coordinate near or inside a structure, or exit an enclosing structure (`outside: true`) under sublight using the detour hook",
     },
     StepDoc {
         kind: "shade",
@@ -2036,8 +2067,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "creche_exit",
         executable: true,
-        fields: "(none)",
-        summary: "Merge with the Keeper's Assemblies for a Thruster, a Leap and boosters, fit them, refuel, and fly out of the creche",
+        fields: "outfit?, require_leap?, take_all?",
+        summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true), fit Leap(s) and boosters, refuel, and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
     },
     StepDoc {
         kind: "acquire",

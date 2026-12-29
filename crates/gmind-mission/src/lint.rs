@@ -326,8 +326,25 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
                 }
             }
-            Step::Route { point, gap } => {
-                check_vec3(point, idx, "point", &mut diagnostics);
+            Step::Route { point, outside, gap } => {
+                if *outside && point.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "conflicting_fields".into(),
+                        message: "route cannot set both point and outside: true".into(),
+                    });
+                } else if !*outside && point.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "missing_field".into(),
+                        message: "route requires either point [x, y, z] or outside: true".into(),
+                    });
+                }
+                if let Some(p) = point {
+                    check_vec3(p, idx, "point", &mut diagnostics);
+                }
                 if let Some(g) = gap {
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
                 }
@@ -866,6 +883,24 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     message: "backtrack names a log file of this machine; without log_path it goes by its own flight"
                         .into(),
                 });
+            }
+            Step::CrecheExit { outfit, require_leap, take_all } => {
+                if *outfit == Some(false) && *require_leap == Some(true) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "conflicting_fields".into(),
+                        message: "creche_exit cannot combine outfit: false with require_leap: true".into(),
+                    });
+                }
+                if *outfit == Some(false) && *take_all == Some(true) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "conflicting_fields".into(),
+                        message: "creche_exit cannot combine outfit: false with take_all: true".into(),
+                    });
+                }
             }
             Step::Acquire { item, .. } => {
                 if item.trim().is_empty() {

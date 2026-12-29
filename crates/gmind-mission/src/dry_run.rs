@@ -108,10 +108,17 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             gap,
             ..
         }
-        | Step::Route { point, gap } => json!({
+        | Step::Route { point: Some(point), gap, .. } => json!({
             "action": "fly_to_point",
             "point": point,
             "gap_m": gap.unwrap_or(POINT_GAP_M),
+        }),
+        Step::Route { outside: true, gap, .. } => json!({
+            "action": "route_outside",
+            "gap_m": gap.unwrap_or(POINT_GAP_M),
+        }),
+        Step::Route { .. } => json!({
+            "action": "route_invalid",
         }),
         Step::Recharge { to } => {
             let vitals = client.call("get_vitals", json!({})).await?;
@@ -551,8 +558,13 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "if_below_kg": if_below_kg,
             })
         }
-        Step::CrecheExit {} => {
-            json!({"action": "creche_exit"})
+        Step::CrecheExit { outfit, require_leap, take_all } => {
+            json!({
+                "action": "creche_exit",
+                "outfit": outfit.unwrap_or(true),
+                "require_leap": require_leap.unwrap_or(false),
+                "take_all": take_all.unwrap_or(false),
+            })
         }
         Step::Extract {
             want,

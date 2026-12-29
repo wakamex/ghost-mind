@@ -565,7 +565,9 @@ impl Execution {
                     Step::Travel { point, gap, shade, .. } => {
                         json!({"condition":"arrival","point":point,"gap_m":gap,"shade":shade})
                     }
-                    Step::Route { point, gap } => json!({"condition":"arrival","point":point,"gap_m":gap}),
+                    Step::Route { point, outside, gap } => {
+                        json!({"condition":"arrival","point":point,"outside":outside,"gap_m":gap})
+                    }
                     Step::Harvest { stock, max_cuts, max_rock_s, .. } => {
                         json!({"condition":"harvest","target_stock":stock,"max_cuts":max_cuts,"max_rock_s":max_rock_s})
                     }

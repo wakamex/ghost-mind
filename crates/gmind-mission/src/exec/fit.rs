@@ -712,7 +712,7 @@ pub(crate) async fn execute_install_exterior(
 /// Attempts to link a newly fitted exterior module (`target_id`) to a free online source module
 /// reported by `list_module_links {"source_id": target_id}`. Returns the linked source `module_id`
 /// on success, or `None` when no free online port is available.
-async fn auto_link_exterior(
+pub(crate) async fn auto_link_exterior(
     client: &mut impl GhostClient,
     target_id: u64,
     fitted_mods: &[Value],

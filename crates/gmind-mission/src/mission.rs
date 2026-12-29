@@ -917,23 +917,35 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             })
         }
         "route" => {
-            if tokens.len() < 4 {
-                bail!("route requires x y z [gap=N]");
-            }
-            let point = [
-                tokens[1].parse().context("invalid x")?,
-                tokens[2].parse().context("invalid y")?,
-                tokens[3].parse().context("invalid z")?,
-            ];
-            let mut gap = None;
-            for tok in &tokens[4..] {
-                if let Some(v) = tok.strip_prefix("gap=") {
-                    gap = Some(v.parse().context("invalid gap")?);
-                } else {
-                    bail!("unknown route token \"{tok}\"");
+            if tokens.get(1).map(String::as_str) == Some("outside") {
+                let mut gap = None;
+                for tok in &tokens[2..] {
+                    if let Some(v) = tok.strip_prefix("gap=") {
+                        gap = Some(v.parse().context("invalid gap")?);
+                    } else {
+                        bail!("unknown route token \"{tok}\"");
+                    }
                 }
+                Ok(Step::Route { point: None, outside: true, gap })
+            } else {
+                if tokens.len() < 4 {
+                    bail!("route requires `outside [gap=N]` or `x y z [gap=N]`");
+                }
+                let point = [
+                    tokens[1].parse().context("invalid x")?,
+                    tokens[2].parse().context("invalid y")?,
+                    tokens[3].parse().context("invalid z")?,
+                ];
+                let mut gap = None;
+                for tok in &tokens[4..] {
+                    if let Some(v) = tok.strip_prefix("gap=") {
+                        gap = Some(v.parse().context("invalid gap")?);
+                    } else {
+                        bail!("unknown route token \"{tok}\"");
+                    }
+                }
+                Ok(Step::Route { point: Some(point), outside: false, gap })
             }
-            Ok(Step::Route { point, gap })
         }
         "shade" => {
             let mut radius = None;
@@ -1485,10 +1497,27 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             })
         }
         "creche_exit" => {
-            if tokens.len() != 1 {
-                bail!("creche_exit takes no arguments");
+            let mut outfit = None;
+            let mut require_leap = None;
+            let mut take_all = None;
+            for tok in &tokens[1..] {
+                if tok == "no_outfit" {
+                    outfit = Some(false);
+                } else if let Some(v) = tok.strip_prefix("outfit=") {
+                    outfit = Some(v.parse().context("invalid outfit boolean")?);
+                } else if tok == "require_leap" {
+                    require_leap = Some(true);
+                } else if let Some(v) = tok.strip_prefix("require_leap=") {
+                    require_leap = Some(v.parse().context("invalid require_leap boolean")?);
+                } else if tok == "take_all" {
+                    take_all = Some(true);
+                } else if let Some(v) = tok.strip_prefix("take_all=") {
+                    take_all = Some(v.parse().context("invalid take_all boolean")?);
+                } else {
+                    bail!("unknown creche_exit token \"{tok}\"");
+                }
             }
-            Ok(Step::CrecheExit {})
+            Ok(Step::CrecheExit { outfit, require_leap, take_all })
         }
         "static_cast" => {
             if tokens.len() != 2 {
@@ -2188,13 +2217,21 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
-        Step::Route { point, gap } => {
+        Step::Route { point: Some(point), outside: false, gap } => {
             let mut s = format!("route {} {} {}", point[0], point[1], point[2]);
             if let Some(g) = gap {
                 s.push_str(&format!(" gap={g}"));
             }
             Ok(s)
         }
+        Step::Route { point: None, outside: true, gap } => {
+            let mut s = "route outside".to_owned();
+            if let Some(g) = gap {
+                s.push_str(&format!(" gap={g}"));
+            }
+            Ok(s)
+        }
+        Step::Route { .. } => bail!("route requires either point or outside: true"),
         Step::Shade { radius, clearance } => {
             let mut s = "shade".to_owned();
             if let Some(r) = radius {
@@ -2499,7 +2536,23 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
-        Step::CrecheExit {} => Ok("creche_exit".into()),
+        Step::CrecheExit { outfit, require_leap, take_all } => {
+            let mut s = "creche_exit".to_owned();
+            if let Some(v) = outfit {
+                s.push_str(&format!(" outfit={v}"));
+            }
+            if *require_leap == Some(true) {
+                s.push_str(" require_leap");
+            } else if *require_leap == Some(false) {
+                s.push_str(" require_leap=false");
+            }
+            if *take_all == Some(true) {
+                s.push_str(" take_all");
+            } else if *take_all == Some(false) {
+                s.push_str(" take_all=false");
+            }
+            Ok(s)
+        }
         Step::LaidCast { system, point, size_ls, along, beside_parked, one_way, min_chance } => {
             let mut s = "laid_cast".to_owned();
             if let Some(name) = system {
@@ -3168,13 +3221,18 @@ pub(crate) fn describe_step(step: &Step) -> String {
             p[2],
             gap.unwrap_or(50.0)
         ),
-        Step::Route { point, gap } => format!(
+        Step::Route { point: Some(point), outside: false, gap } => format!(
             "Route to coordinates [{:.0}, {:.0}, {:.0}] (gap {:.0} m)",
             point[0],
             point[1],
             point[2],
             gap.unwrap_or(50.0)
         ),
+        Step::Route { outside: true, gap, .. } => format!(
+            "Route outside the enclosing structure under sublight (gap {:.0} m)",
+            gap.unwrap_or(50.0)
+        ),
+        Step::Route { .. } => "Route (invalid: missing point or outside)".into(),
         Step::Shade { .. } => "If sunlit, fly into the nearest shade that the ship knows of".into(),
         Step::Wait { seconds } => format!("Hold position for {seconds:.0} seconds while monitoring threats"),
         Step::Recharge { to } => format!("Hold until capacitor reaches {to:.0} MJ"),
@@ -3968,7 +4026,31 @@ shade
         let reparsed = parse_mission_doc_str(&formatted).unwrap();
         assert_eq!(mission_sha256(&m).unwrap(), mission_sha256(&reparsed).unwrap());
         let explanation = explain_mission(&m, &LocalOverlay::default()).unwrap();
-        assert!(explanation.contains("  1. Merge with the Keeper's Assemblies for a Thruster"), "{explanation}");
+        assert!(explanation.contains("  1. Outfit from Keeper Assemblies and containers"), "{explanation}");
+
+        // Round-trip extended creche_exit flags and route outside.
+        let ext = r#"
+mission "Creche Options and Route Outside"
+format 1
+allow scopes observe, nav, ship, cargo
+allow actions creche_exit, route
+---
+creche_exit take_all
+creche_exit require_leap
+creche_exit no_outfit
+route outside gap=80
+route 100 200 300 gap=50
+"#;
+        let em = parse_mission_doc_str(ext).unwrap();
+        assert_eq!(em.steps.len(), 5);
+        assert_eq!(em.steps[0].step, Step::CrecheExit { outfit: None, require_leap: None, take_all: Some(true) });
+        assert_eq!(em.steps[1].step, Step::CrecheExit { outfit: None, require_leap: Some(true), take_all: None });
+        assert_eq!(em.steps[2].step, Step::CrecheExit { outfit: Some(false), require_leap: None, take_all: None });
+        assert_eq!(em.steps[3].step, Step::Route { point: None, outside: true, gap: Some(80.0) });
+        assert_eq!(em.steps[4].step, Step::Route { point: Some([100.0, 200.0, 300.0]), outside: false, gap: Some(50.0) });
+        let formatted_ext = format_mission_text(&em).unwrap();
+        let reparsed_ext = parse_mission_doc_str(&formatted_ext).unwrap();
+        assert_eq!(mission_sha256(&em).unwrap(), mission_sha256(&reparsed_ext).unwrap());
     }
 
     #[test]

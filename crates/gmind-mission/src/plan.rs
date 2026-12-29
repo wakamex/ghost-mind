@@ -315,7 +315,7 @@ pub(crate) async fn check_pre_apply_safety(
                 }
                 covered = dest_shaded;
             }
-            Step::Route { point, .. } => {
+            Step::Route { point: Some(point), .. } => {
                 let dest_shaded = action == "fly_to_shade";
                 if let Some(from) = cursor_pos {
                     let dist_m = norm(sub(*point, from));
@@ -634,7 +634,7 @@ async fn resolve_step(
             gap,
             ..
         }
-        | Step::Route { point: p, gap } => {
+        | Step::Route { point: Some(p), gap, .. } => {
             if let Some(reason) = overlay.check_destination(snap.solar_system_id, *p) {
                 bail!("destination blocked by local overlay: {reason}");
             }
@@ -643,6 +643,14 @@ async fn resolve_step(
                 Some(*p),
                 json!({"action": "fly_to_point", "point": p, "gap_m": gap.unwrap_or(50.0)}),
             )
+        }
+        Step::Route { outside: true, gap, .. } => (
+            step.clone(),
+            None,
+            json!({"action": "route_outside", "gap_m": gap.unwrap_or(50.0)}),
+        ),
+        Step::Route { .. } => {
+            bail!("route requires either point [x, y, z] or outside: true");
         }
         Step::Shade { radius, .. } => {
             // The step looks for shade from where the ship is by then. This tells what it would find from here.

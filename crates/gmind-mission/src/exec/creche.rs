@@ -6,27 +6,37 @@
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{BESIDE_M, Docking, dock_at, docked, undock};
-use crate::exec::fit::{fit_inside, fit_outside, modules};
+use crate::exec::fit::{auto_link_exterior, fit_inside, fit_outside, modules};
 use crate::exec::nav::ensure_arrived;
 use crate::exec::pace::Patience;
-use crate::exec::route::{MISSED_M, fly_by, fly_near, fly_on, place_of, surroundings};
+use crate::exec::route::{
+    Flight, MISSED_M, derive_exit_point, fly_by, fly_near, fly_on, fly_planned, place_of,
+    surroundings_enclosing,
+};
 use crate::fuel::tank_fuel_kg;
 use crate::overlay::{CrechePlan, HullBox};
 use crate::resolve::{find_cargo_item, parse_vec3};
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::point_to_segment_distance;
-use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
+use ghost_world::shapes::{
+    Vec3, add, cross, dot, norm, normalize, parse_collision_shapes_world, scale, sub,
+};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const LEAP: &str = "Leap";
 const BOOSTER: &str = "Leap Booster";
+const TWIN_BOOSTER: &str = "Twin Leap Booster";
 /// One is enough for the Leap to work, and two take it to its usual speed.
 const BOOSTERS: usize = 2;
 /// How many of the Keeper's Assemblies to try. One brought no Leap where the next one brought two.
 const ASSEMBLIES: usize = 3;
+/// Time budget for outfitting before leaving under sublight (default vs `take_all`).
+const OUTFIT_TIMEOUT: Duration = Duration::from_secs(300);
+const OUTFIT_TIMEOUT_TAKE_ALL: Duration = Duration::from_secs(600);
 const SIGHT_M: f64 = 30_000.0;
 const LOOT_REACH_M: f64 = 2_300.0;
 const POINT_GAP_M: f64 = 100.0;
@@ -70,29 +80,199 @@ fn known_way(creche: &str) -> Option<CrechePlan> {
 /// Executes `Step::CrecheExit`.
 pub async fn execute_creche_exit(
     client: &mut impl GhostClient,
+    outfit_enabled: bool,
+    require_leap: bool,
+    take_all: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    note(
+        ctx,
+        "enter",
+        json!({"outfit": outfit_enabled, "require_leap": require_leap, "take_all": take_all}),
+        "Starting creche exit.",
+    );
     client.call("set_ship_power", json!({"on": true})).await?;
     if docked(client).await {
+        note(ctx, "undock", Value::Null, "Undocking from the berth.");
         undock(client, ctx.options).await?;
     }
     let ways = find_ways(client, ctx).await?;
     let known = match &ways.unknown {
+        Some(why) if ways.derived_out.is_some() => {
+            format!("Derived an exit point outside the structure from its collision hull, because {why}.")
+        }
         Some(why) => format!("The ship goes by what the tutorial marks, because {why}."),
         None if ways.out.is_empty() => "No creche stands around the ship, so it goes by what is in sight.".into(),
         None => "The way through this creche is known.".into(),
     };
-    note(ctx, "start", json!({"way_in": ways.into, "way_out": ways.out, "unknown": ways.unknown}), &known);
-    outfit(client, &ways, ctx).await?;
-    fit_leap(client, ctx).await?;
-    let boosters = fit_boosters(client, ctx).await?;
-    note(ctx, "fitted", json!({"boosters": boosters}), &format!("The Leap and {boosters} of its boosters are fitted."));
-    let fuel = refuel(client, &ways, ctx).await?;
-    let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
-    note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
-    leave(client, &ways, ctx).await?;
-    note(ctx, "out", Value::Null, "The ship is out of the creche.");
-    Ok(json!({"boosters": boosters, "fuel": fuel}))
+    note(
+        ctx,
+        "start",
+        json!({
+            "way_in": ways.into,
+            "way_out": ways.out,
+            "unknown": ways.unknown,
+            "derived_exit": ways.derived_out,
+        }),
+        &known,
+    );
+    if !outfit_enabled {
+        leave(client, &ways, POINT_GAP_M, false, ctx).await?;
+        note(ctx, "out", json!({"sublight_exit": true, "outfit": false}), "The ship is out of the creche.");
+        return Ok(json!({"boosters": 0, "fuel": Value::Null, "sublight_exit": true, "outfit": false}));
+    }
+
+    let mut outfit_note = None;
+    if let OutfitOutcome::Incomplete { lacking, reason } = outfit(client, &ways, take_all, ctx).await? {
+        if require_leap {
+            bail!("{reason}. {BY_HAND}");
+        }
+        note(
+            ctx,
+            "outfit_incomplete",
+            json!({"lacking": lacking, "reason": reason}),
+            &format!("Leaving under sublight without {lacking}: {reason}."),
+        );
+        outfit_note = Some(reason);
+    }
+
+    let kit_before_fit = Kit::of(client).await?;
+    let leaps_fitted = if kit_before_fit.leap {
+        fit_leaps(client, take_all, ctx).await?
+    } else {
+        0
+    };
+    let has_leap = leaps_fitted > 0;
+    let boosters = if kit_before_fit.boosters > 0 || kit_before_fit.twin_boosters > 0 {
+        fit_boosters(client, require_leap, take_all, ctx).await?
+    } else if require_leap {
+        bail!("no Leap Booster works on any side of the ship");
+    } else {
+        0
+    };
+    let kit_after = Kit::of(client).await?;
+    if take_all {
+        note(
+            ctx,
+            "fitted",
+            json!({
+                "leaps": leaps_fitted,
+                "leaps_in_cargo": kit_after.leaps_in_cargo,
+                "boosters": boosters,
+                "boosters_in_cargo": kit_after.boosters_in_cargo,
+            }),
+            &format!(
+                "Fitted {leaps_fitted} Leap(s) and {boosters} booster(s) (carrying {} Leap(s) and {} booster(s) in cargo).",
+                kit_after.leaps_in_cargo, kit_after.boosters_in_cargo
+            ),
+        );
+    } else if has_leap {
+        note(
+            ctx,
+            "fitted",
+            json!({"boosters": boosters}),
+            &format!("The Leap and {boosters} of its boosters are fitted."),
+        );
+    } else if boosters > 0 {
+        note(
+            ctx,
+            "fitted",
+            json!({"boosters": boosters, "has_leap": false}),
+            &format!("Fitted {boosters} of its boosters (no Leap aboard)."),
+        );
+    }
+
+    let fuel = if has_leap {
+        let fuel = refuel(client, &ways, ctx).await?;
+        let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
+        note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
+        fuel
+    } else {
+        Value::Null
+    };
+    leave(client, &ways, POINT_GAP_M, has_leap, ctx).await?;
+    note(ctx, "out", json!({"sublight_exit": !has_leap}), "The ship is out of the creche.");
+    if take_all {
+        Ok(json!({
+            "leaps": leaps_fitted,
+            "leaps_in_cargo": kit_after.leaps_in_cargo,
+            "boosters": boosters,
+            "boosters_in_cargo": kit_after.boosters_in_cargo,
+            "fuel": fuel,
+            "sublight_exit": !has_leap,
+            "outfit_note": outfit_note,
+        }))
+    } else if !has_leap || outfit_note.is_some() {
+        Ok(json!({
+            "boosters": boosters,
+            "fuel": fuel,
+            "has_leap": has_leap,
+            "sublight_exit": !has_leap,
+            "outfit_note": outfit_note,
+        }))
+    } else {
+        Ok(json!({"boosters": boosters, "fuel": fuel}))
+    }
+}
+
+/// Executes `Step::Route { outside: true, .. }`: powers on / undocks if needed, finds or derives an
+/// exit point outside the enclosing structure, and flies out under sublight without outfitting.
+pub async fn execute_route_outside(
+    client: &mut impl GhostClient,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    note(
+        ctx,
+        "route_outside",
+        json!({"gap_m": gap_m}),
+        "Routing outside the enclosing structure.",
+    );
+    client.call("set_ship_power", json!({"on": true})).await?;
+    if docked(client).await {
+        note(ctx, "undock", Value::Null, "Undocking from the berth.");
+        undock(client, ctx.options).await?;
+    }
+    let ways = find_ways(client, ctx).await?;
+    if ways.out.is_empty() && ways.unknown.is_none() {
+        note(
+            ctx,
+            "out",
+            json!({"already_outside": true}),
+            "No enclosing structure stands around the ship.",
+        );
+        return Ok(json!({"already_outside": true}));
+    }
+    let known = match &ways.unknown {
+        Some(why) if ways.derived_out.is_some() => {
+            format!("Derived an exit point outside the structure from its collision hull, because {why}.")
+        }
+        Some(why) => format!("The ship goes by what the tutorial marks, because {why}."),
+        None => "The way out of this structure is known.".into(),
+    };
+    note(
+        ctx,
+        "start",
+        json!({
+            "way_out": ways.out,
+            "unknown": ways.unknown,
+            "derived_exit": ways.derived_out,
+        }),
+        &known,
+    );
+    leave(client, &ways, gap_m, false, ctx).await?;
+    let exit_point = ways.out.last().copied();
+    note(
+        ctx,
+        "out",
+        json!({"exit_point": exit_point, "sublight_exit": true}),
+        "The ship is out of the structure.",
+    );
+    Ok(json!({
+        "exit_point": exit_point,
+        "derived": ways.derived_out.is_some(),
+        "sublight_exit": true,
+    }))
 }
 
 /// Tells how far the step has come: the log in full, because the loop keeps no result of a step that fails, and whoever
@@ -109,15 +289,21 @@ struct Ways {
     out: Vec<Vec3>,
     /// Why a structure stands around the ship and there are no points.
     unknown: Option<String>,
+    /// Fallback exit point derived from the enclosing hull's bounding geometry.
+    derived_out: Option<Vec3>,
 }
 
 async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<Ways> {
-    let Some((ship, around)) = surroundings(client, ctx).await? else {
+    let Some((ship, around)) = surroundings_enclosing(client, ctx).await? else {
         return Ok(Ways::default());
     };
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
     let mut names = Vec::new();
-    for hull in around.samples.iter().filter_map(|sample| sample["objects"].get(0)) {
+    let mut enclosing_hulls = Vec::new();
+    for sample in &around.samples {
+        let Some(hull) = sample["objects"].get(0) else {
+            continue;
+        };
         // Ignore nearby large objects (e.g. Salvageable Wreckage in open space) whose bounding
         // sphere does not enclose the ship (`gap > 0`).
         let hull_id = ball_id(hull);
@@ -129,31 +315,53 @@ async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> 
         if outside {
             continue;
         }
+        if let Ok(parsed) = parse_collision_shapes_world(sample, here) {
+            enclosing_hulls.extend(parsed);
+        }
         let name = hull["type_name"].as_str().unwrap_or_default();
         names.push(name);
         let Some(plan) = ctx.options.overlay.creches.get(name).cloned().or_else(|| known_way(name)) else { continue };
         let centre = |number: usize| parse_vec3(&hull["boxes"][number][0]).map(|c| add(here, c));
         return match place(&plan, centre) {
             Some(ways) => Ok(ways),
-            None => unknown_ways(client, format!("the hull of {name} is not the one that the known way is for")).await,
+            None => {
+                let derived = derive_exit_point(&enclosing_hulls, here);
+                unknown_ways(
+                    client,
+                    format!("the hull of {name} is not the one that the known way is for"),
+                    derived,
+                )
+                .await
+            }
         };
     }
     if names.is_empty() {
         return Ok(Ways::default());
     }
+    let derived = derive_exit_point(&enclosing_hulls, here);
     let why = format!("no way through {} is known", names.join(", "));
-    unknown_ways(client, why).await
+    unknown_ways(client, why, derived).await
 }
 
-/// Without a plan the tutorial's first marker is the best guess at where an Assembly might be in sight.
-async fn unknown_ways(client: &mut impl GhostClient, why: String) -> Result<Ways> {
+/// Without a plan the tutorial's first marker is the best guess at where an Assembly might be in sight,
+/// and `derived_out` (when the enclosing hull has collision geometry) gives a concrete point outside.
+async fn unknown_ways(
+    client: &mut impl GhostClient,
+    why: String,
+    derived_out: Option<Vec3>,
+) -> Result<Ways> {
     let listed = client.call("list_markers", json!({})).await?;
     let marker = listed["markers"].as_array().into_iter().flatten().find_map(ball_id);
     let into = match marker {
         Some(id) => place_of(client, &id).await?.into_iter().collect(),
         None => Vec::new(),
     };
-    Ok(Ways { into, out: Vec::new(), unknown: Some(why) })
+    Ok(Ways {
+        into,
+        out: derived_out.into_iter().collect(),
+        unknown: Some(why),
+        derived_out,
+    })
 }
 
 /// Carries the points of a plan over to a hull whose boxes lie at `centre`. `None` when the boxes of the
@@ -181,7 +389,12 @@ fn place(plan: &CrechePlan, centre: impl Fn(usize) -> Option<Vec3>) -> Option<Wa
         });
         carried.collect()
     };
-    Some(Ways { into: carry(&plan.way_in), out: carry(&plan.way_out), unknown: None })
+    Some(Ways {
+        into: carry(&plan.way_in),
+        out: carry(&plan.way_out),
+        unknown: None,
+        derived_out: None,
+    })
 }
 
 /// The numbers of the points in the order of their distances from a place.
@@ -197,12 +410,17 @@ struct Way<'a> {
     points: &'a [Vec3],
     /// Ships have flown straight from each point to the next. The game does not find its way between walls.
     is_flown: bool,
+    gap_m: f64,
     next: Option<usize>,
 }
 
 impl<'a> Way<'a> {
     fn new(points: &'a [Vec3], ways: &Ways) -> Self {
-        Self { points, is_flown: ways.unknown.is_none(), next: None }
+        Self::with_gap(points, ways, POINT_GAP_M)
+    }
+
+    fn with_gap(points: &'a [Vec3], ways: &Ways, gap_m: f64) -> Self {
+        Self { points, is_flown: ways.unknown.is_none(), gap_m, next: None }
     }
 
     /// Flies to the next point, and returns false when there is none. A ship that starts in the middle goes
@@ -227,7 +445,7 @@ impl<'a> Way<'a> {
             }
         }
         if reached.is_none() {
-            fly_by(client, self.points[first], POINT_GAP_M, ctx).await?;
+            fly_by(client, self.points[first], self.gap_m, ctx).await?;
         }
         self.next = Some(reached.unwrap_or(first) + 1);
         Ok(true)
@@ -247,72 +465,187 @@ struct Kit {
     thruster: bool,
     leap: bool,
     boosters: usize,
+    twin_boosters: usize,
+    leaps_in_cargo: usize,
+    boosters_in_cargo: usize,
 }
 
 impl Kit {
     async fn of(client: &mut impl GhostClient) -> Result<Self> {
         let fitted = modules(client).await?;
         let hold = client.call("list_cargo", json!({})).await?;
-        let count = |name: &str| {
+        let held_count = |name: &str| -> usize {
             let held = hold["items"].as_array().into_iter().flatten().filter(|item| item["type_name"] == name);
-            let held: u64 = held.map(|item| item["quantity"].as_u64().unwrap_or(1)).sum();
-            fitted.iter().filter(|module| module["type_name"] == name).count() + held as usize
+            held.map(|item| item["quantity"].as_u64().unwrap_or(1)).sum::<u64>() as usize
         };
-        let thruster = fitted.iter().any(|module| module["type_name"] == "Thruster");
-        Ok(Self { thruster, leap: count(LEAP) > 0, boosters: count(BOOSTER) })
+        let fitted_count = |name: &str| -> usize {
+            fitted.iter().filter(|module| module["type_name"] == name).count()
+        };
+        let thruster = fitted_count("Thruster") > 0;
+        let leaps_in_cargo = held_count(LEAP);
+        let boosters_in_cargo = held_count(BOOSTER) + held_count(TWIN_BOOSTER);
+        let boosters = fitted_count(BOOSTER) + held_count(BOOSTER);
+        let twin_boosters = fitted_count(TWIN_BOOSTER) + held_count(TWIN_BOOSTER);
+        Ok(Self {
+            thruster,
+            leap: fitted_count(LEAP) + leaps_in_cargo > 0,
+            boosters,
+            twin_boosters,
+            leaps_in_cargo,
+            boosters_in_cargo,
+        })
     }
 
     fn is_full(&self) -> bool {
-        self.lacks().is_none() && self.boosters >= BOOSTERS
+        self.lacks().is_none() && (self.boosters + self.twin_boosters) >= BOOSTERS
     }
 
     fn lacks(&self) -> Option<&'static str> {
-        let has = [(self.thruster, "Thruster"), (self.leap, LEAP), (self.boosters > 0, BOOSTER)];
+        let has = [
+            (self.thruster, "Thruster"),
+            (self.leap, LEAP),
+            (self.boosters + self.twin_boosters > 0, BOOSTER),
+        ];
         has.into_iter().find(|(has, _)| !has).map(|(_, name)| name)
     }
 }
 
-/// Merges with Assemblies of the Keeper and empties containers until the ship has what it needs.
-async fn outfit(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<()> {
+enum OutfitOutcome {
+    Complete,
+    Incomplete { lacking: &'static str, reason: String },
+}
+
+/// Merges with Assemblies of the Keeper and empties containers until the ship has what it needs
+/// (or until all reachable Assemblies and containers are collected when `take_all` is true).
+async fn outfit(
+    client: &mut impl GhostClient,
+    ways: &Ways,
+    take_all: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<OutfitOutcome> {
     let poll = ctx.options.poll_interval;
+    let started = Instant::now();
+    let deadline = if take_all { OUTFIT_TIMEOUT_TAKE_ALL } else { OUTFIT_TIMEOUT };
     let mut way_in = Way::new(&ways.into, ways);
     let mut tried = HashSet::new();
     let mut refused = String::new();
+    let initial = Kit::of(client).await?;
+    let outfit_line = if take_all {
+        "Outfitting from all reachable Keeper Assemblies and Cargo Containers."
+    } else if initial.is_full() {
+        "The ship already has its drive kit."
+    } else {
+        "Checking Keeper Assemblies and Cargo Containers for a drive kit."
+    };
+    note(
+        ctx,
+        "outfit",
+        json!({
+            "thruster": initial.thruster,
+            "leap": initial.leap,
+            "boosters": initial.boosters + initial.twin_boosters,
+            "take_all": take_all,
+        }),
+        outfit_line,
+    );
     loop {
         let mut kit = Kit::of(client).await?;
-        if kit.thruster && !kit.is_full() {
-            empty_containers(client, ctx).await?;
+        if (kit.thruster || take_all) && (take_all || !kit.is_full()) {
+            let before_cargo = kit.leaps_in_cargo + kit.boosters_in_cargo;
+            let looted_any = empty_containers(client, ctx).await?;
             // New cargo shows some seconds late.
-            let mut patience = Patience::new(5, poll);
-            while !kit.is_full() && patience.wait(client, &[], LOOK.min(poll)).await {
-                ctx.look(client, "waiting for new cargo").await?;
-                kit = Kit::of(client).await?;
+            if looted_any || !take_all {
+                let mut patience = Patience::new(5, poll);
+                let mut settle_polls = 0usize;
+                while ((!take_all && !kit.is_full()) || (take_all && looted_any && settle_polls < 3))
+                    && patience.wait(client, &[], LOOK.min(poll)).await
+                {
+                    ctx.look(client, "waiting for new cargo").await?;
+                    kit = Kit::of(client).await?;
+                    settle_polls += 1;
+                    if take_all && kit.leaps_in_cargo + kit.boosters_in_cargo > before_cargo {
+                        break;
+                    }
+                }
             }
         }
-        let Some(lacking) = kit.lacks() else {
-            return Ok(());
-        };
-        let assembly = match tried.len() {
-            ASSEMBLIES => None,
-            _ => {
-                ctx.options.say(&format!("The ship has no {lacking} yet, so it looks for one of the Keeper's Assemblies."));
-                next_assembly(client, &mut way_in, &tried, ctx).await?
-            }
+        let lacking = kit.lacks();
+        if !take_all && lacking.is_none() {
+            return Ok(OutfitOutcome::Complete);
+        }
+        let timed_out = started.elapsed() >= deadline;
+        let assembly = if tried.len() >= ASSEMBLIES || timed_out {
+            None
+        } else {
+            let attempt = tried.len() + 1;
+            let line = match lacking {
+                Some(missing) => format!(
+                    "The ship has no {missing} yet, so it looks for Keeper Assembly {attempt} of {ASSEMBLIES}."
+                ),
+                None => format!(
+                    "Looking for Keeper Assembly {attempt} of {ASSEMBLIES} to collect more drives."
+                ),
+            };
+            note(
+                ctx,
+                "assembly",
+                json!({
+                    "attempt": attempt,
+                    "max_attempts": ASSEMBLIES,
+                    "lacking": lacking,
+                    "elapsed_s": started.elapsed().as_secs(),
+                    "take_all": take_all,
+                }),
+                &line,
+            );
+            next_assembly(client, &mut way_in, &tried, started, deadline, ctx).await?
         };
         let Some(assembly) = assembly else {
-            let unknown = ways.unknown.iter().map(|why| format!("; {why}"));
-            bail!(
-                "no {lacking} for the way out: tried {} of the Keeper's Assemblies{refused}{}. {BY_HAND}",
-                tried.len(),
-                unknown.collect::<String>()
-            );
+            if let Some(missing) = lacking {
+                let unknown: String = ways.unknown.iter().map(|why| format!("; {why}")).collect();
+                let timeout_note = if timed_out {
+                    format!("; outfit budget ({} s) elapsed", deadline.as_secs())
+                } else {
+                    String::new()
+                };
+                let reason = format!(
+                    "no {missing} for the way out: tried {} of the Keeper's Assemblies{refused}{unknown}{timeout_note}",
+                    tried.len(),
+                );
+                return Ok(OutfitOutcome::Incomplete { lacking: missing, reason });
+            }
+            return Ok(OutfitOutcome::Complete);
         };
+        ctx.options.log_decision(
+            "creche_exit",
+            json!({
+                "stage": "assembly_found",
+                "detail": {
+                    "attempt": tried.len() + 1,
+                    "max_attempts": ASSEMBLIES,
+                    "assembly": assembly,
+                }
+            }),
+        );
         let merged = merge(client, &assembly, ctx).await?;
-        let line = match &merged {
-            Ok(()) => "The new modules are online.".into(),
-            Err(why) => format!("The ship did not merge with it: {why}."),
+        let after = if merged.is_ok() { Kit::of(client).await.ok() } else { None };
+        let line = match (&merged, &after) {
+            (Ok(()), Some(k)) if !k.leap => "The new modules are online (no Leap aboard yet).".into(),
+            (Ok(()), _) => "The new modules are online.".into(),
+            (Err(why), _) => format!("The ship did not merge with it: {why}."),
         };
-        note(ctx, "merge", json!({"assembly": assembly, "refused": merged.as_ref().err()}), &line);
+        note(
+            ctx,
+            "merge",
+            json!({
+                "assembly": assembly,
+                "refused": merged.as_ref().err(),
+                "has_thruster": after.as_ref().map(|k| k.thruster),
+                "has_leap": after.as_ref().map(|k| k.leap),
+                "boosters": after.as_ref().map(|k| k.boosters + k.twin_boosters),
+            }),
+            &line,
+        );
         if let Err(why) = merged {
             refused = format!("; {why}");
         }
@@ -326,6 +659,8 @@ async fn next_assembly(
     client: &mut impl GhostClient,
     way_in: &mut Way<'_>,
     tried: &HashSet<String>,
+    started: Instant,
+    deadline: Duration,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<String>> {
     loop {
@@ -334,6 +669,13 @@ async fn next_assembly(
         if let Some(next) = of_keeper.filter_map(ball_id).find(|id| !tried.contains(id)) {
             return Ok(Some(next));
         }
+        if started.elapsed() >= deadline {
+            return Ok(None);
+        }
+        ctx.options.log_decision(
+            "creche_exit",
+            json!({"stage": "way_in", "detail": {"next_waypoint": way_in.next.unwrap_or(0)}}),
+        );
         if !way_in.go_on(client, ctx).await? {
             return Ok(None);
         }
@@ -373,7 +715,9 @@ async fn merge(
 }
 
 /// Takes what is in the containers in sight, except in those it went to before.
-async fn empty_containers(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+/// Returns `true` if at least one container was looted.
+async fn empty_containers(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<bool> {
+    let mut looted_any = false;
     for container in nearby(client, "Cargo Container", SIGHT_M).await? {
         let Some(id) = ball_id(&container).filter(|id| ctx.emptied_containers.insert(id.clone())) else {
             continue;
@@ -384,6 +728,7 @@ async fn empty_containers(client: &mut impl GhostClient, ctx: &mut ExecContext<'
         let looted = ctx.order(client, "loot", json!({"ball_id": id}), "emptying a container").await?;
         let line = match &looted {
             Ok(looted) => {
+                looted_any = true;
                 let found = looted["contents"].as_array().into_iter().flatten();
                 let found: Vec<_> = found.map(|item| item["type_name"].as_str().unwrap_or("something")).collect();
                 format!("Looted a Cargo Container: {}.", if found.is_empty() { "empty".into() } else { found.join(", ") })
@@ -392,83 +737,158 @@ async fn empty_containers(client: &mut impl GhostClient, ctx: &mut ExecContext<'
         };
         note(ctx, "loot", looted.unwrap_or_else(|err| json!(err.to_string())), &line);
     }
-    Ok(())
+    Ok(looted_any)
 }
 
-async fn fit_leap(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
-    let fitted = |all: &[Value]| all.iter().any(|module| module["type_name"] == LEAP);
-    if fitted(&modules(client).await?) {
-        return Ok(());
+async fn fit_leaps(
+    client: &mut impl GhostClient,
+    take_all: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
+    let count_leaps = |all: &[Value]| all.iter().filter(|module| module["type_name"] == LEAP).count();
+    let mut fitted_count = count_leaps(&modules(client).await?);
+    while take_all || fitted_count == 0 {
+        let Some(item) = find_cargo_item(client, LEAP).await? else {
+            if fitted_count == 0 {
+                bail!("the Leap is gone from the hold");
+            }
+            break;
+        };
+        let before = modules(client).await?;
+        if fit_inside(client, &item).await?.is_none() {
+            if fitted_count == 0 {
+                bail!("there is no place for a Leap inside the ship");
+            }
+            break;
+        }
+        let target = fitted_count + 1;
+        let after = modules_when(client, 15, |all| count_leaps(all) >= target, ctx)
+            .await?
+            .context("the Leap does not show as fitted")?;
+        if take_all
+            && let Some(new_leap) = after
+                .iter()
+                .find(|m| m["type_name"] == LEAP && before.iter().all(|b| b["module_id"] != m["module_id"]))
+            && new_leap["online"] != true
+        {
+            let _ = client
+                .call("set_module_online", json!({"module_id": &new_leap["module_id"], "online": true}))
+                .await;
+        }
+        fitted_count = count_leaps(&after);
     }
-    let item = find_cargo_item(client, LEAP).await?.context("the Leap is gone from the hold")?;
-    fit_inside(client, &item).await?.context("there is no place for a Leap inside the ship")?;
-    modules_when(client, 15, fitted, ctx).await?.context("the Leap does not show as fitted")?;
-    Ok(())
+    Ok(fitted_count)
 }
 
-/// Fits boosters until there are enough, and returns how many work. The game keeps those off that do not
-/// push the way the Thrusters do, and which side of the ship that is depends on its first section.
-async fn fit_boosters(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<usize> {
+fn is_booster_type(type_name: &Value) -> bool {
+    *type_name == BOOSTER || *type_name == TWIN_BOOSTER
+}
+
+enum BoosterFit {
+    Online,
+    MisalignedOrNoSpot,
+    NoPortOrPower,
+}
+
+/// Fits boosters until there are enough (or until no more exterior spots / Leap link ports remain
+/// when `take_all` is true), and returns how many work.
+async fn fit_boosters(
+    client: &mut impl GhostClient,
+    require_leap: bool,
+    take_all: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
     for module in modules(client).await? {
-        if module["type_name"] == BOOSTER && is_misaligned(&module) {
+        if is_booster_type(&module["type_name"]) && is_misaligned(&module) {
             take_off(client, &module["module_id"], ctx).await?;
         }
     }
     let fitted = modules(client).await?;
-    let mut working = fitted.iter().filter(|m| m["type_name"] == BOOSTER && m["online"] == true).count();
+    let mut working = fitted
+        .iter()
+        .filter(|m| is_booster_type(&m["type_name"]) && m["online"] == true)
+        .count();
     let thruster = fitted.iter().find(|module| module["type_name"] == "Thruster");
     let mut sides: VecDeque<&str> = ["up", "down", "x-", "x+", "y-", "y+"].into();
     if let Some(side) = thruster.and_then(|module| module["placement"]["facing"].as_str()) {
         sides.retain(|other| *other != side);
         sides.push_front(side);
     }
-    while working < BOOSTERS
-        && let Some(side) = sides.front()
-        && let Some(item) = find_cargo_item(client, BOOSTER).await?
-    {
-        if fit_booster(client, &item, side, ctx).await? {
-            working += 1;
-        } else {
-            sides.pop_front();
+    let target = if take_all { usize::MAX } else { BOOSTERS };
+    while working < target && let Some(side) = sides.front() {
+        let item = match find_cargo_item(client, TWIN_BOOSTER).await? {
+            Some(twin) => Some(twin),
+            None => find_cargo_item(client, BOOSTER).await?,
+        };
+        let Some(item) = item else {
+            break;
+        };
+        match fit_booster(client, &item, side, take_all, ctx).await? {
+            BoosterFit::Online => working += 1,
+            BoosterFit::MisalignedOrNoSpot => {
+                sides.pop_front();
+            }
+            BoosterFit::NoPortOrPower => break,
         }
     }
-    if working == 0 {
+    if working == 0 && require_leap {
         bail!("no Leap Booster works on any side of the ship");
     }
     Ok(working)
 }
 
-/// Fits a booster on a side of the ship. False when it does not work there, and is in the hold again.
+/// Fits a booster on a side of the ship. Returns [`BoosterFit::Online`] when online,
+/// [`BoosterFit::MisalignedOrNoSpot`] when it did not fit or was misaligned (and returned to cargo),
+/// or [`BoosterFit::NoPortOrPower`] when no free Leap link port or power remained (returned to cargo).
 async fn fit_booster(
     client: &mut impl GhostClient,
     item: &Value,
     side: &str,
+    take_all: bool,
     ctx: &mut ExecContext<'_>,
-) -> Result<bool> {
+) -> Result<BoosterFit> {
     let before = modules(client).await?;
     if fit_outside(client, item, Some(side), None).await?.is_none() {
-        return Ok(false);
+        return Ok(BoosterFit::MisalignedOrNoSpot);
     }
     // One from a stack gets an id of its own.
     let is_new = |id: &Value| before.iter().all(|module| module["module_id"] != *id);
     let new = |all: &[Value]| all.iter().map(|module| module["module_id"].clone()).find(is_new);
     let fitted = modules_when(client, 15, |all| new(all).is_some(), ctx).await?;
-    let id = fitted.and_then(|all| new(&all)).context("the Leap Booster does not show as fitted")?;
+    let fitted_mods = fitted.context("the Leap Booster does not show as fitted")?;
+    let id = new(&fitted_mods).context("the Leap Booster does not show as fitted")?;
 
     let is_it = |module: &&Value| module["module_id"] == id;
     let decided = |all: &[Value]| {
         all.iter().find(is_it).is_some_and(|module| module["online"] == true || is_misaligned(module))
     };
+    if take_all
+        && fitted_mods.iter().find(is_it).is_some_and(|m| m["online"] != true && !is_misaligned(m))
+        && let Some(uid) = id.as_u64().or_else(|| id.as_str().and_then(|s| s.parse().ok()))
+        && auto_link_exterior(client, uid, &fitted_mods).await.is_some()
+    {
+        let _ = client.call("set_module_online", json!({"module_id": id, "online": true})).await;
+    }
     // It comes online by itself, and this helps one that does not.
     let _ = client.call("set_module_online", json!({"module_id": id, "online": true})).await;
     let works = modules_when(client, 8, decided, ctx).await?;
-    if works.is_some_and(|all| all.iter().find(is_it).is_some_and(|module| module["online"] == true)) {
-        return Ok(true);
+    if works.as_ref().is_some_and(|all| all.iter().find(is_it).is_some_and(|module| module["online"] == true)) {
+        return Ok(BoosterFit::Online);
+    }
+    let misaligned = works
+        .as_ref()
+        .and_then(|all| all.iter().find(is_it))
+        .is_some_and(is_misaligned);
+    if take_all && !misaligned {
+        let line = "No free Leap port or power remains for another booster, so it stays in cargo.";
+        note(ctx, "booster_cargo", json!({"side": side}), line);
+        take_off(client, &id, ctx).await?;
+        return Ok(BoosterFit::NoPortOrPower);
     }
     let line = format!("A Leap Booster does not work on side {side} of the ship, so it comes off again.");
     note(ctx, "booster_off", json!({"side": side}), &line);
     take_off(client, &id, ctx).await?;
-    Ok(false)
+    Ok(BoosterFit::MisalignedOrNoSpot)
 }
 
 fn is_misaligned(module: &Value) -> bool {
@@ -510,7 +930,7 @@ async fn modules_when(
 async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<Value> {
     let vitals = client.call("get_vitals", json!({})).await?;
     let (fuel, room) = (tank_fuel_kg(&vitals), vitals["fuel_capacity"].as_f64());
-    if fuel.zip(room).is_some_and(|(fuel, room)| fuel > room / 2.0) {
+    if fuel.zip(room).is_some_and(|(fuel, room)| room <= 0.0 || fuel > room / 2.0) {
         return Ok(json!({"fuel": fuel, "fuel_capacity": room}));
     }
     let mut docks = marked(client, "Fueling Dock").await?;
@@ -549,21 +969,50 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
     Ok(json!({"fuel": fuel, "fuel_capacity": room, "refused": refused}))
 }
 
-/// Flies out by the points of the plan, or by the beacons that the tutorial marks one after another.
-async fn leave(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<()> {
-    ctx.options.say("Flying out.");
-    let mut way = Way::new(&ways.out, ways);
-    while way.go_on(client, ctx).await? {}
-    let Some(why) = &ways.unknown else {
+/// Flies out by the hook's single-shot plan to the final exit point when a detour hook is set,
+/// otherwise by the points of the plan, or by tutorial beacons / geometry-derived exit point.
+async fn leave(
+    client: &mut impl GhostClient,
+    ways: &Ways,
+    gap_m: f64,
+    has_leap: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    note(
+        ctx,
+        "leave",
+        json!({
+            "waypoints": ways.out.len(),
+            "derived_exit": ways.derived_out,
+            "sublight_exit": !has_leap,
+        }),
+        "Flying out.",
+    );
+    let mut derived_no_way: Option<String> = None;
+    if ctx.options.detour_hook.is_some()
+        && let Some(&final_exit) = ways.out.last()
+    {
+        match fly_planned(client, final_exit, gap_m, ctx).await? {
+            Flight::Flown(_) => return Ok(()),
+            Flight::NoWay(why) if ways.derived_out == Some(final_exit) => {
+                derived_no_way = Some(why);
+            }
+            Flight::NoWay(_) | Flight::Unplanned => {}
+        }
+    }
+    if ways.unknown.is_none() {
+        let mut way = Way::with_gap(&ways.out, ways, gap_m);
+        while way.go_on(client, ctx).await? {}
         return Ok(());
-    };
+    }
+    let why = ways.unknown.as_deref().unwrap_or_default();
     let poll = ctx.options.poll_interval;
     let mut patience = Patience::new(0, poll);
     let mut reached = Vec::new();
     loop {
         let beacons = marked(client, "Invisible Locator Beacon").await?;
         if let Some(next) = beacons.iter().find(|id| !reached.contains(*id)) {
-            fly_near(client, next, POINT_GAP_M, ctx).await?;
+            fly_near(client, next, gap_m, ctx).await?;
             ensure_arrived(client).await?;
             reached.push(next.clone());
             // Its marker goes out some seconds after the ship has come to it, and then the next one shows.
@@ -574,10 +1023,17 @@ async fn leave(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext
             ctx.look(client, "looking for the next marker").await?;
         }
     }
-    if reached.is_empty() {
-        bail!("no way out is known: {why}, and no beacon is marked. Fly out by hand");
+    if !reached.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    if let Some(no_way) = derived_no_way {
+        bail!("{no_way}");
+    }
+    if let Some(exit_pt) = ways.derived_out {
+        fly_by(client, exit_pt, gap_m, ctx).await?;
+        return Ok(());
+    }
+    bail!("no way out is known: {why}, and no beacon is marked. Fly out by hand");
 }
 
 fn ball_id(object: &Value) -> Option<String> {
@@ -714,7 +1170,7 @@ mod tests {
     }
 
     async fn exit(game: &mut CrecheGame, options: &RunOptions) -> Result<Value> {
-        execute_creche_exit(game, &mut ExecContext::new(0.0, options)).await
+        execute_creche_exit(game, true, false, false, &mut ExecContext::new(0.0, options)).await
     }
 
     /// Whether the ship has come to the end, where a beacon of 16 m can stand.
@@ -812,8 +1268,25 @@ mod tests {
             let outfit = game.outfit.unwrap();
             assert_eq!((outfit.merged.len(), outfit.looted), (merged, vec!["box"]));
         }
+        // Default creche_exit leaves under sublight when no Assembly brings a Leap.
         let mut game = wakes_up(vec![assembly("first", "Keeper", BAY, vec![])]);
-        let err = exit(&mut game, &options()).await.unwrap_err().to_string();
+        let sublight = exit(&mut game, &options()).await.unwrap();
+        assert!(is_out(&game), "expected sublight exit, ended {:?}", game.ship.position);
+        assert_eq!(sublight["sublight_exit"], json!(true));
+        assert_eq!(sublight["has_leap"], json!(false));
+        assert!(
+            sublight["outfit_note"]
+                .as_str()
+                .is_some_and(|s| s.contains("no Leap for the way out: tried 1 of the Keeper's Assemblies")),
+            "{sublight}"
+        );
+        // With require_leap: true, it still refuses and instructs by hand.
+        let mut strict_game = wakes_up(vec![assembly("first", "Keeper", BAY, vec![])]);
+        let opts = options();
+        let err = execute_creche_exit(&mut strict_game, true, true, false, &mut ExecContext::new(0.0, &opts))
+            .await
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, format!("no Leap for the way out: tried 1 of the Keeper's Assemblies. {BY_HAND}"));
     }
 
@@ -839,13 +1312,19 @@ mod tests {
         let unknown = |why| format!("no way out is known: {why}, and no beacon is marked. Fly out by hand");
         let no_way = "no way through Old Hull is known";
         let other = "the hull of Old Hull is not the one that the known way is for";
-        for (options, marked, fails) in [
-            (RunOptions::default(), &WAY_OUT[..], None),
-            (RunOptions::default(), &WAY_OUT[2..], Some(blocked.into())),
-            (RunOptions::default(), &[], Some(unknown(no_way))),
-            (other_hull, &[], Some(unknown(other))),
+        for (options, marked, clear_hull, fails) in [
+            (RunOptions::default(), &WAY_OUT[..], false, None),
+            (RunOptions::default(), &WAY_OUT[2..], false, Some(blocked.into())),
+            // When no beacons are marked and hull boxes exist, derives an exit point outside the hull.
+            (RunOptions::default(), &[], false, None),
+            // When no beacons AND no hull boxes exist, falls back to the manual-exit refusal.
+            (RunOptions::default(), &[], true, Some(unknown(no_way))),
+            (other_hull, &[], true, Some(unknown(other))),
         ] {
             let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
+            if clear_hull {
+                game.outfit.as_mut().unwrap().hull.clear();
+            }
             let mut beacons = vec![there(WAY_IN[1])];
             beacons.extend(marked.iter().copied().map(there));
             let ids = ["beacon-1", "beacon-2", "beacon-3", "beacon-4"][..beacons.len()].iter().rev();
@@ -853,7 +1332,13 @@ mod tests {
             game.outfit.as_mut().unwrap().beacons = beacons;
             let out = exit(&mut game, &options).await;
             assert_eq!(working(&game), (2, 1, 2));
-            assert_eq!(is_out(&game), fails.is_none(), "{out:?}");
+            if !marked.is_empty() {
+                assert_eq!(is_out(&game), fails.is_none(), "{out:?}");
+            } else if fails.is_none() {
+                // Derived exit point lies at least EXIT_CLEARANCE_M (2,000 m) outside the hull boxes.
+                let dist_from_start = norm(sub(game.ship.position, there([0.0; 3])));
+                assert!(dist_from_start >= 1_800.0, "expected outside hull, ended {:?}", game.ship.position);
+            }
             assert_eq!(out.map_err(|err| err.to_string()).err(), fails);
         }
     }
@@ -906,13 +1391,15 @@ mod tests {
         assert_eq!(
             heard(),
             [
+                "Starting creche exit.",
                 "The way through this creche is known.",
-                "The ship has no Thruster yet, so it looks for one of the Keeper's Assemblies.",
+                "Checking Keeper Assemblies and Cargo Containers for a drive kit.",
+                "The ship has no Thruster yet, so it looks for Keeper Assembly 1 of 3.",
                 "Flying to one of them.",
                 "Docking with it.",
                 "Docked with it.",
                 "Merged: the ship has 3 Sections and 5 modules now. They need a minute or so to come online.",
-                "The new modules are online.",
+                "The new modules are online (no Leap aboard yet).",
                 "Looted a Cargo Container: Leap, Leap Booster.",
                 "The Leap and 2 of its boosters are fitted.",
                 "Flying to a Fueling Dock.",
@@ -932,7 +1419,24 @@ mod tests {
             of_step.map(|record| record["payload"].clone()).collect::<Vec<_>>()
         };
         let stages: Vec<_> = logged().iter().map(|record| record["stage"].clone()).collect();
-        assert_eq!(stages, ["start", "merge", "loot", "fitted", "fuel", "out"]);
+        assert_eq!(
+            stages,
+            [
+                "enter",
+                "start",
+                "outfit",
+                "assembly",
+                "way_in",
+                "way_in",
+                "assembly_found",
+                "merge",
+                "loot",
+                "fitted",
+                "fuel",
+                "leave",
+                "out",
+            ]
+        );
 
         let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
         game.outfit.as_mut().unwrap().fuel_docks.clear();
@@ -947,9 +1451,10 @@ mod tests {
         let fuel = logged().into_iter().rfind(|record| record["stage"] == "fuel").unwrap();
         assert_eq!(fuel["detail"], json!({"fuel": 491.0, "fuel_capacity": 1_498.0, "refused": "no Fueling Dock in sight"}));
 
+        let strict_steps = parse_mission_str(r#"[{"do": "creche_exit", "require_leap": true}]"#).unwrap();
         let mut game = wakes_up(finds(vec![]));
         game.outfit.as_mut().unwrap().refusal = Some("These ports do not fit");
-        let refused = Box::pin(run_mission(&mut game, &steps, &options)).await.unwrap_err();
+        let refused = Box::pin(run_mission(&mut game, &strict_steps, &options)).await.unwrap_err();
         let why = "no Thruster for the way out: tried 1 of the Keeper's Assemblies; These ports do not fit";
         assert!(refused.to_string().ends_with(&format!("{why}. {BY_HAND}")), "{refused}");
         let heard = heard();
@@ -1004,7 +1509,7 @@ mod tests {
         let ways = find_ways(&mut client, &mut ctx).await.unwrap();
         assert!(ways.unknown.is_none(), "outside wreckage should not set unknown: {:?}", ways.unknown);
         assert!(ways.out.is_empty());
-        leave(&mut client, &ways, &mut ctx).await.unwrap();
+        leave(&mut client, &ways, POINT_GAP_M, false, &mut ctx).await.unwrap();
     }
 
     #[tokio::test]
@@ -1109,5 +1614,151 @@ mod tests {
             game.ship.position,
             first_way_in
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn take_all_merges_every_reachable_assembly_loots_all_containers_and_fits_extra_drives() {
+        let container = |id, at, cargo| Find { id, owner: "Unknown", place: there(at), cargo, outside: vec![] };
+        let mut game = wakes_up(vec![
+            assembly("keeper-1", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-2", "Keeper", [4_200.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 2)]),
+            assembly("keeper-3", "Keeper", [4_800.0, 0.0, 800.0], vec![(LEAP, 1), (BOOSTER, 1)]),
+            container("box-1", [3_200.0, 200.0, 800.0], vec![(LEAP, 1), (BOOSTER, 2)]),
+        ]);
+        let opts = options();
+        let steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true}]"#).unwrap();
+        let out = Box::pin(run_mission(&mut game, &steps, &opts)).await.unwrap();
+        assert!(is_out(&game), "ended {:?}", game.ship.position);
+        let (thrusters, leaps, boosters) = working(&game);
+        assert_eq!(thrusters, 6, "all 3 Keeper Assemblies must be merged");
+        assert!(leaps >= 2, "expected multiple fitted Leaps, got {leaps}");
+        assert!(boosters >= 4, "expected >2 fitted boosters, got {boosters}");
+        let outfit = game.outfit.unwrap();
+        assert_eq!(outfit.merged, vec!["keeper-1", "keeper-2", "keeper-3"]);
+        assert_eq!(outfit.looted, vec!["box-1"]);
+        assert_eq!(out.steps[0].detail["leaps"].as_u64(), Some(leaps as u64));
+        assert_eq!(out.steps[0].detail["boosters"].as_u64(), Some(boosters as u64));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_outside_exits_creche_under_sublight_without_outfitting() {
+        let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)])]);
+        let opts = options();
+        let steps = parse_mission_str(r#"[{"do": "route", "outside": true}]"#).unwrap();
+        let out = Box::pin(run_mission(&mut game, &steps, &opts)).await.unwrap();
+        assert!(is_out(&game), "expected sublight route outside, ended {:?}", game.ship.position);
+        assert_eq!(out.steps[0].detail["sublight_exit"], json!(true));
+        assert!(game.outfit.unwrap().merged.is_empty(), "route outside must not merge or outfit");
+    }
+
+    #[tokio::test]
+    async fn find_ways_skips_non_enclosing_collision_objects() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self", "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_markers", json!({"markers": []}));
+        client.set_default(
+            "list_collision_objects",
+            json!({
+                "objects": [
+                    {"ball_id": "10", "type_name": "Creche 02", "boxes": 10, "pieces": 500, "gap": 0.0},
+                    {"ball_id": "20", "type_name": "Assembly", "boxes": 12, "pieces": 40, "gap": 600.0},
+                    {"ball_id": "21", "type_name": "Assembly", "boxes": 12, "pieces": 40, "gap": 900.0},
+                    {"ball_id": "22", "type_name": "Fueling Dock", "boxes": 8, "pieces": 120, "gap": 1200.0}
+                ]
+            }),
+        );
+        client.set_default(
+            "get_collision_shapes",
+            json!({
+                "objects": [{
+                    "ball_id": "10",
+                    "type_name": "Creche 02",
+                    "boxes": [[[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [0.0, 500.0, 0.0], [0.0, 0.0, 1000.0]]]
+                }]
+            }),
+        );
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let ways = find_ways(&mut client, &mut ctx).await.unwrap();
+        let shape_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_collision_shapes")
+            .collect();
+        assert_eq!(shape_calls.len(), 1, "must query only the enclosing hull, not nearby gap>0 objects");
+        assert_eq!(shape_calls[0].arguments["ball_id"], json!("10"));
+        assert_eq!(ways.derived_out, Some([0.0, -2_500.0, 0.0]));
+        assert_eq!(ways.out, vec![[0.0, -2_500.0, 0.0]]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn leave_with_detour_hook_queries_hook_once_for_entire_way_out() {
+        let mut game = wakes_up(vec![]);
+        game.ship.wall = |_, _| false;
+        let final_out = there(WAY_OUT[2]);
+        let mid = there(WAY_OUT[1]);
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked");
+        let reply = serde_json::to_string(&crate::DetourReply::RockPath {
+            waypoints: vec![mid, final_out],
+        })
+        .unwrap();
+        let script = format!(
+            "cd {} && cat >> asked && echo >> asked && printf '%s\\n' '{}'",
+            dir.path().display(),
+            reply,
+        );
+        let hook = crate::WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), script],
+            timeout: Duration::from_secs(5),
+        };
+        let opts = RunOptions { detour_hook: Some(hook), ..options() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let ways = find_ways(&mut game, &mut ctx).await.unwrap();
+        assert_eq!(ways.out.len(), 3);
+        leave(&mut game, &ways, POINT_GAP_M, false, &mut ctx).await.unwrap();
+        let queries: Vec<crate::DetourQuery> = std::fs::read_to_string(&asked)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(queries.len(), 1, "expected 1 hook query for the full exit, got {}", queries.len());
+        assert!(
+            norm(sub(queries[0].to, final_out)) < 1e-6,
+            "hook must plan directly to the final exit point: got {:?}, want {:?}",
+            queries[0].to,
+            final_out
+        );
+        assert!(is_out(&game), "ended {:?}", game.ship.position);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_creche_exit_fits_twin_leap_booster_without_take_all() {
+        let mut game = wakes_up(vec![assembly(
+            "keeper",
+            "Keeper",
+            BAY,
+            vec![(LEAP, 1), (TWIN_BOOSTER, 2)],
+        )]);
+        let out = exit(&mut game, &options()).await.unwrap();
+        assert!(is_out(&game), "ended {:?}", game.ship.position);
+        assert_eq!(out["boosters"], json!(2));
+        let twin_online = game
+            .outfit
+            .as_ref()
+            .unwrap()
+            .working(game.ship.time_s)
+            .iter()
+            .filter(|(kind, _)| *kind == TWIN_BOOSTER)
+            .count();
+        assert_eq!(twin_online, 2, "default creche_exit must fit Twin Leap Boosters");
     }
 }

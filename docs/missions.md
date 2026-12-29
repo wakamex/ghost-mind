@@ -140,19 +140,19 @@ One mission at a time has the ship: the one with the smallest number, until the 
 
 ## Out of the Creche
 
-A new ship wakes up inside a Creche, with one Section and no Leap. `missions/creche-exit.gmind` gets it out with one `creche_exit` step:
+A new ship wakes up inside a Creche, with one Section and no Leap. To fly straight outside the enclosing structure under sublight without outfitting, run `route outside` (JSON `{"do": "route", "outside": true}`), which powers the ship on, undocks if needed, finds the known exit or derives a point outside the enclosing collision hull, and routes out through the detour hook when configured.
+
+To outfit on the way out, `missions/creche-exit.gmind` runs `creche_exit`:
 
 ```bash
 gmind run missions/creche-exit.gmind
 ```
 
-The step turns on the ship's power and merges the ship with one of the Keeper's Assemblies after another, three at most, until it has a Thruster, a Leap and a Leap Booster. Once the ship has a Thruster, it also empties the Cargo Containers in sight. Then it fits the Leap, tries the boosters on one side of the ship after another until they work, refuels at a Fueling Dock when the tank is less than half full, and flies out into open space.
+The step turns on the ship's power, logs each stage as it goes (`enter`, `start`, `outfit`, `assembly`, `merge`, `loot`, `fitted`, `fuel`, `leave`, `out`), and merges the ship with the Keeper's Assemblies (three at most) and empties nearby Cargo Containers until it has a Thruster, a Leap and Leap Boosters. By default, if no mergeable Keeper Assembly yields a Leap within the bounded search, the step fits whatever it collected and flies out under sublight so the ship does not stay trapped inside; pass `require_leap` (`{"do": "creche_exit", "require_leap": true}`) to fail instead when a part is missing, `no_outfit` (`"outfit": false`) to skip outfitting, or `take_all` (`"take_all": true`) to merge all reachable Keeper Assemblies (up to three), empty every reachable Cargo Container, fit as many Leaps and boosters as interior cells and Leap link ports allow, and carry the rest out in cargo.
 
-The terminal says each stage as it happens: where the ship flies, that it has docked, how many Sections and modules it has after a merge, or why the game refused. When a part is missing in the end, the step says which one. Get that part by hand and run the mission again, which goes on with what the ship has by then.
+The way through Creche 01 comes with ghost-mind, and an entry in your overlay (`[creches."TYPE"]`) goes before it. When a detour hook is configured, `creche_exit` and `route outside` ask the hook once for the full path to the final exit point and cache static collision surroundings across legs. In any other creche with no overlay plan, the step derives an exit point outside the enclosing structure's collision bounding box (and falls back to tutorial Locator Beacons if no detour hook is set and beacons are marked).
 
-The way through Creche 01 comes with ghost-mind. The ship flies it straight from point to point, and checks first that three parts of the Creche's hull lie where they should. In any other creche the step goes by what the tutorial marks, unless your overlay has [the way through it](daemon.md#local-configuration-and-hooks), which also goes before the one that comes with ghost-mind.
-
-So far `creche_exit` has flown only in a simulated game, not in the live one, so watch the ship while it runs. The mission ends in open space, where nobody looks after the ship any more: check the temperature with `gmind status`, and fly into shade if the sun heats it.
+The mission ends in open space, where nobody looks after the ship any more: check the temperature with `gmind status`, and fly into shade if the sun heats it.
 
 ## Harvest
 
