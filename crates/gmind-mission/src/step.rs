@@ -414,9 +414,22 @@ pub enum Step {
         rotation: Option<i64>,
     },
     DetachSection {
-        section_id: u64,
-        connector_id: u64,
-        /// Expected number of sections leaving in the `confirm: false` dry run.
+        /// Section ID to detach (from `list_sections`); optional when `module_id` is given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section_id: Option<u64>,
+        /// Any fitted module ID on the section to detach (resolved via `list_modules`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module_id: Option<u64>,
+        /// Connector ID on `section_id` to cut (auto-resolved from `list_sections` when the
+        /// section has a single joint).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connector_id: Option<u64>,
+        /// When `false` (default), runs only the `confirm: false` dry run and logs what would
+        /// leave. When `true`, verifies dry-run guards and detaches, logging the new ship.
+        #[serde(default)]
+        confirm: bool,
+        /// Expected number of sections leaving in the `confirm: false` dry run (required when
+        /// `confirm: true` unless `expected_section_ids` is set).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_sections_leaving: Option<usize>,
         /// Expected exact section IDs leaving in the `confirm: false` dry run.
@@ -1812,8 +1825,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "detach_section",
         executable: true,
-        fields: "section_id, connector_id, expected_sections_leaving?, expected_section_ids?, allow_groups_lost?, allow_links_cut?",
-        summary: "Run a mandatory confirm:false detach dry run, verify leaving sections/groups/links, then detach with confirm:true",
+        fields: "section_id?, module_id?, connector_id?, confirm?, expected_sections_leaving?, expected_section_ids?, allow_groups_lost?, allow_links_cut?",
+        summary: "Dry-run a section detach (confirm:false, default) and log what would leave, or verify dry-run guards and detach with confirm:true logging the new ship",
     },
     StepDoc {
         kind: "link_modules",

@@ -2266,7 +2266,9 @@ pub(crate) async fn execute_arbiter_command(
             Ok(collected)
         }
         ShipCommand::Jettison { item_ids, .. } => {
-            client.call("jettison", json!({"item_ids": item_ids})).await
+            let reply = client.call("jettison", json!({"item_ids": item_ids})).await?;
+            crate::exec::can::record_jettison(options);
+            Ok(reply)
         }
         ShipCommand::RepairHull => {
             repair_hull(client, &world.snap, options).await.map(|()| Value::Null)

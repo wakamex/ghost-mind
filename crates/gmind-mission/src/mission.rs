@@ -3249,14 +3249,25 @@ pub(crate) fn describe_step(step: &Step) -> String {
         ),
         Step::DetachSection {
             section_id,
+            module_id,
             connector_id,
+            confirm,
             expected_sections_leaving,
             expected_section_ids,
             ..
-        } => format!(
-            "Dry-run and detach joint ({section_id}, {connector_id}) expecting {:?} section(s) {:?}",
-            expected_sections_leaving, expected_section_ids
-        ),
+        } => {
+            if *confirm {
+                format!(
+                    "Dry-run and detach section {:?} / module {:?} (connector {:?}) expecting {:?} section(s) {:?}",
+                    section_id, module_id, connector_id, expected_sections_leaving, expected_section_ids
+                )
+            } else {
+                format!(
+                    "Dry-run detach section {:?} / module {:?} (connector {:?}) and log what would leave",
+                    section_id, module_id, connector_id
+                )
+            }
+        }
         Step::LinkModules {
             source,
             target,

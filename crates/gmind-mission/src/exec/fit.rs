@@ -966,27 +966,246 @@ fn extract_section_ids(items: &[Value]) -> Vec<u64> {
         .collect()
 }
 
-/// Executes `Step::DetachSection`: ALWAYS runs `confirm: false` dry run first, checks leaving sections/groups/links, then commits `confirm: true`.
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`execute_detach_section`].
+pub(crate) struct DetachSectionParams<'a> {
+    pub section_id: Option<u64>,
+    pub module_id: Option<u64>,
+    pub connector_id: Option<u64>,
+    pub confirm: bool,
+    pub expected_sections_leaving: Option<usize>,
+    pub expected_section_ids: &'a [u64],
+    pub allow_groups_lost: bool,
+    pub allow_links_cut: bool,
+}
+
+fn parse_u64_id(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+fn collect_nearby_assembly_ids(nearby: &Value, ships: &Value) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for obj in nearby["objects"].as_array().into_iter().flatten() {
+        if let Some(bid) = ghost_world::shapes::parse_id_string(&obj["ball_id"]) {
+            ids.insert(bid);
+        }
+    }
+    for ship in ships["ships"].as_array().into_iter().flatten() {
+        if let Some(bid) = ghost_world::shapes::parse_id_string(&ship["ball_id"]) {
+            ids.insert(bid);
+        }
+    }
+    ids
+}
+
+fn find_new_detached_ship(
+    result: &Value,
+    nearby: &Value,
+    ships: &Value,
+    before_ids: &HashSet<String>,
+    self_ball_id: Option<&str>,
+) -> Option<Value> {
+    let mut item_id = parse_u64_id(&result["new_ship_id"])
+        .or_else(|| parse_u64_id(&result["creation_id"]))
+        .or_else(|| parse_u64_id(&result["assembly_id"]))
+        .or_else(|| parse_u64_id(&result["ship_item_id"]))
+        .or_else(|| parse_u64_id(&result["item_id"]));
+    let mut ball_id = ghost_world::shapes::parse_id_string(&result["ball_id"])
+        .or_else(|| ghost_world::shapes::parse_id_string(&result["new_ball_id"]));
+    let mut name = result["name"]
+        .as_str()
+        .or_else(|| result["ship_name"].as_str())
+        .or_else(|| result["assembly_name"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut distance_m: Option<f64> = None;
+
+    // Prefer a newly appeared ship/Assembly in list_ships (carries name and item_id/ball_id).
+    let mut best_ship: Option<&Value> = None;
+    for ship in ships["ships"].as_array().into_iter().flatten() {
+        let Some(bid) = ghost_world::shapes::parse_id_string(&ship["ball_id"]) else {
+            continue;
+        };
+        if self_ball_id.is_some_and(|s| s == bid) {
+            continue;
+        }
+        let matches_result = ball_id.as_deref() == Some(bid.as_str())
+            || item_id.is_some_and(|want| {
+                parse_u64_id(&ship["ship_item_id"]) == Some(want)
+                    || parse_u64_id(&ship["item_id"]) == Some(want)
+            });
+        if matches_result || !before_ids.contains(&bid) {
+            let d = ship["distance"].as_f64().unwrap_or(f64::INFINITY);
+            let best_d = best_ship
+                .and_then(|s| s["distance"].as_f64())
+                .unwrap_or(f64::INFINITY);
+            if best_ship.is_none() || matches_result || d < best_d {
+                best_ship = Some(ship);
+            }
+        }
+    }
+    if let Some(ship) = best_ship {
+        ball_id = ghost_world::shapes::parse_id_string(&ship["ball_id"]).or(ball_id);
+        item_id = parse_u64_id(&ship["ship_item_id"])
+            .or_else(|| parse_u64_id(&ship["item_id"]))
+            .or(item_id);
+        name = ship["name"]
+            .as_str()
+            .or_else(|| ship["ship_name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(name);
+        distance_m = ship["distance"].as_f64().filter(|d| d.is_finite());
+    }
+
+    // Fall back to / enrich from list_nearby (covers unpiloted Assemblies not listed in list_ships).
+    let mut best_obj: Option<&Value> = None;
+    for obj in nearby["objects"].as_array().into_iter().flatten() {
+        let Some(bid) = ghost_world::shapes::parse_id_string(&obj["ball_id"]) else {
+            continue;
+        };
+        if self_ball_id.is_some_and(|s| s == bid) {
+            continue;
+        }
+        let is_assembly = obj["group_name"]
+            .as_str()
+            .is_some_and(|g| g.eq_ignore_ascii_case("Assembly"))
+            || obj["category_name"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case("Assembly"))
+            || obj["type_name"]
+                .as_str()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("assembly"));
+        let matches_result = ball_id.as_deref() == Some(bid.as_str())
+            || item_id.is_some_and(|want| parse_u64_id(&obj["item_id"]) == Some(want));
+        if matches_result || (is_assembly && !before_ids.contains(&bid)) {
+            let d = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
+            let best_d = best_obj
+                .and_then(|o| o["distance"].as_f64())
+                .unwrap_or(f64::INFINITY);
+            if best_obj.is_none() || matches_result || d < best_d {
+                best_obj = Some(obj);
+            }
+        }
+    }
+    if let Some(obj) = best_obj {
+        ball_id = ball_id.or_else(|| ghost_world::shapes::parse_id_string(&obj["ball_id"]));
+        item_id = item_id.or_else(|| parse_u64_id(&obj["item_id"]));
+        name = name.or_else(|| {
+            obj["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        distance_m = distance_m.or_else(|| obj["distance"].as_f64().filter(|d| d.is_finite()));
+    }
+
+    if ball_id.is_none() && item_id.is_none() && name.is_none() {
+        return None;
+    }
+    Some(json!({
+        "ball_id": ball_id,
+        "item_id": item_id,
+        "name": name,
+        "distance_m": distance_m.map(f64::round),
+    }))
+}
+
+/// Executes `Step::DetachSection`: resolves `section_id` (from `section_id` or `module_id`) and
+/// `connector_id` (explicit or single joint from `list_sections`), ALWAYS runs `confirm: false`
+/// dry run first, logs the shared `detach_section` decision, and only commits `confirm: true`
+/// when `params.confirm` is true and every dry-run guard passes (logging the new ship's `item_id`,
+/// `ball_id`, and `name`).
 pub(crate) async fn execute_detach_section(
     client: &mut impl GhostClient,
-    section_id: u64,
-    connector_id: u64,
-    expected_sections_leaving: Option<usize>,
-    expected_section_ids: &[u64],
-    allow_groups_lost: bool,
-    allow_links_cut: bool,
+    params: &DetachSectionParams<'_>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     ensure_uncloaked(client, ctx, "detach_section").await?;
-    if expected_sections_leaving.is_none() && expected_section_ids.is_empty() {
-        bail!("detach_section requires expected_sections_leaving or expected_section_ids");
+    if params.section_id.is_none() && params.module_id.is_none() {
+        bail!("detach_section requires section_id or module_id");
     }
-    if expected_sections_leaving == Some(0) {
+    if params.confirm
+        && params.expected_sections_leaving.is_none()
+        && params.expected_section_ids.is_empty()
+    {
+        bail!("detach_section with confirm: true requires expected_sections_leaving or expected_section_ids");
+    }
+    if params.expected_sections_leaving == Some(0) {
         bail!("detach_section expected_sections_leaving must be at least 1");
     }
 
-    let before_count = sections(client).await.map(|s| s.len()).unwrap_or(0);
+    let section_id = match (params.section_id, params.module_id) {
+        (Some(sid), None) => sid,
+        (explicit_sid, Some(mid)) => {
+            let modules = client.call("list_modules", json!({})).await?;
+            let found = modules["modules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| parse_u64_id(&m["module_id"]) == Some(mid))
+                .with_context(|| format!("detach_section: module_id {mid} not found in list_modules"))?;
+            let mod_sid = parse_u64_id(&found["placement"]["section_id"])
+                .or_else(|| parse_u64_id(&found["section_id"]))
+                .with_context(|| format!("detach_section: module_id {mid} has no placement.section_id"))?;
+            if let Some(sid) = explicit_sid
+                && sid != mod_sid
+            {
+                bail!("detach_section: module_id {mid} is on section {mod_sid}, not {sid}");
+            }
+            mod_sid
+        }
+        (None, None) => unreachable!(),
+    };
+
+    let current_sections = sections(client).await.unwrap_or_default();
+    let before_count = current_sections.len();
+    let connector_id = match params.connector_id {
+        Some(cid) => cid,
+        None => {
+            let sec = current_sections
+                .iter()
+                .find(|s| parse_u64_id(&s["section_id"]) == Some(section_id))
+                .with_context(|| {
+                    format!("detach_section: section {section_id} not found in list_sections")
+                })?;
+            let joints = sec["joints"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if joints.is_empty() {
+                bail!("detach_section: section {section_id} has no joints in list_sections");
+            }
+            if joints.len() > 1 {
+                let choices: Vec<String> = joints
+                    .iter()
+                    .map(|j| {
+                        format!(
+                            "connector={} -> section {}",
+                            parse_u64_id(&j["connector"])
+                                .or_else(|| parse_u64_id(&j["connector_id"]))
+                                .unwrap_or(0),
+                            parse_u64_id(&j["section_id"]).unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                bail!(
+                    "detach_section: section {section_id} has {} joints ({}); pass connector_id explicitly",
+                    joints.len(),
+                    choices.join(", ")
+                );
+            }
+            parse_u64_id(&joints[0]["connector"])
+                .or_else(|| parse_u64_id(&joints[0]["connector_id"]))
+                .with_context(|| {
+                    format!("detach_section: joint on section {section_id} has no connector id")
+                })?
+        }
+    };
+
     let dry_args = json!({
         "section_id": section_id,
         "connector_id": connector_id,
@@ -1022,10 +1241,26 @@ pub(crate) async fn execute_detach_section(
         .as_array()
         .context("detach_section dry run missing sections_leaving array")?;
     let leaving_ids = extract_section_ids(leaving_raw);
+    let modules_leaving = preview["modules_leaving"].as_array().cloned().unwrap_or_default();
     let groups_lost = preview["groups_lost"].as_array().cloned().unwrap_or_default();
     let links_cut = preview["links_cut"].as_array().cloned().unwrap_or_default();
 
-    if let Some(want_n) = expected_sections_leaving
+    if !params.confirm {
+        let detail = json!({
+            "confirmed": false,
+            "section_id": section_id,
+            "connector_id": connector_id,
+            "sections_leaving": leaving_raw,
+            "modules_leaving": modules_leaving,
+            "groups_lost": groups_lost,
+            "links_cut": links_cut,
+            "preview": preview,
+        });
+        ctx.options.log_decision("detach_section", detail.clone());
+        return Ok(detail);
+    }
+
+    if let Some(want_n) = params.expected_sections_leaving
         && leaving_raw.len() != want_n
     {
         bail!(
@@ -1033,21 +1268,34 @@ pub(crate) async fn execute_detach_section(
             leaving_raw.len()
         );
     }
-    if !expected_section_ids.is_empty() {
-        let want_set: HashSet<u64> = expected_section_ids.iter().copied().collect();
+    if !params.expected_section_ids.is_empty() {
+        let want_set: HashSet<u64> = params.expected_section_ids.iter().copied().collect();
         let got_set: HashSet<u64> = leaving_ids.iter().copied().collect();
         if got_set != want_set {
             bail!(
-                "detach_section dry run aborted: expected section IDs {expected_section_ids:?}, got {leaving_ids:?}"
+                "detach_section dry run aborted: expected section IDs {:?}, got {leaving_ids:?}",
+                params.expected_section_ids
             );
         }
     }
-    if !allow_groups_lost && !groups_lost.is_empty() {
+    if !params.allow_groups_lost && !groups_lost.is_empty() {
         bail!("detach_section dry run aborted: groups_lost is non-empty ({groups_lost:?})");
     }
-    if !allow_links_cut && !links_cut.is_empty() {
+    if !params.allow_links_cut && !links_cut.is_empty() {
         bail!("detach_section dry run aborted: links_cut is non-empty ({links_cut:?})");
     }
+
+    let self_ball_id = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| ghost_world::shapes::parse_id_string(&s["ball_id"]));
+    let before_nearby = client
+        .call("list_nearby", json!({"distance": 50_000.0}))
+        .await
+        .unwrap_or_default();
+    let before_ships = client.call("list_ships", json!({})).await.unwrap_or_default();
+    let before_ids = collect_nearby_assembly_ids(&before_nearby, &before_ships);
 
     let confirm_args = json!({
         "section_id": section_id,
@@ -1068,14 +1316,49 @@ pub(crate) async fn execute_detach_section(
         .await;
     }
 
-    Ok(json!({
+    let poll = up_to(Duration::from_secs(1), ctx.options.poll_interval);
+    let mut new_ship = None;
+    for attempt in 0..6 {
+        let after_nearby = client
+            .call("list_nearby", json!({"distance": 50_000.0}))
+            .await
+            .unwrap_or_default();
+        let after_ships = client.call("list_ships", json!({})).await.unwrap_or_default();
+        new_ship = find_new_detached_ship(
+            &result,
+            &after_nearby,
+            &after_ships,
+            &before_ids,
+            self_ball_id.as_deref(),
+        );
+        if new_ship
+            .as_ref()
+            .is_some_and(|s| s["name"].as_str().is_some() && s["ball_id"].as_str().is_some())
+        {
+            break;
+        }
+        if attempt + 1 < 6 && !poll.is_zero() {
+            let _ = ctx
+                .watch(client, &["object_added"], poll, "finding detached assembly")
+                .await;
+        } else {
+            break;
+        }
+    }
+
+    let detail = json!({
+        "confirmed": true,
         "section_id": section_id,
         "connector_id": connector_id,
         "sections_leaving": leaving_raw,
+        "modules_leaving": modules_leaving,
         "groups_lost": groups_lost,
         "links_cut": links_cut,
+        "new_ship": new_ship,
         "result": result,
-    }))
+    });
+    ctx.options.log_decision("detach_section", detail.clone());
+    Ok(detail)
 }
 
 /// Executes `Step::LinkModules`.
@@ -2151,6 +2434,52 @@ mod tests {
         let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
 
+        // 0. Dry-run-only (confirm: false) resolves section_id from module_id, auto-resolves
+        //    connector_id from list_sections joints, logs preview, and never sends confirm: true.
+        let mut dry = MockClient::new();
+        dry.set_default(
+            "list_modules",
+            json!({"modules": [{"module_id": 8801, "type_name": "Command Pod", "placement": {"section_id": 300}}]}),
+        );
+        dry.set_default(
+            "list_sections",
+            json!({"sections": [
+                {"section_id": 200, "root": true, "joints": [{"connector": 5, "section_id": 300, "their_connector": 2}]},
+                {"section_id": 300, "root": false, "joints": [{"connector": 2, "section_id": 200, "their_connector": 5}]}
+            ]}),
+        );
+        dry.push_error(
+            "detach_section",
+            confirm_err(json!({
+                "sections_leaving": [300],
+                "modules_leaving": [{"module_id": 8801, "type_name": "Command Pod"}],
+                "groups_lost": [],
+                "links_cut": []
+            })),
+        );
+        let preview_out = execute_detach_section(
+            &mut dry,
+            &DetachSectionParams {
+                section_id: None,
+                module_id: Some(8801),
+                connector_id: None,
+                confirm: false,
+                expected_sections_leaving: None,
+                expected_section_ids: &[],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview_out["confirmed"], false);
+        assert_eq!(preview_out["section_id"], 300);
+        assert_eq!(preview_out["connector_id"], 2);
+        assert_eq!(preview_out["sections_leaving"], json!([300]));
+        assert_eq!(preview_out["modules_leaving"][0]["module_id"], 8801);
+        assert_eq!(dry.history().iter().filter(|c| c.command == "detach_section").count(), 1);
+
         // 1. Mismatched section count aborts without confirm:true.
         let mut client = MockClient::new();
         client.set_default("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}, {"section_id": 301}]}));
@@ -2158,9 +2487,22 @@ mod tests {
             "detach_section",
             confirm_err(json!({"sections_leaving": [300, 301], "groups_lost": [], "links_cut": []})),
         );
-        let err = execute_detach_section(&mut client, 200, 2, Some(1), &[], false, false, &mut ctx)
-            .await
-            .unwrap_err();
+        let err = execute_detach_section(
+            &mut client,
+            &DetachSectionParams {
+                section_id: Some(200),
+                module_id: None,
+                connector_id: Some(2),
+                confirm: true,
+                expected_sections_leaving: Some(1),
+                expected_section_ids: &[],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("expected 1 section(s) leaving, got 2"), "{err}");
         assert!(
             !client
@@ -2176,9 +2518,22 @@ mod tests {
             "detach_section",
             confirm_err(json!({"sections_leaving": [300], "groups_lost": ["Fuel"], "links_cut": []})),
         );
-        let err = execute_detach_section(&mut client, 200, 2, Some(1), &[300], false, false, &mut ctx)
-            .await
-            .unwrap_err();
+        let err = execute_detach_section(
+            &mut client,
+            &DetachSectionParams {
+                section_id: Some(200),
+                module_id: None,
+                connector_id: Some(2),
+                confirm: true,
+                expected_sections_leaving: Some(1),
+                expected_section_ids: &[300],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("groups_lost is non-empty"), "{err}");
         assert_eq!(client.history().iter().filter(|c| c.command == "detach_section").count(), 1);
 
@@ -2189,25 +2544,66 @@ mod tests {
             "detach_section",
             confirm_err(json!({"sections_leaving": [300], "groups_lost": [], "links_cut": [{"source": 1, "target": 2}]})),
         );
-        let err = execute_detach_section(&mut client, 200, 2, Some(1), &[300], false, false, &mut ctx)
-            .await
-            .unwrap_err();
+        let err = execute_detach_section(
+            &mut client,
+            &DetachSectionParams {
+                section_id: Some(200),
+                module_id: None,
+                connector_id: Some(2),
+                confirm: true,
+                expected_sections_leaving: Some(1),
+                expected_section_ids: &[300],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("links_cut is non-empty"), "{err}");
         assert_eq!(client.history().iter().filter(|c| c.command == "detach_section").count(), 1);
 
-        // 4. Clean dry run proceeds to confirm:true and waits for section count drop.
+        // 4. Clean dry run proceeds to confirm:true, waits for section count drop, and reports new_ship.
         let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"ball_id": "100"}));
         client.push_reply("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}, {"section_id": 301}]}));
         client.set_default("list_sections", json!({"sections": [{"section_id": 200}]}));
+        client.push_reply("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "900501", "item_id": 777001, "group_name": "Assembly", "name": "Assembly #NEW-1", "distance": 42.0}]}),
+        );
+        client.push_reply("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "900501", "ship_item_id": 777001, "name": "Assembly #NEW-1", "distance": 42.0}]}),
+        );
         client.push_error(
             "detach_section",
             confirm_err(json!({"sections_leaving": [300, 301], "groups_lost": [], "links_cut": []})),
         );
-        client.push_reply("detach_section", json!({"detached": true}));
-        let out = execute_detach_section(&mut client, 200, 2, Some(2), &[300, 301], false, false, &mut ctx)
-            .await
-            .unwrap();
+        client.push_reply("detach_section", json!({"detached": true, "creation_id": 777001}));
+        let out = execute_detach_section(
+            &mut client,
+            &DetachSectionParams {
+                section_id: Some(200),
+                module_id: None,
+                connector_id: Some(2),
+                confirm: true,
+                expected_sections_leaving: Some(2),
+                expected_section_ids: &[300, 301],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["confirmed"], true);
         assert_eq!(out["sections_leaving"], json!([300, 301]));
+        assert_eq!(out["new_ship"]["item_id"], 777001);
+        assert_eq!(out["new_ship"]["ball_id"], "900501");
+        assert_eq!(out["new_ship"]["name"], "Assembly #NEW-1");
         let calls: Vec<_> = client.history().iter().filter(|c| c.command == "detach_section").collect();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].arguments["confirm"], false);
@@ -2375,11 +2771,23 @@ mod tests {
         );
 
         let missing_expect = parse_mission_doc_str(
-            r#"{"format": 1, "name": "bad-detach", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "detach_section", "section_id": 200, "connector_id": 2}]}"#,
+            r#"{"format": 1, "name": "bad-detach", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "detach_section", "section_id": 200, "connector_id": 2, "confirm": true}]}"#,
         )
         .unwrap();
         let r = lint_mission(&missing_expect, LintOptions { strict: true });
         assert!(r.diagnostics.iter().any(|d| d.code == "detach_missing_expectation"));
+
+        // Dry-run detach_section named by module_id alone (confirm omitted -> false) passes strict lint.
+        let dry_by_mod = parse_mission_doc_str(
+            r#"{"format": 1, "name": "dry-detach", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "detach_section", "module_id": 8801}]}"#,
+        )
+        .unwrap();
+        let r_dry = lint_mission(&dry_by_mod, LintOptions { strict: true });
+        assert!(
+            r_dry.diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{:?}",
+            r_dry.diagnostics
+        );
 
         let bad_rot = parse_mission_doc_str(
             r#"{"format": 1, "name": "bad-rot", "allow": {"scopes": ["observe", "ship"]}, "steps": [{"do": "move_module", "module": "Fuel Bay", "spot": {"section_id": 300, "level": 0, "x": 0, "y": 0, "rotation": 45}}]}"#,

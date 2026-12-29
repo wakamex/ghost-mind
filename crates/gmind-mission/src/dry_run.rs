@@ -287,7 +287,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         }),
         Step::DetachSection {
             section_id,
+            module_id,
             connector_id,
+            confirm,
             expected_sections_leaving,
             expected_section_ids,
             allow_groups_lost,
@@ -295,7 +297,9 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         } => json!({
             "action": "detach_section",
             "section_id": section_id,
+            "module_id": module_id,
             "connector_id": connector_id,
+            "confirm": confirm,
             "expected_sections_leaving": expected_sections_leaving,
             "expected_section_ids": expected_section_ids,
             "allow_groups_lost": allow_groups_lost,

@@ -933,26 +933,26 @@ async fn execute_step_inner(
         }
         Step::DetachSection {
             section_id,
+            module_id,
             connector_id,
+            confirm,
             expected_sections_leaving,
             expected_section_ids,
             allow_groups_lost,
             allow_links_cut,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| {
-                execute_detach_section(
-                    client,
-                    *section_id,
-                    *connector_id,
-                    *expected_sections_leaving,
-                    expected_section_ids,
-                    *allow_groups_lost,
-                    *allow_links_cut,
-                    &mut ctx,
-                )
-            })
-            .await?
+            let params = crate::exec::fit::DetachSectionParams {
+                section_id: *section_id,
+                module_id: *module_id,
+                connector_id: *connector_id,
+                confirm: *confirm,
+                expected_sections_leaving: *expected_sections_leaving,
+                expected_section_ids,
+                allow_groups_lost: *allow_groups_lost,
+                allow_links_cut: *allow_links_cut,
+            };
+            on_heap(|| execute_detach_section(client, &params, &mut ctx)).await?
         }
         Step::LinkModules {
             source,

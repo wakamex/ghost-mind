@@ -465,16 +465,27 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
             }
             Step::DetachSection {
+                section_id,
+                module_id,
+                confirm,
                 expected_sections_leaving,
                 expected_section_ids,
                 ..
             } => {
-                if expected_sections_leaving.is_none() && expected_section_ids.is_empty() {
+                if section_id.is_none() && module_id.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "detach_missing_section".into(),
+                        message: "detach_section requires section_id or module_id".into(),
+                    });
+                }
+                if *confirm && expected_sections_leaving.is_none() && expected_section_ids.is_empty() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),
                         code: "detach_missing_expectation".into(),
-                        message: "detach_section requires expected_sections_leaving or expected_section_ids so dry-run guards cannot be bypassed".into(),
+                        message: "detach_section with confirm: true requires expected_sections_leaving or expected_section_ids so dry-run guards cannot be bypassed".into(),
                     });
                 } else if *expected_sections_leaving == Some(0) {
                     diagnostics.push(Diagnostic {
