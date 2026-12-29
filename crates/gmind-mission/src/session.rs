@@ -675,6 +675,9 @@ struct Session<'a, G: GhostClient> {
 
     duel_policy_path: Option<PathBuf>,
     duel_policy_written: Option<SystemTime>,
+    /// Shared static `landmarks.json` path (beside `overlay.toml` or `atlas.json`) and last loaded mtime.
+    landmarks_path: Option<PathBuf>,
+    landmarks_written: Option<SystemTime>,
     /// Raw `DuelPolicy` loaded from disk before ship/fit identity verification.
     loaded_duel_policy: Option<Arc<DuelPolicy>>,
     /// Deduplication key for `duel_policy_mismatch` decision logs.
@@ -1256,6 +1259,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None },
             duel_policy_path: None,
             duel_policy_written: None,
+            landmarks_path: None,
+            landmarks_written: None,
             loaded_duel_policy: None,
             duel_mismatch_key: None,
             lease_draining_since: None,
@@ -1306,6 +1311,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             session.sheet_seen = Some(Instant::now());
         }
         session.apply_overlay();
+        session.reload_landmarks();
         if let Some(path) = &session.duel_policy_path
             && let Ok(policy) = DuelPolicy::load(path)
         {
@@ -1660,11 +1666,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Returns `Some(reason)` when the ship is not at a safe rest moment for an automatic update
-    /// swap: requires Rest mode, at rest in shade (or docked), no active mission, escape, Leap,
-    /// cast, beam, lock, weapon fire, dangerous raiders, or non-trusted player in view. Friends,
-    /// tribe members, and `never_attack` ships nearby without locking or attacking do not block.
+    /// swap: requires Rest mode, no active mission, escape, Leap, cast, beam, or queued order, and
+    /// either:
+    /// - behind a raised Displacement Shield at rest with reactor fuel (`>= 5 kg`) so the shield
+    ///   stays up across the ~15 s swap regardless of sunlight or strangers in view, or
+    /// - at rest in shade (or docked) with no lock, weapon fire, dangerous raiders, or non-trusted
+    ///   player in view (friends, tribe members, and `never_attack` ships without locking/attacking
+    ///   do not block).
     fn auto_swap_busy_reason(&self, tick: &Tick) -> Option<String> {
-        if self.escape.active || !tick.world.chain_state.is_closed() {
+        let shield_up = self.polls.cached_abilities().is_some_and(shield::is_up);
+        let shielded_at_rest = shield_up
+            && tick.world.snap.speed <= 5.0
+            && tick.world.snap.fuel.is_some_and(|kg| kg >= 5.0);
+        if self.escape.active || (!shielded_at_rest && !tick.world.chain_state.is_closed()) {
             return Some("escape or open safety chain".into());
         }
         if self.is_order_out() {
@@ -1698,6 +1712,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !self.state.goals.is_empty() {
             return Some("mission active on stack".into());
         }
+        if self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true) {
+            return Some("beam firing".into());
+        }
+        if self.cast_plotted {
+            return Some("cast plotted or active".into());
+        }
+        if shielded_at_rest {
+            return None;
+        }
         if tick.is_attacked
             || !tick.world.snap.aggressors.is_empty()
             || self.signals.locked_by.load(std::sync::atomic::Ordering::Acquire)
@@ -1705,12 +1728,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || self.signals.incoming_combat_hit.load(std::sync::atomic::Ordering::Acquire)
         {
             return Some("lock or weapon fire".into());
-        }
-        if self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true) {
-            return Some("beam firing".into());
-        }
-        if self.cast_plotted {
-            return Some("cast plotted or active".into());
         }
         if tick.world.snap.in_space {
             if !tick.world.snap.is_shaded(self.options.limits.sunlit_k) {
@@ -2053,6 +2070,42 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 Err(error) => self.options.log_decision("duel_policy_refused", json!({"error": format!("{error:#}")})),
             }
         }
+        self.reload_landmarks();
+    }
+
+    /// Loads or hot-reloads `<overlay_dir>/landmarks.json` (or beside `atlas.json`) when present
+    /// and modified, merging stars, gate links, watcher hazards, and named landmarks into `self.atlas`.
+    fn reload_landmarks(&mut self) {
+        let Some(path) = self.landmarks_path.clone() else {
+            return;
+        };
+        let Ok(written) = std::fs::metadata(&path).and_then(|file| file.modified()) else {
+            return;
+        };
+        if self.landmarks_written == Some(written) {
+            return;
+        }
+        self.landmarks_written = Some(written);
+        match ghost_world::LandmarksTable::load(&path) {
+            Ok(Some(table)) => {
+                let landmark_count: usize =
+                    table.systems.values().map(|s| s.landmarks.len()).sum::<usize>() + table.landmarks.len();
+                self.atlas.merge_landmarks(&table);
+                self.options.log_decision(
+                    "landmarks_reloaded",
+                    json!({
+                        "systems": table.systems.len(),
+                        "landmarks": landmark_count,
+                        "gates": table.gates.len(),
+                        "updated_ms": table.updated_ms,
+                    }),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.options.log_decision("landmarks_refused", json!({"error": format!("{error:#}")}));
+            }
+        }
     }
 
     /// Reconciles `loaded_duel_policy` against the flown ship's `ship_item_id` and cached
@@ -2155,6 +2208,25 @@ impl<'a, G: GhostClient> Session<'a, G> {
             (Some(a), _) => Some(a),
             (None, o) => o,
         };
+        let atlas_landmarks = self
+            .daemon
+            .and_then(|d| d.atlas_path.as_deref())
+            .map(crate::overlay::landmarks_path_beside);
+        let overlay_landmarks = overlay_path.map(crate::overlay::landmarks_path_beside);
+        let fetches_landmarks = options.overlay.fetch.iter().any(|e| {
+            let clean = e.file.trim().trim_start_matches("./").trim_start_matches(".\\");
+            clean == "landmarks.json"
+        });
+        let next_landmarks = match (overlay_landmarks, atlas_landmarks) {
+            (Some(o), Some(a)) if fetches_landmarks || o.exists() || !a.exists() => Some(o),
+            (Some(_), Some(a)) => Some(a),
+            (Some(o), None) => Some(o),
+            (None, a) => a,
+        };
+        if self.landmarks_path != next_landmarks {
+            self.landmarks_path = next_landmarks;
+            self.landmarks_written = None;
+        }
         let cli_shields = self.daemon.and_then(|daemon| daemon.shields_path.clone());
         let mut base = SafetyLimits { parked_ok: true, ..self.limits.clone() };
         base.shield_feed = cli_shields.map(|path| Arc::new(crate::shields::ShieldFeed::new(path)));

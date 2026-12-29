@@ -21,7 +21,8 @@ pub mod track;
 pub mod wire;
 
 pub use atlas::{
-    ATLAS_SCHEMA_VERSION, Atlas, AtlasLanding, AtlasShade, AtlasZone, SystemAtlas, WreckField, WreckVisit,
+    ATLAS_SCHEMA_VERSION, Atlas, AtlasLanding, AtlasLandmark, AtlasShade, AtlasZone,
+    LandmarksTable, SystemAtlas, SystemLandmarksEntry, WreckField, WreckVisit,
 };
 pub use cast::{
     CastProgress, CastQuote, CastQuoteVerdict, CastStatus, FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M,
@@ -42,8 +43,9 @@ pub use hunter::{Hunter, HunterLook, HunterOrder, HunterShip};
 pub use lead::Course;
 pub use leap::{
     DEFAULT_CAP_RECHARGE_MW, DEFAULT_ESCAPE_LEAP_DISTANCE_M, LeapLegKinematics, LeapShipParams,
-    SunlitLegCost, cap_recharge_wait_s, escape_leap_cap_reserve_mj, estimate_leg_cost, leap_ramp,
-    leap_hold_left_s, simulate_leap_leg,
+    ShadedTransitLeg, ShadedTransitPlan, SunlitLegCost, cap_recharge_wait_s,
+    escape_leap_cap_reserve_mj, estimate_leg_cost, leap_hold_left_s, leap_ramp,
+    plan_shaded_transit, simulate_leap_leg,
 };
 pub use safety_filter::{
     BackupPrimitive, ChainState, DEFAULT_COVER_RADIUS_M, NearbyPlayer, PLAYER_KILL_ZONE_RADIUS_M,

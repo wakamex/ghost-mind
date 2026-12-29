@@ -1420,6 +1420,172 @@ async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
 }
 
 #[tokio::test]
+async fn safe_only_auto_swap_allows_raised_displacement_shield_with_fuel_despite_stranger_and_sun() {
+    use crate::daemon::{read_daemon_status, write_swap_request_with};
+
+    let run_shielded = |shield_up: bool, fuel_kg: f64| async move {
+        let dir = temp_dir("shielded_swap");
+        let control = dir.join("daemon.control.json");
+        let status = dir.join("daemon.status.json");
+        write_swap_request_with(&control, "auto-update behind shield", true).unwrap();
+
+        let mut client = MockClient::new();
+        client.set_holds_lease(true);
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 460.0, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": fuel_kg}));
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-1", "npc": false, "name": "Hull", "pilot_id": 9999, "pilot_name": "Stranger", "distance": 35_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false}]}),
+        );
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default(
+            "list_abilities",
+            json!({
+                "ship_powered": true,
+                "modules": [
+                    {"module_id": 91, "type_name": "Displacement Shield", "name": "Displacement Shield", "active": shield_up, "online": true}
+                ]
+            }),
+        );
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: control,
+            status_file: status.clone(),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let _ = run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let st = read_daemon_status(&status).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        st
+    };
+
+    // Raised Displacement Shield + at rest + reactor fuel -> swaps despite stranger & sunlight.
+    let st_ok = run_shielded(true, 120.0).await;
+    assert_eq!(st_ok.state, "ready_for_swap", "shielded ship with fuel must swap: {st_ok:?}");
+
+    // Raised shield with empty reactor fuel -> refuses swap.
+    let st_dry = run_shielded(true, 0.0).await;
+    assert_ne!(st_dry.state, "ready_for_swap", "shielded ship with 0 fuel must not swap: {st_dry:?}");
+
+    // Unshielded with stranger in view -> refuses swap.
+    let st_down = run_shielded(false, 120.0).await;
+    assert_ne!(st_down.state, "ready_for_swap", "unshielded ship with stranger must not swap: {st_down:?}");
+}
+
+#[tokio::test]
+async fn session_loads_and_hot_reloads_landmarks_json_into_atlas() {
+    let dir = temp_dir("landmarks_reload");
+    let overlay_path = dir.join("overlay.toml");
+    let atlas_path = dir.join("atlas.json");
+    let landmarks_path = dir.join("landmarks.json");
+    let log_path = dir.join("watch.ndjson");
+    std::fs::write(&overlay_path, "").unwrap();
+    let v1 = json!({
+        "schema_version": 1,
+        "updated_ms": 1_700_000_001_000u64,
+        "systems": {
+            "100": {
+                "name": "SYS-A",
+                "landmarks": [
+                    {"kind": "sun", "name": "Star A", "position": [0.0, 0.0, 0.0]},
+                    {"kind": "gate", "name": "Stargate (SYS-B)", "position": [1_000_000.0, 0.0, 0.0], "to_system_id": 200, "to_system_name": "SYS-B"}
+                ]
+            }
+        }
+    });
+    std::fs::write(&landmarks_path, serde_json::to_string(&v1).unwrap()).unwrap();
+
+    let mut client = MockClient::new();
+    client.set_holds_lease(true);
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 100, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 500.0}));
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default("list_landmarks", json!({"landmarks": []}));
+    client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: Some(atlas_path.clone()),
+        overlay_path: Some(overlay_path.clone()),
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 2,
+    };
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        log: Some(sink.clone()),
+        ..RunOptions::default()
+    };
+    run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    drop(sink);
+
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log_text.contains("\"name\":\"landmarks_reloaded\""),
+        "expected landmarks_reloaded decision log: {log_text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cleanly() {
     use crate::daemon::{AutoUpdateConfig, AutoUpdateFetcher, StagedAutoUpdate, save_auto_update};
     use crate::telemetry::LogSink;

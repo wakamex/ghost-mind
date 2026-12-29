@@ -125,9 +125,9 @@ pub use overlay::{
     AvoidZone, CastCapability, DEFAULT_ARMED_UNKNOWN_RADIUS_M, DEFAULT_FETCH_INTERVAL_S,
     DEFAULT_OPPORTUNIST_PARKED_RADIUS_M, FetchEntry, LocalOverlay, MIN_FETCH_INTERVAL_S,
     NEVER_ATTACK_FILE, PilotProfile, PilotThreatAction, PilotThreatTier, default_atlas_path,
-    default_overlay_path, edit_overlay_at, load_default_atlas, load_default_overlay,
-    load_never_attack_file, load_overlay_from, lock_overlay_file, parse_never_attack_json,
-    resolve_overlay_relative, save_overlay_to, starter_overlay_toml,
+    default_overlay_path, edit_overlay_at, landmarks_path_beside, load_default_atlas,
+    load_default_overlay, load_never_attack_file, load_overlay_from, lock_overlay_file,
+    parse_never_attack_json, resolve_overlay_relative, save_overlay_to, starter_overlay_toml,
 };
 pub use pack::{
     PackImportReport, PackMissionEntry, default_missions_dir, derive_pack_name, import_pack,

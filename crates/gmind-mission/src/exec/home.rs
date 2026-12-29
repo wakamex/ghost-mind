@@ -179,11 +179,14 @@ async fn plan_home_route_hops(
         }
     }
 
-    // 3. Local `atlas.json` BFS over previously observed Stargate links.
-    if let (Some(at), Some(target_id)) = (atlas, home_sys_id)
-        && let Some(hops) = at.shortest_gate_route(cur_sys_id, target_id)
-    {
-        return Ok(hops.into_iter().map(|(_, name)| name).collect());
+    // 3. Local `atlas.json` (plus merged `landmarks.json`) BFS over Stargate links.
+    if let Some(at) = atlas {
+        let target_id = home_sys_id.or_else(|| home_sys_name.and_then(|n| at.system_id_by_name(n)));
+        if let Some(target_id) = target_id
+            && let Some(hops) = at.shortest_gate_route(cur_sys_id, target_id)
+        {
+            return Ok(hops.into_iter().map(|(_, name)| name).collect());
+        }
     }
 
     // 4. Direct local Stargate fallback.

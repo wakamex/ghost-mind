@@ -67,6 +67,114 @@ pub struct AtlasGate {
     pub recorded_ms: u64,
 }
 
+/// A static system landmark (sun, planet, moon, lagrange, gate, station, dock, watcher, rift)
+/// loaded from a shared `landmarks.json` table or observed in live space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AtlasLandmark {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub position: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_system_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_system_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_m: Option<f64>,
+}
+
+/// Per-system entry inside a shared `landmarks.json` file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemLandmarksEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<AtlasLandmark>,
+}
+
+/// Optional top-level Stargate link entry inside `landmarks.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopLevelGateEntry {
+    pub from_system_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_system_name: Option<String>,
+    pub to_system_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_system_name: Option<String>,
+}
+
+/// Optional top-level landmark entry inside `landmarks.json` carrying its own `solar_system_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopLevelLandmarkEntry {
+    pub solar_system_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_name: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub position: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_system_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_system_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_m: Option<f64>,
+}
+
+/// Shared static landmark table (`landmarks.json`) placed beside `overlay.toml` or `atlas.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LandmarksTable {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub updated_ms: u64,
+    #[serde(default)]
+    pub systems: BTreeMap<u64, SystemLandmarksEntry>,
+    #[serde(default)]
+    pub gates: Vec<TopLevelGateEntry>,
+    #[serde(default)]
+    pub landmarks: Vec<TopLevelLandmarkEntry>,
+}
+
+impl LandmarksTable {
+    /// Loads `landmarks.json` from `path`, returning `Ok(None)` when the file is absent.
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading landmarks table {}", path.display()))?;
+        let table: Self = serde_json::from_str(&text)
+            .with_context(|| format!("parsing landmarks table {}", path.display()))?;
+        Ok(Some(table))
+    }
+}
+
+fn canonical_landmark_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sun" | "star" => "sun",
+        "planet" => "planet",
+        "moon" => "moon",
+        "lagrange" | "lagrange point" | "l-point" => "lagrange",
+        "gate" | "stargate" => "gate",
+        "station" | "supply station" => "station",
+        "dock" | "fueling dock" | "supply dock" | "access dock" => "dock",
+        "watcher" => "watcher",
+        "rift" | "crude rift" | "crude matter rift" => "rift",
+        _ => "",
+    }
+}
+
+fn normalize_landmark_gate_label(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("stargate (")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return inner.trim().to_owned();
+    }
+    lower
+}
+
 /// Two wrecks this near to each other have stood at the same place.
 const SAME_PLACE_M: f64 = 1_000.0;
 /// What a ship can see of wrecks from one place is one field. The widest seen was 1,400 km long, and others are millions
@@ -160,6 +268,8 @@ pub struct SystemAtlas {
     pub landings: Vec<AtlasLanding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<AtlasGate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<AtlasLandmark>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wreck_fields: Vec<WreckField>,
     #[serde(default)]
@@ -335,6 +445,90 @@ impl SystemAtlas {
         }
         self.gates.push(gate);
     }
+
+    /// Records a static landmark, deduplicating entries of the same canonical kind within 1 km
+    /// (or matching name and kind).
+    pub fn record_landmark(&mut self, landmark: AtlasLandmark) {
+        if !landmark.position.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let kind = canonical_landmark_kind(&landmark.kind);
+        let matches = |existing: &AtlasLandmark| {
+            let same_kind = if !kind.is_empty() {
+                canonical_landmark_kind(&existing.kind) == kind
+            } else {
+                existing.kind.eq_ignore_ascii_case(&landmark.kind)
+            };
+            if !same_kind {
+                return false;
+            }
+            let near = norm(sub(existing.position, landmark.position)) <= 1_000.0;
+            let same_name = !landmark.name.trim().is_empty()
+                && existing.name.trim().eq_ignore_ascii_case(landmark.name.trim());
+            near || same_name
+        };
+        if let Some(existing) = self.landmarks.iter_mut().find(|e| matches(e)) {
+            *existing = landmark;
+            return;
+        }
+        self.landmarks.push(landmark);
+    }
+
+    /// Finds a recorded landmark matching `query` (case-insensitive name, normalized gate target
+    /// name such as `"Stargate (SYS)"` / `"SYS"`, or kind), optionally restricted to `kind_filter`.
+    pub fn find_landmark(&self, query: &str, kind_filter: Option<&str>) -> Option<&AtlasLandmark> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let q_gate = normalize_landmark_gate_label(q);
+        let filter_canon = kind_filter.map(|k| {
+            let c = canonical_landmark_kind(k);
+            if c.is_empty() { k.trim().to_ascii_lowercase() } else { c.to_owned() }
+        });
+        let kind_ok = |lm: &AtlasLandmark| match &filter_canon {
+            None => true,
+            Some(want) => {
+                let c = canonical_landmark_kind(&lm.kind);
+                if c.is_empty() {
+                    lm.kind.trim().eq_ignore_ascii_case(want)
+                } else {
+                    c == want
+                }
+            }
+        };
+
+        // Prefer exact name or normalized gate destination match first.
+        if let Some(hit) = self.landmarks.iter().find(|lm| {
+            kind_ok(lm)
+                && (lm.name.trim().eq_ignore_ascii_case(q)
+                    || (!lm.name.trim().is_empty()
+                        && normalize_landmark_gate_label(&lm.name) == q_gate)
+                    || lm
+                        .to_system_name
+                        .as_deref()
+                        .is_some_and(|n| n.trim().eq_ignore_ascii_case(&q_gate)))
+        }) {
+            return Some(hit);
+        }
+
+        // Fall back to matching the landmark kind (for example "Supply Station" -> kind "station").
+        let q_kind = canonical_landmark_kind(q);
+        if !q_kind.is_empty()
+            && let Some(hit) = self
+                .landmarks
+                .iter()
+                .find(|lm| kind_ok(lm) && canonical_landmark_kind(&lm.kind) == q_kind)
+        {
+            return Some(hit);
+        }
+
+        // Substring name fallback when unique or unambiguous (for example "Lagrange" or "Ossuary").
+        let q_low = q.to_ascii_lowercase();
+        self.landmarks
+            .iter()
+            .find(|lm| kind_ok(lm) && lm.name.to_ascii_lowercase().contains(&q_low))
+    }
 }
 
 /// Top-level multi-system local Atlas persisted to user config JSON.
@@ -391,6 +585,174 @@ impl Atlas {
                 solar_system_id,
                 ..SystemAtlas::default()
             })
+    }
+
+    /// Resolves a solar system ID by case-insensitive system name across recorded systems and gate links.
+    pub fn system_id_by_name(&self, name: &str) -> Option<u64> {
+        let want = name.trim();
+        if want.is_empty() {
+            return None;
+        }
+        if let Some((&id, _)) = self
+            .systems
+            .iter()
+            .find(|(_, sys)| sys.system_name.trim().eq_ignore_ascii_case(want))
+        {
+            return Some(id);
+        }
+        for sys in self.systems.values() {
+            if let Some(gate) = sys
+                .gates
+                .iter()
+                .find(|g| g.to_system_name.trim().eq_ignore_ascii_case(want))
+            {
+                return Some(gate.to_system_id);
+            }
+        }
+        None
+    }
+
+    /// Finds a recorded landmark in `solar_system_id` matching `query` and optional `kind_filter`.
+    pub fn find_landmark(
+        &self,
+        solar_system_id: u64,
+        query: &str,
+        kind_filter: Option<&str>,
+    ) -> Option<&AtlasLandmark> {
+        self.system(solar_system_id)?.find_landmark(query, kind_filter)
+    }
+
+    /// Merges a shared `LandmarksTable` (`landmarks.json`) into this `Atlas` idempotently.
+    /// Populates system names (when unset), stars (preserving existing live-observed stars first),
+    /// bidirectional Stargate edges for `shortest_gate_route`, watcher hazard zones, and static
+    /// landmarks for nav/cast/resolve fallback.
+    pub fn merge_landmarks(&mut self, table: &LandmarksTable) {
+        let mut names_to_ids: HashMap<String, u64> = HashMap::new();
+        for (&id, sys) in &self.systems {
+            if !sys.system_name.trim().is_empty() {
+                names_to_ids.insert(sys.system_name.trim().to_ascii_lowercase(), id);
+            }
+        }
+        for (&id, entry) in &table.systems {
+            if !entry.name.trim().is_empty() {
+                names_to_ids.insert(entry.name.trim().to_ascii_lowercase(), id);
+            }
+        }
+        for lm in &table.landmarks {
+            if let Some(name) = lm.system_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                names_to_ids.insert(name.trim().to_ascii_lowercase(), lm.solar_system_id);
+            }
+        }
+
+        let mut gate_links: Vec<(u64, Option<String>, u64, Option<String>)> = Vec::new();
+        let mut apply_landmark =
+            |atlas: &mut Atlas, sys_id: u64, sys_name: Option<&str>, lm: &AtlasLandmark| {
+                if sys_id == 0 {
+                    return;
+                }
+                let sys = atlas.system_mut(sys_id);
+                if sys.system_name.is_empty()
+                    && let Some(name) = sys_name.filter(|s| !s.trim().is_empty())
+                {
+                    sys.system_name = name.trim().to_owned();
+                }
+                sys.record_landmark(lm.clone());
+                match canonical_landmark_kind(&lm.kind) {
+                    "sun" => {
+                        if lm.position.iter().all(|c| c.is_finite())
+                            && !sys.stars.iter().any(|&s| norm(sub(s, lm.position)) <= 1_000.0)
+                        {
+                            sys.stars.push(lm.position);
+                        }
+                    }
+                    "gate" => {
+                        let inferred_name = lm
+                            .to_system_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                let label = normalize_landmark_gate_label(&lm.name);
+                                (!label.is_empty()).then_some(label)
+                            });
+                        let to_id = lm.to_system_id.or_else(|| {
+                            inferred_name
+                                .as_deref()
+                                .and_then(|n| names_to_ids.get(&n.to_ascii_lowercase()).copied())
+                        });
+                        if let Some(to_id) = to_id.filter(|&id| id != 0 && id != sys_id) {
+                            gate_links.push((
+                                sys_id,
+                                sys_name.map(str::to_owned),
+                                to_id,
+                                inferred_name,
+                            ));
+                        }
+                    }
+                    "watcher" => {
+                        sys.record_hazard_zone(AtlasZone {
+                            label: if lm.name.trim().is_empty() {
+                                "Watcher".to_owned()
+                            } else {
+                                lm.name.clone()
+                            },
+                            position: lm.position,
+                            radius_m: lm.radius_m.unwrap_or(DEFAULT_HAZARD_RADIUS_M),
+                            recorded_ms: table.updated_ms,
+                            notes: "landmarks.json".to_owned(),
+                        });
+                    }
+                    _ => {}
+                }
+            };
+
+        for (&sys_id, entry) in &table.systems {
+            let sys_name = (!entry.name.trim().is_empty()).then_some(entry.name.as_str());
+            if sys_id != 0 {
+                let sys = self.system_mut(sys_id);
+                if sys.system_name.is_empty()
+                    && let Some(name) = sys_name
+                {
+                    sys.system_name = name.trim().to_owned();
+                }
+            }
+            for lm in &entry.landmarks {
+                apply_landmark(self, sys_id, sys_name, lm);
+            }
+        }
+
+        for top in &table.landmarks {
+            let lm = AtlasLandmark {
+                kind: top.kind.clone(),
+                name: top.name.clone(),
+                position: top.position,
+                to_system_id: top.to_system_id,
+                to_system_name: top.to_system_name.clone(),
+                radius_m: top.radius_m,
+            };
+            apply_landmark(self, top.solar_system_id, top.system_name.as_deref(), &lm);
+        }
+
+        for (from_id, from_name, to_id, to_name) in gate_links {
+            self.record_gate_link(
+                from_id,
+                from_name.as_deref(),
+                to_id,
+                to_name.as_deref(),
+                table.updated_ms,
+            );
+        }
+
+        for gate in &table.gates {
+            self.record_gate_link(
+                gate.from_system_id,
+                gate.from_system_name.as_deref(),
+                gate.to_system_id,
+                gate.to_system_name.as_deref(),
+                table.updated_ms,
+            );
+        }
     }
 
     /// Records a bidirectional Stargate edge between `from_id` and `to_id` learned on jump.
@@ -723,5 +1085,74 @@ mod tests {
         );
         assert_eq!(atlas.shortest_gate_route(100, 100), Some(Vec::new()));
         assert_eq!(atlas.shortest_gate_route(100, 999), None);
+    }
+
+    #[test]
+    fn landmarks_table_loads_and_merges_stars_gates_watchers_and_lookup() {
+        let dir = std::env::temp_dir().join(format!("gmind_landmarks_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("landmarks.json");
+
+        // Missing file returns Ok(None).
+        let missing = dir.join("does-not-exist.json");
+        assert_eq!(LandmarksTable::load(&missing).unwrap(), None);
+
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "updated_ms": 1_700_000_000_000u64,
+            "systems": {
+                "100": {
+                    "name": "SYS-A",
+                    "landmarks": [
+                        {"kind": "sun", "name": "Star A", "position": [0.0, 0.0, 0.0]},
+                        {"kind": "station", "name": "Supply Station", "position": [200_000.0, 0.0, 0.0], "radius_m": 1_200.0},
+                        {"kind": "lagrange", "name": "L1 Point", "position": [500_000.0, 100_000.0, 0.0]},
+                        {"kind": "gate", "name": "Stargate (SYS-B)", "position": [1_000_000.0, 0.0, 0.0], "to_system_id": 200, "to_system_name": "SYS-B"},
+                        {"kind": "watcher", "name": "Watcher Alpha", "position": [0.0, 400_000.0, 0.0], "radius_m": 180_000.0}
+                    ]
+                },
+                "200": {
+                    "name": "SYS-B",
+                    "landmarks": [
+                        {"kind": "gate", "name": "Stargate (SYS-C)", "position": [2_000_000.0, 0.0, 0.0], "to_system_id": 300, "to_system_name": "SYS-C"}
+                    ]
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+
+        let table = LandmarksTable::load(&path).unwrap().expect("table loaded");
+        let mut atlas = Atlas::default();
+        // Existing live-observed star stays first and is not overwritten.
+        atlas.system_mut(100).record_stars(&[[10.0, 0.0, 0.0]], 1000);
+        atlas.merge_landmarks(&table);
+        // Merging a second time is idempotent.
+        atlas.merge_landmarks(&table);
+
+        let sys100 = atlas.system(100).unwrap();
+        assert_eq!(sys100.system_name, "SYS-A");
+        assert_eq!(sys100.stars, vec![[10.0, 0.0, 0.0]], "live star within 1 km preserved without duplicate");
+        assert_eq!(sys100.landmarks.len(), 5);
+        assert_eq!(sys100.hazard_zones.len(), 1);
+        assert_eq!(sys100.hazard_zones[0].radius_m, 180_000.0);
+
+        let route = atlas.shortest_gate_route(100, 300).unwrap();
+        assert_eq!(route, vec![(200, "SYS-B".to_string()), (300, "SYS-C".to_string())]);
+        assert_eq!(atlas.system_id_by_name("sys-b"), Some(200));
+
+        assert_eq!(
+            atlas.find_landmark(100, "Supply Station", None).unwrap().position,
+            [200_000.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            atlas.find_landmark(100, "SYS-B", Some("gate")).unwrap().position,
+            [1_000_000.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            atlas.find_landmark(100, "L1 Point", None).unwrap().position,
+            [500_000.0, 100_000.0, 0.0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

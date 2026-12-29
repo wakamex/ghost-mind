@@ -1481,6 +1481,38 @@ pub fn ensure_certified(label: &str, decision: SafetyDecision) -> Result<()> {
     }
 }
 
+/// Returns whether one entry from `list_nearby`, `list_overview`, or `list_collision_objects`
+/// represents a solid static object that can cast real solar shade (excluding ships, drones,
+/// non-occluding Dungeon Decor, clouds, beacons, and small containers).
+fn is_solid_occluder_entry(obj: &Value) -> bool {
+    let category = obj["category_name"].as_str().unwrap_or("");
+    let group = obj["group_name"].as_str().unwrap_or("");
+    let type_name = obj["type_name"].as_str().unwrap_or("");
+    if category.eq_ignore_ascii_case("Ship")
+        || category.eq_ignore_ascii_case("Drone")
+        || group.eq_ignore_ascii_case("Dungeon Decor")
+        || type_name.eq_ignore_ascii_case("Dungeon Decor")
+        || group.eq_ignore_ascii_case("Cloud")
+        || group.eq_ignore_ascii_case("Cosmic Anomaly")
+        || group.eq_ignore_ascii_case("Effect Beacon")
+        || group.eq_ignore_ascii_case("Cargo Container")
+        || group.eq_ignore_ascii_case("Spawn Container")
+    {
+        return false;
+    }
+    obj["_collision_occluder"] == true
+        || obj["_overview_occluder"] == true
+        || obj["_lco_occluder"] == true
+        || category.eq_ignore_ascii_case("Asteroid")
+        || category.eq_ignore_ascii_case("Structure")
+        || group.contains("Station")
+        || type_name.contains("Station")
+        || group.contains("Wreck")
+        || type_name.contains("Wreck")
+        || group.eq_ignore_ascii_case("Large Collidable Object")
+        || group.eq_ignore_ascii_case("Large Collidable Structure")
+}
+
 /// Enriches a `SafetySnapshot` into a live `ghost_world::WorldState` by querying star positions,
 /// up to 6 nearest solid occluders, cargo consumables, and 3D positions for nearby players.
 pub async fn build_live_world_state(
@@ -1605,12 +1637,12 @@ async fn build_live_world_state_inner(
     }
 
     // 2. Star landmarks (cached once per solar system when using StaggeredPollCache).
+    // Call `list_landmarks {}` unfiltered so every visited system's static landmarks
+    // (sun, planet, moon, lagrange, gate, station, dock, watcher, rift) are recorded once per
+    // visit in telemetry with zero extra RPC calls, then filter suns locally.
     let suns = if let Some(cached) = cache.as_deref().and_then(|c| c.cached_suns.clone()) {
         cached
-    } else if let Ok(landmarks) = client
-        .call("list_landmarks", json!({"kind": "sun"}))
-        .await
-    {
+    } else if let Ok(landmarks) = client.call("list_landmarks", json!({})).await {
         let parsed: Vec<[f64; 3]> = landmarks["landmarks"]
             .as_array()
             .into_iter()
@@ -1618,7 +1650,7 @@ async fn build_live_world_state_inner(
             .filter(|lm| {
                 lm["kind"]
                     .as_str()
-                    .is_none_or(|k| k.eq_ignore_ascii_case("sun") || k.eq_ignore_ascii_case("star"))
+                    .is_some_and(|k| k.eq_ignore_ascii_case("sun") || k.eq_ignore_ascii_case("star"))
             })
             .filter_map(|lm| parse_vec3(&lm["position"]))
             .collect();
@@ -1675,41 +1707,147 @@ async fn build_live_world_state_inner(
                 )
                 .await
             {
-                // Static stations (such as Supply Station) are category 2 (Celestial / Large
-                // Collidable Object) so `skip_category_ids: [2]` excludes them; when sunlit, pull
-                // them from `list_overview` (zero scenery noise) and merge within 300 km before caching.
+                let push_unique = |objs: &mut Vec<Value>, entry: Value| {
+                    let Some(sid) = entry["ball_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| entry["ball_id"].as_u64().map(|n| n.to_string()))
+                    else {
+                        return;
+                    };
+                    if snapshot.ship_ball_id.as_deref() == Some(sid.as_str()) {
+                        return;
+                    }
+                    if !objs.iter().any(|o| {
+                        o["ball_id"].as_str() == Some(sid.as_str())
+                            || o["ball_id"].as_u64().map(|n| n.to_string()).as_deref()
+                                == Some(sid.as_str())
+                    }) {
+                        objs.push(entry);
+                    }
+                };
+
+                // Static structures, stations, ruins, and monoliths are often category 2
+                // (Celestial / Large Collidable Object or Structure) so `skip_category_ids: [2]`
+                // excludes them. When sunlit, merge static solid objects from `list_overview`, and
+                // if still short on cover, query `list_collision_objects` (only real collision
+                // meshes, zero non-solid scenery flood) and filtered `list_nearby(group_ids:
+                // [226, 319])` before caching.
                 if snapshot.external_k >= CRAFT_VERIFIED_SHADE_K
-                    && let Ok(ov) = client
-                    .call("list_overview", json!({"query": "Station", "limit": 10}))
-                    .await
                     && let Some(objs) = nearby["objects"].as_array_mut()
                 {
-                    for st in [&ov["objects"], &ov["entries"]]
-                        .into_iter()
-                        .filter_map(Value::as_array)
-                        .flatten()
+                    let has_any_before_ov = objs.iter().any(is_solid_occluder_entry);
+                    let nearest_before_ov_m = objs
+                        .iter()
+                        .filter(|obj| is_solid_occluder_entry(obj))
+                        .filter_map(|obj| obj["distance"].as_f64())
+                        .fold(f64::INFINITY, f64::min);
+                    if (!has_any_before_ov
+                        || (snapshot.speed <= 5.0 && nearest_before_ov_m > 100_000.0))
+                        && let Ok(ov) = client
+                            .call("list_overview", json!({"limit": 50}))
+                            .await
                     {
-                        let within = st["distance"].as_f64().is_some_and(|d| d <= 300_000.0);
-                        let is_station = st["type_name"]
-                            .as_str()
-                            .is_some_and(|t| t.contains("Station"))
-                            || st["group_name"]
-                                .as_str()
-                                .is_some_and(|g| g.contains("Station"));
-                        let sid = st["ball_id"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| st["ball_id"].as_u64().map(|n| n.to_string()));
-                        if within
-                            && is_station
-                            && let Some(sid) = sid
-                            && !objs.iter().any(|o| {
-                                o["ball_id"].as_str() == Some(sid.as_str())
-                                    || o["ball_id"].as_u64().map(|n| n.to_string()).as_deref()
-                                        == Some(sid.as_str())
-                            })
+                        for st in [&ov["objects"], &ov["entries"]]
+                            .into_iter()
+                            .filter_map(Value::as_array)
+                            .flatten()
                         {
-                            objs.push(st.clone());
+                            let within = st["distance"].as_f64().is_some_and(|d| d <= 300_000.0);
+                            if !within || st["lootable"] == true {
+                                continue;
+                            }
+                            let category = st["category_name"].as_str().unwrap_or("");
+                            let group = st["group_name"].as_str().unwrap_or("");
+                            let type_name = st["type_name"].as_str().unwrap_or("");
+                            let excluded = category.eq_ignore_ascii_case("Ship")
+                                || category.eq_ignore_ascii_case("Drone")
+                                || group.eq_ignore_ascii_case("Dungeon Decor")
+                                || type_name.eq_ignore_ascii_case("Dungeon Decor")
+                                || group.eq_ignore_ascii_case("Cloud")
+                                || group.eq_ignore_ascii_case("Cosmic Anomaly")
+                                || group.eq_ignore_ascii_case("Effect Beacon")
+                                || group.eq_ignore_ascii_case("Wreck")
+                                || group.eq_ignore_ascii_case("Cargo Container")
+                                || group.eq_ignore_ascii_case("Spawn Container")
+                                || type_name.contains("Container");
+                            if !excluded {
+                                let mut tagged = st.clone();
+                                if let Some(map) = tagged.as_object_mut() {
+                                    map.insert("_overview_occluder".into(), json!(true));
+                                }
+                                push_unique(objs, tagged);
+                            }
+                        }
+                    }
+
+                    let has_any_before_coll = objs.iter().any(is_solid_occluder_entry);
+                    let nearest_solid_m = objs
+                        .iter()
+                        .filter(|obj| is_solid_occluder_entry(obj))
+                        .filter_map(|obj| obj["distance"].as_f64())
+                        .fold(f64::INFINITY, f64::min);
+                    if (!has_any_before_coll
+                        || (snapshot.speed <= 5.0 && nearest_solid_m > 100_000.0))
+                        && let Ok(coll) = client.call("list_collision_objects", json!({})).await
+                    {
+                        for co in coll["objects"].as_array().into_iter().flatten() {
+                            let type_name = co["type_name"].as_str().unwrap_or("");
+                            let group = co["group_name"].as_str().unwrap_or("");
+                            let category = co["category_name"].as_str().unwrap_or("");
+                            let parts = ["boxes", "pieces", "spheres"]
+                                .iter()
+                                .filter_map(|k| co[k].as_u64())
+                                .sum::<u64>();
+                            let dist = co["distance"]
+                                .as_f64()
+                                .or_else(|| co["gap"].as_f64())
+                                .unwrap_or(0.0);
+                            if parts == 0
+                                || dist > 300_000.0
+                                || type_name.eq_ignore_ascii_case("Dungeon Decor")
+                                || group.eq_ignore_ascii_case("Dungeon Decor")
+                                || category.eq_ignore_ascii_case("Ship")
+                                || category.eq_ignore_ascii_case("Drone")
+                                || type_name.eq_ignore_ascii_case("Assembly")
+                            {
+                                continue;
+                            }
+                            let mut tagged = co.clone();
+                            if let Some(map) = tagged.as_object_mut() {
+                                map.entry("distance").or_insert_with(|| json!(dist));
+                                map.insert("_collision_occluder".into(), json!(true));
+                            }
+                            push_unique(objs, tagged);
+                        }
+                    }
+
+                    let has_any_solid = objs.iter().any(is_solid_occluder_entry);
+                    if !has_any_solid
+                        && let Ok(lco) = client
+                            .call(
+                                "list_nearby",
+                                json!({"distance": 300_000.0, "group_ids": [226, 319]}),
+                            )
+                            .await
+                    {
+                        for entry in lco["objects"].as_array().into_iter().flatten() {
+                            let within = entry["distance"].as_f64().is_none_or(|d| d <= 300_000.0);
+                            let type_name = entry["type_name"].as_str().unwrap_or("");
+                            let group = entry["group_name"].as_str().unwrap_or("");
+                            if !within
+                                || type_name.eq_ignore_ascii_case("Dungeon Decor")
+                                || group.eq_ignore_ascii_case("Dungeon Decor")
+                                || type_name.contains("Invisible")
+                                || type_name.contains("Guide Path")
+                            {
+                                continue;
+                            }
+                            let mut tagged = entry.clone();
+                            if let Some(map) = tagged.as_object_mut() {
+                                map.insert("_lco_occluder".into(), json!(true));
+                            }
+                            push_unique(objs, tagged);
                         }
                     }
                 }
@@ -1733,24 +1871,12 @@ async fn build_live_world_state_inner(
             .into_iter()
             .flatten()
             .filter_map(|obj| {
+                if !is_solid_occluder_entry(obj) {
+                    return None;
+                }
                 let category = obj["category_name"].as_str().unwrap_or("");
                 let group = obj["group_name"].as_str().unwrap_or("");
                 let type_name = obj["type_name"].as_str().unwrap_or("");
-                if category.eq_ignore_ascii_case("Ship")
-                    || category.eq_ignore_ascii_case("Drone")
-                    || group.eq_ignore_ascii_case("Dungeon Decor")
-                {
-                    return None;
-                }
-                let is_solid = category.eq_ignore_ascii_case("Asteroid")
-                    || category.eq_ignore_ascii_case("Structure")
-                    || group.contains("Station")
-                    || type_name.contains("Station")
-                    || group.contains("Wreck")
-                    || type_name.contains("Wreck");
-                if !is_solid {
-                    return None;
-                }
                 let ball_id = obj["ball_id"]
                     .as_str()
                     .map(str::to_owned)
@@ -1759,6 +1885,8 @@ async fn build_live_world_state_inner(
                 let despawnable = group.contains("Wreck") || type_name.contains("Wreck");
                 let label = if !type_name.is_empty() {
                     type_name.to_owned()
+                } else if !group.is_empty() {
+                    group.to_owned()
                 } else {
                     category.to_owned()
                 };
@@ -4586,5 +4714,118 @@ tier = "hunter"
         assert_eq!(station.name, "Supply Station");
         assert!(!station.despawnable);
         assert!((station.radius_m - 300.0).abs() < 1.0, "expected ~300 m radius, got {}", station.radius_m);
+    }
+
+    #[tokio::test]
+    async fn staggered_poll_calls_unfiltered_list_landmarks_once_and_filters_suns_locally() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 30_000_001, "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default(
+            "list_landmarks",
+            json!({
+                "landmarks": [
+                    {"kind": "Sun", "name": "Star A", "position": [0.0, 0.0, 0.0]},
+                    {"kind": "Star", "name": "Star B", "position": [10_000_000.0, 0.0, 0.0]},
+                    {"kind": "Planet", "name": "Planet I", "position": [1_000_000.0, 0.0, 0.0]},
+                    {"kind": "Stargate", "name": "Stargate (SYS-B)", "position": [2_000_000.0, 0.0, 0.0]},
+                    {"kind": "Station", "name": "Supply Station", "position": [200_000.0, 0.0, 0.0]},
+                    {"kind": "Watcher", "name": "Watcher", "position": [0.0, 500_000.0, 0.0]}
+                ]
+            }),
+        );
+
+        let limits = SafetyLimits::default();
+        let overlay = LocalOverlay::default();
+        let mut cache = StaggeredPollCache::new();
+        for _ in 0..3 {
+            let (snap, extras) = read_live_tick_batch(&mut client, &limits, &mut cache).await.unwrap();
+            let ws = build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache).await;
+            assert_eq!(ws.suns, vec![[0.0, 0.0, 0.0], [10_000_000.0, 0.0, 0.0]]);
+        }
+        let lm_calls: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "list_landmarks")
+            .collect();
+        assert_eq!(lm_calls.len(), 1, "list_landmarks must be called once per solar system");
+        assert_eq!(lm_calls[0].arguments, json!({}), "list_landmarks must be unfiltered {{}}");
+    }
+
+    #[tokio::test]
+    async fn sunlit_ship_discovers_large_category2_ruin_slab_via_collision_without_station_name() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_abilities", json!({"modules": [], "ship_powered": true}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        // Large monolith/ruin slab that is category 2 (skipped by skip_category_ids: [2]) and
+        // NOT named Station, plus a Dungeon Decor object that must still be ignored.
+        client.set_default(
+            "list_collision_objects",
+            json!({
+                "objects": [
+                    {"ball_id": "7701", "type_name": "Dungeon Decor", "boxes": 0, "pieces": 500, "gap": 50.0},
+                    {"ball_id": "7702", "type_name": "Monolith Slab", "boxes": 12, "pieces": 180, "gap": 180.0}
+                ]
+            }),
+        );
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({
+                "distance": 180.0,
+                "centre_distance": 580.0,
+                "direction": [0.0, 0.0, 1.0]
+            }),
+        );
+        client.set_default("get_collision_shapes", json!({"shapes": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+
+        let snap = snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [500_000.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 464.8, "internal": 470.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1_891.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let ws = build_live_world_state(&mut client, &snap, &[]).await;
+        assert!(
+            ws.occluders.iter().all(|o| o.ball_id != "7701"),
+            "Dungeon Decor must remain excluded"
+        );
+        let slab = ws
+            .occluders
+            .iter()
+            .find(|o| o.ball_id == "7702")
+            .expect("large category-2 Monolith Slab from list_collision_objects must be discovered as cover");
+        assert_eq!(slab.name, "Monolith Slab");
+        assert!((slab.radius_m - 400.0).abs() < 1.0, "got {}", slab.radius_m);
+        let ways = crate::exec::shade::ways_into_shade(&ws);
+        assert!(!ways.is_empty(), "ship must compute a shade point behind the monolith slab");
     }
 }

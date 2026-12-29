@@ -300,11 +300,37 @@ async fn execute_cast_depth(
     let snap = read_safety_snapshot(client, &options.limits).await?;
     let here = snap.position.unwrap_or([0.0; 3]);
     let (args, dest_pos, resolved_tid, hop_dist, label) = if let Some(g) = gate_to {
-        let gate = resolve_stargate(client, g).await?;
-        let tid = gate
-            .target_id
-            .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
-        (json!({"target_id": tid}), None, Some(tid), 0.0, format!("gate_to:{g}"))
+        match resolve_stargate(client, g).await {
+            Ok(gate) => {
+                let tid = gate
+                    .target_id
+                    .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
+                (json!({"target_id": tid}), None, Some(tid), 0.0, format!("gate_to:{g}"))
+            }
+            Err(live_err) => {
+                if let Some(lm) = options
+                    .atlas
+                    .as_ref()
+                    .and_then(|at| at.find_landmark(snap.solar_system_id, g, Some("gate")))
+                {
+                    let p = lm.position;
+                    let dist = norm(sub(p, here));
+                    if let Some(there) = already_there(&format!("gate_to:{g}"), dist, options) {
+                        return Ok(there);
+                    }
+                    options.check_destination(snap.solar_system_id, p)?;
+                    if dist < MULTIHOP_LEAP_MIN_M && options.along.is_empty() {
+                        return on_heap(|| {
+                            fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)
+                        })
+                        .await;
+                    }
+                    (hop(here, p), Some(p), None, dist, format!("gate_to:{g}"))
+                } else {
+                    return Err(live_err);
+                }
+            }
+        }
     } else if let Some(p) = point {
         let dist = norm(sub(p, here));
         if let Some(there) = already_there("point", dist, options) {
@@ -388,7 +414,17 @@ async fn execute_cast_depth(
             let split_target = match dest_pos {
                 Some(p) => Some(p),
                 None if gate_to.is_some() => {
-                    resolve_target_position(client, here, gate_to, resolved_tid, &args, quoted_m).await
+                    resolve_target_position(
+                        client,
+                        snap.solar_system_id,
+                        options.atlas.as_ref(),
+                        here,
+                        gate_to,
+                        resolved_tid,
+                        &args,
+                        quoted_m,
+                    )
+                    .await
                 }
                 None => None,
             };
@@ -483,7 +519,19 @@ async fn execute_cast_depth(
             {
                 let split_target = match dest_pos {
                     Some(p) => Some(p),
-                    None => resolve_target_position(client, here, gate_to, resolved_tid, &args, quoted_m).await,
+                    None => {
+                        resolve_target_position(
+                            client,
+                            snap.solar_system_id,
+                            options.atlas.as_ref(),
+                            here,
+                            gate_to,
+                            resolved_tid,
+                            &args,
+                            quoted_m,
+                        )
+                        .await
+                    }
                 };
                 if let Some(p) = split_target {
                     return on_heap(|| {
@@ -602,7 +650,17 @@ async fn execute_cast_depth(
             let split_target = match dest_pos {
                 Some(p) => Some(p),
                 None if split_depth < max_split_depth => {
-                    resolve_target_position(client, here, gate_to, resolved_tid, &args, quoted_m).await
+                    resolve_target_position(
+                        client,
+                        snap.solar_system_id,
+                        options.atlas.as_ref(),
+                        here,
+                        gate_to,
+                        resolved_tid,
+                        &args,
+                        quoted_m,
+                    )
+                    .await
                 }
                 None => None,
             };
@@ -800,8 +858,11 @@ fn candidate_hop_usable(
 
 /// Resolves a 3D world position for a `gate_to` or `target_id` cast so long or mid-way-blocked
 /// gate casts can split or dogleg through an intermediate open-space point just like `go_home`.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_target_position(
     client: &mut impl GhostClient,
+    solar_system_id: u64,
+    atlas: Option<&ghost_world::Atlas>,
     here: Vec3,
     gate_to: Option<&str>,
     target_id: Option<u64>,
@@ -830,6 +891,11 @@ async fn resolve_target_position(
                 return Some(pos);
             }
         }
+    }
+    if let (Some(at), Some(g)) = (atlas, gate_to)
+        && let Some(lm) = at.find_landmark(solar_system_id, g, Some("gate"))
+    {
+        return Some(lm.position);
     }
     if let Ok(plot) = client.call("cast_plot", args.clone()).await {
         let _ = client.call("cast_abort", json!({})).await;

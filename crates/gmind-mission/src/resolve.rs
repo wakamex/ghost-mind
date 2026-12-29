@@ -194,6 +194,38 @@ pub async fn resolve_assembly(
     })
 }
 
+/// Resolves a named static landmark from loaded `atlas` / `landmarks.json` as a fallback when
+/// live `list_nearby` / `list_overview` cannot see the target yet.
+pub(crate) fn resolve_landmark_fallback(
+    atlas: Option<&ghost_world::Atlas>,
+    solar_system_id: u64,
+    target: &Target,
+) -> Option<ghost_world::AtlasLandmark> {
+    let atlas = atlas?;
+    match target {
+        Target::ByType(spec) => atlas
+            .find_landmark(solar_system_id, &spec.type_name, None)
+            .cloned(),
+        _ => None,
+    }
+}
+
+/// Computes an anti-sun shade coordinate behind a static landmark using `atlas` star positions.
+pub(crate) fn landmark_anti_sun_point(
+    atlas: Option<&ghost_world::Atlas>,
+    solar_system_id: u64,
+    landmark: &ghost_world::AtlasLandmark,
+    clearance_m: f64,
+) -> Option<Vec3> {
+    let stars = &atlas?.system(solar_system_id)?.stars;
+    let nearest_sun = stars
+        .iter()
+        .copied()
+        .min_by(|a, b| norm(sub(*a, landmark.position)).total_cmp(&norm(sub(*b, landmark.position))))?;
+    let radius_m = landmark.radius_m.unwrap_or(500.0).max(0.0);
+    anti_sun_point(landmark.position, radius_m, nearest_sun, clearance_m)
+}
+
 /// Resolves `target` against live space objects, preferring the nearest match.
 pub async fn resolve_target(client: &mut impl GhostClient, target: &Target) -> Result<ResolvedTarget> {
     match target {
@@ -577,7 +609,7 @@ pub async fn compute_anti_sun_shade_point(
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("get_ship_state missing ship position")?;
 
-    let landmarks = client.call("list_landmarks", json!({"kind": "sun"})).await?;
+    let landmarks = client.call("list_landmarks", json!({})).await?;
     let suns: Vec<[f64; 3]> = landmarks["landmarks"]
         .as_array()
         .into_iter()
@@ -585,7 +617,7 @@ pub async fn compute_anti_sun_shade_point(
         .filter(|l| {
             l["kind"]
                 .as_str()
-                .is_none_or(|k| k.eq_ignore_ascii_case("sun") || k.eq_ignore_ascii_case("star"))
+                .is_some_and(|k| k.eq_ignore_ascii_case("sun") || k.eq_ignore_ascii_case("star"))
         })
         .filter_map(|l| parse_vec3(&l["position"]))
         .collect();

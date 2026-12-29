@@ -932,10 +932,29 @@ pub fn default_atlas_path() -> Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from("atlas.json")))
 }
 
-/// Loads the default local persistent `Atlas` if present, else returns an empty `Atlas`.
+/// Returns the sibling `landmarks.json` path beside an `overlay.toml` or `atlas.json` path.
+pub fn landmarks_path_beside(path: &Path) -> PathBuf {
+    path.with_file_name("landmarks.json")
+}
+
+/// Loads the default local persistent `Atlas` if present, merging any sibling `landmarks.json`
+/// beside `atlas.json` or `overlay.toml` when present (ignoring missing files).
 pub fn load_default_atlas() -> Result<ghost_world::Atlas> {
     let path = default_atlas_path()?;
-    ghost_world::Atlas::load(&path)
+    let mut atlas = ghost_world::Atlas::load(&path)?;
+    let mut candidates = vec![landmarks_path_beside(&path)];
+    if let Ok(overlay) = default_overlay_path() {
+        let beside_overlay = landmarks_path_beside(&overlay);
+        if !candidates.contains(&beside_overlay) {
+            candidates.push(beside_overlay);
+        }
+    }
+    for lm_path in candidates {
+        if let Ok(Some(table)) = ghost_world::LandmarksTable::load(&lm_path) {
+            atlas.merge_landmarks(&table);
+        }
+    }
+    Ok(atlas)
 }
 
 /// Acquires an exclusive sibling `.lock` file beside `overlay.toml` to serialize read-modify-write

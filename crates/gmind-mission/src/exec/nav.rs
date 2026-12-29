@@ -17,7 +17,8 @@ use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::raid::{Raid, Target as RaidTarget};
 use crate::resolve::{
-    ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told, resolve_ability, resolve_target,
+    SHADE_GAP_M, ShadeGeometry, compute_anti_sun_shade_point, parse_vec3, place_told,
+    resolve_ability, resolve_target,
 };
 use crate::runner::{POINT_GAP_M, RunOptions};
 use crate::safety::{
@@ -27,8 +28,10 @@ use crate::safety::{
 use crate::step::Target;
 use anyhow::{Context, Result, bail, ensure};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
+use ghost_world::leap::plan_shaded_transit;
 use ghost_world::safety_filter::ChainState;
 use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
+use ghost_world::thermal::ThermalModel;
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -881,6 +884,7 @@ pub(crate) async fn travel_near_for_drill(
             min_leap_m: DRILL_LEAP_MIN_M,
             leap_into: true,
             leap_only: true,
+            plan_shaded: false,
         };
         travel_styled(client, &spot(front), band_m, None, None, style, ctx).await?;
     }
@@ -900,6 +904,7 @@ pub(crate) async fn travel_point_fast(
         min_leap_m: DRILL_LEAP_MIN_M,
         leap_into: true,
         leap_only: false,
+        plan_shaded: false,
     };
     travel_styled(client, &spot(destination), gap_m, None, None, style, ctx).await
 }
@@ -924,6 +929,10 @@ pub(crate) async fn fly_into_shade(
 }
 
 /// Leap + sublight travel to `destination` within `gap_m`:
+/// - On long sunlit flights that would reach the thermal warning ceiling (`overheat_at - margin`,
+///   typically `450 K`) in one leg, plans shade-to-shade cooling hops across live visible occluders
+///   plus Atlas remembered shades (`plan_shaded_transit`), stopping to cool at each intermediate
+///   shade before continuing; refuses before departing when no safe shade chain exists.
 /// - For distances `>= MULTIHOP_LEAP_MIN_M` when an online Leap module is available and the
 ///   capacitor covers the leg, flies one Leap leg that ends a few km short (`LeapLeg`).
 /// - Re-reads the remaining distance after each leg and finishes the final approach sublight.
@@ -937,7 +946,79 @@ pub async fn travel_point_multihop(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    travel(client, &spot(destination), gap_m, None, None, ctx).await
+    let style = TravelStyle {
+        plan_shaded: true,
+        ..TravelStyle::default()
+    };
+    travel_styled(client, &spot(destination), gap_m, None, None, style, ctx).await
+}
+
+/// Waits at an intermediate shade cooling stop until internal temperature falls to the stop's
+/// equilibrium/target floor (respecting binary-star shade ambient temperature) and capacitor
+/// recovers enough charge for the next leg.
+async fn cool_at_transit_stop(
+    client: &mut impl GhostClient,
+    stop_point: Vec3,
+    cool_target_k: f64,
+    warning_k: f64,
+    next_cap_mj: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let options = ctx.options;
+    let sunlit_k = ctx.limits.sunlit_k;
+    let poll = options.poll_interval.max(Duration::from_millis(200));
+    let max_polls = 240usize;
+    let mut settled_in_sun = 0usize;
+    for _ in 0..max_polls {
+        if let Some((is_stop, reason)) = pending_signal(options, &ctx.limits) {
+            if is_stop {
+                bail!("shaded transit cooling stopped cleanly: {reason}");
+            }
+            return Err(
+                break_off(client, "aborted during shaded transit cooling", &[reason]).await,
+            );
+        }
+        let snap = ctx.read(client).await?;
+        verify_snapshot(
+            client,
+            &snap,
+            ctx.baseline_hull_damage,
+            &ctx.limits,
+            options,
+            "aborted during shaded transit cooling",
+        )
+        .await?;
+        if !snap.is_shaded(sunlit_k) {
+            if snap.speed < 1.0 {
+                settled_in_sun += 1;
+                if settled_in_sun >= 2 {
+                    let why = format!("it was {:.0} K at cooling stop", snap.external_k);
+                    options.no_shade.add(
+                        client,
+                        options.active_goal_id.as_deref(),
+                        &snap,
+                        stop_point,
+                        &why,
+                    );
+                    return Err(NoWay(format!("cooling stop stood in sunlight: {why}")).into());
+                }
+            }
+        } else {
+            settled_in_sun = 0;
+            // Respect binary-star shade ambient floor (`external_k + 25 K`) so cooling never waits
+            // indefinitely below what the shadow can actually reach.
+            let cool_floor_k = (snap.external_k + 25.0)
+                .max(cool_target_k)
+                .min((warning_k - 30.0).max(50.0));
+            let cap_goal_mj = next_cap_mj.min(snap.capacitor_capacity * 0.95);
+            let cap_ready = cap_goal_mj <= 0.0 || snap.capacitor >= cap_goal_mj;
+            if snap.internal_k <= cool_floor_k && cap_ready {
+                return Ok(());
+            }
+        }
+        let _ = client.wait_event(&["came_to_rest"], poll).await;
+    }
+    Ok(())
 }
 
 /// How often the ship flies aside when something is in the line of its cast, each time as far as the game looks.
@@ -1014,6 +1095,7 @@ struct TravelStyle {
     min_leap_m: f64,
     leap_into: bool,
     leap_only: bool,
+    plan_shaded: bool,
 }
 
 impl Default for TravelStyle {
@@ -1022,6 +1104,7 @@ impl Default for TravelStyle {
             min_leap_m: MULTIHOP_LEAP_MIN_M,
             leap_into: false,
             leap_only: false,
+            plan_shaded: false,
         }
     }
 }
@@ -1194,6 +1277,123 @@ async fn travel_styled(
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
+            // On the first hop of a long sunlit transit, reuse the already-built `WorldState`
+            // (zero extra RPCs on safe direct legs) to plan shade-to-shade cooling stops when a
+            // direct leg would reach the thermal warning ceiling (typically 450 K).
+            if hops == 1 && style.plan_shaded && !snap.heat_immune {
+                let atlas_has_sunlight = ctx
+                    .options
+                    .atlas
+                    .as_ref()
+                    .and_then(|at| at.system(snap.solar_system_id))
+                    .is_some_and(|sys| sys.frostline_m.is_some());
+                if !snap.is_shaded(sunlit_k) || atlas_has_sunlight {
+                    let warning_k =
+                        (snap.overheat_at_k - ctx.limits.overheat_margin_k).max(100.0);
+                    let sunlit_k_env = if !snap.is_shaded(sunlit_k) {
+                        snap.external_k
+                    } else {
+                        ws.sunlit_external_k
+                    };
+                    let thermal = ThermalModel {
+                        sunlit_external_k: sunlit_k_env,
+                        ..ThermalModel::default()
+                    };
+                    if sunlit_k_env + thermal.flight_offset_k >= warning_k {
+                        let cool_target_k = if snap.is_shaded(sunlit_k) {
+                            (snap.external_k + 25.0).max(80.0)
+                        } else {
+                            80.0
+                        }
+                        .min((warning_k - 40.0).max(50.0));
+                        let candidates: Vec<Vec3> = crate::exec::shade::ways_into_shade(&ws)
+                            .into_iter()
+                            .filter(|&p| {
+                                ctx.options.check_destination(snap.solar_system_id, p).is_ok()
+                                    && danger_at(p).is_none()
+                            })
+                            .collect();
+                        let plan = plan_shaded_transit(
+                            here,
+                            destination,
+                            &candidates,
+                            &ws.ship_params,
+                            &thermal,
+                            snap.internal_k,
+                            warning_k,
+                            cool_target_k,
+                            gap_m,
+                        );
+                        if !plan.reachable {
+                            return Err(NoWay(plan.reason).into());
+                        }
+                        if !plan.direct_safe {
+                            let stops = plan.legs.iter().filter(|l| l.is_cooling_stop).count();
+                            ctx.options.log_decision(
+                                "shaded_transit_plan",
+                                json!({
+                                    "legs": plan.legs.len(),
+                                    "cooling_stops": stops,
+                                    "direct_peak_k": plan.direct_peak_k.round(),
+                                    "warning_k": warning_k.round(),
+                                    "reason": plan.reason,
+                                }),
+                            );
+                            let mut total_hops = 0usize;
+                            let mut total_leaps = 0usize;
+                            for idx in 0..plan.legs.len() {
+                                let leg = &plan.legs[idx];
+                                if leg.is_cooling_stop {
+                                    let leg_done = Box::pin(travel(
+                                        client,
+                                        &spot(leg.to),
+                                        SHADE_GAP_M,
+                                        None,
+                                        None,
+                                        ctx,
+                                    ))
+                                    .await?;
+                                    total_hops +=
+                                        leg_done["hops"].as_u64().unwrap_or(0) as usize;
+                                    total_leaps +=
+                                        leg_done["leaps_used"].as_u64().unwrap_or(0) as usize;
+                                    let next_cap_mj = plan
+                                        .legs
+                                        .get(idx + 1)
+                                        .map(|next| next.cap_used_mj * 1.15)
+                                        .unwrap_or(0.0);
+                                    cool_at_transit_stop(
+                                        client,
+                                        leg.to,
+                                        cool_target_k,
+                                        warning_k,
+                                        next_cap_mj,
+                                        ctx,
+                                    )
+                                    .await?;
+                                } else {
+                                    let mut done = Box::pin(travel(
+                                        client,
+                                        &spot(destination),
+                                        gap_m,
+                                        None,
+                                        None,
+                                        ctx,
+                                    ))
+                                    .await?;
+                                    total_hops += done["hops"].as_u64().unwrap_or(0) as usize;
+                                    total_leaps +=
+                                        done["leaps_used"].as_u64().unwrap_or(0) as usize;
+                                    done["hops"] = json!(total_hops);
+                                    done["leaps_used"] = json!(total_leaps);
+                                    done["cooling_stops"] = json!(stops);
+                                    return Ok(done);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let ChainState::Open { reason, .. } = chain_state {
                 return Err(break_off(client, "aborted before multi-hop Leap", &[reason]).await);
             }
@@ -2668,6 +2868,59 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "detour hook took {:?} instead of timing out quickly",
             started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sunlit_multihop_travel_plans_cooling_stops_across_rocks_and_arrives_below_warning_temp() {
+        // 420 km sunlit flight at 560 K (Twin Booster Leap ~7 km/s) with two rocks along the
+        // corridor (140 km and 280 km, both within 300 km live view). Direct flight heats past
+        // 450 K; planning cooling stops behind the two rocks lets the ship cool at each stop
+        // and reach the destination without tripping 450 K escape.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.sun_k = 560.0;
+        game.sunny_k = 100.0;
+        game.rock = Some(([500_000.0, 0.0, 140_000.0], 200.0));
+        game.others = vec![("rock-mid-2", [500_000.0, 0.0, 280_000.0], 200.0)];
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        let goal = [500_000.0, 0.0, 420_000.0];
+        let done = travel_point_multihop(&mut game, goal, 500.0, &mut ctx)
+            .await
+            .expect("multi-rock sunlit transit must plan cooling stops and arrive");
+        assert!(
+            done["cooling_stops"].as_u64().unwrap_or(0) >= 1,
+            "expected at least one intermediate cooling stop: {done}"
+        );
+        assert!(
+            norm(sub(game.position, goal)) <= 600.0,
+            "ship did not arrive at goal: {:?}",
+            game.position
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sunlit_multihop_travel_with_no_usable_shade_chain_refuses_before_departing() {
+        // 420 km sunlit flight at 560 K with no reachable rock or atlas shade anywhere in range.
+        // Must refuse before issuing fly_to instead of flying blindly into a 450 K heat escape.
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.sun_k = 560.0;
+        game.sunny_k = 100.0;
+        game.rock = Some(([9e9, 0.0, 0.0], 60.0));
+        game.others.clear();
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        let err = travel_point_multihop(&mut game, [500_000.0, 0.0, 420_000.0], 500.0, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no safe shade chain"),
+            "expected pre-departure shade-chain refusal, got: {err:#}"
+        );
+        assert!(
+            game.flown_from.is_empty(),
+            "must refuse before departing; flew from {:?}",
+            game.flown_from
         );
     }
 }

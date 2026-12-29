@@ -9,8 +9,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::shapes::{Vec3, dot, scale, sub};
-use crate::thermal::{HEAT_GRACE_FILL_S, SAFE_PEAK_GRACE, SHADOW_TEMP_K, ThermalModel, seconds_to_temp};
+use crate::shapes::{Vec3, dot, norm, scale, sub};
+use crate::thermal::{
+    HEAT_GRACE_FILL_S, SAFE_PEAK_GRACE, SHADOW_TEMP_K, ThermalModel, predict_temp_after,
+    seconds_to_temp,
+};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 /// Ramp duration when engaging Leap (1.0 s smoothstep ramp).
 pub const LEAP_RAMP_SECONDS: f64 = 1.0;
@@ -521,6 +526,292 @@ pub fn simulate_leap_leg(
     }
 }
 
+/// One leg inside a multi-hop shade-to-shade sunlit transit plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadedTransitLeg {
+    pub from: Vec3,
+    pub to: Vec3,
+    /// True when `to` is an intermediate cooling shade stop rather than the final destination.
+    pub is_cooling_stop: bool,
+    pub distance_m: f64,
+    pub flight_s: f64,
+    pub start_internal_k: f64,
+    pub peak_internal_k: f64,
+    pub cap_used_mj: f64,
+    /// Estimated shade wait (max of thermal cooldown and capacitor recharge) at `to` (s).
+    pub cooldown_s: f64,
+}
+
+/// Result of planning a sunlit flight with optional intermediate shade cooling stops.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadedTransitPlan {
+    pub reachable: bool,
+    pub direct_safe: bool,
+    pub legs: Vec<ShadedTransitLeg>,
+    pub direct_peak_k: f64,
+    pub max_single_leg_m: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TransitHeapState {
+    cost: f64,
+    node: usize,
+}
+
+impl PartialEq for TransitHeapState {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost.to_bits() == other.cost.to_bits() && self.node == other.node
+    }
+}
+
+impl Eq for TransitHeapState {}
+
+impl Ord for TransitHeapState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| other.node.cmp(&self.node))
+    }
+}
+
+impl PartialOrd for TransitHeapState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Plans a direct or multi-hop shade-to-shade sunlit flight from `start` to `goal` over
+/// `candidate_shades` (live visible occluder shade points plus Atlas remembered shades).
+///
+/// Every leg keeps predicted peak internal temperature strictly below `warning_k` (for example
+/// `450 K`, below the `500 K` overheat cliff) and respects Leap capacitor endurance so a long
+/// sunlit flight cools at intermediate shade points instead of tripping a mid-flight heat escape.
+/// When no safe shade chain exists, returns `reachable = false` with an actionable `reason`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_shaded_transit(
+    start: Vec3,
+    goal: Vec3,
+    candidate_shades: &[Vec3],
+    ship: &LeapShipParams,
+    thermal: &ThermalModel,
+    initial_internal_k: f64,
+    warning_k: f64,
+    cool_target_k: f64,
+    gap_m: f64,
+) -> ShadedTransitPlan {
+    let sunlit_eq = thermal.sunlit_external_k + thermal.flight_offset_k;
+    let shade_eq = SHADOW_TEMP_K + thermal.idle_offset_k;
+    let cool_k = cool_target_k.clamp(shade_eq + 10.0, (warning_k - 25.0).max(shade_eq + 10.0));
+    let can_leap = ship.has_online_leap && ship.online_boosters > 0 && ship.leap_speed_mps > 200.0;
+    let cruise_mps = ship.cruise_speed_mps.max(25.0);
+
+    let leg_flight_and_cap = |d: f64| -> (f64, f64) {
+        if can_leap && d >= MIN_LEAP_DISTANCE_M {
+            let kin = simulate_leap_leg(ship, d, gap_m, 0.8, false);
+            (kin.total_flight_s + 2.0, kin.cap_used_mj)
+        } else {
+            (d / cruise_mps, 0.0)
+        }
+    };
+
+    let cooled_time_to_warn = seconds_to_temp(cool_k, sunlit_eq, warning_k, thermal.tau_heat_s);
+    let max_therm_dist = if cooled_time_to_warn.is_finite() {
+        let speed = if can_leap { ship.leap_speed_mps.max(cruise_mps) } else { cruise_mps };
+        let overhead_s = if can_leap {
+            ship.stop_time_s(speed, cruise_mps.max(50.0), false) + 2.5
+        } else {
+            0.0
+        };
+        (speed * (cooled_time_to_warn - overhead_s).max(0.0)).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    let max_cap_dist = if can_leap {
+        ship.max_endurance_distance_m(0.10)
+    } else {
+        f64::INFINITY
+    };
+    let max_single_leg_m = max_therm_dist.min(max_cap_dist);
+
+    let direct_d = norm(sub(goal, start));
+    let (direct_flight_s, direct_cap_mj) = leg_flight_and_cap(direct_d);
+    let direct_peak_k =
+        predict_temp_after(initial_internal_k, sunlit_eq, direct_flight_s, thermal.tau_heat_s);
+    let direct_cap_ok = !can_leap
+        || direct_cap_mj <= 0.0
+        || ship.cap_max_mj <= 0.0
+        || direct_cap_mj <= ship.cap_mj.max(0.0) * 0.90;
+
+    if direct_peak_k < warning_k && direct_cap_ok {
+        return ShadedTransitPlan {
+            reachable: true,
+            direct_safe: true,
+            legs: vec![ShadedTransitLeg {
+                from: start,
+                to: goal,
+                is_cooling_stop: false,
+                distance_m: direct_d,
+                flight_s: direct_flight_s,
+                start_internal_k: initial_internal_k,
+                peak_internal_k: direct_peak_k,
+                cap_used_mj: direct_cap_mj,
+                cooldown_s: 0.0,
+            }],
+            direct_peak_k,
+            max_single_leg_m,
+            reason: "direct sunlit leg stays below warning temperature".into(),
+        };
+    }
+
+    // Build graph nodes: 0 = start, 1..k = deduplicated shade waypoints, last = goal.
+    let mut nodes: Vec<Vec3> = Vec::with_capacity(candidate_shades.len() + 2);
+    nodes.push(start);
+    for &sh in candidate_shades {
+        if !sh.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        if norm(sub(sh, start)) < 500.0 || norm(sub(sh, goal)) < 500.0 {
+            continue;
+        }
+        if nodes.iter().skip(1).any(|&prev| norm(sub(prev, sh)) < 500.0) {
+            continue;
+        }
+        nodes.push(sh);
+    }
+    let goal_idx = nodes.len();
+    nodes.push(goal);
+
+    let n = nodes.len();
+    let mut best_cost = vec![f64::INFINITY; n];
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut best_leg: Vec<Option<ShadedTransitLeg>> = vec![None; n];
+    let mut heap = BinaryHeap::new();
+    best_cost[0] = 0.0;
+    heap.push(TransitHeapState { cost: 0.0, node: 0 });
+
+    let eval_edge = |u: usize, v: usize| -> Option<(f64, ShadedTransitLeg)> {
+        let from = nodes[u];
+        let to = nodes[v];
+        let d = norm(sub(to, from));
+        if d < 1.0 {
+            return None;
+        }
+        let start_k = if u == 0 { initial_internal_k } else { cool_k };
+        let (flight_s, cap_used_mj) = leg_flight_and_cap(d);
+        let cap_budget = if u == 0 {
+            ship.cap_mj.max(0.0)
+        } else {
+            ship.cap_max_mj.max(ship.cap_mj.max(0.0))
+        };
+        if can_leap && cap_used_mj > 0.0 && ship.cap_max_mj > 0.0 && cap_used_mj > cap_budget * 0.90 {
+            return None;
+        }
+        let peak_k = predict_temp_after(start_k, sunlit_eq, flight_s, thermal.tau_heat_s);
+        if peak_k >= warning_k {
+            return None;
+        }
+        let is_cooling_stop = v != goal_idx;
+        let cooldown_s = if is_cooling_stop {
+            let cool_wait = seconds_to_temp(peak_k, shade_eq, cool_k, thermal.tau_cool_s);
+            let cool_wait = if cool_wait.is_finite() { cool_wait.max(0.0) } else { 0.0 };
+            let cap_after = (cap_budget - cap_used_mj).max(0.0);
+            let cap_wait = cap_recharge_wait_s(
+                cap_after,
+                ship.cap_max_mj,
+                ship.cap_max_mj,
+                DEFAULT_CAP_RECHARGE_MW,
+            );
+            cool_wait.max(cap_wait)
+        } else {
+            0.0
+        };
+        let edge_cost = flight_s + 0.25 * cooldown_s + 15.0;
+        Some((
+            edge_cost,
+            ShadedTransitLeg {
+                from,
+                to,
+                is_cooling_stop,
+                distance_m: d,
+                flight_s,
+                start_internal_k: start_k,
+                peak_internal_k: peak_k,
+                cap_used_mj,
+                cooldown_s,
+            },
+        ))
+    };
+
+    while let Some(TransitHeapState { cost, node }) = heap.pop() {
+        if cost > best_cost[node] {
+            continue;
+        }
+        if node == goal_idx {
+            break;
+        }
+        for nxt in 1..n {
+            if nxt == node {
+                continue;
+            }
+            if let Some((ec, leg)) = eval_edge(node, nxt) {
+                let nc = cost + ec;
+                if nc < best_cost[nxt] {
+                    best_cost[nxt] = nc;
+                    parent[nxt] = Some(node);
+                    best_leg[nxt] = Some(leg);
+                    heap.push(TransitHeapState { cost: nc, node: nxt });
+                }
+            }
+        }
+    }
+
+    if !best_cost[goal_idx].is_finite() {
+        let shade_count = goal_idx.saturating_sub(1);
+        let max_leg_str = if max_single_leg_m.is_finite() {
+            format!("{:.1} km", max_single_leg_m * 0.001)
+        } else {
+            "unbounded".into()
+        };
+        return ShadedTransitPlan {
+            reachable: false,
+            direct_safe: false,
+            legs: Vec::new(),
+            direct_peak_k,
+            max_single_leg_m,
+            reason: format!(
+                "refused sunlit transit ({:.1} km, direct peak {:.0} K >= warning {:.0} K): no safe shade chain found across {shade_count} candidate shade(s) (max safe leg {max_leg_str})",
+                direct_d * 0.001,
+                direct_peak_k,
+                warning_k,
+            ),
+        };
+    }
+
+    let mut legs = Vec::new();
+    let mut walk = goal_idx;
+    while walk != 0 {
+        if let Some(leg) = best_leg[walk].clone() {
+            legs.push(leg);
+        }
+        walk = parent[walk].unwrap_or(0);
+    }
+    legs.reverse();
+    let stops = legs.iter().filter(|l| l.is_cooling_stop).count();
+    ShadedTransitPlan {
+        reachable: true,
+        direct_safe: false,
+        legs,
+        direct_peak_k,
+        max_single_leg_m,
+        reason: format!(
+            "planned {stops} shade cooling stop(s) to keep peak temperature below {:.0} K (direct would hit {:.0} K)",
+            warning_k, direct_peak_k
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,5 +834,46 @@ mod tests {
                 assert!(off.abs() < 20.0, "{leap_mps} m/s: {off:.1} m off after {hold_s:.1} s");
             }
         }
+    }
+
+    #[test]
+    fn shaded_transit_plans_cooling_stops_across_sunlit_rocks_and_refuses_empty_sun() {
+        let ship = LeapShipParams {
+            mass_kg: 1_800_000.0,
+            agility: 2.1,
+            cruise_speed_mps: 77.7,
+            leap_speed_mps: 2_000.0,
+            cap_mj: 250.0,
+            cap_max_mj: 250.0,
+            leap_cap_drain_mw: DEFAULT_LEAP_CAP_DRAIN_MW,
+            fuel_units: 500.0,
+            leap_fuel_rate_per_s: 0.03,
+            brake_decel_mps2: 0.0,
+            has_online_leap: true,
+            online_boosters: 2,
+        };
+        let thermal = ThermalModel {
+            sunlit_external_k: 560.0,
+            tau_heat_s: 45.0,
+            tau_cool_s: 45.0,
+            ..ThermalModel::default()
+        };
+        let start = [0.0, 0.0, 0.0];
+        let goal = [180_000.0, 0.0, 0.0];
+        let shades = vec![[60_000.0, 0.0, 0.0], [120_000.0, 0.0, 0.0]];
+
+        // With two rocks along the 180 km sunlit path, direct exceeds 450 K but 3x 60 km hops succeed.
+        let plan = plan_shaded_transit(start, goal, &shades, &ship, &thermal, 100.0, 450.0, 80.0, 100.0);
+        assert!(plan.reachable && !plan.direct_safe, "{plan:?}");
+        assert_eq!(plan.legs.len(), 3, "expected 2 cooling stops + final leg: {plan:?}");
+        assert!(plan.legs[0].is_cooling_stop && plan.legs[1].is_cooling_stop && !plan.legs[2].is_cooling_stop);
+        for leg in &plan.legs {
+            assert!(leg.peak_internal_k < 450.0, "every planned leg must stay below 450 K: {leg:?}");
+        }
+
+        // With no usable shade along the 180 km sunlit path, refuse before leaving.
+        let empty = plan_shaded_transit(start, goal, &[], &ship, &thermal, 100.0, 450.0, 80.0, 100.0);
+        assert!(!empty.reachable && !empty.direct_safe, "{empty:?}");
+        assert!(empty.reason.contains("no safe shade chain"), "{}", empty.reason);
     }
 }

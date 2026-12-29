@@ -529,51 +529,74 @@ async fn execute_step_inner(
             point: _,
             gap,
             shade,
-        } => {
-            let resolved = resolve_target(client, target).await?;
-            if *shade == Some(true) {
-                let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
-                let place = compute_anti_sun_shade_point(client, &resolved.ball_id, clearance_m).await?;
-                let mut ctx = ExecContext::new(baseline_hull_damage, options);
-                let flight = on_heap(|| fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx));
-                let mut flown = flight.await?;
-                flown["target_ball_id"] = json!(resolved.ball_id);
-                flown["target_type"] = json!(resolved.type_name);
-                flown
-            } else {
-                let mut ctx = ExecContext::new(baseline_hull_damage, options);
-                on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
-                let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
-                let arrival = match options.drill_reach_m {
-                    Some(reach_m) => {
-                        on_heap(|| {
-                            fly_into_drill_reach(
-                                client,
-                                ball_id,
-                                gap_m,
-                                gap.is_some(),
-                                reach_m,
-                                options.drill_standoff_m,
-                                baseline_hull_damage,
-                                options,
-                            )
-                        })
-                        .await?
-                    }
-                    None => {
-                        let arrival = on_heap(|| fly_object_guarded(client, ball_id, gap_m, baseline_hull_damage, options));
-                        let arrival = arrival.await?;
-                        ensure_arrived(client).await?;
-                        arrival
-                    }
-                };
-                json!({
-                    "target_ball_id": resolved.ball_id,
-                    "target_type": resolved.type_name,
-                    "external_k": arrival.external_k,
-                })
+        } => match resolve_target(client, target).await {
+            Ok(resolved) => {
+                if *shade == Some(true) {
+                    let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
+                    let place = compute_anti_sun_shade_point(client, &resolved.ball_id, clearance_m).await?;
+                    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+                    let flight = on_heap(|| fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx));
+                    let mut flown = flight.await?;
+                    flown["target_ball_id"] = json!(resolved.ball_id);
+                    flown["target_type"] = json!(resolved.type_name);
+                    flown
+                } else {
+                    let mut ctx = ExecContext::new(baseline_hull_damage, options);
+                    on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
+                    let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
+                    let arrival = match options.drill_reach_m {
+                        Some(reach_m) => {
+                            on_heap(|| {
+                                fly_into_drill_reach(
+                                    client,
+                                    ball_id,
+                                    gap_m,
+                                    gap.is_some(),
+                                    reach_m,
+                                    options.drill_standoff_m,
+                                    baseline_hull_damage,
+                                    options,
+                                )
+                            })
+                            .await?
+                        }
+                        None => {
+                            let arrival = on_heap(|| fly_object_guarded(client, ball_id, gap_m, baseline_hull_damage, options));
+                            let arrival = arrival.await?;
+                            ensure_arrived(client).await?;
+                            arrival
+                        }
+                    };
+                    json!({
+                        "target_ball_id": resolved.ball_id,
+                        "target_type": resolved.type_name,
+                        "external_k": arrival.external_k,
+                    })
+                }
             }
-        }
+            Err(live_err) => {
+                let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
+                let sys_id = ship["solar_system_id"].as_u64().unwrap_or(0);
+                let Some(lm) = crate::resolve::resolve_landmark_fallback(options.atlas.as_ref(), sys_id, target) else {
+                    return Err(live_err);
+                };
+                let dest = if *shade == Some(true) {
+                    let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
+                    crate::resolve::landmark_anti_sun_point(options.atlas.as_ref(), sys_id, &lm, clearance_m)
+                        .unwrap_or(lm.position)
+                } else {
+                    lm.position
+                };
+                options.check_destination(sys_id, dest)?;
+                let mut ctx = ExecContext::new(baseline_hull_damage, options);
+                let gap_m = if *shade == Some(true) { POINT_GAP_M } else { gap.unwrap_or(OBJECT_GAP_M) };
+                let mut flown = on_heap(|| fly_point(client, dest, gap_m, &mut ctx)).await?;
+                flown["source"] = json!("landmarks");
+                flown["landmark_kind"] = json!(lm.kind);
+                flown["landmark_name"] = json!(lm.name);
+                flown
+            }
+        },
         Step::Travel {
             point: Some(point),
             gap,
@@ -683,6 +706,13 @@ async fn execute_step_inner(
                 bail!("no \"{object_type}\" found within {:.0} km", r / 1000.0);
             }
             if let Some(why) = left.as_ref().filter(|_| taken == 0) {
+                if object_type.eq_ignore_ascii_case("Salvageable Wreckage")
+                    || object_type.eq_ignore_ascii_case("Cuttable Container Debris")
+                {
+                    bail!(
+                        "took no \"{object_type}\": {why} (Salvageable Wreckage / Cuttable Container Debris is cut with `harvest` to produce Debris, not picked up whole or looted)"
+                    );
+                }
                 bail!("took no \"{object_type}\": {why}");
             }
             json!({"type": object_type, "taken": taken, "units": units, "left": left})
@@ -2044,6 +2074,78 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(report.steps[0].detail["skipped"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn travel_falls_back_to_landmarks_json_when_out_of_view_and_prefers_live_when_visible() {
+        let mut atlas = ghost_world::Atlas::default();
+        let table: ghost_world::LandmarksTable = serde_json::from_value(json!({
+            "schema_version": 1,
+            "updated_ms": 1_700_000_000_000u64,
+            "systems": {
+                "30000001": {
+                    "name": "SYS-TEST",
+                    "landmarks": [
+                        {"kind": "sun", "name": "Star", "position": [0.0, 0.0, 0.0]},
+                        {"kind": "station", "name": "Supply Station", "position": [10_500.0, 0.0, 0.0], "radius_m": 400.0}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        atlas.merge_landmarks(&table);
+
+        // 1. Out of live view (list_nearby + list_overview empty) -> resolves via landmarks.json.
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 30_000_001, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        let steps = parse_mission_str(
+            r#"[{"do": "travel", "target": {"type": "Supply Station"}, "gap": 100}]"#,
+        )
+        .unwrap();
+        let report = run_mission(
+            &mut client,
+            &steps,
+            &RunOptions {
+                atlas: Some(atlas.clone()),
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.steps[0].detail["source"], json!("landmarks"));
+        assert_eq!(report.steps[0].detail["point"], json!([10_500.0, 0.0, 0.0]));
+
+        // 2. When live list_nearby reports the station, fresh live telemetry wins over landmarks.json.
+        let mut live_client = MockClient::new();
+        seed_safe_space(&mut live_client);
+        live_client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 30_000_001, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        live_client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "live-st-1", "type_name": "Supply Station", "category_name": "Structure", "distance": 1_200.0}]}),
+        );
+        let live_report = run_mission(
+            &mut live_client,
+            &steps,
+            &RunOptions {
+                atlas: Some(atlas),
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_report.steps[0].detail["target_ball_id"], json!("live-st-1"));
+        assert!(live_report.steps[0].detail.get("source").is_none());
     }
 
 }
