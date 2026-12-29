@@ -425,6 +425,17 @@ pub(crate) async fn check_pre_apply_safety(
                 );
             }
 
+            if let Some((harvest_idx, kind)) = steps.iter().enumerate().find_map(|(i, ps)| match &ps.step {
+                Step::Harvest { kind, .. } => Some((i, kind.as_str())),
+                _ => None,
+            }) && !steps[..harvest_idx]
+                .iter()
+                .any(|ps| crate::exec::harvest::step_may_change_hold_room(&ps.step))
+                && let Some(why) = crate::exec::harvest::harvest_hold_room_error(&cargo, kind)
+            {
+                bail!("plan refused: {why}");
+            }
+
             if touches_cargo
                 && let Some(containers) = cargo["containers"].as_array()
                 && !containers.is_empty()
@@ -1406,5 +1417,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(twin_plan.required_salves, 0, "cold 200 km leg at 7,116 m/s needs 0 salves");
+    }
+
+    #[tokio::test]
+    async fn pre_apply_refuses_harvest_with_only_non_ore_dedicated_space_and_accepts_ore_hold() {
+        let make_client = |containers: Value| {
+            let mut client = MockClient::new();
+            seed_space(&mut client);
+            client.set_default(
+                "list_modules",
+                json!({"modules": [{"module_id": 101, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}]}),
+            );
+            client.set_default(
+                "list_charges",
+                json!({"loaded": {"type_name": "M-Lens", "health": 0.9}, "available": []}),
+            );
+            client.set_default(
+                "list_cargo",
+                json!({
+                    "items": [{"type_name": "Thermal Salve", "quantity": 5.0}],
+                    "containers": containers
+                }),
+            );
+            client
+        };
+        let steps = json!([
+            {"do": "cast", "point": [1_000_000.0, 0.0, 0.0]},
+            {"do": "harvest", "kind": "Spar", "max_cuts": 1},
+            {"do": "shade"}
+        ]);
+        let (_, planned, _) = merge_mission_stack(&alone(&steps.to_string())).unwrap();
+        let limits = crate::safety::SafetyLimits::default();
+
+        let mut bad = make_client(json!([
+            {"container_id": 1, "name": "Cargo Hold #A", "dedicated": false, "free": 0.8},
+            {"container_id": 2, "name": "Ore Hold #B", "dedicated": true, "free": 0.9},
+            {"container_id": 3, "name": "Crude Matter Hold #C", "dedicated": true, "free": 177.9}
+        ]));
+        let snap = read_safety_snapshot(&mut bad, &limits).await.unwrap();
+        let err = format!(
+            "{:#}",
+            check_pre_apply_safety(&mut bad, &planned, &snap, &limits, 0)
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("no hold has room for another unit of ore"), "{err}");
+        assert!(err.contains("Cargo Hold #A 0.8 m3 free"), "{err}");
+        assert!(err.contains("Crude Matter Hold #C 177.9 m3 free"), "{err}");
+
+        let mut good = make_client(json!([
+            {"container_id": 1, "name": "Cargo Hold #A", "dedicated": false, "free": 0.8},
+            {"container_id": 2, "name": "Ore Hold #B", "dedicated": true, "free": 177.9}
+        ]));
+        let snap = read_safety_snapshot(&mut good, &limits).await.unwrap();
+        check_pre_apply_safety(&mut good, &planned, &snap, &limits, 0)
+            .await
+            .unwrap();
     }
 }

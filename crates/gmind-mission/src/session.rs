@@ -1164,6 +1164,31 @@ fn waits_for(goal_id: &str) -> RangeInclusive<Duration> {
     }
 }
 
+/// Returns the asteroid/debris `kind` of the next upcoming `Step::Harvest` in `goal_id`'s
+/// remaining sequence when no earlier step after the current cursor can change hold room or
+/// switch ships. Used to refuse casts/transit before spending fuel when no accepting hold has room.
+fn upcoming_unprepared_harvest_kind<'a>(goals: &'a [ActiveGoal], goal_id: &str) -> Option<&'a str> {
+    let goal = goals.iter().find(|g| g.id == goal_id)?;
+    let GoalKind::Sequence { steps, cursor } = &goal.goal else {
+        return None;
+    };
+    for later in steps.get(*cursor + 1..).into_iter().flatten() {
+        match later {
+            GoalKind::DelegatedStep { step, .. } => {
+                if let Step::Harvest { kind, .. } = step.as_ref() {
+                    return Some(kind.as_str());
+                }
+                if crate::exec::harvest::step_may_change_hold_room(step) {
+                    return None;
+                }
+            }
+            GoalKind::CraftOrder { .. } | GoalKind::FinishOrders => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether a mission step needs the post-gate-jump cloak ended before it can run.
 fn step_needs_uncloaked(step: &Step) -> bool {
     matches!(
@@ -5232,6 +5257,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Sees an order through. A step of a goal can keep this loop for minutes, and the machines go on meanwhile.
     async fn carry_out(&mut self, Order { win, options, action, .. }: &Order, tick: &mut Tick) -> Result<Value> {
         if let ShipCommand::ExecuteStep { step, .. } = &win.command
+            && matches!(
+                **step,
+                Step::Cast { .. }
+                    | Step::LaidCast { .. }
+                    | Step::DuoCast { .. }
+                    | Step::StaticCast { .. }
+                    | Step::Travel { .. }
+                    | Step::Route { .. }
+                    | Step::Jump { .. }
+                    | Step::Shield { up: false, .. }
+            )
+            && let Some(kind) = upcoming_unprepared_harvest_kind(&self.state.goals, &win.goal_id)
+            && let Ok(cargo) = self.client.call("list_cargo", json!({})).await
+            && let Some(why) = crate::exec::harvest::harvest_hold_room_error(&cargo, kind)
+        {
+            anyhow::bail!("refused before {} for upcoming harvest of \"{kind}\": {why}", step.kind());
+        }
+        if let ShipCommand::ExecuteStep { step, .. } = &win.command
             && self.signals.is_cloaked()
             && step_needs_uncloaked(step)
         {
@@ -5473,6 +5516,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 // (the ship's shield is up)
                 "held_still",
                 "no harvestable",
+                "no hold has room for another unit of ",
                 UNMET,
                 NO_TARGET,
                 NO_SHIP,

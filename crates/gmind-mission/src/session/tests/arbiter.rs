@@ -2094,3 +2094,95 @@ async fn daemon_watch_immobile_probes_dock_status_and_logs_captured_on_stationar
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(start_paused = true)]
+async fn daemon_refuses_harvest_cast_before_casting_when_only_non_ore_dedicated_hold_has_room() {
+    let dir = temp_dir("harvest_preflight_hold_full");
+    let mission = json!([
+        {"do": "cast", "point": [1_000_000.0, 0.0, 0.0]},
+        {"do": "harvest", "kind": "Spar", "max_cuts": 1},
+        {"do": "shade"}
+    ])
+    .to_string();
+    put_on_stack(&dir, &mission);
+
+    let mut client = gmind_client::MockClient::new();
+    client.set_default("get_ship_state", json!({
+        "in_space": true, "ball_id": "self-1", "solar_system_id": 42,
+        "position": [10_000.0, 0.0, 0.0], "speed": 0.0, "speed_fraction": 0.0, "max_speed": 77.0, "mode": 2
+    }));
+    client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default("get_vitals", json!({
+        "hull_hp": 5000.0, "hull_damage": 0.0, "capacitor": 500.0, "capacitor_capacity": 500.0,
+        "fuel": 1500.0, "fuel_capacity": 1500.0
+    }));
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({
+        "containers": [
+            {"container_id": 1, "name": "Cargo Hold #A", "dedicated": false, "free": -4.37},
+            {"container_id": 2, "name": "Cargo Hold #B", "dedicated": false, "free": 0.8},
+            {"container_id": 3, "name": "Ore Hold #C", "dedicated": true, "free": 0.9},
+            {"container_id": 4, "name": "Crude Matter Hold #D", "dedicated": true, "free": 177.9}
+        ],
+        "items": []
+    }));
+    client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let cfg = DaemonConfig {
+        stack_file: dir.join("stack.toml"),
+        control_file: dir.join("daemon.control.json"),
+        status_file: dir.join("daemon.status.json"),
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: None,
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::from_secs(1),
+        max_ticks: 4,
+    };
+    let opts = RunOptions {
+        poll_interval: Duration::ZERO,
+        log: Some(sink.clone()),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await
+    .unwrap();
+    sink.flush();
+    drop(opts);
+    drop(sink);
+
+    // Must never issue any cast command or quote.
+    assert!(
+        !client.history().iter().any(|c| c.command == "cast" || c.command == "get_cast_quote"),
+        "must refuse before casting: {:?}",
+        client.history().iter().map(|c| &c.command).collect::<Vec<_>>()
+    );
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let failed: Vec<&str> = log_text
+        .lines()
+        .filter(|l| l.contains("\"name\":\"goal_failed\""))
+        .collect();
+    assert_eq!(failed.len(), 1, "expected 1 fatal goal_failed: {log_text}");
+    assert!(failed[0].contains("refused before cast for upcoming harvest of \\\"Spar\\\""), "{}", failed[0]);
+    assert!(failed[0].contains("Cargo Hold #A -4.4 m3 free"), "{}", failed[0]);
+    assert!(failed[0].contains("Ore Hold #C 0.9 m3 free"), "{}", failed[0]);
+    assert!(failed[0].contains("free space cannot take ore: Crude Matter Hold #D 177.9 m3 free"), "{}", failed[0]);
+    assert!(failed[0].contains("\"attempts\":1"), "must fail on attempt 1 without retries: {}", failed[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

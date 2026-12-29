@@ -23,7 +23,7 @@ use crate::safety::{
     SafetySnapshot, read_safety_snapshot,
     verify_unknown_player_speeds,
 };
-use crate::step::Target;
+use crate::step::{Step, Target};
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{Sphere, Vec3, add, norm, parse_id_string, scale, sub};
 use gmind_client::GhostClient;
@@ -253,10 +253,113 @@ fn cargo_yield_worth(cargo: &Value, yields: &BTreeMap<String, f64>) -> f64 {
     total
 }
 
-/// Whether a hold has room for one more unit of ore, which takes up 1 m3.
-fn has_room(cargo: &Value) -> bool {
-    let is_open = |hold: &Value| hold["dedicated"] != true && hold["free"].as_f64().is_none_or(|free| free >= 1.0);
-    cargo["containers"].as_array().is_none_or(|holds| holds.iter().any(is_open))
+/// Whether `kind` harvests non-ore salvage debris rather than asteroid ore/regoliths.
+pub(crate) fn is_debris_harvest_kind(kind: &str) -> bool {
+    kind.to_ascii_lowercase().contains("debris")
+}
+
+/// Whether a cargo container from `list_cargo` can accept the yield of harvesting `kind`.
+///
+/// General (`dedicated != true`) holds accept everything. Dedicated `Ore Hold`s accept
+/// asteroid ore (and fill first with it), while non-ore salvage debris requires a general hold
+/// and other dedicated holds (such as Crude Matter Hold or Fuel Bay) cannot take asteroid ore.
+pub(crate) fn hold_accepts_harvest(hold: &Value, kind: &str) -> bool {
+    if hold["dedicated"] != true {
+        return true;
+    }
+    if is_debris_harvest_kind(kind) {
+        return false;
+    }
+    hold["name"]
+        .as_str()
+        .is_some_and(|n| n.to_ascii_lowercase().contains("ore hold"))
+}
+
+/// Whether a mission step between transit and `Step::Harvest` can legitimately free cargo room,
+/// rearrange containers, or switch to another hull before mining begins.
+pub(crate) fn step_may_change_hold_room(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::BoardShip { .. }
+            | Step::CanPut { .. }
+            | Step::Dock { .. }
+            | Step::Craft { .. }
+            | Step::FinishOrders { .. }
+            | Step::Install { .. }
+            | Step::InstallExterior { .. }
+            | Step::DeliverSection { .. }
+            | Step::DetachSection { .. }
+            | Step::MergeSection { .. }
+            | Step::MoveCargo { .. }
+            | Step::Refuel { .. }
+            | Step::LoadCharge { .. }
+            | Step::Use { .. }
+            | Step::Call { .. }
+    )
+}
+
+fn hold_label(hold: &Value) -> String {
+    if let Some(name) = hold["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    let prefix = if hold["dedicated"] == true {
+        "dedicated container"
+    } else {
+        "container"
+    };
+    match hold["container_id"].as_u64() {
+        Some(id) => format!("{prefix} {id}"),
+        None => prefix.to_owned(),
+    }
+}
+
+/// Returns `None` when at least one hold that accepts `kind`'s harvest yield has room for
+/// one unit (`>= 1.0 m3` free), or when `list_cargo` reports no `containers` array.
+/// Otherwise returns a diagnostic naming every full accepting bay and any non-accepting
+/// dedicated bay whose free space cannot take the yield.
+pub(crate) fn harvest_hold_room_error(cargo: &Value, kind: &str) -> Option<String> {
+    let holds = cargo["containers"].as_array()?;
+    if holds.is_empty() {
+        return None;
+    }
+    let debris = is_debris_harvest_kind(kind);
+    let yield_label = if debris { "Debris" } else { "ore" };
+    let mut full_accepting = Vec::new();
+    let mut unusable_free = Vec::new();
+    for hold in holds {
+        let free = hold["free"].as_f64();
+        if hold_accepts_harvest(hold, kind) {
+            if free.is_none_or(|f| f >= 1.0) {
+                return None;
+            }
+            full_accepting.push(format!("{} {:.1} m3 free", hold_label(hold), free.unwrap_or(0.0)));
+        } else if let Some(f) = free
+            && f >= 1.0
+        {
+            unusable_free.push(format!("{} {:.1} m3 free", hold_label(hold), f));
+        }
+    }
+    let mut parts = Vec::new();
+    if !full_accepting.is_empty() {
+        let bay_kind = if debris { "general" } else { "ore-accepting" };
+        parts.push(format!("full {bay_kind} holds: {}", full_accepting.join(", ")));
+    }
+    if !unusable_free.is_empty() {
+        parts.push(format!(
+            "free space cannot take {yield_label}: {}",
+            unusable_free.join(", ")
+        ));
+    }
+    let suffix = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join("; "))
+    };
+    Some(format!("no hold has room for another unit of {yield_label}{suffix}"))
 }
 
 /// Where the ship last saw each rock from. The game lists only what the ship has a clear line to. Neither rocks
@@ -1055,8 +1158,8 @@ pub async fn execute_harvest(
             break;
         }
         let before_cut = client.call("list_cargo", json!({})).await?;
-        if !has_room(&before_cut) {
-            hold_full = Some("no hold has room for another unit of ore".to_owned());
+        if let Some(why) = harvest_hold_room_error(&before_cut, params.kind) {
+            hold_full = Some(why);
             break;
         }
         let mut nearby = client
@@ -2757,5 +2860,41 @@ mod tests {
             .await
             .unwrap();
         assert!(res.used_up && !res.hit, "vanished rock must finish as used_up without hit: {res:?}");
+    }
+
+    #[test]
+    fn harvest_hold_room_accepts_ore_hold_and_explains_full_and_unusable_bays() {
+        // 1. Dedicated Ore Hold with 177.9 m3 free accepts Spar ore even when both general holds are full.
+        let cargo_with_ore_hold = json!({
+            "containers": [
+                {"container_id": 1, "name": "Cargo Hold #A", "dedicated": false, "free": -4.37},
+                {"container_id": 2, "name": "Cargo Hold #B", "dedicated": false, "free": 0.8},
+                {"container_id": 3, "name": "Ore Hold #C", "dedicated": true, "free": 177.9},
+                {"container_id": 4, "name": "Ore Hold #D", "dedicated": true, "free": 0.9}
+            ]
+        });
+        assert_eq!(harvest_hold_room_error(&cargo_with_ore_hold, "Spar"), None);
+
+        // 2. Salvageable Debris cannot go into an Ore Hold: names full general holds and unusable Ore Hold.
+        let debris_err = harvest_hold_room_error(&cargo_with_ore_hold, "Salvageable Debris").unwrap();
+        assert!(debris_err.contains("Cargo Hold #A -4.4 m3 free"), "{debris_err}");
+        assert!(debris_err.contains("Cargo Hold #B 0.8 m3 free"), "{debris_err}");
+        assert!(debris_err.contains("free space cannot take Debris: Ore Hold #C 177.9 m3 free"), "{debris_err}");
+
+        // 3. When all general and Ore Holds are full and only a Crude Matter Hold has free space,
+        //    Spar harvest is refused with both the full bays and the unusable bay named.
+        let cargo_only_crude_free = json!({
+            "containers": [
+                {"container_id": 1, "name": "Cargo Hold #A", "dedicated": false, "free": -4.37},
+                {"container_id": 2, "name": "Cargo Hold #B", "dedicated": false, "free": 0.8},
+                {"container_id": 3, "name": "Ore Hold #C", "dedicated": true, "free": 0.9},
+                {"container_id": 4, "name": "Crude Matter Hold #D", "dedicated": true, "free": 177.9}
+            ]
+        });
+        let spar_err = harvest_hold_room_error(&cargo_only_crude_free, "Spar").unwrap();
+        assert!(spar_err.contains("no hold has room for another unit of ore"), "{spar_err}");
+        assert!(spar_err.contains("Cargo Hold #A -4.4 m3 free"), "{spar_err}");
+        assert!(spar_err.contains("Ore Hold #C 0.9 m3 free"), "{spar_err}");
+        assert!(spar_err.contains("free space cannot take ore: Crude Matter Hold #D 177.9 m3 free"), "{spar_err}");
     }
 }
