@@ -1051,6 +1051,8 @@ struct Aboard {
     feral_fight: FeralFightTrack,
     /// True while the ship is winning an active defensive player duel under `when_attacked = defend|fight`.
     in_duel: bool,
+    /// Last logged `(shooter_ball_id, rounded_hull_damage)` for deduplicating `friendly_fire_graze` alerts.
+    last_friendly_graze: Option<(String, i64)>,
 }
 
 /// Tracks hull loss and kills during an autonomous feral fight so the daemon breaks off if hull
@@ -2370,7 +2372,55 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if ws.docked || snap.speed >= 0.5 {
             self.signals.clear_cloak();
         }
-        let (is_attacked, base_hull) = self.note_attacks(&snap, &mut ws, &limits);
+        // Verify tribe-only Pipe 1 signal attribution BEFORE note_attacks drains self.signals so
+        // an unseen sniper or non-tribe attacker can never be masked by a nearby tribe mate.
+        let base_hull_peek = self
+            .ship
+            .base_hull
+            .map_or(snap.hull_damage, |(b, last)| b - (last - snap.hull_damage).max(0.0));
+        let verified_graze = if !self.escape.active && !self.signals.tells_of_hull_low() {
+            crate::friends::harmless_tribe_graze(&snap, base_hull_peek, &limits).filter(|_| {
+                let tribe_ids: HashSet<&str> = snap
+                    .aggressors
+                    .iter()
+                    .filter(|s| s.tribe_member)
+                    .map(|s| s.ball_id.as_str())
+                    .collect();
+                let tribe_names: HashSet<&str> = snap
+                    .aggressors
+                    .iter()
+                    .filter(|s| s.tribe_member && !s.name.is_empty())
+                    .map(|s| s.name.as_str())
+                    .collect();
+                self.signals
+                    .forget_tribe_graze(&tribe_ids, &tribe_names, !snap.aggressors.is_empty())
+            })
+        } else {
+            None
+        };
+        let (mut is_attacked, mut base_hull, hull_low) = self.note_attacks(&snap, &mut ws, &limits);
+        if !self.escape.active
+            && !hull_low
+            && let Some(graze) = verified_graze
+        {
+            let key = (graze.ball_id.clone(), snap.hull_damage.round() as i64);
+            if self.ship.last_friendly_graze.as_ref() != Some(&key) {
+                self.ship.last_friendly_graze = Some(key);
+                self.options.log_decision("friendly_fire_graze", graze.to_json());
+                self.options.say(&graze.summary());
+            }
+            is_attacked = false;
+            ws.threats.attacking_me = false;
+            ws.threats.under_active_fire = false;
+            ws.threats.targeting_me = false;
+            ws.threats.hull_damage_rose = false;
+            snap.aggressors.clear();
+            snap.all_players.retain(|p| !p.tribe_member);
+            snap.hit_by_another = false;
+            // Suppress escape on this tick while preserving `self.ship.base_hull` so sustained
+            // tribe fire crossing the 5% cumulative cap still escalates to a full escape.
+            base_hull = snap.hull_damage;
+        }
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
         let changes = self.stack.follow(&mut self.state, &mut self.failures, &mut self.status, None, &self.options);
@@ -2700,9 +2750,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         ws
     }
 
-    /// Takes up what the events tell of hits and locks. Returns whether there were any since the last tick that count, and
-    /// the hull damage that is no new hit.
-    fn note_attacks(&mut self, snap: &SafetySnapshot, ws: &mut WorldState, limits: &SafetyLimits) -> (bool, f64) {
+    /// Takes up what the events tell of hits and locks. Returns whether there were any since the last tick that count,
+    /// the hull damage that is no new hit, and whether `hull_low` fired.
+    fn note_attacks(&mut self, snap: &SafetySnapshot, ws: &mut WorldState, limits: &SafetyLimits) -> (bool, f64, bool) {
         let nearest = snap
             .all_players
             .iter()
@@ -2749,7 +2799,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let base_hull = hull_base(&mut self.ship.base_hull, snap.hull_damage, got_away);
         ws.threats.hull_damage_rose |= snap.hull_damage > base_hull + 0.5;
-        (hit || locked, base_hull)
+        (hit || locked, base_hull, hull_low)
     }
 
     /// Works out what the raiders around could do to a ship that is attacked, because their first shots come before the

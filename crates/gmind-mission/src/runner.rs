@@ -1026,12 +1026,23 @@ async fn execute_step_inner(
             ))
             .await?
         }
-        Step::LaidCast { system, point, size_ls, along, beside_parked } => {
+        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             if *beside_parked == Some(true) {
                 ctx.limits.beside_parked = true;
             }
-            on_heap(|| execute_laid_cast(client, system.as_deref(), *point, *size_ls, along, &mut ctx)).await?
+            on_heap(|| {
+                execute_laid_cast(
+                    client,
+                    system.as_deref(),
+                    *point,
+                    *size_ls,
+                    along,
+                    *one_way == Some(true),
+                    &mut ctx,
+                )
+            })
+            .await?
         }
         Step::DuoCast { role, partner, gate_to, point, target_id, refuel, gap_m, wait_s } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);

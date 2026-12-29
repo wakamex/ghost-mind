@@ -1299,7 +1299,7 @@ async fn travel_styled(
                         sunlit_external_k: sunlit_k_env,
                         ..ThermalModel::default()
                     };
-                    if sunlit_k_env + thermal.flight_offset_k >= warning_k {
+                    if sunlit_k_env + thermal.flight_offset_k >= snap.overheat_at_k {
                         let cool_target_k = if snap.is_shaded(sunlit_k) {
                             (snap.external_k + 25.0).max(80.0)
                         } else {

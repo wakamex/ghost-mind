@@ -2238,7 +2238,7 @@ async fn a_hot_ship_near_shade_with_rock_in_the_way_flies_sublight_and_settles_w
     let rock_pos = [500_000.0, 0.0, 0.0];
     let mut game = LeapGame::new(ship_pos, [500_000.0, 0.0, 9e4], 0.0);
     (game.rock, game.rock_hull) = (Some((rock_pos, 200.0)), None);
-    (game.sun_k, game.sunny_k, game.shade_k) = (457.8, 466.0, 178.2);
+    (game.sun_k, game.sunny_k, game.shade_k) = (520.0, 466.0, 178.2);
     game.ship.internal_k = 200.0;
     let (_, log) = watch_game(&mut game, "hot_near_shade_sublight", 90, None).await;
     assert_eq!(escapes(&log).len(), 1, "expected one clean shade escape, got {:?}", escapes(&log));
@@ -2254,7 +2254,7 @@ async fn a_hot_ship_near_shade_with_rock_in_the_way_flies_sublight_and_settles_w
     let far_ship = [492_000.0, 0.0, 0.0];
     let mut far = LeapGame::new(far_ship, [500_000.0, 0.0, 9e4], 0.0);
     (far.rock, far.rock_hull) = (Some((rock_pos, 200.0)), None);
-    (far.sun_k, far.sunny_k, far.shade_k) = (457.8, 466.0, 178.2);
+    (far.sun_k, far.sunny_k, far.shade_k) = (520.0, 466.0, 178.2);
     far.ship.internal_k = 200.0;
     let (_, far_log) = watch_game(&mut far, "hot_far_shade_blocked_leap_backoff", 180, None).await;
     if far.engaged.len() >= 2 {

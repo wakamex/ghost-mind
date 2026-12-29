@@ -404,8 +404,7 @@ pub fn evaluate_step_safety(
             None => "hit by someone who may be no raider, with other players in view".into(),
         });
     }
-    let heat_limit = (snapshot.overheat_at_k - limits.overheat_margin_k).max(0.0);
-    let at_overheat_margin = !snapshot.is_shaded(limits.sunlit_k) && snapshot.internal_k >= heat_limit;
+    let at_overheat_margin = snapshot.is_at_sunlit_overheat_margin(limits);
     if at_overheat_margin {
         reasons.push(format!(
             "internal temperature {:.1} K reached warning margin ({:.1} K below overheat {:.1} K) in sunlight",
@@ -568,6 +567,45 @@ pub(crate) fn check_step_snapshot<G: GhostClient>(
             });
         }
     };
+    if let Some(graze) = crate::friends::harmless_tribe_graze(snap, effective_baseline, limits) {
+        let tribe_ids: HashSet<&str> = snap
+            .aggressors
+            .iter()
+            .filter(|s| s.tribe_member)
+            .map(|s| s.ball_id.as_str())
+            .collect();
+        let tribe_names: HashSet<&str> = snap
+            .aggressors
+            .iter()
+            .filter(|s| s.tribe_member && !s.name.is_empty())
+            .map(|s| s.name.as_str())
+            .collect();
+        let confirmed = !snap.aggressors.is_empty();
+        let signals_ok = options
+            .signals
+            .as_ref()
+            .is_none_or(|sig| sig.forget_tribe_graze(&tribe_ids, &tribe_names, confirmed));
+        if signals_ok {
+            options.log_decision("friendly_fire_graze", graze.to_json());
+            let mut calm = snap.clone();
+            calm.aggressors.clear();
+            calm.hit_by_another = false;
+            calm.all_players.retain(|p| !p.tribe_member);
+            if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
+                &calm,
+                snap.hull_damage,
+                limits,
+                Some(&options.overlay),
+                options.atlas.as_ref(),
+            ) {
+                save_hull_base(client, state);
+                return Err(reasons);
+            }
+            // Keep pre-graze `base_hull` intact so sustained tribe fire crossing 5% escalates.
+            save_hull_base(client, state);
+            return Ok(());
+        }
+    }
     if let SafetyVerdict::Refuse(reasons) = evaluate_step_safety(
         snap,
         effective_baseline,
@@ -934,5 +972,76 @@ mod tests {
         signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "npc-mycena"}}), None);
         assert!(check_step_snapshot(&mut client, &snap, 0.0, &limits, &options).is_ok());
         assert!(!signals.tells_of_lock() && !signals.tells_of_hit());
+    }
+
+    #[tokio::test]
+    async fn check_step_snapshot_absorbs_minor_tribe_graze_and_aborts_when_damage_escalates() {
+        use crate::daemon::EventSignals;
+        use crate::exec::leap_game::LeapGame;
+
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        let signals = Arc::new(EventSignals::default());
+        let limits = SafetyLimits::default();
+        let options = RunOptions {
+            signals: Some(Arc::clone(&signals)),
+            limits: limits.clone(),
+            ..RunOptions::default()
+        };
+        let tribe_ship = crate::safety::NearbyShipSummary {
+            ball_id: "tribe-1".into(),
+            name: "TribeMate".into(),
+            ship_name: "MateHull".into(),
+            type_name: "Assembly".into(),
+            npc: false,
+            empty_hull: false,
+            distance_m: 2_600.0,
+            speed_mps: 10.0,
+            speed_known: true,
+            attacking_me: true,
+            targeting_me: true,
+            pilot_id: Some(77),
+            friend: true,
+            tribe_member: true,
+            attacks_from_afar: false,
+            position: None,
+            target_shield: None,
+        };
+        let mut snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 93.0}),
+            &json!({"ships": []}),
+            &limits,
+        );
+        snap.aggressors.push(tribe_ship.clone());
+        snap.all_players.push(tribe_ship);
+
+        signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "tribe-1"}}), None);
+        signals.ingest(
+            &json!({"event": "game_message", "payload": {"kind": "combat", "text": "93 from TribeMate - Cutting Laser - Hits"}}),
+            None,
+        );
+        assert!(
+            check_step_snapshot(&mut client, &snap, 0.0, &limits, &options).is_ok(),
+            "minor 1.6% tribe graze must not abort step"
+        );
+        assert!(!signals.tells_of_hit() && !signals.tells_of_lock());
+
+        // Sustained tribe fire crossing 5% cumulative hull loss (350 / 5,677 = 6.2%) aborts cleanly.
+        snap.hull_damage = 350.0;
+        let err = check_step_snapshot(&mut client, &snap, 0.0, &limits, &options).unwrap_err();
+        assert!(!err.is_empty(), "sustained tribe damage > 5% must abort step");
+
+        // A combat game_message naming a non-tribe shooter alongside a tribe mate MUST fail closed.
+        snap.hull_damage = 93.0;
+        signals.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "tribe-1"}}), None);
+        signals.ingest(
+            &json!({"event": "game_message", "payload": {"kind": "combat", "text": "93 from DistantSniper - Railgun - Hits"}}),
+            None,
+        );
+        let err = check_step_snapshot(&mut client, &snap, 0.0, &limits, &options).unwrap_err();
+        assert!(!err.is_empty(), "non-tribe shooter in combat game_message must fail closed");
+        assert!(signals.tells_of_hit(), "non-tribe hit flag must stay set after fail-closed refusal");
     }
 }

@@ -1247,6 +1247,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
             let (mut system, mut point, mut along) = (None, None, Vec::new());
             let mut size_ls = None;
             let mut beside_parked = None;
+            let mut one_way = None;
             let mut i = 1;
             while i < tokens.len() {
                 let tok = tokens[i].as_str();
@@ -1259,6 +1260,10 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                     along.push(name.to_owned());
                 } else if tok == "beside_parked" {
                     beside_parked = Some(true);
+                } else if tok == "one_way" {
+                    one_way = Some(true);
+                } else if let Some(flag) = value("one_way") {
+                    one_way = Some(flag.parse().context("invalid one_way")?);
                 } else if tok == "point" {
                     point = Some(parse_plain_point(&tokens[i + 1..])?);
                     i += 3;
@@ -1267,7 +1272,7 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
                 }
                 i += 1;
             }
-            Ok(Step::LaidCast { system, point, size_ls, along, beside_parked })
+            Ok(Step::LaidCast { system, point, size_ls, along, beside_parked, one_way })
         }
         "duo_cast" => {
             let mut role = None;
@@ -2432,7 +2437,7 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
         }
         Step::CrecheExit {} => Ok("creche_exit".into()),
-        Step::LaidCast { system, point, size_ls, along, beside_parked } => {
+        Step::LaidCast { system, point, size_ls, along, beside_parked, one_way } => {
             let mut s = "laid_cast".to_owned();
             if let Some(name) = system {
                 s.push_str(&format!(" system=\"{name}\""));
@@ -2448,6 +2453,9 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             if *beside_parked == Some(true) {
                 s.push_str(" beside_parked");
+            }
+            if *one_way == Some(true) {
+                s.push_str(" one_way");
             }
             Ok(s)
         }

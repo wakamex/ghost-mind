@@ -476,6 +476,74 @@ impl EventSignals {
         None
     }
 
+    /// Clears Pipe 1 `attacked_by`, `locked_by`, and `incoming_combat_hit` events that came
+    /// exclusively from a live tribe member during a harmless friendly-fire graze, while failing
+    /// closed (returning `false`) on `hull_low`, unattributed hits, or any non-tribe attacker/hit.
+    pub(crate) fn forget_tribe_graze(
+        &self,
+        tribe_ids: &HashSet<&str>,
+        tribe_names: &HashSet<&str>,
+        has_confirmed_tribe_aggressor: bool,
+    ) -> bool {
+        if self.tells_of_hull_low() || tribe_ids.is_empty() || !has_confirmed_tribe_aggressor {
+            return false;
+        }
+        let within = fight_so_far(self.feed.since_landing());
+        for (name, told) in [("attacked_by", &self.attacked_by), ("locked_by", &self.locked_by)] {
+            if !told.load(Ordering::Acquire) {
+                continue;
+            }
+            let recent = self.feed.recent(name, within);
+            let has_other_or_anon = recent.iter().any(|event| {
+                let id = &event["payload"]["ball_id"];
+                if let Some(s) = id.as_str().filter(|s| !s.is_empty()) {
+                    !tribe_ids.contains(s)
+                } else if let Some(n) = id.as_u64() {
+                    !tribe_ids.contains(n.to_string().as_str())
+                } else {
+                    true
+                }
+            });
+            if has_other_or_anon {
+                return false;
+            }
+        }
+        let is_tribe_hit = |text: &str| {
+            tribe_names
+                .iter()
+                .any(|name| !name.is_empty() && text.contains(name))
+                || (has_confirmed_tribe_aggressor && text.contains("from Some object"))
+        };
+        if self.incoming_combat_hit.load(Ordering::Acquire) {
+            let recent = self.feed.recent("game_message", within);
+            let hits: Vec<&str> = recent
+                .iter()
+                .map(|event| &event["payload"])
+                .filter(|payload| is_incoming_combat_hit(payload))
+                .filter_map(|payload| payload["text"].as_str())
+                .collect();
+            if hits.is_empty() || hits.iter().any(|text| !is_tribe_hit(text)) {
+                return false;
+            }
+        }
+        // Only clear flags once every pending Pipe 1 signal passed tribe-only verification.
+        for (name, told) in [("attacked_by", &self.attacked_by), ("locked_by", &self.locked_by)] {
+            if told.load(Ordering::Acquire) {
+                self.feed.forget(name, |_| true);
+                told.store(false, Ordering::Release);
+            }
+        }
+        if self.incoming_combat_hit.load(Ordering::Acquire) {
+            self.feed.forget("game_message", |event| {
+                event["payload"]["text"]
+                    .as_str()
+                    .is_some_and(is_tribe_hit)
+            });
+            self.incoming_combat_hit.store(false, Ordering::Release);
+        }
+        true
+    }
+
     pub(crate) fn tells_of_hit(&self) -> bool {
         let told = [&self.incoming_combat_hit, &self.attacked_by, &self.hull_low];
         told.into_iter().any(|told| told.load(Ordering::Acquire))

@@ -83,6 +83,7 @@ pub(crate) async fn execute_laid_cast(
     point: Option<Vec3>,
     size_ls: Option<f64>,
     along: &[String],
+    one_way: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let options = ctx.options;
@@ -130,7 +131,7 @@ pub(crate) async fn execute_laid_cast(
             crate::exec::shield::execute_shield(client, false, ctx).await?;
         }
         from = come_to_rest(client, ctx).await?;
-        from = lay(client, &goal, from, along, ctx).await?;
+        from = lay(client, &goal, from, along, one_way, ctx).await?;
         if !comes_down(client, &goal, &from, last, LOOKS, ctx).await? {
             bail!("laid cast to {} failed: the ship did not get there", goal.label);
         }
@@ -222,12 +223,13 @@ async fn lay(
     goal: &Goal,
     mut from: SafetySnapshot,
     along: &[String],
+    one_way: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<SafetySnapshot> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
     let order = loop {
-        let ready = ready_to_lay(client, goal, &from, along, ctx).await;
+        let ready = ready_to_lay(client, goal, &from, along, one_way, ctx).await;
         if along.is_empty()
             && left.len() < FLIGHTS_ASIDE
             && let Err(refused) = &ready
@@ -274,6 +276,7 @@ async fn ready_to_lay(
     goal: &Goal,
     from: &SafetySnapshot,
     along: &[String],
+    one_way: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<(Value, bool)> {
     let label = &goal.label;
@@ -310,7 +313,7 @@ async fn ready_to_lay(
         Place::System { .. } => false,
     };
     if !stays {
-        check_way_back(client, goal, from, quoted_m, left, ctx.options).await?;
+        check_way_back(client, goal, from, quoted_m, left, one_way, ctx.options).await?;
     }
     check_company(client, label, along, &ctx.limits).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
@@ -365,30 +368,37 @@ async fn check_way_back(
     from: &SafetySnapshot,
     quoted_m: f64,
     torches_left: f64,
+    one_way: bool,
     options: &RunOptions,
 ) -> Result<()> {
     let (label, policy, system_id) = (&goal.label, &options.overlay.fuel, goal.system_id());
-    if options.exempt_from_bingo || (system_id.is_some() && system_id == policy.home_system_id) {
+    if one_way || options.exempt_from_bingo || (system_id.is_some() && system_id == policy.home_system_id) {
         return Ok(());
     }
     let has_torches = torches_left >= TORCHES as f64;
     if let Some(id) = system_id {
-        let known = by_gates(client, json!({"query": label})).await;
-        if !known.as_ref().is_ok_and(|ids| ids.contains(&id)) {
-            let next_door = by_gates(client, json!({"max_jumps": 1})).await;
-            let is_cut_off = next_door.is_ok_and(|ids| ids.is_empty());
-            let Some(size_m) = size_here(client).await?.filter(|_| !is_cut_off) else {
-                return Ok(());
-            };
-            known?;
-            let chance = laid_cast_chance(size_m, quoted_m);
-            if !has_torches || chance < LAID_CAST_SURE {
-                bail!(
-                    "laid cast to {label} refused: no way back is known, neither by Stargates nor with the \
-                     {torches_left:.0} Torches left, which take {TORCHES} and hit this system with a chance \
-                     of {:.0}%",
-                    chance * 100.0
-                );
+        let has_home_gate_route = policy
+            .home_system_id
+            .and_then(|home_id| options.atlas.as_ref().and_then(|at| at.shortest_gate_route(id, home_id)))
+            .is_some();
+        if !has_home_gate_route {
+            let known = by_gates(client, json!({"query": label})).await;
+            if !known.as_ref().is_ok_and(|ids| ids.contains(&id)) {
+                let next_door = by_gates(client, json!({"max_jumps": 1})).await;
+                let is_cut_off = next_door.is_ok_and(|ids| ids.is_empty());
+                let Some(size_m) = size_here(client).await?.filter(|_| !is_cut_off) else {
+                    return Ok(());
+                };
+                known?;
+                let chance = laid_cast_chance(size_m, quoted_m);
+                if !has_torches || chance < LAID_CAST_SURE {
+                    bail!(
+                        "laid cast to {label} refused: no way back is known, neither by Stargates nor with the \
+                         {torches_left:.0} Torches left, which take {TORCHES} and hit this system with a chance \
+                         of {:.0}%",
+                        chance * 100.0
+                    );
+                }
             }
         }
     } else if !has_torches {
@@ -592,7 +602,7 @@ mod tests {
         options: &RunOptions,
     ) -> Result<Value> {
         let along: Vec<String> = along.iter().map(|name| (*name).to_owned()).collect();
-        execute_laid_cast(game, to.0, to.1, None, &along, &mut ExecContext::new(0.0, options)).await
+        execute_laid_cast(game, to.0, to.1, None, &along, false, &mut ExecContext::new(0.0, options)).await
     }
 
     const NEXT: (Option<&str>, Option<Vec3>) = (Some("SYS-B"), None);
@@ -705,7 +715,7 @@ mod tests {
             let (mut game, options) = (ship(), options());
             (game.laid.visited, game.laid.sizes[1]) = (visited, on_the_map);
             let mut ctx = ExecContext::new(0.0, &options);
-            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, size_ls, &[], &mut ctx).await;
+            let done = execute_laid_cast(&mut game, NEXT.0, NEXT.1, size_ls, &[], false, &mut ctx).await;
             assert_eq!(game.laid.laid.len(), usize::from(why.is_none()), "{on_the_map} {size_ls:?}: {done:?}");
             if let Some(why) = why {
                 assert!(done.unwrap_err().to_string().contains(why));
@@ -973,7 +983,7 @@ mod tests {
             (game.laid.unread, game.laid.by_gates) = (unread, by_gates);
             let size_ls = to.0.map(|_| 50_000.0);
             let mut ctx = ExecContext::new(0.0, &options);
-            let done = execute_laid_cast(&mut game, to.0, to.1, size_ls, &[], &mut ctx).await;
+            let done = execute_laid_cast(&mut game, to.0, to.1, size_ls, &[], false, &mut ctx).await;
             let err = format!("{:#}", done.unwrap_err());
             assert!(err.contains("has not loaded yet"), "{unread}: {err}");
             assert_eq!(game.laid.torches, 3, "{unread}");
@@ -1078,5 +1088,58 @@ mod tests {
         let formatted = crate::mission::format_mission_text(&doc).unwrap();
         assert!(formatted.contains("shield down beside_parked"), "{formatted}");
         assert!(formatted.contains("beside_parked"), "{formatted}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_allows_one_way_or_known_gate_route_to_home_without_return_to_origin() {
+        // Destination has no Stargate route back to origin and return chance to origin is < 99%.
+        let setup = || {
+            let mut game = ship();
+            game.laid.torches = 8; // 5 left after laying 3
+            game.laid.by_gates = false;
+            game
+        };
+
+        // 1. Default (one_way = false, no home gate route): refused when return chance < 99%.
+        let opts0 = options();
+        let mut refused = setup();
+        let mut ctx = ExecContext::new(0.0, &opts0);
+        let err = execute_laid_cast(&mut refused, NEXT.0, NEXT.1, None, &[], false, &mut ctx)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no way back is known"), "{err:#}");
+
+        // 2. one_way = true: passes cleanly without requiring a way back to origin.
+        let mut one_way_game = setup();
+        let mut ctx = ExecContext::new(0.0, &opts0);
+        execute_laid_cast(&mut one_way_game, NEXT.0, NEXT.1, None, &[], true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!((one_way_game.system_id(), one_way_game.laid.torches), (SYS_B, 5));
+
+        // 3. Known Stargate route from destination (SYS_B) to home_system_id in Atlas: passes
+        // automatically even with one_way = false.
+        let mut via_home = setup();
+        let mut opts = options();
+        let home_id = 30_000_099;
+        let mut overlay = (*opts.overlay).clone();
+        overlay.fuel.home_system_id = Some(home_id);
+        opts.overlay = std::sync::Arc::new(overlay);
+        let mut atlas = ghost_world::Atlas::default();
+        atlas.record_gate_link(SYS_B, Some("SYS-B"), home_id, Some("HOME"), 1_000);
+        opts.atlas = Some(atlas);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        execute_laid_cast(&mut via_home, NEXT.0, NEXT.1, None, &[], false, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!((via_home.system_id(), via_home.laid.torches), (SYS_B, 5));
+
+        // 4. Plain-text and JSON round-trip + comms single-order lint accept `one_way`.
+        let text = "mission \"Onward\"\nformat 1\nallow scopes observe, nav, cargo, ship\nallow actions laid_cast\n---\nlaid_cast system=\"30000002\" along=\"Partner\" one_way\n";
+        let doc = crate::mission::parse_mission_doc_str(text).unwrap();
+        let lint = crate::lint::lint_single_order(&doc);
+        assert!(!lint.has_errors(), "single-order lint must accept one_way: {:?}", lint.diagnostics);
+        let formatted = crate::mission::format_mission_text(&doc).unwrap();
+        assert!(formatted.contains("one_way"), "{formatted}");
     }
 }

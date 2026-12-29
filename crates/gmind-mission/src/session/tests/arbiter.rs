@@ -1575,6 +1575,8 @@ async fn session_loads_and_hot_reloads_landmarks_json_into_atlas() {
     )
     .await
     .unwrap();
+    sink.flush();
+    drop(opts);
     drop(sink);
 
     let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();

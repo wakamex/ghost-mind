@@ -902,6 +902,30 @@ impl SafetySnapshot {
         self.external_k < sunlit_k
     }
 
+    /// Whether the ship is in sunlight hot enough to push internal temperature past
+    /// `overheat_at_k` (or is already overheating / building heat grace) AND has reached the
+    /// thermal warning margin (`overheat_at_k - limits.overheat_margin_k`).
+    ///
+    /// Sunlight whose active-flight equilibrium (`external_k + flight_offset_k`, 20 K) stays
+    /// strictly below `overheat_at_k` (for example 465 K outside vs 500 K overheat) cannot
+    /// overheat the hull on its own, so it must not abort travel or trigger an escape cast while
+    /// `internal_k < overheat_at_k - 5 K` and `heat_grace == 0`.
+    pub fn is_at_sunlit_overheat_margin(&self, limits: &SafetyLimits) -> bool {
+        if self.is_shaded(limits.sunlit_k) {
+            return false;
+        }
+        let heat_limit = (self.overheat_at_k - limits.overheat_margin_k).max(0.0);
+        if self.internal_k < heat_limit {
+            return false;
+        }
+        let flight_offset_k = ghost_world::thermal::ThermalModel::default().flight_offset_k;
+        let sun_can_overheat = self.external_k + flight_offset_k >= self.overheat_at_k;
+        sun_can_overheat
+            || self.internal_k >= self.overheat_at_k - 5.0
+            || self.heat_grace > 0.0
+            || self.heat_triggered
+    }
+
     /// What the pilot has to know of the ships of the game around.
     pub fn warnings(&self) -> Vec<String> {
         raid::warnings(&self.npcs, self.as_target(&SafetyLimits::default()))
@@ -4827,5 +4851,31 @@ tier = "hunter"
         assert!((slab.radius_m - 400.0).abs() < 1.0, "got {}", slab.radius_m);
         let ways = crate::exec::shade::ways_into_shade(&ws);
         assert!(!ways.is_empty(), "ship must compute a shade point behind the monolith slab");
+    }
+
+    #[test]
+    fn sunlit_overheat_margin_ignores_sunlight_that_cannot_reach_overheat_limit() {
+        let limits = SafetyLimits::default();
+        // 465 K external -> max active-flight equilibrium 485 K < 500 K overheat: cannot overheat.
+        let mut snap = safe_snapshot();
+        snap.external_k = 465.0;
+        snap.internal_k = 455.7;
+        snap.overheat_at_k = 500.0;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(evaluate_inflight(&snap, 0.0, &limits).is_safe());
+
+        // 485 K external -> equilibrium 505 K >= 500 K overheat: warning margin at 450 K applies.
+        snap.external_k = 485.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(!evaluate_inflight(&snap, 0.0, &limits).is_safe());
+
+        // Even at 465 K external, if internal temp nears 500 K or heat_grace rises (e.g. thermal
+        // weapon hit), warning triggers immediately.
+        snap.external_k = 465.0;
+        snap.internal_k = 496.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 455.7;
+        snap.heat_grace = 0.05;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
     }
 }

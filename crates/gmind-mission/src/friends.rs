@@ -74,6 +74,119 @@ pub(crate) fn is_tribe_member(client: &mut impl GhostClient, pilot_id: u64) -> b
     client.kept().is_some_and(|kept| kept.tribe.as_ref().is_some_and(|(_, members)| members.contains(&pilot_id)))
 }
 
+/// Maximum cumulative hull fraction absorbed as an accidental live-tribe friendly-fire graze
+/// before escalating to a full escape (5% of max hull, e.g. ~284 HP on a 5,677 HP hull).
+pub(crate) const FRIENDLY_GRAZE_MAX_HULL_FRAC: f64 = 0.05;
+/// Minimum remaining hull fraction required to treat a live-tribe hit as a harmless graze (70%).
+pub(crate) const FRIENDLY_GRAZE_MIN_HULL_LEFT_FRAC: f64 = 0.70;
+/// Maximum estimated death chance allowed to treat a live-tribe hit as a harmless graze (5%).
+pub(crate) const FRIENDLY_GRAZE_MAX_DEATH_CHANCE: f64 = 0.05;
+
+/// Details of a minor accidental hit/lock by a live tribe member that poses no real danger to our
+/// hull, logged as `friendly_fire_graze` so the pilot/coordinator can warn the member without
+/// aborting the active mission or casting away.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FriendlyGraze {
+    pub ball_id: String,
+    pub pilot: String,
+    pub pilot_id: Option<u64>,
+    pub distance_m: f64,
+    pub hull_loss_hp: f64,
+    pub hull_loss_pct: f64,
+    pub hull_left_hp: f64,
+    pub hull_hp: f64,
+    pub death_chance: f64,
+}
+
+impl FriendlyGraze {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        json!({
+            "ball_id": self.ball_id,
+            "pilot": self.pilot,
+            "pilot_id": self.pilot_id,
+            "distance_m": (self.distance_m * 10.0).round() / 10.0,
+            "hull_loss_hp": (self.hull_loss_hp * 10.0).round() / 10.0,
+            "hull_loss_pct": (self.hull_loss_pct * 1000.0).round() / 10.0,
+            "hull_left_hp": (self.hull_left_hp * 10.0).round() / 10.0,
+            "hull_hp": (self.hull_hp * 10.0).round() / 10.0,
+            "death_chance": (self.death_chance * 1000.0).round() / 1000.0,
+        })
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "friendly fire graze from {} at {:.1} km ({:.0}/{:.0} hull, {:.1}% loss); continuing mission",
+            self.pilot,
+            self.distance_m / 1_000.0,
+            self.hull_loss_hp,
+            self.hull_hp,
+            self.hull_loss_pct * 100.0,
+        )
+    }
+}
+
+/// Returns `Some(FriendlyGraze)` when an active hit, lock, or minor hull loss is positively
+/// attributed solely to one or more live tribe members (`!snap.aggressors.is_empty()`, every
+/// aggressor is `!npc && tribe_member`, no NPC raider is attacking/targeting us, and no non-tribe
+/// player is in view), with low estimated danger (`death_chance < 5%`), cumulative hull loss
+/// `<= 5%`, and remaining hull `>= 70%`. Never falls back to peaceful non-aggressors in
+/// `snap.friends` so unseen snipers, cloakers, or unjudged raiders can never be masked by a
+/// nearby tribe mate. Sustained damage crossing these bounds returns `None` so the ship escapes
+/// normally while still refusing to fire back at a tribe member.
+pub(crate) fn harmless_tribe_graze(
+    snap: &SafetySnapshot,
+    baseline_hull_damage: f64,
+    limits: &SafetyLimits,
+) -> Option<FriendlyGraze> {
+    if limits.spars_with.is_some() || snap.hull_hp <= 0.0 {
+        return None;
+    }
+    // Positive evidence of an active live-tribe aggressor is mandatory: never attribute an
+    // unattributed hit (distant sniper, cloaker, or unjudged raider) to a peaceful friend.
+    if snap.aggressors.is_empty() || !snap.aggressors.iter().all(|a| !a.npc && a.tribe_member) {
+        return None;
+    }
+    if snap.npcs.iter().any(|n| n.attacking_me || n.targeting_me) {
+        return None;
+    }
+    if !snap.all_players.iter().all(|p| p.tribe_member) {
+        return None;
+    }
+    let hull_loss_hp = (snap.hull_damage - baseline_hull_damage).max(0.0);
+    let hull_left_hp = (snap.hull_hp - snap.hull_damage).max(0.0);
+    let hull_loss_frac = hull_loss_hp / snap.hull_hp;
+    let hull_left_frac = hull_left_hp / snap.hull_hp;
+    if hull_loss_frac > FRIENDLY_GRAZE_MAX_HULL_FRAC
+        || hull_left_frac < FRIENDLY_GRAZE_MIN_HULL_LEFT_FRAC
+    {
+        return None;
+    }
+    if !snap.stronger.is_empty() || snap.raid.as_ref().is_some_and(|r| r.must_leave()) {
+        return None;
+    }
+    let death_chance = snap.danger.as_ref().map_or(0.0, |d| d.death_chance);
+    if snap
+        .danger
+        .as_ref()
+        .is_some_and(|d| d.must_leave() || d.death_chance >= FRIENDLY_GRAZE_MAX_DEATH_CHANCE)
+    {
+        return None;
+    }
+    let shooter = snap.aggressors.first()?;
+
+    Some(FriendlyGraze {
+        ball_id: shooter.ball_id.clone(),
+        pilot: shooter.label().to_owned(),
+        pilot_id: shooter.pilot_id,
+        distance_m: shooter.distance_m,
+        hull_loss_hp,
+        hull_loss_pct: hull_loss_frac,
+        hull_left_hp,
+        hull_hp: snap.hull_hp,
+        death_chance,
+    })
+}
+
 /// Takes the friends out of the players around the ship, all of whom count as ready to attack it. Those who lock or hit
 /// it stay among them, marked as [friends](NearbyShipSummary::friend), unless the ship spars with them.
 pub(crate) fn set_friends_apart(client: &mut impl GhostClient, snap: &mut SafetySnapshot, limits: &SafetyLimits) {
@@ -377,5 +490,111 @@ mod tests {
                 assert_eq!(snap.without_opponent("Mate", &limits).danger, None);
             }
         }
+    }
+
+    #[test]
+    fn harmless_tribe_graze_absorbs_minor_tribe_hit_and_escalates_on_sustained_damage_or_stranger() {
+        let limits = SafetyLimits::default();
+        let mut snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 93.0}),
+            &json!({"ships": []}),
+            &limits,
+        );
+        let tribe_ship = NearbyShipSummary {
+            ball_id: "tribe-1".into(),
+            name: "TribeMate".into(),
+            ship_name: "MateHull".into(),
+            type_name: "Assembly".into(),
+            npc: false,
+            empty_hull: false,
+            distance_m: 2_600.0,
+            speed_mps: 20.0,
+            speed_known: true,
+            attacking_me: true,
+            targeting_me: true,
+            pilot_id: Some(42),
+            friend: true,
+            tribe_member: true,
+            attacks_from_afar: false,
+            position: None,
+            target_shield: None,
+        };
+        snap.aggressors.push(tribe_ship.clone());
+        snap.all_players.push(tribe_ship);
+
+        // 93 / 5,677 HP = 1.6% hull loss by a live tribe member -> harmless graze.
+        let graze = harmless_tribe_graze(&snap, 0.0, &limits).expect("minor tribe graze must be tolerated");
+        assert_eq!(graze.pilot, "TribeMate");
+        assert!((graze.hull_loss_hp - 93.0).abs() < 0.1);
+
+        // Sustained tribe fire crossing 5% cumulative hull loss (350 / 5,677 = 6.2%) -> escalates.
+        let mut heavy = snap.clone();
+        heavy.hull_damage = 350.0;
+        assert!(harmless_tribe_graze(&heavy, 0.0, &limits).is_none());
+
+        // Low remaining hull (< 70%) -> escalates even on small new hit.
+        let mut battered = snap.clone();
+        battered.hull_damage = 1_800.0;
+        assert!(harmless_tribe_graze(&battered, 1_750.0, &limits).is_none());
+
+        // Any stranger in view alongside the hit -> fails closed and escalates.
+        let mut with_stranger = snap.clone();
+        with_stranger.all_players.push(NearbyShipSummary {
+            ball_id: "stranger-1".into(),
+            name: "Stranger".into(),
+            ship_name: "Hostile".into(),
+            type_name: "Assembly".into(),
+            npc: false,
+            empty_hull: false,
+            distance_m: 20_000.0,
+            speed_mps: 50.0,
+            speed_known: true,
+            attacking_me: false,
+            targeting_me: false,
+            pilot_id: Some(99),
+            friend: false,
+            tribe_member: false,
+            attacks_from_afar: false,
+            position: None,
+            target_shield: None,
+        });
+        assert!(harmless_tribe_graze(&with_stranger, 0.0, &limits).is_none());
+
+        // Peaceful tribe member in snap.friends with empty aggressors and +2% hull damage
+        // (e.g. unseen sniper outside list_ships or unjudged raider) MUST fail closed (None).
+        let mut peaceful_friend_snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 5_677.0, "hull_damage": 113.0}),
+            &json!({"ships": []}),
+            &limits,
+        );
+        peaceful_friend_snap.friends.push(NearbyShipSummary {
+            ball_id: "tribe-peaceful".into(),
+            name: "PeacefulMate".into(),
+            ship_name: "MateHull".into(),
+            type_name: "Assembly".into(),
+            npc: false,
+            empty_hull: false,
+            distance_m: 1_500.0,
+            speed_mps: 0.0,
+            speed_known: true,
+            attacking_me: false,
+            targeting_me: false,
+            pilot_id: Some(42),
+            friend: true,
+            tribe_member: true,
+            attacks_from_afar: false,
+            position: None,
+            target_shield: None,
+        });
+        assert!(
+            harmless_tribe_graze(&peaceful_friend_snap, 0.0, &limits).is_none(),
+            "peaceful friend in snap.friends with empty aggressors must never mask an unseen shooter"
+        );
     }
 }

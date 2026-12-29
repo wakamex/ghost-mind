@@ -1122,9 +1122,9 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
     }
 }
 
-/// Whether the ship stands in the sun and is about to overheat.
+/// Whether the ship stands in sunlight hot enough to overheat it and has reached the warning margin.
 fn is_hot(snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
-    !snap.is_shaded(limits.sunlit_k) && snap.internal_k >= snap.overheat_at_k - limits.overheat_margin_k
+    snap.is_at_sunlit_overheat_margin(limits)
 }
 
 /// Whether the best the ship can do from here is to fly into shade where nobody was met lately.
@@ -4027,8 +4027,16 @@ pub(crate) mod tests {
             },
             reason: "nominal".into(),
         };
-        // At rest in hot sunlight with ChainState::Closed(Hold) and no known shade escape,
+        // 1. In 464.8 K sunlight (464.8 + 20 = 484.8 K < 500 K overheat), sunlight alone cannot
+        // overheat the ship, so escape_needed is false and travel/rest is never interrupted.
+        assert!(
+            !escape_needed(&world, 0.0, &SafetyLimits::default()),
+            "464.8 K sunlight cannot reach 500 K overheat and must not trigger escape"
+        );
+
+        // 2. In overheating 520 K sunlight with ChainState::Closed(Hold) and no known shade,
         // EscapeMode resolves cleanly instead of locking in "hold safe stop (Inflight)" and blocking shade missions.
+        world.snap.external_k = 520.0;
         let mut escape = EscapeMode::default();
         let tick = escape.tick(&world, 0.0, &RunOptions::default());
         assert!(matches!(tick, EscapeTick::Resolved { drop_foreground: false, .. }), "{tick:?}");
