@@ -65,17 +65,13 @@ pub(crate) fn can_raise(modules: &Value) -> bool {
 pub(crate) fn why_it_stays_up(snap: &SafetySnapshot, limits: &SafetyLimits) -> Option<String> {
     let attacker = snap.aggressors.first().map(|ship| format!("{} attacks or locks the ship", ship.label()));
     let raiders = || snap.raiders_are_dangerous.then(|| "the raiders in view could do the ship great harm".to_owned());
-    // Do not trust an external target_shield reading to lower our own Displacement Shield until a
-    // live test proves a shielded ship cannot fire.
-    let mut unshielded_snap = snap.clone();
-    for player in &mut unshielded_snap.all_players {
-        player.target_shield = None;
-    }
-    let stronger = || stronger_in_view(&unshielded_snap, limits).first().map(Stronger::reason);
+    let stronger = || stronger_in_view(snap, limits).first().map(Stronger::reason);
     let players = || {
-        let active = players_for_limits(&unshielded_snap.all_players, limits);
-        match unshielded_snap.danger {
-            Some(_) => danger_meanwhile_for(&active, &unshielded_snap, &limits.arms, DROPS_S),
+        let active = players_for_limits(&snap.all_players, limits);
+        match snap.danger {
+            // Live-verified: a ship behind its own raised Displacement Shield cannot fire until it drops
+            // its shield (at least MIN_SHIELD_DROP_S = 8.0 s, counted in Exposure::with_dodge).
+            Some(_) => danger_meanwhile_for(&active, snap, &limits.arms, DROPS_S),
             // Without a Leap to get away by, their distance decides.
             None => active.iter().find_map(|player| player_refusal_reason(player, limits)),
         }
@@ -249,13 +245,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn raised_target_shield_reading_never_lowers_our_own_shield() {
+    async fn raised_target_shield_delays_close_attacker_by_drop_time_in_why_it_stays_up() {
         use crate::safety::read_safety_snapshot;
         use crate::shields::{ShieldState, TargetShieldReading};
 
+        // Close-range (3 km) quad-laser ship with a raised shield still keeps our shield up during an
+        // 11.1 s drop because they can finish their 8 s shield drop and fire before we Leap clear.
         let mut game = ship(Shield::up());
-        game.players = vec![("Stranger", [3_000.0, 0.0, 0.0], [0.0; 3])];
-        let limits = SafetyLimits::default();
+        game.players = vec![("Quad", [3_000.0, 0.0, 0.0], [0.0; 3])];
+        let arms: crate::group_fire::Arms = serde_json::from_str(
+            r#"{"pilots": {"Quad": {"Cutting Laser": 4}}}"#,
+        )
+        .unwrap();
+        let limits = SafetyLimits { arms: std::sync::Arc::new(arms), ..SafetyLimits::default() };
         let mut snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
         assert_eq!(snap.all_players.len(), 1);
         snap.all_players[0].target_shield = Some(TargetShieldReading {
@@ -267,7 +269,8 @@ mod tests {
         });
         assert!(snap.all_players[0].is_shielded_non_aggressor());
 
-        let why = why_it_stays_up(&snap, &limits).expect("shield must stay up despite raised target_shield reading");
+        let why = why_it_stays_up(&snap, &limits)
+            .expect("close quad-laser ship must still keep shield up even with +8 s drop delay");
         assert!(why.contains("the shield stays up"), "{why}");
     }
 }

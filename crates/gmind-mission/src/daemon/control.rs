@@ -271,6 +271,10 @@ pub struct DaemonStatus {
     /// same client when multiple game instances run on one machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_name: Option<String>,
+    /// True when the ship is safely at rest (parked in shade, docked, or behind a raised
+    /// Displacement Shield with speed < 1 m/s, no escape/cast/lock/aggressor, and no active flight order).
+    #[serde(default)]
+    pub at_rest: bool,
 }
 
 impl DaemonStatus {
@@ -297,6 +301,7 @@ impl DaemonStatus {
             solar_system_id: None,
             external_k: None,
             character_name: None,
+            at_rest: false,
         }
     }
 

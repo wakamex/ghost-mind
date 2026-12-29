@@ -1409,11 +1409,16 @@ impl EscapeMode {
                 });
             }
 
-            // 3. Wrap a thermal salve when requested (20 s cooldown).
-            if backup.as_ref().is_some_and(|b| b.use_thermal_salve)
+            // 3. Wrap a thermal salve when requested (20 s cooldown), or when hot in sunlight
+            // with no backup plan (no shade in reach and no cast gear) so missions do not cook.
+            let wants_salve = backup.as_ref().is_some_and(|b| b.use_thermal_salve)
+                || (backup.is_none() && is_hot(&world.snap, &options.limits));
+            let salve_ready = self.salve_used_ms == 0
+                || world.now_ms.saturating_sub(self.salve_used_ms) >= 20_000;
+            if wants_salve
                 && !world.ws.heat_immune
                 && world.ws.thermal_salves > 0
-                && world.now_ms.saturating_sub(self.salve_used_ms) >= 20_000
+                && salve_ready
             {
                 self.salve_used_ms = world.now_ms;
                 proposals.push(CommandProposal {
@@ -1736,26 +1741,33 @@ impl EscapeMode {
                     }
                 } else {
                     self.last_escape_fly = None;
-                    proposals.push(CommandProposal {
-                        priority: 0,
-                        goal_id: "P0:safety".into(),
-                        resource: ResourceSlot::HullMotion,
-                        command: ShipCommand::Stop,
-                        reason: format!("hold safe stop ({contact_label})"),
-                    });
+                    if world.snap.speed >= 1.0 {
+                        proposals.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::HullMotion,
+                            command: ShipCommand::Stop,
+                            reason: format!("hold safe stop ({contact_label})"),
+                        });
+                    }
                 }
             }
 
             let no_move_escape = proposals.is_empty()
                 || proposals.iter().all(|p| matches!(p.command, ShipCommand::Stop));
-            let pure_sunlight_cover = matches!(
+            let pure_sunlight_no_route = matches!(
                 world.chain_state,
                 ChainState::Open { contact: SafetyContact::Cover, plan: None, .. }
+                    | ChainState::Closed {
+                        best_backup: BackupPlan { primitive: BackupPrimitive::Hold, .. },
+                        ..
+                    }
             ) && world.snap.aggressors.is_empty();
-            let hot_in_sun_stuck = self.rests_here
+            let hot_in_sun_stuck = (self.rests_here || world.snap.speed < 1.0)
                 && !self.leaps_on
+                && self.last_escape_fly.is_none()
                 && no_move_escape
-                && pure_sunlight_cover
+                && pure_sunlight_no_route
                 && is_hot(&world.snap, &options.limits);
             if hot_in_sun_stuck {
                 self.active = false;
@@ -1807,7 +1819,10 @@ impl EscapeMode {
             let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
             // A ship that still coasts may only be passing through a shade.
             let stays = world.snap.speed < AT_REST_MPS || ends_anywhere;
-            if (cool && stays) || !world.chain_state.is_closed() {
+            let not_cooling_in_shade = !world.snap.is_shaded(options.limits.sunlit_k)
+                && world.snap.speed < AT_REST_MPS
+                && world.snap.aggressors.is_empty();
+            if (cool && stays) || !world.chain_state.is_closed() || not_cooling_in_shade {
                 self.active = false;
                 self.last_escape_fly = None;
                 self.has_fled = false;
@@ -3953,6 +3968,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hot_sunlit_ship_with_no_backup_plan_wraps_thermal_salve() {
+        let mut world = hot_world();
+        world.has_cast_gear = false;
+        world.ws.occluders.clear();
+        world.ws.thermal_salves = 5;
+        world.ws.heat_immune = false;
+        world.snap.internal_k = 459.0;
+        world.snap.external_k = 500.0;
+        world.snap.overheat_at_k = 500.0;
+        world.now_ms = now_ms();
+        world.chain_state = ChainState::Open {
+            contact: SafetyContact::Cover,
+            plan: None,
+            reason: "no shade or cast gear".into(),
+        };
+        let tick = EscapeMode::default().tick(&world, 0.0, &RunOptions::default());
+        let EscapeTick::Active { proposals, .. } = tick else { panic!("{tick:?}") };
+        assert!(
+            proposals.iter().any(|o| matches!(
+                &o.command,
+                ShipCommand::UseConsumable { type_name } if type_name == "Thermal Salve"
+            )),
+            "expected Thermal Salve wrap when hot with no backup plan: {proposals:?}"
+        );
+    }
+
+    #[test]
+    fn hot_sunlit_closed_hold_at_rest_does_not_lock_in_safe_stop() {
+        let mut world = hot_world();
+        world.has_cast_gear = false;
+        world.ws.occluders.clear();
+        world.ws.thermal_salves = 0;
+        world.snap.speed = 5e-6;
+        world.snap.external_k = 464.8;
+        world.snap.internal_k = 469.8;
+        world.snap.overheat_at_k = 500.0;
+        world.chain_state = ChainState::Closed {
+            best_backup: BackupPlan {
+                primitive: BackupPrimitive::Hold,
+                use_thermal_salve: false,
+                recharge_to_mj: None,
+                outcome: ghost_world::safety_filter::RolloutOutcome {
+                    survived_to_safe: true,
+                    survival_time_s: 300.0,
+                    is_hold: true,
+                    new_shell_injuries: 0.0,
+                    hull_lost_frac: 0.0,
+                    salves_used: 0,
+                    time_to_safe_s: 0.0,
+                    peak_heat_grace: 0.0,
+                    peak_internal_k: 469.8,
+                    end_cap_mj: 250.0,
+                    certified: true,
+                    in_kill_zone: false,
+                    from_atlas_fallback: false,
+                },
+            },
+            reason: "nominal".into(),
+        };
+        // At rest in hot sunlight with ChainState::Closed(Hold) and no known shade escape,
+        // EscapeMode resolves cleanly instead of locking in "hold safe stop (Inflight)" and blocking shade missions.
+        let mut escape = EscapeMode::default();
+        let tick = escape.tick(&world, 0.0, &RunOptions::default());
+        assert!(matches!(tick, EscapeTick::Resolved { drop_foreground: false, .. }), "{tick:?}");
+        assert!(!escape.active);
+
+        let mut active_escape = EscapeMode { active: true, ..EscapeMode::default() };
+        let tick2 = active_escape.tick(&world, 0.0, &RunOptions::default());
+        assert!(matches!(tick2, EscapeTick::Resolved { drop_foreground: false, .. }), "{tick2:?}");
+        assert!(!active_escape.active);
+    }
+
+    #[test]
     fn escape_mode_does_not_trigger_on_passive_parked_neutral_player_when_chain_is_closed() {
         let limits = SafetyLimits::default();
         let snap = crate::safety::snapshot_from_values(
@@ -4235,6 +4323,9 @@ pub(crate) mod tests {
             velocity: [0.0; 3],
             speed: 0.0,
             max_speed: None,
+            ship_radius_m: None,
+            sublight_max_mps: None,
+            tau_s: None,
             throttle: None,
             external_k: 650.0,
             internal_k: 200.0,
@@ -4522,6 +4613,9 @@ pub(crate) mod tests {
             velocity: [0.0; 3],
             speed: 0.0,
             max_speed: None,
+            ship_radius_m: None,
+            sublight_max_mps: None,
+            tau_s: None,
             throttle: None,
             external_k: 650.0,
             internal_k: 120.0,
@@ -5146,10 +5240,33 @@ pub(crate) mod tests {
             rests_here: true,
             ..EscapeMode::default()
         };
-        let tick = esc.tick(&world, 0.0, &opts);
+        // With Thermal Salves aboard, tick 1 wraps a salve first, then tick 2 resolves cleanly so shade orders can fly.
+        let tick1 = esc.tick(&world, 0.0, &opts);
         assert!(
-            matches!(tick, EscapeTick::Resolved { .. }),
-            "hot sunlit hull-damaged ship with rests_here and no escape proposals must resolve so shade orders can fly, got: {tick:?}"
+            matches!(
+                &tick1,
+                EscapeTick::Active { proposals, .. }
+                    if proposals.iter().any(|p| matches!(&p.command, ShipCommand::UseConsumable { type_name } if type_name == "Thermal Salve"))
+            ),
+            "expected Thermal Salve wrap on tick 1 when salves are aboard, got: {tick1:?}"
+        );
+        let mut cooled_world = world.clone();
+        cooled_world.ws.heat_immune = true;
+        cooled_world.now_ms = 11_000;
+        let tick2 = esc.tick(&cooled_world, 0.0, &opts);
+        assert!(
+            matches!(tick2, EscapeTick::Resolved { .. }),
+            "hot sunlit hull-damaged ship must resolve after wrapping salve so shade orders can fly, got: {tick2:?}"
+        );
+
+        // With 0 Thermal Salves aboard, resolves immediately on tick 1.
+        let mut dry_world = world;
+        dry_world.ws.thermal_salves = 0;
+        let mut esc_dry = EscapeMode { active: true, rests_here: true, ..EscapeMode::default() };
+        let tick_dry = esc_dry.tick(&dry_world, 0.0, &opts);
+        assert!(
+            matches!(tick_dry, EscapeTick::Resolved { .. }),
+            "hot sunlit hull-damaged ship with no salves must resolve immediately, got: {tick_dry:?}"
         );
     }
 }

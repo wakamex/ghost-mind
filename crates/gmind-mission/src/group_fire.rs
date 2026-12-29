@@ -25,6 +25,7 @@ use crate::duel::{CuttingLens, LensDistribution};
 use crate::guard::LASER_KILL_RANGE_M;
 use crate::safety::{NearbyShipSummary, SafetyLimits};
 use anyhow::{Context, Result};
+use ghost_world::flight::DodgeProfile;
 use ghost_world::shapes::{Sphere, Vec3, add, norm, normalize, scale, sub};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -92,6 +93,10 @@ const ATTACKER_START_S: f64 = 0.5;
 /// From a landing until the game lets the ship move, on average over 167 landings that took 6.1 to 18.8 s.
 /// None of 44 orders sent before that moved the ship.
 const LANDING_HOLD_S: f64 = 7.1;
+/// Minimum measured time (s) for another ship to lower a raised Displacement Shield before it can
+/// fire or move (measured min 8.02 s, median 10.18 s across 33 live drops; live-verified that
+/// weapons cannot fire while the Displacement Shield is raised).
+pub(crate) const MIN_SHIELD_DROP_S: f64 = 8.0;
 /// The ship leaves once its chance of dying, if they all attack, is above this.
 pub(crate) const MAX_DEATH_CHANCE: f64 = 0.10;
 /// Loss/death probability threshold above which a newcomer would probably beat us during an active fight.
@@ -238,6 +243,15 @@ impl Arms {
         self.pilots.len()
     }
 
+    /// Longest-range ballistic projectile weapon `(range_m, speed_mps)` carried by `player`, if known.
+    pub(crate) fn projectile_weapon(&self, player: &NearbyShipSummary) -> Option<(f64, f64)> {
+        self.lookup(&self.pilots, player)?
+            .keys()
+            .filter_map(|name| self.weapons.get(name))
+            .filter_map(|w| Some((w.range_m, w.speed_mps?)))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
     /// Looks up `player` by decimal `pilot_id` first, falling back to `pilot_name` for backwards
     /// compatibility with name-keyed weapon tables.
     fn lookup<'a, V>(&self, map: &'a HashMap<String, V>, player: &NearbyShipSummary) -> Option<&'a V> {
@@ -381,13 +395,33 @@ impl Shot<'_> {
     }
 }
 
-/// The weapons of each player who can engage (excluding non-attacking ships with a freshly raised
-/// Displacement Shield), nearest first.
-fn weapons<'a>(players: &'a [NearbyShipSummary], arms: &'a Arms) -> Vec<Vec<Shot<'a>>> {
-    let mut nearest_first: Vec<&NearbyShipSummary> =
-        players.iter().filter(|player| !player.is_shielded_non_aggressor()).collect();
+/// The weapons of each player who can engage, nearest first.
+/// When `count_shielded_after_drop` is false (unshielded ship), non-attacking ships with a freshly
+/// raised Displacement Shield are excluded; when true (busy window such as dropping our own shield),
+/// they are kept with [`MIN_SHIELD_DROP_S`] added to `from_s` because they must lower their own
+/// shield before firing or moving.
+fn weapons<'a>(
+    players: &'a [NearbyShipSummary],
+    arms: &'a Arms,
+    count_shielded_after_drop: bool,
+) -> Vec<Vec<Shot<'a>>> {
+    let mut nearest_first: Vec<&NearbyShipSummary> = players
+        .iter()
+        .filter(|player| count_shielded_after_drop || !player.is_shielded_non_aggressor())
+        .collect();
     nearest_first.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-    nearest_first.into_iter().map(|player| arms.shots(player)).collect()
+    nearest_first
+        .into_iter()
+        .map(|player| {
+            let mut shots = arms.shots(player);
+            if count_shielded_after_drop && player.is_shielded_non_aggressor() {
+                for shot in &mut shots {
+                    shot.from_s += MIN_SHIELD_DROP_S;
+                }
+            }
+            shots
+        })
+        .collect()
 }
 
 /// What `players`, nearest first and each with their weapons, fire at the ship before it is out of their
@@ -398,6 +432,7 @@ fn fired_on<'a>(
     leap_out_mps: f64,
     busy_s: f64,
     start_s: f64,
+    dodge: Option<DodgeProfile>,
 ) -> Vec<Shot<'a>> {
     let first_shot_s = players.iter().flatten().map(|shot| shot.from_s).fold(f64::INFINITY, f64::min);
     let off_s = (first_shot_s + REACT_S).min(SEE_APPROACH_S).max(busy_s) + start_s;
@@ -415,7 +450,14 @@ fn fired_on<'a>(
             } else {
                 (range_m.powi(2) - distance_m.powi(2)).sqrt()
             };
-            let until_s = off_s + way_m / leap_out_mps;
+            let mut until_s = off_s + way_m / leap_out_mps;
+            if let Some(slug_mps) = shot.other.and_then(|weapon| weapon.speed_mps)
+                && let Some(cap_s) = dodge.and_then(|profile| {
+                    profile.projectile_exposure_cap_s(distance_m.min(range_m), slug_mps, busy_s, REACT_S)
+                })
+            {
+                until_s = until_s.min(cap_s);
+            }
             (shot.from_s < until_s).then(|| Shot { until_s, ..shot.clone() })
         });
         in_time.max_by(|a, b| arms.usual_damage(a).total_cmp(&arms.usual_damage(b)))
@@ -425,7 +467,7 @@ fn fired_on<'a>(
 
 /// The chance that `players` kill a ship that stays where it is for `gone_s` more seconds, and is then gone.
 pub(crate) fn chance_to_die_by(gone_s: f64, players: &[NearbyShipSummary], arms: &Arms, hull_left: f64) -> f64 {
-    let players = weapons(players, arms);
+    let players = weapons(players, arms, false);
     let fired_on = players.iter().filter_map(|shots| {
         let in_time = shots.iter().filter(|shot| shot.from_s < gone_s).map(|shot| Shot { until_s: gone_s, ..shot.clone() });
         in_time.max_by(|a, b| arms.usual_damage(a).total_cmp(&arms.usual_damage(b)))
@@ -493,8 +535,21 @@ impl Exposure {
         leap_out_mps: f64,
         busy_s: f64,
     ) -> Self {
-        let players = weapons(players, arms);
-        let fired_on = LEAP_STARTS_S.map(|start_s| fired_on(&players, arms, leap_out_mps, busy_s, start_s));
+        Self::with_dodge(players, arms, hull_left, leap_out_mps, busy_s, None)
+    }
+
+    /// Evaluates exposure with optional ship agility/motion (`dodge`) so ballistic projectiles
+    /// (such as Railguns) beyond the hull's weave cutoff count only until the ship clears the aim point.
+    pub(crate) fn with_dodge(
+        players: &[NearbyShipSummary],
+        arms: &Arms,
+        hull_left: f64,
+        leap_out_mps: f64,
+        busy_s: f64,
+        dodge: Option<DodgeProfile>,
+    ) -> Self {
+        let players = weapons(players, arms, busy_s > 0.0);
+        let fired_on = LEAP_STARTS_S.map(|start_s| fired_on(&players, arms, leap_out_mps, busy_s, start_s, dodge));
         let chances = fired_on.iter().map(|shots| arms.death_chance(shots, hull_left));
         let death_chance = chances.sum::<f64>() / LEAP_STARTS_S.len() as f64;
         // When only a slow start would let anyone hit the ship, the slowest one tells who.
@@ -634,7 +689,7 @@ impl Company {
         for player in &mut players {
             player.distance_m = (player.distance_m - around_m).max(0.0);
         }
-        fired_on(&weapons(&players, &self.arms), &self.arms, self.leap_out_mps, 0.0, slowest_s).is_empty()
+        fired_on(&weapons(&players, &self.arms, false), &self.arms, self.leap_out_mps, 0.0, slowest_s, None).is_empty()
     }
 
     /// Where the ship can go and stay to work on `body`: `wanted`, or else the safest place `gap_m` from its
@@ -1074,5 +1129,75 @@ mod tests {
         assert_eq!(Stronger::among(std::slice::from_ref(&dangerous), &fight).len(), 1);
         // Even a 65% stronger ship with a fresh raised shield (and not attacking) does not force retreat.
         assert!(Stronger::among(&[dangerous_shielded], &fight).is_empty());
+    }
+
+    #[test]
+    fn railgun_dodge_cutoff_reduces_exposure_beyond_cutoff_while_keeping_shielded_and_close_in_full() {
+        let arms: Arms = serde_json::from_str(
+            r#"{
+                "pilots": {"Sniper": {"Railgun": 4}},
+                "weapons": {
+                    "Railgun": {
+                        "range_m": 45000,
+                        "speed_mps": 8000,
+                        "damage_by_s": [600,600,600,600,1200,1200,1200,1200,1800,1800,1800,1800,2400,2400,2400,2400,2400,3000]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let sniper_359 = ships(&[("Sniper", 35.916)]);
+        let sniper_10 = ships(&[("Sniper", 10.0)]);
+        let hull_left = 5_676.7;
+        let leap_mps = 2_461.5;
+
+        // Without dodge profile: 19% death chance unshielded (4/21 slow Leap starts take 7,200 dmg),
+        // and 100% death chance while dropping shield (9,600 dmg over 21.3 s).
+        let raw = Exposure::with_dodge(&sniper_359, &arms, hull_left, leap_mps, 0.0, None);
+        assert!((raw.death_chance - 4.0 / 21.0).abs() < 1e-6, "{raw:?}");
+
+        // Moving ship beyond cutoff (110.5 m/s, tau 8.54 s, r 27.06 m -> cutoff 20.0 km): 0% death chance!
+        let moving = DodgeProfile { max_speed_mps: 110.5, tau_s: 8.54, radius_m: 27.06, speed_mps: 100.0, held_still: false };
+        let exp_moving = Exposure::with_dodge(&sniper_359, &arms, hull_left, leap_mps, 0.0, Some(moving));
+        assert_eq!(exp_moving.death_chance, 0.0);
+        assert_eq!(exp_moving.damage_at_escape, 0.0);
+
+        // Starting from rest beyond cutoff (110.5 m/s): clears in 3.0 s (+1 s react = 4.0 s < 4.49 s slug flight) -> 0%!
+        let parked_fast = DodgeProfile { speed_mps: 0.0, ..moving };
+        let exp_rest_fast = Exposure::with_dodge(&sniper_359, &arms, hull_left, leap_mps, 0.0, Some(parked_fast));
+        assert_eq!(exp_rest_fast.death_chance, 0.0);
+        assert_eq!(exp_rest_fast.damage_at_escape, 0.0);
+
+        // Starting from rest at 45 m/s (Thrusters off, cutoff 32.1 km): clears in 4.86 s (+1 s = 5.86 s) -> 1 volley (2,400) -> 0%!
+        let parked_slow = DodgeProfile { max_speed_mps: 45.0, tau_s: 8.54, radius_m: 27.06, speed_mps: 0.0, held_still: false };
+        let exp_rest_slow = Exposure::with_dodge(&sniper_359, &arms, hull_left, leap_mps, 0.0, Some(parked_slow));
+        assert_eq!(exp_rest_slow.death_chance, 0.0);
+        assert!((exp_rest_slow.damage_at_escape - 2_400.0).abs() < 1.0, "{exp_rest_slow:?}");
+
+        // Behind raised Displacement Shield (held_still, busy_s = 0): stays counted in full (cannot dodge).
+        let shielded = DodgeProfile { speed_mps: 0.0, held_still: true, ..moving };
+        let exp_shielded = Exposure::with_dodge(&sniper_359, &arms, hull_left, leap_mps, 0.0, Some(shielded));
+        assert!((exp_shielded.death_chance - raw.death_chance).abs() < 1e-6, "{exp_shielded:?}");
+
+        // Inside cutoff (10 km < 20.0 km): even moving ship stays counted in full!
+        let exp_close = Exposure::with_dodge(&sniper_10, &arms, hull_left, leap_mps, 0.0, Some(moving));
+        let exp_close_raw = Exposure::with_dodge(&sniper_10, &arms, hull_left, leap_mps, 0.0, None);
+        assert!((exp_close.death_chance - exp_close_raw.death_chance).abs() < 1e-6);
+
+        // Dropping our own shield (busy_s = 11.1 s) beside a freshly raised-shield Railgun sniper at 35.9 km:
+        // sniper must drop their own shield first (+8.0 s) plus 4.49 s slug flight -> at most 1 volley (2,400 dmg) -> 0%!
+        use crate::shields::{ShieldState, TargetShieldReading};
+        let mut sniper_shielded = sniper_359.clone();
+        sniper_shielded[0].target_shield = Some(TargetShieldReading {
+            state: ShieldState::Raised,
+            age_s: Some(1.5),
+            power_left_s: Some(3_600.0),
+            read_ms: Some(1_000),
+            power_until_ms: Some(3_601_000),
+        });
+        let exp_drop_vs_shielded =
+            Exposure::with_dodge(&sniper_shielded, &arms, hull_left, leap_mps, 11.1, Some(shielded));
+        assert_eq!(exp_drop_vs_shielded.death_chance, 0.0, "{exp_drop_vs_shielded:?}");
+        assert!(exp_drop_vs_shielded.damage_at_escape <= 2_400.0, "{exp_drop_vs_shielded:?}");
     }
 }

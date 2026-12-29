@@ -543,7 +543,14 @@ pub(crate) async fn cmd_daemon_run(
         clear_control_file(&cfg.control_file);
     }
 
-    let sightings = Sightings::of(sightings);
+    let mut sighting_paths: Vec<PathBuf> = sightings.to_vec();
+    if let Some(dir) = cfg.status_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let sibling = dir.join("sightings.ndjson");
+        if !sighting_paths.iter().any(|p| p == &sibling) {
+            sighting_paths.push(sibling);
+        }
+    }
+    let sightings = Sightings::of(&sighting_paths);
     let mut pinned_character: Option<String> = character.map(str::to_owned);
     if pinned_character.is_none()
         && pid.is_none()

@@ -16,6 +16,7 @@ pub mod creche;
 #[cfg(test)]
 pub(crate) mod creche_game;
 pub mod dock;
+pub(crate) mod dodge;
 pub(crate) mod duo_cast;
 pub use duo_cast::{CastIntent, RiderAction, SharedCastPlan, plan_shared_cast, resolve_rider_action};
 pub(crate) mod escape;
@@ -144,6 +145,8 @@ pub struct ExecContext<'a> {
     pub(crate) unarmed: bool,
     /// True while an armed combat drill owns the step, so `look` keeps guns armed.
     pub(crate) drills: bool,
+    /// Always-on projectile dodge overlay shared across blocking step loops.
+    pub(crate) dodge: crate::exec::dodge::DodgeOverlay,
 }
 
 impl<'a> ExecContext<'a> {
@@ -166,6 +169,7 @@ impl<'a> ExecContext<'a> {
             raiders_at: None,
             unarmed: false,
             drills: false,
+            dodge: crate::exec::dodge::DodgeOverlay::new(crate::daemon::now_ms()),
         }
     }
 
@@ -200,6 +204,25 @@ impl<'a> ExecContext<'a> {
         let options = self.options;
         check_stop_only(client, options, doing).await?;
         let snap = self.read(client).await?;
+        // Always-on reactive slug evasion during blocking mission steps (mining, travel, waits).
+        if snap.in_space && !snap.cannot_move() {
+            let now = crate::daemon::now_ms();
+            let ws = ghost_world::safety_filter::WorldState {
+                pos: snap.position.unwrap_or_default(),
+                cap_mj: snap.capacitor,
+                leaping: snap.max_speed.is_some_and(|m| m > 500.0),
+                ..ghost_world::safety_filter::WorldState::default()
+            };
+            let cloaked = options.signals.as_ref().is_some_and(|s| s.is_cloaked());
+            if let Some(dodge) = self.dodge.evaluate(&snap, &ws, &self.limits, now, false, cloaked, false)
+                && dodge.mode == "reactive"
+            {
+                let [x, y, z] = dodge.point;
+                let _ = client
+                    .call("fly_to", json!({"x": x, "y": y, "z": z, "distance": 50.0, "go_around": dodge.go_around}))
+                    .await;
+            }
+        }
         // Only now, since the look tells whether an attack that the game has told of is a danger.
         check_signals(client, options, &self.limits, doing, true).await?;
         verify_snapshot(client, &snap, self.baseline_hull_damage, &self.limits, options, &format!("aborted while {doing}")).await?;
@@ -226,6 +249,33 @@ impl<'a> ExecContext<'a> {
             crate::safety::rejudge_company(&mut snap, &self.limits);
         }
         (self.looked, self.seen) = (Instant::now(), Some(snap.clone()));
+        if let Some(sightings) = &self.limits.sightings {
+            let shielded = snap.cannot_move();
+            for shot in sightings.drain_incoming_shots(
+                snap.position,
+                snap.ship_ball_id.as_deref(),
+                &snap.all_players,
+                &snap.npcs,
+            ) {
+                self.options.log_decision(
+                    "incoming_shot",
+                    json!({
+                        "at_ms": shot.at_ms,
+                        "fired_ms": shot.fired_ms,
+                        "shooter": shot.shooter_label,
+                        "shooter_ball_id": shot.shooter_ball_id,
+                        "distance_m": shot.distance_m.map(|d| (d * 10.0).round() / 10.0),
+                        "miss_m": shot.miss_m.map(|m| (m * 10.0).round() / 10.0),
+                        "shield_up": shielded,
+                        "aimed_at_us": shot.aimed_at_us,
+                        "feral": false,
+                    }),
+                );
+            }
+        }
+        for outcome in self.dodge.drain_outcomes(&snap, crate::daemon::now_ms()) {
+            self.options.log_decision("slug_dodge", outcome);
+        }
         // Damage that comes after a repair is new, also where there was as much before.
         self.baseline_hull_damage = self.baseline_hull_damage.min(snap.hull_damage);
         if let Some(position) = snap.position {

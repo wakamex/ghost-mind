@@ -126,7 +126,7 @@ pub(crate) fn danger_meanwhile_for(
     busy_s: f64,
 ) -> Option<String> {
     let now = snap.danger.as_ref()?;
-    let danger = Exposure::when_busy(players, arms, now.hull_left, now.leap_out_mps, busy_s);
+    let danger = Exposure::with_dodge(players, arms, now.hull_left, now.leap_out_mps, busy_s, snap.dodge_profile());
     danger.must_leave().then(|| format!("the ship could not leave for {busy_s:.1} s, and {}", danger.reason()))
 }
 

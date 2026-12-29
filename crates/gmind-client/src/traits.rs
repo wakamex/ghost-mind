@@ -58,6 +58,8 @@ pub struct KeptReply {
     pub ship_item_id: Option<u64>,
     pub place: Option<[f64; 3]>,
     pub reply: Value,
+    /// True when the latest reading changed meaningfully from the previous one (e.g. cooling/warming).
+    pub changing: bool,
 }
 
 /// Per-ship hull-damage baseline absorbed from harmless raiders during a step, invalidated on

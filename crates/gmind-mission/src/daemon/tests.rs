@@ -413,6 +413,7 @@ fn park_control_client_exit_window_and_daemon_health_behave_as_specified() {
         solar_system_id: Some(1),
         external_k: Some(2.7),
         character_name: None,
+        at_rest: false,
     };
     write_daemon_status(&status_file, &fresh);
     assert!(check_daemon_health(&status_file, Some(&log_file), 20).healthy);
@@ -767,6 +768,9 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
             velocity: [0.0; 3],
             speed: 0.0,
             max_speed: None,
+            ship_radius_m: None,
+            sublight_max_mps: None,
+            tau_s: None,
             throttle: None,
             external_k: 2.7,
             internal_k: 40.0,
@@ -913,4 +917,23 @@ fn relaunch_args_with_character_pins_missing_selector_and_preserves_explicit_one
         relaunch_args_with_character(&with_pid, Some("Pilot One")),
         with_pid
     );
+}
+
+#[test]
+fn daemon_status_at_rest_defaults_false_and_roundtrips_json() {
+    let mut st = DaemonStatus::for_current_process("arbiter", 0, None);
+    assert!(!st.at_rest);
+    let raw = serde_json::to_string(&st).unwrap();
+    assert!(raw.contains("\"at_rest\":false"), "{raw}");
+
+    st.at_rest = true;
+    let raw_rest = serde_json::to_string(&st).unwrap();
+    assert!(raw_rest.contains("\"at_rest\":true"), "{raw_rest}");
+    let parsed: DaemonStatus = serde_json::from_str(&raw_rest).unwrap();
+    assert!(parsed.at_rest);
+
+    // Backwards-compatible parsing when older daemon.status.json omits at_rest.
+    let legacy = r#"{"pid":1,"state":"arbiter","updated_ms":1,"ticks":1,"reconnects":0,"guard_escapes":0,"stack_runs":0}"#;
+    let parsed_legacy: DaemonStatus = serde_json::from_str(legacy).unwrap();
+    assert!(!parsed_legacy.at_rest);
 }

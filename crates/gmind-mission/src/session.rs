@@ -491,6 +491,39 @@ mod session_loading_tests {
         assert_eq!(lines[1]["payload"]["safe_to_restart"], false);
         assert_eq!(lines[1]["payload"]["client_pid"], 42424);
     }
+
+    #[test]
+    fn compute_daemon_at_rest_requires_safe_parked_and_idle() {
+        // Parked in shade or behind a raised Displacement Shield: true.
+        assert!(compute_daemon_at_rest(false, 0.2, false, false, false, true));
+        // Escaping, moving, cast charging, aggressor/lock, active flight order, or unshaded unshielded: false.
+        assert!(!compute_daemon_at_rest(true, 0.0, false, false, false, true));
+        assert!(!compute_daemon_at_rest(false, 1.5, false, false, false, true));
+        assert!(!compute_daemon_at_rest(false, 0.0, true, false, false, true));
+        assert!(!compute_daemon_at_rest(false, 0.0, false, true, false, true));
+        assert!(!compute_daemon_at_rest(false, 0.0, false, false, true, true));
+        assert!(!compute_daemon_at_rest(false, 0.0, false, false, false, false));
+    }
+}
+
+/// Pure predicate for `DaemonStatus::at_rest`: true only when the ship is safely parked (in shade,
+/// docked, or behind a raised Displacement Shield), speed < 1 m/s, not escaping or charging a cast,
+/// with no aggressors/locks and no active flight order.
+pub(crate) fn compute_daemon_at_rest(
+    escaping: bool,
+    speed_mps: f64,
+    cast_charging: bool,
+    under_threat: bool,
+    flight_active: bool,
+    safe_parked: bool,
+) -> bool {
+    !escaping
+        && speed_mps.is_finite()
+        && speed_mps < 1.0
+        && !cast_charging
+        && !under_threat
+        && !flight_active
+        && safe_parked
 }
 
 /// Pure selector for overlay-driven `P0:opportunistic_attack`: picks the best qualifying solo
@@ -705,6 +738,8 @@ struct Session<'a, G: GhostClient> {
     /// The bodies that the last escapes ended at, and where others were met, for the next one to go elsewhere.
     recent_escape_occluders: Vec<(String, Instant)>,
     recent_contacts: Vec<(Vec3, Instant)>,
+    dodge: crate::exec::dodge::DodgeOverlay,
+    dodge_fast_tick: bool,
     auto_update: AutoUpdateWatch,
 }
 
@@ -1259,6 +1294,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             escape_occluder: None,
             recent_escape_occluders: Vec::new(),
             recent_contacts: Vec::new(),
+            dodge: crate::exec::dodge::DodgeOverlay::new(now_ms()),
+            dodge_fast_tick: false,
             auto_update: AutoUpdateWatch::default(),
         };
         if session.limits.self_character_id.is_none()
@@ -1348,6 +1385,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.reload_files();
             let Some(mut tick) = self.observe().await? else { continue };
             self.shield(&mut tick).await;
+            self.watch_dodge(&mut tick);
             self.free_ship_for_escape(&tick).await;
             if let Some(report) = self.hand_over_if_asked(&tick).await {
                 return Ok(report);
@@ -1381,6 +1419,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.watch_shield(&mut tick);
             self.hold_refused(&mut tick);
             self.log_mode(&tick.world);
+            self.update_at_rest(&tick);
             self.watch_auto_update(&tick).await;
             let (speed_mps, stood_raiders, docked) =
                 (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
@@ -1424,7 +1463,131 @@ impl<'a, G: GhostClient> Session<'a, G> {
             _ => None,
         });
         let is_over = until.min().map(|until| Instant::now() + Duration::from_millis(until - now));
-        is_over.map_or(tick_ends, |is_over| is_over.min(tick_ends))
+        let due = is_over.map_or(tick_ends, |is_over| is_over.min(tick_ends));
+        if self.dodge_fast_tick {
+            due.min(Instant::now() + Duration::from_millis(250))
+        } else {
+            due
+        }
+    }
+
+    /// Updates `self.status.at_rest` for `daemon.status.json` so external supervisors know when
+    /// the ship is safely parked (in shade, docked, or behind a raised Displacement Shield) vs flying.
+    fn update_at_rest(&mut self, tick: &Tick) {
+        let snap = &tick.world.snap;
+        let ws = &tick.world.ws;
+        let shielded = snap.cannot_move() || self.polls.cached_abilities().is_some_and(shield::is_up);
+        let has_flight_order = tick
+            .orders
+            .iter()
+            .any(|o| matches!(o.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
+        self.status.at_rest = compute_daemon_at_rest(
+            self.escape.active,
+            snap.speed,
+            ws.cast_plotted || self.cast_plotted,
+            !snap.aggressors.is_empty() || ws.threats.targeting_me || ws.threats.attacking_me,
+            has_flight_order || self.ship.leap.is_some() || self.is_order_out(),
+            ws.docked || shielded || snap.is_shaded(self.options.limits.sunlit_k),
+        );
+    }
+
+    /// Always-on projectile shot telemetry and dodging overlay (`P0:dodge`):
+    /// - Logs every incoming non-feral shot from observer sightings (`incoming_shot`, including
+    ///   when a raised Displacement Shield absorbs it).
+    /// - Logs completed `slug_dodge` outcomes once tracked projectiles pass arrival.
+    /// - Emits reactive perpendicular slug-evasion orders (or randomized +/-45 deg drunk-walk
+    ///   weaves beyond our hull's cutoff when moving within a Railgun player's reach).
+    fn watch_dodge(&mut self, tick: &mut Tick) {
+        let snap = &tick.world.snap;
+        let ws = &tick.world.ws;
+        let now = tick.world.now_ms;
+        let shielded = snap.cannot_move() || self.polls.cached_abilities().is_some_and(shield::is_up);
+        let cloaked = self.signals.is_cloaked();
+        let limits = &self.options.limits;
+
+        if let Some(sightings) = &limits.sightings {
+            let shots = sightings.drain_incoming_shots(
+                snap.position,
+                snap.ship_ball_id.as_deref(),
+                &snap.all_players,
+                &snap.npcs,
+            );
+            for shot in shots {
+                let dist_str = shot
+                    .distance_m
+                    .map(|d| format!(" ({:.1} km)", d / 1_000.0))
+                    .unwrap_or_default();
+                let shield_note = if shielded { " [shield up]" } else { "" };
+                self.options.log_decision(
+                    "incoming_shot",
+                    json!({
+                        "at_ms": shot.at_ms,
+                        "fired_ms": shot.fired_ms,
+                        "shooter": shot.shooter_label,
+                        "shooter_ball_id": shot.shooter_ball_id,
+                        "distance_m": shot.distance_m.map(|d| (d * 10.0).round() / 10.0),
+                        "miss_m": shot.miss_m.map(|m| (m * 10.0).round() / 10.0),
+                        "shield_up": shielded,
+                        "aimed_at_us": shot.aimed_at_us,
+                        "feral": false,
+                    }),
+                );
+                self.options.say(&format!(
+                    "incoming shot from {}{dist_str}{shield_note}",
+                    shot.shooter_label
+                ));
+            }
+        }
+
+        for outcome in self.dodge.drain_outcomes(snap, now) {
+            self.options.log_decision("slug_dodge", outcome);
+        }
+
+        let order = self.dodge.evaluate(
+            snap,
+            ws,
+            limits,
+            now,
+            shielded,
+            cloaked,
+            self.fight_helm.is_some(),
+        );
+        self.dodge_fast_tick = self.dodge.wants_fast_tick(snap, limits);
+
+        if let Some(dodge) = order {
+            let escape_casts = tick
+                .orders
+                .iter()
+                .any(|o| matches!(o.command, ShipCommand::EscapeCast));
+            if escape_casts {
+                return;
+            }
+            let has_p0_motion = tick
+                .orders
+                .iter()
+                .any(|o| o.priority == 0 && o.resource == ResourceSlot::HullMotion);
+            if dodge.mode == "weave" && has_p0_motion {
+                return;
+            }
+            if dodge.mode == "reactive" {
+                tick.orders
+                    .retain(|o| !(o.priority == 0 && o.resource == ResourceSlot::HullMotion));
+                tick.blocked_slots.remove(&ResourceSlot::HullMotion);
+            }
+            tick.orders.push(CommandProposal {
+                priority: 0,
+                goal_id: "P0:dodge".into(),
+                resource: ResourceSlot::HullMotion,
+                command: ShipCommand::FlyToPoint {
+                    point: dodge.point,
+                    distance: 50.0,
+                    go_around: dodge.go_around,
+                    activate_leap: dodge.activate_leap,
+                    into_shade: false,
+                },
+                reason: dodge.reason,
+            });
+        }
     }
 
     fn is_order_out(&self) -> bool {
@@ -1794,6 +1957,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn end(&mut self, state: &str, stop_reason: Option<String>) -> DaemonReport {
         self.save();
         self.status.state = state.into();
+        self.status.at_rest = false;
         self.status.updated_ms = now_ms();
         self.write_status();
         DaemonReport {

@@ -511,6 +511,7 @@ pub struct StaggeredPollCache {
     cached_abilities: Option<Value>,
     pub(crate) cached_beam_state: Option<Value>,
     last_speed_mps: f64,
+    last_sublight_max_mps: Option<f64>,
     cached_occluders: HashMap<String, CachedOccluder>,
 }
 
@@ -522,6 +523,13 @@ impl StaggeredPollCache {
     /// Returns the cached `list_modules` payload, if already fetched.
     pub fn cached_modules(&self) -> Option<&Value> {
         self.cached_modules.as_ref()
+    }
+
+    /// Returns the cached inertia time constant `tau_s` derived from `get_ship_stats`, if available.
+    pub(crate) fn cached_tau_s(&self) -> Option<f64> {
+        let stats = self.cached_stats.as_ref()?;
+        let params = LeapShipParams::from_ship_stats_json(stats, 100.0, false, 0)?;
+        Some(params.tau_s())
     }
 
     /// Returns the last observed persistent `ship_item_id` from `get_ship_state`, if known.
@@ -773,6 +781,15 @@ pub struct SafetySnapshot {
     pub velocity: [f64; 3],
     pub speed: f64,
     pub max_speed: Option<f64>,
+    /// Ship bounding radius (m) from `get_ship_state`, when known.
+    #[serde(skip)]
+    pub ship_radius_m: Option<f64>,
+    /// Last known sublight top speed (m/s) when engines are free to move (not shielded or Leaping).
+    #[serde(skip)]
+    pub sublight_max_mps: Option<f64>,
+    /// Ship inertia time constant `tau` (s) from `get_ship_stats`, when known.
+    #[serde(skip)]
+    pub tau_s: Option<f64>,
     /// How far the throttle is open, from -0.25 for reverse to 1. `None` while the ship has no place in space, as in a cast.
     pub throttle: Option<f64>,
     pub external_k: f64,
@@ -979,6 +996,32 @@ impl SafetySnapshot {
     /// Whether the ship has no speed to fly at, as while its Displacement Shield is up, or without fuel.
     pub(crate) fn cannot_move(&self) -> bool {
         self.max_speed == Some(0.0)
+    }
+
+    /// Hull agility and current motion profile for ballistic projectile dodge cutoffs, when sublight
+    /// top speed is known. Uses exact `tau_s` from `get_ship_stats` when available and falls back
+    /// conservatively by hull radius otherwise.
+    pub fn dodge_profile(&self) -> Option<ghost_world::flight::DodgeProfile> {
+        let max_speed_mps = self
+            .sublight_max_mps
+            .or_else(|| self.max_speed.filter(|&v| v.is_finite() && v > 5.0 && v < 500.0))?;
+        let radius_m = self.ship_radius_m.filter(|&r| r.is_finite() && r > 0.0).unwrap_or(28.0);
+        let tau_s = self.tau_s.filter(|&t| t.is_finite() && t > 0.0).unwrap_or(if radius_m <= 20.0 {
+            2.0
+        } else if radius_m <= 30.0 {
+            4.0
+        } else if radius_m <= 38.0 {
+            5.5
+        } else {
+            9.0
+        });
+        Some(ghost_world::flight::DodgeProfile {
+            max_speed_mps,
+            tau_s,
+            radius_m,
+            speed_mps: self.speed,
+            held_still: self.cannot_move(),
+        })
     }
 
     /// Whether the sun shines on the ship and is too weak to heat it much, so that nothing around needs shade.
@@ -1908,10 +1951,12 @@ impl SafetyVerdict {
     }
 }
 
-/// How long a temperature reading holds for a cool ship that stays at its place in the shade. Full
-/// sunlight warms a ship by up to 13 K/s, so it takes longer than this from 300 K to the usual limit of
-/// 450 K.
+/// How long a temperature reading holds for a cool ship that stays steady at its place in the shade.
 const COOL_READING_HOLDS: Duration = Duration::from_secs(10);
+/// How long a temperature reading holds for a cool ship at rest whose temperature is still changing.
+const CHANGING_READING_HOLDS: Duration = Duration::from_secs(2);
+/// Minimum delta (K) in internal or external temperature that counts as actively changing.
+const TEMP_CHANGE_K: f64 = 0.25;
 /// How long a reading holds for any other ship: a little less than the second between two looks of the daemon, each
 /// of which is to have one.
 const READING_HOLDS: Duration = Duration::from_millis(900);
@@ -1942,7 +1987,11 @@ async fn read_temperature(
                 };
                 let below_sunlit = |key: &str| kept.reply[key].as_f64().is_some_and(|k| k < limits.sunlit_k);
                 let cool = below_sunlit("external") && below_sunlit("internal");
-                let holds = if here && cool { COOL_READING_HOLDS } else { READING_HOLDS };
+                let holds = if here && cool && !moving {
+                    if kept.changing { CHANGING_READING_HOLDS } else { COOL_READING_HOLDS }
+                } else {
+                    READING_HOLDS
+                };
                 let same_ship = kept.ship_item_id == ship_item_id;
                 same_ship && !attacked && (here || moving) && kept.at.elapsed() < holds
             })
@@ -1954,8 +2003,17 @@ async fn read_temperature(
     let reply =
         client.call("get_temperature", json!({})).await.context("get_temperature failed")?;
     if let Some(mut kept) = client.kept() {
+        let changing = kept.temperature.as_ref().is_some_and(|prev| {
+            let moved = |key: &str| {
+                prev.reply[key]
+                    .as_f64()
+                    .zip(reply[key].as_f64())
+                    .is_some_and(|(a, b)| (a - b).abs() >= TEMP_CHANGE_K)
+            };
+            prev.ship_item_id == ship_item_id && (moved("internal") || moved("external"))
+        });
         let at = Instant::now();
-        kept.temperature = Some(KeptReply { at, ship_item_id, place, reply: reply.clone() });
+        kept.temperature = Some(KeptReply { at, ship_item_id, place, reply: reply.clone(), changing });
     }
     Ok(reply)
 }
@@ -2096,6 +2154,7 @@ async fn see_surroundings(
     client: &mut impl GhostClient,
     [ship, shell, vitals, mut ships]: [Value; 4],
     known: Option<(&Value, &Value)>,
+    cached_agility: (Option<f64>, Option<f64>),
     limits: &SafetyLimits,
 ) -> Result<SafetySnapshot> {
     let mut resolved;
@@ -2124,6 +2183,12 @@ async fn see_surroundings(
     }
     let temp = read_temperature(client, &ship, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
+    if snap.sublight_max_mps.is_none() {
+        snap.sublight_max_mps = cached_agility.0;
+    }
+    if snap.tau_s.is_none() {
+        snap.tau_s = cached_agility.1;
+    }
     snap.corruption_immune |= just_inoculated(client);
     snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
     let raiders_are_deadly = snap.judge_raiders(limits);
@@ -2178,8 +2243,12 @@ pub async fn read_live_tick_batch(
     if new_ship {
         read = read_batch(client, cache).await?;
     }
+    if let Some(ms) = read[0]["max_speed"].as_f64().filter(|&v| v.is_finite() && v > 5.0 && v < 500.0) {
+        cache.last_sublight_max_mps = Some(ms);
+    }
     let known = cache.cached_abilities.as_ref().zip(cache.cached_dock_status.as_ref());
-    let snap = see_surroundings(client, read, known, limits).await?;
+    let agility = (cache.last_sublight_max_mps, cache.cached_tau_s());
+    let snap = see_surroundings(client, read, known, agility, limits).await?;
     cache.last_speed_mps = snap.speed;
 
     let extras = LiveTickExtras {
@@ -2287,7 +2356,7 @@ pub(crate) async fn read_safety_snapshot_with(
     };
     let (ship, shell, vitals, ships) = (next("get_ship_state")?, next("get_shell_status")?, next("get_vitals")?, next("list_ships")?);
     let told = [ship.clone(), ships.clone()];
-    let snap = see_surroundings(client, [ship, shell, vitals, ships], None, limits).await?;
+    let snap = see_surroundings(client, [ship, shell, vitals, ships], None, (None, None), limits).await?;
     Ok((snap, told, replies.collect()))
 }
 
@@ -2338,8 +2407,12 @@ pub(crate) fn is_quiet_parked(player: &NearbyShipSummary) -> bool {
         && player.distance_m > PARKED_OK_CLOSE_FLOOR_M
 }
 
+/// Recent-shot window (ms) during which a player who fired at or near us cannot count as quiet parked.
+const QUIET_SHOT_WINDOW_MS: u64 = 300_000;
+
 /// Filters `players` for threat calculations when `limits.beside_parked` is set, excluding only
-/// verified quiet parked ships beyond 5 km while keeping moving, locking, attacking, or close ships.
+/// verified quiet parked ships beyond 5 km that have not fired recently while keeping moving,
+/// locking, attacking, recently-firing, or close ships.
 pub(crate) fn players_for_limits(
     players: &[NearbyShipSummary],
     limits: &SafetyLimits,
@@ -2347,7 +2420,19 @@ pub(crate) fn players_for_limits(
     if !limits.beside_parked {
         return players.to_vec();
     }
-    players.iter().filter(|p| !is_quiet_parked(p)).cloned().collect()
+    let now = crate::daemon::now_ms();
+    players
+        .iter()
+        .filter(|p| {
+            let fired_recently = limits
+                .sightings
+                .as_ref()
+                .and_then(|s| s.recent_shot_ms(&p.ball_id))
+                .is_some_and(|at| now.saturating_sub(at) <= QUIET_SHOT_WINDOW_MS);
+            fired_recently || !is_quiet_parked(p)
+        })
+        .cloned()
+        .collect()
 }
 
 /// The players in view against whose ships this one would lose a fight too often. Nobody when the odds are for a ship
@@ -2368,7 +2453,7 @@ fn group_fire(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Option<Exposu
         limits.max_death_chance
     };
     let active = players_for_limits(&snapshot.all_players, limits);
-    let danger = Exposure::new(&active, &limits.arms, hull_left, leap_out_mps)
+    let danger = Exposure::with_dodge(&active, &limits.arms, hull_left, leap_out_mps, 0.0, snapshot.dodge_profile())
         .with_max_death_chance(effective_max_death);
     Some(Exposure { held_s: group_fire::hold_left_s(snapshot.since_landing_s), ..danger })
 }
@@ -2674,6 +2759,9 @@ pub fn snapshot_from_values(
         velocity: parse_vec3(&ship["velocity"]).unwrap_or_default(),
         speed: ship["speed"].as_f64().unwrap_or(0.0),
         max_speed: ship["max_speed"].as_f64(),
+        ship_radius_m: ship["radius"].as_f64().filter(|&r| r.is_finite() && r > 0.0),
+        sublight_max_mps: ship["max_speed"].as_f64().filter(|&v| v.is_finite() && v > 5.0 && v < 500.0),
+        tau_s: None,
         throttle: ship["speed_fraction"].as_f64(),
         external_k: temp["external"].as_f64().unwrap_or(0.0),
         internal_k: temp["internal"].as_f64().unwrap_or(0.0),
@@ -3911,6 +3999,27 @@ mod tests {
         game.position[0] -= 100.0;
         read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
         assert_eq!(game.calls["get_temperature"], on_the_way + 1, "come to rest");
+
+        // While internal temperature is actively cooling/changing at rest in shade, polls every ~2 s
+        // instead of holding for 10 s, then settles back to 10 s once temperature stabilizes.
+        let mut cooling = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        cooling.ship.internal_k = 120.0;
+        let mut cache = StaggeredPollCache::new();
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        cooling.pass(10.5).await;
+        cooling.ship.internal_k = 115.0; // changed -> sets changing = true
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        let before = cooling.calls["get_temperature"];
+        cooling.pass(2.1).await;
+        cooling.ship.internal_k = 112.0; // still changing after 2.1 s
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        assert_eq!(cooling.calls["get_temperature"], before + 1, "polls every 2 s while changing");
+        cooling.pass(2.1).await; // now steady at 112.0 -> reads once and clears changing
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        let settled = cooling.calls["get_temperature"];
+        cooling.pass(2.5).await; // settled -> holds for 10 s
+        read_live_tick_batch(&mut cooling, &SafetyLimits::default(), &mut cache).await.unwrap();
+        assert_eq!(cooling.calls["get_temperature"], settled, "returns to 10 s once steady");
     }
 
     #[tokio::test]

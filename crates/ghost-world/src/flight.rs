@@ -20,6 +20,8 @@ use std::f64::consts::PI;
 
 /// The game world's vertical axis.
 pub(crate) const UP: Vec3 = [0.0, 1.0, 0.0];
+/// Extra arrival hit radius (m) added to the ship's hull radius for ballistic projectiles.
+pub const PROJECTILE_HIT_MARGIN_M: f64 = 25.0;
 /// How many times as strong the drag of a ship is across its nose as along it, in the coasts after 8 short Leaps (2026-12-26).
 pub const DRAG_ASIDE: f64 = 1.5;
 /// The share of the top turn rate that is left during a Leap.
@@ -28,6 +30,135 @@ pub const LEAP_TURNS: f64 = 0.1;
 const PART_S: f64 = 0.02;
 /// The keys bring the nose onto a heading over so many orders. In one, a Leap that starts next would carry it past.
 const NEARS_IN: f64 = 3.0;
+
+/// Lateral displacement (m) off a shooter's predicted aim point over projectile `flight_s` when the
+/// ship changes velocity by `dv_mps` under exponential inertia time constant `tau_s`:
+/// `dx(t) = dv * (t - tau * (1 - exp(-t / tau)))`.
+pub fn dodge_displacement_m(dv_mps: f64, tau_s: f64, flight_s: f64) -> f64 {
+    if !dv_mps.is_finite() || !flight_s.is_finite() || dv_mps <= 0.0 || flight_s <= 0.0 {
+        return 0.0;
+    }
+    if tau_s.is_finite() && tau_s > 1e-6 {
+        dv_mps * (flight_s - tau_s * (1.0 - (-flight_s / tau_s).exp()))
+    } else {
+        dv_mps * flight_s
+    }
+}
+
+/// Minimum time (s) for velocity change `dv_mps` under inertia `tau_s` to clear `hit_radius_m`.
+pub fn dodge_clear_time_s(dv_mps: f64, tau_s: f64, hit_radius_m: f64) -> Option<f64> {
+    if !dv_mps.is_finite() || !hit_radius_m.is_finite() || dv_mps <= 1e-3 || hit_radius_m <= 0.0 {
+        return None;
+    }
+    let tau = if tau_s.is_finite() && tau_s > 0.0 { tau_s } else { 0.0 };
+    let mut hi = (hit_radius_m / dv_mps + tau).max(1.0);
+    while dodge_displacement_m(dv_mps, tau, hi) < hit_radius_m {
+        hi *= 2.0;
+        if hi > 1_000.0 {
+            return None;
+        }
+    }
+    let mut lo = 0.0;
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if dodge_displacement_m(dv_mps, tau, mid) < hit_radius_m {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(hi)
+}
+
+/// Minimum range (m) at which a +/-45 deg lateral weave (`dv = sqrt(2) * max_speed_mps`) clears
+/// `ship_radius_m + PROJECTILE_HIT_MARGIN_M` before a projectile at `slug_speed_mps` arrives.
+pub fn weave_dodge_cutoff_m(
+    max_speed_mps: f64,
+    tau_s: f64,
+    ship_radius_m: f64,
+    slug_speed_mps: f64,
+) -> Option<f64> {
+    if !slug_speed_mps.is_finite() || slug_speed_mps <= 1.0 || !ship_radius_m.is_finite() || ship_radius_m < 0.0 {
+        return None;
+    }
+    let hit_radius_m = ship_radius_m + PROJECTILE_HIT_MARGIN_M;
+    let t_s = dodge_clear_time_s(std::f64::consts::SQRT_2 * max_speed_mps, tau_s, hit_radius_m)?;
+    Some(t_s * slug_speed_mps)
+}
+
+/// Minimum time (s) for a stationary ship accelerating at `max_speed_mps` (`dv = max_speed_mps`)
+/// under inertia `tau_s` to clear `ship_radius_m + PROJECTILE_HIT_MARGIN_M` off its resting aim point.
+pub fn rest_dodge_clear_s(max_speed_mps: f64, tau_s: f64, ship_radius_m: f64) -> Option<f64> {
+    if !ship_radius_m.is_finite() || ship_radius_m < 0.0 {
+        return None;
+    }
+    dodge_clear_time_s(max_speed_mps, tau_s, ship_radius_m + PROJECTILE_HIT_MARGIN_M)
+}
+
+/// Hull agility and current motion state used to determine whether ballistic projectiles can be
+/// dodged at a given range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DodgeProfile {
+    /// Sublight top speed (m/s) when engines are free to move (not Leap speed).
+    pub max_speed_mps: f64,
+    /// Exponential inertia time constant `tau` (s).
+    pub tau_s: f64,
+    /// Hull bounding radius (m).
+    pub radius_m: f64,
+    /// Current ship speed (m/s).
+    pub speed_mps: f64,
+    /// True when the ship is currently held still (such as behind a raised Displacement Shield).
+    pub held_still: bool,
+}
+
+impl DodgeProfile {
+    /// Minimum range (m) at which +/-45 deg weaving dodges a projectile flying at `slug_speed_mps`.
+    pub fn cutoff_m(&self, slug_speed_mps: f64) -> Option<f64> {
+        weave_dodge_cutoff_m(self.max_speed_mps, self.tau_s, self.radius_m, slug_speed_mps)
+    }
+
+    /// Time (s) to clear the hit radius when accelerating from rest perpendicular to a shot line.
+    pub fn rest_clear_s(&self) -> Option<f64> {
+        rest_dodge_clear_s(self.max_speed_mps, self.tau_s, self.radius_m)
+    }
+
+    /// Whether the ship is already moving fast enough to weave without accelerating from rest.
+    pub fn is_moving(&self) -> bool {
+        !self.held_still && self.max_speed_mps > 1.0 && self.speed_mps >= 0.5 * self.max_speed_mps
+    }
+
+    /// Maximum effective arrival time (s) during which ballistic slugs at `slug_speed_mps` fired from
+    /// `distance_m` can hit this ship, or `None` when slugs cannot be dodged (inside cutoff, unknown
+    /// agility, or held still with no pending release).
+    ///
+    /// Beyond the +/-45 deg cutoff:
+    /// - A moving ship already weaving (`is_moving() && busy_s <= 0`) returns `Some(0.0)`.
+    /// - A ship starting from rest (or held busy for `busy_s > 0`, such as dropping a shield) can be
+    ///   hit until `move_at_s + rest_clear_s()`, after which it has cleared the aim point and weaves.
+    pub fn projectile_exposure_cap_s(
+        &self,
+        distance_m: f64,
+        slug_speed_mps: f64,
+        busy_s: f64,
+        react_s: f64,
+    ) -> Option<f64> {
+        if self.max_speed_mps <= 1.0 || self.tau_s <= 0.0 {
+            return None;
+        }
+        if self.held_still && busy_s <= 0.0 {
+            return None;
+        }
+        let cutoff_m = self.cutoff_m(slug_speed_mps)?;
+        if distance_m < cutoff_m {
+            return None;
+        }
+        if self.is_moving() && busy_s <= 0.0 {
+            return Some(0.0);
+        }
+        let move_at_s = if busy_s > 0.0 { busy_s } else { react_s.max(0.0) };
+        Some(move_at_s + self.rest_clear_s()?)
+    }
+}
 
 /// What a ship can do.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -295,5 +426,32 @@ mod tests {
             ship = SHIP.flies(&ship, &held, 0.25);
         }
         assert!(off_deg(ship.nose, [-1.0, 0.0, 0.0]) < 2.0, "{ship:?}");
+    }
+
+    #[test]
+    fn projectile_dodge_cutoffs_match_hull_inertia_physics() {
+        for (name, max_speed, tau_s, radius_m, expected_km) in [
+            ("1-sec scout", 120.0, 1.5, 16.0, 7.5),
+            ("2-sec fast runner", 110.0, 3.4, 28.0, 13.2),
+            ("2-sec starter runner", 100.0, 4.0, 28.0, 14.9),
+            ("3-sec gunship", 120.0, 5.5, 35.0, 16.8),
+            ("heavy industrial", 75.0, 9.0, 45.0, 29.5),
+        ] {
+            let cutoff_km = weave_dodge_cutoff_m(max_speed, tau_s, radius_m, 8_000.0).unwrap() / 1_000.0;
+            assert!((cutoff_km - expected_km).abs() < 0.2, "{name}: got {cutoff_km:.2} km, want {expected_km:.1} km");
+        }
+
+        let runner = DodgeProfile { max_speed_mps: 100.0, tau_s: 4.0, radius_m: 28.0, speed_mps: 95.0, held_still: false };
+        assert_eq!(runner.projectile_exposure_cap_s(10_000.0, 8_000.0, 0.0, 1.0), None);
+        assert_eq!(runner.projectile_exposure_cap_s(20_000.0, 8_000.0, 0.0, 1.0), Some(0.0));
+
+        let parked = DodgeProfile { speed_mps: 0.0, ..runner };
+        let cap = parked.projectile_exposure_cap_s(20_000.0, 8_000.0, 0.0, 1.0).unwrap();
+        assert!((cap - 3.26).abs() < 0.1, "parked cap {cap:.2} s");
+
+        let shielded = DodgeProfile { speed_mps: 0.0, held_still: true, ..runner };
+        assert_eq!(shielded.projectile_exposure_cap_s(36_000.0, 8_000.0, 0.0, 1.0), None);
+        let dropping = shielded.projectile_exposure_cap_s(36_000.0, 8_000.0, 11.1, 1.0).unwrap();
+        assert!((dropping - 13.36).abs() < 0.1, "dropping cap {dropping:.2} s");
     }
 }

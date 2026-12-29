@@ -15,14 +15,14 @@
 //! the game tells some of it later, and some of it not at all. Whatever else a line holds counts for nothing.
 
 use crate::daemon::now_ms;
-use crate::safety::is_told;
+use crate::safety::{NearbyShipSummary, is_told};
 use crate::when::LogLines;
-use ghost_world::shapes::{Vec3, add, norm, parse_id_string, scale, sub};
-use ghost_world::steer::IncomingSlug;
+use ghost_world::shapes::{Vec3, add, dot, norm, parse_id_string, scale, sub};
+use ghost_world::steer::{IncomingSlug, SLUG_EVADE_MARGIN_M};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -83,6 +83,46 @@ struct Told {
     ships: HashMap<String, Sighted>,
     /// Active enemy projectile trajectories reported by observers.
     slugs: Vec<SightedSlug>,
+    /// Recently observed raw incoming/trajectory shots not yet drained for telemetry logging.
+    pending_shots: Vec<PendingShot>,
+    /// Deduplication keys `(shooter, module, fired_ms_rounded)` already queued for logging.
+    logged_shots: HashSet<(String, Option<String>, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingShot {
+    at_ms: u64,
+    fired_ms: u64,
+    shooter: String,
+    raider: bool,
+    shot_at_us: bool,
+    start: Option<Vec3>,
+    velocity: Option<Vec3>,
+    flight_s: Option<f64>,
+    tolerance_m: f64,
+}
+
+/// One newly observed non-feral shot aimed at or passing close to our ship.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IncomingShotNotice {
+    pub at_ms: u64,
+    pub fired_ms: u64,
+    pub shooter_ball_id: String,
+    pub shooter_label: String,
+    pub distance_m: Option<f64>,
+    pub miss_m: Option<f64>,
+    pub aimed_at_us: bool,
+}
+
+/// An active enemy projectile together with its shooter metadata for dodge outcome tracking.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActiveSlugMeta {
+    pub shooter: String,
+    pub fired_ms: f64,
+    pub arrives_pc_ms: f64,
+    pub origin: Vec3,
+    pub raider: bool,
+    pub slug: IncomingSlug,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +256,7 @@ impl Told {
                     .unwrap_or(at_ms);
                 sighted.shot_ms = sighted.shot_ms.max(Some(fired));
             }
+            let is_raider = sighted.raider.is_some();
             if parsed.name.as_deref() == Some("slug_ended") {
                 let ended_fired = parsed
                     .fired_ms
@@ -237,20 +278,65 @@ impl Told {
             }
             if parsed.ours != Some(true)
                 && (parsed.name.is_none() || parsed.name.as_deref() == Some("slug_fired"))
-                && let Some(slug) = extract_slug(&shooter, &parsed)
             {
-                let dup = self.slugs.iter().any(|s| {
-                    s.shooter == slug.shooter
-                        && s.module == slug.module
-                        && (s.fired_ms - slug.fired_ms).abs() < 1.0
-                        && norm(sub(s.start, slug.start)) < 5.0
-                        && norm(sub(s.velocity, slug.velocity)) < 5.0
-                });
-                if !dup {
-                    self.slugs.push(slug);
-                    if self.slugs.len() > MAX_SIGHTED_SLUGS {
-                        let drop_n = self.slugs.len() - MAX_SIGHTED_SLUGS;
-                        self.slugs.drain(0..drop_n);
+                let extracted = extract_slug(&shooter, &parsed);
+                if let Some(ref slug) = extracted {
+                    let fired_u64 = slug.fired_ms.round().max(0.0) as u64;
+                    let key = (slug.shooter.clone(), slug.module.clone(), fired_u64);
+                    if self.logged_shots.insert(key) {
+                        if self.logged_shots.len() > 256 {
+                            self.logged_shots.clear();
+                        }
+                        self.pending_shots.push(PendingShot {
+                            at_ms,
+                            fired_ms: fired_u64,
+                            shooter: slug.shooter.clone(),
+                            raider: is_raider,
+                            shot_at_us: parsed.shot_at_us.is_some(),
+                            start: Some(slug.start),
+                            velocity: Some(slug.velocity),
+                            flight_s: Some(((slug.arrives_pc_ms - slug.fired_pc_ms) / 1_000.0).max(0.0)),
+                            tolerance_m: slug.tolerance_m,
+                        });
+                    }
+                } else if let Some(shot_us) = &parsed.shot_at_us {
+                    let fired_u64 = shot_us
+                        .fired_ms
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f.round() as u64)
+                        .unwrap_or(at_ms);
+                    let key = (shooter.clone(), shot_us.module.clone().or_else(|| parsed.module.clone()), fired_u64);
+                    if self.logged_shots.insert(key) {
+                        if self.logged_shots.len() > 256 {
+                            self.logged_shots.clear();
+                        }
+                        self.pending_shots.push(PendingShot {
+                            at_ms,
+                            fired_ms: fired_u64,
+                            shooter: shooter.clone(),
+                            raider: is_raider,
+                            shot_at_us: true,
+                            start: None,
+                            velocity: None,
+                            flight_s: None,
+                            tolerance_m: DEFAULT_SLUG_TOLERANCE_M,
+                        });
+                    }
+                }
+                if let Some(slug) = extracted {
+                    let dup = self.slugs.iter().any(|s| {
+                        s.shooter == slug.shooter
+                            && s.module == slug.module
+                            && (s.fired_ms - slug.fired_ms).abs() < 1.0
+                            && norm(sub(s.start, slug.start)) < 5.0
+                            && norm(sub(s.velocity, slug.velocity)) < 5.0
+                    });
+                    if !dup {
+                        self.slugs.push(slug);
+                        if self.slugs.len() > MAX_SIGHTED_SLUGS {
+                            let drop_n = self.slugs.len() - MAX_SIGHTED_SLUGS;
+                            self.slugs.drain(0..drop_n);
+                        }
                     }
                 }
             }
@@ -328,7 +414,122 @@ impl Sightings {
     /// Those in `files`, if there are any files.
     pub fn of(files: &[PathBuf]) -> Option<Arc<Self>> {
         let files: Vec<_> = files.iter().map(LogLines::new).collect();
-        (!files.is_empty()).then(|| Arc::new(Self(Mutex::new(Told { files, ships: HashMap::new(), slugs: Vec::new() }))))
+        (!files.is_empty()).then(|| {
+            Arc::new(Self(Mutex::new(Told {
+                files,
+                ships: HashMap::new(),
+                slugs: Vec::new(),
+                pending_shots: Vec::new(),
+                logged_shots: HashSet::new(),
+            })))
+        })
+    }
+
+    /// Last observed Unix ms when `ball_id` fired at us (or close to us), if any.
+    pub(crate) fn recent_shot_ms(&self, ball_id: &str) -> Option<u64> {
+        let mut told = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        told.read_on();
+        told.ships.get(ball_id).and_then(|s| s.shot_ms)
+    }
+
+    /// Active enemy projectiles with shooter metadata projected into `ship_pos`'s frame at `at_ms`.
+    pub(crate) fn active_slug_meta(
+        &self,
+        ship_pos: Vec3,
+        at_ms: f64,
+        self_ball_id: Option<&str>,
+    ) -> Vec<ActiveSlugMeta> {
+        let mut told = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        told.read_on();
+        told.slugs.retain(|s| s.arrives_pc_ms + SLUG_EXPIRE_GRACE_MS >= at_ms);
+        let mut out = Vec::new();
+        for slug in &told.slugs {
+            if self_ball_id.is_some_and(|me| me == slug.shooter) {
+                continue;
+            }
+            let left_s = (slug.arrives_pc_ms - at_ms) / 1_000.0;
+            if !left_s.is_finite() || left_s <= 0.0 {
+                continue;
+            }
+            let elapsed_s = ((at_ms - slug.fired_pc_ms) / 1_000.0).max(0.0);
+            let slug_pos = add(slug.start, scale(slug.velocity, elapsed_s));
+            let raider = told.ships.get(&slug.shooter).is_some_and(|s| s.raider.is_some());
+            out.push(ActiveSlugMeta {
+                shooter: slug.shooter.clone(),
+                fired_ms: slug.fired_ms,
+                arrives_pc_ms: slug.arrives_pc_ms,
+                origin: slug.start,
+                raider,
+                slug: IncomingSlug {
+                    to_slug: sub(slug_pos, ship_pos),
+                    velocity: slug.velocity,
+                    left_s,
+                    tolerance_m: slug.tolerance_m,
+                },
+            });
+        }
+        out
+    }
+
+    /// Drains newly observed non-feral shots aimed at us or whose trajectory passes close to `ship_pos`.
+    pub(crate) fn drain_incoming_shots(
+        &self,
+        ship_pos: Option<Vec3>,
+        self_ball_id: Option<&str>,
+        players: &[NearbyShipSummary],
+        npcs: &[NearbyShipSummary],
+    ) -> Vec<IncomingShotNotice> {
+        let mut told = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        told.read_on();
+        let pending = std::mem::take(&mut told.pending_shots);
+        let mut out = Vec::new();
+        for shot in pending {
+            if self_ball_id.is_some_and(|me| me == shot.shooter) {
+                continue;
+            }
+            let known_npc = shot.raider || npcs.iter().any(|n| n.ball_id == shot.shooter);
+            if known_npc {
+                continue;
+            }
+            let miss_m = match (ship_pos, shot.start, shot.velocity, shot.flight_s) {
+                (Some(pos), Some(start), Some(vel), Some(flight_s)) if flight_s > 0.0 => {
+                    let v2 = dot(vel, vel);
+                    if v2 > 1.0 {
+                        let t = (dot(sub(pos, start), vel) / v2).clamp(0.0, flight_s);
+                        let closest = add(start, scale(vel, t));
+                        Some(norm(sub(pos, closest)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let passes_close = miss_m.is_some_and(|m| m <= shot.tolerance_m + SLUG_EVADE_MARGIN_M);
+            if !shot.shot_at_us && !passes_close {
+                continue;
+            }
+            if passes_close {
+                let entry = told.ships.entry(shot.shooter.clone()).or_default();
+                entry.shot_ms = entry.shot_ms.max(Some(shot.at_ms));
+            }
+            let matched = players.iter().find(|p| p.ball_id == shot.shooter);
+            let shooter_label = matched
+                .map(|p| p.label().to_owned())
+                .unwrap_or_else(|| shot.shooter.clone());
+            let distance_m = matched
+                .map(|p| p.distance_m)
+                .or_else(|| ship_pos.zip(shot.start).map(|(p, s)| norm(sub(s, p))));
+            out.push(IncomingShotNotice {
+                at_ms: shot.at_ms,
+                fired_ms: shot.fired_ms,
+                shooter_ball_id: shot.shooter,
+                shooter_label,
+                distance_m,
+                miss_m,
+                aimed_at_us: shot.shot_at_us,
+            });
+        }
+        out
     }
 
     /// Active incoming enemy projectiles projected into `ship_pos`'s frame at PC wall-clock `at_ms`.
@@ -620,5 +821,47 @@ mod tests {
         ));
         let after_end = sightings.incoming_slugs([40_000.0, 0.0, 0.0], pc_t0 + 1_200.0, Some(OURS));
         assert_eq!(after_end.len(), 2, "slug_ended must prune resolved slug and never re-add it: {after_end:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_incoming_shots_emits_non_feral_close_shots_once_and_ignores_ferals_and_far_shots() {
+        let observer = Observer::new("drain_shots");
+        let sightings = Sightings::of(std::slice::from_ref(&observer.0)).unwrap();
+        let t0 = now_ms();
+
+        // 1. Player shot passing right by our ship at [36_000, 0, 0] (no shot_at_us required).
+        observer.tells(&format!(
+            r#"{{"at_ms": {t0}, "ship": "{SHIP}", "shot": {{"fired_ms": {t0}, "arrives_ms": {}, "from": [0.0, 0.0, 0.0], "to": [36000.0, 40.0, 0.0], "tolerance_m": 86.5}}}}"#,
+            t0 + 4_500
+        ));
+        // 2. Duplicate line for the same shot -> must be deduplicated.
+        observer.tells(&format!(
+            r#"{{"at_ms": {t0}, "ship": "{SHIP}", "shot": {{"fired_ms": {t0}, "arrives_ms": {}, "from": [0.0, 0.0, 0.0], "to": [36000.0, 40.0, 0.0], "tolerance_m": 86.5}}}}"#,
+            t0 + 4_500
+        ));
+        // 3. Feral (raider type 92100 = Shambler) shot at us -> must not flood incoming_shot.
+        observer.tells(&format!(
+            r#"{{"at_ms": {t0}, "ship": "2100000088", "type": 92100, "shot_at_us": {{"fired_ms": {t0}, "arrives_ms": {}}}}}"#,
+            t0 + 2_000
+        ));
+        // 4. Far unrelated player shot missing us by 10 km -> ignored.
+        observer.tells(&format!(
+            r#"{{"at_ms": {t0}, "ship": "2100000077", "shot": {{"fired_ms": {t0}, "arrives_ms": {}, "from": [0.0, 10000.0, 0.0], "to": [36000.0, 10000.0, 0.0], "tolerance_m": 86.5}}}}"#,
+            t0 + 4_500
+        ));
+
+        let player = NearbyShipSummary {
+            ball_id: SHIP.into(),
+            name: "Sniper".into(),
+            distance_m: 36_000.0,
+            ..Default::default()
+        };
+        let drained = sightings.drain_incoming_shots(Some([36_000.0, 0.0, 0.0]), Some(OURS), &[player], &[]);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].shooter_label, "Sniper");
+        assert!((drained[0].miss_m.unwrap() - 40.0).abs() < 1.0);
+        assert!(sightings.recent_shot_ms(SHIP).is_some());
+        // Second drain is empty.
+        assert!(sightings.drain_incoming_shots(Some([36_000.0, 0.0, 0.0]), Some(OURS), &[], &[]).is_empty());
     }
 }

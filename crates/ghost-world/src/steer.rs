@@ -13,7 +13,7 @@
 //! a nose that has to come round before a Leap.
 
 use crate::circle::{Circle, CircleLook, Friend, avoid_friends, engine_blocked, leap_blocked};
-use crate::flight::Flyer;
+use crate::flight::{Flyer, dodge_displacement_m};
 use crate::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use crate::strategy::{Beat, Go, How, Order};
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -169,108 +169,10 @@ impl Steer {
     /// path within `tolerance_m + SLUG_EVADE_MARGIN_M`, and if so returns a perpendicular evade order
     /// that only engages Leap once the nose has turned well off the slug line.
     fn slug_evade(&self, look: &SteerLook<'_>, may_leap: bool) -> Option<SteerOrder> {
-        if !may_leap || look.incoming.is_empty() {
+        if !may_leap {
             return None;
         }
-        let tau_s = self.ship.tau_s;
-        let eval_cpa = |slug: &IncomingSlug, t: f64| {
-            let (coast_s, decay) = if tau_s > 1e-6 {
-                let e = (-t / tau_s).exp();
-                (tau_s * (1.0 - e), e)
-            } else {
-                (t, 1.0)
-            };
-            let my_pos = scale(look.velocity, coast_s);
-            let slug_pos = add(slug.to_slug, scale(slug.velocity, t));
-            let r = sub(my_pos, slug_pos);
-            let v_me = scale(look.velocity, decay);
-            let dr = sub(v_me, slug.velocity);
-            let ddr = if tau_s > 1e-6 { scale(v_me, -1.0 / tau_s) } else { [0.0; 3] };
-            let f = dot(r, dr);
-            let df = dot(dr, dr) + dot(r, ddr);
-            (r, f, df)
-        };
-        let mut urgent: Option<(f64, Vec3, Vec3, f64)> = None;
-        for slug in look.incoming {
-            if !slug.left_s.is_finite() || slug.left_s <= 0.0 {
-                continue;
-            }
-            if !slug.to_slug.iter().all(|v| v.is_finite()) || !slug.velocity.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let speed = norm(slug.velocity);
-            if !speed.is_finite() || speed <= 1.0 {
-                continue;
-            }
-            let along = scale(slug.velocity, 1.0 / speed);
-            let (_, f0, _) = eval_cpa(slug, 0.0);
-            if !f0.is_finite() || f0 >= 0.0 {
-                // Distance is already non-decreasing at t = 0 (slug receding / passed).
-                continue;
-            }
-            let (r_end, f_end, _) = eval_cpa(slug, slug.left_s);
-            let (t_cpa, miss_vec) = if !f_end.is_finite() {
-                continue;
-            } else if f_end <= 0.0 {
-                // Still closing at arrival time: check endpoint separation directly.
-                (slug.left_s, r_end)
-            } else {
-                // Root bracketed in (0, slug.left_s): solve dot(r(t), r'(t)) = 0 with safeguarded Newton.
-                let (mut lo, mut hi) = (0.0_f64, slug.left_s);
-                let v_rel0 = sub(look.velocity, slug.velocity);
-                let mut t = (dot(slug.to_slug, v_rel0) / dot(v_rel0, v_rel0).max(1.0)).clamp(lo, hi);
-                for _ in 0..8 {
-                    let (_, f, df) = eval_cpa(slug, t);
-                    if f < 0.0 {
-                        lo = t;
-                    } else {
-                        hi = t;
-                    }
-                    if f.abs() < 1e-6 || (hi - lo) < 1e-6 {
-                        break;
-                    }
-                    let next = if df.is_finite() && df > 1e-6 { t - f / df } else { 0.5 * (lo + hi) };
-                    t = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
-                }
-                (t, eval_cpa(slug, t).0)
-            };
-            let miss_m = norm(miss_vec);
-            let tol_m = if slug.tolerance_m.is_finite() && slug.tolerance_m > 0.0 { slug.tolerance_m } else { 0.0 };
-            if miss_m <= tol_m + SLUG_EVADE_MARGIN_M && urgent.is_none_or(|(best_t, _, _, _)| t_cpa < best_t) {
-                urgent = Some((t_cpa, along, miss_vec, tol_m));
-            }
-        }
-        let (_, along, miss_vec, tol_m) = urgent?;
-        let perp_of = |v: Vec3| sub(v, scale(along, dot(v, along)));
-        let miss_perp = perp_of(miss_vec);
-        let nose_perp = perp_of(look.nose);
-        let nose_dir = normalize(nose_perp);
-        // If already Leap-aligned perpendicular to the slug and still within the hit radius, keep the
-        // ready perpendicular nose instead of flipping 180 deg and stalling the Leap.
-        let evade_dir = if let Some(nd) = nose_dir
-            && dot(look.nose, nd) > SLUG_EVADE_NOSE_COS
-            && norm(miss_perp) < tol_m
-        {
-            Some(nd)
-        } else if norm(miss_perp) > SLUG_EVADE_OFFSET_M {
-            normalize(miss_perp)
-        } else if norm(nose_perp) > 0.05 {
-            nose_dir
-        } else {
-            normalize(perp_of(look.side))
-                .or_else(|| normalize(cross(along, [0.0, 0.0, 1.0])))
-                .or_else(|| normalize(cross(along, [0.0, 1.0, 0.0])))
-        }?;
-        let leap = dot(look.nose, evade_dir) > SLUG_EVADE_NOSE_COS;
-        Some(SteerOrder {
-            heading: Some(evade_dir),
-            turns: [0.0; 3],
-            leap,
-            engines: true,
-            strafe: [0.0; 3],
-            goes_at: false,
-            evading: true,
-        })
+        evade_incoming_slugs(&self.ship, look.velocity, look.nose, look.side, look.incoming, true)
     }
 
     /// What the ship that `look` shows does by `order` until the next look, `time_s` being when the order counts. Its
@@ -344,6 +246,205 @@ impl Steer {
         let engines = leap || (want_engines && !engine_blocked(self.ship, look.velocity, look.nose, self.step_s, look.friends));
         SteerOrder { leap, engines, ..wants }
     }
+}
+
+/// Evaluates all active incoming projectiles in `incoming` against our drag-adjusted coasting path.
+/// Returns a reactive evade order whenever any slug threatens to pass within `tolerance_m + SLUG_EVADE_MARGIN_M`.
+/// When multiple slugs threaten together, picks the perpendicular evade heading that maximizes the
+/// worst-case lateral clearance across all threatening slugs.
+pub fn evade_incoming_slugs(
+    ship: &Flyer,
+    velocity: Vec3,
+    nose: Vec3,
+    side: Vec3,
+    incoming: &[IncomingSlug],
+    may_leap: bool,
+) -> Option<SteerOrder> {
+    if incoming.is_empty() {
+        return None;
+    }
+    let tau_s = ship.tau_s;
+    let eval_cpa = |slug: &IncomingSlug, t: f64| {
+        let (coast_s, decay) = if tau_s > 1e-6 {
+            let e = (-t / tau_s).exp();
+            (tau_s * (1.0 - e), e)
+        } else {
+            (t, 1.0)
+        };
+        let my_pos = scale(velocity, coast_s);
+        let slug_pos = add(slug.to_slug, scale(slug.velocity, t));
+        let r = sub(my_pos, slug_pos);
+        let v_me = scale(velocity, decay);
+        let dr = sub(v_me, slug.velocity);
+        let ddr = if tau_s > 1e-6 { scale(v_me, -1.0 / tau_s) } else { [0.0; 3] };
+        let f = dot(r, dr);
+        let df = dot(dr, dr) + dot(r, ddr);
+        (r, f, df)
+    };
+    struct Threat {
+        t_cpa: f64,
+        along: Vec3,
+        miss_vec: Vec3,
+        tol_m: f64,
+    }
+    let mut threats = Vec::new();
+    for slug in incoming {
+        if !slug.left_s.is_finite() || slug.left_s <= 0.0 {
+            continue;
+        }
+        if !slug.to_slug.iter().all(|v| v.is_finite()) || !slug.velocity.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let speed = norm(slug.velocity);
+        if !speed.is_finite() || speed <= 1.0 {
+            continue;
+        }
+        let along = scale(slug.velocity, 1.0 / speed);
+        let (_, f0, _) = eval_cpa(slug, 0.0);
+        if !f0.is_finite() || f0 >= 0.0 {
+            // Distance is already non-decreasing at t = 0 (slug receding / passed).
+            continue;
+        }
+        let (r_end, f_end, _) = eval_cpa(slug, slug.left_s);
+        let (t_cpa, miss_vec) = if !f_end.is_finite() {
+            continue;
+        } else if f_end <= 0.0 {
+            // Still closing at arrival time: check endpoint separation directly.
+            (slug.left_s, r_end)
+        } else {
+            // Root bracketed in (0, slug.left_s): solve dot(r(t), r'(t)) = 0 with safeguarded Newton.
+            let (mut lo, mut hi) = (0.0_f64, slug.left_s);
+            let v_rel0 = sub(velocity, slug.velocity);
+            let mut t = (dot(slug.to_slug, v_rel0) / dot(v_rel0, v_rel0).max(1.0)).clamp(lo, hi);
+            for _ in 0..8 {
+                let (_, f, df) = eval_cpa(slug, t);
+                if f < 0.0 {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+                if f.abs() < 1e-6 || (hi - lo) < 1e-6 {
+                    break;
+                }
+                let next = if df.is_finite() && df > 1e-6 { t - f / df } else { 0.5 * (lo + hi) };
+                t = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+            }
+            (t, eval_cpa(slug, t).0)
+        };
+        let miss_m = norm(miss_vec);
+        let tol_m = if slug.tolerance_m.is_finite() && slug.tolerance_m > 0.0 { slug.tolerance_m } else { 0.0 };
+        if miss_m <= tol_m + SLUG_EVADE_MARGIN_M {
+            threats.push(Threat { t_cpa, along, miss_vec, tol_m });
+        }
+    }
+    if threats.is_empty() {
+        return None;
+    }
+    threats.sort_by(|a, b| a.t_cpa.total_cmp(&b.t_cpa));
+    let first = &threats[0];
+    let along = first.along;
+    let perp_of = |v: Vec3| sub(v, scale(along, dot(v, along)));
+    let miss_perp = perp_of(first.miss_vec);
+    let nose_perp = perp_of(nose);
+    let nose_dir = normalize(nose_perp);
+
+    let evade_dir = if threats.len() == 1 {
+        // If already Leap-aligned perpendicular to the slug and still within the hit radius, keep the
+        // ready perpendicular nose instead of flipping 180 deg and stalling the Leap.
+        if may_leap
+            && let Some(nd) = nose_dir
+            && dot(nose, nd) > SLUG_EVADE_NOSE_COS
+            && norm(miss_perp) < first.tol_m
+        {
+            Some(nd)
+        } else if !may_leap {
+            // Sublight evade (no Leap): flying straight along our existing velocity changes nothing
+            // against a led shot (dv = 0). Pick the perpendicular-to-slug heading that maximizes
+            // velocity change off the predicted lead point (preferring miss_perp when off-center,
+            // else turning 90 deg off our current velocity in the plane perpendicular to the slug).
+            let vel_perp = perp_of(velocity);
+            let vel_speed = norm(vel_perp);
+            if norm(miss_perp) > SLUG_EVADE_OFFSET_M {
+                normalize(miss_perp)
+            } else if vel_speed > 5.0 {
+                let turn_a = normalize(cross(along, vel_perp));
+                let side_sign = if let Some(ta) = turn_a
+                    && dot(ta, side) < 0.0
+                {
+                    -1.0
+                } else {
+                    1.0
+                };
+                turn_a
+                    .map(|ta| scale(ta, side_sign))
+                    .or_else(|| normalize(scale(vel_perp, -1.0)))
+            } else if norm(nose_perp) > 0.05 {
+                nose_dir
+            } else {
+                normalize(perp_of(side))
+                    .or_else(|| normalize(cross(along, [0.0, 0.0, 1.0])))
+                    .or_else(|| normalize(cross(along, [0.0, 1.0, 0.0])))
+            }
+        } else if norm(miss_perp) > SLUG_EVADE_OFFSET_M {
+            normalize(miss_perp)
+        } else if norm(nose_perp) > 0.05 {
+            nose_dir
+        } else {
+            normalize(perp_of(side))
+                .or_else(|| normalize(cross(along, [0.0, 0.0, 1.0])))
+                .or_else(|| normalize(cross(along, [0.0, 1.0, 0.0])))
+        }?
+    } else {
+        // Multi-slug salvo: sample 8 perpendicular directions around the earliest slug's line and
+        // maximize the worst-case clearance margin across all active threatening slugs.
+        let basis_a = normalize(miss_perp)
+            .or(nose_dir)
+            .or_else(|| normalize(perp_of(side)))
+            .or_else(|| normalize(cross(along, [0.0, 0.0, 1.0])))
+            .or_else(|| normalize(cross(along, [0.0, 1.0, 0.0])))?;
+        let basis_b = normalize(cross(along, basis_a))?;
+        let mut best_dir = basis_a;
+        let mut best_score = f64::NEG_INFINITY;
+        for step in 0..8 {
+            let angle = f64::from(step) * (PI / 4.0);
+            let (s, c) = angle.sin_cos();
+            let dir = add(scale(basis_a, c), scale(basis_b, s));
+            let can_leap_dir = may_leap && dot(nose, dir) > SLUG_EVADE_NOSE_COS;
+            let push_mps = if can_leap_dir && ship.leap_mps > 0.0 {
+                ship.leap_mps
+            } else {
+                ship.engine_mps.max(40.0)
+            };
+            let mut min_margin = f64::INFINITY;
+            for th in &threats {
+                let shift = dodge_displacement_m(push_mps, tau_s, th.t_cpa);
+                let after = add(th.miss_vec, scale(dir, shift));
+                let after_perp = sub(after, scale(th.along, dot(after, th.along)));
+                let margin = norm(after_perp) - th.tol_m;
+                min_margin = min_margin.min(margin);
+            }
+            // Small alignment tie-breaker when margins are close.
+            let score = min_margin + 5.0 * dot(nose, dir);
+            if score > best_score {
+                best_score = score;
+                best_dir = dir;
+            }
+        }
+        best_dir
+    };
+    let leap = may_leap && dot(nose, evade_dir) > SLUG_EVADE_NOSE_COS;
+    // Do not push engines while the nose still points opposite the evade heading (which would
+    // accelerate back into the shooter's lead point while turning); coast/brake until past 90 deg.
+    let engines = leap || dot(nose, evade_dir) > 0.0;
+    Some(SteerOrder {
+        heading: Some(evade_dir),
+        turns: [0.0; 3],
+        leap,
+        engines,
+        strafe: [0.0; 3],
+        goes_at: false,
+        evading: true,
+    })
 }
 
 /// How a ship steers by the order of a strategy's rule, and the beat of its dodges: to which side it dodges, when it turns to
