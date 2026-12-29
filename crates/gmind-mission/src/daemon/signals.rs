@@ -509,10 +509,11 @@ impl EventSignals {
             }
         }
         let is_tribe_hit = |text: &str| {
-            tribe_names
-                .iter()
-                .any(|name| !name.is_empty() && text.contains(name))
-                || (has_confirmed_tribe_aggressor && text.contains("from Some object"))
+            crate::friends::combat_hit_attacker(text).is_some_and(|who| {
+                tribe_names
+                    .iter()
+                    .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&who))
+            })
         };
         if self.incoming_combat_hit.load(Ordering::Acquire) {
             let recent = self.feed.recent("game_message", within);

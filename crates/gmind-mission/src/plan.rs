@@ -229,6 +229,20 @@ pub(crate) async fn check_pre_apply_safety(
     let mut cursor_pos = snap.position;
     let mut estimated_salves = 0u64;
     let mut touches_cargo = false;
+    let mut sim_internal_k = snap.internal_k;
+    let mut sim_grace = snap.heat_grace;
+    let mut sim_triggered = snap.heat_triggered;
+    let sunlit_k_env = if !snap.is_shaded(limits.sunlit_k) {
+        snap.external_k
+    } else {
+        ghost_world::thermal::ThermalModel::default().sunlit_external_k
+    };
+    let thermal = ghost_world::thermal::ThermalModel {
+        sunlit_external_k: sunlit_k_env,
+        ..ghost_world::thermal::ThermalModel::default()
+    };
+    let shade_eq_k = ghost_world::thermal::SHADOW_TEMP_K + thermal.idle_offset_k;
+    let mut ship_params: Option<ghost_world::leap::LeapShipParams> = None;
 
     for (idx, ps) in steps.iter().enumerate() {
         let action = ps.detail["action"].as_str().unwrap_or("");
@@ -239,19 +253,63 @@ pub(crate) async fn check_pre_apply_safety(
                     touches_cargo = true;
                 }
                 covered = true;
+                sim_internal_k = shade_eq_k;
+                sim_grace = 0.0;
+                sim_triggered = false;
             }
             Step::Dock { stay, .. } => {
                 covered = *stay;
+                if *stay {
+                    sim_internal_k = shade_eq_k;
+                    sim_grace = 0.0;
+                    sim_triggered = false;
+                }
             }
             Step::Travel { shade, .. } => {
                 let dest_shaded = *shade == Some(true) || action == "fly_to_shade";
                 if let (Some(from), Some(to)) = (cursor_pos, ps.destination) {
                     let dist_m = norm(sub(to, from));
-                    // Long sunlit legs (> 45 s at Leap cruise, ~67 km) require Thermal Salves.
-                    if (!covered || !dest_shaded) && dist_m > 60_000.0 {
-                        let leg_s = dist_m / 1_500.0;
-                        let need = ((leg_s / 55.0).ceil() as u64).max(1);
-                        estimated_salves = estimated_salves.saturating_add(need);
+                    if dist_m > 0.0
+                        && (!covered
+                            || !dest_shaded
+                            || dist_m >= ghost_world::leap::MIN_LEAP_DISTANCE_M)
+                    {
+                        if ship_params.is_none() {
+                            ship_params =
+                                Some(crate::safety::read_leap_ship_params(client, snap).await);
+                        }
+                        let ship = ship_params.as_ref().expect("ship_params populated");
+                        let leg_s = if ship.has_online_leap
+                            && ship.online_boosters > 0
+                            && dist_m >= ghost_world::leap::MIN_LEAP_DISTANCE_M
+                        {
+                            ghost_world::leap::simulate_leap_leg(ship, dist_m, 1_500.0, 0.8, false)
+                                .total_flight_s
+                        } else {
+                            dist_m / ship.cruise_speed_mps.max(25.0)
+                        };
+                        let proj = ghost_world::thermal::predict_shell_heat_exposure(
+                            &thermal,
+                            sim_internal_k,
+                            sim_grace,
+                            sim_triggered,
+                            snap.overheat_at_k,
+                            leg_s,
+                            0,
+                            30.0,
+                            dest_shaded,
+                        );
+                        estimated_salves =
+                            estimated_salves.saturating_add(u64::from(proj.salves_needed_zero_injury));
+                        if dest_shaded {
+                            sim_internal_k = shade_eq_k;
+                            sim_grace = 0.0;
+                            sim_triggered = false;
+                        } else {
+                            sim_internal_k = proj.peak_internal_k;
+                            sim_grace = proj.peak_grace;
+                            sim_triggered |= proj.triggers_injury;
+                        }
                     }
                     cursor_pos = Some(to);
                 }
@@ -261,10 +319,47 @@ pub(crate) async fn check_pre_apply_safety(
                 let dest_shaded = action == "fly_to_shade";
                 if let Some(from) = cursor_pos {
                     let dist_m = norm(sub(*point, from));
-                    if (!covered || !dest_shaded) && dist_m > 60_000.0 {
-                        let leg_s = dist_m / 1_500.0;
-                        let need = ((leg_s / 55.0).ceil() as u64).max(1);
-                        estimated_salves = estimated_salves.saturating_add(need);
+                    if dist_m > 0.0
+                        && (!covered
+                            || !dest_shaded
+                            || dist_m >= ghost_world::leap::MIN_LEAP_DISTANCE_M)
+                    {
+                        if ship_params.is_none() {
+                            ship_params =
+                                Some(crate::safety::read_leap_ship_params(client, snap).await);
+                        }
+                        let ship = ship_params.as_ref().expect("ship_params populated");
+                        let leg_s = if ship.has_online_leap
+                            && ship.online_boosters > 0
+                            && dist_m >= ghost_world::leap::MIN_LEAP_DISTANCE_M
+                        {
+                            ghost_world::leap::simulate_leap_leg(ship, dist_m, 1_500.0, 0.8, false)
+                                .total_flight_s
+                        } else {
+                            dist_m / ship.cruise_speed_mps.max(25.0)
+                        };
+                        let proj = ghost_world::thermal::predict_shell_heat_exposure(
+                            &thermal,
+                            sim_internal_k,
+                            sim_grace,
+                            sim_triggered,
+                            snap.overheat_at_k,
+                            leg_s,
+                            0,
+                            30.0,
+                            dest_shaded,
+                        );
+                        estimated_salves =
+                            estimated_salves.saturating_add(u64::from(proj.salves_needed_zero_injury));
+                        if dest_shaded {
+                            sim_internal_k = shade_eq_k;
+                            sim_grace = 0.0;
+                            sim_triggered = false;
+                        } else {
+                            sim_internal_k = proj.peak_internal_k;
+                            sim_grace = proj.peak_grace;
+                            sim_triggered |= proj.triggers_injury;
+                        }
                     }
                 }
                 cursor_pos = Some(*point);
@@ -1207,5 +1302,88 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err4:#}").contains("Thermal Salve"), "{err4:#}");
+    }
+
+    #[tokio::test]
+    async fn pre_apply_salve_pricing_uses_actual_leap_speed_and_starting_internal_temp() {
+        // 130 km sunlit leg in 666.4 K sun ending in shade:
+        // - Cold start (15 K) with 2,078 m/s starter Leap (~66 s) needs 0 salves (old 1,500 m/s
+        //   floor charged 2).
+        // - Hot start (485 K, grace 0.65) with the same 2,078 m/s Leap needs >= 2 salves.
+        // - Cold start (15 K) with 7,116 m/s Twin Booster Leap (~25 s) needs 0 salves on a 200 km
+        //   leg (old 1,500 m/s floor charged 3).
+        let make_client = |internal_k: f64, heat_grace: f64, boosters: Value| {
+            let mut client = MockClient::new();
+            seed_space(&mut client);
+            client.set_default(
+                "get_temperature",
+                json!({"external": 666.4, "internal": internal_k, "overheat_at": 500.0}),
+            );
+            client.set_default(
+                "get_shell_status",
+                json!({
+                    "shell_points": 0.0,
+                    "shell_points_cap": 100.0,
+                    "effects": {"heat": {"grace": heat_grace, "triggered": false, "immune": false}}
+                }),
+            );
+            client.set_default("list_modules", json!({"modules": boosters}));
+            client.set_default(
+                "list_cargo",
+                json!({
+                    "items": [{"type_name": "Thermal Salve", "quantity": 10.0}],
+                    "containers": [{"free": 500.0}]
+                }),
+            );
+            client
+        };
+        let starter_mods = json!([
+            {"module_id": 1, "type_name": "Leap", "online": true},
+            {"module_id": 2, "type_name": "Leap Booster", "online": true},
+            {"module_id": 3, "type_name": "Leap Booster", "online": true},
+        ]);
+        let twin_mods = json!([
+            {"module_id": 1, "type_name": "Leap", "online": true},
+            {"module_id": 2, "type_name": "Leap Twin Booster", "online": true},
+            {"module_id": 3, "type_name": "Leap Twin Booster", "online": true},
+        ]);
+        let leg_130km = alone(
+            "mission \"130km\"\nallow scopes observe, nav, ship\n---\ntravel point 140000 0 0\nshade\n",
+        );
+        let leg_200km = alone(
+            "mission \"200km\"\nallow scopes observe, nav, ship\n---\ntravel point 210000 0 0\nshade\n",
+        );
+
+        let mut cold_starter = make_client(15.0, 0.0, starter_mods.clone());
+        let cold_plan = build_plan(&mut cold_starter, &leg_130km, &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cold_plan.required_salves, 0, "cold 130 km leg at 2,078 m/s needs 0 salves");
+
+        let mut hot_starter = make_client(485.0, 0.65, starter_mods.clone());
+        let hot_plan = build_plan(&mut hot_starter, &leg_130km, &RunOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            hot_plan.required_salves >= 1,
+            "hot 485 K / 0.65 grace 130 km leg must price >= 1 salve, got {}",
+            hot_plan.required_salves
+        );
+
+        let mut hot_starter_200 = make_client(485.0, 0.65, starter_mods);
+        let hot_200_plan = build_plan(&mut hot_starter_200, &leg_200km, &RunOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            hot_200_plan.required_salves >= 2,
+            "hot 485 K / 0.65 grace 200 km leg must price >= 2 salves, got {}",
+            hot_200_plan.required_salves
+        );
+
+        let mut cold_twin = make_client(15.0, 0.0, twin_mods);
+        let twin_plan = build_plan(&mut cold_twin, &leg_200km, &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(twin_plan.required_salves, 0, "cold 200 km leg at 7,116 m/s needs 0 salves");
     }
 }

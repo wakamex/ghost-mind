@@ -12,7 +12,7 @@ use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around, shut_off};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
-use crate::exec::shell::{inoculate, look_after};
+use crate::exec::shell::{inoculate, look_after, wrap_salve};
 use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::raid::{Raid, Target as RaidTarget};
@@ -1154,7 +1154,10 @@ async fn travel_styled(
     let mut aside: Option<(tokio::time::Instant, f64)> = None;
 
     loop {
-        let snap = ctx.read(client).await?;
+        let mut snap = ctx.read(client).await?;
+        if wrap_salve(client, &snap, &ctx.limits, ctx.options).await {
+            snap.heat_immune = true;
+        }
         verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted during multi-hop travel").await?;
         let here = snap.position.unwrap_or(to.center);
         let dist = norm(sub(to.center, here)) - to.radius;
@@ -1325,9 +1328,74 @@ async fn travel_styled(
                             gap_m,
                         );
                         if !plan.reachable {
-                            return Err(NoWay(plan.reason).into());
-                        }
-                        if !plan.direct_safe {
+                            let salves_aboard = if ws.thermal_salves > 0 {
+                                ws.thermal_salves
+                            } else {
+                                crate::safety::count_salves_quick(client).await
+                            };
+                            let direct_s = plan.legs.first().map_or_else(
+                                || {
+                                    let d = norm(sub(destination, here));
+                                    if ws.ship_params.has_online_leap
+                                        && ws.ship_params.online_boosters > 0
+                                        && d >= ghost_world::leap::MIN_LEAP_DISTANCE_M
+                                    {
+                                        ghost_world::leap::simulate_leap_leg(
+                                            &ws.ship_params,
+                                            d,
+                                            gap_m,
+                                            0.8,
+                                            false,
+                                        )
+                                        .total_flight_s
+                                            + 2.0
+                                    } else {
+                                        d / ws.ship_params.cruise_speed_mps.max(25.0)
+                                    }
+                                },
+                                |leg| leg.flight_s,
+                            );
+                            let sunlit_eq = sunlit_k_env + thermal.flight_offset_k;
+                            let time_to_warn_s = if snap.internal_k >= warning_k {
+                                0.0
+                            } else {
+                                ghost_world::thermal::seconds_to_temp(
+                                    snap.internal_k,
+                                    sunlit_eq,
+                                    warning_k,
+                                    thermal.tau_heat_s,
+                                )
+                                .min(direct_s)
+                            };
+                            let proj = ghost_world::thermal::predict_shell_heat_exposure(
+                                &thermal,
+                                snap.internal_k,
+                                snap.heat_grace,
+                                snap.heat_triggered,
+                                snap.overheat_at_k,
+                                direct_s,
+                                0,
+                                30.0,
+                                true,
+                            );
+                            let margin_salves =
+                                ((direct_s - time_to_warn_s).max(0.0) / 30.0).ceil() as u32;
+                            let needed_salves =
+                                proj.salves_needed_zero_injury.max(margin_salves).max(1);
+                            if salves_aboard >= needed_salves {
+                                ctx.options.log_decision(
+                                    "shaded_transit_salve_carry",
+                                    json!({
+                                        "direct_s": direct_s.round(),
+                                        "direct_peak_k": plan.direct_peak_k.round(),
+                                        "salves_aboard": salves_aboard,
+                                        "needed_salves": needed_salves,
+                                    }),
+                                );
+                            } else {
+                                return Err(NoWay(plan.reason).into());
+                            }
+                        } else if !plan.direct_safe {
                             let stops = plan.legs.iter().filter(|l| l.is_cooling_stop).count();
                             ctx.options.log_decision(
                                 "shaded_transit_plan",
@@ -1550,6 +1618,9 @@ impl TravelLeg {
             // connection would run out of room for requests.
             if self.leap.is_none() || is_woken || ctx.look_due().is_zero() {
                 snap = ctx.read(client).await?;
+                if wrap_salve(client, &snap, &ctx.limits, options).await {
+                    snap.heat_immune = true;
+                }
                 if let Err(reasons) = check_step_snapshot(
                     client,
                     &snap,

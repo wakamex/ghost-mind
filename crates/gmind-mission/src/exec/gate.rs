@@ -581,11 +581,12 @@ pub(crate) fn check_step_snapshot<G: GhostClient>(
             .map(|s| s.name.as_str())
             .collect();
         let confirmed = !snap.aggressors.is_empty();
+        let hits_ok = crate::friends::hits_are_tribe_only(client, snap, &tribe_names);
         let signals_ok = options
             .signals
             .as_ref()
             .is_none_or(|sig| sig.forget_tribe_graze(&tribe_ids, &tribe_names, confirmed));
-        if signals_ok {
+        if hits_ok && signals_ok {
             options.log_decision("friendly_fire_graze", graze.to_json());
             let mut calm = snap.clone();
             calm.aggressors.clear();

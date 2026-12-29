@@ -2378,7 +2378,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .ship
             .base_hull
             .map_or(snap.hull_damage, |(b, last)| b - (last - snap.hull_damage).max(0.0));
-        let verified_graze = if !self.escape.active && !self.signals.tells_of_hull_low() {
+        let verified_graze = if !self.escape.active
+            && !self.signals.tells_of_hull_low()
+            && !self.contacts.has_closing_stranger(&snap)
+        {
             crate::friends::harmless_tribe_graze(&snap, base_hull_peek, &limits).filter(|_| {
                 let tribe_ids: HashSet<&str> = snap
                     .aggressors
@@ -2392,8 +2395,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     .filter(|s| s.tribe_member && !s.name.is_empty())
                     .map(|s| s.name.as_str())
                     .collect();
-                self.signals
-                    .forget_tribe_graze(&tribe_ids, &tribe_names, !snap.aggressors.is_empty())
+                crate::friends::hits_are_tribe_only(self.client, &snap, &tribe_names)
+                    && self
+                        .signals
+                        .forget_tribe_graze(&tribe_ids, &tribe_names, !snap.aggressors.is_empty())
             })
         } else {
             None

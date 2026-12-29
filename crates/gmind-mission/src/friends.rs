@@ -125,14 +125,49 @@ impl FriendlyGraze {
     }
 }
 
+/// Extracts a normalized, non-anonymous attacker pilot name from an incoming combat
+/// `game_message` line such as `"30 from PilotA [Assembly][TAG](Assembly) - Cutting Laser - Hits"`.
+/// Returns `None` for anonymous or unclear attacker labels (such as `"Some object"`).
+pub(crate) fn combat_hit_attacker(text: &str) -> Option<String> {
+    let (_, by) = text.split_once(" from ")?;
+    let who = normalize_attacker_name(by.split(" - ").next().unwrap_or(by));
+    (!is_unknown_attacker_label(&who)).then_some(who)
+}
+
+/// Returns `true` when every incoming combat hit recorded in the client's recent event buffer
+/// positively names a live tribe member in `tribe_names` (never an unclear/anonymous shooter or
+/// a stranger). Fails closed when the client has no event buffer and a hit or stranger is present.
+pub(crate) fn hits_are_tribe_only(
+    client: &impl GhostClient,
+    snap: &SafetySnapshot,
+    tribe_names: &HashSet<&str>,
+) -> bool {
+    let Some(hits) = hits_told(client) else {
+        let has_strangers = snap.all_players.iter().any(|p| !p.tribe_member);
+        return !snap.hit_by_another && !has_strangers;
+    };
+    hits.iter().all(|text| {
+        combat_hit_attacker(text).is_some_and(|who| {
+            tribe_names
+                .iter()
+                .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&who))
+        })
+    })
+}
+
 /// Returns `Some(FriendlyGraze)` when an active hit, lock, or minor hull loss is positively
 /// attributed solely to one or more live tribe members (`!snap.aggressors.is_empty()`, every
-/// aggressor is `!npc && tribe_member`, no NPC raider is attacking/targeting us, and no non-tribe
-/// player is in view), with low estimated danger (`death_chance < 5%`), cumulative hull loss
-/// `<= 5%`, and remaining hull `>= 70%`. Never falls back to peaceful non-aggressors in
-/// `snap.friends` so unseen snipers, cloakers, or unjudged raiders can never be masked by a
-/// nearby tribe mate. Sustained damage crossing these bounds returns `None` so the ship escapes
-/// normally while still refusing to fire back at a tribe member.
+/// aggressor is `!npc && tribe_member`, no NPC raider is attacking/targeting us), with low
+/// estimated danger (`death_chance < 5%`), cumulative hull loss `<= 5%`, and remaining hull
+/// `>= 70%`.
+///
+/// Peaceful non-tribe strangers in view who are neither attacking, locking, nor observed moving
+/// toward us do not disqualify the graze on their own; they are judged by `snap.danger` (which
+/// accounts for Railguns, dodge cutoffs, and shields) and `snap.stronger` just as without a graze.
+/// Never falls back to peaceful non-aggressors in `snap.friends` so unseen snipers, cloakers, or
+/// unclear shooters can never be masked by a nearby tribe mate. Sustained damage crossing these
+/// bounds returns `None` so the ship escapes normally while still refusing to fire back at a tribe
+/// member.
 pub(crate) fn harmless_tribe_graze(
     snap: &SafetySnapshot,
     baseline_hull_damage: f64,
@@ -149,7 +184,17 @@ pub(crate) fn harmless_tribe_graze(
     if snap.npcs.iter().any(|n| n.attacking_me || n.targeting_me) {
         return None;
     }
-    if !snap.all_players.iter().all(|p| p.tribe_member) {
+    let strangers: Vec<&NearbyShipSummary> =
+        snap.all_players.iter().filter(|p| !p.tribe_member).collect();
+    if strangers.iter().any(|p| {
+        p.attacking_me
+            || p.targeting_me
+            || (p.speed_known && p.speed_mps >= CRAFT_PARKED_SPEED_MPS)
+    }) {
+        return None;
+    }
+    // Require a valid group_fire danger estimate whenever unshielded strangers are in view.
+    if strangers.iter().any(|p| !p.is_shielded_non_aggressor()) && snap.danger.is_none() {
         return None;
     }
     let hull_loss_hp = (snap.hull_damage - baseline_hull_damage).max(0.0);
@@ -540,9 +585,9 @@ mod tests {
         battered.hull_damage = 1_800.0;
         assert!(harmless_tribe_graze(&battered, 1_750.0, &limits).is_none());
 
-        // Any stranger in view alongside the hit -> fails closed and escalates.
-        let mut with_stranger = snap.clone();
-        with_stranger.all_players.push(NearbyShipSummary {
+        // Moving stranger in view alongside the hit -> fails closed and escalates.
+        let mut with_moving_stranger = snap.clone();
+        with_moving_stranger.all_players.push(NearbyShipSummary {
             ball_id: "stranger-1".into(),
             name: "Stranger".into(),
             ship_name: "Hostile".into(),
@@ -561,7 +606,76 @@ mod tests {
             position: None,
             target_shield: None,
         });
-        assert!(harmless_tribe_graze(&with_stranger, 0.0, &limits).is_none());
+        assert!(harmless_tribe_graze(&with_moving_stranger, 0.0, &limits).is_none());
+
+        // Real-log scenario: two peaceful shielded stationary strangers at 24.4 km and 33.1 km
+        // (speed omitted by list_ships, neither attacking nor locking) with low group_fire danger
+        // (0.46% death chance) do NOT disqualify a proven minor live-tribe graze.
+        let shielded_stranger = |id: &str, name: &str, dist_m: f64, pid: u64| NearbyShipSummary {
+            ball_id: id.into(),
+            name: name.into(),
+            ship_name: "Hull".into(),
+            type_name: "Assembly".into(),
+            npc: false,
+            empty_hull: false,
+            distance_m: dist_m,
+            speed_mps: 0.0,
+            speed_known: false,
+            attacking_me: false,
+            targeting_me: false,
+            pilot_id: Some(pid),
+            friend: false,
+            tribe_member: false,
+            attacks_from_afar: false,
+            position: None,
+            target_shield: Some(crate::shields::TargetShieldReading {
+                state: crate::shields::ShieldState::Raised,
+                age_s: Some(4.9),
+                read_ms: Some(1_000),
+                power_until_ms: Some(1_000 + 100_000_000),
+                power_left_s: Some(100_000.0),
+            }),
+        };
+        let mut with_peaceful_strangers = snap.clone();
+        with_peaceful_strangers
+            .all_players
+            .push(shielded_stranger("stranger-a", "QuietA", 33_153.0, 101));
+        with_peaceful_strangers
+            .all_players
+            .push(shielded_stranger("stranger-b", "QuietB", 24_404.0, 102));
+        with_peaceful_strangers.danger = Some(crate::group_fire::Exposure {
+            death_chance: 0.00462,
+            max_death_chance: 0.15,
+            damage_at_escape: 2_110.8,
+            hull_left: 5_584.0,
+            seconds_to_safety: 11.3,
+            held_s: 0.0,
+            leap_out_mps: 2_461.5,
+            attackers: vec![],
+        });
+        assert!(
+            harmless_tribe_graze(&with_peaceful_strangers, 0.0, &limits).is_some(),
+            "peaceful shielded strangers at 24.4 km and 33.1 km must not disqualify a proven tribe graze"
+        );
+
+        // If an unshielded stranger is in view and group_fire says danger >= 5% (or must_leave),
+        // the graze MUST fail closed and escalate.
+        let mut with_dangerous_stranger = with_peaceful_strangers.clone();
+        with_dangerous_stranger.all_players[1].target_shield = None;
+        with_dangerous_stranger.danger.as_mut().unwrap().death_chance = 0.20;
+        assert!(
+            harmless_tribe_graze(&with_dangerous_stranger, 0.0, &limits).is_none(),
+            "dangerous stranger estimate must still trigger escape"
+        );
+
+        // If an unshielded stranger is in view and no danger estimate is available, fail closed.
+        let mut unestimated_stranger = with_peaceful_strangers;
+        unestimated_stranger.all_players[1].target_shield = None;
+        unestimated_stranger.danger = None;
+        assert!(
+            harmless_tribe_graze(&unestimated_stranger, 0.0, &limits).is_none(),
+            "unshielded stranger without a danger estimate must fail closed"
+        );
 
         // Peaceful tribe member in snap.friends with empty aggressors and +2% hull damage
         // (e.g. unseen sniper outside list_ships or unjudged raider) MUST fail closed (None).
@@ -595,6 +709,80 @@ mod tests {
         assert!(
             harmless_tribe_graze(&peaceful_friend_snap, 0.0, &limits).is_none(),
             "peaceful friend in snap.friends with empty aggressors must never mask an unseen shooter"
+        );
+    }
+
+    #[tokio::test]
+    async fn unlocked_tribe_cutting_laser_hit_with_peaceful_strangers_and_unclear_shooter_fail_closed() {
+        use crate::daemon::EventSignals;
+        use crate::exec::gate::check_step_snapshot;
+
+        // Mirrors the live 7:58 PM EST log: unlocked Cutting Laser hits from a tribe mate at
+        // 2.6 km (93 / 5,677 HP) with two peaceful stationary shielded strangers at 24.4 km and
+        // 33.1 km (list_ships omits speed, attacking_me=false, targeting_me=false).
+        let mut game = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        game.ship.hull_damage = 93.0;
+        game.tribe = Some(vec!["Mate"]);
+        game.players = vec![
+            ("Mate", [2_618.0, 0.0, 0.0], [0.0; 3]),
+            ("QuietA", [33_153.0, 0.0, 0.0], [0.0; 3]),
+            ("QuietB", [24_404.0, 0.0, 0.0], [0.0; 3]),
+        ];
+        game.tell_of_hit("30 from Mate [Assembly][TAG](Assembly) - Cutting Laser - Hits");
+        game.tell_of_hit("32 from Mate [Assembly][TAG](Assembly) - Cutting Laser - Hits");
+        let limits = SafetyLimits::default();
+        let mut snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+        snap.hull_hp = 5_677.0;
+        snap.hull_damage = 93.0;
+        // Mark the two distant strangers shielded and stationary, as observed in live shield feed.
+        for p in &mut snap.all_players {
+            if !p.tribe_member {
+                p.speed_known = false;
+                p.target_shield = Some(crate::shields::TargetShieldReading {
+                    state: crate::shields::ShieldState::Raised,
+                    age_s: Some(4.9),
+                    read_ms: Some(1_000),
+                    power_until_ms: Some(1_000 + 100_000_000),
+                    power_left_s: Some(100_000.0),
+                });
+            }
+        }
+        snap.danger = Some(crate::group_fire::Exposure {
+            death_chance: 0.00462,
+            max_death_chance: 0.15,
+            damage_at_escape: 2_110.8,
+            hull_left: 5_584.0,
+            seconds_to_safety: 11.3,
+            held_s: 0.0,
+            leap_out_mps: 2_461.5,
+            attackers: vec![],
+        });
+        assert_eq!(
+            snap.aggressors.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["Mate"],
+            "unlocked Cutting Laser game_message must populate Mate in snap.aggressors"
+        );
+        let signals = std::sync::Arc::new(EventSignals::default());
+        signals.ingest(
+            &json!({"event": "game_message", "payload": {"kind": "combat", "text": "30 from Mate [Assembly][TAG](Assembly) - Cutting Laser - Hits"}}),
+            None,
+        );
+        let options = crate::runner::RunOptions {
+            signals: Some(std::sync::Arc::clone(&signals)),
+            limits: limits.clone(),
+            ..crate::runner::RunOptions::default()
+        };
+        assert!(
+            check_step_snapshot(&mut game, &snap, 0.0, &limits, &options).is_ok(),
+            "unlocked tribe Cutting Laser graze with peaceful shielded strangers must not abort"
+        );
+        assert!(!signals.tells_of_hit());
+
+        // An unclear shooter ("Some object") alongside the tribe mate MUST fail closed.
+        game.tell_of_hit("31 from Some object - Hits");
+        assert!(
+            check_step_snapshot(&mut game, &snap, 0.0, &limits, &options).is_err(),
+            "unclear shooter ('Some object') must count as a stranger and abort"
         );
     }
 }

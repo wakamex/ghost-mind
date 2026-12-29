@@ -5,7 +5,7 @@
 use crate::exec::repair::repair_hull;
 use crate::resolve::find_cargo_item;
 use crate::runner::RunOptions;
-use crate::safety::SafetySnapshot;
+use crate::safety::{SafetyLimits, SafetySnapshot};
 use anyhow::{Context, Result};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -13,7 +13,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 pub(crate) const INOCULATION: &str = "Psyche Inoculation";
-/// How long an inoculation counts that does not show in the shell yet. It has taken 0.5 to 1.7 s to.
+pub(crate) const THERMAL_SALVE: &str = "Thermal Salve";
+/// How long an inoculation or salve counts before the game reflects it in `get_shell_status`
+/// (usually 0.5 to 1.7 s).
 const SHOWS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Uses one item of this type from the hold.
@@ -21,10 +23,12 @@ pub(crate) async fn use_item(client: &mut impl GhostClient, type_name: &str) -> 
     let item_id = find_cargo_item(client, type_name).await?;
     let item_id = item_id.with_context(|| format!("no \"{type_name}\" found in cargo"))?;
     let used = client.call("use_item", json!({"item_id": item_id})).await?;
-    if type_name.eq_ignore_ascii_case(INOCULATION)
-        && let Some(mut kept) = client.kept()
-    {
-        kept.inoculated = Some(Instant::now());
+    if let Some(mut kept) = client.kept() {
+        if type_name.eq_ignore_ascii_case(INOCULATION) {
+            kept.inoculated = Some(Instant::now());
+        } else if type_name.eq_ignore_ascii_case(THERMAL_SALVE) {
+            kept.salved = Some(Instant::now());
+        }
     }
     Ok(used)
 }
@@ -33,6 +37,42 @@ pub(crate) async fn use_item(client: &mut impl GhostClient, type_name: &str) -> 
 pub(crate) fn just_inoculated(client: &mut impl GhostClient) -> bool {
     let last = client.kept().and_then(|kept| kept.inoculated);
     last.is_some_and(|at| at.elapsed() < SHOWS_WITHIN)
+}
+
+/// Whether the pilot has just wrapped a Thermal Salve, which holds heat immunity before the game shows it.
+pub(crate) fn just_salved(client: &mut impl GhostClient) -> bool {
+    let last = client.kept().and_then(|kept| kept.salved);
+    last.is_some_and(|at| at.elapsed() < SHOWS_WITHIN)
+}
+
+/// Wraps a Thermal Salve mid-travel when the ship hits the sunlit overheat warning margin without
+/// active heat immunity (and before internal temperature reaches critical hull-damage heat).
+/// Returns `true` when a salve was wrapped so the caller can treat the ship as heat-immune on the
+/// current tick.
+pub(crate) async fn wrap_salve(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    limits: &SafetyLimits,
+    options: &RunOptions,
+) -> bool {
+    if !snap.is_at_sunlit_overheat_margin(limits)
+        || snap.heat_immune
+        || snap.internal_k >= ghost_world::thermal::MAX_SAFE_LEAP_INTERNAL_K
+    {
+        return false;
+    }
+    if use_item(client, THERMAL_SALVE).await.is_ok() {
+        options.log_decision(
+            "thermal_salve",
+            json!({
+                "internal_k": snap.internal_k.round(),
+                "external_k": snap.external_k.round(),
+                "heat_grace": (snap.heat_grace * 100.0).round() / 100.0,
+            }),
+        );
+        return true;
+    }
+    false
 }
 
 /// Whether Corruption injures the pilot's shell, and nothing keeps it off.

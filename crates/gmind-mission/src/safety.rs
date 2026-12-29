@@ -7,7 +7,7 @@
 use crate::daemon::is_incoming_combat_hit;
 use crate::duel::DuelPolicy;
 use crate::exec::repair::repaired_in_s;
-use crate::exec::shell::just_inoculated;
+use crate::exec::shell::{just_inoculated, just_salved};
 use crate::friends::{Partner, know_tribe, set_friends_apart};
 use crate::fuel::{missing_whole_tank, tank_fuel_capacity_kg, tank_fuel_kg};
 use crate::group_fire::{self, Arms, Company, Exposure, Stronger};
@@ -904,7 +904,8 @@ impl SafetySnapshot {
 
     /// Whether the ship is in sunlight hot enough to push internal temperature past
     /// `overheat_at_k` (or is already overheating / building heat grace) AND has reached the
-    /// thermal warning margin (`overheat_at_k - limits.overheat_margin_k`).
+    /// thermal warning margin (`overheat_at_k - limits.overheat_margin_k`), without active
+    /// Thermal Salve heat immunity.
     ///
     /// Sunlight whose active-flight equilibrium (`external_k + flight_offset_k`, 20 K) stays
     /// strictly below `overheat_at_k` (for example 465 K outside vs 500 K overheat) cannot
@@ -912,6 +913,9 @@ impl SafetySnapshot {
     /// `internal_k < overheat_at_k - 5 K` and `heat_grace == 0`.
     pub fn is_at_sunlit_overheat_margin(&self, limits: &SafetyLimits) -> bool {
         if self.is_shaded(limits.sunlit_k) {
+            return false;
+        }
+        if self.heat_immune && self.internal_k < ghost_world::thermal::MAX_SAFE_LEAP_INTERNAL_K {
             return false;
         }
         let heat_limit = (self.overheat_at_k - limits.overheat_margin_k).max(0.0);
@@ -1183,7 +1187,7 @@ impl SafetySnapshot {
     }
 }
 
-async fn count_salves_quick(client: &mut impl GhostClient) -> u32 {
+pub(crate) async fn count_salves_quick(client: &mut impl GhostClient) -> u32 {
     let Ok(cargo) = client.call("list_cargo", json!({})).await else {
         return 0;
     };
@@ -2066,6 +2070,40 @@ pub(crate) fn count_with(ship: &mut LeapShipParams, stats: Option<&Value>, leap_
     ship.leap_speed_mps = leap_mps.unwrap_or(ship.leap_speed_mps);
 }
 
+/// Reads the ship's live [`LeapShipParams`] (fitted Leap/boosters, ship stats, and last observed
+/// Leap speed) for preflight thermal/salve pricing in `plan.rs`, falling back cleanly when mock
+/// clients omit module or stats fixtures.
+pub(crate) async fn read_leap_ship_params(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+) -> LeapShipParams {
+    let mut ship = WorldState::default().ship_params;
+    if let Some(sublight) = snapshot.sublight_max_mps.filter(|&v| v > 0.0) {
+        ship.cruise_speed_mps = sublight;
+    }
+    let mods = client.call("list_modules", json!({})).await.ok();
+    let stats = client.call("get_ship_stats", json!({})).await.ok();
+    if let Some(mods) = mods {
+        let parsed = ghost_world::wire::parse_fitted_modules(&mods);
+        ship.has_online_leap = parsed.has_online_leap;
+        ship.online_boosters = parsed.online_boosters;
+        if parsed.estimated_leap_speed_mps > 0.0 {
+            ship.leap_speed_mps = parsed.estimated_leap_speed_mps;
+        }
+    } else if let Some(leap_mps) = snapshot.leap_out_mps.filter(|&v| v > 500.0) {
+        ship.has_online_leap = true;
+        ship.online_boosters = ship.online_boosters.max(1);
+        ship.leap_speed_mps = leap_mps;
+    }
+    let last_leap = client
+        .kept()
+        .and_then(|kept| kept.leap.clone())
+        .filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref())
+        .map(|(_, value)| value);
+    count_with(&mut ship, stats.as_ref(), last_leap);
+    ship
+}
+
 /// Evaluates `ghost_world::safety_filter` against `world`, returning both the full
 /// `SafetyDecision` (for `psf_snapshot` telemetry logging) and the highest-ranked `BackupPlan`.
 pub fn evaluate_backup_decision(world: &WorldState) -> (SafetyDecision, Option<BackupPlan>) {
@@ -2174,24 +2212,40 @@ async fn read_temperature(
 /// in the present fight and let go of it since. The game lists hardly any of them as attackers, so while one is in view
 /// who is no friend, every hit has to be a raider's. A ship that spars stands its partner, too.
 fn see_who_attacks(client: &mut impl GhostClient, snap: &mut SafetySnapshot, limits: &SafetyLimits) {
-    let (partner, stands_raiders) = (Partner::of(client, snap, limits), snap.stands_raiders);
-    if !stands_raiders && partner.is_none() {
-        return;
-    }
     let told = attackers_told(client);
+    let hit_names: Vec<String> = hits_told(client)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|text| crate::friends::combat_hit_attacker(&text))
+        .collect();
     let listed: HashSet<String> = snap.aggressors.iter().map(|who| who.ball_id.clone()).collect();
     let mut restored_shielded = false;
     for who in &mut snap.all_players {
-        if told.contains(&who.ball_id) && !listed.contains(&who.ball_id) && !limits.is_out_of_reach(who) {
+        let locked_or_attacked = told.contains(&who.ball_id);
+        let named_in_hit = !who.name.is_empty()
+            && hit_names.iter().any(|h| h.eq_ignore_ascii_case(&who.name));
+        if (locked_or_attacked || named_in_hit)
+            && !listed.contains(&who.ball_id)
+            && !limits.is_out_of_reach(who)
+        {
             if who.target_shield.as_ref().is_some_and(|r| r.state.is_raised()) {
                 restored_shielded = true;
             }
-            who.targeting_me = true;
+            if locked_or_attacked {
+                who.targeting_me = true;
+            }
+            if named_in_hit {
+                who.attacking_me = true;
+            }
             snap.aggressors.push(who.clone());
         }
     }
     if restored_shielded {
         rejudge_company(snap, limits);
+    }
+    let (partner, stands_raiders) = (Partner::of(client, snap, limits), snap.stands_raiders);
+    if !stands_raiders && partner.is_none() {
+        return;
     }
     /// Maximum displacement (m) within which a recently seen NPC raider still counts as part of
     /// the current fight after dropping out of `list_ships`. Beyond this (for example after a long
@@ -2342,6 +2396,7 @@ async fn see_surroundings(
         snap.tau_s = cached_agility.1;
     }
     snap.corruption_immune |= just_inoculated(client);
+    snap.heat_immune |= just_salved(client);
     snap.since_landing_s = client.since_landing().map(|since| since.as_secs_f64());
     let raiders_are_deadly = snap.judge_raiders(limits);
     client.set_harmless(snap.harmless(limits));
@@ -4877,5 +4932,45 @@ tier = "hunter"
         snap.internal_k = 455.7;
         snap.heat_grace = 0.05;
         assert!(snap.is_at_sunlit_overheat_margin(&limits));
+
+        // Active Thermal Salve heat immunity suppresses the 450 K warning margin until hull-critical
+        // heat (>= MAX_SAFE_LEAP_INTERNAL_K), and re-arms immediately once immunity expires.
+        snap.external_k = 666.4;
+        snap.internal_k = 456.8;
+        snap.heat_grace = 0.0;
+        snap.heat_immune = true;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 620.0;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 1_050.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        snap.internal_k = 456.8;
+        snap.heat_immune = false;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+    }
+
+    #[tokio::test]
+    async fn wrap_salve_uses_cargo_salve_and_sets_short_heat_immunity_grace() {
+        let mut client = LeapGame::new([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        client.mock.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 77, "type_name": "Thermal Salve", "quantity": 4.0}]}),
+        );
+        client.mock.set_default("use_item", json!({"ok": true}));
+        let limits = SafetyLimits::default();
+        let options = crate::runner::RunOptions::default();
+        let mut snap = safe_snapshot();
+        snap.external_k = 666.4;
+        snap.internal_k = 456.8;
+        snap.overheat_at_k = 500.0;
+        assert!(snap.is_at_sunlit_overheat_margin(&limits));
+        assert!(crate::exec::shell::wrap_salve(&mut client, &snap, &limits, &options).await);
+        assert!(crate::exec::shell::just_salved(&mut client));
+        snap.heat_immune = true;
+        assert!(!snap.is_at_sunlit_overheat_margin(&limits));
+        // Already immune -> does not burn a second salve.
+        assert!(!crate::exec::shell::wrap_salve(&mut client, &snap, &limits, &options).await);
+        let used_count = client.mock.history().iter().filter(|c| c.command == "use_item").count();
+        assert_eq!(used_count, 1);
     }
 }

@@ -90,6 +90,8 @@ pub struct Kept {
     pub tribe: Option<(Instant, HashSet<u64>)>,
     /// When the pilot last took a Psyche Inoculation.
     pub inoculated: Option<Instant>,
+    /// When the pilot last wrapped a Thermal Salve.
+    pub salved: Option<Instant>,
     /// When a player who is no friend was last in view.
     pub stranger: Option<Instant>,
     /// Last observed NPC raider: `(solar_system_id, ship_position, at)`.

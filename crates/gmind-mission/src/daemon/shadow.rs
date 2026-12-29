@@ -406,6 +406,24 @@ pub(crate) struct ContactTracker {
 }
 
 impl ContactTracker {
+    /// Returns `true` when any non-tribe stranger in `snap.all_players` is observed closing
+    /// toward our ship relative to the previous tracked sample.
+    pub(crate) fn has_closing_stranger(&self, snap: &SafetySnapshot) -> bool {
+        let now = Instant::now();
+        snap.all_players
+            .iter()
+            .filter(|ship| !ship.tribe_member)
+            .any(|ship| {
+                let Some(prev) = self.seen.get(&ship.ball_id) else {
+                    return false;
+                };
+                let dt = now.duration_since(prev.last_seen).as_secs_f64().max(0.1);
+                let delta = prev.last_distance_m - ship.distance_m;
+                let rate = (delta / dt).max(0.0);
+                delta > 50.0 || rate >= 25.0
+            })
+    }
+
     pub(crate) fn evaluate_tick(
         &mut self,
         snap: &SafetySnapshot,
