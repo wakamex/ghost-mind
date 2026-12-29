@@ -192,7 +192,7 @@ fn pick_stacks(
     (whole, split)
 }
 
-fn is_split_space_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_split_space_error(err: &anyhow::Error) -> bool {
     let low = format!("{err:#}").to_ascii_lowercase();
     low.contains("notenoughcargospace")
         || low.contains("not enough cargo")
@@ -200,17 +200,12 @@ fn is_split_space_error(err: &anyhow::Error) -> bool {
         || low.contains("available -")
 }
 
-/// Moves `item_id` into another cargo container with enough free space so `split_stack` can split
-/// it out of an over-capacity hold. Returns `true` if a move succeeded.
-async fn move_stack_to_roomy_hold(
-    client: &mut impl GhostClient,
-    item_id: u64,
-    ctx: &mut ExecContext<'_>,
-) -> Result<bool> {
-    let cargo = client.call("list_cargo", json!({})).await?;
-    let stacks = parse_stacks(&cargo)?;
+/// Returns candidate destination container IDs with enough free room to receive `item_id`
+/// (excluding Fuel Bays and the item's current container; general holds before dedicated holds).
+pub(crate) fn roomy_holds_for_item(cargo: &Value, item_id: u64) -> Result<Vec<u64>> {
+    let stacks = parse_stacks(cargo)?;
     let Some(target) = stacks.into_iter().find(|s| s.id == item_id) else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let need_m3 = target.volume_m3.max(0.1);
     let mut dests: Vec<(bool, u64, f64)> = cargo["containers"]
@@ -218,8 +213,10 @@ async fn move_stack_to_roomy_hold(
         .into_iter()
         .flatten()
         .filter_map(|c| {
-            let cid = c["container_id"].as_u64()?;
-            let free = c["free"].as_f64()?;
+            let cid = c["container_id"]
+                .as_u64()
+                .or_else(|| c["container_id"].as_str()?.parse().ok())?;
+            let free = c["free"].as_f64().filter(|f| f.is_finite())?;
             let dedicated = c["dedicated"].as_bool().unwrap_or(false);
             let label = c["name"]
                 .as_str()
@@ -235,8 +232,20 @@ async fn move_stack_to_roomy_hold(
         .collect();
     // Prefer general (non-dedicated) holds before dedicated holds (e.g. Ore Hold).
     dests.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.total_cmp(&a.2)));
+    Ok(dests.into_iter().map(|(_, cid, _)| cid).collect())
+}
+
+/// Moves `item_id` into another cargo container with enough free space so `split_stack` can split
+/// it out of an over-capacity hold. Returns `true` if a move succeeded.
+async fn move_stack_to_roomy_hold(
+    client: &mut impl GhostClient,
+    item_id: u64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    let cargo = client.call("list_cargo", json!({})).await?;
+    let dests = roomy_holds_for_item(&cargo, item_id)?;
     let poll = up_to(Duration::from_millis(250), ctx.options.poll_interval);
-    for (_, dest_cid, _) in dests {
+    for dest_cid in dests {
         let Ok(moved) = client
             .call("move_to_container", json!({"item_id": item_id, "container_id": dest_cid}))
             .await
@@ -521,7 +530,16 @@ pub(crate) async fn execute_can_take(
     let container = client
         .call("list_container", json!({"ball_id": can_id}))
         .await?;
-    let mut remaining = totals(&container)?;
+    let container_stacks = parse_stacks(&container)?;
+    let mut remaining = BTreeMap::new();
+    let mut can_ids_by_type: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for stack in &container_stacks {
+        *remaining.entry(stack.type_name.clone()).or_insert(0.0) += stack.quantity;
+        can_ids_by_type
+            .entry(stack.type_name.clone())
+            .or_default()
+            .insert(stack.id);
+    }
     ensure!(!remaining.is_empty(), "container {can_id} is empty");
     let total_in_can = remaining.clone();
 
@@ -549,24 +567,33 @@ pub(crate) async fn execute_can_take(
             }
             // Wait for the partially requested `take_from_container` stacks to arrive in cargo.
             let mut expected: BTreeMap<String, f64> = BTreeMap::new();
+            let mut expected_ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+            let mut split_types: BTreeSet<String> = BTreeSet::new();
             for entry in &taken_arr {
                 let want_id = entry["item_id"].as_u64();
                 let qty = entry["quantity"].as_f64().unwrap_or(0.0);
                 if qty <= 0.0 {
                     continue;
                 }
-                if let Some(name) = container["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|item| item["item_id"].as_u64() == want_id)
-                    .and_then(|item| item["type_name"].as_str())
-                {
-                    *expected.entry(name.to_owned()).or_default() += qty;
+                if let Some(orig) = container_stacks.iter().find(|s| Some(s.id) == want_id) {
+                    *expected.entry(orig.type_name.clone()).or_default() += qty;
+                    if qty + ROUNDING >= orig.quantity {
+                        expected_ids
+                            .entry(orig.type_name.clone())
+                            .or_default()
+                            .insert(orig.id);
+                    } else {
+                        // Partial-stack take creates a new item_id in cargo, so fall back to totals.
+                        split_types.insert(orig.type_name.clone());
+                    }
                 }
+            }
+            for split_ty in split_types {
+                expected_ids.remove(&split_ty);
             }
             if !expected.is_empty() {
                 remaining = expected;
+                can_ids_by_type = expected_ids;
             }
             false
         } else {
@@ -584,14 +611,41 @@ pub(crate) async fn execute_can_take(
         loot_reply["cargo_full"] == true
     };
 
+    // Wait past the game's ~28 s inventory delivery lag before trusting an emptied/vanished can.
+    const CAN_EMPTY_SETTLE_LOOKS: usize = 35;
     let mut taken = BTreeMap::new();
+    let mut min_seen = before.clone();
+    let mut seen_can_ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut can_emptied_at: Option<usize> = None;
     let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
     for attempt in 0..CAN_LOOKS {
-        let aboard = totals(&client.call("list_cargo", json!({})).await?)?;
+        let cargo_reply = client.call("list_cargo", json!({})).await?;
+        let cargo_stacks = parse_stacks(&cargo_reply)?;
+        let mut aboard: BTreeMap<String, f64> = BTreeMap::new();
+        let mut aboard_ids: BTreeSet<u64> = BTreeSet::new();
+        for stack in cargo_stacks {
+            *aboard.entry(stack.type_name).or_insert(0.0) += stack.quantity;
+            aboard_ids.insert(stack.id);
+        }
+        for (what, want_ids) in &can_ids_by_type {
+            let entry = seen_can_ids.entry(what.clone()).or_default();
+            for &id in want_ids {
+                if aboard_ids.contains(&id) {
+                    entry.insert(id);
+                }
+            }
+        }
         remaining.retain(|what, quantity| {
             let have = aboard.get(what).copied().unwrap_or(0.0);
-            let target = before.get(what).copied().unwrap_or(0.0) + 0.99 * *quantity;
-            if have >= target {
+            let floor = min_seen
+                .entry(what.clone())
+                .and_modify(|m| *m = m.min(have))
+                .or_insert(have);
+            let target = *floor + 0.99 * *quantity;
+            let all_ids_seen = can_ids_by_type
+                .get(what)
+                .is_some_and(|want| !want.is_empty() && seen_can_ids.get(what).is_some_and(|s| s.len() >= want.len()));
+            if all_ids_seen || have >= target {
                 taken.insert(what.clone(), *quantity);
                 false
             } else {
@@ -618,6 +672,41 @@ pub(crate) async fn execute_can_take(
             "the hold is full; not or not all aboard from can {can_id}: {}",
             format_goods(&remaining)
         );
+        if !partial_taken {
+            if can_emptied_at.is_none() && attempt >= 4 && (attempt - 4) % 3 == 0 {
+                match client.call("list_container", json!({"ball_id": can_id})).await {
+                    Ok(resp) => {
+                        if parse_stacks(&resp).is_ok_and(|s| s.is_empty()) {
+                            can_emptied_at = Some(attempt);
+                        }
+                    }
+                    Err(e) => {
+                        let low = e.to_string().to_ascii_lowercase();
+                        if low.contains("no object")
+                            || low.contains("not found")
+                            || low.contains("does not exist")
+                            || low.contains("no container")
+                        {
+                            can_emptied_at = Some(attempt);
+                        }
+                    }
+                }
+            }
+            if let Some(emptied_at) = can_emptied_at
+                && attempt >= emptied_at + CAN_EMPTY_SETTLE_LOOKS
+            {
+                for (what, qty) in std::mem::take(&mut remaining) {
+                    taken.insert(what, qty);
+                }
+                let detail = json!({
+                    "ball_id": can_id.to_string(),
+                    "taken": taken,
+                    "can_emptied": true,
+                });
+                ctx.options.log_decision("can_take", detail.clone());
+                return Ok(detail);
+            }
+        }
         if attempt + 1 < CAN_LOOKS {
             ctx.watch(client, &[], look, "waiting for looted cargo").await?;
         }
@@ -1171,5 +1260,121 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("nothing fit"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_take_completes_under_concurrent_craft_consumption_and_can_empty_settle() {
+        let opts = test_options(None);
+
+        // 1. Concurrent craft consumption case: hold starts with 205,154 kg Nickel-iron; can holds two stacks
+        //    totaling 26,322 kg (item_ids 601, 602). While looting, a concurrent print job consumes
+        //    19,722 kg of Nickel-iron, so total Nickel-iron only rises +6,600 kg (< 0.99 * 26,322),
+        //    yet both looted item_ids 601 and 602 arrive in list_cargo on look 2.
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default(
+            "list_container",
+            json!({
+                "items": [
+                    {"item_id": 601, "type_name": "Nickel-iron", "quantity": 16_000.0, "volume": 2.0},
+                    {"item_id": 602, "type_name": "Nickel-iron", "quantity": 10_322.0, "volume": 1.3},
+                ]
+            }),
+        );
+        // Before loot: 205,154 kg existing Nickel-iron.
+        client.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}],
+                "items": [{"item_id": 100, "type_name": "Nickel-iron", "quantity": 205_154.0, "volume": 25.0}]
+            }),
+        );
+        client.set_default("loot", json!({"pending": true, "cargo_full": false}));
+        // Poll 0: stacks not yet aboard.
+        client.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}],
+                "items": [{"item_id": 100, "type_name": "Nickel-iron", "quantity": 205_154.0, "volume": 25.0}]
+            }),
+        );
+        // Poll 1: both can stacks (601, 602) arrived while print job reduced stack 100 by 19,722 kg.
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 49.0, "dedicated": false}],
+                "items": [
+                    {"item_id": 100, "type_name": "Nickel-iron", "quantity": 185_432.0, "volume": 23.0},
+                    {"item_id": 601, "type_name": "Nickel-iron", "quantity": 16_000.0, "volume": 2.0},
+                    {"item_id": 602, "type_name": "Nickel-iron", "quantity": 10_322.0, "volume": 1.3},
+                ]
+            }),
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_take(&mut client, Some("777010"), &mut ctx).await.unwrap();
+        assert_eq!(res["taken"]["Nickel-iron"], 26_322.0);
+        assert!(res.get("can_emptied").is_none());
+        let cargo_polls = client.history().iter().filter(|c| c.command == "list_cargo").count();
+        assert_eq!(cargo_polls, 3, "before + 2 polls (exact item_id arrival)");
+
+        // 2. Extreme concurrent-consumption case: server merges/consumes the incoming stack before
+        //    any poll sees the item_id or net gain, and list_container reports the can is gone.
+        let mut vanished = gmind_client::MockClient::new();
+        vanished.set_default("list_abilities", json!({"modules": []}));
+        vanished.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        vanished.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        vanished.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        vanished.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        vanished.set_default("list_ships", json!({"ships": []}));
+        vanished.push_reply(
+            "list_container",
+            json!({"items": [{"item_id": 701, "type_name": "Nickel-iron", "quantity": 5_000.0, "volume": 0.6}]}),
+        );
+        vanished.set_default("list_container", json!({"items": []}));
+        vanished.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}],
+                "items": [{"item_id": 100, "type_name": "Nickel-iron", "quantity": 200_000.0, "volume": 25.0}]
+            }),
+        );
+        vanished.set_default("loot", json!({"pending": true, "cargo_full": false}));
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let res2 = execute_can_take(&mut vanished, Some("777011"), &mut ctx2).await.unwrap();
+        assert_eq!(res2["can_emptied"], true);
+        assert_eq!(res2["taken"]["Nickel-iron"], 5_000.0);
+
+        // 3. When the can STILL holds the items (loot silently dropped), can_take still fails after
+        //    90 looks so the mission retries loot instead of claiming success.
+        let mut stuck = gmind_client::MockClient::new();
+        stuck.set_default("list_abilities", json!({"modules": []}));
+        stuck.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        stuck.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        stuck.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        stuck.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        stuck.set_default("list_ships", json!({"ships": []}));
+        stuck.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 801, "type_name": "Nickel-iron", "quantity": 5_000.0, "volume": 0.6}]}),
+        );
+        stuck.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}],
+                "items": []
+            }),
+        );
+        stuck.set_default("loot", json!({"pending": true, "cargo_full": false}));
+        let mut ctx3 = ExecContext::new(0.0, &opts);
+        let err3 = execute_can_take(&mut stuck, Some("777012"), &mut ctx3)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("not aboard after"), "{err3}");
     }
 }

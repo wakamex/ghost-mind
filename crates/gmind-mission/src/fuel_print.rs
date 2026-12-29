@@ -379,7 +379,12 @@ pub(crate) fn fuel_printing(
                 priority,
                 goal_id: FUEL_PRINT.into(),
                 resource: slot.resource(),
-                command: ShipCommand::CollectCraft { machine_key: booked_key, recipe_id, fit: false },
+                command: ShipCommand::CollectCraft {
+                    machine_key: booked_key,
+                    recipe_id,
+                    fit: false,
+                    collect_mode: crate::arbiter::CollectMode::Standard,
+                },
                 reason: why,
             })
         }
@@ -696,7 +701,7 @@ mod tests {
             .expect("ready own fuel job in full Printer must be collected even after Emergency Printer comes online");
         assert!(matches!(
             collect.command,
-            ShipCommand::CollectCraft { ref machine_key, recipe_id: 300, fit: false } if machine_key == "id:44"
+            ShipCommand::CollectCraft { ref machine_key, recipe_id: 300, fit: false, .. } if machine_key == "id:44"
         ));
 
         // Removing the full Printer while an Emergency Printer holds a foreign r300 Ready job must

@@ -51,7 +51,12 @@ pub(crate) fn refining(
                     || (refines_ore && is_regolith_recipe(slot)) =>
             {
                 let recipe_id = slot.recipe_id.unwrap_or_default();
-                let take_out = ShipCommand::CollectCraft { machine_key: machine_key.into(), recipe_id, fit: false };
+                let take_out = ShipCommand::CollectCraft {
+                    machine_key: machine_key.into(),
+                    recipe_id,
+                    fit: false,
+                    collect_mode: crate::arbiter::CollectMode::Standard,
+                };
                 (take_out, format!("take out what recipe {recipe_id} has refined"))
             }
             IndustryJobState::Idle if throws_out => {

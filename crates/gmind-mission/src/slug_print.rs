@@ -290,6 +290,7 @@ pub(crate) fn collect_own_slug_job(
             machine_key: machine_key.to_owned(),
             recipe_id,
             fit: false,
+            collect_mode: crate::arbiter::CollectMode::Standard,
         },
         reason: format!("collect Railgun Slug chain print (recipe {recipe_id})"),
     })
@@ -365,6 +366,7 @@ pub(crate) fn slug_printing(
                         machine_key: machine_key.to_owned(),
                         recipe_id,
                         fit: false,
+                        collect_mode: crate::arbiter::CollectMode::Standard,
                     },
                     reason: format!("collect Railgun Slug chain print (recipe {recipe_id})"),
                 }),

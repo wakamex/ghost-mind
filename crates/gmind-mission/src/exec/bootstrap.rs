@@ -197,7 +197,7 @@ pub async fn execute_acquire(
                 bail!("{reason}");
             };
             let _ = fit;
-            start_job(client, &module_id, step.recipe_id, Some(u64::from(step.runs)), &[]).await?;
+            start_job(client, &module_id, step.recipe_id, Some(u64::from(step.runs)), &[], ctx.options).await?;
             crafted_steps += 1;
             continue;
         }

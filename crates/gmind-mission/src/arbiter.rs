@@ -114,6 +114,25 @@ impl ResourceSlot {
     }
 }
 
+/// How `CollectCraft` handles a finished industry job on the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectMode {
+    /// Internal background jobs (refine, slug/fuel print): normal `collect_output`; surface
+    /// `CreationError_ConstructionDeliverOnly`.
+    #[default]
+    Standard,
+    /// Bare `craft` or `finish_orders`: normal `collect_output`, and automatically run
+    /// `deliver_section` onto a free port on `CreationError_ConstructionDeliverOnly`.
+    DeliverSection,
+    /// Followed by an explicit `deliver_section` or `jettison_section` step: on
+    /// `CreationError_ConstructionDeliverOnly`, leave the finished Section in the builder and advance.
+    HandoffSection,
+    /// Followed by `install { from_module }` targeting the same machine: skip `collect_output`
+    /// completely so direct installation runs from the builder without requiring cargo room.
+    LeaveInMachine,
+}
+
 /// Non-blocking single-tick command proposed by P0 safety or a prioritized goal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -149,6 +168,8 @@ pub enum ShipCommand {
         machine_key: String,
         recipe_id: u64,
         fit: bool,
+        #[serde(default)]
+        collect_mode: CollectMode,
     },
     /// Jettisons stacks of unwanted bulk goods (for example refine products left behind by a wreck round).
     Jettison {
@@ -810,6 +831,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                             machine_key: machine_key.clone(),
                             recipe_id,
                             fit,
+                            collect_mode: CollectMode::DeliverSection,
                         },
                         reason: format!("collect ready recipe {recipe_id} on {machine_key}"),
                     }])
@@ -853,6 +875,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         machine_key: key.clone(),
                         recipe_id: slot.recipe_id.unwrap_or(0),
                         fit: false,
+                        collect_mode: CollectMode::DeliverSection,
                     },
                     reason: format!("finish_orders collect ready output on {}", slot.type_name),
                 }]);
@@ -921,6 +944,94 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         *cursor += 1;
                     }
                     mut other => {
+                        // If a craft or finish_orders step is followed by an explicit
+                        // `install { from_module }` on the same machine (needs no cargo space) or
+                        // a `deliver_section` / `jettison_section` step (before another craft on
+                        // the same machine), adjust CollectCraft's collect_mode accordingly.
+                        if let GoalTick::Propose(proposals) = &mut other {
+                            let cur_craft = match &steps[*cursor] {
+                                GoalKind::CraftOrder {
+                                    machine_key,
+                                    recipe_id,
+                                    batch_started,
+                                    ..
+                                } => Some((machine_key.as_str(), Some((*recipe_id, *batch_started)))),
+                                GoalKind::FinishOrders => Some(("", None)),
+                                _ => None,
+                            };
+                            if let Some((cur_key, craft_meta)) = cur_craft {
+                                let matches_machine = |target: &ModuleTarget| {
+                                    if cur_key.is_empty() {
+                                        return true;
+                                    }
+                                    let target_key = module_target_machine_key(target);
+                                    if cur_key == target_key {
+                                        return true;
+                                    }
+                                    match (world.find_printer(cur_key), world.find_printer(&target_key)) {
+                                        (Some(a), Some(b)) => a.module_id == b.module_id,
+                                        _ => false,
+                                    }
+                                };
+                                let mut next_mode: Option<CollectMode> = None;
+                                for later in &steps[*cursor + 1..] {
+                                    match later {
+                                        GoalKind::CraftOrder { machine_key, .. }
+                                            if cur_key.is_empty() || machine_key == cur_key =>
+                                        {
+                                            break;
+                                        }
+                                        GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
+                                            Step::Install {
+                                                from_module: Some(from),
+                                                ..
+                                            } if matches_machine(from) => {
+                                                // Only skip collect_output when the ready job is ours
+                                                // (either we started it, or the machine already holds
+                                                // the exact recipe_id we asked for). An unrelated
+                                                // stale job in the machine must still be collected first.
+                                                let ready_is_ours = craft_meta.is_some_and(|(want_recipe, started)| {
+                                                    started
+                                                        || world
+                                                            .find_printer(cur_key)
+                                                            .is_some_and(|s| s.recipe_id == Some(want_recipe))
+                                                });
+                                                if ready_is_ours {
+                                                    next_mode = Some(CollectMode::LeaveInMachine);
+                                                }
+                                                break;
+                                            }
+                                            Step::DeliverSection { module, .. }
+                                                if matches_machine(module) =>
+                                            {
+                                                next_mode = Some(CollectMode::HandoffSection);
+                                                break;
+                                            }
+                                            Step::Call { command, .. }
+                                                if matches!(
+                                                    command.as_str(),
+                                                    "deliver_section" | "jettison_section"
+                                                ) =>
+                                            {
+                                                next_mode = Some(CollectMode::HandoffSection);
+                                                break;
+                                            }
+                                            _ => {}
+                                        },
+                                        _ => {}
+                                    }
+                                }
+                                if let Some(mode) = next_mode {
+                                    for proposal in proposals.iter_mut() {
+                                        if let ShipCommand::CollectCraft { collect_mode, .. } =
+                                            &mut proposal.command
+                                        {
+                                            *collect_mode = mode;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // A travel before a drill is over once its target is within the drill's reach;
                         // a transit step (such as go_home) before a later drill ends loosely / on target sight.
                         let then = steps.get(*cursor + 1);
@@ -2119,6 +2230,14 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
     })
 }
 
+fn module_target_machine_key(target: &ModuleTarget) -> String {
+    match target {
+        ModuleTarget::ByName(name) => format!("type:{}", name.to_ascii_lowercase()),
+        ModuleTarget::ByType(by) => format!("type:{}", by.type_name.to_ascii_lowercase()),
+        ModuleTarget::ById(id) => format!("id:{id}"),
+    }
+}
+
 /// The loop itself waits and works the machines, and `runner::execute_step` does everything else.
 fn lift(step: &Step) -> GoalKind {
     match step {
@@ -2128,9 +2247,8 @@ fn lift(step: &Step) -> GoalKind {
         Step::Recharge { to } => GoalKind::RechargeCap { target_mj: *to, stays: None },
         Step::Craft { module, module_id, recipe_id, runs, keep, fit } => {
             let machine_key = match (module, module_id) {
-                (Some(ModuleTarget::ByName(name)), _) => format!("type:{}", name.to_ascii_lowercase()),
-                (Some(ModuleTarget::ByType(by)), _) => format!("type:{}", by.type_name.to_ascii_lowercase()),
-                (Some(ModuleTarget::ById(id)), _) | (None, Some(id)) => format!("id:{id}"),
+                (Some(target), _) => module_target_machine_key(target),
+                (None, Some(id)) => format!("id:{id}"),
                 (None, None) => "type:printer".into(),
             };
             GoalKind::CraftOrder {
@@ -2253,17 +2371,63 @@ pub(crate) async fn execute_arbiter_command(
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            start_job(client, &slot.module_id, *recipe_id, Some(u64::from(*runs)), keep).await
+            start_job(client, &slot.module_id, *recipe_id, Some(u64::from(*runs)), keep, options).await
         }
-        ShipCommand::CollectCraft { machine_key, fit, .. } => {
+        ShipCommand::CollectCraft {
+            machine_key,
+            fit,
+            collect_mode,
+            ..
+        } => {
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            let collected = collect_output(client, &slot.module_id, options).await?;
-            if *fit && !collected.is_null() {
-                fit_collected(client, &collected).await;
+            if matches!(collect_mode, CollectMode::LeaveInMachine) {
+                let detail = json!({"left_in_machine": true, "module_id": slot.module_id});
+                options.log_decision("craft_left_in_machine", detail.clone());
+                return Ok(detail);
             }
-            Ok(collected)
+            match collect_output(client, &slot.module_id, options).await {
+                Ok(collected) => {
+                    if *fit && !collected.is_null() {
+                        fit_collected(client, &collected).await;
+                    }
+                    Ok(collected)
+                }
+                Err(err) if crate::exec::craft::is_deliver_only_error(&err) => match collect_mode {
+                    CollectMode::DeliverSection => {
+                        let builder_id = slot
+                            .module_id
+                            .as_u64()
+                            .or_else(|| slot.module_id.as_str().and_then(|s| s.parse().ok()))
+                            .with_context(|| format!("builder module_id is not a u64: {}", slot.module_id))?;
+                        let deliver = Step::DeliverSection {
+                            module: ModuleTarget::ById(builder_id),
+                            section_id: None,
+                            connector_id: None,
+                            item_connector: None,
+                            rotation: None,
+                        };
+                        let delivered = fly_step(client, &deliver, baseline_hull_damage, options.clone()).await?;
+                        options.log_decision(
+                            "craft_delivered_section",
+                            json!({
+                                "module_id": slot.module_id,
+                                "new_section_id": delivered["new_section_id"],
+                                "port": delivered["port"],
+                            }),
+                        );
+                        Ok(delivered)
+                    }
+                    CollectMode::HandoffSection => {
+                        let detail = json!({"deliver_only": true, "module_id": slot.module_id});
+                        options.log_decision("craft_deliver_only", detail.clone());
+                        Ok(detail)
+                    }
+                    CollectMode::Standard | CollectMode::LeaveInMachine => Err(err),
+                },
+                Err(err) => Err(err),
+            }
         }
         ShipCommand::Jettison { item_ids, .. } => {
             let reply = client.call("jettison", json!({"item_ids": item_ids})).await?;
@@ -2939,6 +3103,7 @@ pub(crate) fn book_craft(
             (module_of(machine_key), IndustryJobState::Running, Some(*recipe_id), "craft_started", told)
         }
         ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
+            let left_ready = found["left_in_machine"] == true || found["deliver_only"] == true;
             state.active_jobs.remove(machine_key);
             state.active_job_owners.remove(machine_key);
             if goal_id == crate::refine::REFINING {
@@ -2951,17 +3116,36 @@ pub(crate) fn book_craft(
                 }
             }
             let module = module_of(machine_key);
+            let mut counted = false;
             for wanted in state.goals.iter_mut().filter_map(craft_order) {
                 if let GoalKind::CraftOrder { machine_key, recipe_id: made, batch_started: true, .. } = &*wanted
                     && made == recipe_id
                     && module_of(machine_key) == module
                 {
                     count_batch(wanted);
+                    counted = true;
                     break;
                 }
             }
+            if !counted
+                && left_ready
+                && let Some(wanted) = state
+                    .goals
+                    .iter_mut()
+                    .find(|g| g.id == *goal_id)
+                    .and_then(craft_order)
+                && let GoalKind::CraftOrder { recipe_id: made, .. } = &*wanted
+                && made == recipe_id
+            {
+                count_batch(wanted);
+            }
             let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id});
-            (module, IndustryJobState::Idle, None, "crafted", told)
+            let (now_is, now_recipe) = if left_ready {
+                (IndustryJobState::Ready, Some(*recipe_id))
+            } else {
+                (IndustryJobState::Idle, None)
+            };
+            (module, now_is, now_recipe, "crafted", told)
         }
         _ => return,
     };
@@ -3613,6 +3797,7 @@ pub(crate) mod tests {
                     machine_key: "type:emergency printer".into(),
                     recipe_id: 121,
                     fit: false,
+                    collect_mode: CollectMode::DeliverSection,
                 },
                 0.0,
                 &opts,
@@ -4851,7 +5036,7 @@ pub(crate) mod tests {
             book(goal_id, ShipCommand::StartCraft { machine_key: key.into(), recipe_id: 300, runs: 5, keep: Vec::new() });
         }
         let mut collect = |recipe_id| {
-            book("small", ShipCommand::CollectCraft { machine_key: "id:1".into(), recipe_id, fit: false })
+            book("small", ShipCommand::CollectCraft { machine_key: "id:1".into(), recipe_id, fit: false, collect_mode: CollectMode::DeliverSection })
         };
         assert_eq!(collect(315), [0, 0], "another recipe");
         assert_eq!(collect(300), [0, 1], "the order for the other printer");
@@ -4881,7 +5066,7 @@ pub(crate) mod tests {
         book_craft(
             &mut st,
             &mut p_slots,
-            &prop("clipped", ShipCommand::CollectCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, fit: false }),
+            &prop("clipped", ShipCommand::CollectCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, fit: false, collect_mode: CollectMode::DeliverSection }),
             &json!({}),
             &RunOptions::default(),
         );
@@ -4901,7 +5086,7 @@ pub(crate) mod tests {
         book_craft(
             &mut st,
             &mut p_slots,
-            &prop("capped", ShipCommand::CollectCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, fit: false }),
+            &prop("capped", ShipCommand::CollectCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, fit: false, collect_mode: CollectMode::DeliverSection }),
             &json!({}),
             &RunOptions::default(),
         );
@@ -5372,6 +5557,242 @@ pub(crate) mod tests {
         assert!(
             matches!(tick_dry, EscapeTick::Resolved { .. }),
             "hot sunlit hull-damaged ship with no salves must resolve immediately, got: {tick_dry:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_craft_handles_construction_deliver_only_for_section_recipes() {
+        let opts = RunOptions {
+            poll_interval: std::time::Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1_000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+            &json!({"ships": []}),
+            &opts.limits,
+        );
+        let ws = snap.to_world_state(&[]);
+        let mut world = ArbiterWorld {
+            tick: 1,
+            now_ms: 1_000,
+            snap,
+            ws,
+            chain_state: ChainState::Open {
+                contact: SafetyContact::Cover,
+                plan: None,
+                reason: String::new(),
+            },
+            industry: parse_industry_slots(&json!({"modules": [
+                {"module_id": 11, "name": "Emergency Printer", "online": true, "job": {"recipe_id": 292, "state": "ready"}}
+            ]})),
+            fitted_leap_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
+            has_cast_gear: false,
+            craft_held_reason: None,
+            ship_is_busy: false,
+            active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
+        };
+
+        // 1. Sequence [craft(r292), deliver_section] proposes CollectMode::HandoffSection so craft
+        //    leaves the finished section for the explicit deliver_section step.
+        let seq_json = json!([
+            {"do": "craft", "module": "Emergency Printer", "recipe_id": 292, "runs": 1},
+            {"do": "deliver_section", "module": "Emergency Printer"}
+        ])
+        .to_string();
+        let mut seq_goal =
+            mission_to_active_goal("sec-seq", 2, "sha", &crate::step::parse_mission_str(&seq_json).unwrap())
+                .unwrap();
+        let tick = tick_goal_kind("sec-seq", 2, &mut seq_goal.goal, &world);
+        assert!(
+            matches!(
+                &tick,
+                GoalTick::Propose(ps)
+                    if matches!(
+                        &ps[0].command,
+                        ShipCommand::CollectCraft {
+                            recipe_id: 292,
+                            collect_mode: CollectMode::HandoffSection,
+                            ..
+                        }
+                    )
+            ),
+            "craft followed by deliver_section must propose HandoffSection, got: {tick:?}"
+        );
+
+        // 2. Bare craft(r292) proposes CollectMode::DeliverSection and auto-runs deliver_section on
+        //    CreationError_ConstructionDeliverOnly.
+        let bare_json = json!([
+            {"do": "craft", "module": "Emergency Printer", "recipe_id": 292, "runs": 1}
+        ])
+        .to_string();
+        let mut bare_goal =
+            mission_to_active_goal("sec-bare", 2, "sha", &crate::step::parse_mission_str(&bare_json).unwrap())
+                .unwrap();
+        let bare_tick = tick_goal_kind("sec-bare", 2, &mut bare_goal.goal, &world);
+        let deliver_cmd = match bare_tick {
+            GoalTick::Propose(ps) => {
+                assert!(matches!(
+                    ps[0].command,
+                    ShipCommand::CollectCraft { collect_mode: CollectMode::DeliverSection, .. }
+                ));
+                ps[0].command.clone()
+            }
+            other => panic!("expected CollectCraft DeliverSection proposal, got {other:?}"),
+        };
+
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_ship_state", json!({"in_space": true, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_modules", json!({"modules": [{"module_id": 11, "name": "Emergency Printer", "type_name": "Emergency Printer", "online": true}]}));
+        client.push_error(
+            "collect_output",
+            gmind_client::GameError::new(-32000, "game_error", "CreationError_ConstructionDeliverOnly"),
+        );
+        client.push_reply("list_sections", json!({"sections": [{"section_id": 100, "root": true}]}));
+        client.set_default(
+            "list_deliver_ports",
+            json!({"ports": [{"port": [100, 1], "fits": [{"item_connector": 0, "rotation": 0}]}]}),
+        );
+        client.set_default("deliver_section", json!({"delivered": true}));
+        client.set_default(
+            "list_sections",
+            json!({"sections": [{"section_id": 100, "root": true}, {"section_id": 200, "root": false}]}),
+        );
+        let delivered = execute_arbiter_command(&mut client, &world, &deliver_cmd, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!(delivered["new_section_id"], 200);
+        assert!(client.history().iter().any(|c| c.command == "deliver_section"));
+
+        // 3. HandoffSection returns Ok({"deliver_only": true}) without calling deliver_section.
+        let mut handoff_client = MockClient::new();
+        handoff_client.push_error(
+            "collect_output",
+            gmind_client::GameError::new(-32000, "game_error", "CreationError_ConstructionDeliverOnly"),
+        );
+        let handoff_cmd = ShipCommand::CollectCraft {
+            machine_key: "type:emergency printer".into(),
+            recipe_id: 292,
+            fit: false,
+            collect_mode: CollectMode::HandoffSection,
+        };
+        let handed = execute_arbiter_command(&mut handoff_client, &world, &handoff_cmd, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!(handed["deliver_only"], true);
+        assert!(handoff_client.history().iter().all(|c| c.command != "deliver_section"));
+
+        // 4. Standard (internal jobs) surfaces CreationError_ConstructionDeliverOnly unchanged.
+        let mut refuse_client = MockClient::new();
+        refuse_client.push_error(
+            "collect_output",
+            gmind_client::GameError::new(-32000, "game_error", "CreationError_ConstructionDeliverOnly"),
+        );
+        let refuse_cmd = ShipCommand::CollectCraft {
+            machine_key: "type:emergency printer".into(),
+            recipe_id: 292,
+            fit: false,
+            collect_mode: CollectMode::Standard,
+        };
+        world.now_ms = 2_000;
+        let err = execute_arbiter_command(&mut refuse_client, &world, &refuse_cmd, 0.0, &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CreationError_ConstructionDeliverOnly"), "{err}");
+
+        // 5. craft followed by install { from_module } on the same machine skips collect_output
+        //    entirely (CollectMode::LeaveInMachine) so large modules never fail DestinationFull,
+        //    and book_craft advances the craft step while keeping the machine slot Ready.
+        let mut asm_world = world.clone();
+        asm_world.industry = parse_industry_slots(&json!({"modules": [
+            {"module_id": 22, "name": "Emergency Assembler", "online": true, "job": {"recipe_id": 233, "state": "ready"}}
+        ]}));
+        let hold_json = json!([
+            {"do": "craft", "module": "Emergency Assembler", "recipe_id": 233, "runs": 1},
+            {"do": "install", "from_module": "Emergency Assembler"}
+        ])
+        .to_string();
+        let mut hold_goal =
+            mission_to_active_goal("hold-seq", 2, "sha", &crate::step::parse_mission_str(&hold_json).unwrap())
+                .unwrap();
+        let hold_tick = tick_goal_kind("hold-seq", 2, &mut hold_goal.goal, &asm_world);
+        let leave_prop = match hold_tick {
+            GoalTick::Propose(ps) => {
+                assert!(matches!(
+                    ps[0].command,
+                    ShipCommand::CollectCraft {
+                        recipe_id: 233,
+                        collect_mode: CollectMode::LeaveInMachine,
+                        ..
+                    }
+                ));
+                ps[0].clone()
+            }
+            other => panic!("expected CollectCraft LeaveInMachine proposal, got {other:?}"),
+        };
+        let mut no_collect_client = MockClient::new();
+        let left = execute_arbiter_command(&mut no_collect_client, &asm_world, &leave_prop.command, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!(left["left_in_machine"], true);
+        assert!(
+            no_collect_client.history().is_empty(),
+            "LeaveInMachine must issue zero collect_output calls"
+        );
+        let mut st = ArbiterState { goals: vec![hold_goal], ..ArbiterState::default() };
+        book_craft(&mut st, &mut asm_world.industry, &leave_prop, &left, &opts);
+        assert_eq!(
+            asm_world.find_printer("type:emergency assembler").unwrap().state,
+            IndustryJobState::Ready,
+            "slot must stay Ready for the following install from_module step"
+        );
+        let next_tick = tick_goal_kind("hold-seq", 2, &mut st.goals[0].goal, &asm_world);
+        assert!(
+            matches!(
+                &next_tick,
+                GoalTick::Propose(ps)
+                    if matches!(&ps[0].command, ShipCommand::ExecuteStep { step, .. } if matches!(step.as_ref(), Step::Install { from_module: Some(_), .. }))
+            ),
+            "sequence must advance straight to install from_module, got: {next_tick:?}"
+        );
+
+        // 6. If an unrelated stale job (recipe 99) is Ready in the machine before craft(233) even
+        //    started, CollectCraft must NOT skip collect_output (must clear recipe 99 first).
+        let mut stale_world = world.clone();
+        stale_world.industry = parse_industry_slots(&json!({"modules": [
+            {"module_id": 22, "name": "Emergency Assembler", "online": true, "job": {"recipe_id": 99, "state": "ready"}}
+        ]}));
+        let mut stale_goal =
+            mission_to_active_goal("hold-stale", 2, "sha", &crate::step::parse_mission_str(&hold_json).unwrap())
+                .unwrap();
+        let stale_tick = tick_goal_kind("hold-stale", 2, &mut stale_goal.goal, &stale_world);
+        assert!(
+            matches!(
+                &stale_tick,
+                GoalTick::Propose(ps)
+                    if matches!(
+                        &ps[0].command,
+                        ShipCommand::CollectCraft {
+                            recipe_id: 99,
+                            collect_mode: CollectMode::DeliverSection,
+                            ..
+                        }
+                    )
+            ),
+            "unrelated stale ready job must still be collected first, got: {stale_tick:?}"
         );
     }
 }

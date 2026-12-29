@@ -1,11 +1,13 @@
 //! Jobs in printers and other facilities.
 
+use crate::exec::can::{is_split_space_error, roomy_holds_for_item};
 use crate::exec::dock::{is_full_hold_error, room_needed_m3};
 use crate::runner::RunOptions;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// Maximum `move_to_container` transfers attempted to consolidate fragmented free cargo space
 /// across general holds when `collect_output` hits `DestinationFull`.
@@ -267,28 +269,73 @@ pub(crate) async fn collect_output(
 
 /// Starts a job, which takes nothing of the materials that `keep` names. When an input fits nothing else aboard, no
 /// job starts. Of more runs than the game takes in one job it starts as many as that, which the answer tells.
+///
+/// When two trait inputs share the same sole available material (for example Nest r319 C-Salt or Leap r94 Silica),
+/// the game without `item_ids` gives every stack of that material to the first input and refuses the second with
+/// `Nothing in reach fits`. In that case `start_job` partitions the shared material's stacks (splitting a single
+/// merged stack if needed) so the earlier input gets explicit stack IDs in `item_ids` and the later input draws
+/// cleanly from the remaining cargo stacks.
 pub(crate) async fn start_job(
     client: &mut impl GhostClient,
     module_id: &Value,
     recipe_id: u64,
     runs: Option<u64>,
     keep: &[String],
+    options: &RunOptions,
 ) -> Result<Value> {
     let mut job = json!({"module_id": module_id, "recipe_id": recipe_id});
+    let mut requested_runs = runs;
     if !keep.is_empty() {
         let listed = client.call("list_recipes", job.clone()).await?;
         let cargo = client.call("list_cargo", json!({})).await?;
         let mut recipes = listed["recipes"].as_array().into_iter().flatten();
         let recipe = recipes.find(|recipe| recipe["recipe_id"] == recipe_id);
-        let stacks = stacks_beside(recipe.unwrap_or(&Value::Null), &cargo, keep)?;
+        let plan = plan_stacks(recipe.unwrap_or(&Value::Null), &cargo, keep, requested_runs.unwrap_or(1).max(1))?;
+        let stacks = materialize_plan(client, plan, &cargo, options).await?;
         // (for an empty list the game would pick freely)
         ensure!(!stacks.is_empty(), "the game names no inputs of recipe {recipe_id}");
         job["item_ids"] = json!(stacks);
     }
-    if let Some(runs) = runs {
+    if let Some(runs) = requested_runs {
         job["runs"] = json!(runs);
     }
-    let started = client.call("start_job", job.clone()).await;
+    let mut started = client.call("start_job", job.clone()).await;
+    if let Err(ref err) = started
+        && keep.is_empty()
+        && is_shared_input_refusal(err)
+        && let Ok(listed) = client
+            .call("list_recipes", json!({"module_id": module_id, "recipe_id": recipe_id}))
+            .await
+        && let Ok(cargo) = client.call("list_cargo", json!({})).await
+        && let Some(recipe) = listed["recipes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|recipe| recipe["recipe_id"] == recipe_id)
+        && let Ok(plan) = plan_shared_fallback(recipe, &cargo, requested_runs.unwrap_or(1).max(1))
+    {
+        if let Some(adj_runs) = plan.adjusted_runs {
+            requested_runs = Some(adj_runs);
+            job["runs"] = json!(adj_runs);
+        }
+        let had_split = plan.split.is_some();
+        if let Ok(stacks) = materialize_plan(client, plan, &cargo, options).await
+            && !stacks.is_empty()
+        {
+            options.log_decision(
+                "craft_shared_input_partition",
+                json!({
+                    "module_id": module_id,
+                    "recipe_id": recipe_id,
+                    "item_ids": stacks,
+                    "split": had_split,
+                    "runs": requested_runs,
+                }),
+            );
+            job["item_ids"] = json!(stacks);
+            started = client.call("start_job", job.clone()).await;
+        }
+    }
     let Some((most, facility_cap)) = started.as_ref().err().and_then(most_runs_limit) else {
         return started;
     };
@@ -302,6 +349,11 @@ pub(crate) async fn start_job(
         }
     }
     Ok(retried)
+}
+
+fn is_shared_input_refusal(err: &anyhow::Error) -> bool {
+    let low = err.to_string().to_ascii_lowercase();
+    low.contains("nothing in reach fits") || low.contains("missing_input") || low.contains("no_run")
 }
 
 /// Parses `(most_runs, facility_cap)` from the game's run-limit refusal. Returns `None` if `most`
@@ -321,41 +373,465 @@ fn most_runs_limit(refused: &anyhow::Error) -> Option<(u64, Option<u64>)> {
     Some((most, facility_cap))
 }
 
-/// The stacks for a job of `recipe`, as listed for the facility, without the materials that `keep` names.
-///
-/// The game gives an input the material of the first stack named that fits it, and an input that none of them fits
-/// whatever is aboard. So these are stacks for every input: all of the material that is enough for the most runs, and
-/// that no input before it takes.
-fn stacks_beside(recipe: &Value, cargo: &Value, keep: &[String]) -> Result<Vec<Value>> {
-    let (mut taken, mut stacks) = (Vec::new(), Vec::new());
-    for input in recipe["inputs_per_run"].as_array().into_iter().flatten() {
-        let mut aboard: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-        for stack in input["stacks"].as_array().into_iter().flatten() {
-            if let Some(material) = stack["type_name"].as_str() {
-                aboard.entry(material).or_default().push(stack);
+struct StackSplit {
+    /// Index into `StackPlan::slots` where the newly split stack ID should be inserted.
+    slot_index: usize,
+    item_id: u64,
+    quantity: f64,
+}
+
+struct StackPlan {
+    /// Per-input stack IDs (in recipe input order); `None` means the input is intentionally left
+    /// out of `item_ids` so it draws remaining unallocated stacks of its shared material from cargo.
+    slots: Vec<Vec<Value>>,
+    /// Optional single stack split needed when a shared material cannot be partitioned with whole stacks.
+    split: Option<StackSplit>,
+    /// Lowered run count if the shared material only covers fewer runs than requested.
+    adjusted_runs: Option<u64>,
+}
+
+#[derive(Clone)]
+struct RecipeStack<'a> {
+    id_val: &'a Value,
+    id_u64: Option<u64>,
+    qty: f64,
+}
+
+fn parse_recipe_stack(stack: &Value) -> Option<(&str, RecipeStack<'_>)> {
+    let material = stack["type_name"].as_str()?;
+    let qty = stack["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)?;
+    let id_val = &stack["item_id"];
+    let id_u64 = id_val
+        .as_u64()
+        .or_else(|| id_val.as_str().and_then(|s| s.parse().ok()));
+    Some((material, RecipeStack { id_val, id_u64, qty }))
+}
+
+fn per_run_kg_for_material(input: &Value, cargo: &Value, material: &str) -> f64 {
+    if let Some(m3) = input["per_run_m3"].as_f64().filter(|v| v.is_finite() && *v > 0.0)
+        && let Some(dens) = density(cargo, material)
+    {
+        return m3 * dens;
+    }
+    input["per_run"].as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+fn cargo_container_free_by_item(cargo: &Value) -> BTreeMap<u64, f64> {
+    let mut free_by_cid: BTreeMap<u64, f64> = BTreeMap::new();
+    for c in cargo["containers"].as_array().into_iter().flatten() {
+        let cid = c["container_id"]
+            .as_u64()
+            .or_else(|| c["container_id"].as_str().and_then(|s| s.parse().ok()));
+        if let (Some(cid), Some(free)) = (cid, c["free"].as_f64().filter(|f| f.is_finite())) {
+            free_by_cid.insert(cid, free);
+        }
+    }
+    let mut by_item = BTreeMap::new();
+    for it in cargo["items"].as_array().into_iter().flatten() {
+        let iid = it["item_id"]
+            .as_u64()
+            .or_else(|| it["item_id"].as_str().and_then(|s| s.parse().ok()));
+        let cid = it["container_id"]
+            .as_u64()
+            .or_else(|| it["container_id"].as_str().and_then(|s| s.parse().ok()));
+        if let (Some(iid), Some(cid)) = (iid, cid)
+            && let Some(&free) = free_by_cid.get(&cid)
+        {
+            by_item.insert(iid, free);
+        }
+    }
+    by_item
+}
+
+struct SharedPartition {
+    whole: Vec<Value>,
+    split: Option<(u64, f64)>,
+}
+
+/// Partitions `stacks` of a shared material so the earlier input receives `>= need_a` (with a
+/// small safety margin when headroom allows) via explicit `item_ids` while leaving `>= need_b` in
+/// the remaining unallocated cargo stacks for the later input.
+fn partition_shared_stacks(
+    stacks: &[RecipeStack<'_>],
+    need_a: f64,
+    need_b: f64,
+    item_container_free: &BTreeMap<u64, f64>,
+) -> Option<SharedPartition> {
+    let total: f64 = stacks.iter().map(|s| s.qty).sum();
+    if need_a <= 0.0 || need_b <= 0.0 || total + 1e-6 < need_a + need_b {
+        return None;
+    }
+    let headroom = (total - need_a - need_b).max(0.0);
+    let need_a_safe = need_a + (need_a * 0.01).min(headroom * 0.5);
+    let need_b_safe = need_b + (need_b * 0.01).min(headroom * 0.5);
+
+    // 1. Prefer a single existing stack that satisfies A while leaving enough for B (zero splits).
+    for (req_a, req_b) in [(need_a_safe, need_b_safe), (need_a, need_b)] {
+        if let Some(best) = stacks
+            .iter()
+            .filter(|s| s.qty + 1e-6 >= req_a && (total - s.qty) + 1e-6 >= req_b)
+            .min_by(|a, b| a.qty.total_cmp(&b.qty))
+        {
+            return Some(SharedPartition {
+                whole: vec![best.id_val.clone()],
+                split: None,
+            });
+        }
+    }
+
+    // 2. Try accumulating smallest stacks until >= req_a while remaining >= req_b (zero splits).
+    let mut asc: Vec<&RecipeStack<'_>> = stacks.iter().collect();
+    asc.sort_by(|a, b| a.qty.total_cmp(&b.qty));
+    for (req_a, req_b) in [(need_a_safe, need_b_safe), (need_a, need_b)] {
+        let mut chosen = Vec::new();
+        let mut sum = 0.0;
+        for s in &asc {
+            chosen.push(s.id_val.clone());
+            sum += s.qty;
+            if sum + 1e-6 >= req_a {
+                break;
             }
         }
-        let is_kept = |material: &str| keep.iter().any(|name| name.trim().eq_ignore_ascii_case(material));
-        // An input that asks for a volume weighs what the game itself would take for it.
+        if sum + 1e-6 >= req_a && (total - sum) + 1e-6 >= req_b && chosen.len() < stacks.len() {
+            return Some(SharedPartition {
+                whole: chosen,
+                split: None,
+            });
+        }
+    }
+
+    // 3. No whole-stack subset fits both inputs: split one stack (preferring a roomy container).
+    let split_rank = |s: &RecipeStack<'_>| {
+        let free = s
+            .id_u64
+            .and_then(|id| item_container_free.get(&id).copied())
+            .unwrap_or(0.0);
+        let ok = free >= -1e-3;
+        (ok, free)
+    };
+    let best_split_id = |cands: &[&RecipeStack<'_>]| -> Option<u64> {
+        cands
+            .iter()
+            .copied()
+            .filter(|s| s.id_u64.is_some())
+            .max_by(|a, b| {
+                let (a_ok, a_free) = split_rank(a);
+                let (b_ok, b_free) = split_rank(b);
+                a_ok.cmp(&b_ok)
+                    .then_with(|| a_free.total_cmp(&b_free))
+                    .then_with(|| b.qty.total_cmp(&a.qty))
+            })
+            .and_then(|s| s.id_u64)
+    };
+
+    let big_enough: Vec<&RecipeStack<'_>> = asc
+        .iter()
+        .copied()
+        .filter(|s| s.qty > need_a_safe + 1e-6)
+        .collect();
+    if let Some(split_id) = best_split_id(&big_enough) {
+        return Some(SharedPartition {
+            whole: Vec::new(),
+            split: Some((split_id, need_a_safe)),
+        });
+    }
+
+    let mut whole = Vec::new();
+    let mut sum = 0.0;
+    let mut split_idx = asc.len();
+    for (i, s) in asc.iter().enumerate() {
+        if sum + s.qty <= need_a_safe + 1e-6 {
+            whole.push(s.id_val.clone());
+            sum += s.qty;
+        } else {
+            split_idx = i;
+            break;
+        }
+    }
+    let rem = (need_a_safe - sum).max(0.0);
+    if rem <= 1e-6 && whole.len() < stacks.len() {
+        return Some(SharedPartition { whole, split: None });
+    }
+    let split_cands: Vec<&RecipeStack<'_>> = asc[split_idx..]
+        .iter()
+        .copied()
+        .filter(|s| s.qty > rem + 1e-6)
+        .collect();
+    let split_id = best_split_id(&split_cands)?;
+    Some(SharedPartition {
+        whole,
+        split: Some((split_id, rem)),
+    })
+}
+
+/// Plans `item_ids` for `recipe` respecting `keep` (and handling shared-material input collisions
+/// when safe to defer the second sharing input out of `item_ids`).
+fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -> Result<StackPlan> {
+    let inputs = recipe["inputs_per_run"].as_array().map_or(&[][..], Vec::as_slice);
+    let is_kept = |material: &str| keep.iter().any(|name| name.trim().eq_ignore_ascii_case(material));
+
+    let mut input_abords: Vec<BTreeMap<&str, Vec<RecipeStack<'_>>>> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let mut aboard: BTreeMap<&str, Vec<RecipeStack<'_>>> = BTreeMap::new();
+        for stack in input["stacks"].as_array().into_iter().flatten() {
+            if let Some((material, parsed)) = parse_recipe_stack(stack) {
+                aboard.entry(material).or_default().push(parsed);
+            }
+        }
+        input_abords.push(aboard);
+    }
+
+    let runs_for = |input: &Value, material: &str, stacks: &[RecipeStack<'_>]| {
         let volume_m3 = input["per_run_m3"].as_f64();
         let usual = volume_m3.and_then(|m3| Some(input["per_run"].as_f64()? / m3));
-        let runs = |material: &str, stacks: &[&Value]| {
-            let amount: f64 = stacks.iter().filter_map(|stack| stack["quantity"].as_f64()).sum();
-            amount / usual.map_or(1.0, |usual| density(cargo, material).unwrap_or(usual))
+        let amount: f64 = stacks.iter().map(|stack| stack.qty).sum();
+        amount / usual.map_or(1.0, |usual| density(cargo, material).unwrap_or(usual))
+    };
+
+    let mut taken_by: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut chosen_material: Vec<Option<&str>> = vec![None; inputs.len()];
+    let mut slots: Vec<Vec<Value>> = vec![Vec::new(); inputs.len()];
+    let mut shared_pairs: Vec<(usize, usize, &str)> = Vec::new();
+    let mut deferred_inputs: BTreeSet<usize> = BTreeSet::new();
+
+    // Visit inputs from most constrained (fewest un-kept materials aboard) to least constrained,
+    // breaking ties by recipe order, so single-material inputs claim their sole material first
+    // before broader inputs steal it. Output slots remain in original recipe input order.
+    let mut order: Vec<usize> = (0..inputs.len()).collect();
+    order.sort_by_key(|&idx| {
+        let count = input_abords[idx]
+            .keys()
+            .filter(|m| !is_kept(m))
+            .count();
+        (count, idx)
+    });
+
+    for idx in order {
+        let input = &inputs[idx];
+        let aboard = &input_abords[idx];
+        let free = aboard
+            .iter()
+            .filter(|(material, _)| !is_kept(material) && !taken_by.contains_key(*material));
+        if let Some((&material, best)) = free.max_by(|a, b| runs_for(input, a.0, a.1).total_cmp(&runs_for(input, b.0, b.1))) {
+            taken_by.insert(material, idx);
+            chosen_material[idx] = Some(material);
+            slots[idx] = best.iter().map(|s| s.id_val.clone()).collect();
+            continue;
+        }
+        // Only share a material with another input if leaving the later input out of `item_ids`
+        // cannot allow the game to pick any kept material aboard for it.
+        let candidate = aboard
+            .iter()
+            .filter(|(material, _)| !is_kept(material) && taken_by.contains_key(*material))
+            .max_by(|a, b| runs_for(input, a.0, a.1).total_cmp(&runs_for(input, b.0, b.1)))
+            .map(|(&material, _)| material);
+        if let Some(material) = candidate
+            && let Some(&other_idx) = taken_by.get(material)
+            && !shared_pairs.iter().any(|(_, _, m)| *m == material)
+        {
+            let (first_idx, second_idx) = if other_idx < idx {
+                (other_idx, idx)
+            } else {
+                (idx, other_idx)
+            };
+            let second_has_kept = input_abords[second_idx].keys().any(|m| is_kept(m));
+            if !second_has_kept {
+                // Keep the earlier input in `item_ids` and defer the later input to cargo.
+                chosen_material[first_idx] = Some(material);
+                chosen_material[second_idx] = None;
+                slots[second_idx].clear();
+                shared_pairs.push((first_idx, second_idx, material));
+                deferred_inputs.insert(second_idx);
+                continue;
+            }
+        }
+        let left_out = aboard.keys().map(|material| match is_kept(material) {
+            true => format!("{material} is to be kept"),
+            false => format!("{material} goes into another input"),
+        });
+        let why = if aboard.is_empty() {
+            "no stack fits it".into()
+        } else {
+            left_out.collect::<Vec<_>>().join(", ")
         };
-        let free = aboard.iter().filter(|(material, _)| !is_kept(material) && !taken.contains(*material));
-        let Some((material, best)) = free.max_by(|a, b| runs(a.0, a.1).total_cmp(&runs(b.0, b.1))) else {
-            let left_out = aboard.keys().map(|material| match is_kept(material) {
-                true => format!("{material} is to be kept"),
-                false => format!("{material} goes into another input"),
-            });
-            let why = if aboard.is_empty() { "no stack fits it".into() } else { left_out.collect::<Vec<_>>().join(", ") };
-            bail!("nothing aboard is left for the input {} of {}: {why}", input["name"], recipe["name"]);
-        };
-        taken.push(*material);
-        stacks.extend(best.iter().map(|stack| stack["item_id"].clone()));
+        bail!(
+            "nothing aboard is left for the input {} of {}: {why}",
+            input["name"],
+            recipe["name"]
+        );
     }
-    Ok(stacks)
+
+    // Ensure no later input's chosen material also fits a deferred input (which would cause the
+    // deferred input to steal that later input's stacks from `item_ids`).
+    for &def_idx in &deferred_inputs {
+        let def_aboard = &input_abords[def_idx];
+        for (later_idx, mat) in chosen_material.iter().enumerate().skip(def_idx + 1) {
+            if let Some(m) = mat
+                && def_aboard.contains_key(m)
+            {
+                bail!(
+                    "input {} of {} overlaps later input {} on {m}",
+                    inputs[def_idx]["name"],
+                    recipe["name"],
+                    inputs[later_idx]["name"]
+                );
+            }
+        }
+    }
+
+    let item_free = cargo_container_free_by_item(cargo);
+    let mut split: Option<StackSplit> = None;
+    let mut adjusted_runs: Option<u64> = None;
+    for (first_idx, second_idx, material) in shared_pairs {
+        let stacks = &input_abords[first_idx][material];
+        let per_a = per_run_kg_for_material(&inputs[first_idx], cargo, material);
+        let per_b = per_run_kg_for_material(&inputs[second_idx], cargo, material);
+        let total: f64 = stacks.iter().map(|s| s.qty).sum();
+        let eff_runs = if total + 1e-6 >= (per_a + per_b) * want_runs as f64 {
+            want_runs
+        } else if per_a + per_b > 0.0 {
+            let max_r = (total / (per_a + per_b)).floor() as u64;
+            if max_r == 0 {
+                bail!(
+                    "not enough {material} aboard ({total:.1} kg) for both shared inputs of {} ({:.1} + {:.1} kg)",
+                    recipe["name"],
+                    per_a,
+                    per_b
+                );
+            }
+            adjusted_runs = Some(adjusted_runs.map_or(max_r, |r| r.min(max_r)));
+            max_r
+        } else {
+            want_runs
+        };
+        let SharedPartition {
+            whole,
+            split: maybe_split,
+        } = partition_shared_stacks(
+            stacks,
+            per_a * eff_runs as f64,
+            per_b * eff_runs as f64,
+            &item_free,
+        )
+        .with_context(|| {
+            format!(
+                "could not partition {material} stacks for shared inputs of {}",
+                recipe["name"]
+            )
+        })?;
+        slots[first_idx] = whole;
+        if let Some((item_id, quantity)) = maybe_split {
+            ensure!(
+                split.is_none(),
+                "multiple shared-material stack splits needed for {}",
+                recipe["name"]
+            );
+            split = Some(StackSplit {
+                slot_index: first_idx,
+                item_id,
+                quantity,
+            });
+        }
+    }
+
+    Ok(StackPlan {
+        slots,
+        split,
+        adjusted_runs,
+    })
+}
+
+/// Fallback planner when `keep` is empty and the game refused `start_job` without `item_ids`:
+/// only returns a plan when the recipe genuinely has a shared-material input collision (so a real
+/// missing input keeps the game's original error).
+fn plan_shared_fallback(recipe: &Value, cargo: &Value, want_runs: u64) -> Result<StackPlan> {
+    let inputs = recipe["inputs_per_run"].as_array().map_or(&[][..], Vec::as_slice);
+    ensure!(!inputs.is_empty(), "recipe has no inputs");
+    let plan = plan_stacks(recipe, cargo, &[], want_runs)?;
+    let has_deferred = plan.slots.iter().any(Vec::is_empty);
+    ensure!(has_deferred, "no shared-material input collision detected");
+    Ok(plan)
+}
+
+async fn materialize_plan(
+    client: &mut impl GhostClient,
+    mut plan: StackPlan,
+    cargo: &Value,
+    options: &RunOptions,
+) -> Result<Vec<Value>> {
+    if let Some(split) = plan.split.take() {
+        let answer = match client
+            .call(
+                "split_stack",
+                json!({"item_id": split.item_id, "quantity": split.quantity}),
+            )
+            .await
+        {
+            Ok(ans) => ans,
+            Err(err) if is_split_space_error(&err) => {
+                let mut moved = false;
+                let dests = roomy_holds_for_item(cargo, split.item_id).unwrap_or_default();
+                let step = options.poll_interval.min(Duration::from_millis(250));
+                for dest_cid in dests {
+                    let Ok(reply) = client
+                        .call(
+                            "move_to_container",
+                            json!({"item_id": split.item_id, "container_id": dest_cid}),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    if reply["pending"] == true {
+                        for _ in 0..6 {
+                            let _ = client.wait_event(&[], step).await;
+                            let Ok(fresh) = client.call("list_cargo", json!({})).await else {
+                                break;
+                            };
+                            let arrived = fresh["items"].as_array().into_iter().flatten().any(|it| {
+                                let iid = it["item_id"]
+                                    .as_u64()
+                                    .or_else(|| it["item_id"].as_str()?.parse().ok());
+                                let cid = it["container_id"]
+                                    .as_u64()
+                                    .or_else(|| it["container_id"].as_str()?.parse().ok());
+                                iid == Some(split.item_id) && cid == Some(dest_cid)
+                            });
+                            if arrived {
+                                break;
+                            }
+                        }
+                    }
+                    moved = true;
+                    break;
+                }
+                if moved {
+                    client
+                        .call(
+                            "split_stack",
+                            json!({"item_id": split.item_id, "quantity": split.quantity}),
+                        )
+                        .await?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        let new_id = answer["new_item_id"]
+            .as_u64()
+            .or_else(|| answer["new_item_id"].as_str()?.parse().ok())
+            .with_context(|| format!("split_stack named no new_item_id: {answer}"))?;
+        plan.slots[split.slot_index].push(json!(new_id));
+    }
+    Ok(plan.slots.into_iter().flatten().collect())
+}
+
+/// The stacks for a job of `recipe`, as listed for the facility, without the materials that `keep` names.
+#[cfg(test)]
+fn stacks_beside(recipe: &Value, cargo: &Value, keep: &[String]) -> Result<Vec<Value>> {
+    let plan = plan_stacks(recipe, cargo, keep, 1)?;
+    Ok(plan.slots.into_iter().flatten().collect())
 }
 
 /// What a cubic metre of a material aboard weighs (kg).
@@ -370,6 +846,13 @@ fn density(cargo: &Value, material: &str) -> Option<f64> {
 pub(crate) fn is_no_active_job_error(reason: &str) -> bool {
     let low = reason.to_ascii_lowercase();
     low.contains("facility has no job") || low.contains("start_job first")
+}
+
+/// Whether `collect_output` was refused because the finished job is a ship Section that must be
+/// delivered via `deliver_section` (or jettisoned via `jettison_section`) rather than put in cargo.
+pub(crate) fn is_deliver_only_error(err: &anyhow::Error) -> bool {
+    let low = err.to_string().to_ascii_lowercase();
+    low.contains("constructiondeliveronly") || low.contains("deliver_section")
 }
 
 #[cfg(test)]
@@ -400,7 +883,7 @@ pub(crate) mod tests {
 
     async fn start(client: &mut MockClient, keep: &[&str]) -> Result<Value> {
         let keep: Vec<String> = keep.iter().map(|name| name.to_string()).collect();
-        start_job(client, &json!(7), 69, Some(2), &keep).await
+        start_job(client, &json!(7), 69, Some(2), &keep, &RunOptions::default()).await
     }
 
     #[tokio::test]
@@ -459,7 +942,7 @@ pub(crate) mod tests {
             let mut client = MockClient::new();
             client.set_default("start_job", json!({"started": true}));
             client.push_error("start_job", gmind_client::GameError::new(-32000, "game_error", refusal));
-            let done = start_job(&mut client, &json!(7), 18, Some(req), &[]).await;
+            let done = start_job(&mut client, &json!(7), 18, Some(req), &[], &RunOptions::default()).await;
             let sent: Vec<_> = client.history().iter().map(|call| call.arguments["runs"].as_u64().unwrap()).collect();
             assert_eq!((sent, done.is_ok()), (expected_runs, expected_clipped.is_some()), "{refusal}");
             if let Some(want_clip) = expected_clipped {
@@ -659,5 +1142,197 @@ pub(crate) mod tests {
             .arguments["destination_id"]
             .as_u64();
         assert_eq!(final_dest, Some(401), "container_id 0 must never be selected");
+    }
+
+    fn nest_recipe_json(c_salt_stacks: Value) -> Value {
+        json!({
+            "recipe_id": 319,
+            "name": "Nest",
+            "inputs_per_run": [
+                {
+                    "index": 0,
+                    "name": "Any item carrying: Structural Metal Density",
+                    "per_run": 19_713.0,
+                    "per_run_m3": 2.5,
+                    "stacks": [
+                        {"item_id": 1001, "type_name": "Nickel-iron", "quantity": 50_000.0},
+                        {"item_id": 1002, "type_name": "Platinoids", "quantity": 80_000.0},
+                    ]
+                },
+                {
+                    "index": 1,
+                    "name": "Any item carrying: Glass Formation, Mineral Density",
+                    "per_run": 3_188.0,
+                    "per_run_m3": 1.2,
+                    "stacks": [{"item_id": 2001, "type_name": "Feldspar", "quantity": 40_000.0}]
+                },
+                {
+                    "index": 2,
+                    "name": "Any item carrying: Melt Cooling, Light Material Density",
+                    "per_run": 1_996.0,
+                    "per_run_m3": 2.0,
+                    "stacks": [{"item_id": 3001, "type_name": "Water", "quantity": 8_000.0}]
+                },
+                {
+                    "index": 3,
+                    "name": "Any item carrying: Entanglement, Quick Signal, Light Material Density",
+                    "per_run": 100.0,
+                    "per_run_m3": 0.05,
+                    "stacks": c_salt_stacks
+                },
+                {
+                    "index": 4,
+                    "name": "Any item carrying: Quick Signal, Light Material Density",
+                    "per_run": 200.0,
+                    "per_run_m3": 0.1,
+                    "stacks": c_salt_stacks
+                }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn start_job_partitions_shared_material_inputs_and_splits_single_stack_for_nest() {
+        let opts = RunOptions::default();
+
+        // 1. Multiple C-Salt stacks (like live Nest r319) with keep=[]: initial start_job without
+        //    item_ids fails with "Nothing in reach fits"; retry picks one C-Salt stack for input 3
+        //    and leaves the remaining C-Salt stacks out of item_ids for input 4, without splitting.
+        let mut multi = MockClient::new();
+        let c_salts = json!([
+            {"item_id": 4001, "type_name": "C-Salt", "quantity": 786.0},
+            {"item_id": 4002, "type_name": "C-Salt", "quantity": 180.0},
+            {"item_id": 4003, "type_name": "C-Salt", "quantity": 55.0},
+        ]);
+        multi.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "Nothing in reach fits Any item carrying: Quick Signal, Light Material Density (0.1 m3 per run)",
+            ),
+        );
+        multi.set_default("start_job", json!({"started": true}));
+        multi.set_default("list_recipes", json!({"recipes": [nest_recipe_json(c_salts)]}));
+        multi.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "free": 100.0, "dedicated": false}],
+                "items": [
+                    {"item_id": 4001, "container_id": 1, "type_name": "C-Salt", "quantity": 786.0, "volume": 0.393},
+                    {"item_id": 4002, "container_id": 1, "type_name": "C-Salt", "quantity": 180.0, "volume": 0.09},
+                    {"item_id": 4003, "container_id": 1, "type_name": "C-Salt", "quantity": 55.0, "volume": 0.0275},
+                ]
+            }),
+        );
+        start_job(&mut multi, &json!(99), 319, Some(1), &[], &opts).await.unwrap();
+        let start_calls: Vec<_> = multi
+            .history()
+            .iter()
+            .filter(|c| c.command == "start_job")
+            .collect();
+        assert_eq!(start_calls.len(), 2);
+        assert!(start_calls[0].arguments.get("item_ids").is_none());
+        let retry_ids = start_calls[1].arguments["item_ids"].as_array().unwrap();
+        assert!(retry_ids.contains(&json!(4002)), "smallest C-Salt stack >= 100 kg must go to input 3: {retry_ids:?}");
+        assert!(!retry_ids.contains(&json!(4001)), "remaining C-Salt must stay out of item_ids for input 4: {retry_ids:?}");
+        assert!(
+            multi.history().iter().all(|c| c.command != "split_stack"),
+            "multiple C-Salt stacks need no split_stack"
+        );
+
+        // 2. Single merged 500 kg C-Salt stack in an over-capacity hold -> moves to roomy hold,
+        //    splits ~101 kg off into new stack 4999, passes 4999 in item_ids, leaves ~399 kg in cargo.
+        let mut single = MockClient::new();
+        let merged = json!([{"item_id": 4100, "type_name": "C-Salt", "quantity": 500.0}]);
+        single.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "Nothing in reach fits Any item carrying: Quick Signal, Light Material Density",
+            ),
+        );
+        single.set_default("start_job", json!({"started": true}));
+        single.set_default("list_recipes", json!({"recipes": [nest_recipe_json(merged)]}));
+        single.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "free": -0.5, "dedicated": false},
+                    {"container_id": 2, "free": 50.0, "dedicated": false},
+                ],
+                "items": [
+                    {"item_id": 4100, "container_id": 1, "type_name": "C-Salt", "quantity": 500.0, "volume": 0.25},
+                ]
+            }),
+        );
+        single.push_error(
+            "split_stack",
+            gmind_client::GameError::new(-32000, "game_error", "NotEnoughCargoSpace available -0.5"),
+        );
+        single.set_default("move_to_container", json!({"ok": true}));
+        single.set_default("split_stack", json!({"new_item_id": 4999}));
+        start_job(&mut single, &json!(99), 319, Some(1), &[], &opts).await.unwrap();
+        assert!(
+            single
+                .history()
+                .iter()
+                .any(|c| c.command == "move_to_container" && c.arguments == json!({"item_id": 4100, "container_id": 2}))
+        );
+        let split_call = single.history().iter().rfind(|c| c.command == "split_stack").unwrap();
+        let split_qty = split_call.arguments["quantity"].as_f64().unwrap();
+        assert!((100.0..=105.0).contains(&split_qty), "split_qty={split_qty}");
+        let last_start = single.history().iter().rfind(|c| c.command == "start_job").unwrap();
+        let ids = last_start.arguments["item_ids"].as_array().unwrap();
+        assert!(ids.contains(&json!(4999)) && !ids.contains(&json!(4100)), "{ids:?}");
+
+        // 3. With keep=["Platinoids"]: Nest skips Platinoids (picks Nickel-iron), partitions C-Salt
+        //    cleanly (since Platinoids does not fit input 4), and starts on the first start_job call.
+        let mut with_keep = MockClient::new();
+        let c_salts2 = json!([
+            {"item_id": 4201, "type_name": "C-Salt", "quantity": 400.0},
+            {"item_id": 4202, "type_name": "C-Salt", "quantity": 150.0},
+        ]);
+        with_keep.set_default("list_recipes", json!({"recipes": [nest_recipe_json(c_salts2)]}));
+        with_keep.set_default(
+            "list_cargo",
+            json!({
+                "items": [
+                    {"item_id": 4201, "type_name": "C-Salt", "quantity": 400.0, "volume": 0.2},
+                    {"item_id": 4202, "type_name": "C-Salt", "quantity": 150.0, "volume": 0.075},
+                ]
+            }),
+        );
+        with_keep.set_default("start_job", json!({"started": true}));
+        start_job(&mut with_keep, &json!(99), 319, Some(1), &["Platinoids".into()], &opts)
+            .await
+            .unwrap();
+        let call = with_keep.history().iter().rfind(|c| c.command == "start_job").unwrap();
+        let ids = call.arguments["item_ids"].as_array().unwrap();
+        assert_eq!(ids, &[json!(1001), json!(2001), json!(3001), json!(4202)]);
+
+        // 4. Genuine shortage (only 150 kg C-Salt total < 100 + 200 kg): no split_stack, original error returned.
+        let mut short = MockClient::new();
+        let short_salt = json!([{"item_id": 4301, "type_name": "C-Salt", "quantity": 150.0}]);
+        short.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "Nothing in reach fits Any item carrying: Quick Signal, Light Material Density",
+            ),
+        );
+        short.set_default("list_recipes", json!({"recipes": [nest_recipe_json(short_salt)]}));
+        short.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 4301, "type_name": "C-Salt", "quantity": 150.0, "volume": 0.075}]}),
+        );
+        let err = start_job(&mut short, &json!(99), 319, Some(1), &[], &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Nothing in reach fits"), "{err}");
+        assert!(short.history().iter().all(|c| c.command != "split_stack"));
     }
 }
