@@ -494,8 +494,15 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "fit": fit,
             })
         }
-        Step::FinishOrders { among_players } => {
-            json!({"action": "finish_orders", "among_players": among_players})
+        Step::FinishOrders {
+            among_players,
+            jettison_uncollectable,
+        } => {
+            json!({
+                "action": "finish_orders",
+                "among_players": among_players,
+                "jettison_uncollectable": jettison_uncollectable,
+            })
         }
         Step::StaticCast { target } => {
             let resolved = resolve_target(client, target).await?;

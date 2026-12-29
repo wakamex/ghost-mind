@@ -547,7 +547,7 @@ impl Execution {
             GoalKind::WaitUntil { duration_ms, until_ms } => {
                 ("wait", None, json!({"duration_ms":duration_ms,"until_ms":until_ms}))
             }
-            GoalKind::FinishOrders => ("finish_orders", None, json!({"all_machines_idle":true})),
+            GoalKind::FinishOrders { .. } => ("finish_orders", None, json!({"all_machines_idle":true})),
             GoalKind::CraftOrder { machine_key, recipe_id, target_batches, .. } => (
                 "craft",
                 world.find_printer(machine_key).map(|p| p.resource()),
@@ -718,7 +718,7 @@ impl Operations {
         let Some(step) = goal.steps().get(end) else { return };
         if world.ship_is_busy
             && matches!(told, GoalTick::Blocked(_))
-            && !matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders)
+            && !matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. })
         {
             e.hold(
                 Wait::SchedulerDelay,
@@ -749,7 +749,7 @@ impl Operations {
                 GoalKind::RechargeCap { target_mj, .. } => {
                     e.hold(Wait::Cooldown, Hold::Waiting, json!({"capacitor_mj_at_least":target_mj}))
                 }
-                GoalKind::FinishOrders | GoalKind::CraftOrder { .. } => {
+                GoalKind::FinishOrders { .. } | GoalKind::CraftOrder { .. } => {
                     e.hold(Wait::ProductionCompletion, Hold::Waiting, json!({"until":"job_ready"}))
                 }
                 _ => e.hold(Wait::Unknown, Hold::Blocked, json!({})),

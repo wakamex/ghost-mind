@@ -45,6 +45,242 @@ fn is_jump_out_of_range_error(msg: &str) -> bool {
         || lower.contains("out of range")
 }
 
+fn is_cargo_overloaded_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("shipcargooverloaded") || lower.contains("cargo overloaded")
+}
+
+/// Moves whole or split stacks out of any overloaded cargo container (`free < 0`, e.g. an Ore Hold
+/// at 353.0 / 352.9 m3 that blocks stargate jumps with `ShipCargoOverloaded2`) into other
+/// accepting containers with free room. Returns the number of `move_to_container` transfers made.
+pub(crate) async fn rebalance_overloaded_holds(
+    client: &mut impl GhostClient,
+    options: &RunOptions,
+) -> Result<usize> {
+    const MAX_REBALANCE_MOVES: usize = 12;
+    let Ok(cargo) = client.call("list_cargo", json!({})).await else {
+        return Ok(0);
+    };
+    let Some(raw_containers) = cargo["containers"].as_array() else {
+        return Ok(0);
+    };
+    let Some(raw_items) = cargo["items"].as_array() else {
+        return Ok(0);
+    };
+
+    struct Hold {
+        id: u64,
+        free: f64,
+        raw: Value,
+    }
+    let mut holds: Vec<Hold> = raw_containers
+        .iter()
+        .filter_map(|c| {
+            let id = c["container_id"]
+                .as_u64()
+                .or_else(|| c["container_id"].as_str()?.parse().ok())
+                .filter(|&id| id != 0)?;
+            let free = c["free"].as_f64().filter(|f| f.is_finite())?;
+            Some(Hold {
+                id,
+                free,
+                raw: c.clone(),
+            })
+        })
+        .collect();
+
+    if !holds.iter().any(|h| h.free < -1e-4) {
+        return Ok(0);
+    }
+
+    struct Stack {
+        id: u64,
+        container_id: u64,
+        type_name: String,
+        qty: f64,
+        vol: f64,
+    }
+    let mut stacks: Vec<Stack> = raw_items
+        .iter()
+        .filter_map(|it| {
+            let id = it["item_id"]
+                .as_u64()
+                .or_else(|| it["item_id"].as_str()?.parse().ok())?;
+            let container_id = it["container_id"]
+                .as_u64()
+                .or_else(|| it["container_id"].as_str()?.parse().ok())?;
+            let type_name = it["type_name"].as_str()?.to_owned();
+            let qty = it["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)?;
+            let vol = it["volume"]
+                .as_f64()
+                .or_else(|| it["volume_m3"].as_f64())
+                .filter(|v| v.is_finite() && *v > 1e-6)?;
+            Some(Stack {
+                id,
+                container_id,
+                type_name,
+                qty,
+                vol,
+            })
+        })
+        .collect();
+
+    let mut moves = 0usize;
+    let mut any_pending = false;
+    let mut cleared_ids: Vec<u64> = Vec::new();
+    let overloaded_indices: Vec<usize> = holds
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.free < -1e-4)
+        .map(|(i, _)| i)
+        .collect();
+
+    for src_idx in overloaded_indices {
+        let src_id = holds[src_idx].id;
+        while holds[src_idx].free < -1e-4 && moves < MAX_REBALANCE_MOVES {
+            let need = (-holds[src_idx].free) + 1e-3;
+            // 1. Prefer the smallest whole stack >= need that fits in an accepting destination.
+            let mut whole_choice: Option<(usize, usize)> = None;
+            let mut whole_score: Option<(bool, f64)> = None;
+            for (si, st) in stacks.iter().enumerate() {
+                if st.container_id != src_id {
+                    continue;
+                }
+                let covers = st.vol + 1e-6 >= need;
+                for (di, dest) in holds.iter().enumerate() {
+                    if di == src_idx
+                        || dest.free < st.vol - 1e-6
+                        || !crate::exec::can::container_accepts_item(&dest.raw, &st.type_name)
+                    {
+                        continue;
+                    }
+                    let score = (covers, if covers { st.vol } else { -st.vol });
+                    if whole_score.is_none_or(|best| {
+                        (score.0 && !best.0) || (score.0 == best.0 && score.1 < best.1)
+                    }) {
+                        whole_score = Some(score);
+                        whole_choice = Some((si, di));
+                    }
+                }
+            }
+            if let Some((si, di)) = whole_choice {
+                let item_id = stacks[si].id;
+                let vol = stacks[si].vol;
+                let dest_id = holds[di].id;
+                match client
+                    .call(
+                        "move_to_container",
+                        json!({"item_id": item_id, "container_id": dest_id}),
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        any_pending |= reply["pending"] == true;
+                        holds[src_idx].free += vol;
+                        holds[di].free -= vol;
+                        stacks[si].container_id = dest_id;
+                        moves += 1;
+                    }
+                    Err(_) => {
+                        stacks.remove(si);
+                    }
+                }
+                continue;
+            }
+
+            // 2. Otherwise split a divisible stack (quantity > 1) to move just enough excess out.
+            let mut split_choice: Option<(usize, usize, f64, f64)> = None;
+            for (si, st) in stacks.iter().enumerate() {
+                if st.container_id != src_id || st.qty <= 1.0 {
+                    continue;
+                }
+                let unit_vol = st.vol / st.qty;
+                if unit_vol <= 0.0 {
+                    continue;
+                }
+                for (di, dest) in holds.iter().enumerate() {
+                    if di == src_idx
+                        || dest.free < unit_vol
+                        || !crate::exec::can::container_accepts_item(&dest.raw, &st.type_name)
+                    {
+                        continue;
+                    }
+                    let want_m3 = need.min(dest.free);
+                    let move_qty = if st.qty.fract().abs() < 1e-6 {
+                        let fit_units = (dest.free / unit_vol).floor();
+                        let need_units = (want_m3 / unit_vol).ceil();
+                        need_units.min(fit_units)
+                    } else {
+                        (want_m3 / unit_vol).min((dest.free / unit_vol) * 0.995)
+                    };
+                    if move_qty > 0.0 && move_qty < st.qty {
+                        split_choice = Some((si, di, move_qty, move_qty * unit_vol));
+                        break;
+                    }
+                }
+                if split_choice.is_some() {
+                    break;
+                }
+            }
+            let Some((si, di, move_qty, moved_vol)) = split_choice else {
+                break;
+            };
+            let item_id = stacks[si].id;
+            let dest_id = holds[di].id;
+            match client
+                .call(
+                    "move_to_container",
+                    json!({"item_id": item_id, "container_id": dest_id, "quantity": move_qty}),
+                )
+                .await
+            {
+                Ok(reply) => {
+                    any_pending |= reply["pending"] == true;
+                    holds[src_idx].free += moved_vol;
+                    holds[di].free -= moved_vol;
+                    stacks[si].qty -= move_qty;
+                    stacks[si].vol = (stacks[si].vol - moved_vol).max(0.0);
+                    moves += 1;
+                }
+                Err(_) => {
+                    stacks.remove(si);
+                }
+            }
+        }
+        if holds[src_idx].free >= -1e-4 {
+            cleared_ids.push(src_id);
+        }
+    }
+
+    if moves > 0 {
+        if any_pending {
+            let step = options.poll_interval.min(Duration::from_millis(250));
+            for _ in 0..6 {
+                let _ = client.wait_event(&[], step).await;
+                let Ok(fresh) = client.call("list_cargo", json!({})).await else {
+                    break;
+                };
+                let still_overloaded = fresh["containers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["free"].as_f64().is_some_and(|f| f < -1e-4));
+                if !still_overloaded {
+                    break;
+                }
+            }
+        }
+        options.log_decision(
+            "jump_cargo_rebalanced",
+            json!({
+                "moves": moves,
+                "containers_cleared": cleared_ids,
+            }),
+        );
+    }
+    Ok(moves)
+}
+
 /// A gate, as the game tells of it from where the ship is.
 pub(crate) struct Gate {
     pub(crate) label: String,
@@ -143,9 +379,19 @@ async fn order_jump(client: &mut impl GhostClient, ball_id: &str, ctx: &mut Exec
     const DOING: &str = "waiting for the system behind the gate to load";
     let gives_up = Instant::now() + SYSTEM_LOADS;
     let mut broke_cloak = false;
+    let mut rebalanced = false;
     loop {
         let ordered = Instant::now();
         let reply = client.call("jump", json!({"ball_id": ball_id})).await;
+        if let Err(ref err) = reply
+            && !rebalanced
+            && is_cargo_overloaded_error(&format!("{err:#}"))
+        {
+            rebalanced = true;
+            if rebalance_overloaded_holds(client, ctx.options).await.unwrap_or(0) > 0 {
+                continue;
+            }
+        }
         if let Err(ref err) = reply
             && !broke_cloak
             && is_cloak_refusal(
@@ -266,6 +512,7 @@ pub(crate) async fn execute_jump(
         certify_jump_live(client, &pre, &options.overlay.avoid_zones).await,
     )?;
     let mut ctx = ExecContext::new(baseline_hull_damage, options);
+    let _ = rebalance_overloaded_holds(client, options).await;
     let jump_reply = match Box::pin(order_jump(client, &ball_id, &mut ctx)).await {
         Ok(rep) => rep,
         Err(err) if is_jump_out_of_range_error(&err.to_string()) => {
@@ -679,5 +926,38 @@ mod tests {
             client.history().iter().filter(|c| c.command == "jump").count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn rebalance_overloaded_holds_moves_excess_out_of_overloaded_ore_hold_before_jump() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 10, "name": "Ore Hold", "capacity": 352.9, "free": -0.1, "dedicated": true},
+                    {"container_id": 11, "name": "Cargo Hold", "capacity": 200.0, "free": 50.0, "dedicated": false}
+                ],
+                "items": [
+                    {"item_id": 1001, "container_id": 10, "type_name": "Pyroxenite", "quantity": 353.0, "volume": 353.0}
+                ]
+            }),
+        );
+        client.set_default("move_to_container", json!({"pending": false}));
+
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let moves = rebalance_overloaded_holds(&mut client, &opts).await.unwrap();
+        assert_eq!(moves, 1);
+        let mv = client
+            .history()
+            .iter()
+            .find(|c| c.command == "move_to_container")
+            .unwrap();
+        assert_eq!(mv.arguments["item_id"], json!(1001));
+        assert_eq!(mv.arguments["container_id"], json!(11));
+        assert_eq!(mv.arguments["quantity"], json!(1.0));
     }
 }

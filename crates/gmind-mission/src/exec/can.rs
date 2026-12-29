@@ -268,6 +268,58 @@ async fn move_stack_to_roomy_hold(
     Ok(false)
 }
 
+/// Whether `container` from `list_cargo["containers"]` can hold `item_name`.
+/// Non-dedicated (general) cargo containers accept all items; dedicated Fuel Bays accept cargo
+/// fuel only; dedicated Ore Holds accept known raw regolith ores only.
+pub(crate) fn container_accepts_item(container: &Value, item_name: &str) -> bool {
+    if container["dedicated"] != true {
+        return true;
+    }
+    let name = container["name"]
+        .as_str()
+        .or_else(|| container["type_name"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.contains("fuel") {
+        crate::safety::StaggeredPollCache::is_cargo_fuel_item(&json!({"type_name": item_name}))
+    } else if name.contains("ore") || name.contains("mining") || name.contains("mineral") {
+        ghost_world::chemistry::is_known_regolith(item_name)
+    } else {
+        false
+    }
+}
+
+/// Returns item names for which no container in `containers` can accept them.
+/// Returns empty when `containers` is empty so mocks that omit containers are not blocked.
+pub(crate) fn find_unaccepted_items<'a>(
+    containers: &[Value],
+    items: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    if containers.is_empty() {
+        return Vec::new();
+    }
+    items
+        .into_iter()
+        .filter(|item| !containers.iter().any(|c| container_accepts_item(c, item)))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn format_container_summary(containers: &[Value]) -> String {
+    containers
+        .iter()
+        .map(|c| {
+            let name = c["name"]
+                .as_str()
+                .or_else(|| c["type_name"].as_str())
+                .unwrap_or("Container");
+            let kind = if c["dedicated"] == true { "dedicated" } else { "general" };
+            format!("{name} ({kind})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_goods(goods: &BTreeMap<String, f64>) -> String {
     goods
         .iter()
@@ -311,6 +363,7 @@ pub(crate) async fn execute_can_put(
     let friends = Friends::of(client, &ctx.limits);
     let mut strangers: Vec<String> = Vec::new();
     let mut has_taker = false;
+    let mut nearby_friends: Vec<String> = Vec::new();
     for entry in ships["ships"].as_array().into_iter().flatten() {
         if entry["npc"] == true || is_empty_hull(entry) {
             continue;
@@ -330,6 +383,14 @@ pub(crate) async fn execute_can_put(
         if friends.is_friend(&summary) {
             if summary.distance_m <= CAN_REACH_M {
                 has_taker = true;
+                let peer_label = entry["pilot_name"]
+                    .as_str()
+                    .or_else(|| entry["name"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| summary.label().to_owned());
+                nearby_friends.push(peer_label);
             }
         } else if within_can_threat_range(summary.distance_m) {
             let label = if !summary.name.is_empty() {
@@ -358,6 +419,42 @@ pub(crate) async fn execute_can_put(
         !require_friend || has_taker,
         "nothing jettisoned: no friendly ship within {CAN_REACH_M:.0} m to take the can"
     );
+    if !nearby_friends.is_empty()
+        && let Some(messenger) = &ctx.options.messenger
+    {
+        let mut all_known = true;
+        let mut any_accepts = false;
+        let mut refused_details: Vec<String> = Vec::new();
+        for peer in &nearby_friends {
+            match messenger.peer_state(peer).await {
+                Ok(Some(ps)) if !ps.cargo_containers.is_empty() => {
+                    let missing = find_unaccepted_items(
+                        &ps.cargo_containers,
+                        items.keys().map(String::as_str),
+                    );
+                    if missing.is_empty() {
+                        any_accepts = true;
+                        break;
+                    }
+                    refused_details.push(format!(
+                        "{peer} cannot take {} (containers: {})",
+                        missing.join(", "),
+                        format_container_summary(&ps.cargo_containers)
+                    ));
+                }
+                _ => {
+                    all_known = false;
+                    break;
+                }
+            }
+        }
+        if all_known && !any_accepts && !refused_details.is_empty() {
+            bail!(
+                "nothing jettisoned: nearby receiver has no cargo container that accepts requested item(s): {}",
+                refused_details.join("; ")
+            );
+        }
+    }
 
     let mut cargo_reply = client.call("list_cargo", json!({})).await?;
     let mut hold = parse_stacks(&cargo_reply)?;
@@ -544,6 +641,18 @@ pub(crate) async fn execute_can_take(
     let total_in_can = remaining.clone();
 
     let before_cargo = client.call("list_cargo", json!({})).await?;
+    if let Some(containers) = before_cargo["containers"].as_array()
+        && !containers.is_empty()
+    {
+        let rejected = find_unaccepted_items(containers, total_in_can.keys().map(String::as_str));
+        if !rejected.is_empty() {
+            bail!(
+                "no cargo container aboard accepts {} (containers: {})",
+                rejected.join(", "),
+                format_container_summary(containers)
+            );
+        }
+    }
     let before = totals(&before_cargo)?;
     let mut partial_taken = false;
     let mut partial_free_m3: Option<Value> = None;
@@ -1376,5 +1485,86 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err3.contains("not aboard after"), "{err3}");
+    }
+
+    #[tokio::test]
+    async fn can_take_and_can_put_refuse_when_only_dedicated_containers_reject_item() {
+        // 1. can_take refuses before calling loot when aboard a hull with only a Fuel Bay and can holds a Crown.
+        let mut take_client = gmind_client::MockClient::new();
+        take_client.set_default("list_abilities", json!({"modules": []}));
+        take_client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        take_client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        take_client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        take_client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        take_client.set_default("list_ships", json!({"ships": []}));
+        take_client.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 901, "type_name": "Crown", "quantity": 1.0, "volume": 1.0}]}),
+        );
+        take_client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Fuel Bay", "capacity": 200.0, "free": 180.0, "dedicated": true}],
+                "items": []
+            }),
+        );
+        let opts = crate::runner::RunOptions {
+            poll_interval: Duration::ZERO,
+            ..crate::runner::RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_take(&mut take_client, Some("777020"), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no cargo container aboard accepts Crown"), "{err}");
+        assert!(take_client.history().iter().all(|c| c.command != "loot"));
+
+        // 2. can_put refuses BEFORE jettisoning when the sole nearby friendly peer only has a Fuel Bay in comms telemetry.
+        struct PeerFuelBayOnly;
+        impl crate::spar::Messenger for PeerFuelBayOnly {
+            fn send<'a>(&'a self, _: &'a str, _: &'a str) -> crate::spar::Answer<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn received<'a>(&'a self, _: &'a str, _: u64) -> crate::spar::Answer<'a, Vec<crate::spar::Received>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn now_s(&self) -> f64 { 1_000.0 }
+            fn peer_state<'a>(&'a self, peer: &'a str) -> crate::spar::Answer<'a, Option<crate::spar::PeerState>> {
+                let matched = peer.eq_ignore_ascii_case("Wingmate");
+                Box::pin(async move {
+                    Ok(matched.then(|| crate::spar::PeerState {
+                        cargo_containers: vec![json!({"container_id": 2, "name": "Fuel Bay", "dedicated": true, "free": 100.0})],
+                        ..Default::default()
+                    }))
+                })
+            }
+        }
+        let mut put_client = CanGame {
+            hold: vec![(1, "Crown".into(), 1.0)],
+            ships: json!({"ships": [{
+                "ball_id": "wing-1",
+                "name": "Wingmate",
+                "pilot_name": "Wingmate",
+                "pilot_id": TRIBE_FRIEND,
+                "distance": 50.0,
+                "npc": false,
+                "iff": "tribe"
+            }]}),
+            ..CanGame::default()
+        };
+        let mut put_opts = test_options(None);
+        put_opts.poll_interval = Duration::ZERO;
+        put_opts.messenger = Some(std::sync::Arc::new(PeerFuelBayOnly));
+        let mut put_ctx = ExecContext::new(0.0, &put_opts);
+        let mut items = BTreeMap::new();
+        items.insert("Crown".to_owned(), CanAmount::Quantity(1.0));
+        let err_put = execute_can_put(&mut put_client, &items, true, &mut put_ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_put.contains("has no cargo container that accepts"), "{err_put}");
+        assert!(err_put.contains("Crown"), "{err_put}");
+        assert!(put_client.calls.iter().all(|(cmd, _)| cmd != "jettison"));
     }
 }

@@ -45,6 +45,29 @@ pub(crate) async fn collect_output(
         return Err(err);
     };
     let required_m3 = room_needed_m3(&reason);
+    let max_general_cap = cargo["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["dedicated"] != true)
+        .filter_map(|c| c["capacity"].as_f64().filter(|cap| cap.is_finite() && *cap > 0.0))
+        .fold(0.0f64, f64::max);
+    if let Some(req) = required_m3
+        && max_general_cap > 0.0
+        && req > max_general_cap + 1e-4
+    {
+        options.log_decision(
+            "craft_output_too_large",
+            json!({
+                "module_id": module_id,
+                "required_m3": (req * 100.0).round() / 100.0,
+                "largest_container_m3": (max_general_cap * 100.0).round() / 100.0,
+            }),
+        );
+        bail!(
+            "{CRAFT_OUTPUT_TOO_LARGE_PREFIX}: finished job on module {module_id} requires {req:.1} m3, larger than largest cargo container ({max_general_cap:.1} m3); install directly with from_module or clear the printer with finish_orders (jettison_uncollectable: true)"
+        );
+    }
     let mut containers: Vec<(u64, f64)> = cargo["containers"]
         .as_array()
         .into_iter()
@@ -859,6 +882,9 @@ pub(crate) fn is_deliver_only_error(err: &anyhow::Error) -> bool {
 
 /// Fatal error prefix returned when pre-mission cumulative craft-input verification finds shortages.
 pub(crate) const CRAFT_SHORTAGES_PREFIX: &str = "craft inputs short across mission";
+/// Fatal error prefix returned when a craft's output exceeds every cargo container's capacity.
+pub(crate) const CRAFT_OUTPUT_TOO_LARGE_PREFIX: &str =
+    "craft output too large for any cargo container";
 
 /// One upcoming craft step to check cumulatively against cargo before launching or starting crafts.
 #[derive(Debug, Clone)]
@@ -868,6 +894,9 @@ pub(crate) struct CraftCheckEntry {
     pub recipe_id: u64,
     pub runs: u64,
     pub keep: Vec<String>,
+    /// True when a following `install { from_module }`, `deliver_section`, or `jettison_section`
+    /// handles the finished output directly without collecting it into cargo.
+    pub leaves_in_machine: bool,
 }
 
 /// Whether a step can acquire new craft inputs into cargo or switch ships, ending the cumulative
@@ -891,12 +920,45 @@ pub(crate) fn step_acquires_cargo_for_craft(step: &Step) -> bool {
     )
 }
 
+fn step_leaves_craft_in_machine<'a>(
+    cur_key: &str,
+    later_steps: impl IntoIterator<Item = &'a Step>,
+) -> bool {
+    let matches_machine = |target: &crate::step::ModuleTarget| {
+        cur_key.is_empty() || cur_key == module_target_machine_key(target)
+    };
+    for later in later_steps {
+        match later {
+            Step::Craft { module, module_id, .. } => {
+                let k = match (module, module_id) {
+                    (Some(t), _) => module_target_machine_key(t),
+                    (None, Some(id)) => format!("id:{id}"),
+                    (None, None) => "type:printer".into(),
+                };
+                if k == cur_key {
+                    return false;
+                }
+            }
+            Step::Install { from_module: Some(from), .. } if matches_machine(from) => return true,
+            Step::DeliverSection { module, .. } if matches_machine(module) => return true,
+            Step::Call { command, .. }
+                if command == "jettison_section" || command == "jettison_industry_items" =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Collects all `Step::Craft` entries in `steps` before the first cargo-acquiring step.
 pub(crate) fn collect_craft_checks_from_steps<'a>(
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Vec<CraftCheckEntry> {
+    let all: Vec<&'a Step> = steps.into_iter().collect();
     let mut out = Vec::new();
-    for (idx, step) in steps.into_iter().enumerate() {
+    for (idx, step) in all.iter().enumerate() {
         if step_acquires_cargo_for_craft(step) {
             break;
         }
@@ -914,12 +976,15 @@ pub(crate) fn collect_craft_checks_from_steps<'a>(
                 (None, Some(id)) => format!("id:{id}"),
                 (None, None) => "type:printer".into(),
             };
+            let leaves_in_machine =
+                step_leaves_craft_in_machine(&machine_key, all[idx + 1..].iter().copied());
             out.push(CraftCheckEntry {
                 step_no: idx + 1,
                 machine_key,
                 recipe_id: *recipe_id,
                 runs: runs.unwrap_or(1).max(1),
                 keep: keep.clone(),
+                leaves_in_machine,
             });
         }
     }
@@ -954,11 +1019,13 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
                     recipe_id: *recipe_id,
                     runs: total_runs,
                     keep: keep.clone(),
+                    leaves_in_machine: false,
                 });
             }
         }
         GoalKind::Sequence { steps, cursor } => {
-            for (offset, sub) in steps.get(*cursor..).into_iter().flatten().enumerate() {
+            let tail = steps.get(*cursor..).unwrap_or(&[]);
+            for (offset, sub) in tail.iter().enumerate() {
                 match sub {
                     GoalKind::CraftOrder {
                         machine_key,
@@ -981,16 +1048,48 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
                                 u64::from(target_batches - completed_batches)
                                     * u64::from((*runs).max(1))
                             };
+                            let mut leaves_in_machine = false;
+                            for later in &tail[offset + 1..] {
+                                match later {
+                                    GoalKind::CraftOrder { machine_key: mk, .. } if mk == machine_key => {
+                                        break;
+                                    }
+                                    GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
+                                        Step::Install { from_module: Some(from), .. }
+                                            if module_target_machine_key(from) == *machine_key =>
+                                        {
+                                            leaves_in_machine = true;
+                                            break;
+                                        }
+                                        Step::DeliverSection { module, .. }
+                                            if module_target_machine_key(module) == *machine_key =>
+                                        {
+                                            leaves_in_machine = true;
+                                            break;
+                                        }
+                                        Step::Call { command, .. }
+                                            if command == "jettison_section"
+                                                || command == "jettison_industry_items" =>
+                                        {
+                                            leaves_in_machine = true;
+                                            break;
+                                        }
+                                        _ => {}
+                                    },
+                                    _ => {}
+                                }
+                            }
                             out.push(CraftCheckEntry {
                                 step_no: cursor + offset + 1,
                                 machine_key: machine_key.clone(),
                                 recipe_id: *recipe_id,
                                 runs: total_runs,
                                 keep: keep.clone(),
+                                leaves_in_machine,
                             });
                         }
                     }
-                    GoalKind::FinishOrders => break,
+                    GoalKind::FinishOrders { .. } => break,
                     GoalKind::DelegatedStep {
                         step,
                         completed: false,
@@ -1138,18 +1237,56 @@ fn input_per_run_for_material(input: &Value, cargo: &Value, material: &str) -> f
         .unwrap_or(0.0)
 }
 
-fn recipe_outputs(recipe: &Value) -> Vec<(String, f64)> {
+struct RecipeOutput {
+    name: String,
+    qty: f64,
+    type_id: Option<u64>,
+    volume_m3: Option<f64>,
+}
+
+fn recipe_outputs(recipe: &Value) -> Vec<RecipeOutput> {
     let mut out = Vec::new();
-    if let Some(arr) = recipe["outputs"].as_array() {
+    let parse_entry = |o: &Value| -> Option<RecipeOutput> {
+        let name = o["type_name"]
+            .as_str()
+            .or_else(|| o["name"].as_str())?
+            .trim();
+        if name.is_empty() {
+            return None;
+        }
+        let qty = o["per_run"]
+            .as_f64()
+            .or_else(|| o["quantity"].as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let type_id = o["type_id"]
+            .as_u64()
+            .or_else(|| o["type_id"].as_str().and_then(|s| s.parse().ok()));
+        let volume_m3 = o["volume"]
+            .as_f64()
+            .or_else(|| o["unit_volume"].as_f64())
+            .or_else(|| o["per_run_m3"].as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        Some(RecipeOutput {
+            name: name.to_owned(),
+            qty,
+            type_id,
+            volume_m3,
+        })
+    };
+    if let Some(arr) = recipe["outputs_per_run"].as_array() {
         for o in arr {
-            if let Some(tn) = o["type_name"].as_str().or_else(|| o["name"].as_str()) {
-                let qty = o["quantity"]
-                    .as_f64()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(1.0);
-                if !tn.trim().is_empty() {
-                    out.push((tn.trim().to_owned(), qty));
-                }
+            if let Some(parsed) = parse_entry(o) {
+                out.push(parsed);
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(arr) = recipe["outputs"].as_array()
+    {
+        for o in arr {
+            if let Some(parsed) = parse_entry(o) {
+                out.push(parsed);
             }
         }
     }
@@ -1167,7 +1304,19 @@ fn recipe_outputs(recipe: &Value) -> Vec<(String, f64)> {
                 .or_else(|| recipe["output"]["quantity"].as_f64())
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(1.0);
-            out.push((name.to_owned(), qty));
+            let type_id = recipe["output_type_id"]
+                .as_u64()
+                .or_else(|| recipe["output"]["type_id"].as_u64());
+            let volume_m3 = recipe["output_volume"]
+                .as_f64()
+                .or_else(|| recipe["output"]["volume"].as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            out.push(RecipeOutput {
+                name: name.to_owned(),
+                qty,
+                type_id,
+                volume_m3,
+            });
         }
     }
     out
@@ -1262,6 +1411,87 @@ pub(crate) async fn check_mission_craft_inputs(
     }
     if resolved_steps.is_empty() {
         return Ok(());
+    }
+
+    // Refuse before starting any job whose collected output is larger than the ship's largest
+    // general cargo container capacity (e.g. a 384 m3 Cargo Hold on a ship whose largest container
+    // is 349.8 m3) unless a following `install { from_module }` / section delivery handles it.
+    let max_general_cap = cargo["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["dedicated"] != true)
+        .filter_map(|c| c["capacity"].as_f64().filter(|cap| cap.is_finite() && *cap > 0.0))
+        .fold(0.0f64, f64::max);
+    if max_general_cap > 0.0 {
+        let mut type_info_cache: HashMap<u64, Option<(f64, bool)>> = HashMap::new();
+        for (entry, recipe) in &resolved_steps {
+            if entry.leaves_in_machine {
+                continue;
+            }
+            let recipe_name = recipe["name"]
+                .as_str()
+                .or_else(|| recipe["output_name"].as_str())
+                .unwrap_or("recipe")
+                .trim();
+            for out in recipe_outputs(recipe) {
+                let mut is_section = out.name.to_ascii_lowercase().contains("section");
+                let mut unit_vol = out.volume_m3;
+                if unit_vol.is_none()
+                    && let Some(tid) = out.type_id
+                {
+                    let info = if let Some(cached) = type_info_cache.get(&tid) {
+                        *cached
+                    } else {
+                        let fetched = client
+                            .call("show_info", json!({"type_id": tid}))
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                let vol = v["volume"]
+                                    .as_f64()
+                                    .filter(|f| f.is_finite() && *f > 0.0)?;
+                                let grp = v["group_name"]
+                                    .as_str()
+                                    .or_else(|| v["category_name"].as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                Some((vol, grp.contains("section")))
+                            });
+                        type_info_cache.insert(tid, fetched);
+                        fetched
+                    };
+                    if let Some((v, sec)) = info {
+                        unit_vol = Some(v);
+                        is_section |= sec;
+                    }
+                }
+                if !is_section
+                    && let Some(vol) = unit_vol
+                    && vol > max_general_cap + 1e-4
+                {
+                    if let Some(opts) = options {
+                        opts.log_decision(
+                            "craft_output_too_large",
+                            json!({
+                                "step": entry.step_no,
+                                "recipe_id": entry.recipe_id,
+                                "recipe_name": recipe_name,
+                                "output": out.name,
+                                "output_m3": (vol * 100.0).round() / 100.0,
+                                "largest_container_m3": (max_general_cap * 100.0).round() / 100.0,
+                            }),
+                        );
+                    }
+                    bail!(
+                        "{CRAFT_OUTPUT_TOO_LARGE_PREFIX}: step {} ({recipe_name} r{}) produces \"{}\" ({vol:.1} m3), larger than largest cargo container ({max_general_cap:.1} m3); follow craft with install using from_module or fit a larger Cargo Hold",
+                        entry.step_no,
+                        entry.recipe_id,
+                        out.name
+                    );
+                }
+            }
+        }
     }
 
     // Initialize virtual stock from ship cargo, then merge the max with any stacks reported by
@@ -1444,24 +1674,24 @@ pub(crate) async fn check_mission_craft_inputs(
         let (next_stock, step_shortages, achievable) = eval_runs(&stock, entry.runs);
         if step_shortages.is_empty() {
             stock = next_stock;
-            for (out_name, out_qty) in recipe_outputs(recipe) {
-                let key = out_name.to_ascii_lowercase();
-                let added = out_qty * entry.runs as f64;
+            for out in recipe_outputs(recipe) {
+                let key = out.name.to_ascii_lowercase();
+                let added = out.qty * entry.runs as f64;
                 stock
                     .entry(key)
                     .and_modify(|(_, q)| *q += added)
-                    .or_insert((out_name, added));
+                    .or_insert((out.name, added));
             }
         } else if entry.runs > 1 && achievable >= 1 && achievable < entry.runs {
             let (clipped_stock, _, _) = eval_runs(&stock, achievable);
             stock = clipped_stock;
-            for (out_name, out_qty) in recipe_outputs(recipe) {
-                let key = out_name.to_ascii_lowercase();
-                let added = out_qty * achievable as f64;
+            for out in recipe_outputs(recipe) {
+                let key = out.name.to_ascii_lowercase();
+                let added = out.qty * achievable as f64;
                 stock
                     .entry(key)
                     .and_modify(|(_, q)| *q += added)
-                    .or_insert((out_name, added));
+                    .or_insert((out.name, added));
             }
             clipped_shortages.extend(step_shortages);
         } else {
@@ -2147,5 +2377,89 @@ pub(crate) mod tests {
         )
         .await
         .expect("standalone runs > 1 batch with >= 1 achievable run must allow stock clipping");
+
+        // 5. Craft output larger than largest cargo container (e.g. 384 m3 Cargo Hold vs 349.8 m3 hold)
+        //    is refused before starting unless followed by install { from_module }.
+        let mut oversized = MockClient::new();
+        oversized.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 70, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+        );
+        oversized.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold", "capacity": 349.8, "free": 300.0, "dedicated": false}],
+                "items": [{"item_id": 1, "type_name": "Structural Plate", "quantity": 500.0, "volume": 50.0}]
+            }),
+        );
+        oversized.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 233,
+                "name": "Cargo Hold",
+                "outputs_per_run": [{"type_id": 99901, "type_name": "Cargo Hold", "per_run": 1.0}],
+                "inputs_per_run": [{"type_name": "Structural Plate", "per_run": 100.0}]
+            }]}),
+        );
+        oversized.set_default(
+            "show_info",
+            json!({"type_id": 99901, "name": "Cargo Hold", "group_name": "Cargo Hold", "volume": 384.0}),
+        );
+        let bare_hold = crate::parse_mission_str(
+            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 233, "runs": 1}]"#,
+        )
+        .unwrap();
+        let err_big = check_mission_craft_inputs(
+            &mut oversized,
+            &collect_craft_checks_from_steps(bare_hold.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_big.starts_with(CRAFT_OUTPUT_TOO_LARGE_PREFIX), "{err_big}");
+        assert!(err_big.contains("384.0 m3") && err_big.contains("349.8 m3"), "{err_big}");
+
+        // Followed by install { from_module } -> allowed!
+        let direct_hold = crate::parse_mission_str(
+            r#"[
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 233, "runs": 1},
+                {"do": "install", "from_module": "Emergency Printer"}
+            ]"#,
+        )
+        .unwrap();
+        check_mission_craft_inputs(
+            &mut oversized,
+            &collect_craft_checks_from_steps(direct_hold.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .expect("craft followed by install from_module must be allowed even when > container capacity");
+
+        // collect_output hitting DestinationFull with required > largest container capacity gives clear error.
+        let mut stuck_collect = MockClient::new();
+        stuck_collect.push_error(
+            "collect_output",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "DigitalChemistryJobError_DestinationFull: free 123.375, required 384",
+            ),
+        );
+        stuck_collect.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold", "capacity": 349.8, "free": 123.375, "dedicated": false}],
+                "items": []
+            }),
+        );
+        let err_col = collect_output(&mut stuck_collect, &json!(70), &RunOptions::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_col.starts_with(CRAFT_OUTPUT_TOO_LARGE_PREFIX), "{err_col}");
+        assert!(err_col.contains("jettison_uncollectable"), "{err_col}");
     }
 }

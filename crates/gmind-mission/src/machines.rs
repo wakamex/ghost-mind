@@ -300,7 +300,7 @@ impl MachineWork<'_> {
 
 /// Whether a goal is at a step that takes nothing but a machine.
 pub(crate) fn needs_only_a_machine(goal: &ActiveGoal) -> bool {
-    matches!(current_step(&goal.goal), Some(GoalKind::CraftOrder { .. } | GoalKind::FinishOrders))
+    matches!(current_step(&goal.goal), Some(GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. }))
 }
 
 /// Looks at the machines, into the hold if asked to, and at the ship, because the step may have brought it near others,

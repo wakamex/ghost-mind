@@ -1246,7 +1246,7 @@ fn upcoming_unprepared_harvest_kind<'a>(goals: &'a [ActiveGoal], goal_id: &str) 
                     return None;
                 }
             }
-            GoalKind::CraftOrder { .. } | GoalKind::FinishOrders => return None,
+            GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. } => return None,
             _ => {}
         }
     }
@@ -5700,6 +5700,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "create_crown refused:",
                 "crown_shell refused:",
                 crate::exec::craft::CRAFT_SHORTAGES_PREFIX,
+                crate::exec::craft::CRAFT_OUTPUT_TOO_LARGE_PREFIX,
+                "CreationCargoNoContainer",
+                "no cargo container aboard accepts",
+                "has no cargo container that accepts",
                 "changed ship",
                 "no assembly ",
                 "no ship_item_id ",

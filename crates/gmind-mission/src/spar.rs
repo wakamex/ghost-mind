@@ -27,6 +27,8 @@ pub struct PeerState {
     pub speed_mps: Option<f64>,
     /// Peer's ship name, if reported.
     pub ship_name: Option<String>,
+    /// Peer's cargo containers from the newest `list_cargo` report, if shared.
+    pub cargo_containers: Vec<serde_json::Value>,
     /// Recent terminal mission outcomes `(ts_ms, goal_id, completed, error)`.
     pub outcomes: Vec<(u64, String, bool, Option<String>)>,
 }
@@ -36,6 +38,7 @@ pub struct PeerState {
 pub fn parse_peer_state_records(records: &str) -> PeerState {
     let mut state = PeerState::default();
     let mut state_ts = 0u64;
+    let mut cargo_ts = 0u64;
     for line in records.lines() {
         let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -68,6 +71,14 @@ pub fn parse_peer_state_records(records: &str) -> PeerState {
                     {
                         state.ship_name = Some(sn.trim().to_owned());
                     }
+                }
+            }
+            "list_cargo" => {
+                if ts_ms >= cargo_ts
+                    && let Some(containers) = rec["result"]["containers"].as_array()
+                {
+                    cargo_ts = ts_ms;
+                    state.cargo_containers = containers.clone();
                 }
             }
             "mission_done" | "goal_failed" => {

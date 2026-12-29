@@ -131,6 +131,10 @@ pub enum CollectMode {
     /// Followed by `install { from_module }` targeting the same machine: skip `collect_output`
     /// completely so direct installation runs from the builder without requiring cargo room.
     LeaveInMachine,
+    /// `finish_orders { jettison_uncollectable: true }`: normal collect (with section auto-deliver),
+    /// and if `collect_output` fails because the output exceeds every cargo container's capacity,
+    /// call `jettison_industry_items` to unblock the printer.
+    JettisonUncollectable,
 }
 
 /// Non-blocking single-tick command proposed by P0 safety or a prioritized goal.
@@ -471,7 +475,10 @@ pub enum GoalKind {
         fit: bool,
     },
     /// Level-triggered wait/collect until all fitted onboard printers are idle.
-    FinishOrders,
+    FinishOrders {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        jettison_uncollectable: bool,
+    },
     /// Everything that takes the ship, which `runner::execute_step` sees through.
     DelegatedStep {
         step: Box<Step>,
@@ -503,7 +510,7 @@ impl GoalKind {
                 *batch_started = false;
                 *rest = 0;
             }
-            GoalKind::FinishOrders => {}
+            GoalKind::FinishOrders { .. } => {}
             GoalKind::DelegatedStep { completed, progress, .. } => {
                 *completed = false;
                 *progress = Value::Null;
@@ -633,7 +640,7 @@ impl ActiveGoal {
     /// Whether it has more to do than to work the machines, or has to do that where the ship is. Until then no mission
     /// after it may take the ship elsewhere.
     pub(crate) fn needs_ship(&self) -> bool {
-        let is_for_machines = |step: &GoalKind| matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders);
+        let is_for_machines = |step: &GoalKind| matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. });
         let mut left = self.steps().iter().enumerate().skip(self.steps_done());
         !self.background && left.any(|(at, step)| !is_for_machines(step) || self.parked_ok.contains_key(&at))
     }
@@ -714,7 +721,7 @@ impl GoalKind {
             GoalKind::RechargeCap { .. } => "recharge",
             GoalKind::WaitUntil { .. } => "wait",
             GoalKind::CraftOrder { .. } => "craft",
-            GoalKind::FinishOrders => "finish_orders",
+            GoalKind::FinishOrders { .. } => "finish_orders",
             GoalKind::DelegatedStep { step, .. } => step.kind(),
             GoalKind::Sequence { .. } => "steps",
         }
@@ -764,7 +771,7 @@ impl Outcome {
 }
 
 fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &ArbiterWorld) -> GoalTick {
-    let needs_ship = !matches!(kind, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::Sequence { .. });
+    let needs_ship = !matches!(kind, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. } | GoalKind::Sequence { .. });
     if world.ship_is_busy && needs_ship {
         return GoalTick::Blocked("another goal's step has the ship".into());
     }
@@ -861,12 +868,17 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 }
             }
         }
-        GoalKind::FinishOrders => {
+        GoalKind::FinishOrders { jettison_uncollectable } => {
             if let Some((key, slot)) = world
                 .industry
                 .iter()
                 .find(|(_, s)| s.state == IndustryJobState::Ready)
             {
+                let collect_mode = if *jettison_uncollectable {
+                    CollectMode::JettisonUncollectable
+                } else {
+                    CollectMode::DeliverSection
+                };
                 return GoalTick::Propose(vec![CommandProposal {
                     priority,
                     goal_id: goal_id.to_owned(),
@@ -875,7 +887,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         machine_key: key.clone(),
                         recipe_id: slot.recipe_id.unwrap_or(0),
                         fit: false,
-                        collect_mode: CollectMode::DeliverSection,
+                        collect_mode,
                     },
                     reason: format!("finish_orders collect ready output on {}", slot.type_name),
                 }]);
@@ -956,7 +968,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                                     batch_started,
                                     ..
                                 } => Some((machine_key.as_str(), Some((*recipe_id, *batch_started)))),
-                                GoalKind::FinishOrders => Some(("", None)),
+                                GoalKind::FinishOrders { .. } => Some(("", None)),
                                 _ => None,
                             };
                             if let Some((cur_key, craft_meta)) = cur_craft {
@@ -2263,7 +2275,9 @@ fn lift(step: &Step) -> GoalKind {
                 fit: *fit,
             }
         }
-        Step::FinishOrders { .. } => GoalKind::FinishOrders,
+        Step::FinishOrders { jettison_uncollectable, .. } => GoalKind::FinishOrders {
+            jettison_uncollectable: *jettison_uncollectable,
+        },
         step => GoalKind::DelegatedStep {
             step: Box::new(step.clone()),
             completed: false,
@@ -2395,7 +2409,7 @@ pub(crate) async fn execute_arbiter_command(
                     Ok(collected)
                 }
                 Err(err) if crate::exec::craft::is_deliver_only_error(&err) => match collect_mode {
-                    CollectMode::DeliverSection => {
+                    CollectMode::DeliverSection | CollectMode::JettisonUncollectable => {
                         let builder_id = slot
                             .module_id
                             .as_u64()
@@ -2426,6 +2440,25 @@ pub(crate) async fn execute_arbiter_command(
                     }
                     CollectMode::Standard | CollectMode::LeaveInMachine => Err(err),
                 },
+                Err(err)
+                    if matches!(collect_mode, CollectMode::JettisonUncollectable)
+                        && err
+                            .to_string()
+                            .contains(crate::exec::craft::CRAFT_OUTPUT_TOO_LARGE_PREFIX) =>
+                {
+                    let ejected = client
+                        .call("jettison_industry_items", json!({"module_id": slot.module_id}))
+                        .await?;
+                    crate::exec::can::record_jettison(options);
+                    options.log_decision(
+                        "craft_jettisoned_uncollectable",
+                        json!({
+                            "module_id": slot.module_id,
+                            "result": ejected,
+                        }),
+                    );
+                    Ok(ejected)
+                }
                 Err(err) => Err(err),
             }
         }
@@ -2738,14 +2771,14 @@ pub(crate) fn flies_drill(goal: &GoalKind) -> bool {
 /// Whether the step that a goal is at takes the ship on from wherever an escape has left it.
 pub(crate) fn flies_on(goal: &GoalKind) -> bool {
     let stays = |step: &GoalKind| {
-        matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders | GoalKind::WaitUntil { .. })
+        matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. } | GoalKind::WaitUntil { .. })
     };
     current_step(goal).is_some_and(|step| !stays(step))
 }
 
 pub(crate) fn goal_contains_craft(kind: &GoalKind) -> bool {
     match kind {
-        GoalKind::CraftOrder { .. } | GoalKind::FinishOrders => true,
+        GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. } => true,
         GoalKind::Sequence { steps, .. } => steps.iter().any(goal_contains_craft),
         _ => false,
     }
@@ -5793,6 +5826,54 @@ pub(crate) mod tests {
                     )
             ),
             "unrelated stale ready job must still be collected first, got: {stale_tick:?}"
+        );
+
+        // 7. finish_orders { jettison_uncollectable: true } ejects an uncollectable oversized
+        //    finished output via jettison_industry_items to unblock the printer.
+        let finish_json = r#"[{"do": "finish_orders", "jettison_uncollectable": true}]"#;
+        let mut finish_goal =
+            mission_to_active_goal("unblock", 2, "sha", &crate::step::parse_mission_str(finish_json).unwrap())
+                .unwrap();
+        let finish_tick = tick_goal_kind("unblock", 2, &mut finish_goal.goal, &asm_world);
+        let unblock_prop = match finish_tick {
+            GoalTick::Propose(ps) => {
+                assert!(matches!(
+                    ps[0].command,
+                    ShipCommand::CollectCraft {
+                        collect_mode: CollectMode::JettisonUncollectable,
+                        ..
+                    }
+                ));
+                ps[0].clone()
+            }
+            other => panic!("expected CollectCraft JettisonUncollectable, got {other:?}"),
+        };
+        let mut unblock_client = MockClient::new();
+        unblock_client.push_error(
+            "collect_output",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "DigitalChemistryJobError_DestinationFull: free 123.375, required 384",
+            ),
+        );
+        unblock_client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold", "capacity": 349.8, "free": 123.375, "dedicated": false}],
+                "items": []
+            }),
+        );
+        unblock_client.set_default("jettison_industry_items", json!({"can_id": 99001}));
+        let ejected = execute_arbiter_command(&mut unblock_client, &asm_world, &unblock_prop.command, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!(ejected["can_id"], 99001);
+        assert!(
+            unblock_client
+                .history()
+                .iter()
+                .any(|c| c.command == "jettison_industry_items" && c.arguments == json!({"module_id": 22}))
         );
     }
 }

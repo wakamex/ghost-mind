@@ -545,6 +545,10 @@ pub enum Step {
     FinishOrders {
         #[serde(default)]
         among_players: bool,
+        /// When true, eject a finished output via `jettison_industry_items` if it is larger than
+        /// every cargo container on the ship (`DestinationFull`) so the blocked printer is freed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        jettison_uncollectable: bool,
     },
     Cast {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1215,6 +1219,11 @@ impl Step {
                 StepSpec { background: true, ..base("craft", OBS_NAV_CARGO_IND_SHIP, HullMotion) }
             }
             Step::Craft { .. } => StepSpec { background: true, ..base("craft", OBS_NAV_CARGO_IND, HullMotion) },
+            Step::FinishOrders { jettison_uncollectable: true, .. } => StepSpec {
+                rights: JETTISON,
+                background: true,
+                ..base("finish_orders", OBS_NAV_CARGO_IND, HullMotion)
+            },
             Step::FinishOrders { .. } => {
                 StepSpec { background: true, ..base("finish_orders", OBS_NAV_CARGO_IND, HullMotion) }
             }
@@ -1943,8 +1952,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "finish_orders",
         executable: true,
-        fields: "among_players?",
-        summary: "Wait for running industry jobs to finish and collect ready outputs",
+        fields: "among_players?, jettison_uncollectable?",
+        summary: "Wait for running industry jobs to finish and collect ready outputs (optionally jettisoning uncollectable oversized outputs)",
     },
     StepDoc {
         kind: "cast",

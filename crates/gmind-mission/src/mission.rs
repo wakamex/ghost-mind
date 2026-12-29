@@ -1468,13 +1468,18 @@ fn parse_plain_step(line: &str, bound: &BTreeMap<String, String>) -> Result<Step
         }
         "finish_orders" => {
             let mut among_players = false;
+            let mut jettison_uncollectable = false;
             for tok in &tokens[1..] {
                 match tok.as_str() {
                     "among_players" => among_players = true,
+                    "jettison_uncollectable" => jettison_uncollectable = true,
                     other => bail!("unknown finish_orders token \"{other}\""),
                 }
             }
-            Ok(Step::FinishOrders { among_players })
+            Ok(Step::FinishOrders {
+                among_players,
+                jettison_uncollectable,
+            })
         }
         "creche_exit" => {
             if tokens.len() != 1 {
@@ -2478,12 +2483,18 @@ fn format_plain_step(step: &Step) -> Result<String> {
             }
             Ok(s)
         }
-        Step::FinishOrders { among_players } => {
+        Step::FinishOrders {
+            among_players,
+            jettison_uncollectable,
+        } => {
+            let mut s = "finish_orders".to_owned();
             if *among_players {
-                Ok("finish_orders among_players".into())
-            } else {
-                Ok("finish_orders".into())
+                s.push_str(" among_players");
             }
+            if *jettison_uncollectable {
+                s.push_str(" jettison_uncollectable");
+            }
+            Ok(s)
         }
         Step::CrecheExit {} => Ok("creche_exit".into()),
         Step::LaidCast { system, point, size_ls, along, beside_parked, one_way } => {
