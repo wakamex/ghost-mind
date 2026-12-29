@@ -5722,6 +5722,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "cast destination unreachable",
                 "cast split refused",
                 "cast quote refused",
+                "hidden base cast refused:",
                 "stayed in system ",
                 "would stay inside the current ",
                 "requires 3 spare Cast Torches",

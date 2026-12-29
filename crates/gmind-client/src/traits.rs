@@ -100,6 +100,9 @@ pub struct Kept {
     pub hull_base: Option<StoodHullBase>,
     /// When the ship last landed at an empty place far away, and by when somebody who cast after it would be there too.
     pub empty_place: Option<(Instant, Instant)>,
+    /// Active equidistant empty stop flown specifically for an inbound hidden-base cast:
+    /// `(stop_position, destination_base_position, landed_at, followed_by)`.
+    pub hidden_stop: Option<([f64; 3], [f64; 3], Instant, Instant)>,
 }
 
 /// Borrowed or mutex-locked handle to a client's [`Kept`] cache, allowing sibling connections to

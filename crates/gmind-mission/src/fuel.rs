@@ -99,6 +99,11 @@ pub struct FuelPolicy {
     /// Optional home coordinate (for example hideout shade point) in `home_system_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_point: Option<Vec3>,
+    /// When `true`, `home_point` is treated as a hidden base: every normal fitted cast to or from
+    /// it goes via a fresh equidistant empty stop (never straight on short fuel or with `along`),
+    /// checking both ships and unidentified signatures at the stop and during charge. Escapes never wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_base: bool,
     /// Optional home action queued automatically when bingo fuel refuses an outbound cast:
     /// either `"route"` (built-in route-aware `go_home` from any solar system to `home_system_id`
     /// and `home_point`) or a local mission file path (`.json` / `.gmind`).
@@ -319,6 +324,16 @@ impl FuelPolicy {
         pos.is_some_and(|p| norm(sub(p, hp)) <= HOME_ARRIVAL_RADIUS_M)
     }
 
+    /// Effective return cast legs within `home_system_id` (2 when `hidden_base` is set and
+    /// `return_casts_in_home` is omitted, otherwise `DEFAULT_HOME_RETURN_CASTS_IN_HOME`).
+    pub fn effective_return_casts_in_home(&self) -> u32 {
+        self.return_casts_in_home.unwrap_or(if self.hidden_base {
+            2
+        } else {
+            DEFAULT_HOME_RETURN_CASTS_IN_HOME
+        })
+    }
+
     /// Estimates remaining cast legs needed to reach home from `(solar_system_id, pos)`.
     /// When `leaving_via_gate` is true from `home_system_id`, uses `return_casts_from_away`
     /// because the cast is taking the ship out toward another system.
@@ -328,9 +343,7 @@ impl FuelPolicy {
         pos: Option<Vec3>,
         leaving_via_gate: bool,
     ) -> u32 {
-        let in_home_casts = self
-            .return_casts_in_home
-            .unwrap_or(DEFAULT_HOME_RETURN_CASTS_IN_HOME);
+        let in_home_casts = self.effective_return_casts_in_home();
         let away_casts = self
             .return_casts_from_away
             .unwrap_or(DEFAULT_HOME_RETURN_CASTS_AWAY);
@@ -897,7 +910,7 @@ pub fn estimate_goal_trip_fuel_kg(
     if outbound_casts == 0 {
         return 0.0;
     }
-    let in_home = policy.return_casts_in_home.unwrap_or(DEFAULT_HOME_RETURN_CASTS_IN_HOME);
+    let in_home = policy.effective_return_casts_in_home();
     let away = policy.return_casts_from_away.unwrap_or(DEFAULT_HOME_RETURN_CASTS_AWAY);
     let return_casts = if leaves_system {
         away.max(headroom.return_casts)

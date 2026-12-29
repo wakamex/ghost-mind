@@ -873,6 +873,10 @@ pub(crate) struct LeapGame {
     pub later: Changes,
     /// How long after each of the next landings of the ship a "Follower" comes down 40 km beside it.
     pub followed_after_s: VecDeque<f64>,
+    /// How long after each of the next landings of the ship an unidentified signature appears 100 km off.
+    pub sig_followed_after_s: VecDeque<f64>,
+    /// Active signatures returned by `list_signatures` as `(title, world_position, blur_radius_m)`.
+    pub signatures: Vec<(&'static str, Vec3, f64)>,
     /// Other objects, those named after a rock being more rocks: id, centre and radius. Events that are still
     /// to come.
     pub others: Vec<(&'static str, Vec3, f64)>,
@@ -1208,6 +1212,8 @@ impl LeapGame {
             then: None,
             later: Vec::new(),
             followed_after_s: VecDeque::new(),
+            sig_followed_after_s: VecDeque::new(),
+            signatures: Vec::new(),
             others: Vec::new(),
             news: Vec::new(),
             rubble: Vec::new(),
@@ -2079,6 +2085,12 @@ impl LeapGame {
                 };
                 self.later.push((self.time_s + after_s, comes));
             }
+            if let Some(after_s) = self.sig_followed_after_s.pop_front() {
+                let comes: Change = |game| {
+                    game.signatures.push(("UNK99", add(game.position, [0.0, 100_000.0, 0.0]), 9_000.0));
+                };
+                self.later.push((self.time_s + after_s, comes));
+            }
             if self.time_s < self.lost_s {
                 let ends = if short_m > 0.0 { "broke" } else { "arrived" };
                 let outcome = if caught.is_some() { "locus" } else { self.laid.fails.unwrap_or(ends) };
@@ -2374,6 +2386,31 @@ impl LeapGame {
                 ships.retain(|ship| far(ship) < LISTS_WITHIN_M);
                 ships.sort_by(|a, b| far(a).total_cmp(&far(b)));
                 json!({"ships": ships})
+            }
+            "list_signatures" => {
+                let rows: Vec<Value> = self
+                    .signatures
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (title, place, radius))| {
+                        let to = sub(*place, self.position);
+                        let dist = norm(to);
+                        if dist > 1_000_000.0 {
+                            return None;
+                        }
+                        let dir = normalize(to).unwrap_or([1.0, 0.0, 0.0]);
+                        Some(json!({
+                            "scan_id": format!("sig-{i}"),
+                            "title": title,
+                            "distance": dist,
+                            "direction": dir,
+                            "radius": radius,
+                            "bars": {"GR": 0.5},
+                            "count": 1
+                        }))
+                    })
+                    .collect();
+                json!({"signatures": rows})
             }
             "get_character_sheet" => json!({"character_id": OUR_PILOT}),
             "list_tribe_members" => {

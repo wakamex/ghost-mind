@@ -758,9 +758,13 @@ pub async fn cast_away(
     }
     stale_shades.sort_by(|a, b| norm(sub(*b, state.pos)).total_cmp(&norm(sub(*a, state.pos))));
     fresh_shades.extend(stale_shades);
-    if seen_lately(client).is_some() {
-        // Home comes last, since somebody could follow the ship there.
-        fresh_shades.sort_by_key(|shade| options.overlay.fuel.is_at_home_point(0, Some(*shade)));
+    if seen_lately(client).is_some() || options.overlay.has_hidden_bases() {
+        // Hidden bases (and home when a stranger was seen) come last, since somebody could follow the ship there.
+        let saw_stranger = seen_lately(client).is_some();
+        fresh_shades.sort_by_key(|shade| {
+            options.overlay.is_hidden_base_point(0, Some(*shade))
+                || (saw_stranger && options.overlay.fuel.is_at_home_point(0, Some(*shade)))
+        });
     }
     for pt in fresh_shades.into_iter().take(10) {
         let distance = norm(sub(pt, state.pos));

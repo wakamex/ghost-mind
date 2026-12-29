@@ -737,7 +737,7 @@ async fn comes_down(
                     }
                 }
             }
-            watch_cast(client, &format!("the laid cast to {label}"), &cast, FORMS_S, ctx.options).await?;
+            let _ = watch_cast(client, &format!("the laid cast to {label}"), &cast, FORMS_S, ctx.options).await?;
             if cast.arrival_outcome.as_deref() == Some("broke") && status["arrival"] != *last_arrival {
                 let reason = landing_failure(client, &cast).await.unwrap_or_default();
                 bail!("cast landing failed for {label}: {reason}");

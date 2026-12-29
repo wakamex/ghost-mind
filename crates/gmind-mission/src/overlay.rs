@@ -235,6 +235,39 @@ impl CastCapability {
     }
 }
 
+/// A hidden base configured in local `overlay.toml` (`[[hidden_bases]]`).
+/// Every normal fitted cast to or from a hidden base routes via a fresh equidistant empty stop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenBase {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solar_system_id: Option<u64>,
+    pub position: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_m: Option<f64>,
+}
+
+impl HiddenBase {
+    /// Arrival/departure radius (m) treated as being at this hidden base (defaults to 50 km).
+    pub fn effective_radius_m(&self) -> f64 {
+        self.radius_m
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(crate::fuel::HOME_ARRIVAL_RADIUS_M)
+    }
+
+    /// Whether `pos` in `solar_system_id` lies at this hidden base.
+    pub fn contains(&self, solar_system_id: u64, pos: [f64; 3]) -> bool {
+        if let Some(sys) = self.solar_system_id
+            && solar_system_id != 0
+            && solar_system_id != sys
+        {
+            return false;
+        }
+        norm(sub(pos, self.position)) <= self.effective_radius_m()
+    }
+}
+
 /// Generic tiered pilot threat entry stored in local private `overlay.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,6 +383,10 @@ pub struct LocalOverlay {
     /// and after looting or background Debris refining).
     #[serde(default, skip_serializing_if = "DropGoods::is_empty")]
     pub drop: DropGoods,
+    /// Additional hidden bases (`[[hidden_bases]]`) that enforce two-hop equidistant empty-stop
+    /// routing on every normal fitted cast to or from them (in addition to `[fuel] hidden_base = true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_bases: Vec<HiddenBase>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
     /// Places at rest that stop slugs although no look shows them, each a sphere in a system, until
@@ -454,6 +491,30 @@ pub(crate) fn avoided(zones: &[AvoidZone], solar_system_id: u64, point: [f64; 3]
 }
 
 impl LocalOverlay {
+    /// Whether any hidden base is configured (either `[fuel] hidden_base = true` with `home_point`
+    /// or at least one `[[hidden_bases]]` entry).
+    pub fn has_hidden_bases(&self) -> bool {
+        (self.fuel.hidden_base && self.fuel.home_point.is_some()) || !self.hidden_bases.is_empty()
+    }
+
+    /// Returns the hidden base coordinate when `pos` in `solar_system_id` lies at a configured
+    /// hidden base (`[fuel] hidden_base = true` + `home_point`, or `[[hidden_bases]]`).
+    pub fn hidden_base_at(&self, solar_system_id: u64, pos: Option<[f64; 3]>) -> Option<[f64; 3]> {
+        let p = pos?;
+        if self.fuel.hidden_base && self.fuel.is_at_home_point(solar_system_id, Some(p)) {
+            return self.fuel.home_point;
+        }
+        self.hidden_bases
+            .iter()
+            .find(|base| base.contains(solar_system_id, p))
+            .map(|base| base.position)
+    }
+
+    /// Whether `pos` in `solar_system_id` lies at a configured hidden base.
+    pub fn is_hidden_base_point(&self, solar_system_id: u64, pos: Option<[f64; 3]>) -> bool {
+        self.hidden_base_at(solar_system_id, pos).is_some()
+    }
+
     /// Whether `pilot_id` is listed in `never_attack` or sibling [`NEVER_ATTACK_FILE`].
     pub fn is_never_attack(&self, pilot_id: u64) -> bool {
         self.never_attack

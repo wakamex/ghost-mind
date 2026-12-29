@@ -15,7 +15,9 @@ use crate::exec::nav::{
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, due_in, up_to, wait_for};
 use crate::exec::shell::look_after;
 use crate::exec::route::coast_down;
-use crate::exec::unseen::{SEEN, goes_home, leads_home, lose_others};
+use crate::exec::unseen::{
+    SEEN, goes_home, leads_home, leave_hidden_base, lose_others, note_unidentified_signatures,
+};
 use crate::exec::wreck::{DEFAULT_CAST_OVER_M, own_objects};
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::group_fire::chance_to_die_by;
@@ -154,6 +156,14 @@ pub(crate) async fn cast_near(
     // The places from which the ship flew aside, and the one in open space to which it cast.
     let mut left = Vec::new();
     let mut via = None;
+    let mut outbound_legs = 0u64;
+    if !options.goes_straight
+        && !options.is_fleeing
+        && options.overlay.has_hidden_bases()
+        && on_heap(|| leave_hidden_base(client, gate_to, point, target_id, &mut ctx)).await?
+    {
+        outbound_legs = 1;
+    }
     loop {
         let cast = async {
             let home = point.filter(|_| goes_home(point, options));
@@ -182,13 +192,17 @@ pub(crate) async fn cast_near(
             (Err(err), _) if err.to_string().contains(SEEN) => continue,
             (Err(err), None) => err,
             (Ok(mut cast), Some(via)) => {
-                cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1);
+                cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1 + outbound_legs);
                 cast["via"] = json!(via);
                 return Ok(cast);
             }
             // What is in the way from open space as well is not beside the ship.
             (Err(err), Some(_)) if err.to_string().contains(CAST_WAY_BLOCKED) => {
                 return Err(err.context(CAST_UNREACHABLE));
+            }
+            (Ok(mut cast), None) if outbound_legs > 0 => {
+                cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + outbound_legs);
+                return Ok(cast);
             }
             (done, _) => return done,
         };
@@ -1840,19 +1854,19 @@ pub(crate) async fn watch_cast(
     cast: &CastStatus,
     forms_s: f64,
     options: &RunOptions,
-) -> Result<()> {
+) -> Result<Option<SafetySnapshot>> {
     if !cast.charging {
-        return Ok(());
+        return Ok(None);
     }
     let limits = SafetyLimits { stands_raiders: true, ..options.limits.clone() };
-    let Ok(snap) = read_safety_snapshot(client, &limits).await else { return Ok(()) };
+    let Ok(snap) = read_safety_snapshot(client, &limits).await else { return Ok(None) };
     if let Some(why) = why_leap_first(&snap, cast, forms_s, &limits).filter(|_| !options.casts_anyway)
         && client.call("cast_abort", json!({})).await.is_ok()
     {
         return Err(break_off(client, &format!("broke off {what}"), &[why]).await);
     }
     look_after(client, &snap, options).await;
-    Ok(())
+    Ok(Some(snap))
 }
 
 /// Why the ship is better off when it breaks off its cast and Leaps away: players could kill it until the cast takes it away,
@@ -1939,12 +1953,17 @@ async fn commit_and_land_cast(
                 } else if only_waits.is_none() {
                     only_waits = OnlyWaits::new(options.signals.as_ref());
                 }
-                watch_cast(client, &format!("the cast to {label}"), &parsed, FORMS_S, options).await?;
-                if parsed.phase_name.as_deref() == Some("charge")
-                    && leads_home(client, goal, options)
-                    && client.call("cast_abort", json!({})).await.is_ok()
-                {
-                    bail!(SEEN);
+                let watched =
+                    watch_cast(client, &format!("the cast to {label}"), &parsed, FORMS_S, options).await?;
+                if parsed.phase_name.as_deref() == Some("charge") && goes_home(goal, options) {
+                    if let Some(ref snap) = watched {
+                        note_unidentified_signatures(client, snap, options).await;
+                    }
+                    if leads_home(client, goal, options)
+                        && client.call("cast_abort", json!({})).await.is_ok()
+                    {
+                        bail!(SEEN);
+                    }
                 }
                 continue;
             }
@@ -1977,6 +1996,10 @@ async fn commit_and_land_cast(
                 parsed.arrival_outcome.as_deref().unwrap_or("arrived"),
                 options,
             );
+            if let Some(mut kept) = client.kept() {
+                kept.empty_place = None;
+                kept.hidden_stop = None;
+            }
             return Ok(short_m);
         }
         if !saw_active_charge
