@@ -560,3 +560,23 @@ fn opportunity_tracker_raises_unshielded_good_odds_targets_and_deduplicates() {
     overlay.avoid_systems.push(30_000_001);
     assert!(tracker.observe(&unshielded, &limits, Some(&policy), &overlay, None, false, now_ms, now).is_empty());
 }
+
+#[test]
+fn nest_module_id_prefers_online_nest_and_skips_unrelated_modules() {
+    let none = json!({"modules": [
+        {"module_id": 10, "type_name": "Nursery", "online": true},
+        {"module_id": 11, "type_name": "Handling Room", "online": true}
+    ]});
+    assert_eq!(nest_module_id(&none), None);
+
+    let offline_only = json!({"modules": [
+        {"module_id": 20, "type_name": "Nest", "online": false}
+    ]});
+    assert_eq!(nest_module_id(&offline_only), Some(json!(20)));
+
+    let both = json!({"modules": [
+        {"module_id": 20, "type_name": "Nest", "online": false},
+        {"module_id": 21, "type_name": "Nest", "online": true}
+    ]});
+    assert_eq!(nest_module_id(&both), Some(json!(21)));
+}

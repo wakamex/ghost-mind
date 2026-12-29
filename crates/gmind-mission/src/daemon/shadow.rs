@@ -925,8 +925,8 @@ pub async fn run_shadow_session(
             let _ = client.call("list_overview", json!({})).await;
         }
 
-        // Passive 60 s `get_character_sheet` poll for full-precision skills/memories logging and
-        // ascend/crown/memory exclusion markers.
+        // Passive 60 s `get_character_sheet`, `get_respawn_state`, and `list_nest` (when fitted) polls
+        // for full-precision skills/memories/respawn telemetry.
         if last_character_sheet_at
             .is_none_or(|t| t.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL)
         {
@@ -936,9 +936,13 @@ pub async fn run_shadow_session(
                     sink.write("decision", "skills_event", ev);
                 }
             }
+            let _ = client.call("get_respawn_state", json!({})).await;
             if let Some(mods) = poll_cache.cached_modules() {
                 for ev in character_sheet_tracker.observe_modules(mods) {
                     sink.write("decision", "skills_event", ev);
+                }
+                if let Some(nest_id) = crate::session::nest_module_id(mods) {
+                    let _ = client.call("list_nest", json!({"module_id": nest_id})).await;
                 }
             }
         }

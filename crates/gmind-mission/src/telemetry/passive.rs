@@ -7,6 +7,8 @@ use gmind_client::Client;
 pub(crate) enum Look {
     Overview,
     Skills,
+    Nest(Value),
+    Respawn,
     Scan,
     Gate(Value),
 }
@@ -32,7 +34,7 @@ impl LogSink {
 
     /// The caller aborts the task before giving up this game session.
     pub fn observe_beside(&self, client: &Client) -> tokio::task::JoinHandle<()> {
-        let (send, mut requests) = mpsc::channel(8);
+        let (send, mut requests) = mpsc::channel(16);
         if let Ok(mut slot) = self.source.passive.try_lock() {
             *slot = Some(send);
         }
@@ -45,6 +47,8 @@ impl LogSink {
                 let (name, args) = match &look {
                     Look::Overview => ("list_overview", json!({})),
                     Look::Skills => ("get_character_sheet", json!({})),
+                    Look::Nest(module_id) => ("list_nest", json!({"module_id": module_id})),
+                    Look::Respawn => ("get_respawn_state", json!({})),
                     Look::Scan => ("list_signatures", json!({})),
                     Look::Gate(_) => ("get_map_info", json!({"system":""})),
                 };
@@ -52,7 +56,7 @@ impl LogSink {
                 let reply = client.call(name, args.clone()).await;
                 log.write_poll(name, &args, &reply, sent.elapsed());
                 match look {
-                    Look::Overview => {}
+                    Look::Overview | Look::Nest(_) | Look::Respawn => {}
                     Look::Skills => {
                         if let Ok(sheet) = reply {
                             for event in tracker.observe(&sheet) {

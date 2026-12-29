@@ -709,6 +709,8 @@ struct Session<'a, G: GhostClient> {
     lens_tracker: InFightLensTracker,
     sheet_tracker: CharacterSheetTracker,
     sheet_seen: Option<Instant>,
+    nest_seen: Option<Instant>,
+    respawn_seen: Option<Instant>,
     overview_tick: u64,
     grid_look: GridLookTracker,
     opportunities: OpportunityTracker,
@@ -1391,6 +1393,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             lens_tracker: InFightLensTracker::default(),
             sheet_tracker: CharacterSheetTracker::default(),
             sheet_seen: None,
+            nest_seen: None,
+            respawn_seen: None,
             overview_tick: 0,
             grid_look: GridLookTracker::default(),
             opportunities: OpportunityTracker::default(),
@@ -2455,7 +2459,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.wait_for_system().await;
                 return Ok(None);
             }
-            look => look?,
+            Err(err) => {
+                if let Some(log) = &self.options.log {
+                    log.look(Look::Respawn);
+                }
+                return Err(err);
+            }
+            Ok(look) => look,
         };
         if let (Some(log), Some(id)) = (&self.options.log, self.polls.ship_item_id()) {
             log.ship(id);
@@ -2867,6 +2877,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.options.log_decision("skills_event", event);
                 }
             }
+        }
+        let respawn_due = self.respawn_seen.is_none_or(|at| at.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL);
+        if !self.escape.active && respawn_due {
+            self.respawn_seen = Some(Instant::now());
+            log.look(Look::Respawn);
+        }
+        let nest_due = self.nest_seen.is_none_or(|at| at.elapsed() >= CHARACTER_SHEET_POLL_INTERVAL);
+        if !self.escape.active
+            && nest_due
+            && let Some(nest_id) = self.polls.cached_modules().and_then(nest_module_id)
+        {
+            self.nest_seen = Some(Instant::now());
+            log.look(Look::Nest(nest_id));
         }
     }
 
@@ -6053,6 +6076,24 @@ fn pending_foreground_harvest_info(goals: &[ActiveGoal]) -> Option<(String, f64)
         .iter()
         .filter(|g| !g.background)
         .find_map(|g| goal_pending_harvest_info(&g.goal))
+}
+
+/// Returns the `module_id` of a fitted `"Nest"` module from a `list_modules` response, preferring
+/// an online Nest when more than one is fitted.
+pub(crate) fn nest_module_id(modules: &Value) -> Option<Value> {
+    let root = modules.get("result").unwrap_or(modules);
+    let list = root["modules"].as_array()?;
+    let is_nest = |m: &&Value| {
+        m["type_name"]
+            .as_str()
+            .or_else(|| m["name"].as_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("Nest"))
+            && !m["module_id"].is_null()
+    };
+    list.iter()
+        .find(|m| is_nest(m) && m["online"] == true)
+        .or_else(|| list.iter().find(is_nest))
+        .map(|m| m["module_id"].clone())
 }
 
 #[cfg(test)]

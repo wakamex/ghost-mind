@@ -72,12 +72,21 @@ const SHARE: &str = "share";
 pub(crate) const ORDER: &str = "order";
 /// External target shield readings pushed by an authorized co-pilot.
 pub(crate) const SHIELDS: &str = "shields";
-const STATE: [&str; 6] =
-    ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
+const STATE: [&str; 9] = [
+    "get_character_sheet",
+    "get_flight_input",
+    "get_respawn_state",
+    "get_shell_status",
+    "get_ship_state",
+    "get_temperature",
+    "get_vitals",
+    "list_nest",
+    "list_ships",
+];
 /// Sensitive local records that a ship-log receiver never stores, even from a future sender.
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 95] = [
+const NEWS: [&str; 100] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -109,9 +118,12 @@ const NEWS: [&str; 95] = [
     "crafted",
     "death_screen",
     "dock_changed",
+    "drill_beam_failed",
+    "drill_beam_skipped",
     "drill_break_off",
     "drill_cannot_go_round",
     "drill_cannot_move_up",
+    "drill_kill",
     "drill_line_blocked",
     "drill_moves_up",
     "drill_opens",
@@ -157,6 +169,7 @@ const NEWS: [&str; 95] = [
     "raid",
     "repair",
     "reserve_low",
+    "respawn_map",
     "rock_left_out",
     "round_done",
     "scan_event",
@@ -164,6 +177,7 @@ const NEWS: [&str; 95] = [
     "shell_injured",
     "ship_immobile",
     "ship_lost",
+    "skills_event",
     "slug_dodge",
     "slugs_low",
     "status_effect_armed",
@@ -1725,7 +1739,17 @@ mod tests {
         assert_eq!(state_lines.len(), 3, "expected 3 changed 1 s samples: {state_lines:?}");
 
         // daemon_stopped, daemon_disconnected, and auto_update_waiting are shared in NEWS.
-        for name in ["daemon_stopped", "daemon_disconnected", "auto_update_waiting", "auto_update_swap_error"] {
+        for name in [
+            "daemon_stopped",
+            "daemon_disconnected",
+            "auto_update_waiting",
+            "auto_update_swap_error",
+            "skills_event",
+            "respawn_map",
+            "drill_beam_failed",
+            "drill_beam_skipped",
+            "drill_kill",
+        ] {
             let line = serde_json::json!({
                 "kind": "decision",
                 "name": name,
@@ -1736,6 +1760,84 @@ mod tests {
             .to_string();
             assert_eq!(Record::of(&line).map(|r| r.topic), Some(NOW), "{name} must be shared");
         }
+    }
+
+    #[test]
+    fn ship_forwards_respawn_state_character_sheet_and_nest_polls_in_now() {
+        let mut ship = Ship::default();
+        let sheet_old = serde_json::json!({
+            "kind": "poll",
+            "name": "get_character_sheet",
+            "ts_ms": 10_000,
+            "seq": 1,
+            "result": {
+                "character_id": 42,
+                "ascend_offered": false,
+                "memories": [{"id": "m1", "on_crown": false}],
+                "character_memories": []
+            }
+        })
+        .to_string();
+        let sheet_new = serde_json::json!({
+            "kind": "poll",
+            "name": "get_character_sheet",
+            "ts_ms": 70_000,
+            "seq": 2,
+            "result": {
+                "character_id": 42,
+                "ascend_offered": true,
+                "memories": [{"id": "m1", "on_crown": false}],
+                "character_memories": [{"id": "m0", "on_crown": true}]
+            }
+        })
+        .to_string();
+        let nest = serde_json::json!({
+            "kind": "poll",
+            "name": "list_nest",
+            "ts_ms": 70_100,
+            "seq": 3,
+            "result": {
+                "active_shell": {"item_id": 1001, "crowned": true},
+                "shells": [{"item_id": 1002, "crowned": false, "yours": true}]
+            }
+        })
+        .to_string();
+        let respawn = serde_json::json!({
+            "kind": "poll",
+            "name": "get_respawn_state",
+            "ts_ms": 70_200,
+            "seq": 4,
+            "result": {"phase": "none"}
+        })
+        .to_string();
+
+        for line in [&sheet_old, &sheet_new, &nest, &respawn] {
+            let rec = Record::of(line).expect("respawn telemetry poll must be shared");
+            assert_eq!(rec.topic, NOW);
+            ship.take(rec);
+        }
+        assert!(
+            !ship.take_changed_state(),
+            "slow respawn polls must not trigger 5 s fast state_trail bursts"
+        );
+        let (_, report) = ship.report(NOW).unwrap();
+        let sheet_lines: Vec<&str> = report.lines().filter(|l| l.contains("\"get_character_sheet\"")).collect();
+        assert_eq!(sheet_lines.len(), 1, "only latest get_character_sheet should be in NOW: {sheet_lines:?}");
+        assert!(sheet_lines[0].contains("\"ascend_offered\":true"));
+        assert!(sheet_lines[0].contains("\"character_memories\""));
+        assert!(report.contains("\"list_nest\""));
+        assert!(report.contains("\"get_respawn_state\""));
+
+        // Receiver still rejects sensitive records.
+        let wallet = serde_json::json!({
+            "kind": "poll",
+            "name": "get_wallet",
+            "ts_ms": 70_300,
+            "seq": 5,
+            "result": {}
+        })
+        .to_string();
+        assert!(ReceivedRecord::of(&wallet).is_none());
     }
 
     #[test]
