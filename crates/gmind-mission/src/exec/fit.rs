@@ -959,11 +959,50 @@ fn extract_section_ids(items: &[Value]) -> Vec<u64> {
     items
         .iter()
         .filter_map(|v| {
-            v.as_u64()
-                .or_else(|| v["section_id"].as_u64())
-                .or_else(|| v["id"].as_u64())
+            parse_u64_id(v)
+                .or_else(|| parse_u64_id(&v["section_id"]))
+                .or_else(|| parse_u64_id(&v["item_id"]))
+                .or_else(|| parse_u64_id(&v["id"]))
         })
         .collect()
+}
+
+/// Extracts the dry-run preview object and human message from a Ghost Protocol `detach_section`
+/// `confirm_needed` error (`code: -32000`, `data: {"code": "game_error", "detail": {"reason":
+/// "confirm_needed", "sections_leaving": [...], ...}}`), rejecting real refusals such as
+/// `detail.reason == "refused"` or `"unknown_joint"`.
+fn extract_detach_preview(err: &anyhow::Error) -> Option<(Value, Option<String>)> {
+    err.chain().find_map(|cause| {
+        let ge = cause.downcast_ref::<GameError>()?;
+        let msg = (!ge.message.trim().is_empty()).then(|| ge.message.clone());
+        let candidates = [&ge.data["detail"], &ge.data, &ge.data["details"]];
+        for candidate in candidates {
+            if !candidate.is_object() {
+                continue;
+            }
+            let reason = candidate["reason"].as_str();
+            let reason_ok = reason.is_none() || reason == Some("confirm_needed");
+            if reason_ok && candidate.get("sections_leaving").and_then(Value::as_array).is_some() {
+                return Some((candidate.clone(), msg));
+            }
+        }
+        let is_confirm_needed = ge.reason == "confirm_needed"
+            || ge.data["detail"]["reason"].as_str() == Some("confirm_needed")
+            || ge.data["reason"].as_str() == Some("confirm_needed")
+            || ge.data["details"]["reason"].as_str() == Some("confirm_needed")
+            || (ge.reason == "game_error" && ge.message.contains("pass confirm true to detach"));
+        if is_confirm_needed {
+            let obj = if ge.data["detail"].is_object() {
+                ge.data["detail"].clone()
+            } else if ge.data.is_object() {
+                ge.data.clone()
+            } else {
+                json!({})
+            };
+            return Some((obj, msg));
+        }
+        None
+    })
 }
 
 /// Parameters for [`execute_detach_section`].
@@ -1219,45 +1258,25 @@ pub(crate) async fn execute_detach_section(
         "connector_id": connector_id,
         "confirm": false,
     });
-    let preview = match client.call("detach_section", dry_args).await {
-        Ok(val) if val.get("sections_leaving").and_then(Value::as_array).is_some() => val,
+    let (preview, preview_message) = match client.call("detach_section", dry_args).await {
+        Ok(val) if val.get("sections_leaving").and_then(Value::as_array).is_some() => (val, None),
         Ok(val) => bail!("detach_section dry run returned unexpected payload without sections_leaving: {val}"),
-        Err(err) => {
-            let preview_data = err.chain().find_map(|cause| {
-                let ge = cause.downcast_ref::<GameError>()?;
-                let has_preview = ge.reason == "confirm_needed"
-                    || ge.data["reason"].as_str() == Some("confirm_needed")
-                    || ge.data.get("sections_leaving").and_then(Value::as_array).is_some()
-                    || ge.data["details"].get("sections_leaving").and_then(Value::as_array).is_some();
-                if !has_preview {
-                    return None;
-                }
-                if ge.data.get("sections_leaving").is_some() {
-                    Some(ge.data.clone())
-                } else {
-                    Some(ge.data["details"].clone())
-                }
-            });
-            match preview_data {
-                Some(data) => data,
-                None => return Err(err.context("detach_section dry run failed")),
-            }
-        }
+        Err(err) => match extract_detach_preview(&err) {
+            Some(parsed) => parsed,
+            None => return Err(err.context("detach_section dry run failed")),
+        },
     };
 
-    let leaving_raw = preview["sections_leaving"]
-        .as_array()
-        .context("detach_section dry run missing sections_leaving array")?;
-    let leaving_ids = extract_section_ids(leaving_raw);
-    let modules_leaving = preview["modules_leaving"].as_array().cloned().unwrap_or_default();
-    let groups_lost = preview["groups_lost"].as_array().cloned().unwrap_or_default();
-    let links_cut = preview["links_cut"].as_array().cloned().unwrap_or_default();
-
     if !params.confirm {
+        let leaving_raw = preview["sections_leaving"].as_array().cloned().unwrap_or_default();
+        let modules_leaving = preview["modules_leaving"].as_array().cloned().unwrap_or_default();
+        let groups_lost = preview["groups_lost"].as_array().cloned().unwrap_or_default();
+        let links_cut = preview["links_cut"].as_array().cloned().unwrap_or_default();
         let detail = json!({
             "confirmed": false,
             "section_id": section_id,
             "connector_id": connector_id,
+            "message": preview_message,
             "sections_leaving": leaving_raw,
             "modules_leaving": modules_leaving,
             "groups_lost": groups_lost,
@@ -1267,6 +1286,14 @@ pub(crate) async fn execute_detach_section(
         ctx.options.log_decision("detach_section", detail.clone());
         return Ok(detail);
     }
+
+    let leaving_raw = preview["sections_leaving"]
+        .as_array()
+        .context("detach_section dry run missing sections_leaving array")?;
+    let leaving_ids = extract_section_ids(leaving_raw);
+    let modules_leaving = preview["modules_leaving"].as_array().cloned().unwrap_or_default();
+    let groups_lost = preview["groups_lost"].as_array().cloned().unwrap_or_default();
+    let links_cut = preview["links_cut"].as_array().cloned().unwrap_or_default();
 
     if let Some(want_n) = params.expected_sections_leaving
         && leaving_raw.len() != want_n
@@ -1318,7 +1345,7 @@ pub(crate) async fn execute_detach_section(
                 || (!leaving_set.is_empty()
                     && secs
                         .iter()
-                        .filter_map(|s| s["section_id"].as_u64())
+                        .filter_map(|s| parse_u64_id(&s["section_id"]))
                         .all(|id| !leaving_set.contains(&id)))
         })
         .await;
@@ -2434,16 +2461,27 @@ mod tests {
 
     #[tokio::test]
     async fn detach_section_enforces_dry_run_guards_before_confirm() {
-        let confirm_err = |data: Value| {
-            let mut ge = GameError::new(-32000, "confirm_needed", "confirm detach");
-            ge.data = data;
-            ge
+        // Real Ghost Protocol wire format: code -32000, data.code "game_error",
+        // data.detail.reason "confirm_needed" with sections_leaving / modules_leaving / etc.
+        let confirm_err = |mut detail: Value| {
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert("reason".into(), json!("confirm_needed"));
+            }
+            GameError::from_rpc_error(&json!({
+                "code": -32000,
+                "message": "Detaching takes 1 Section and 16 modules off your ship: pass confirm true to detach",
+                "data": {
+                    "code": "game_error",
+                    "detail": detail,
+                }
+            }))
         };
         let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
         let mut ctx = ExecContext::new(0.0, &opts);
 
         // 0. Dry-run-only (confirm: false) resolves section_id from module_id, auto-resolves
-        //    connector_id from list_sections joints, logs preview, and never sends confirm: true.
+        //    connector_id from list_sections joints, parses live data.detail preview, and never
+        //    sends confirm: true.
         let mut dry = MockClient::new();
         dry.set_default(
             "list_modules",
@@ -2459,7 +2497,7 @@ mod tests {
         dry.push_error(
             "detach_section",
             confirm_err(json!({
-                "sections_leaving": [300],
+                "sections_leaving": [{"section_id": 300, "name": "Section #1"}],
                 "modules_leaving": [{"module_id": 8801, "type_name": "Command Pod"}],
                 "groups_lost": [],
                 "links_cut": []
@@ -2484,9 +2522,102 @@ mod tests {
         assert_eq!(preview_out["confirmed"], false);
         assert_eq!(preview_out["section_id"], 300);
         assert_eq!(preview_out["connector_id"], 2);
-        assert_eq!(preview_out["sections_leaving"], json!([300]));
+        assert_eq!(preview_out["sections_leaving"][0]["section_id"], 300);
         assert_eq!(preview_out["modules_leaving"][0]["module_id"], 8801);
+        assert!(
+            preview_out["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("pass confirm true to detach")),
+            "{preview_out}"
+        );
         assert_eq!(dry.history().iter().filter(|c| c.command == "detach_section").count(), 1);
+
+        // 0b. Real refusal (detail.reason == "refused") still fails the dry run.
+        let mut refused = MockClient::new();
+        refused.set_default("list_sections", json!({"sections": [{"section_id": 200}]}));
+        refused.push_error(
+            "detach_section",
+            GameError::from_rpc_error(&json!({
+                "code": -32000,
+                "message": "Cannot detach root section",
+                "data": {"code": "game_error", "detail": {"reason": "refused"}}
+            })),
+        );
+        let err = execute_detach_section(
+            &mut refused,
+            &DetachSectionParams {
+                section_id: Some(200),
+                module_id: None,
+                connector_id: Some(2),
+                confirm: false,
+                expected_sections_leaving: None,
+                expected_section_ids: &[],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("detach_section dry run failed"), "{err}");
+
+        // 0c. A confirm_needed error without sections_leaving still succeeds for preview-only
+        //     (logging message), while confirm: true refuses so dry-run guards cannot be bypassed.
+        let msg_only_err = || {
+            GameError::from_rpc_error(&json!({
+                "code": -32000,
+                "message": "Detaching takes 1 Section and 16 modules off your ship: pass confirm true to detach",
+                "data": {"code": "game_error", "detail": {"reason": "confirm_needed"}}
+            }))
+        };
+        let mut msg_only_dry = MockClient::new();
+        msg_only_dry.set_default("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}]}));
+        msg_only_dry.push_error("detach_section", msg_only_err());
+        let msg_out = execute_detach_section(
+            &mut msg_only_dry,
+            &DetachSectionParams {
+                section_id: Some(300),
+                module_id: None,
+                connector_id: Some(2),
+                confirm: false,
+                expected_sections_leaving: None,
+                expected_section_ids: &[],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg_out["confirmed"], false);
+        assert!(
+            msg_out["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("16 modules")),
+            "{msg_out}"
+        );
+
+        let mut msg_only_live = MockClient::new();
+        msg_only_live.set_default("list_sections", json!({"sections": [{"section_id": 200}, {"section_id": 300}]}));
+        msg_only_live.push_error("detach_section", msg_only_err());
+        let err = execute_detach_section(
+            &mut msg_only_live,
+            &DetachSectionParams {
+                section_id: Some(300),
+                module_id: None,
+                connector_id: Some(2),
+                confirm: true,
+                expected_sections_leaving: Some(1),
+                expected_section_ids: &[],
+                allow_groups_lost: false,
+                allow_links_cut: false,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("missing sections_leaving"), "{err}");
+        assert_eq!(msg_only_live.history().iter().filter(|c| c.command == "detach_section").count(), 1);
 
         // 1. Mismatched section count aborts without confirm:true.
         let mut client = MockClient::new();
