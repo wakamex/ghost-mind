@@ -1746,7 +1746,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             !ship.npc
                 && !ship.empty_hull
                 && !ship.friend
-                && ship.distance_m <= crate::exec::can::CAN_THREAT_RANGE_M
+                && crate::exec::can::within_can_threat_range(ship.distance_m)
                 && !ship.pilot_id.is_some_and(|pid| self.options.overlay.is_never_attack(pid))
         }) {
             return Some(format!("non-trusted player \"{}\" in view", ship.label()));

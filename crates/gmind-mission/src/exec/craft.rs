@@ -1,9 +1,269 @@
 //! Jobs in printers and other facilities.
 
+use crate::exec::dock::{is_full_hold_error, room_needed_m3};
+use crate::runner::RunOptions;
 use anyhow::{Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Maximum `move_to_container` transfers attempted to consolidate fragmented free cargo space
+/// across general holds when `collect_output` hits `DestinationFull`.
+const MAX_CONSOLIDATE_MOVES: usize = 12;
+
+/// Collects a finished industry job's output from `module_id`.
+///
+/// On `DestinationFull`:
+/// 1. If another non-dedicated cargo container already has enough free space (`>= required_m3`),
+///    retries `collect_output` directly with `destination_id`.
+/// 2. If total free space across multiple non-dedicated holds is `>= required_m3` but fragmented
+///    so no single hold fits an indivisible output (for example `free 8.71, required 8` split
+///    across three holds), moves stacks out of the roomiest hold into the other holds via
+///    `move_to_container` and retries `collect_output` with `destination_id`.
+///
+/// Returns `Ok(Value::Null)` when the facility already has no active job.
+pub(crate) async fn collect_output(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    options: &RunOptions,
+) -> Result<Value> {
+    let first = client.call("collect_output", json!({"module_id": module_id})).await;
+    let err = match first {
+        Ok(collected) => return Ok(collected),
+        Err(err) if is_no_active_job_error(&err.to_string()) => return Ok(Value::Null),
+        Err(err) => err,
+    };
+    let reason = err.to_string();
+    if !is_full_hold_error(&reason) {
+        return Err(err);
+    }
+    let Ok(cargo) = client.call("list_cargo", json!({})).await else {
+        return Err(err);
+    };
+    let required_m3 = room_needed_m3(&reason);
+    let mut containers: Vec<(u64, f64)> = cargo["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["dedicated"] != true)
+        .filter_map(|c| {
+            let id = c["container_id"]
+                .as_u64()
+                .or_else(|| c["container_id"].as_str()?.parse().ok())
+                .filter(|&id| id != 0)?;
+            let free = c["free"].as_f64().filter(|f| f.is_finite())?.max(0.0);
+            Some((id, free))
+        })
+        .collect();
+    if containers.is_empty() {
+        return Err(err);
+    }
+    let total_free: f64 = containers.iter().map(|(_, free)| *free).sum();
+    if let Some(req) = required_m3
+        && total_free + 1e-4 < req
+    {
+        return Err(err);
+    }
+    containers.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Phase 1: try any general container that already has >= required_m3 free.
+    for &(dest_id, free) in &containers {
+        if free <= 0.0 || required_m3.is_some_and(|req| free + 1e-4 < req) {
+            continue;
+        }
+        match client
+            .call("collect_output", json!({"module_id": module_id, "destination_id": dest_id}))
+            .await
+        {
+            Ok(collected) => {
+                options.log_decision(
+                    "collect_output_rerouted",
+                    json!({
+                        "module_id": module_id,
+                        "destination_id": dest_id,
+                        "free_m3": (free * 100.0).round() / 100.0,
+                        "required_m3": required_m3,
+                    }),
+                );
+                return Ok(collected);
+            }
+            Err(e) if is_no_active_job_error(&e.to_string()) => return Ok(Value::Null),
+            Err(e) if is_full_hold_error(&e.to_string()) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Phase 2: total free space >= required_m3, but fragmented across >= 2 general containers.
+    // Consolidate stacks out of the roomiest hold into the other holds, then collect there.
+    let Some(req) = required_m3 else {
+        return Err(err);
+    };
+    if containers.len() < 2 || containers[0].1 + 1e-4 >= req {
+        return Err(err);
+    }
+    let (target_id, mut target_free) = containers[0];
+    let mut others = containers[1..].to_vec();
+
+    struct Movable {
+        id: u64,
+        vol: f64,
+        qty: f64,
+    }
+    let mut movables: Vec<Movable> = cargo["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|it| {
+            it["container_id"]
+                .as_u64()
+                .or_else(|| it["container_id"].as_str()?.parse().ok())
+                == Some(target_id)
+        })
+        .filter_map(|it| {
+            let id = it["item_id"]
+                .as_u64()
+                .or_else(|| it["item_id"].as_str()?.parse().ok())?;
+            let vol = it["volume"].as_f64().filter(|v| v.is_finite() && *v > 1e-6)?;
+            let qty = it["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)?;
+            Some(Movable { id, vol, qty })
+        })
+        .collect();
+    movables.sort_by(|a, b| b.vol.total_cmp(&a.vol));
+
+    let mut moves = 0usize;
+    let mut any_pending = false;
+    while target_free + 1e-4 < req && moves < MAX_CONSOLIDATE_MOVES {
+        // Prefer moving a whole stack that fits in another hold.
+        if let Some((m_idx, o_idx)) = movables.iter().enumerate().find_map(|(mi, m)| {
+            others
+                .iter()
+                .enumerate()
+                .find(|(_, (_, ofree))| m.vol <= *ofree + 1e-6)
+                .map(|(oi, _)| (mi, oi))
+        }) {
+            let item = &movables[m_idx];
+            let dest_id = others[o_idx].0;
+            match client
+                .call("move_to_container", json!({"item_id": item.id, "container_id": dest_id}))
+                .await
+            {
+                Ok(reply) => {
+                    any_pending |= reply["pending"] == true;
+                    let vol = item.vol;
+                    target_free += vol;
+                    others[o_idx].1 = (others[o_idx].1 - vol).max(0.0);
+                    movables.remove(m_idx);
+                    moves += 1;
+                }
+                Err(_) => {
+                    // Drop non-movable/locked stack so we never spin on it or fall through to partial split.
+                    movables.remove(m_idx);
+                }
+            }
+            continue;
+        }
+        // Otherwise split a divisible stack (quantity > 1) into the roomiest remaining other hold.
+        let need_m3 = (req - target_free).max(0.0);
+        let Some((o_idx, &(_, max_other_free))) = others
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .filter(|(_, (_, free))| *free > 1e-4)
+        else {
+            break;
+        };
+        let dest_id = others[o_idx].0;
+        let partial = movables.iter().enumerate().find_map(|(mi, m)| {
+            if m.qty <= 1.0 {
+                return None;
+            }
+            let unit_vol = m.vol / m.qty;
+            if unit_vol <= 0.0 || unit_vol > max_other_free {
+                return None;
+            }
+            let want_m3 = need_m3.min(max_other_free) + 1e-4;
+            let move_qty = if m.qty.fract().abs() < 1e-6 {
+                let whole_fit = (max_other_free / unit_vol).floor();
+                let whole_need = (want_m3 / unit_vol).ceil();
+                whole_need.min(whole_fit)
+            } else {
+                (want_m3 / unit_vol).min((max_other_free / unit_vol) * 0.995)
+            };
+            (move_qty > 0.0 && move_qty < m.qty).then_some((mi, move_qty, move_qty * unit_vol))
+        });
+        let Some((m_idx, move_qty, moved_vol)) = partial else {
+            break;
+        };
+        let item_id = movables[m_idx].id;
+        match client
+            .call(
+                "move_to_container",
+                json!({"item_id": item_id, "container_id": dest_id, "quantity": move_qty}),
+            )
+            .await
+        {
+            Ok(reply) => {
+                any_pending |= reply["pending"] == true;
+                target_free += moved_vol;
+                others[o_idx].1 = (others[o_idx].1 - moved_vol).max(0.0);
+                movables[m_idx].qty -= move_qty;
+                movables[m_idx].vol = (movables[m_idx].vol - moved_vol).max(0.0);
+                moves += 1;
+            }
+            Err(_) => {
+                movables.remove(m_idx);
+            }
+        }
+    }
+
+    if moves > 0 && target_free + 1e-4 >= req {
+        if any_pending {
+            let step = options.poll_interval.min(std::time::Duration::from_millis(250));
+            for _ in 0..6 {
+                let _ = client.wait_event(&[], step).await;
+                let Ok(refreshed) = client.call("list_cargo", json!({})).await else {
+                    break;
+                };
+                let live_free = refreshed["containers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| {
+                        c["container_id"]
+                            .as_u64()
+                            .or_else(|| c["container_id"].as_str()?.parse().ok())
+                            == Some(target_id)
+                    })
+                    .and_then(|c| c["free"].as_f64())
+                    .unwrap_or(0.0);
+                if live_free + 1e-4 >= req {
+                    break;
+                }
+            }
+        }
+        match client
+            .call("collect_output", json!({"module_id": module_id, "destination_id": target_id}))
+            .await
+        {
+            Ok(collected) => {
+                options.log_decision(
+                    "collect_output_consolidated",
+                    json!({
+                        "module_id": module_id,
+                        "destination_id": target_id,
+                        "moves": moves,
+                        "free_m3": (target_free * 100.0).round() / 100.0,
+                        "required_m3": req,
+                    }),
+                );
+                return Ok(collected);
+            }
+            Err(e) if is_no_active_job_error(&e.to_string()) => return Ok(Value::Null),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(err)
+}
 
 /// Starts a job, which takes nothing of the materials that `keep` names. When an input fits nothing else aboard, no
 /// job starts. Of more runs than the game takes in one job it starts as many as that, which the answer tells.
@@ -197,5 +457,178 @@ pub(crate) mod tests {
         };
         // 1 m³ of copper weighs more than 10 m³ of foam. A material that is not in the hold counts as what the game takes.
         assert_eq!((taken(), taken()), (vec![json!(1)], vec![json!(2)]));
+    }
+
+    #[tokio::test]
+    async fn collect_output_reroutes_or_consolidates_multi_hold_destination_full() {
+        let opts = RunOptions::default();
+
+        // 1. Default destination full while a second general hold already has >= required m3 free
+        //    -> retries directly with destination_id (no moves needed).
+        let mut reroute = MockClient::new();
+        reroute.push_error(
+            "collect_output",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "DigitalChemistryJobError_DestinationFull: free 2.0, required 8",
+            ),
+        );
+        reroute.set_default("collect_output", json!({"items": [{"type_name": "Cast Torch", "quantity": 1}]}));
+        reroute.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 101, "free": 2.0, "dedicated": false},
+                    {"container_id": 102, "free": 28.46, "dedicated": false},
+                ],
+                "items": []
+            }),
+        );
+        let out = collect_output(&mut reroute, &json!(11), &opts).await.unwrap();
+        assert_eq!(out["items"][0]["type_name"], "Cast Torch");
+        let collects: Vec<_> = reroute
+            .history()
+            .iter()
+            .filter(|c| c.command == "collect_output")
+            .collect();
+        assert_eq!(collects.len(), 2);
+        assert_eq!(collects[1].arguments, json!({"module_id": 11, "destination_id": 102}));
+
+        // 2. Live fragmented case (free 8.70876, required 8 split across 3 holds: 5.0 + 3.4 + 0.31)
+        //    -> consolidates stacks out of the roomiest hold via move_to_container and collects.
+        let mut consolidate = MockClient::new();
+        consolidate.push_error(
+            "collect_output",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "DigitalChemistryJobError_DestinationFull: free 8.70876, required 8",
+            ),
+        );
+        consolidate.set_default("collect_output", json!({"items": [{"type_name": "Cast Torch", "quantity": 1}]}));
+        consolidate.set_default("move_to_container", json!({"moved": true}));
+        consolidate.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 201, "free": 5.0, "dedicated": false},
+                    {"container_id": 202, "free": 3.4, "dedicated": false},
+                    {"container_id": 203, "free": 0.31, "dedicated": false},
+                ],
+                "items": [
+                    {"item_id": 9001, "container_id": 201, "type_name": "Conductor Winding", "quantity": 20.0, "volume": 2.2},
+                    {"item_id": 9002, "container_id": 201, "type_name": "Signal Wiring", "quantity": 10.0, "volume": 1.0},
+                ]
+            }),
+        );
+        let out2 = collect_output(&mut consolidate, &json!(11), &opts).await.unwrap();
+        assert_eq!(out2["items"][0]["type_name"], "Cast Torch");
+        let moves: Vec<_> = consolidate
+            .history()
+            .iter()
+            .filter(|c| c.command == "move_to_container")
+            .collect();
+        assert_eq!(moves.len(), 2, "must move 2.2 + 1.0 m3 out of hold 201 into 202");
+        assert_eq!(moves[0].arguments, json!({"item_id": 9001, "container_id": 202}));
+        assert_eq!(moves[1].arguments, json!({"item_id": 9002, "container_id": 202}));
+        let last_collect = consolidate
+            .history()
+            .iter()
+            .rfind(|c| c.command == "collect_output")
+            .unwrap();
+        assert_eq!(last_collect.arguments, json!({"module_id": 11, "destination_id": 201}));
+
+        // 3. Truly full holds (total free 1.28 < required 2) -> fails immediately without extra
+        //    collect_output or move_to_container calls.
+        let mut truly_full = MockClient::new();
+        truly_full.push_error(
+            "collect_output",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "DigitalChemistryJobError_DestinationFull: free 1.28332, required 2",
+            ),
+        );
+        truly_full.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 301, "free": 1.28, "dedicated": false}],
+                "items": []
+            }),
+        );
+        assert!(collect_output(&mut truly_full, &json!(11), &opts).await.is_err());
+        assert_eq!(
+            truly_full.history().iter().filter(|c| c.command == "collect_output").count(),
+            1
+        );
+        assert_eq!(
+            truly_full.history().iter().filter(|c| c.command == "move_to_container").count(),
+            0
+        );
+
+        // 4. Failed whole-stack move skips the failing stack cleanly (no retry loop), container_id 0
+        //    is ignored, and pending: true polls list_cargo until target free space reflects the move.
+        let fast_opts = RunOptions {
+            poll_interval: std::time::Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let mut pending = MockClient::new();
+        pending.push_error(
+            "collect_output",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "DigitalChemistryJobError_DestinationFull: free 8.70876, required 8",
+            ),
+        );
+        pending.set_default("collect_output", json!({"items": [{"type_name": "Cast Torch", "quantity": 1}]}));
+        pending.push_error(
+            "move_to_container",
+            gmind_client::GameError::new(-32000, "refused", "stack locked"),
+        );
+        pending.set_default("move_to_container", json!({"pending": true}));
+        pending.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 0, "free": 99.0, "dedicated": false},
+                    {"container_id": 401, "free": 5.0, "dedicated": false},
+                    {"container_id": 402, "free": 4.0, "dedicated": false},
+                ],
+                "items": [
+                    {"item_id": 9101, "container_id": 401, "type_name": "Locked", "quantity": 5.0, "volume": 3.5},
+                    {"item_id": 9102, "container_id": 401, "type_name": "Plate", "quantity": 10.0, "volume": 3.2},
+                ]
+            }),
+        );
+        // First poll after pending move still shows old free (5.0), second poll shows settled 8.2.
+        pending.push_reply(
+            "list_cargo",
+            json!({"containers": [{"container_id": 401, "free": 5.0, "dedicated": false}], "items": []}),
+        );
+        pending.set_default(
+            "list_cargo",
+            json!({"containers": [{"container_id": 401, "free": 8.2, "dedicated": false}], "items": []}),
+        );
+        let out4 = collect_output(&mut pending, &json!(11), &fast_opts).await.unwrap();
+        assert_eq!(out4["items"][0]["type_name"], "Cast Torch");
+        let moved_ids: Vec<_> = pending
+            .history()
+            .iter()
+            .filter(|c| c.command == "move_to_container")
+            .map(|c| c.arguments["item_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(moved_ids, vec![9101, 9102], "locked stack 9101 must be tried once and skipped");
+        let cargo_polls = pending.history().iter().filter(|c| c.command == "list_cargo").count();
+        assert_eq!(cargo_polls, 3, "initial list_cargo plus 2 polls waiting for pending move");
+        let final_dest = pending
+            .history()
+            .iter()
+            .rfind(|c| c.command == "collect_output")
+            .unwrap()
+            .arguments["destination_id"]
+            .as_u64();
+        assert_eq!(final_dest, Some(401), "container_id 0 must never be selected");
     }
 }

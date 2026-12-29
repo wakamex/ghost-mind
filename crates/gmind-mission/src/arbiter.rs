@@ -10,7 +10,7 @@
 use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
 use crate::exec::combat::{FightMoves, SHOT_MIN_CAP_MJ, shoot_back};
-use crate::exec::craft::{is_no_active_job_error, start_job};
+use crate::exec::craft::{collect_output, start_job};
 use crate::exec::dock::{DropGoods, effective_drop};
 use crate::exec::fit::fit_collected;
 use crate::exec::leap::AT_REST_MPS;
@@ -2259,11 +2259,8 @@ pub(crate) async fn execute_arbiter_command(
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            let collected = match client.call("collect_output", json!({"module_id": slot.module_id})).await {
-                Err(err) if is_no_active_job_error(&err.to_string()) => return Ok(Value::Null),
-                collected => collected?,
-            };
-            if *fit {
+            let collected = collect_output(client, &slot.module_id, options).await?;
+            if *fit && !collected.is_null() {
                 fit_collected(client, &collected).await;
             }
             Ok(collected)

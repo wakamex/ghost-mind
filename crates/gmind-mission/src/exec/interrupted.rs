@@ -314,10 +314,14 @@ async fn an_interrupted_refuel_reaches_target_fuel_once() {
         begin: || {
             let mut game = in_mild_sunlight([0.0; 3], 0.0);
             game.fuel_kg = 1_000.0;
+            game.hold_kg = 4_000.0;
             game
         },
         away: [0.0; 3],
-        end: |game, _| json!(game.fuel_kg >= 4_000.0),
+        end: |game, _| {
+            assert!(game.fuel_kg >= 4_000.0, "expected refuel to reach 4000 kg, got {}", game.fuel_kg);
+            json!(game.fuel_kg >= 4_000.0)
+        },
     })
     .await;
 }

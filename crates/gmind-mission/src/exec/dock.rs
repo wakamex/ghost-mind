@@ -926,13 +926,46 @@ pub async fn execute_refuel(
         }
     }
 
-    let vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
+    let mut vitals = client.call("get_vitals", json!({})).await.unwrap_or_default();
     fuel_kg = tank_fuel_kg(&vitals).unwrap_or(fuel_kg);
+    let mut dock_refusal: Option<String> = None;
+    let is_docked = vitals.get("docked_point_id").is_some_and(|v| !v.is_null());
+    if loads == 0 && is_docked && to_kg.is_none_or(|goal| fuel_kg < goal) && !fuel_bays_full(&vitals) {
+        let dock_try = match &mut ctx {
+            Some(ctx) => ctx.order(client, "refuel_at_dock", json!({}), DOING).await?,
+            None => client.call("refuel_at_dock", json!({})).await,
+        };
+        match dock_try {
+            Ok(reply) => {
+                loads += reply["loads"].as_u64().unwrap_or(1).max(1);
+                if reply["pending"] == true {
+                    wait_for_fuel(client, fuel_kg, options).await;
+                }
+                last = reply;
+                vitals = client.call("get_vitals", json!({})).await.unwrap_or(vitals);
+                fuel_kg = tank_fuel_kg(&vitals).unwrap_or(fuel_kg);
+            }
+            Err(err) => {
+                dock_refusal = Some(format!("{err:#}"));
+            }
+        }
+    }
+
     let is_refused = loads == 0 && tried > 0;
-    if let Some(goal) = to_kg.filter(|goal| is_refused && fuel_kg < *goal) {
-        anyhow::bail!(
-            "refuel loaded 0 kg across {tried} cargo fuel stack(s) (bays at {fuel_kg:.0} kg < target {goal:.0} kg; bays full or incompatible fuel type)"
-        );
+    if let Some(goal) = to_kg.filter(|goal| loads == 0 && fuel_kg < *goal) {
+        if tried > 0 {
+            anyhow::bail!(
+                "refuel loaded 0 kg across {tried} cargo fuel stack(s) (bays at {fuel_kg:.0} kg < target {goal:.0} kg; bays full or incompatible fuel type)"
+            );
+        } else if let Some(why) = dock_refusal {
+            anyhow::bail!(
+                "refuel loaded 0 kg: no matching fuel stack in cargo and dock refuel was refused ({why}) (bays at {fuel_kg:.0} kg < target {goal:.0} kg)"
+            );
+        } else {
+            anyhow::bail!(
+                "refuel loaded 0 kg: no matching fuel stack in cargo (bays at {fuel_kg:.0} kg < target {goal:.0} kg)"
+            );
+        }
     }
     Ok(json!({
         "loads": loads,
@@ -1960,6 +1993,42 @@ mod tests {
             .await
             .expect_err("explicit to_kg target must fail cleanly when 0 kg loaded across all stacks");
         assert!(err.to_string().contains("loaded 0 kg across"), "{err:#}");
+
+        // With 0 fuel stacks in cargo and to_kg set while docked at a Fueling Dock, falls back to
+        // refuel_at_dock and succeeds.
+        let mut fuel_dock = MockClient::new();
+        seed_clean(&mut fuel_dock);
+        fuel_dock.push_reply("get_vitals", json!({"hull_hp": 2000.0, "hull_damage": 0.0, "fuel": 180.0, "fuel_capacity": 1500.0, "docked_point_id": 42}));
+        fuel_dock.push_reply("get_vitals", json!({"hull_hp": 2000.0, "hull_damage": 0.0, "fuel": 180.0, "fuel_capacity": 1500.0, "docked_point_id": 42}));
+        fuel_dock.push_reply("get_vitals", json!({"hull_hp": 2000.0, "hull_damage": 0.0, "fuel": 180.0, "fuel_capacity": 1500.0, "docked_point_id": 42}));
+        fuel_dock.set_default("get_vitals", json!({"hull_hp": 2000.0, "hull_damage": 0.0, "fuel": 1500.0, "fuel_capacity": 1500.0, "docked_point_id": 42}));
+        fuel_dock.set_default("list_cargo", json!({"items": []}));
+        fuel_dock.set_default("refuel_at_dock", json!({"ok": true}));
+        let out = execute_refuel(&mut fuel_dock, FuelWanted { to_kg: Some(1400.0), ..FuelWanted::default() }, &opts, None).await.unwrap();
+        assert_eq!((out["loads"].as_u64(), out["fuel_kg"].as_f64()), (Some(1), Some(1500.0)));
+
+        // Docked at a non-fueling Supply Dock with 0 cargo fuel and to_kg set -> fails with dock refusal.
+        let mut supply_dock = MockClient::new();
+        seed_clean(&mut supply_dock);
+        supply_dock.set_default("get_vitals", json!({"hull_hp": 2000.0, "hull_damage": 0.0, "fuel": 180.0, "fuel_capacity": 1500.0, "docked_point_id": 99}));
+        supply_dock.set_default("list_cargo", json!({"items": []}));
+        supply_dock.push_error("refuel_at_dock", GameError::new(-32000, "refused", "not a fueling dock"));
+        let err_dock = execute_refuel(&mut supply_dock, FuelWanted { to_kg: Some(1400.0), ..FuelWanted::default() }, &opts, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_dock.contains("no matching fuel stack in cargo") && err_dock.contains("not a fueling dock"), "{err_dock}");
+
+        // Undocked with 0 cargo fuel and to_kg set -> fails instead of silently succeeding.
+        let mut empty_space = MockClient::new();
+        seed_clean(&mut empty_space);
+        empty_space.set_default("get_vitals", json!({"hull_hp": 2000.0, "hull_damage": 0.0, "fuel": 180.0, "fuel_capacity": 1500.0}));
+        empty_space.set_default("list_cargo", json!({"items": []}));
+        let err_space = execute_refuel(&mut empty_space, FuelWanted { to_kg: Some(1400.0), ..FuelWanted::default() }, &opts, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_space.contains("no matching fuel stack in cargo"), "{err_space}");
     }
 
     #[test]

@@ -26,6 +26,12 @@ const CAN_REACH_M: f64 = 2_500.0;
 /// Maximum distance (m) at which a non-friend ship could reach a jettisoned can before our nearby
 /// friendly ship loots it (100 km, matching the standard grid weapon/lock horizon).
 pub(crate) const CAN_THREAT_RANGE_M: f64 = 100_000.0;
+
+/// Fail-closed check for whether a ship's distance falls within [`CAN_THREAT_RANGE_M`] (treating
+/// omitted / non-finite distances such as `f64::INFINITY` as within range).
+pub(crate) fn within_can_threat_range(distance_m: f64) -> bool {
+    !distance_m.is_finite() || distance_m <= CAN_THREAT_RANGE_M
+}
 /// Maximum number of 1 s polls while waiting for a new can or for looted stacks to reach the hold.
 const CAN_LOOKS: usize = 90;
 /// Interval between polls while waiting for a can or looted cargo.
@@ -172,7 +178,7 @@ pub(crate) async fn execute_can_put(
             if summary.distance_m <= CAN_REACH_M {
                 has_taker = true;
             }
-        } else if summary.distance_m <= CAN_THREAT_RANGE_M {
+        } else if within_can_threat_range(summary.distance_m) {
             let label = if !summary.name.is_empty() {
                 summary.name
             } else if !summary.ship_name.is_empty() {
@@ -185,7 +191,7 @@ pub(crate) async fn execute_can_put(
     }
     if strangers.is_empty() && !snap.all_players.is_empty() {
         for p in &snap.all_players {
-            if p.distance_m <= CAN_THREAT_RANGE_M {
+            if within_can_threat_range(p.distance_m) {
                 strangers.push(p.label().to_owned());
             }
         }
