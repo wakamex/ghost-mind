@@ -474,12 +474,65 @@ pub struct ResolvedGate {
     pub distance_m: f64,
 }
 
+/// Returns `true` when `dest_system` names the solar system the ship is currently in.
+///
+/// Checked via atlas (when available) and live `get_map_info({"system": ""})` so `gate_to`
+/// never matches the current system's Star in `list_overview` or `list_cast_targets`.
+pub(crate) async fn is_current_solar_system(
+    client: &mut impl GhostClient,
+    dest_system: &str,
+    current_system_id: Option<u64>,
+    atlas: Option<&ghost_world::atlas::Atlas>,
+) -> bool {
+    let want = normalize_gate_name(dest_system);
+    if want.is_empty() {
+        return false;
+    }
+    if let (Some(at), Some(cur_id)) = (atlas, current_system_id)
+        && cur_id != 0
+        && at.system_id_by_name(&want) == Some(cur_id)
+    {
+        return true;
+    }
+    if let Ok(info) = client.call("get_map_info", json!({"system": ""})).await {
+        let cur_name = info["name"]
+            .as_str()
+            .or_else(|| info["system"]["name"].as_str())
+            .or_else(|| info["solar_system_name"].as_str())
+            .unwrap_or("");
+        if !cur_name.is_empty() && normalize_gate_name(cur_name) == want {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when an overview object is explicitly a celestial body (star/planet/moon)
+/// rather than a Stargate.
+fn is_non_gate_celestial(obj: &Value) -> bool {
+    for field in ["kind", "type_name", "group_name"] {
+        if let Some(raw) = obj[field].as_str() {
+            let low = raw.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "system" | "star" | "sun" | "celestial" | "planet" | "moon")
+                || low.starts_with("star ")
+                || low.ends_with(" star")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Resolves a Stargate leading to `dest_system` (case-insensitive, matching either `"SYS"` or
 /// `"Stargate (SYS)"`) from `list_overview` and `list_cast_targets`.
 pub async fn resolve_stargate(
     client: &mut impl GhostClient,
     dest_system: &str,
 ) -> Result<ResolvedGate> {
+    if is_current_solar_system(client, dest_system, None, None).await {
+        bail!("gate_to \"{dest_system}\" is the current solar system");
+    }
     let want = normalize_gate_name(dest_system);
     let mut ball_id: Option<String> = None;
     let mut target_id: Option<u64> = None;
@@ -495,6 +548,9 @@ pub async fn resolve_stargate(
             .await
         {
             for obj in overview["objects"].as_array().into_iter().flatten() {
+                if is_non_gate_celestial(obj) {
+                    continue;
+                }
                 let obj_name = obj["name"].as_str().unwrap_or("");
                 if normalize_gate_name(obj_name) == want {
                     ball_id = object_ball_id(obj);
@@ -523,10 +579,10 @@ pub async fn resolve_stargate(
             };
             for t in arr {
                 // Build 3871971 lists bare-named Stargates (`kind: "site"`, `name: "SYS"`) after
-                // the active route destination (`kind: "system"`, `name: "SYS"`). Skip `kind:
-                // "system"` so `gate_to` always resolves the in-system Stargate site, never an
-                // interstellar system cast.
-                if t["kind"].as_str() == Some("system") {
+                // the active route destination (`kind: "system"`, `name: "SYS"`), and also lists
+                // stars/celestials sharing a system's name (`kind: "star"` / `"celestial"`). Skip
+                // non-gate kinds so `gate_to` always resolves an in-system Stargate site.
+                if is_non_gate_celestial(t) {
                     continue;
                 }
                 let t_name = t["name"].as_str().unwrap_or("");
@@ -1086,5 +1142,100 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("no assembly \"Assembly #PEER-1\" in view."), "{err}");
+    }
+
+    #[tokio::test]
+    async fn gate_to_current_solar_system_and_star_targets_are_refused_before_casting() {
+        let mut client = MockClient::new();
+        client.set_default("get_map_info", json!({"name": "TEST-ALPHA"}));
+        client.set_default(
+            "list_overview",
+            json!({
+                "objects": [
+                    {"ball_id": "9000000000000000100", "item_id": 40000100, "name": "TEST-ALPHA", "type_name": "Star G2"}
+                ]
+            }),
+        );
+        client.set_default(
+            "list_cast_targets",
+            json!({
+                "truncated": false,
+                "targets": [
+                    {"kind": "star", "target_id": 40000100, "name": "TEST-ALPHA"}
+                ]
+            }),
+        );
+
+        let err = resolve_stargate(&mut client, "TEST-ALPHA")
+            .await
+            .expect_err("gate_to matching current solar system must be refused")
+            .to_string();
+        assert!(err.contains("is the current solar system"), "{err}");
+
+        // Even if get_map_info is absent, a star/celestial sharing the target name must never
+        // resolve as a Stargate.
+        let mut star_only = MockClient::new();
+        star_only.set_default(
+            "list_overview",
+            json!({
+                "objects": [
+                    {"ball_id": "9000000000000000100", "item_id": 40000100, "name": "TEST-BETA", "type_name": "Star K5"}
+                ]
+            }),
+        );
+        star_only.set_default(
+            "list_cast_targets",
+            json!({
+                "truncated": false,
+                "targets": [
+                    {"kind": "star", "target_id": 40000100, "name": "TEST-BETA"},
+                    {"kind": "celestial", "target_id": 40000101, "name": "TEST-BETA"}
+                ]
+            }),
+        );
+        let err2 = resolve_stargate(&mut star_only, "TEST-BETA")
+            .await
+            .expect_err("star/celestial must never match as a Stargate")
+            .to_string();
+        assert!(err2.contains("no Stargate found"), "{err2}");
+
+        // execute_cast and execute_jump must also refuse gate_to == current solar system before
+        // plotting or charging any cast.
+        let mut cast_client = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut cast_client);
+        cast_client.set_default("get_map_info", json!({"name": "TEST-ALPHA"}));
+        let opts = crate::runner::RunOptions::default();
+        let cast_err = crate::exec::cast::execute_cast(
+            &mut cast_client,
+            Some("TEST-ALPHA"),
+            None,
+            None,
+            false,
+            0.0,
+            &opts,
+        )
+        .await
+        .expect_err("cast gate_to current system must fail before plotting")
+        .to_string();
+        assert!(cast_err.contains("is the current solar system"), "{cast_err}");
+        assert!(
+            cast_client
+                .history()
+                .iter()
+                .all(|c| c.command != "cast_plot" && c.command != "cast_commit"),
+            "must never plot or commit cast to current system"
+        );
+
+        let jump_err = crate::exec::jump::execute_jump(
+            &mut cast_client,
+            Some("TEST-ALPHA"),
+            None,
+            0.0,
+            &opts,
+        )
+        .await
+        .expect_err("jump gate_to current system must fail before casting")
+        .to_string();
+        assert!(jump_err.contains("is the current solar system"), "{jump_err}");
     }
 }

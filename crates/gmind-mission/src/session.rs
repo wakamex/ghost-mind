@@ -963,6 +963,16 @@ struct Session<'a, G: GhostClient> {
 
     escape: EscapeMode,
     cast_plotted: bool,
+    /// When `true`, check `get_cast_status` before starting any mission step and abort any
+    /// unowned plotted/charging cast (set at startup/reconnect and whenever a mission is
+    /// cancelled, replaced, removed, or fails mid-cast).
+    check_orphan_cast: bool,
+    /// True when `check_orphan_cast` was triggered by a mission cancel/removal/failure (so the
+    /// check runs even when no goals remain on the stack).
+    orphan_cast_from_cancel: bool,
+    /// When the daemon first began waiting on an unabortable in-flight orphan cast (bounded at
+    /// 60 s so a stale post-disconnect `formation` phase cannot wedge the daemon forever).
+    orphan_cast_wait_since: Option<Instant>,
     /// The body in whose shade the escape under way is to end.
     escape_occluder: Option<String>,
     /// The bodies that the last escapes ended at, and where others were met, for the next one to go elsewhere.
@@ -1626,6 +1636,8 @@ struct Tick {
     /// Whether `hold_if_stuck` dropped a non-escape moving or casting order (such as `P1:park` or
     /// `bingo-home`), so `shield_at_rest` lowers the shield before it.
     held_own_move: bool,
+    /// Whether `hold_if_stuck` dropped a P0 safety escape cast or flight order while shielded.
+    held_escape_move: bool,
     /// Whether an order that takes long, or a step, has been seen through since the loop looked at the ship.
     is_out_of_date: bool,
 }
@@ -1913,6 +1925,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             flown: false,
             escape: EscapeMode::default(),
             cast_plotted: false,
+            check_orphan_cast: daemon.is_some(),
+            orphan_cast_from_cancel: false,
+            orphan_cast_wait_since: None,
             escape_occluder: None,
             recent_escape_occluders: Vec::new(),
             recent_contacts: Vec::new(),
@@ -2103,13 +2118,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || tick.world.active_feral_fight.as_ref().is_some_and(|f| f.fight);
         if self.options.log.is_some() {
             self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
-            if feral_fighting || self.escape.active {
+            if feral_fighting || (self.escape.active && !self.escape.salves_only) {
                 self.operations.pause(&self.state.goals, Wait::SafetyIntervention);
             } else if is_parking {
                 self.operations.pause(&self.state.goals, Wait::ThermalRecovery);
             }
         }
-        if !is_parking && !feral_fighting {
+        let orphan_cast_active = self.clear_orphan_cast(&mut tick).await;
+        if !is_parking && !feral_fighting && !orphan_cast_active {
             self.check_requirements(&tick.world).await;
             self.ask_goals(&mut tick);
         }
@@ -2399,6 +2415,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         });
         if drop_it {
             let _ = self.under_way.borrow_mut().take();
+            self.check_orphan_cast = true;
+            self.orphan_cast_from_cancel = true;
         }
     }
 
@@ -2446,6 +2464,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 });
                 for g in evicted_goals {
                     changed = true;
+                    if !g.background {
+                        self.check_orphan_cast = true;
+                        self.orphan_cast_from_cancel = true;
+                    }
                     if let Some(sid) = g.script_id.clone() {
                         remember_evicted(&mut self.state.evicted_scripts, sid);
                     }
@@ -2531,6 +2553,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.failures
                         .retain(|id, _| self.state.goals.iter().any(|g| g.id == *id));
                     self.cancel_removed_under_way();
+                    if was_fg {
+                        self.check_orphan_cast = true;
+                        self.orphan_cast_from_cancel = true;
+                    }
                     if was_fg && (was_in_flight || !self.state.goals.iter().any(|g| !g.background)) {
                         self.stop_own_flight().await;
                     }
@@ -3463,12 +3489,112 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
-    /// Stops the ship, unless the flight is another program's: the daemon keeps the lease for as long as its own lasts.
+    /// True when a human pilot or external writer holds manual control (as opposed to the daemon
+    /// running an owner-stacked foreground mission).
+    fn manual_owner_hold(&self) -> bool {
+        self.ship.flown_by_hand
+            || (self.state.owner_held
+                && self.state.owner_held_reason.as_deref()
+                    != Some("owner added a foreground mission to the stack"))
+    }
+
+    /// Stops the ship (and aborts any plotted or charging cast), unless the flight is another
+    /// program's: the daemon keeps the lease for as long as its own lasts.
     async fn stop_own_flight(&mut self) {
         self.release_helm(false).await;
+        if self.manual_owner_hold() {
+            return;
+        }
+        self.check_orphan_cast = true;
+        self.orphan_cast_from_cancel = true;
         if self.client.holds_lease() {
+            let (plotted, under_way) = crate::safety::cast_activity(self.client).await;
+            if plotted || under_way {
+                let _ = self.client.call("cast_abort", json!({})).await;
+            }
             let _ = self.client.call("stop", json!({})).await;
         }
+    }
+
+    /// Checks for and aborts any unowned plotted or charging cast after startup/reconnect or
+    /// mission cancellation/replacement. Returns `true` when an unowned cast is still active
+    /// (for example already committed into transit) so no new mission step begins until it is
+    /// gone or has landed.
+    ///
+    /// Never runs while a human pilot or external writer holds manual control (`flown_by_hand`,
+    /// `daemon_stopped`, or `lease_taken`), so a manual cast is never aborted and stale cancel
+    /// flags cannot linger across manual flight. Owner-stacked foreground missions and persisted
+    /// co-pilot/coordinator `script_claim`s still run this check because the daemon itself flies
+    /// those orders and scripts can only cast through `Session::execute`.
+    async fn clear_orphan_cast(&mut self, tick: &mut Tick) -> bool {
+        if self.manual_owner_hold() {
+            self.check_orphan_cast = false;
+            self.orphan_cast_from_cancel = false;
+            self.orphan_cast_wait_since = None;
+            return false;
+        }
+        if !self.check_orphan_cast
+            || self.is_order_out()
+            || self.escape.active
+            || (self.state.goals.is_empty() && !self.orphan_cast_from_cancel)
+        {
+            return false;
+        }
+        let (plotted, under_way) = crate::safety::cast_activity(self.client).await;
+        if !plotted && !under_way {
+            self.check_orphan_cast = false;
+            self.orphan_cast_from_cancel = false;
+            self.orphan_cast_wait_since = None;
+            self.cast_plotted = false;
+            tick.world.ws.cast_plotted = false;
+            return false;
+        }
+        if self.claim_lease(&tick.world).await {
+            let aborted = self.client.call("cast_abort", json!({})).await;
+            self.options.log_decision(
+                "orphan_cast_aborted",
+                json!({
+                    "plotted": plotted,
+                    "under_way": under_way,
+                    "ok": aborted.is_ok(),
+                    "error": aborted.err().map(|e| format!("{e:#}")),
+                }),
+            );
+        }
+        let (plotted2, under_way2) = crate::safety::cast_activity(self.client).await;
+        if !plotted2 && !under_way2 {
+            self.check_orphan_cast = false;
+            self.orphan_cast_from_cancel = false;
+            self.orphan_cast_wait_since = None;
+            self.cast_plotted = false;
+            tick.world.ws.cast_plotted = false;
+            return false;
+        }
+        if self.daemon.is_none() {
+            // Standalone one-shot `run_mission` already aborted once; do not loop forever when a
+            // synthetic client or failing single step keeps reporting an active cast.
+            self.check_orphan_cast = false;
+            self.orphan_cast_from_cancel = false;
+            self.orphan_cast_wait_since = None;
+            return false;
+        }
+        let since = *self.orphan_cast_wait_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= Duration::from_secs(60) {
+            self.options.log_decision(
+                "orphan_cast_wait_timeout",
+                json!({"plotted": plotted2, "under_way": under_way2, "waited_s": since.elapsed().as_secs()}),
+            );
+            self.check_orphan_cast = false;
+            self.orphan_cast_from_cancel = false;
+            self.orphan_cast_wait_since = None;
+            return false;
+        }
+        self.cast_plotted = true;
+        tick.world.ws.cast_plotted = true;
+        if self.options.log.is_some() {
+            self.operations.pause(&self.state.goals, Wait::CastCharging);
+        }
+        true
     }
 
     // ---- The files beside the stack ----
@@ -4015,7 +4141,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         // Before the ContactTracker runs, so that `parked_ok` of a new mission's step counts from its first tick on.
+        let before_fg_ids: Vec<String> = self
+            .state
+            .goals
+            .iter()
+            .filter(|g| !g.background)
+            .map(|g| g.id.clone())
+            .collect();
         let changes = self.stack.follow(&mut self.state, &mut self.failures, &mut self.status, None, &self.options);
+        if before_fg_ids
+            .iter()
+            .any(|id| !self.state.goals.iter().any(|g| g.id == *id))
+        {
+            self.check_orphan_cast = true;
+            self.orphan_cast_from_cancel = true;
+        }
         self.cancel_removed_under_way();
         self.operations.sync(&mut self.state.goals, self.options.log.as_ref(), false);
         if let Some(outcome) = &mut self.outcome {
@@ -4213,6 +4353,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             held: Vec::new(),
             blocked_slots: HashSet::new(),
             held_own_move: false,
+            held_escape_move: false,
             is_out_of_date: false,
         }))
     }
@@ -6328,8 +6469,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// engine is offline. The game would refuse them, so in danger the ship stays where it is.
     fn hold_if_stuck(&mut self, tick: &mut Tick) {
         let mut stays = "";
-        if self.is_stuck(&tick.world) {
-            let is_shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
+        let is_shielded = self.polls.cached_abilities().is_some_and(shield::is_up);
+        if self.is_stuck(&tick.world) || is_shielded {
             let can_cast = tick.world.ws.ship_powered && !is_shielded;
             let orders = tick.orders.len();
             tick.orders.retain(|order| {
@@ -6339,8 +6480,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     ResourceSlot::CastSlot => can_cast || !is_own(&order.goal_id),
                     _ => true,
                 };
-                if !keep && order.priority > 0 && order_needs_shield_down(order) {
-                    tick.held_own_move = true;
+                if !keep && order_needs_shield_down(order) {
+                    if order.priority == 0 {
+                        tick.held_escape_move = true;
+                    } else {
+                        tick.held_own_move = true;
+                    }
                 }
                 keep
             });
@@ -6357,11 +6502,76 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// shield / hit a threat refusal and latched `self.raise_shield`), raises a fitted Displacement
     /// Shield while resting with nothing about to move, cast, or repair. When `shield_at_rest` is
     /// enabled, also lowers it before any order that needs the ship to move, cast, or repair so
-    /// that order is never refused.
+    /// that order is never refused. During a heat-only escape with the shield raised or rising,
+    /// lowers the shield first (before Thermal Salves while below the 800 K cast limit) when
+    /// no player/raider threat holds the shield up and unshielding lets the ship cast or move to shade.
     fn watch_shield(&mut self, tick: &mut Tick) {
+        if self.escape.active {
+            let below_cast_limit =
+                tick.world.snap.internal_k < ghost_world::thermal::CAST_HEAT_LIMIT_K - 5.0;
+            let heat_only_escape = self.options.auto_escape
+                && self.escape.from_heat
+                && !self.escape.from_someone
+                && !tick.world.ws.docked
+                && tick.world.ws.ship_powered
+                && !self.signals.needs_answers()
+                && tick.world.snap.aggressors.is_empty()
+                && !tick.world.ws.threats.under_active_fire
+                && !tick.world.ws.threats.attacking_me
+                && !tick.world.ws.threats.targeting_me;
+            let can_escape_unshielded = tick.held_escape_move
+                || (below_cast_limit
+                    && ghost_world::cast::can_cast_away(&tick.world.ws, tick.world.has_cast_gear));
+            if heat_only_escape
+                && can_escape_unshielded
+                && let Some(abilities) = self.polls.cached_abilities()
+                && shield::is_up(abilities)
+                && shield::why_it_stays_up(&tick.world.snap, &self.options.limits).is_none()
+            {
+                let has_explicit_shield_step = tick.orders.iter().any(|order| {
+                    matches!(&order.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Shield { .. }))
+                });
+                let needs_power = tick.orders.iter().any(|order| {
+                    order.priority == 0 && matches!(order.command, ShipCommand::SetShipPower { .. })
+                });
+                if !has_explicit_shield_step && !needs_power {
+                    if below_cast_limit {
+                        let before = tick.orders.len();
+                        tick.orders.retain(|order| {
+                            !(order.priority == 0
+                                && order.resource == ResourceSlot::ShipSystem
+                                && matches!(order.command, ShipCommand::UseConsumable { .. }))
+                        });
+                        if tick.orders.len() < before {
+                            self.escape.salve_used_ms = 0;
+                        }
+                    }
+                    let ship_system_busy = tick.orders.iter().any(|order| {
+                        order.priority == 0 && order.resource == ResourceSlot::ShipSystem
+                    });
+                    if !ship_system_busy {
+                        let cmd = ShipCommand::ExecuteStep {
+                            step: Box::new(Step::Shield { up: false, beside_parked: None }),
+                            known_wrecks: Vec::new(),
+                            drill_reach_m: None,
+                            drill_standoff_m: None,
+                            has_following_drill: false,
+                            next_drill_pilot: None,
+                        };
+                        tick.orders.push(CommandProposal {
+                            priority: 0,
+                            goal_id: "P0:safety".into(),
+                            resource: ResourceSlot::ShipSystem,
+                            command: cmd,
+                            reason: "lower Displacement Shield to escape heat".into(),
+                        });
+                    }
+                }
+            }
+            return;
+        }
         if self.daemon.is_none()
             || (!self.options.overlay.shield_at_rest && self.raise_shield.is_none())
-            || self.escape.active
             || tick.world.ws.docked
             || !tick.world.ws.ship_powered
             || self.signals.needs_answers()
@@ -6586,8 +6796,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 continue;
             }
             // Do not advance or launch ship-using goals during an escape or while waiting to leave a broken-off target.
-            // A ship held still behind its Displacement Shield still asks its goal so `shield down` logs why it waits.
-            if (self.escape.active && !tick.world.is_held_still() || self.state.breaks_off_from.is_some())
+            // A ship held still behind its Displacement Shield still asks its goal so `shield down` logs why it waits,
+            // and a heat escape above the cast limit with no shade/motion escape (`salves_only`) lets helpful steps run.
+            if (self.escape.active && !tick.world.is_held_still() && !self.escape.salves_only
+                || self.state.breaks_off_from.is_some())
                 && goal.needs_ship()
             {
                 is_first = false;
@@ -7143,6 +7355,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
         options.limits.parked_ok_limit = parked_ok;
         options.limits.beside_parked =
             active_step_beside_parked(&self.state.goals, tick.world.snap.solar_system_id);
+        options.limits.allow_hot_salved_step = self.escape.active
+            && self.escape.salves_only
+            && matches!(
+                &win.command,
+                ShipCommand::ExecuteStep { step, .. }
+                    if matches!(
+                        step.as_ref(),
+                        Step::Travel { .. }
+                            | Step::Shade { .. }
+                            | Step::CanPut { .. }
+                            | Step::CanTake { .. }
+                            | Step::MoveCargo { .. }
+                            | Step::Use { .. }
+                            | Step::Craft { .. }
+                            | Step::FinishOrders { .. }
+                            | Step::Call { .. }
+                    )
+            );
         let kept = progress_of(&mut self.state.goals, &win.goal_id).map(|kept| kept.clone()).unwrap_or_default();
         options.progress = Arc::new(Progress::from(kept));
         let action = options.log.as_ref().map(|log| self.operations.begin(&win, log));
@@ -7163,6 +7393,29 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // These can have taken the ship anywhere.
         if matches!(win.command, ShipCommand::ExecuteStep { .. } | ShipCommand::EscapeCast) {
             self.polls.forget_surroundings();
+        }
+        // If a cast-capable step ended with an error or its goal was removed/replaced while it
+        // ran, verify via get_cast_status that no plotted or charging cast was left behind.
+        let is_cast_cmd = matches!(win.command, ShipCommand::EscapeCast)
+            || matches!(
+                &win.command,
+                ShipCommand::ExecuteStep { step, .. }
+                    if matches!(
+                        step.as_ref(),
+                        Step::Cast { .. }
+                            | Step::GoHome { .. }
+                            | Step::Jump { .. }
+                            | Step::LaidCast { .. }
+                            | Step::DuoCast { .. }
+                    )
+            );
+        if is_cast_cmd
+            && (ended.is_err()
+                || (!is_own(&win.goal_id)
+                    && !self.state.goals.iter().any(|g| g.id == win.goal_id)))
+        {
+            self.check_orphan_cast = true;
+            self.orphan_cast_from_cancel = true;
         }
         // The next look has to tell whether the unit runs now.
         if win.resource == ResourceSlot::RepairUnit
@@ -7614,6 +7867,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if matches!(step.as_ref(), Step::BoardShip { .. }) {
                     self.last_live_ship_item_id = None;
                 }
+                if matches!(step.as_ref(), Step::Shield { up: false, .. }) {
+                    self.escape.cast_backoff_until_ms = 0;
+                }
                 if win.goal_id == "P1:fuel_guard" {
                     if found["loads"].as_u64().unwrap_or(0) > 0 {
                         self.ship.fuel_guard_stalled = None;
@@ -7635,6 +7891,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
         clear_goal_in_flight(&mut self.state.goals, &win.goal_id);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
+        }
+        if matches!(win.command, ShipCommand::EscapeCast)
+            || matches!(
+                &win.command,
+                ShipCommand::ExecuteStep { step, .. }
+                    if matches!(
+                        step.as_ref(),
+                        Step::Cast { .. }
+                            | Step::GoHome { .. }
+                            | Step::Jump { .. }
+                            | Step::LaidCast { .. }
+                            | Step::DuoCast { .. }
+                    )
+            )
+        {
+            self.check_orphan_cast = true;
+            self.orphan_cast_from_cancel = true;
         }
         // The machine can have a job that somebody else has started.
         if is_for_machine(win) {
@@ -7798,6 +8071,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "CreationCargoNoContainer",
                 "can_put failed:",
                 "too_hot:",
+                "refusing to raise Displacement Shield",
+                "is the current solar system",
                 "no cargo container aboard accepts",
                 "has no cargo container that accepts",
                 "changed ship",

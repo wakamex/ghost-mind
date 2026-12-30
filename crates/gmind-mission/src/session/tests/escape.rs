@@ -2481,4 +2481,243 @@ async fn boosterless_leap_and_enclosing_structure_do_not_loop_company_leap_escap
     assert!(indoors.engaged.is_empty(), "ship inside enclosing structure must never fire a Company Leap into walls");
 }
 
+fn sun_without_shade(sunny_k: f64) -> LeapGame {
+    let mut game = game_in_sunlight(777.0);
+    (game.rock, game.sunny_k) = (Some(([501_505.0, 0.0, 9e9], 325.0)), sunny_k);
+    game
+}
+
+#[tokio::test(start_paused = true)]
+async fn heat_escape_with_raised_shield_lowers_shield_before_salves_and_casts_away() {
+    // Ship in 1,247 K sunlight at 650 K internal (below 800 K cast limit) with Shield::up(),
+    // Thermal Salves aboard, Cast gear fitted, and NO hostile players/raiders:
+    // lowering the shield must be the first P0 act (before wrapping Salves), followed by EscapeCast.
+    let mut game = sun_without_shade(650.0);
+    game.sun_k = 1_247.0;
+    game.shield = Some(Shield::up());
+    game.fit_cast_gear();
+    game.mock.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 77, "type_name": "Thermal Salve", "quantity": 5.0}]}),
+    );
+    let (_, log) = watch_game(&mut game, "heat_shield_drop_first", 60, None).await;
+    let arbiter_orders: Vec<(String, String)> = named(&log, "arbiter")
+        .iter()
+        .map(|p| {
+            (
+                p["goal_id"].as_str().unwrap_or("").to_owned(),
+                p["reason"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    let drop_idx = arbiter_orders
+        .iter()
+        .position(|(g, r)| g == "P0:safety" && r.contains("lower Displacement Shield"))
+        .unwrap_or_else(|| panic!("expected P0:safety to lower shield for heat escape: {arbiter_orders:?}"));
+    if let Some(salve_idx) = arbiter_orders
+        .iter()
+        .position(|(g, r)| g == "P0:safety" && r.contains("Thermal Salve"))
+    {
+        assert!(
+            drop_idx < salve_idx,
+            "lowering shield must come BEFORE Thermal Salves while below 800 K cast limit: {arbiter_orders:?}"
+        );
+    }
+    assert!(
+        !game.casts.is_empty(),
+        "after lowering shield below 800 K, ship must EscapeCast out of 1,247 K sun: {arbiter_orders:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn above_cast_limit_heat_escape_wraps_salves_without_blocking_craft_or_helpful_steps() {
+    // Ship at 1,050 K internal (above 800 K cast limit) in 1,247 K open sunlight with no shade:
+    // EscapeMode wraps Thermal Salves but must NOT block Thermal Salve crafting, jettison, or
+    // short flights.
+    let mut game = sun_without_shade(1_050.0);
+    game.sun_k = 1_247.0;
+    game.fit_cast_gear();
+    game.mock.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 77, "type_name": "Thermal Salve", "quantity": 5.0}]}),
+    );
+    game.mock.set_default(
+        "list_industry",
+        json!({"modules": [{"module_id": 91, "name": "Emergency Printer", "online": true, "job": null}]}),
+    );
+    game.mock.set_default(
+        "list_recipes",
+        json!({"recipes": [{"recipe_id": 42, "inputs_per_run": [], "outputs_per_run": []}]}),
+    );
+    game.mock.set_default("start_job", json!({"started": true, "runs": 5}));
+    game.mock.set_default("use_item", json!({"ok": true}));
+    let nearby = add(game.position, [0.0, 500.0, 0.0]);
+    let mission = json!([
+        {"do": "craft", "module": "Emergency Printer", "recipe_id": 42, "runs": 5, "leave": true},
+        {"do": "travel", "point": nearby}
+    ])
+    .to_string();
+    let (_, log) = watch_game(&mut game, "hot_salves_only_allows_craft", 40, Some(&mission)).await;
+    assert!(
+        named(&log, "arbiter")
+            .iter()
+            .any(|p| p["reason"].as_str().is_some_and(|r| r.contains("Thermal Salve"))),
+        "P0:safety must keep wrapping Thermal Salves above 800 K"
+    );
+    assert!(
+        named(&log, "arbiter")
+            .iter()
+            .any(|p| p["reason"].as_str().is_some_and(|r| r.contains("start craft recipe 42"))),
+        "above 800 K with no shade, Escape must not block crafting Thermal Salves: {:?}",
+        named(&log, "arbiter")
+    );
+    assert_eq!(
+        named(&log, "mission_done").len(),
+        1,
+        "both Thermal Salve craft and short flight must complete above 800 K while Salves wrap: {:?}",
+        named(&log, "arbiter")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
+    // 1. Daemon starts/reconnects while an unowned cast is charging (simulated directly in
+    //    LeapGame via cast_plot + align + cast_commit before Session::begin): daemon must call
+    //    cast_abort so the ship never teleports away and go_home completes cleanly at home.
+    let (mut game, _) = game_at_rest();
+    game.fit_cast_gear();
+    let home = game.position;
+    let far = add(home, [200_000_000.0, 0.0, 0.0]);
+    game.call(
+        "cast_plot",
+        json!({"target_id": 0, "x": far[0], "y": far[1], "z": far[2], "distance": 200_000_000.0}),
+    )
+    .await
+    .unwrap();
+    game.pass(4.0).await;
+    game.call("cast_commit", json!({})).await.unwrap();
+    let status_before = game.call("get_cast_status", json!({})).await.unwrap();
+    assert_eq!(status_before["charging"], true, "cast must be charging before reconnect: {status_before}");
+
+    let mission = json!([{"do": "go_home", "point": home, "shade": false}]).to_string();
+    let (_, log) = watch_game(&mut game, "orphan_cast_abort_reconnect", 20, Some(&mission)).await;
+    assert!(
+        !named(&log, "orphan_cast_aborted").is_empty(),
+        "reconnect must abort an unowned charging cast: {:?}",
+        named(&log, "arbiter")
+    );
+    assert!(
+        norm(sub(game.position, home)) < 1.0,
+        "aborted orphan cast must not carry ship away from home: ended {:?}",
+        game.position
+    );
+    assert_eq!(
+        named(&log, "mission_done").len(),
+        1,
+        "after unowned cast is confirmed aborted, go_home must complete cleanly"
+    );
+
+    // 2. When the unowned cast is already past charge (in formation/transit, where cast_abort
+    //    is refused by the game), the daemon holds off starting go_home until the cast lands;
+    //    then go_home sees the ship is no longer at home and flies/casts it back instead of
+    //    falsely reporting already_home.
+    let (mut transit, _) = game_at_rest();
+    transit.fit_cast_gear();
+    let home2 = transit.position;
+    let far2 = add(home2, [200_000_000.0, 0.0, 0.0]);
+    transit
+        .call(
+            "cast_plot",
+            json!({"target_id": 0, "x": far2[0], "y": far2[1], "z": far2[2], "distance": 200_000_000.0}),
+        )
+        .await
+        .unwrap();
+    transit.pass(4.0).await;
+    let committed = transit.call("cast_commit", json!({})).await.unwrap();
+    let charge_s = committed["charge_s"].as_f64().unwrap_or(8.0);
+    transit.pass(charge_s + 0.5).await;
+    let st_transit = transit.call("get_cast_status", json!({})).await.unwrap();
+    assert!(
+        matches!(st_transit["phase"]["name"].as_str(), Some("formation" | "transit")),
+        "expected formation/transit phase before reconnect: {st_transit}"
+    );
+    let mission2 = json!([{"do": "go_home", "point": home2, "shade": false}]).to_string();
+    let (_, log2) = watch_game(&mut transit, "orphan_cast_transit_wait", 45, Some(&mission2)).await;
+    assert!(
+        !named(&log2, "orphan_cast_aborted").is_empty(),
+        "must detect and attempt abort on unowned in-flight cast"
+    );
+    let go_home_done = named(&log2, "go_home_completed");
+    assert!(
+        go_home_done.iter().all(|p| p["already_home"] != true),
+        "go_home must never claim already_home while an unowned cast is carrying the ship away: {go_home_done:?}"
+    );
+
+    // 3. When the owner holds manual control (`owner_held == true` with `"flown_by_hand"` in
+    //    persisted daemon_state.json), even with a queued goal in daemon_state.json, the daemon
+    //    must never claim the writer lease or abort the human pilot's charging cast.
+    let (mut manual, _) = game_at_rest();
+    manual.fit_cast_gear();
+    let home3 = manual.position;
+    let far3 = add(home3, [200_000_000.0, 0.0, 0.0]);
+    manual
+        .call(
+            "cast_plot",
+            json!({"target_id": 0, "x": far3[0], "y": far3[1], "z": far3[2], "distance": 200_000_000.0}),
+        )
+        .await
+        .unwrap();
+    manual.pass(4.0).await;
+    manual.call("cast_commit", json!({})).await.unwrap();
+    let dir3 = temp_dir("orphan_cast_owner_held");
+    let mut persisted = crate::arbiter::ArbiterState::default();
+    persisted.set_owner_held("flown_by_hand");
+    persisted.goals.push(crate::arbiter::ActiveGoal {
+        execution_id: None,
+        assignment_id: None,
+        order_id: Some("remote-script-order".into()),
+        script_id: Some("remote-script".into()),
+        id: "remote-script-order".into(),
+        priority: 2,
+        mission_sha256: None,
+        background: false,
+        requires: crate::mission::Requirements::default(),
+        parked_ok: std::collections::BTreeMap::new(),
+        allowed_scopes: Vec::new(),
+        when_attacked: None,
+        max_death_chance: None,
+        avoid_zones: Vec::new(),
+        goal: crate::arbiter::GoalKind::Sequence {
+            steps: vec![crate::arbiter::GoalKind::DelegatedStep {
+                step: Box::new(crate::step::Step::GoHome {
+                    system_id: None,
+                    system_name: None,
+                    point: Some(home3),
+                    refuel: false,
+                    shade: false,
+                }),
+                completed: false,
+                in_flight: false,
+                recovered_in_flight: false,
+                progress: Value::Null,
+                next: None,
+            }],
+            cursor: 0,
+        },
+    });
+    std::fs::write(
+        dir3.join("daemon_state.json"),
+        serde_json::to_string(&persisted).unwrap(),
+    )
+    .unwrap();
+    let (_, log3) = Box::pin(watch_session(&mut manual, &dir3, 10, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir3);
+    assert!(
+        named(&log3, "orphan_cast_aborted").is_empty(),
+        "owner_held ship must never abort the human pilot's charging cast: {log3:?}"
+    );
+    assert_eq!(manual.aborts, 0, "must not call cast_abort when owner_held");
+}
+
+
 

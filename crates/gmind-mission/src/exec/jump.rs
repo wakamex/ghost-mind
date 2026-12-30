@@ -426,6 +426,17 @@ pub(crate) async fn execute_jump(
     let mut cast = Value::Null;
     let (snap, gate) = loop {
         let snap = read_safety_snapshot(client, &options.limits).await?;
+        if let Some(g) = gate_to
+            && crate::resolve::is_current_solar_system(
+                client,
+                g,
+                Some(snap.solar_system_id),
+                options.atlas.as_ref(),
+            )
+            .await
+        {
+            bail!("gate_to \"{g}\" is the current solar system");
+        }
         ensure_certified(
             "jump",
             certify_jump_live(client, &snap, &options.overlay.avoid_zones).await,

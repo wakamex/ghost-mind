@@ -165,6 +165,66 @@ async fn see_again(client: &mut impl GhostClient, options: &RunOptions) -> Resul
     see(client).await
 }
 
+/// Whether the ship stands in overheating sunlight where raising the Displacement Shield would
+/// pin it in lethal heat.
+fn in_overheating_sunlight(snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
+    if snap.is_shaded(limits.sunlit_k) {
+        return false;
+    }
+    (snap.overheat_at_k > 0.0 && snap.external_k >= snap.overheat_at_k)
+        || snap.heat_grace > 0.0
+        || snap.heat_triggered
+        || snap.is_at_sunlit_overheat_margin(limits)
+}
+
+/// Whether the ship was moved by a cast since `step_started` (solar system change, >= 50 km jump,
+/// or a `cast_arrived` event recorded after the step began).
+fn moved_by_cast(
+    start_sys: u64,
+    start_pos: Option<[f64; 3]>,
+    cur: &SafetySnapshot,
+    client: &impl GhostClient,
+    step_started: Instant,
+) -> bool {
+    if start_sys != 0 && cur.solar_system_id != 0 && cur.solar_system_id != start_sys {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (start_pos, cur.position) {
+        let dist = ghost_world::shapes::norm(ghost_world::shapes::sub(b, a));
+        if dist >= 50_000.0 {
+            return true;
+        }
+    }
+    client
+        .recent_events("cast_arrived", step_started.elapsed().saturating_add(Duration::from_secs(1)))
+        .is_some_and(|evs| !evs.is_empty())
+}
+
+async fn check_raise_allowed(
+    client: &mut impl GhostClient,
+    start_sys: u64,
+    start_pos: Option<[f64; 3]>,
+    step_started: Instant,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let cur = ctx.read(client).await?;
+    if moved_by_cast(start_sys, start_pos, &cur, client, step_started) {
+        bail!("refusing to raise Displacement Shield: ship was moved by a cast");
+    }
+    if in_overheating_sunlight(&cur, &ctx.limits) {
+        bail!(
+            "refusing to raise Displacement Shield in overheating sunlight ({:.0} K external, {:.0} K internal, overheat {:.0} K)",
+            cur.external_k,
+            cur.internal_k,
+            cur.overheat_at_k
+        );
+    }
+    if crate::safety::cast_activity(client).await.1 {
+        bail!("refusing to raise Displacement Shield while a cast is charging or in transit");
+    }
+    Ok(())
+}
+
 /// Executes `Step::Shield`. Returns once the ship shows that the shield is up, by standing still, or that it has dropped,
 /// by being able to move.
 pub(crate) async fn execute_shield(
@@ -176,11 +236,31 @@ pub(crate) async fn execute_shield(
     let (goes, command) = if up { ("up", "activate_module") } else { ("down", "deactivate_module") };
     let mut seen = see(client).await?;
     let is_ordered = seen.is_up != up;
+    let step_started = Instant::now();
+    let (start_sys, start_pos) = if is_ordered && up {
+        let initial = ctx.read(client).await?;
+        let (sys, pos) = (initial.solar_system_id, initial.position);
+        if in_overheating_sunlight(&initial, &ctx.limits) {
+            bail!(
+                "refusing to raise Displacement Shield in overheating sunlight ({:.0} K external, {:.0} K internal, overheat {:.0} K)",
+                initial.external_k,
+                initial.internal_k,
+                initial.overheat_at_k
+            );
+        }
+        if crate::safety::cast_activity(client).await.1 {
+            bail!("refusing to raise Displacement Shield while a cast is charging or in transit");
+        }
+        (sys, pos)
+    } else {
+        (0, None)
+    };
     if is_ordered && up {
         let ends = Instant::now() + COOLS_WITHIN;
         while seen.cools {
             ensure!(Instant::now() < ends, "the shield still cannot go up again");
             ctx.watch(client, &[], options.poll_interval, "waiting until the shield can go up again").await?;
+            check_raise_allowed(client, start_sys, start_pos, step_started, ctx).await?;
             seen = see(client).await?;
         }
     } else if is_ordered && let Some(why) = why_it_stays_up(&ctx.read(client).await?, &ctx.limits) {
@@ -188,6 +268,7 @@ pub(crate) async fn execute_shield(
     }
 
     if is_ordered && up {
+        check_raise_allowed(client, start_sys, start_pos, step_started, ctx).await?;
         ensure_uncloaked(client, ctx, "shield").await?;
     }
     let _shield_wait = ctx
@@ -200,6 +281,9 @@ pub(crate) async fn execute_shield(
     let mut broke_cloak = false;
     while seen.is_up != up {
         ensure!(Instant::now() < ends, "nothing comes of the order for the shield to go {goes}");
+        if up {
+            check_raise_allowed(client, start_sys, start_pos, step_started, ctx).await?;
+        }
         let started = Instant::now();
         if let Err(err) = client.call(command, json!({"module_id": seen.module_id})).await {
             if up
@@ -222,6 +306,19 @@ pub(crate) async fn execute_shield(
     }
     let ends = Instant::now() + MOVES_WITHIN;
     while seen.can_move == up {
+        if up {
+            let cur = ctx.read(client).await?;
+            if moved_by_cast(start_sys, start_pos, &cur, client, step_started)
+                || in_overheating_sunlight(&cur, &ctx.limits)
+            {
+                let _ = client.call("deactivate_module", json!({"module_id": seen.module_id})).await;
+                bail!(
+                    "refusing to raise Displacement Shield: ship moved by a cast or entered overheating sunlight ({:.0} K external, {:.0} K internal)",
+                    cur.external_k,
+                    cur.internal_k
+                );
+            }
+        }
         ensure!(seen.is_up == up, "somebody has ordered the shield back while it went {goes}");
         ensure!(Instant::now() < ends, "the shield goes {goes}, but the ship does not show it");
         seen = see_again(client, options).await?;
@@ -369,6 +466,103 @@ mod tests {
         assert!(
             why_it_stays_up(&snap2, &default_limits).is_none(),
             "known raised target shield (+8 s) at 23.0 km must let shield down proceed at default 10%"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shield_up_refuses_in_overheating_sunlight_when_cast_charging_or_moved_by_cast() {
+        let opts = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() };
+
+        // 1. Standing in 1,247 K overheating sunlight -> refuses without calling activate_module.
+        let mut hot = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut hot);
+        hot.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": false}
+            ]}),
+        );
+        hot.set_default(
+            "get_temperature",
+            json!({"external": 1_247.0, "internal": 420.0, "overheat_at": 500.0}),
+        );
+        let err = execute_shield(&mut hot, true, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect_err("shield up in 1,247 K sunlight must refuse")
+            .to_string();
+        assert!(err.contains("overheating sunlight"), "{err}");
+        assert!(
+            hot.history().iter().all(|c| c.command != "activate_module"),
+            "must not activate shield in overheating sunlight"
+        );
+
+        // 2. While a cast is charging (even in shade) -> refuses without calling activate_module.
+        let mut charging = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut charging);
+        charging.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 120.0, "overheat_at": 500.0}),
+        );
+        charging.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": false}
+            ]}),
+        );
+        charging.set_default(
+            "get_cast_status",
+            json!({"plotted": false, "charging": true, "phase": {"name": "charge", "left_s": 5.0}}),
+        );
+        let err2 = execute_shield(&mut charging, true, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect_err("shield up while cast charging must refuse")
+            .to_string();
+        assert!(err2.contains("cast is charging"), "{err2}");
+        assert!(
+            charging.history().iter().all(|c| c.command != "activate_module"),
+            "must not activate shield while cast is charging"
+        );
+
+        // 3. Ship starts shaded at home while shield cools down, then moves 200 km via cast
+        //    before cooldown ends -> refuses without calling activate_module.
+        let mut moved = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut moved);
+        moved.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 120.0, "overheat_at": 500.0}),
+        );
+        moved.push_reply(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": true}
+            ]}),
+        );
+        moved.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": false}
+            ]}),
+        );
+        moved.push_reply(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0}),
+        );
+        moved.push_reply(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0}),
+        );
+        moved.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [200_000.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0}),
+        );
+        let err3 = execute_shield(&mut moved, true, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect_err("shield up after cast moved ship must refuse")
+            .to_string();
+        assert!(err3.contains("moved by a cast"), "{err3}");
+        assert!(
+            moved.history().iter().all(|c| c.command != "activate_module"),
+            "must not activate shield after ship was moved by a cast"
         );
     }
 }

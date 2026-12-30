@@ -404,7 +404,10 @@ pub fn evaluate_step_safety(
             None => "hit by someone who may be no raider, with other players in view".into(),
         });
     }
-    let at_overheat_margin = snapshot.is_at_sunlit_overheat_margin(limits);
+    let salved_heat_bypass = limits.allow_hot_salved_step
+        && snapshot.internal_k < ghost_world::thermal::SHIP_CRITICAL_TEMP_K - 100.0
+        && (snapshot.heat_immune || snapshot.heat_grace < 0.5);
+    let at_overheat_margin = !salved_heat_bypass && snapshot.is_at_sunlit_overheat_margin(limits);
     if at_overheat_margin {
         reasons.push(format!(
             "internal temperature {:.1} K reached warning margin ({:.1} K below overheat {:.1} K) in sunlight",
@@ -440,7 +443,7 @@ pub fn evaluate_step_safety(
             contact: SafetyContact::Heat,
             plan: Some(_),
             reason,
-        } if !at_overheat_margin && !snapshot.is_shaded(limits.sunlit_k) => {
+        } if !salved_heat_bypass && !at_overheat_margin && !snapshot.is_shaded(limits.sunlit_k) => {
             reasons.push(reason);
         }
         _ => {}

@@ -380,6 +380,16 @@ async fn execute_cast_depth(
     let snap = read_safety_snapshot(client, &options.limits).await?;
     let here = snap.position.unwrap_or([0.0; 3]);
     let (args, dest_pos, resolved_tid, hop_dist, label) = if let Some(g) = gate_to {
+        if crate::resolve::is_current_solar_system(
+            client,
+            g,
+            Some(snap.solar_system_id),
+            options.atlas.as_ref(),
+        )
+        .await
+        {
+            bail!("gate_to \"{g}\" is the current solar system");
+        }
         match resolve_stargate(client, g).await {
             Ok(gate) => {
                 let tid = gate
@@ -2007,6 +2017,11 @@ async fn commit_and_land_cast(
                 saw_active_charge = true;
                 cleared_without_arrival_polls = 0;
                 if parsed.phase_name.as_deref() == Some("charge") {
+                    if let Some(reason) = crate::exec::escape::stop_asked(options)
+                        && client.call("cast_abort", json!({})).await.is_ok()
+                    {
+                        bail!("cast aborted because step was stopped during charge: {reason}");
+                    }
                     // The later it is, the better is known where the ship will come to rest, from where the cast leaves.
                     let left_s = parsed.phase_left_s.unwrap_or(0.0) - LAST_CHECK_S;
                     if left_s > 0.0 {

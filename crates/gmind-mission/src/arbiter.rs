@@ -1230,6 +1230,10 @@ pub struct EscapeMode {
     pub from_heat: bool,
     /// Previous `(internal_k, now_ms)` sample used to detect when shade cooling has plateaued.
     pub cool_sample: Option<(f64, u64)>,
+    /// True on ticks where a heat-only escape above the 800 K cast limit has no shade or motion
+    /// escape available and can only wrap Thermal Salves, so helpful steps (Thermal Salve craft,
+    /// jettison, short flights) are not blocked.
+    pub salves_only: bool,
 }
 
 /// The goal id of an escape's order to give the ship its power back.
@@ -1411,6 +1415,7 @@ impl EscapeMode {
         base_hull: f64,
         options: &RunOptions,
     ) -> EscapeTick {
+        self.salves_only = false;
         let leapt_on = std::mem::take(&mut self.leaps_on);
         let is_hunted = self.is_hunted(world);
         let is_needed = self.is_needed(world, base_hull, &options.limits);
@@ -2078,6 +2083,38 @@ impl EscapeMode {
                     .take()
                     .unwrap_or_else(|| "Heat".into());
                 return EscapeTick::Resolved { drop_foreground: false, contact_label };
+            }
+            let has_escape_motion = proposals.iter().any(|p| {
+                matches!(
+                    p.command,
+                    ShipCommand::FlyToPoint { .. }
+                        | ShipCommand::EscapeCast
+                        | ShipCommand::EngageTarget { .. }
+                        | ShipCommand::DeactivateLeap
+                )
+            });
+            let above_cast_limit =
+                world.snap.internal_k >= ghost_world::thermal::CAST_HEAT_LIMIT_K - 5.0;
+            let salves_only_heat_escape = self.from_heat
+                && above_cast_limit
+                && !self.from_someone
+                && world.snap.aggressors.is_empty()
+                && !world.ws.threats.under_active_fire
+                && !world.ws.threats.attacking_me
+                && !world.ws.threats.targeting_me
+                && !has_escape_motion
+                && !world.ws.leaping
+                && !self.is_leaping
+                && !self.leaps_on
+                && self.last_escape_fly.is_none();
+            if salves_only_heat_escape {
+                self.salves_only = true;
+                blocked.remove(&ResourceSlot::HullMotion);
+                blocked.remove(&ResourceSlot::CargoTransfer);
+                blocked.remove(&ResourceSlot::ShipSystem);
+                for slot in world.industry.values() {
+                    blocked.remove(&slot.resource());
+                }
             }
             return EscapeTick::Active {
                 proposals,

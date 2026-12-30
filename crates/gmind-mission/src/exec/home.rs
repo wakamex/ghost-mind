@@ -319,6 +319,23 @@ pub(crate) async fn execute_go_home(
 
     // Short-circuit immediately when already at home (in the home system, within
     // HOME_ARRIVAL_RADIUS_M of target_point when configured, and shaded when shade = true).
+    // Never count go_home as done while a cast is charging/forming/in transit that is about to
+    // carry the ship away from home: wait for it to finish, then re-read the post-cast location.
+    let at_home_radius_m = if home_opts.has_following_drill {
+        GO_HOME_TRANSIT_GAP_M
+    } else {
+        crate::fuel::HOME_ARRIVAL_RADIUS_M
+    };
+    let is_at_home = |snap: &crate::safety::SafetySnapshot, in_home_sys: bool| -> bool {
+        let near_home = match target_point {
+            Some(hp) => snap
+                .position
+                .is_some_and(|p| norm(sub(hp, p)) <= at_home_radius_m),
+            None => true,
+        };
+        let shaded_ok = !shade || snap.is_shaded(home_opts.limits.sunlit_k);
+        in_home_sys && near_home && shaded_ok
+    };
     let initially_in_home_sys = match (target_sys_id, target_sys_name.as_deref()) {
         (Some(want_id), _) => snap.solar_system_id == want_id,
         (None, Some(want_name)) => client
@@ -329,33 +346,55 @@ pub(crate) async fn execute_go_home(
             .is_some_and(|cur_name| cur_name.eq_ignore_ascii_case(want_name)),
         (None, None) => true,
     };
-    let at_home_radius_m = if home_opts.has_following_drill {
-        GO_HOME_TRANSIT_GAP_M
-    } else {
-        crate::fuel::HOME_ARRIVAL_RADIUS_M
-    };
-    let initially_near_home = match target_point {
-        Some(hp) => snap
-            .position
-            .is_some_and(|p| norm(sub(hp, p)) <= at_home_radius_m),
-        None => true,
-    };
-    let initially_shaded = !shade || snap.is_shaded(home_opts.limits.sunlit_k);
-    if initially_in_home_sys && initially_near_home && initially_shaded {
-        let summary = json!({
-            "action": "go_home",
-            "skipped": false,
-            "went_home": true,
-            "already_home": true,
-            "hops_jumped": 0,
-            "route_taken": [],
-            "final_system_id": snap.solar_system_id,
-            "shaded": snap.is_shaded(home_opts.limits.sunlit_k),
-        });
-        if let Some(ref sink) = home_opts.log {
-            sink.write("decision", "go_home_completed", summary.clone());
+    if is_at_home(&snap, initially_in_home_sys) {
+        let mut waited_for_cast = false;
+        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::safety::cast_activity(client).await.1 {
+            waited_for_cast = true;
+            if let Some(reason) = crate::exec::escape::stop_asked(&home_opts) {
+                bail!("go_home stopped while waiting for charging cast: {reason}");
+            }
+            if tokio::time::Instant::now() >= wait_deadline {
+                bail!("go_home timed out waiting for an active cast to finish before verifying location");
+            }
+            crate::exec::pace::wait_out(
+                client,
+                crate::exec::pace::up_to(std::time::Duration::from_secs(1), home_opts.poll_interval),
+            )
+            .await;
         }
-        return Ok(summary);
+        let still_home = if waited_for_cast {
+            snap = read_safety_snapshot(client, &home_opts.limits).await?;
+            let in_sys_now = match (target_sys_id, target_sys_name.as_deref()) {
+                (Some(want_id), _) => snap.solar_system_id == want_id,
+                (None, Some(want_name)) => client
+                    .call("get_map_info", json!({"system": ""}))
+                    .await
+                    .ok()
+                    .and_then(|m| extract_system_security(&m).0)
+                    .is_some_and(|cur_name| cur_name.eq_ignore_ascii_case(want_name)),
+                (None, None) => true,
+            };
+            is_at_home(&snap, in_sys_now)
+        } else {
+            true
+        };
+        if still_home {
+            let summary = json!({
+                "action": "go_home",
+                "skipped": false,
+                "went_home": true,
+                "already_home": true,
+                "hops_jumped": 0,
+                "route_taken": [],
+                "final_system_id": snap.solar_system_id,
+                "shaded": snap.is_shaded(home_opts.limits.sunlit_k),
+            });
+            if let Some(ref sink) = home_opts.log {
+                sink.write("decision", "go_home_completed", summary.clone());
+            }
+            return Ok(summary);
+        }
     }
 
     for _ in 0..MAX_GO_HOME_HOPS {
@@ -817,5 +856,67 @@ mod tests {
             "must not mix overlay home_system_name into explicit system_id target: {err}"
         );
         assert!(err.contains("laid_cast"), "must explain unbridged Stargate gap: {err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_home_waits_for_charging_cast_and_does_not_claim_already_home() {
+        const HOME: [f64; 3] = [10_000.0, 0.0, 0.0];
+        const FAR_AWAY: [f64; 3] = [250_000_000.0, 0.0, 0.0];
+        let mut client = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut client);
+        // First two cast_status reads show an active charging cast; third shows it has landed.
+        client.push_reply(
+            "get_cast_status",
+            json!({"plotted": false, "charging": true, "phase": {"name": "charge", "left_s": 2.0}}),
+        );
+        client.push_reply(
+            "get_cast_status",
+            json!({"plotted": false, "charging": false, "phase": {"name": "transit", "left_s": 1.0}}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"plotted": false, "charging": false, "phase": null, "arrival": {"outcome": "off_target", "off_m": 200_000_000.0}}),
+        );
+        // First ship_state read shows the ship still at HOME while the cast is charging/transiting;
+        // once the cast finishes, get_ship_state reports FAR_AWAY so go_home must NOT falsely
+        // return already_home: true.
+        client.push_reply(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 30_000_001, "position": HOME, "speed": 0.0}),
+        );
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 30_000_001, "position": FAR_AWAY, "speed": 0.0}),
+        );
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        let opts = RunOptions {
+            poll_interval: Duration::from_secs(1),
+            ..RunOptions::default()
+        };
+        let res = execute_go_home(
+            &mut client,
+            Some(30_000_001),
+            None,
+            Some(HOME),
+            false,
+            false,
+            0.0,
+            &opts,
+        )
+        .await;
+        let cast_status_polls = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_cast_status")
+            .count();
+        assert!(
+            cast_status_polls >= 3,
+            "go_home must wait until charging/transit cast finishes, saw {cast_status_polls} polls"
+        );
+        assert!(
+            res.as_ref().is_err() || res.as_ref().unwrap()["already_home"] != true,
+            "go_home must not claim already_home after cast carried ship away: {res:?}"
+        );
     }
 }

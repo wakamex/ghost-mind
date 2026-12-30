@@ -129,6 +129,10 @@ pub struct SafetyLimits {
     /// non-attacking player ships beyond 5 km with verified speed `< 5 m/s` are excluded from
     /// passive threat/group-fire refusal; any movement, lock, or attack still triggers refusal/escape.
     pub beside_parked: bool,
+    /// When `true` (heat escape above the 800 K cast limit with no shade/motion escape available),
+    /// helpful steps such as a short flight or cargo transfer are not aborted for heat while
+    /// below critical hull temperature (`1,400 K`) and protected by a Thermal Salve or low grace.
+    pub allow_hot_salved_step: bool,
 }
 
 impl SafetyLimits {
@@ -179,6 +183,7 @@ impl Default for SafetyLimits {
             max_death_chance: crate::group_fire::MAX_DEATH_CHANCE,
             in_fight: false,
             beside_parked: false,
+            allow_hot_salved_step: false,
         }
     }
 }
@@ -2448,8 +2453,16 @@ async fn see_surroundings(
 
 /// Whether a cast is plotted, which keeps the Leap from engaging.
 pub(crate) async fn is_cast_plotted(client: &mut impl GhostClient) -> bool {
+    cast_activity(client).await.0
+}
+
+/// Returns `(plotted, under_way)` from `get_cast_status`.
+///
+/// `under_way` is true while a committed cast is charging, forming, or in transit.
+pub(crate) async fn cast_activity(client: &mut impl GhostClient) -> (bool, bool) {
     let status = client.call("get_cast_status", json!({})).await.unwrap_or_default();
-    ghost_world::cast::parse_cast_status(&status).is_some_and(|cast| cast.plotted)
+    ghost_world::cast::parse_cast_status(&status)
+        .map_or((false, false), |cast| (cast.plotted, cast.under_way()))
 }
 
 /// Reads what the guard needs every second (`get_ship_state`, `get_shell_status`, `get_vitals`,
