@@ -1225,6 +1225,7 @@ impl ScriptTransport for CommsScriptTransport {
                 when_attacked: opts.when_attacked,
                 max_death_chance: opts.max_death_chance,
                 avoid_zones: opts.avoid_zones.clone(),
+                override_escape: opts.override_escape,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -2035,6 +2036,7 @@ mod tests {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
+            override_escape: false,
             // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
             allow_rights: vec![Right::AttackPlayer],
             mode: ClaimMode::Normal,
@@ -2056,6 +2058,7 @@ mod tests {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
+            override_escape: false,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2175,6 +2178,7 @@ mod tests {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
+            override_escape: false,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };

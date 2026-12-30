@@ -3787,6 +3787,7 @@ pub(crate) mod tests {
                 fit: false,
                 leave: false,
                 facility_cap: None,
+                active_slot_key: None,
                 in_flight,
                 recovered_in_flight: false,
                 rest: 0,

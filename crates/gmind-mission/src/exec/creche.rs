@@ -1279,6 +1279,65 @@ async fn leave(
         }),
         "Flying out.",
     );
+    // Before leaving the Creche shade, judge the final sunlit stretch past the exit mouth.
+    // With a Leap online, clear the interior to the mouth sublight and Leap across the hot leg;
+    // without a Leap (and without enough salves), refuse before leaving shade with an actionable
+    // explanation of max safe sunlit distance, salves needed, or fitting a Leap.
+    if ways.unknown.is_none()
+        && ways.out.len() >= 2
+        && !ctx.options.override_escape
+        && !ctx.options.is_fleeing
+    {
+        let mouth = ways.out[ways.out.len() - 2];
+        let final_exit = ways.out[ways.out.len() - 1];
+        let exit_leg_m = norm(sub(final_exit, mouth));
+        if let Ok(snap) = ctx.read(client).await
+            && let Some(sunlit_k_env) =
+                crate::exec::route::estimate_sunlit_external_k(&snap, final_exit, ctx.options)
+        {
+            let cruise_mps = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
+            let salves = crate::safety::count_salves_quick(client).await;
+            let start_k = if snap.is_shaded(ctx.limits.sunlit_k) {
+                snap.internal_k
+            } else {
+                snap.internal_k.max(2.7)
+            };
+            if let Some(refusal) = crate::exec::route::evaluate_sublight_heat_exposure(
+                exit_leg_m,
+                start_k,
+                sunlit_k_env,
+                snap.overheat_at_k,
+                snap.heat_grace,
+                snap.heat_triggered,
+                snap.heat_immune,
+                cruise_mps,
+                ctx.limits.overheat_margin_k,
+                salves,
+            ) {
+                if has_leap {
+                    let interior = &ways.out[..ways.out.len() - 1];
+                    note(
+                        ctx,
+                        "leave_leap_exit",
+                        json!({
+                            "interior_waypoints": interior.len(),
+                            "exit_leg_m": exit_leg_m.round(),
+                            "sunlit_k": sunlit_k_env.round(),
+                        }),
+                        "Clearing Creche exit mouth sublight, then Leaping across overheating sunlight.",
+                    );
+                    let mut way = Way::with_gap(interior, ways, gap_m);
+                    while way.go_on(client, ctx).await? {}
+                    crate::exec::nav::travel_point_multihop(client, final_exit, gap_m, ctx).await?;
+                    return Ok(());
+                }
+                return Err(crate::exec::nav::NoWay(
+                    refusal.format_error("creche exit sunlit leg"),
+                )
+                .into());
+            }
+        }
+    }
     let mut derived_no_way: Option<String> = None;
     if ctx.options.detour_hook.is_some()
         && let Some(&final_exit) = ways.out.last()

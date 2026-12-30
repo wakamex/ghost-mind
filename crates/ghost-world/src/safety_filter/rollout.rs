@@ -349,7 +349,9 @@ pub(super) fn simulate_backup(
                 );
             }
             let d = dist(state.rests(), *point);
+            // Never model a Leap while indoors inside an enclosing structure.
             let can_leap = *use_leap
+                && !state.indoors
                 && state.ship_params.has_online_leap
                 && state.ship_params.leap_speed_mps > state.ship_params.cruise_speed_mps * 2.0;
 

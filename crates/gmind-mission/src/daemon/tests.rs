@@ -782,6 +782,7 @@ fn contact_tracker_triggers_pre_hit_evade_and_hostile_pos_inside_15km_fcu_range(
             shell_points: 0.0,
             shell_points_cap: 100.0,
             heat_grace: 0.0,
+            heat_armed: true,
             heat_triggered: false,
             heat_immune: false,
             strain_grace: 0.0,

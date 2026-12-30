@@ -638,7 +638,8 @@ fn past(here: Vec3, way: Vec3, center: Vec3, keep_m: f64) -> Option<Vec3> {
     })
 }
 
-/// Flies to a point, from `MULTIHOP_LEAP_MIN_M` on by Leap.
+/// Flies to a point, from `MULTIHOP_LEAP_MIN_M` on by Leap (or sooner when a `< 12 km` sunlit leg
+/// would overheat at sublight speed and an online Leap is available).
 pub(crate) async fn fly_point(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -647,9 +648,45 @@ pub(crate) async fn fly_point(
 ) -> Result<Value> {
     let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
     let here = parse_vec3(&ship["position"]);
-    if here.is_some_and(|here| norm(sub(point, here)) >= MULTIHOP_LEAP_MIN_M) {
-        let legs = travel_point_multihop(client, point, gap_m, ctx).await?;
-        return Ok(json!({"point": point, "multihop": legs}));
+    if let Some(here_pos) = here {
+        let dist_m = norm(sub(point, here_pos));
+        if dist_m >= MULTIHOP_LEAP_MIN_M {
+            let legs = travel_point_multihop(client, point, gap_m, ctx).await?;
+            return Ok(json!({"point": point, "multihop": legs}));
+        }
+        if !ctx.options.override_escape
+            && !ctx.options.is_fleeing
+            && let Err(heat_err) = crate::exec::route::check_short_sunlit_flight_heat(
+                client,
+                here_pos,
+                point,
+                "sunlit point flight",
+                ctx,
+            )
+            .await
+        {
+            // If an online Leap is available and the hot gap is >= 4 km, use multihop Leap
+            // transit instead of frying sublight or failing unnecessarily.
+            let has_leap = dist_m >= 4_000.0
+                && client
+                    .call("list_modules", json!({}))
+                    .await
+                    .ok()
+                    .is_some_and(|m| ghost_world::wire::parse_fitted_modules(&m).has_online_leap);
+            if has_leap {
+                let legs = travel_point_multihop(client, point, gap_m, ctx).await?;
+                let arrival = ctx.seen.as_ref();
+                let external_k = arrival.map_or(0.0, |s| s.external_k);
+                let shaded = arrival.is_some_and(|s| s.is_shaded(ctx.options.limits.sunlit_k));
+                return Ok(json!({
+                    "point": point,
+                    "multihop": legs,
+                    "external_k": external_k,
+                    "shaded": shaded,
+                }));
+            }
+            return Err(heat_err);
+        }
     }
     check_place(client, Destination::Point(point), ctx).await?;
     let (hull_damage, options) = (ctx.baseline_hull_damage, ctx.options);

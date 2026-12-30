@@ -137,6 +137,14 @@ pub struct RunOptions {
     /// True when `active_goal_id` is an `order_id`-backed script order (not listed in `stack.toml`,
     /// so `stop_asked` skips the `stack.toml` removal check while `MachineWork::beside` still runs).
     pub is_script_order: bool,
+    /// True when the active mission/order explicitly carries `override_escape: true` (rescue order
+    /// taking over from `EscapeMode`, bypassing 450 K pre-flight refusals while keeping anti-star
+    /// hard stops and Thermal Salve protection active).
+    pub override_escape: bool,
+    /// Shared `loss_forecast` tracker between the daemon loop (`Session::watch_loss_forecast`) and
+    /// blocking step executors (`ExecContext::read`) so step-level alerts and clearing records stay
+    /// in sync without duplicates or orphaned active records.
+    pub loss_forecast: Arc<std::sync::Mutex<crate::session::LossForecastTracker>>,
     /// Runtime least-privilege scope ceiling from the active mission's `allow.scopes` block.
     /// Empty for internal daemon duties or unrestricted CLI `--step` commands.
     pub allowed_scopes: Vec<String>,
@@ -217,6 +225,8 @@ impl Default for RunOptions {
             stack_cache: Arc::default(),
             active_goal_id: None,
             is_script_order: false,
+            override_escape: false,
+            loss_forecast: Arc::default(),
             allowed_scopes: Vec::new(),
             when_attacked_override: None,
             exempt_from_bingo: false,
@@ -599,6 +609,33 @@ async fn execute_step_inner(
                         flown
                     } else {
                         on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
+                        if !options.override_escape
+                            && !options.is_fleeing
+                            && !ctx.limits.allow_hot_salved_step
+                            && resolved.distance_m.is_finite()
+                            && resolved.distance_m > 0.0
+                            && resolved.distance_m < crate::exec::nav::MULTIHOP_LEAP_MIN_M
+                            && let Ok(ship) = client.call("get_ship_state", json!({})).await
+                            && let Some(here) = crate::resolve::parse_vec3(&ship["position"])
+                        {
+                            let has_leap = resolved.distance_m >= 4_000.0
+                                && client
+                                    .call("list_modules", json!({}))
+                                    .await
+                                    .ok()
+                                    .is_some_and(|m| ghost_world::wire::parse_fitted_modules(&m).has_online_leap);
+                            if !has_leap {
+                                let dest_est = [here[0] + resolved.distance_m, here[1], here[2]];
+                                crate::exec::route::check_short_sunlit_flight_heat(
+                                    client,
+                                    here,
+                                    dest_est,
+                                    "sunlit object travel",
+                                    &mut ctx,
+                                )
+                                .await?;
+                            }
+                        }
                         let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
                         let arrival = match options.drill_reach_m {
                             Some(reach_m) => {

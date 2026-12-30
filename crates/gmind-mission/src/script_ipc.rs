@@ -449,6 +449,8 @@ pub enum ScriptRequest {
         max_death_chance: Option<f64>,
         #[serde(default)]
         avoid_zones: Vec<AvoidZone>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        override_escape: bool,
         #[serde(default)]
         allow_rights: Vec<Right>,
         #[serde(default)]

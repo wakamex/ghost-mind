@@ -825,6 +825,7 @@ pub struct SafetySnapshot {
     pub shell_points: f64,
     pub shell_points_cap: f64,
     pub heat_grace: f64,
+    pub heat_armed: bool,
     pub heat_triggered: bool,
     pub heat_immune: bool,
     pub strain_grace: f64,
@@ -3108,6 +3109,11 @@ pub fn snapshot_from_values(
             .or_else(|| shell["heat_grace"].as_f64())
             .or_else(|| shell["heat"]["grace"].as_f64())
             .unwrap_or(0.0),
+        heat_armed: heat_eff
+            .and_then(|e| e["armed"].as_bool())
+            .or_else(|| shell["heat_armed"].as_bool())
+            .or_else(|| shell["heat"]["armed"].as_bool())
+            .unwrap_or(true),
         heat_triggered: heat_eff
             .and_then(|e| e["triggered"].as_bool())
             .or_else(|| shell["heat_triggered"].as_bool())

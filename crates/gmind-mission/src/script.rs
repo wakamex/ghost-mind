@@ -51,6 +51,7 @@ pub struct FlyOptions {
     pub when_attacked: Option<WhenAttacked>,
     pub max_death_chance: Option<f64>,
     pub avoid_zones: Vec<AvoidZone>,
+    pub override_escape: bool,
 }
 
 /// Result of a heartbeat sent by a sleeping or active script.
@@ -138,6 +139,7 @@ impl ScriptTransport for LocalDaemonTransport {
                 when_attacked: opts.when_attacked,
                 max_death_chance: opts.max_death_chance,
                 avoid_zones: opts.avoid_zones.clone(),
+                override_escape: opts.override_escape,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -334,7 +336,7 @@ pub struct ScriptReport {
 }
 
 /// Valid argument names for `see(what)`.
-pub const SEE_TOPICS: &[&str] = &["ship", "hold", "surroundings", "machines"];
+pub const SEE_TOPICS: &[&str] = &["ship", "hold", "surroundings", "machines", "sections"];
 
 fn valid_step_names() -> String {
     STEP_DOCS
@@ -349,12 +351,13 @@ fn build_prelude() -> String {
         r#"import json
 
 class Trip:
-    def __init__(self, state, reason="", text="", step=-1, order_id=""):
+    def __init__(self, state, reason="", text="", step=-1, order_id="", detail=None):
         self.state = state
         self.reason = reason
         self.text = text
         self.step = step
         self.order_id = order_id
+        self.detail = detail
         self.done = state == "done"
 
 def _make_step(_name, **fields):
@@ -372,7 +375,7 @@ def fly(*steps, **options):
         else:
             flat.append(s)
     o = json.loads(_fly(json.dumps({"steps": flat, **options})))
-    return Trip(o["state"], o.get("reason", ""), o.get("text", ""), o.get("step", -1), o.get("order_id", ""))
+    return Trip(o["state"], o.get("reason", ""), o.get("text", ""), o.get("step", -1), o.get("order_id", ""), o.get("detail"))
 
 def see(what):
     res = json.loads(_see(str(what)))
@@ -1058,11 +1061,15 @@ fn parse_fly_payload(raw: &str) -> std::result::Result<(Vec<MissionStep>, FlyOpt
                 opts.avoid_zones = serde_json::from_value(value.clone())
                     .map_err(|e| ("invalid_step", format!("invalid avoid_zones: {e}")))?;
             }
+            "override_escape" => {
+                opts.override_escape = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid override_escape: {e}")))?;
+            }
             other => {
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape"
                     ),
                 ));
             }
@@ -1083,8 +1090,15 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
     if ext.as_deref() == Some("json") {
         let val: Value = serde_json::from_str(&raw)
             .with_context(|| format!("parsing JSON mission {}", path.display()))?;
-        let (steps, requires, when_attacked, max_death_chance, avoid_zones) = match val {
-            Value::Array(steps) => (Value::Array(steps), Value::Null, Value::Null, Value::Null, Value::Null),
+        let (steps, requires, when_attacked, max_death_chance, avoid_zones, override_escape) = match val {
+            Value::Array(steps) => (
+                Value::Array(steps),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
             Value::Object(mut map) => {
                 if map.contains_key("allow") {
                     bail!(
@@ -1105,7 +1119,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let when_attacked = map.remove("when_attacked").unwrap_or(Value::Null);
                 let max_death_chance = map.remove("max_death_chance").unwrap_or(Value::Null);
                 let avoid_zones = map.remove("avoid_zones").unwrap_or(Value::Null);
-                (steps, requires, when_attacked, max_death_chance, avoid_zones)
+                let override_escape = map.remove("override_escape").unwrap_or(Value::Null);
+                (steps, requires, when_attacked, max_death_chance, avoid_zones, override_escape)
             }
             _ => bail!("{} must be a JSON step list or object with `steps`", path.display()),
         };
@@ -1117,6 +1132,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("when_attacked", when_attacked),
             ("max_death_chance", max_death_chance),
             ("avoid_zones", avoid_zones),
+            ("override_escape", override_escape),
         ] {
             if !val.is_null() {
                 args.insert(key.to_owned(), val);

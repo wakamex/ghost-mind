@@ -102,16 +102,20 @@ const OPERATIONS: [&str; 12] = [
     "wait_exited",
 ];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 134] = [
+const NEWS: [&str; 138] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
     "client_stuck",
     "daemon_disconnected",
     "daemon_stopped",
+    "escape_overridden",
+    "escape_shade_choice",
+    "flight_too_hot",
     "held",
     "lease",
     "look_around",
+    "session_state",
     "attacked_by",
     "auto_enter_game",
     "auto_enter_game_ambiguous",

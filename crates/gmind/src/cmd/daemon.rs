@@ -524,46 +524,83 @@ async fn serve_shares(
 /// Connects the daemon to a live client matching `(character, pid)`. When `character` is set
 /// and no in-game client matches by name yet, checks live clients sitting at character selection
 /// (`character_name == None`) via `list_characters` so the daemon can enter the game unattended.
+/// Returns `(instance, client)` on success, or `(err, session_state_payload)` describing why the
+/// daemon is waiting (`game_closed`, `game_unreachable`, `no_character`, or `character_select`).
 async fn connect_daemon_authenticated(
     program: &str,
     character: Option<&str>,
     pid: Option<u64>,
-) -> Result<(Instance, Client)> {
+) -> std::result::Result<(Instance, Client), (anyhow::Error, serde_json::Value)> {
     match connect_authenticated(program, character, pid).await {
         Ok(conn) => Ok(conn),
         Err(err) => {
-            let Some(want_char) = character.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(err);
+            let list = match instances() {
+                Ok(list) => list,
+                Err(_) => return Err((err, json!({"state": "game_closed"}))),
             };
-            if pid.is_some() {
-                return Err(err);
+            if list.is_empty() {
+                return Err((err, json!({"state": "game_closed"})));
             }
-            let Ok(list) = instances() else {
-                return Err(err);
-            };
-            let Ok(record) = load_token(program, Some(want_char)) else {
-                return Err(err);
-            };
-            for inst in list.into_iter().filter(|i| i.character_name.is_none()) {
-                let Ok(mut client) = Client::connect(&inst).await else {
-                    continue;
-                };
-                client.login_record(&record);
-                if let Ok(lf) = lease_file(&record) {
-                    client.lend_through(lf);
-                }
-                if let Ok(chars) = client.call("list_characters", json!({})).await
-                    && chars["in_game"].is_null()
-                    && chars["characters"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|c| c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(want_char)))
-                {
-                    return Ok((inst, client));
+            let want_char = character.map(str::trim).filter(|s| !s.is_empty());
+            let record = want_char
+                .and_then(|c| load_token(program, Some(c)).ok())
+                .or_else(|| load_token(program, None).ok());
+            let candidates: Vec<Instance> = list
+                .into_iter()
+                .filter(|i| pid.is_none_or(|p| i.pid == p) && i.character_name.is_none())
+                .collect();
+            if candidates.is_empty() {
+                return Err((err, json!({"state": "game_unreachable"})));
+            }
+            let mut saw_no_character = false;
+            let mut saw_char_select: Option<serde_json::Value> = None;
+            if let Some(record) = record {
+                for inst in candidates {
+                    let Ok(mut client) = Client::connect(&inst).await else {
+                        continue;
+                    };
+                    client.login_record(&record);
+                    if let Ok(lf) = lease_file(&record) {
+                        client.lend_through(lf);
+                    }
+                    match client.call("list_characters", json!({})).await {
+                        Ok(chars) if chars["in_game"].is_null() => {
+                            let list_arr = chars["characters"].as_array();
+                            let count = list_arr.map_or(0, Vec::len);
+                            let matched = match want_char {
+                                Some(w) => list_arr.into_iter().flatten().any(|c| {
+                                    c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(w))
+                                }),
+                                None => count == 1,
+                            };
+                            if matched {
+                                return Ok((inst, client));
+                            }
+                            saw_char_select = Some(json!({
+                                "state": "character_select",
+                                "action": "waiting",
+                                "wait_reason": if count > 1 { "multiple_characters" } else { "no_matching_character" },
+                                "characters_count": count,
+                            }));
+                        }
+                        Ok(_) => {}
+                        Err(call_err) => {
+                            let low = format!("{call_err:#}").to_ascii_lowercase();
+                            if low.contains("no_character") || low.contains("no character") {
+                                saw_no_character = true;
+                            }
+                        }
+                    }
                 }
             }
-            Err(err)
+            let state = saw_char_select.unwrap_or_else(|| {
+                if saw_no_character {
+                    json!({"state": "no_character"})
+                } else {
+                    json!({"state": "game_unreachable"})
+                }
+            });
+            Err((err, state))
         }
     }
 }
@@ -702,6 +739,7 @@ pub(crate) async fn cmd_daemon_run(
         pinned_character = prior.character_name;
     }
     let mut reconnect = ReconnectState::default();
+    let mut session_state = gmind_mission::SessionStateTracker::default();
     loop {
         if let Some(reason) = stop_requested(&cfg.control_file) {
             clear_control_file(&cfg.control_file);
@@ -722,6 +760,7 @@ pub(crate) async fn cmd_daemon_run(
         // The session claims the lease only while something is under way.
         // Before opening control pipes, claim the canonical per-game-client OS lock so a second
         // daemon (even from a different binary or --status path) never flies the same ship.
+        let mut connect_state: Option<serde_json::Value> = None;
         let opened = match connect_daemon_authenticated(program, pinned_character.as_deref(), pid).await {
             Ok((inst, client)) => {
                 let endpoint = inst.endpoint.to_string();
@@ -759,7 +798,10 @@ pub(crate) async fn cmd_daemon_run(
                     }
                 }
             }
-            Err(refused) => Err(refused),
+            Err((refused, state_payload)) => {
+                connect_state = Some(state_payload);
+                Err(refused)
+            }
         };
         let is_connected = opened.is_ok();
         let ended = match opened {
@@ -819,6 +861,20 @@ pub(crate) async fn cmd_daemon_run(
             Err(err) => err,
         };
         let wait = reconnect.record_disconnect(started.elapsed());
+        if let Some(ref sink) = sink {
+            let state_payload = connect_state.unwrap_or_else(|| {
+                let low = format!("{err:#}").to_ascii_lowercase();
+                if low.contains("no_character") || low.contains("no character") {
+                    json!({"state": "no_character"})
+                } else {
+                    json!({"state": "game_unreachable"})
+                }
+            });
+            if let Some(payload) = session_state.update(state_payload, tokio::time::Instant::now()) {
+                sink.write("decision", "session_state", payload);
+                sink.flush();
+            }
+        }
         if is_connected {
             let payload = json!({"error": format!("{err:#}"), "wait_s": wait.as_secs()});
             if let Some(ref sink) = sink {

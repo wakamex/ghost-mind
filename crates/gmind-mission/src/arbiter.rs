@@ -274,6 +274,17 @@ impl IndustrySlot {
     pub(crate) fn resource(&self) -> ResourceSlot {
         ResourceSlot::Printer { key: self.module_id.to_string() }
     }
+
+    /// Stable canonical machine key (`id:<module_id>`) targeting this exact fitted machine.
+    pub(crate) fn slot_key(&self) -> String {
+        let id = self
+            .module_id
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| self.module_id.as_str().map(str::to_owned))
+            .unwrap_or_else(|| self.module_id.to_string());
+        format!("id:{id}")
+    }
 }
 
 /// Immutable canonical world snapshot built once at the start of every arbiter tick.
@@ -381,13 +392,18 @@ pub fn assess_live_duel(
 }
 
 /// The slot of a printer or refinery by its key, as [`ArbiterWorld::find_printer`] takes it.
+///
+/// For type-based keys (`"type:assembler"` or `"assembler"`), prefers exact case-insensitive
+/// `type_name` matches before substring fallback (so `"Assembler"` never collides with
+/// `"Emergency Assembler"`), and ranks matching slots `Idle` -> `Ready` -> `Running` with a
+/// deterministic `module_id` tie-breaker so repeated `leave: true` crafts fan out cleanly across
+/// multi-machine hulls.
 pub(crate) fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_key: &str) -> Option<&'a IndustrySlot> {
-    if let Some(slot) = slots.get(machine_key) {
-        return Some(slot);
-    }
     let lower = machine_key.to_ascii_lowercase();
-    if let Some(wanted_type) = lower.strip_prefix("type:") {
-        return slots.values().find(|s| s.type_name.to_ascii_lowercase().contains(wanted_type));
+    if !lower.starts_with("type:")
+        && let Some(slot) = slots.get(machine_key)
+    {
+        return Some(slot);
     }
     if let Some(wanted_id) = lower.strip_prefix("id:") {
         return slots.values().find(|s| {
@@ -398,7 +414,35 @@ pub(crate) fn find_slot<'a>(slots: &'a HashMap<String, IndustrySlot>, machine_ke
                 .is_some_and(|id| id == wanted_id)
         });
     }
-    slots.values().find(|s| s.type_name.to_ascii_lowercase().contains(&lower))
+    let wanted = lower.strip_prefix("type:").unwrap_or(&lower);
+    let pick_best = |mut matches: Vec<&'a IndustrySlot>| -> Option<&'a IndustrySlot> {
+        if matches.is_empty() {
+            return None;
+        }
+        matches.sort_by(|a, b| {
+            let rank = |s: &IndustrySlot| match s.state {
+                IndustryJobState::Idle => 0u8,
+                IndustryJobState::Ready => 1u8,
+                IndustryJobState::Running => 2u8,
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.slot_key().cmp(&b.slot_key()))
+        });
+        matches.into_iter().next()
+    };
+    let exact: Vec<&'a IndustrySlot> = slots
+        .values()
+        .filter(|s| s.type_name.eq_ignore_ascii_case(wanted))
+        .collect();
+    if !exact.is_empty() {
+        return pick_best(exact);
+    }
+    let sub: Vec<&'a IndustrySlot> = slots
+        .values()
+        .filter(|s| s.type_name.to_ascii_lowercase().contains(wanted))
+        .collect();
+    pick_best(sub)
 }
 
 impl ArbiterWorld {
@@ -496,6 +540,10 @@ pub enum GoalKind {
         /// `runs.min(cap)` directly without paying a rejected `start_job` round-trip.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         facility_cap: Option<u32>,
+        /// Pinned `id:<module_id>` of the specific machine currently running/holding this craft's
+        /// started batch so multi-machine hulls track the right slot across `Running` -> `Ready`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_slot_key: Option<String>,
         /// Write-ahead flag persisted before sending `StartCraft` so a crash mid-call can recover
         /// into `batch_started` (if the printer took the job) or fail `outcome_unknown` (never double-start).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -553,6 +601,7 @@ impl GoalKind {
                 rest,
                 runs_made,
                 clipped_to_stock,
+                active_slot_key,
                 ..
             } => {
                 if *requested_runs > 0 {
@@ -563,6 +612,7 @@ impl GoalKind {
                 *rest = 0;
                 *runs_made = 0;
                 *clipped_to_stock = false;
+                *active_slot_key = None;
             }
             GoalKind::FinishOrders { .. } => {}
             GoalKind::DelegatedStep { completed, progress, .. } => {
@@ -621,6 +671,10 @@ pub struct ActiveGoal {
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
+    /// When true, lets an explicit rescue order take over from `EscapeMode` (while still yielding
+    /// to manual `owner_held` control and hard anti-star safety).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub override_escape: bool,
     /// True while a script cancellation is waiting for an already-committed cast of this goal to
     /// abort or finish landing before recording its terminal `"cancelled"` outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -853,14 +907,25 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             fit,
             leave,
             facility_cap,
+            active_slot_key,
             in_flight,
             recovered_in_flight,
         } => {
             if *completed_batches >= *target_batches {
                 return GoalTick::Done;
             }
-            let Some(slot) = world.find_printer(machine_key) else {
+            let lookup_key = if *batch_started || *recovered_in_flight {
+                active_slot_key.as_deref().unwrap_or(machine_key.as_str())
+            } else {
+                machine_key.as_str()
+            };
+            let Some(slot) = world.find_printer(lookup_key) else {
                 return GoalTick::Failed(format!("the ship has no machine \"{machine_key}\""));
+            };
+            let chosen_key = if machine_key.starts_with("id:") || slot.module_id.is_null() {
+                machine_key.clone()
+            } else {
+                slot.slot_key()
             };
             if *recovered_in_flight {
                 *in_flight = false;
@@ -871,6 +936,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     // The game accepted `start_job` before the daemon died: adopt the live job
                     // rather than starting a second one.
                     *batch_started = true;
+                    *active_slot_key = Some(chosen_key.clone());
                     if *leave {
                         *completed_batches = *target_batches;
                         return GoalTick::Done;
@@ -894,12 +960,12 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         goal_id: goal_id.to_owned(),
                         resource: slot.resource(),
                         command: ShipCommand::CollectCraft {
-                            machine_key: machine_key.clone(),
+                            machine_key: chosen_key.clone(),
                             recipe_id,
                             fit,
                             collect_mode: CollectMode::DeliverSection,
                         },
-                        reason: format!("collect ready recipe {recipe_id} on {machine_key}"),
+                        reason: format!("collect ready recipe {recipe_id} on {chosen_key}"),
                     }])
                 }
                 IndustryJobState::Running => {
@@ -915,7 +981,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                             crate::exec::craft::CRAFT_LEAVE_SHORT_PREFIX
                         ));
                     }
-                    GoalTick::Blocked(format!("printer {machine_key} busy"))
+                    GoalTick::Blocked(format!("printer {chosen_key} busy"))
                 }
                 IndustryJobState::Idle => {
                     if let Some(ref hold) = world.craft_held_reason {
@@ -929,14 +995,14 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         goal_id: goal_id.to_owned(),
                         resource: slot.resource(),
                         command: ShipCommand::StartCraft {
-                            machine_key: machine_key.clone(),
+                            machine_key: chosen_key.clone(),
                             recipe_id: *recipe_id,
                             runs: send_runs,
                             keep: keep.clone(),
                             exact_runs: *leave,
                         },
                         reason: format!(
-                            "start craft recipe {recipe_id} x{send_runs} on {machine_key} ({}/{target_batches})",
+                            "start craft recipe {recipe_id} x{send_runs} on {chosen_key} ({}/{target_batches})",
                             *completed_batches + 1
                         ),
                     }])
@@ -2071,6 +2137,30 @@ impl EscapeMode {
                         || (!world.ws.leaping && world.snap.speed < 15.0 && since_issue_ms >= 3_000);
                     if need_reissue {
                         self.last_escape_fly = Some((point, world.now_ms));
+                        if freshly_latched && !is_away_leg && !to_open_space {
+                            let speed_est = if emergency_leap {
+                                world
+                                    .ws
+                                    .ship_params
+                                    .leap_speed_mps
+                                    .max(world.ws.ship_params.cruise_speed_mps)
+                                    .max(50.0)
+                            } else {
+                                world.ws.ship_params.cruise_speed_mps.max(25.0)
+                            };
+                            options.log_decision(
+                                "escape_shade_choice",
+                                json!({
+                                    "point": point,
+                                    "distance_m": (dist * 10.0).round() / 10.0,
+                                    "eta_s": ((dist / speed_est) * 10.0).round() / 10.0,
+                                    "leap": emergency_leap,
+                                    "contact": &contact_label,
+                                    "internal_k": (world.snap.internal_k * 10.0).round() / 10.0,
+                                    "external_k": (world.snap.external_k * 10.0).round() / 10.0,
+                                }),
+                            );
+                        }
                         proposals.push(CommandProposal {
                             priority: 0,
                             goal_id: "P0:safety".into(),
@@ -2270,6 +2360,21 @@ impl EscapeMode {
                     .unwrap_or_else(|| "Safety".into());
                 return EscapeTick::Resolved { drop_foreground: drop_fg, contact_label };
             }
+            // Once cooled to target inside shade during a heat escape (or on a stale non-combat
+            // escape flight), brake inside that shade instead of coasting out the far side back
+            // into sunlight.
+            let stale_shade_coast = self
+                .last_escape_fly
+                .is_some_and(|(_, issued_ms)| world.now_ms.saturating_sub(issued_ms) >= 30_000);
+            if shaded
+                && !self.from_someone
+                && world.snap.aggressors.is_empty()
+                && world.snap.speed >= AT_REST_MPS
+                && ((self.from_heat && world.snap.internal_k <= cool_target_k)
+                    || (cool && stale_shade_coast))
+            {
+                self.clear_escape_fly();
+            }
             let stop = CommandProposal {
                 priority: 0,
                 goal_id: "P0:safety".into(),
@@ -2280,9 +2385,11 @@ impl EscapeMode {
                     world.snap.internal_k, cool_target_k
                 ),
             };
+            let need_stop = self.last_escape_fly.is_none()
+                && world.snap.throttle.is_none_or(|t| t.abs() > 0.01);
             return EscapeTick::Active {
                 // Its flight into the shade brakes the ship there. After a stop it might coast on out of the shade.
-                proposals: Vec::from_iter(self.last_escape_fly.is_none().then_some(stop)),
+                proposals: Vec::from_iter(need_stop.then_some(stop)),
                 blocked_slots: blocked,
                 contact_label: "Cooldown".into(),
                 reason: "waiting for thermal cooldown in shade".into(),
@@ -2476,6 +2583,20 @@ impl ArbiterState {
     pub(crate) fn remember(&mut self, goal: ActiveGoal) {
         let step_idx = goal.steps_done() as i64;
         let (mut outcome_text, mut outcome_detail) = craft_outcome_summary(&goal);
+        if outcome_detail.is_none()
+            && let Some(call_detail) = goal.steps().iter().rev().find_map(|s| {
+                if let GoalKind::DelegatedStep { step, progress, .. } = s
+                    && matches!(step.as_ref(), Step::Call { .. })
+                    && !progress["call_result"].is_null()
+                {
+                    Some(progress["call_result"].clone())
+                } else {
+                    None
+                }
+            })
+        {
+            outcome_detail = Some(call_detail);
+        }
         if shield_pending_raise(&goal) {
             if outcome_text.is_empty() {
                 outcome_text = "shield raise pending cooldown".to_owned();
@@ -2800,6 +2921,7 @@ pub fn mission_to_active_goal(
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
+        override_escape: false,
         cancelling: false,
         goal,
     })
@@ -2808,7 +2930,9 @@ pub fn mission_to_active_goal(
 /// The goal of a mission that a stack lists.
 pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal> {
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps)?;
-    let has_fight_opts = sm.mission.when_attacked.is_some() || sm.mission.max_death_chance.is_some();
+    let has_fight_opts = sm.mission.when_attacked.is_some()
+        || sm.mission.max_death_chance.is_some()
+        || sm.mission.override_escape;
     Some(ActiveGoal {
         assignment_id: sm.assignment_id.clone(),
         background: goal.background && !has_fight_opts,
@@ -2820,6 +2944,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         when_attacked: sm.mission.when_attacked,
         max_death_chance: sm.mission.max_death_chance,
         avoid_zones: sm.mission.avoid_zones.clone(),
+        override_escape: sm.mission.override_escape,
         ..goal
     })
 }
@@ -2864,6 +2989,7 @@ fn lift(step: &Step) -> GoalKind {
                 fit: *fit,
                 leave: *leave,
                 facility_cap: None,
+                active_slot_key: None,
                 in_flight: false,
                 recovered_in_flight: false,
             }
@@ -3717,7 +3843,11 @@ impl StackWatch {
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
-                if goal.when_attacked.is_some() || goal.max_death_chance.is_some() {
+                goal.override_escape = sm.mission.override_escape;
+                if goal.when_attacked.is_some()
+                    || goal.max_death_chance.is_some()
+                    || goal.override_escape
+                {
                     goal.background = false;
                 }
             } else {
@@ -3794,7 +3924,11 @@ impl StackWatch {
                 goal.when_attacked = sm.mission.when_attacked;
                 goal.max_death_chance = sm.mission.max_death_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
-                if goal.when_attacked.is_some() || goal.max_death_chance.is_some() {
+                goal.override_escape = sm.mission.override_escape;
+                if goal.when_attacked.is_some()
+                    || goal.max_death_chance.is_some()
+                    || goal.override_escape
+                {
                     goal.background = false;
                 }
             } else {
@@ -3991,12 +4125,14 @@ pub(crate) fn book_craft(
                 clipped_to_stock: step_clipped,
                 leave,
                 facility_cap,
+                active_slot_key,
                 ..
             }) = goal.and_then(craft_order)
             {
                 if let Some(cap) = reported_cap {
                     *facility_cap = Some(cap);
                 }
+                *active_slot_key = Some(machine_key.clone());
                 let remaining = if clipped_to_stock {
                     0
                 } else {
@@ -4051,9 +4187,15 @@ pub(crate) fn book_craft(
             let module = module_of(machine_key);
             let mut counted = false;
             for wanted in state.goals.iter_mut().filter_map(craft_order) {
-                if let GoalKind::CraftOrder { machine_key, recipe_id: made, batch_started: true, .. } = &*wanted
+                if let GoalKind::CraftOrder {
+                    machine_key: order_key,
+                    active_slot_key,
+                    recipe_id: made,
+                    batch_started: true,
+                    ..
+                } = &*wanted
                     && made == recipe_id
-                    && module_of(machine_key) == module
+                    && module_of(active_slot_key.as_deref().unwrap_or(order_key.as_str())) == module
                 {
                     count_batch(wanted);
                     counted = true;
@@ -4141,8 +4283,17 @@ pub(crate) fn skip_oversized_finish_orders(
 
 /// Counts the batch of a craft that is out of its machine, or goes on with the runs that its job could not take.
 fn count_batch(craft: &mut GoalKind) {
-    if let GoalKind::CraftOrder { runs, completed_batches, batch_started, rest, .. } = craft {
+    if let GoalKind::CraftOrder {
+        runs,
+        completed_batches,
+        batch_started,
+        rest,
+        active_slot_key,
+        ..
+    } = craft
+    {
         *batch_started = false;
+        *active_slot_key = None;
         match *rest {
             0 => *completed_batches = completed_batches.saturating_add(1),
             left => *runs = left,
@@ -4160,14 +4311,24 @@ pub(crate) fn book_jobs_gone(
     for goal in &mut state.goals {
         let goal_id = goal.id.clone();
         if let Some(craft) = craft_order(goal)
-            && let GoalKind::CraftOrder { machine_key, recipe_id, batch_started: true, .. } = &*craft
-            && find_slot(slots, machine_key).is_some_and(|slot| slot.state == IndustryJobState::Idle)
+            && let GoalKind::CraftOrder {
+                machine_key,
+                active_slot_key,
+                recipe_id,
+                batch_started: true,
+                ..
+            } = &*craft
         {
-            state.active_jobs.remove(machine_key);
-            state.active_job_owners.remove(machine_key);
-            let told = json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "was_gone": true});
-            options.log_decision("crafted", told);
-            count_batch(craft);
+            let tracked = active_slot_key.as_deref().unwrap_or(machine_key.as_str());
+            if find_slot(slots, tracked).is_some_and(|slot| slot.state == IndustryJobState::Idle) {
+                state.active_jobs.remove(tracked);
+                state.active_job_owners.remove(tracked);
+                state.active_jobs.remove(machine_key);
+                state.active_job_owners.remove(machine_key);
+                let told = json!({"goal_id": goal_id, "machine": tracked, "recipe_id": recipe_id, "was_gone": true});
+                options.log_decision("crafted", told);
+                count_batch(craft);
+            }
         }
     }
     state.active_jobs.retain(|key, _| {
@@ -4405,6 +4566,7 @@ pub(crate) mod tests {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
+            override_escape: false,
             cancelling: false,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
@@ -4421,6 +4583,7 @@ pub(crate) mod tests {
                 fit: false,
                 leave: false,
                 facility_cap: None,
+                active_slot_key: None,
                 in_flight: false,
                 recovered_in_flight: false,
             },
@@ -5557,6 +5720,7 @@ pub(crate) mod tests {
             shell_points: 0.0,
             shell_points_cap: 100.0,
             heat_grace: 0.0,
+            heat_armed: true,
             heat_triggered: false,
             heat_immune: false,
             strain_grace: 0.0,
@@ -5847,6 +6011,7 @@ pub(crate) mod tests {
             shell_points: 0.0,
             shell_points_cap: 100.0,
             heat_grace: 0.0,
+            heat_armed: true,
             heat_triggered: false,
             heat_immune: false,
             strain_grace: 0.0,
@@ -6254,7 +6419,9 @@ pub(crate) mod tests {
             &json!({"started": true, "runs": 25, "facility_cap": 25}),
             &RunOptions::default(),
         );
-        world.industry.get_mut("type:emergency processor").unwrap().state = IndustryJobState::Ready;
+        for slot in world.industry.values_mut() {
+            slot.state = IndustryJobState::Ready;
+        }
         let GoalTick::Propose(c1) = st.goals[0].tick(&world) else { panic!("expected batch 1 CollectCraft") };
         book_craft(&mut st, &mut world.industry, &c1[0], &json!({}), &RunOptions::default());
 
@@ -6268,7 +6435,9 @@ pub(crate) mod tests {
             &json!({"started": true, "runs": 25}),
             &RunOptions::default(),
         );
-        world.industry.get_mut("type:emergency processor").unwrap().state = IndustryJobState::Ready;
+        for slot in world.industry.values_mut() {
+            slot.state = IndustryJobState::Ready;
+        }
         let GoalTick::Propose(c2) = st.goals[0].tick(&world) else { panic!("expected batch 2 CollectCraft") };
         book_craft(&mut st, &mut world.industry, &c2[0], &json!({}), &RunOptions::default());
 
@@ -6282,7 +6451,9 @@ pub(crate) mod tests {
             &json!({"started": true, "runs": 10}),
             &RunOptions::default(),
         );
-        world.industry.get_mut("type:emergency processor").unwrap().state = IndustryJobState::Ready;
+        for slot in world.industry.values_mut() {
+            slot.state = IndustryJobState::Ready;
+        }
         let GoalTick::Propose(c3) = st.goals[0].tick(&world) else { panic!("expected batch 3 CollectCraft") };
         book_craft(&mut st, &mut world.industry, &c3[0], &json!({}), &RunOptions::default());
         assert!(matches!(st.goals[0].tick(&world), GoalTick::Done));
@@ -7348,5 +7519,149 @@ pub(crate) mod tests {
             matches!(esc.tick(&world, 0.0, &RunOptions::default()), EscapeTick::Resolved { drop_foreground: false, .. }),
             "permanent Leap refusal on non-combat Company escape must resolve instead of looping"
         );
+    }
+
+    #[test]
+    fn heat_escape_brakes_in_shade_once_cooled_instead_of_coasting_back_into_sunlight() {
+        let opts = RunOptions::default();
+        let mut snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 42, "position": [5_000.0, 0.0, 0.0], "speed": 61.3, "speed_fraction": 1.0}),
+            &json!({"external": 2.7, "internal": 10.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let mut world = world_of(snap.clone());
+        world.now_ms = 5_000;
+        let mut esc = EscapeMode {
+            active: true,
+            from_heat: true,
+            recoverable: true,
+            last_escape_fly: Some(([50_000.0, 0.0, 0.0], 1_000)),
+            ..EscapeMode::default()
+        };
+        match esc.tick(&world, 0.0, &opts) {
+            EscapeTick::Active { proposals, contact_label, .. } => {
+                assert_eq!(contact_label, "Cooldown");
+                assert!(
+                    proposals.iter().any(|p| matches!(p.command, ShipCommand::Stop)),
+                    "cooled heat escape coasting inside shade must issue Stop: {proposals:?}"
+                );
+            }
+            other => panic!("expected Active Cooldown with Stop, got {other:?}"),
+        }
+        assert!(esc.last_escape_fly.is_none());
+        // Once stopped below AT_REST_MPS, resolves cleanly.
+        snap.speed = 2.0;
+        snap.throttle = Some(0.0);
+        world = world_of(snap);
+        world.now_ms = 8_000;
+        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Resolved { .. }));
+    }
+
+    #[test]
+    fn steppe_foundry_multi_machine_find_slot_and_craft_pinning() {
+        let mut slots = HashMap::new();
+        let mut add = |id: u64, ty: &str, state: IndustryJobState, recipe: Option<u64>| {
+            slots.insert(
+                format!("slot-{id}"),
+                IndustrySlot {
+                    module_id: json!(id),
+                    type_name: ty.into(),
+                    state,
+                    recipe_id: recipe,
+                    is_refiner: ty.contains("Processor"),
+                    online: true,
+                },
+            );
+        };
+        // 2x Emergency Assembler (Idle), 6x Assembler (101 Running, 102..106 Idle),
+        // 6x Emergency Printer (Idle), 2x Printer (301 Running, 302 Idle), 2x Matter Processor.
+        add(201, "Emergency Assembler", IndustryJobState::Idle, None);
+        add(202, "Emergency Assembler", IndustryJobState::Idle, None);
+        add(101, "Assembler", IndustryJobState::Running, Some(50));
+        for id in 102..=106 {
+            add(id, "Assembler", IndustryJobState::Idle, None);
+        }
+        for id in 401..=406 {
+            add(id, "Emergency Printer", IndustryJobState::Idle, None);
+        }
+        add(301, "Printer", IndustryJobState::Running, Some(60));
+        add(302, "Printer", IndustryJobState::Idle, None);
+        add(501, "Matter Processor", IndustryJobState::Idle, None);
+        add(502, "Matter Processor", IndustryJobState::Idle, None);
+
+        // Verify parse_industry_slots (which writes both "type:*" and "id:*" keys) still selects
+        // idle Assembler 102 rather than an overwritten busy "type:assembler" entry.
+        let parsed_slots = parse_industry_slots(&json!({
+            "modules": [
+                {"module_id": 201, "name": "Emergency Assembler", "job": null},
+                {"module_id": 102, "name": "Assembler", "job": null},
+                {"module_id": 101, "name": "Assembler", "job": {"state": "running", "recipe_id": 50}}
+            ]
+        }));
+        assert_eq!(find_slot(&parsed_slots, "type:assembler").unwrap().module_id, json!(102));
+
+        // Exact type match beats substring: "type:assembler" picks idle Assembler 102, never Emergency Assembler 201.
+        assert_eq!(find_slot(&slots, "type:assembler").unwrap().module_id, json!(102));
+        // "type:printer" picks idle Printer 302, never Emergency Printer 401.
+        assert_eq!(find_slot(&slots, "type:printer").unwrap().module_id, json!(302));
+        // Explicit "type:emergency assembler" picks 201.
+        assert_eq!(find_slot(&slots, "type:emergency assembler").unwrap().module_id, json!(201));
+
+        // Fan out 5 `leave: true` crafts across idle Assemblers 102..106 deterministically.
+        let mut world = world_of(crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        ));
+        world.industry = slots.clone();
+        let mut started_ids = Vec::new();
+        for idx in 0..5 {
+            let steps = crate::step::parse_mission_str(
+                r#"[{"do": "craft", "module": {"type": "Assembler"}, "recipe_id": 99, "runs": 1, "leave": true}]"#,
+            )
+            .unwrap();
+            let mut goal = mission_to_active_goal(&format!("fan-{idx}"), 2, "sha", &steps).unwrap();
+            let GoalTick::Propose(props) = goal.tick(&world) else {
+                panic!("expected StartCraft proposal on fan-{idx}");
+            };
+            let ShipCommand::StartCraft { ref machine_key, .. } = props[0].command else {
+                panic!("expected StartCraft: {:?}", props[0].command);
+            };
+            started_ids.push(machine_key.clone());
+            // Mark that exact slot Running in world.industry before the next craft.
+            let mut st = ArbiterState::default();
+            st.goals.push(goal);
+            book_craft(&mut st, &mut world.industry, &props[0], &json!({"runs": 1}), &RunOptions::default());
+        }
+        assert_eq!(
+            started_ids,
+            vec!["id:102", "id:103", "id:104", "id:105", "id:106"],
+            "leave: true crafts must fan out across all idle Assemblers deterministically"
+        );
+
+        // A `leave: false` craft pins its started machine (`active_slot_key = id:501`) so while
+        // sibling Matter Processor 502 remains Idle, `book_jobs_gone` does NOT falsely mark 501 gone.
+        let wait_steps = crate::step::parse_mission_str(
+            r#"[{"do": "craft", "module": {"type": "Matter Processor"}, "recipe_id": 18, "runs": 1}]"#,
+        )
+        .unwrap();
+        let mut wait_goal = mission_to_active_goal("proc-wait", 2, "sha", &wait_steps).unwrap();
+        let GoalTick::Propose(props) = wait_goal.tick(&world) else {
+            panic!("expected StartCraft on idle Matter Processor 501");
+        };
+        assert!(matches!(&props[0].command, ShipCommand::StartCraft { machine_key, .. } if machine_key == "id:501"));
+        let mut st = ArbiterState::default();
+        st.goals.push(wait_goal);
+        book_craft(&mut st, &mut world.industry, &props[0], &json!({"runs": 1}), &RunOptions::default());
+        // 501 is Running, 502 is still Idle: book_jobs_gone must NOT count the batch as gone, and
+        // tick must report Blocked on id:501 (not start a second job on id:502).
+        book_jobs_gone(&mut st, &world.industry, &RunOptions::default());
+        assert!(matches!(st.goals[0].tick(&world), GoalTick::Blocked(ref r) if r.contains("id:501")));
     }
 }

@@ -257,6 +257,7 @@ async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishe
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
+        override_escape: false,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -332,6 +333,7 @@ async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew(
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
+        override_escape: false,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -574,6 +576,7 @@ impl ScriptTransport for FlakyCommsTransport {
             when_attacked: opts.when_attacked,
             max_death_chance: opts.max_death_chance,
             avoid_zones: opts.avoid_zones.clone(),
+            override_escape: opts.override_escape,
             allow_rights: self.inner.allow_rights.clone(),
             mode: self.inner.mode,
         };
@@ -1338,6 +1341,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     when_attacked: None,
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
+                    override_escape: false,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1423,6 +1427,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     when_attacked: None,
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
+                    override_escape: false,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1510,6 +1515,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     when_attacked: None,
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
+                    override_escape: false,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1535,6 +1541,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     when_attacked: None,
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
+                    override_escape: false,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1571,6 +1578,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     when_attacked: None,
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
+                    override_escape: false,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1709,6 +1717,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: vec![],
+            override_escape: false,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -1873,6 +1882,7 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: vec![],
+            override_escape: false,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -2076,6 +2086,7 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 when_attacked: None,
                 max_death_chance: None,
                 avoid_zones: vec![],
+                override_escape: false,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2137,6 +2148,7 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 when_attacked: None,
                 max_death_chance: None,
                 avoid_zones: vec![],
+                override_escape: false,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2387,6 +2399,7 @@ async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
                         when_attacked: None,
                         max_death_chance: None,
                         avoid_zones: vec![],
+                        override_escape: false,
                         allow_rights: vec![],
                         mode: ClaimMode::Normal,
                     },
@@ -2409,5 +2422,68 @@ async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
             .any(|g| g.order_id.as_deref() == Some("ord-during-shield")),
         "accepted order must be queued in daemon state"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn script_see_sections_and_call_trip_detail_preserve_json_payload() {
+    use crate::script_ipc::{OrderOutcome, ScriptRequest, ScriptResponse};
+
+    // 1. SEE_TOPICS includes "sections" and ArbiterState::remember populates OrderOutcome.detail
+    //    from a completed Step::Call's progress["call_result"].
+    assert!(crate::script::SEE_TOPICS.contains(&"sections"));
+    let steps = parse_mission_str(r#"[{"do": "call", "command": "list_sections", "arguments": {}}]"#).unwrap();
+    let mut goal = crate::arbiter::mission_to_active_goal("call-1", 2, "sha", &steps).unwrap();
+    goal.order_id = Some("ord-sections".into());
+    match &mut goal.goal {
+        crate::arbiter::GoalKind::DelegatedStep { progress, completed, .. } => {
+            *progress = json!({"call_result": {"section_count": 3, "exterior_limit": 12}});
+            *completed = true;
+        }
+        crate::arbiter::GoalKind::Sequence { steps: gs, cursor } => {
+            if let crate::arbiter::GoalKind::DelegatedStep { progress, completed, .. } = &mut gs[*cursor] {
+                *progress = json!({"call_result": {"section_count": 3, "exterior_limit": 12}});
+                *completed = true;
+            }
+        }
+        other => panic!("unexpected goal kind: {other:?}"),
+    }
+    let mut st = ArbiterState::default();
+    st.remember(goal);
+    let out: &OrderOutcome = st.order_outcomes.get("ord-sections").expect("outcome recorded");
+    assert_eq!(out.detail, Some(json!({"section_count": 3, "exterior_limit": 12})));
+
+    // 2. `see("sections")` calls `list_sections` and returns the JSON payload directly.
+    let (dir, config) = in_folder("see_sections_script");
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game.mock.set_default(
+        "list_sections",
+        json!({"section_count": 2, "sections": [{"section_id": 10}]}),
+    );
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    let tick = session.observe().await.unwrap().expect("tick");
+    let resp = session.answer_script_see("sections", &tick.world).await;
+    let ScriptResponse::Seen { data } = resp else {
+        panic!("expected Seen for see(sections), got {resp:?}");
+    };
+    assert_eq!(data["section_count"], 2);
+    // Also verify ScriptRequest::Fly round-trips override_escape cleanly.
+    let fly = ScriptRequest::Fly {
+        script_id: "s".into(),
+        claim_seq: None,
+        order_id: "o".into(),
+        steps: vec![],
+        requires: Default::default(),
+        when_attacked: None,
+        max_death_chance: None,
+        avoid_zones: vec![],
+        override_escape: true,
+        allow_rights: vec![],
+        mode: ClaimMode::Normal,
+    };
+    let wire = serde_json::to_string(&fly).unwrap();
+    let back: ScriptRequest = serde_json::from_str(&wire).unwrap();
+    assert_eq!(back, fly);
     let _ = std::fs::remove_dir_all(&dir);
 }

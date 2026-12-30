@@ -80,6 +80,7 @@ pub use duel::{
     is_unknown_attacker_label, normalize_attacker_name, update_lens_from_hits,
 };
 pub use exec::ExecContext;
+pub use exec::shell::SessionStateTracker;
 pub use exec::gate::{StackManifestCache, evaluate_step_safety};
 pub use exec::jump::most_casts;
 pub use exec::dock::DropGoods;

@@ -2687,6 +2687,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
+        override_escape: false,
         cancelling: false,
         goal: crate::arbiter::GoalKind::Sequence {
             steps: vec![crate::arbiter::GoalKind::DelegatedStep {
@@ -2914,6 +2915,148 @@ async fn stale_position_after_system_change_does_not_trigger_false_star_heat_esc
         "stale position from prior system must not trigger an escape cast"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn override_escape_clears_escape_mode_and_pre_departure_heat_refuses_too_hot() {
+    // 1. Stale post-respawn heat.triggered=true with armed=false and grace=0.0 is filtered until
+    //    real grace >= 0.99 fills again.
+    let mut stale = false;
+    assert!(!ghost_world::thermal::filter_stale_heat_triggered(&mut stale, true, false, 0.0));
+    assert!(stale);
+    assert!(!ghost_world::thermal::filter_stale_heat_triggered(&mut stale, true, true, 0.4));
+    assert!(ghost_world::thermal::filter_stale_heat_triggered(&mut stale, true, true, 0.99));
+    assert!(!stale);
+
+    // 2. Pre-departure multi-step heat check refuses an unshielded/no-salve/no-Leap 8.5 km
+    //    sublight trip in 666 K sunlight before leaving shade, with actionable distance + salves.
+    let refusal = crate::exec::route::evaluate_sublight_heat_exposure(
+        8_500.0, 118.0, 666.0, 500.0, 0.0, false, false, 61.0, 50.0, 0,
+    )
+    .expect("8.5 km sublight in 666 K without salves must refuse too_hot");
+    let msg = refusal.format_error("creche exit sunlit leg");
+    assert!(msg.contains("too_hot") && msg.contains("max safe sunlit leg") && msg.contains("Thermal Salve"), "{msg}");
+    // With enough salves aboard, allowed.
+    assert!(
+        crate::exec::route::evaluate_sublight_heat_exposure(
+            8_500.0, 118.0, 666.0, 500.0, 0.0, false, false, 61.0, 50.0, refusal.needed_salves,
+        )
+        .is_none()
+    );
+
+    // 3. A mission with `override_escape: true` clears active EscapeMode, still wraps Thermal
+    //    Salve while hot in sunlight, and completes even when hot in sunlight.
+    let dir = temp_dir("override_escape_clears");
+    let mission = json!({
+        "format": 1,
+        "override_escape": true,
+        "steps": [{"do": "wait", "seconds": 1, "reason": "rescue_hold", "until": "timer_elapsed"}]
+    });
+    put_all_on_stack(&dir, &[("rescue", serde_json::to_string(&mission).unwrap())]);
+    let mut game = sun_without_shade(460.0);
+    game.sun_k = 666.0;
+    game.mock.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 9001, "type_name": "Thermal Salve", "quantity": 2.0}]}),
+    );
+    game.mock.set_default("use_item", json!({"ok": true}));
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 12, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !named(&log, "mission_done").is_empty(),
+        "override_escape rescue mission must run and complete even when hot in sunlight: {log:?}"
+    );
+    assert!(
+        !named(&log, "salve").is_empty()
+            || named(&log, "arbiter")
+                .iter()
+                .any(|p| p["reason"].as_str().is_some_and(|r| r.contains("Thermal Salve"))),
+        "override_escape must still wrap Thermal Salve while hot in sunlight: {log:?}"
+    );
+
+    // 4. Shared LossForecastTracker between ExecContext and Session emits a clearing record
+    //    (`left_s: null`) when a blocking step heats up and then returns to shade.
+    let log_dir = temp_dir("shared_loss_forecast");
+    let log_path = log_dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+    let mut hot_snap = crate::safety::snapshot_from_values(
+        &json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        &json!({"external": 666.0, "internal": 460.0, "overheat_at": 500.0}),
+        &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": 240.0, "capacitor_capacity": 250.0, "fuel": 400.0}),
+        &json!({"ships": []}),
+        &SafetyLimits::default(),
+    );
+    opts.loss_forecast.lock().unwrap().update_step_heat(&hot_snap, &opts);
+    // Step finishes back in shade; Session clears through the exact same Arc<Mutex<LossForecastTracker>>.
+    hot_snap.external_k = 2.7;
+    hot_snap.internal_k = 200.0;
+    let clear = opts
+        .loss_forecast
+        .lock()
+        .unwrap()
+        .update(None, tokio::time::Instant::now())
+        .expect("shared tracker must emit clearing left_s=null record");
+    opts.log_decision("loss_forecast", clear);
+    sink.flush();
+    let lf_records = named(&decisions(&log_path), "loss_forecast");
+    let _ = std::fs::remove_dir_all(&log_dir);
+    assert_eq!(lf_records.len(), 2, "expected alert + clearing record: {lf_records:?}");
+    assert!(lf_records[0]["left_s"].is_number());
+    assert!(lf_records[1]["left_s"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shaded_creche_corridor_is_allowed_in_hot_system_with_known_sunlit_and_frostline() {
+    // Inside a 2.7 K shaded Creche hall in a 666 K system (both known_sunlit_k and atlas
+    // frostline_m predict 666 K outside), a 6 km sublight corridor flight must NOT be refused as
+    // too_hot by Session::check_requirements or nav::fly_point.
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(1);
+    sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    // At 1e9 m from star, frostline = 1.971e10 m -> 150 * sqrt(19.71) = ~666 K.
+    sys.frostline_m = Some(1.971e10);
+    let here = [1.0e9, 0.0, 0.0];
+    let dest = [1.0e9 + 6_000.0, 0.0, 0.0];
+
+    // 1. nav::fly_point allows a 6 km shaded corridor flight when external_k == 2.7 K.
+    let mut client = MockClient::new();
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": here, "speed": 0.0, "max_speed": 61.0}),
+    );
+    client.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+    );
+    let opts = RunOptions { atlas: Some(atlas.clone()), ..RunOptions::default() };
+    opts.note_sunlit_temp(1, Some(here), 666.0);
+    let mut ctx = crate::exec::ExecContext::new(0.0, &opts);
+    crate::exec::route::check_short_sunlit_flight_heat(&mut client, here, dest, "shaded corridor", &mut ctx)
+        .await
+        .expect("6 km shaded Creche corridor must not be refused as too_hot");
+
+    // 2. Session::check_requirements allows a 6 km shaded Route/Travel mission in the same 666 K system.
+    let (dir, config) = in_folder("shaded_creche_corridor");
+    atlas.save(&dir.join("atlas.json")).unwrap();
+    let mission = json!([{"do": "route", "point": dest}]);
+    put_all_on_stack(&dir, &[("corridor", serde_json::to_string(&mission).unwrap())]);
+    let mut game = LeapGame::new(here, [1.0e9, 0.0, 9e4], 0.0);
+    (game.sun_k, game.sunny_k, game.shade_k) = (666.0, 2.7, 2.7);
+    game.ship.internal_k = 40.0;
+    let sys_id = game.system_id();
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    session.options.note_sunlit_temp(sys_id, Some(here), 666.0);
+    let tick = session.observe().await.unwrap().expect("tick");
+    session.check_requirements(&tick.world).await;
+    assert!(
+        session.state.goals.iter().any(|g| g.id == "corridor"),
+        "shaded 6 km Creche corridor mission must survive Session::check_requirements"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

@@ -102,6 +102,7 @@ pub(crate) fn accept_script_fly_state(
     when_attacked: Option<crate::duel::WhenAttacked>,
     max_death_chance: Option<f64>,
     avoid_zones: Vec<crate::overlay::AvoidZone>,
+    override_escape: bool,
     allow_rights: Vec<crate::step::Right>,
     mode: crate::script_ipc::ClaimMode,
 ) -> (crate::script_ipc::ScriptResponse, bool) {
@@ -215,7 +216,8 @@ pub(crate) fn accept_script_fly_state(
         && matches!(steps[0].step, Step::WreckRound { repeat: Some(true), .. });
     let background = steps.iter().all(|ms| ms.step.is_background())
         && when_attacked.is_none()
-        && max_death_chance.is_none();
+        && max_death_chance.is_none()
+        && !override_escape;
 
     let mut granted_seq = claim_seq;
     if !background && state.owner_held {
@@ -354,6 +356,7 @@ pub(crate) fn accept_script_fly_state(
     goal.when_attacked = when_attacked;
     goal.max_death_chance = max_death_chance;
     goal.avoid_zones = avoid_zones;
+    goal.override_escape = override_escape;
     if options.log.is_some() {
         goal.execution_id = Some(crate::telemetry::unique_id());
     }
@@ -451,6 +454,7 @@ pub(crate) fn service_beside_script_ipc(
                 when_attacked,
                 max_death_chance,
                 avoid_zones,
+                override_escape,
                 allow_rights,
                 mode,
             } => {
@@ -468,6 +472,7 @@ pub(crate) fn service_beside_script_ipc(
                     when_attacked,
                     max_death_chance,
                     avoid_zones,
+                    override_escape,
                     allow_rights,
                     mode,
                 );

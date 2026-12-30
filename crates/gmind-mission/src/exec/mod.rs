@@ -257,6 +257,9 @@ impl<'a> ExecContext<'a> {
             self.options
                 .note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
         }
+        if let Ok(mut lf) = self.options.loss_forecast.lock() {
+            lf.update_step_heat(&snap, self.options);
+        }
         (self.looked, self.seen) = (Instant::now(), Some(snap.clone()));
         if let Some(sightings) = &self.limits.sightings {
             let shielded = snap.cannot_move();

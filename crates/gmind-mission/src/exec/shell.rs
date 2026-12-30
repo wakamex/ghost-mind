@@ -437,6 +437,43 @@ fn is_respawn_transition_err(err: &anyhow::Error, code: &str) -> bool {
 /// `sever_connection`, picks an available "Emergency Shell" on `choosing_location` via
 /// `respawn_at` (reporting rather than silently choosing a Creche when absent), and enters the
 /// game from character selection via `list_characters` + `enter_game`.
+/// Rate-limited reporter for `decision/session_state` while the daemon is out of game
+/// (`character_select`, `no_character`, `dying`, `death_screen`, `choosing_location`, `loading`,
+/// `game_unreachable`, `game_closed`) and once when transitioning back to `in_game`.
+#[derive(Debug, Default)]
+pub struct SessionStateTracker {
+    last_payload: Option<Value>,
+    last_emitted: Option<Instant>,
+}
+
+impl SessionStateTracker {
+    const OUT_OF_GAME_REPEAT: Duration = Duration::from_secs(60);
+
+    /// Returns a `decision/session_state` payload when the state/details changed or when 60 s have
+    /// elapsed while out of game (`state != "in_game"`). Suppresses initial `"in_game"` emissions
+    /// until an out-of-game state was previously reported.
+    pub fn update(&mut self, payload: Value, now: Instant) -> Option<Value> {
+        let is_in_game = payload["state"].as_str() == Some("in_game");
+        if self.last_payload.is_none() && is_in_game {
+            self.last_payload = Some(payload);
+            self.last_emitted = Some(now);
+            return None;
+        }
+        let changed = self.last_payload.as_ref() != Some(&payload);
+        let repeat_due = !is_in_game
+            && self
+                .last_emitted
+                .is_none_or(|at| now.saturating_duration_since(at) >= Self::OUT_OF_GAME_REPEAT);
+        if changed || repeat_due {
+            self.last_payload = Some(payload.clone());
+            self.last_emitted = Some(now);
+            Some(payload)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct AutoRespawn {
     last_action: Option<(&'static str, Instant)>,
@@ -447,6 +484,9 @@ pub(crate) struct AutoRespawn {
     reported_no_emergency: Option<String>,
     reported_ambiguous_chars: bool,
     last_error_key: Option<String>,
+    char_select_action: Option<&'static str>,
+    char_select_wait_reason: Option<String>,
+    char_select_count: Option<usize>,
 }
 
 const AUTO_RESPAWN_PROBE_INTERVAL: Duration = Duration::from_secs(15);
@@ -459,9 +499,37 @@ impl AutoRespawn {
         self.reported_no_emergency = None;
         self.reported_ambiguous_chars = false;
         self.last_error_key = None;
+        self.char_select_action = None;
+        self.char_select_wait_reason = None;
+        self.char_select_count = None;
         if self.last_probe.is_none() {
             self.last_probe = Some(Instant::now());
         }
+    }
+
+    /// Builds the `decision/session_state` payload describing the active out-of-game phase.
+    pub(crate) fn session_state_payload(&self) -> Option<Value> {
+        let state = self.current_phase.as_deref()?;
+        let mut obj = serde_json::Map::new();
+        obj.insert("state".to_owned(), json!(state));
+        if state == "character_select" {
+            if let Some(action) = self.char_select_action {
+                obj.insert("action".to_owned(), json!(action));
+            }
+            if let Some(ref why) = self.char_select_wait_reason {
+                obj.insert("wait_reason".to_owned(), json!(why));
+            }
+            if let Some(count) = self.char_select_count {
+                obj.insert("characters_count".to_owned(), json!(count));
+            }
+        } else if state == "choosing_location" && self.reported_no_emergency.is_some() {
+            obj.insert("action".to_owned(), json!("waiting"));
+            obj.insert("wait_reason".to_owned(), json!("no_emergency_shell"));
+        } else if self.scope_denied {
+            obj.insert("action".to_owned(), json!("waiting"));
+            obj.insert("wait_reason".to_owned(), json!("missing_character_scope"));
+        }
+        Some(Value::Object(obj))
     }
 
     /// True while a death/respawn phase (`dying`, `death_screen`, `choosing_location`) was seen
@@ -749,15 +817,34 @@ impl AutoRespawn {
         if !check_char_select {
             return false;
         }
-        let Ok(chars) = client.call("list_characters", json!({})).await else {
-            return false;
+        let chars = match client.call("list_characters", json!({})).await {
+            Ok(v) => v,
+            Err(err) => {
+                let low = format!("{err:#}").to_ascii_lowercase();
+                if low.contains("no_character") || low.contains("no character") {
+                    self.current_phase = Some("no_character".to_owned());
+                    self.char_select_action = None;
+                    self.char_select_wait_reason = None;
+                    self.char_select_count = None;
+                }
+                return false;
+            }
         };
         if !chars["in_game"].is_null() {
             return false;
         }
         self.current_phase = Some("character_select".to_owned());
+        let char_count = chars["characters"].as_array().map_or(0, Vec::len);
+        self.char_select_count = Some(char_count);
         if let Some(choice) = pick_character_to_enter(&chars, preferred_name, preferred_id) {
-            if self.scope_denied || self.cooling_down("enter_game") {
+            if self.scope_denied {
+                self.char_select_action = Some("waiting");
+                self.char_select_wait_reason = Some("missing_character_scope".to_owned());
+                return true;
+            }
+            self.char_select_action = Some("auto_enter");
+            self.char_select_wait_reason = None;
+            if self.cooling_down("enter_game") {
                 return true;
             }
             match Self::call_mutating(
@@ -786,6 +873,8 @@ impl AutoRespawn {
                 }
                 Err(err) if is_character_scope_refusal(&err) => {
                     self.note_scope_denied("enter_game", &err, options);
+                    self.char_select_action = Some("waiting");
+                    self.char_select_wait_reason = Some("missing_character_scope".to_owned());
                 }
                 Err(err) if is_respawn_transition_err(&err, "already_in_game") => {}
                 Err(err) => {
@@ -793,19 +882,27 @@ impl AutoRespawn {
                     self.note_error("enter_game", &err, options);
                 }
             }
-        } else if !self.reported_ambiguous_chars {
-            self.reported_ambiguous_chars = true;
-            options.log_decision(
-                "auto_enter_game_ambiguous",
-                json!({
-                    "preferred_name": preferred_name,
-                    "preferred_id": preferred_id,
-                    "characters": chars["characters"],
-                }),
-            );
-            options.say(
-                "character select detected, but multiple characters or no matching preference; waiting without guessing",
-            );
+        } else {
+            self.char_select_action = Some("waiting");
+            self.char_select_wait_reason = Some(if char_count > 1 {
+                "multiple_characters".to_owned()
+            } else {
+                "no_matching_character".to_owned()
+            });
+            if !self.reported_ambiguous_chars {
+                self.reported_ambiguous_chars = true;
+                options.log_decision(
+                    "auto_enter_game_ambiguous",
+                    json!({
+                        "preferred_name": preferred_name,
+                        "preferred_id": preferred_id,
+                        "characters": chars["characters"],
+                    }),
+                );
+                options.say(
+                    "character select detected, but multiple characters or no matching preference; waiting without guessing",
+                );
+            }
         }
         true
     }
@@ -1258,5 +1355,52 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn session_state_tracker_distinguishes_confirmed_character_select_from_no_character() {
+        let opts = RunOptions::default();
+
+        // 1. Client answering no_character to list_characters records "no_character", NOT "character_select".
+        let mut nc_client = MockClient::new();
+        nc_client.push_error("get_respawn_state", GameError::new(-32000, "no_character", "No character is in session"));
+        nc_client.push_error("list_characters", GameError::new(-32000, "no_character", "No character is in session"));
+        let mut auto_nc = AutoRespawn::default();
+        assert!(!auto_nc.handle_respawn_or_char_select(&mut nc_client, Some("PilotA"), None, true, &opts).await);
+        assert_eq!(auto_nc.session_state_payload(), Some(json!({"state": "no_character"})));
+
+        // 2. Confirmed character_select with ambiguous characters reports action=waiting and count.
+        let mut cs_client = MockClient::new();
+        cs_client.push_error("get_respawn_state", GameError::new(-32000, "no_character", "No character is in session"));
+        cs_client.set_default(
+            "list_characters",
+            json!({
+                "in_game": null,
+                "characters": [
+                    {"character_id": 1001, "name": "Alpha"},
+                    {"character_id": 1002, "name": "Beta"}
+                ]
+            }),
+        );
+        let mut auto_cs = AutoRespawn::default();
+        assert!(auto_cs.handle_respawn_or_char_select(&mut cs_client, None, None, true, &opts).await);
+        let payload = auto_cs.session_state_payload().unwrap();
+        assert_eq!(payload["state"], "character_select");
+        assert_eq!(payload["action"], "waiting");
+        assert_eq!(payload["wait_reason"], "multiple_characters");
+        assert_eq!(payload["characters_count"], 2);
+
+        // 3. Tracker emits on change, repeats after 60 s out of game, and emits once on in_game.
+        let mut tracker = SessionStateTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.update(json!({"state": "in_game"}), t0).is_none());
+        assert!(tracker.update(json!({"state": "no_character"}), t0 + Duration::from_secs(1)).is_some());
+        assert!(tracker.update(json!({"state": "no_character"}), t0 + Duration::from_secs(30)).is_none());
+        assert!(tracker.update(json!({"state": "no_character"}), t0 + Duration::from_secs(62)).is_some());
+        assert_eq!(
+            tracker.update(json!({"state": "in_game"}), t0 + Duration::from_secs(70)),
+            Some(json!({"state": "in_game"}))
+        );
+        assert!(tracker.update(json!({"state": "in_game"}), t0 + Duration::from_secs(140)).is_none());
     }
 }

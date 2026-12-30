@@ -670,17 +670,12 @@ pub fn audit_thermal_logs(
                         }
                     }
                 }
-                // Work around EVE Frontier client bug: after a heat Shell Expired death, respawn
-                // leaves heat.triggered=true while armed=false and grace=0.0 until a new grace=1.0
-                // trigger + drain cycle clears it.
-                if !raw_triggered {
-                    stale_heat_triggered = false;
-                } else if !armed && grace <= 0.001 {
-                    stale_heat_triggered = true;
-                } else if grace >= 0.99 {
-                    stale_heat_triggered = false;
-                }
-                let triggered = raw_triggered && armed && grace > 0.001 && !stale_heat_triggered;
+                let triggered = crate::thermal::filter_stale_heat_triggered(
+                    &mut stale_heat_triggered,
+                    raw_triggered,
+                    armed,
+                    grace,
+                );
 
                 // Track salve immunity spans.
                 if immune {
@@ -1235,14 +1230,12 @@ impl ThermalAuditAccum {
                     }
                 }
             }
-            if !raw_triggered {
-                self.stale_heat_triggered = false;
-            } else if !armed && grace <= 0.001 {
-                self.stale_heat_triggered = true;
-            } else if grace >= 0.99 {
-                self.stale_heat_triggered = false;
-            }
-            let triggered = raw_triggered && armed && grace > 0.001 && !self.stale_heat_triggered;
+            let triggered = crate::thermal::filter_stale_heat_triggered(
+                &mut self.stale_heat_triggered,
+                raw_triggered,
+                armed,
+                grace,
+            );
 
             if immune {
                 if self.immune_start_s.is_none() {

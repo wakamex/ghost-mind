@@ -295,6 +295,25 @@ pub fn seconds_to_temp(internal_k: f64, equilibrium_k: f64, target_k: f64, tau_s
 /// Forecast of remaining time to the last moment an escape can start and to heat loss
 /// (shell failure or critical hull temperature), computed directly from Newton heating,
 /// the 90 s heat grace, and calibrated shell injury rates.
+/// Filters the client bug where a post-heat-death respawn leaves `heat.triggered = true` while
+/// `armed = false` and `grace <= 0.001` until a real `grace >= 0.99` trigger cycle clears it.
+/// Updates `stale` in place and returns the effective `heat_triggered` boolean.
+pub fn filter_stale_heat_triggered(
+    stale: &mut bool,
+    raw_triggered: bool,
+    armed: bool,
+    grace: f64,
+) -> bool {
+    if !raw_triggered {
+        *stale = false;
+    } else if !armed && grace <= 0.001 {
+        *stale = true;
+    } else if grace >= 0.99 {
+        *stale = false;
+    }
+    raw_triggered && armed && grace > 0.001 && !*stale
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatLossForecast {
     /// Seconds until the last moment an escape can start (`0.0` if already past it).

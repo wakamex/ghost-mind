@@ -60,6 +60,10 @@ pub struct Mission {
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<AvoidZone>,
+    /// When true, lets an explicit rescue order take over from `EscapeMode` (while still yielding
+    /// to manual `owner_held` control and hard anti-star safety).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub override_escape: bool,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -76,6 +80,7 @@ impl Mission {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
+            override_escape: false,
             steps,
         }
     }
@@ -179,6 +184,8 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             max_death_chance: Option<f64>,
             #[serde(default)]
             avoid_zones: Vec<AvoidZone>,
+            #[serde(default)]
+            override_escape: bool,
             steps: Vec<Value>,
         }
 
@@ -204,6 +211,7 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             when_attacked: raw.when_attacked,
             max_death_chance: raw.max_death_chance,
             avoid_zones: raw.avoid_zones,
+            override_escape: raw.override_escape,
             steps,
         });
     }

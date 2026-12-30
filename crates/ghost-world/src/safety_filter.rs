@@ -524,6 +524,10 @@ pub struct WorldState {
     /// ranked by time to safety plus remaining travel time to `mission_goal`.
     #[serde(default)]
     pub mission_goal: Option<Vec3>,
+    /// True when the ship is inside an enclosing structure (such as a Creche) where a Leap cannot
+    /// be engaged.
+    #[serde(default)]
+    pub indoors: bool,
 }
 
 /// How long a ship that casts away stays in the sun, from the order until it lands: 37 to 52 s in 15 of 16
@@ -721,6 +725,7 @@ impl Default for WorldState {
             max_salve_shell: None,
             min_salves_explore: None,
             mission_goal: None,
+            indoors: false,
         }
     }
 }
@@ -854,8 +859,13 @@ impl RolloutOutcome {
             // grace 0.9, hid the certified plan with salves and cut a trip halfway)
             .then_with(|| self.certified.cmp(&other.certified))
             .then_with(|| (!self.in_kill_zone).cmp(&(!other.in_kill_zone)))
-            .then_with(|| (!self.from_atlas_fallback).cmp(&(!other.from_atlas_fallback)))
             .then_with(|| other.salves_used.cmp(&self.salves_used))
+            .then_with(|| {
+                let self_eff = self.time_to_safe_s + if self.from_atlas_fallback { 60.0 } else { 0.0 };
+                let other_eff = other.time_to_safe_s + if other.from_atlas_fallback { 60.0 } else { 0.0 };
+                f64_cmp_desc(self_eff, other_eff)
+            })
+            .then_with(|| (!self.from_atlas_fallback).cmp(&(!other.from_atlas_fallback)))
             .then_with(|| f64_cmp_desc(self.time_to_safe_s, other.time_to_safe_s))
     }
 }

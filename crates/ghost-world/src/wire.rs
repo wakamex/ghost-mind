@@ -143,7 +143,7 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
         6_500.0
     } else if twin_boosters == 1 {
         4_000.0
-    } else if plain_boosters >= 2 {
+    } else if plain_boosters >= 1 {
         (1_000.0 * plain_boosters as f64).min(6_000.0)
     } else {
         0.0
@@ -442,5 +442,19 @@ mod tests {
                 assert_eq!(parse_fitted_modules(&reply).stranded, stranded, "{names:?}");
             }
         }
+    }
+
+    #[test]
+    fn single_online_plain_leap_booster_reports_nonzero_speed() {
+        let reply = json!({
+            "modules": [
+                {"module_id": 1001, "type_name": "Leap", "online": true},
+                {"module_id": 1002, "type_name": "Leap Booster", "online": true}
+            ]
+        });
+        let parsed = parse_fitted_modules(&reply);
+        assert!(parsed.has_online_leap);
+        assert_eq!(parsed.online_boosters, 1);
+        assert!(parsed.estimated_leap_speed_mps >= 1_000.0, "{parsed:?}");
     }
 }

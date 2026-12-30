@@ -94,6 +94,8 @@ pub struct SystemLandmarksEntry {
     pub frostline_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landmarks: Vec<AtlasLandmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shades: Vec<AtlasShade>,
 }
 
 /// Optional top-level Stargate link entry inside `landmarks.json`.
@@ -742,6 +744,19 @@ impl Atlas {
                 {
                     sys.frostline_m = Some(f);
                 }
+                for shade in &entry.shades {
+                    if !shade.point.iter().all(|c| c.is_finite()) {
+                        continue;
+                    }
+                    let invalidated_locally = sys.landings.iter().any(|l| {
+                        l.sunlit
+                            && l.recorded_ms > shade.verified_ms
+                            && norm(sub(l.position, shade.point)) <= SHADE_DEDUP_RADIUS_M
+                    });
+                    if !invalidated_locally {
+                        sys.record_verified_shade(shade.clone());
+                    }
+                }
             }
             for lm in &entry.landmarks {
                 apply_landmark(self, sys_id, sys_name, lm);
@@ -1292,5 +1307,54 @@ mod tests {
         assert!((k202 - 150.0).abs() < 1e-6, "expected 150 K, got {k202}");
         assert!(atlas.is_star_position(201, [10_000.0, 0.0, 0.0], 50_000.0));
         assert!(!atlas.is_star_position(201, [1.0e11, 0.0, 0.0], 50_000.0));
+    }
+
+    #[test]
+    fn merge_landmarks_imports_shared_shades_and_skips_locally_sunlit_spots() {
+        let table: LandmarksTable = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "systems": {
+                    "301": {
+                        "name": "SYS-SHADE",
+                        "frostline_m": 2.5e10,
+                        "shades": [
+                            {
+                                "point": [100000.0, 0.0, 0.0],
+                                "occluder_ball_id": "occ-1",
+                                "occluder_type_name": "Asteroid",
+                                "external_k": 2.7,
+                                "verified_ms": 1000,
+                                "notes": "shared"
+                            },
+                            {
+                                "point": [200000.0, 0.0, 0.0],
+                                "occluder_ball_id": "occ-2",
+                                "occluder_type_name": "Asteroid",
+                                "external_k": 2.7,
+                                "verified_ms": 1000,
+                                "notes": "later-sunlit"
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut atlas = Atlas::default();
+        // Record a newer local sunlit observation at [200000, 0, 0] (recorded_ms 2000 > 1000).
+        atlas.system_mut(301).record_landing(AtlasLanding {
+            label: "sunlit".into(),
+            position: [200_050.0, 0.0, 0.0],
+            sunlit: true,
+            external_k: 650.0,
+            nearest_shade: None,
+            recorded_ms: 2_000,
+        });
+        atlas.merge_landmarks(&table);
+        atlas.merge_landmarks(&table); // idempotent
+        let sys = atlas.system(301).unwrap();
+        assert_eq!(sys.shades.len(), 1, "only non-invalidated shade should merge: {:?}", sys.shades);
+        assert_eq!(sys.shades[0].point, [100_000.0, 0.0, 0.0]);
     }
 }

@@ -1590,6 +1590,10 @@ mod tests {
     async fn aborts_and_stops_when_ship_is_targeted_mid_flight() {
         let mut client = MockClient::new();
         seed_safe_space(&mut client);
+        client.set_default(
+            "get_temperature",
+            json!({"external": 300.0, "internal": 180.0, "overheat_at": 500.0}),
+        );
         // The looks before the flight are clear; the first one in flight reports an attacker.
         client.push_reply("list_ships", json!({"ships": []}));
         client.push_reply("list_ships", json!({"ships": []}));
