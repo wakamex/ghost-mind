@@ -646,6 +646,10 @@ pub(crate) struct LeapGame {
     turns: [f64; 2],
     /// Whether Assisted Flight is on.
     pub assisted: bool,
+    /// Whether the keys turn the ship no more until Assisted Flight has been on again.
+    pub keys_dead: bool,
+    /// How often Assisted Flight has been turned off.
+    pub taken_in_hand: usize,
     /// Where the last guided flight steered the nose.
     steered_to: Vec3,
     pub leap_mps: f64,
@@ -1107,6 +1111,8 @@ impl LeapGame {
             sun_k: 560.0,
             shade_k: 2.7,
             keyed_s: None,
+            keys_dead: false,
+            taken_in_hand: 0,
             engaged: Vec::new(),
             released: Vec::new(),
             most_leaps: usize::MAX,
@@ -1819,7 +1825,7 @@ impl LeapGame {
 
     /// Flies one step by `flyer`'s rules of flight, with the keys, the Leap and the throttle that the ship holds.
     fn fly_by(&mut self, flyer: Flyer) {
-        let keys = Keys { pitch: self.pitch, yaw: self.yaw };
+        let keys = if self.keys_dead { Keys::default() } else { Keys { pitch: self.pitch, yaw: self.yaw } };
         let held = Held { keys, leap: self.leaping(), engines: self.throttle > 0.0, ..Held::default() };
         let moving = Moving { at: self.position, velocity: self.velocity, nose: self.nose, turns: self.turns };
         let moved = flyer.flies_at(&moving, &held, self.throttle, STEP_S);
@@ -2276,6 +2282,8 @@ impl LeapGame {
             }
             "set_flight_mode" => {
                 self.assisted = args["assisted"] == true;
+                self.taken_in_hand += usize::from(!self.assisted);
+                self.keys_dead &= !self.assisted;
                 json!({"issued": true, "assisted": self.assisted})
             }
             "set_flight_input" => {

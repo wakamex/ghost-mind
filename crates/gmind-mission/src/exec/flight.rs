@@ -363,6 +363,33 @@ struct ManualFlightState {
     held: Held,
     throttle: f64,
     leap_since: Option<Instant>,
+    /// The nose as the held keys have left it, and since when.
+    nose_still: Option<(Instant, Vec3)>,
+}
+
+/// The game can go on reporting held keys that turn the ship no more, for example where it was still
+/// stopping the ship when they came. A nose that moves less than `STILL_RAD` in this time is not turning.
+const STILL_AFTER: Duration = Duration::from_secs(1);
+const STILL_RAD: f64 = 2e-4;
+/// A heavy ship may turn less than that on a key held lighter than this.
+const TURNS_FOR_SURE: f64 = 0.2;
+
+impl ManualFlightState {
+    /// Whether the ship does not answer the keys that it holds. A Leap turns it too slowly to tell.
+    fn is_stuck(&mut self, now: Instant, nose: Vec3) -> bool {
+        let Keys { pitch, yaw } = self.held.keys;
+        if self.held.leap || pitch.abs().max(yaw.abs()) < TURNS_FOR_SURE {
+            self.nose_still = None;
+            return false;
+        }
+        match self.nose_still {
+            Some((since, was)) if norm(sub(nose, was)) < STILL_RAD => now.saturating_duration_since(since) >= STILL_AFTER,
+            _ => {
+                self.nose_still = Some((now, nose));
+                false
+            }
+        }
+    }
 }
 
 fn manual_keys_json(keys: Keys) -> Value {
@@ -742,6 +769,15 @@ async fn rendezvous_loop(
             state.manual = true;
         }
 
+        // The order stays the same for a ship that does not turn, and would not be sent again.
+        if state.is_stuck(asked, ship_nose) {
+            release_manual_flight(client, leap_id, state, false).await;
+            (state.nose_still, model) = (None, None);
+            // The game needs a moment in Assisted Flight before manual flight counts as begun anew.
+            wait_for_collision(client, HELM_LOOK).await?;
+            continue;
+        }
+
         let want_leap = order.leap && leap_id.is_some();
         if want_leap != state.held.leap {
             if want_leap {
@@ -777,14 +813,19 @@ async fn rendezvous_loop(
         }
 
         let elapsed = asked.elapsed();
-        let sleep_for = HELM_LOOK.saturating_sub(elapsed);
-        if !sleep_for.is_zero()
-            && let Ok(Some(ev)) = client.wait_event(&["collision"], sleep_for).await
-            && ev["event"] == "collision"
-        {
-            return Err(NoWay("collision event during rendezvous".into()).into());
-        }
+        wait_for_collision(client, HELM_LOOK.saturating_sub(elapsed)).await?;
     }
+}
+
+/// Waits for so long, and fails at once when the ship collides.
+async fn wait_for_collision(client: &mut impl GhostClient, wait: Duration) -> Result<()> {
+    if !wait.is_zero()
+        && let Ok(Some(ev)) = client.wait_event(&["collision"], wait).await
+        && ev["event"] == "collision"
+    {
+        return Err(NoWay("collision event during rendezvous".into()).into());
+    }
+    Ok(())
 }
 
 /// Flies to `gap_m` from an object, most of a long way by Leap, and returns once the ship is there.
@@ -1408,6 +1449,7 @@ async fn monitor_guided_flight_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::leap_game::LeapGame;
     use crate::runner::{run_mission, run_steps};
     use crate::runner::tests::seed_safe_space;
     use crate::step::parse_mission_str;
@@ -1456,6 +1498,41 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("aborted flight for safety"));
         assert!(client.history().iter().any(|c| c.command == "stop"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_does_not_answer_the_keys_is_taken_in_hand_again() {
+        const HERE: Vec3 = [500_000.0, 0.0, 0.0];
+        for keys_dead in [false, true] {
+            let mut game = LeapGame::new(HERE, [500_000.0, 0.0, 5.0e10], 0.0);
+            game.players = vec![("Partner", sub(HERE, scale(game.nose, 400.0)), [0.0; 3])];
+            game.tribe = Some(vec!["Partner"]);
+            game.keys_dead = keys_dead;
+            let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0]).unwrap();
+            let begun_s = game.time_s;
+            fly_object_guarded(&mut game, &id, 70.0, 0.0, &RunOptions::default()).await.unwrap();
+            let took_s = game.time_s - begun_s;
+            assert!(took_s < 60.0, "{keys_dead}: {took_s}");
+            // Once for the flight, and once more where the keys were dead.
+            assert_eq!(game.taken_in_hand, 1 + usize::from(keys_dead));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_ship_that_has_to_turn_and_does_not_is_stuck() {
+        let begun = Instant::now();
+        let is_stuck = |keys, leap, turned: f64| {
+            let mut state = ManualFlightState { held: Held { keys, leap, ..Held::default() }, ..Default::default() };
+            let first = state.is_stuck(begun, [0.0, 0.0, 1.0]);
+            assert!(!first);
+            state.is_stuck(begun + STILL_AFTER, [turned, 0.0, 1.0])
+        };
+        let full = Keys { pitch: 0.0, yaw: -1.0 };
+        assert!(is_stuck(full, false, 0.0));
+        assert!(!is_stuck(full, false, 1e-3));
+        assert!(!is_stuck(full, true, 0.0));
+        assert!(!is_stuck(Keys { pitch: 0.05, yaw: 0.0 }, false, 0.0));
+        assert!(!is_stuck(Keys::default(), false, 0.0));
     }
 
     #[tokio::test(start_paused = true)]
