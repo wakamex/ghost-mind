@@ -1481,8 +1481,9 @@ pub async fn execute_dock(
     }))
 }
 
-/// Maximum boarding distance (m) before approaching an empty Assembly (`CantBoardTooFar` is 6,550 m).
-const BOARD_SHIP_APPROACH_LIMIT_M: f64 = 6_000.0;
+/// Beyond this distance (m) from an empty Assembly the ship first flies closer: the game boards
+/// within 2,500 m (6,550 m before patch 0.8.1.0).
+const BOARD_SHIP_APPROACH_LIMIT_M: f64 = 2_400.0;
 
 /// Returns `(ball_id, ship_name)` if the pilot is already aboard the target Assembly/ship.
 async fn already_aboard_target(
@@ -1838,6 +1839,27 @@ mod tests {
             let aboard = execute_board_ship(&mut client, &Target::ByBallId("77".into()), &mut ctx).await;
             let ordered = client.history().iter().any(|call| call.command == "board_ship");
             assert_eq!((aboard.is_ok(), ordered), (!attacked, !attacked), "{aboard:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hull_beyond_boarding_range_is_approached_first() {
+        for (distance, near) in [(2_300.0, true), (4_000.0, false)] {
+            let mut client = MockClient::new();
+            seed_clean(&mut client);
+            let hull = json!({"ball_id": "77", "name": "Barge 1", "type_name": "Assembly", "distance": distance});
+            client.set_default("list_nearby", json!({"objects": [hull]}));
+            client.set_default("list_overview", json!({"objects": [hull]}));
+            client.set_default("list_ships", json!({"ships": []}));
+            client.set_default("board_ship", json!({"settled": true}));
+            let opts = fast_opts();
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let target = Target::ByBallId("77".into());
+            let aboard = execute_board_ship(&mut client, &target, &mut ctx);
+            // The mock's hull never comes closer, so an approach does not end by itself.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), aboard).await;
+            let ordered = client.history().iter().any(|call| call.command == "board_ship");
+            assert_eq!(ordered, near, "{distance} m: {:?}", client.history());
         }
     }
 
