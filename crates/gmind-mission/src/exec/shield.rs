@@ -45,6 +45,11 @@ pub(crate) fn is_up(modules: &Value) -> bool {
     shields(modules).any(|shield| shield["active"] == true)
 }
 
+/// Whether a fitted Displacement Shield is currently on cooldown and cannot be raised yet.
+pub(crate) fn is_cooling(modules: &Value) -> bool {
+    shields(modules).any(|shield| shield["cooldown"] == true)
+}
+
 /// Whether a fitted shield is down, off cooldown, online, and ready to be raised.
 pub(crate) fn can_raise(modules: &Value) -> bool {
     shields(modules).any(|shield| {
@@ -185,6 +190,11 @@ pub(crate) async fn execute_shield(
     if is_ordered && up {
         ensure_uncloaked(client, ctx, "shield").await?;
     }
+    let _shield_wait = ctx
+        .options
+        .log
+        .as_ref()
+        .map(|log| log.planned_wait_for("shield_cooldown"));
     // Nothing gets the ship away once the order is out, so in danger as well the step sees it through.
     let ends = Instant::now() + TAKES_WITHIN;
     let mut broke_cloak = false;

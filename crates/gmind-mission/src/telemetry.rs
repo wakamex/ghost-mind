@@ -25,7 +25,9 @@ pub(crate) use passive::Look;
 pub(crate) use passive::observe_skills_sheet;
 #[cfg(test)]
 mod reliability;
-pub(crate) use operations::{Action, FlightWatch, Interval, Operations, Wait};
+pub(crate) use operations::{
+    Action, FlightWatch, Interval, Operations, Wait, classify_watch_reason,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;

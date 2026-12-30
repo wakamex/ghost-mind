@@ -522,24 +522,32 @@ impl MachineWork<'_> {
                         );
                     }
                     operations.sync(&mut state.goals, options.log.as_ref(), false);
-                    if let Some(log) = &options.log
-                        && let Some(goal) = state.goals.iter().find(|g| g.id == flying)
-                    {
-                        let fw = log.flight_watch();
-                        let last_err = failures.get(flying).map(|f| f.error.as_str());
-                        if let Some(payload) = step_mismatch.observe_beside(
-                            goal,
-                            &fw,
-                            now_ms(),
-                            options.limits.sunlit_k,
-                            operations.is_waiting(flying),
-                            signals.is_cloaked(),
+                    if let Some(log) = &options.log {
+                        let now = now_ms();
+                        operations.sample_beside(
+                            log,
+                            flying,
                             state.owner_held,
-                            cached_modules,
-                            last_err,
-                            Instant::now(),
-                        ) {
-                            options.log_decision("step_mismatch", payload);
+                            options.limits.sunlit_k,
+                            now,
+                        );
+                        if let Some(goal) = state.goals.iter().find(|g| g.id == flying) {
+                            let fw = log.flight_watch();
+                            let last_err = failures.get(flying).map(|f| f.error.as_str());
+                            if let Some(payload) = step_mismatch.observe_beside(
+                                goal,
+                                &fw,
+                                now,
+                                options.limits.sunlit_k,
+                                operations.is_waiting(flying),
+                                signals.is_cloaked(),
+                                state.owner_held,
+                                cached_modules,
+                                last_err,
+                                Instant::now(),
+                            ) {
+                                options.log_decision("step_mismatch", payload);
+                            }
                         }
                     }
                     if !changes.is_empty() {

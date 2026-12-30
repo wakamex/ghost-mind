@@ -6725,7 +6725,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(log) = &self.options.log {
             let mining = self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true);
             let repair = self.polls.cached_abilities().and_then(running_repair_unit).is_some();
-            self.operations.sample(log, self.logged.mode, &tick.world, self.logged.park, mining, repair);
+            self.operations.sample(
+                log,
+                self.logged.mode,
+                &tick.world,
+                self.logged.park || self.state.owner_held,
+                mining,
+                repair,
+                self.options.limits.sunlit_k,
+            );
         }
         if self.escape.active && self.escape_route.is_some() && !tick.world.ws.leaping && self.client.holds_lease() {
             self.advance_escape_route(&tick.world).await;

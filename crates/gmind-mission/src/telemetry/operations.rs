@@ -7,7 +7,7 @@ use crate::arbiter::{
 use crate::step::{Step, StepResource};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +17,9 @@ pub(crate) enum Wait {
     CommandResponse,
     GameEvent,
     Cooldown,
+    ShieldCooldown,
+    CastCharging,
+    ModuleWork,
     ProductionCompletion,
     MissingResources,
     InsufficientCargoSpace,
@@ -29,7 +32,103 @@ pub(crate) enum Wait {
     SchedulerDelay,
     Disconnection,
     RetryingAction,
-    Unknown,
+}
+
+impl Wait {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::PlannedRest => "planned_rest",
+            Self::NoAssignment => "no_assignment",
+            Self::CommandResponse => "command_response",
+            Self::GameEvent => "game_event",
+            Self::Cooldown => "cooldown",
+            Self::ShieldCooldown => "shield_cooldown",
+            Self::CastCharging => "cast_charging",
+            Self::ModuleWork => "module_work",
+            Self::ProductionCompletion => "production_completion",
+            Self::MissingResources => "missing_resources",
+            Self::InsufficientCargoSpace => "insufficient_cargo_space",
+            Self::AnotherAsset => "another_asset",
+            Self::WriterLease => "writer_lease",
+            Self::NavigationProgress => "navigation_progress",
+            Self::ThermalRecovery => "thermal_recovery",
+            Self::SafetyIntervention => "safety_intervention",
+            Self::ManualOperatorHold => "manual_operator_hold",
+            Self::SchedulerDelay => "scheduler_delay",
+            Self::Disconnection => "disconnection",
+            Self::RetryingAction => "retrying_action",
+        }
+    }
+
+    /// True for explicit, stated wait reasons (excluding generic RPC/event polls, navigation
+    /// progress, and generic retries that must not mask an unexplained stop).
+    pub(crate) fn is_stated_wait(self) -> bool {
+        !matches!(
+            self,
+            Self::NavigationProgress | Self::CommandResponse | Self::GameEvent | Self::RetryingAction
+        )
+    }
+}
+
+/// Top-level ship activity class reported in `operation/activity_changed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActivityClass {
+    Active,
+    Waiting,
+    Unexplained,
+    NoMission,
+}
+
+/// Maps an in-step `ExecContext::watch` description to a concrete stated wait reason (never `"unknown"`).
+pub(crate) fn classify_watch_reason(doing: &str) -> &'static str {
+    let lower = doing.to_ascii_lowercase();
+    if lower.contains("shield") {
+        "shield_cooldown"
+    } else if lower.contains("cast") || lower.contains("jump") {
+        "cast_charging"
+    } else if lower.contains("module")
+        || lower.contains("assembly")
+        || lower.contains("generator")
+        || lower.contains("scanning")
+        || lower.contains("looting")
+        || lower.contains("cargo")
+        || lower.contains("stack")
+        || lower.contains("reeling")
+    {
+        "module_work"
+    } else if lower.contains("cool") || lower.contains("shade") {
+        "thermal_recovery"
+    } else if lower.contains("refine") || lower.contains("collecting") || lower.contains("print") {
+        "production_completion"
+    } else if lower.contains("peer") || lower.contains("partner") {
+        "another_asset"
+    } else if lower.contains("jettison")
+        || lower.contains("rate limit")
+        || lower.contains("recharging")
+        || lower.contains("cloak")
+        || lower.contains("cooldown")
+    {
+        "cooldown"
+    } else {
+        "planned_rest"
+    }
+}
+
+fn is_module_work_step(step: &str) -> bool {
+    matches!(
+        step,
+        "install"
+            | "install_exterior"
+            | "uninstall"
+            | "move_module"
+            | "link_modules"
+            | "unlink_modules"
+            | "set_module_online"
+            | "merge_section"
+            | "detach_section"
+            | "deliver_section"
+    )
 }
 
 #[derive(Default, Clone)]
@@ -40,17 +139,21 @@ pub(crate) struct FlightWatch {
     pub in_space: bool,
     pub last_ship_poll_ms: u64,
     pub cast_busy_until_ms: u64,
+    pub module_work_until_ms: u64,
     pub creche_stage: Option<String>,
     pub shield_up: bool,
+    pub shield_cooldown: bool,
     pub docked: bool,
     pub planned_wait_active: bool,
+    pub planned_wait_reason: Option<&'static str>,
 }
 
 #[derive(Default)]
 pub(super) struct Health {
     activity: Mutex<Activity>,
     flight: Mutex<FlightWatch>,
-    planned_waits: AtomicUsize,
+    planned_wait_reasons: Mutex<Vec<(u64, &'static str)>>,
+    planned_wait_seq: AtomicU64,
     connected: AtomicBool,
     ever_connected: AtomicBool,
     pub(super) controller_ms: AtomicU64,
@@ -107,15 +210,18 @@ const LEASE: [&str; 5] = ["unknown", "held", "released", "lost", "refused"];
 type Live = Arc<Mutex<Value>>;
 
 impl LogSink {
-    fn activity(&self, at: u64, change: impl FnOnce(&mut Activity)) {
+    fn activity(&self, change: impl FnOnce(&mut Activity)) {
         let Ok(mut current) = self.source.health.activity.try_lock() else { return };
-        let mut next = current.clone();
-        change(&mut next);
-        if next != *current {
-            *current = next.clone();
-            drop(current);
-            self.send_at(at, "operation", "activity_changed", json!({"payload":{"active_slots":next.slots()}}));
-        }
+        change(&mut current);
+    }
+
+    pub(crate) fn current_activity_slots(&self) -> Vec<Value> {
+        self.source
+            .health
+            .activity
+            .lock()
+            .map(|a| a.slots())
+            .unwrap_or_default()
     }
 
     // Long-running executors can own the main loop for minutes. Keep these readings current between ticks.
@@ -124,7 +230,7 @@ impl LogSink {
         match name {
             "get_ship_state" => {
                 if let Some(speed) = reply["speed"].as_f64() {
-                    self.activity(at, |a| a.motion = speed >= 0.5);
+                    self.activity(|a| a.motion = speed >= 0.5);
                 }
                 if let Ok(mut w) = self.source.health.flight.try_lock() {
                     w.speed_mps = reply["speed"].as_f64();
@@ -148,6 +254,22 @@ impl LogSink {
                     w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(30_000));
                 }
             }
+            "install_module"
+            | "install_exterior_module"
+            | "uninstall_module"
+            | "move_module"
+            | "link_modules"
+            | "unlink_modules"
+            | "set_module_online"
+            | "merge_section"
+            | "detach_section"
+            | "deliver_section"
+            | "set_ship_power" => {
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.module_work_until_ms =
+                        w.module_work_until_ms.max(at_ms.saturating_add(15_000));
+                }
+            }
             "get_dock_status" => {
                 if let Some(docked) = reply["docked"].as_bool()
                     && let Ok(mut w) = self.source.health.flight.try_lock()
@@ -166,19 +288,21 @@ impl LogSink {
             }
             "get_beam_state" => {
                 if let Some(firing) = reply["firing"].as_bool() {
-                    self.activity(at, |a| a.mining = firing);
+                    self.activity(|a| a.mining = firing);
                 }
             }
             "list_abilities" => {
                 let shield_up = crate::exec::shield::is_up(reply);
+                let shield_cooldown = crate::exec::shield::is_cooling(reply);
                 if let Ok(mut w) = self.source.health.flight.try_lock() {
                     w.shield_up = shield_up;
+                    w.shield_cooldown = shield_cooldown;
                 }
-                self.activity(at, |a| a.repair = crate::exec::repair::running_repair_unit(reply).is_some())
+                self.activity(|a| a.repair = crate::exec::repair::running_repair_unit(reply).is_some())
             }
             "list_industry" => {
                 let machines = crate::arbiter::parse_industry_slots(reply);
-                self.activity(at, |a| a.machines(&machines));
+                self.activity(|a| a.machines(&machines));
             }
             _ => {}
         }
@@ -222,14 +346,20 @@ impl LogSink {
         }
     }
 
-    pub(crate) fn planned_wait(&self) -> PlannedWaitGuard {
-        self.source.health.planned_waits.fetch_add(1, Ordering::AcqRel);
-        PlannedWaitGuard(self.clone())
+    pub(crate) fn planned_wait_for(&self, reason: &'static str) -> PlannedWaitGuard {
+        let token = self.source.health.planned_wait_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut stack) = self.source.health.planned_wait_reasons.lock() {
+            stack.push((token, reason));
+        }
+        PlannedWaitGuard { log: self.clone(), token }
     }
 
     pub(crate) fn flight_watch(&self) -> FlightWatch {
         let mut w = self.source.health.flight.lock().map(|w| w.clone()).unwrap_or_default();
-        w.planned_wait_active = self.source.health.planned_waits.load(Ordering::Acquire) > 0;
+        if let Ok(stack) = self.source.health.planned_wait_reasons.lock() {
+            w.planned_wait_active = !stack.is_empty();
+            w.planned_wait_reason = stack.last().map(|(_, r)| *r);
+        }
         w
     }
 
@@ -487,13 +617,21 @@ fn compact(progress: &Value) -> Value {
     }
 }
 
-/// RAII guard marking an intentional in-step wait (cooling, cooldown, hidden-base pause,
-/// partner rendezvous) so `step_mismatch` does not flag legitimate parked phases inside a step.
-pub(crate) struct PlannedWaitGuard(LogSink);
+/// RAII guard marking an intentional in-step wait (cooling, shield cooldown, cast charging,
+/// module work, partner rendezvous) with its stated reason so `activity_changed` and
+/// `step_mismatch` classify legitimate parked phases accurately.
+pub(crate) struct PlannedWaitGuard {
+    log: LogSink,
+    token: u64,
+}
 
 impl Drop for PlannedWaitGuard {
     fn drop(&mut self) {
-        self.0.source.health.planned_waits.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut stack) = self.log.source.health.planned_wait_reasons.lock()
+            && let Some(pos) = stack.iter().rposition(|(t, _)| *t == self.token)
+        {
+            stack.remove(pos);
+        }
     }
 }
 
@@ -536,11 +674,9 @@ impl Interval {
         correlate(&mut fields);
         let live = log.track(&id, fields.clone());
         log.send_at(now_us(), "operation", "wait_entered", fields);
-        let _planned_wait = (!matches!(
-            reason,
-            Wait::NavigationProgress | Wait::Unknown | Wait::RetryingAction
-        ))
-        .then(|| log.planned_wait());
+        let _planned_wait = reason
+            .is_stated_wait()
+            .then(|| log.planned_wait_for(reason.as_str()));
         Self { _live: live, _planned_wait, log: log.clone(), id, reason }
     }
 }
@@ -740,10 +876,25 @@ impl Execution {
     }
 }
 
+/// Grace window (ms) before an unstated pause on a mission is emitted as `class: "unexplained"`.
+/// When emitted, `since_ms` is dated back to when the unexplained pause began.
+const UNEXPLAINED_GRACE_MS: u64 = 5_000;
+
+#[derive(Clone, PartialEq)]
+struct EmittedActivity {
+    class: ActivityClass,
+    reason: Option<&'static str>,
+    goal_id: Option<String>,
+    since_ms: u64,
+    active_slots: Vec<Value>,
+}
+
 #[derive(Default)]
 pub(crate) struct Operations {
     active: BTreeMap<String, Execution>,
     idle: Option<Wait>,
+    last_activity: Option<EmittedActivity>,
+    unexplained_since_ms: Option<u64>,
 }
 
 impl Operations {
@@ -892,14 +1043,18 @@ impl Operations {
                 GoalKind::FinishOrders { .. } | GoalKind::CraftOrder { .. } => {
                     e.hold(Wait::ProductionCompletion, Hold::Waiting, json!({"until":"job_ready"}))
                 }
-                _ => e.hold(Wait::Unknown, Hold::Blocked, json!({})),
+                _ => e.resume(false),
             },
             GoalTick::Held(why) => e.hold(Wait::SafetyIntervention, Hold::Blocked, json!({"detail":why})),
-            GoalTick::Failed(why) => e.hold(
-                if matches!(step, GoalKind::CraftOrder { .. }) { Wait::MissingResources } else { Wait::Unknown },
-                Hold::Blocked,
-                json!({"detail":why}),
-            ),
+            GoalTick::Failed(why) => {
+                let wait = match failure_code(why) {
+                    "hold_full" => Wait::InsufficientCargoSpace,
+                    "missing_materials" | "missing_requirement" => Wait::MissingResources,
+                    "cooldown" => Wait::Cooldown,
+                    _ => Wait::RetryingAction,
+                };
+                e.hold(wait, Hold::Blocked, json!({"detail":why}));
+            }
             GoalTick::Propose(_) => {
                 if let Some(due) = goal.rests_until(Some(world.snap.solar_system_id)) {
                     e.hold(Wait::SchedulerDelay, Hold::Waiting, json!({"until_ms":due}));
@@ -910,7 +1065,9 @@ impl Operations {
     }
 
     pub(crate) fn is_waiting(&self, goal_id: &str) -> bool {
-        self.active.get(goal_id).is_some_and(|e| e.hold.is_some())
+        self.active
+            .get(goal_id)
+            .is_some_and(|e| e.hold.is_some_and(|(w, _)| w.is_stated_wait()))
     }
 
     pub(crate) fn begin(&mut self, win: &CommandProposal, log: &LogSink) -> Action {
@@ -936,6 +1093,7 @@ impl Operations {
         a
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sample(
         &mut self,
         log: &LogSink,
@@ -944,6 +1102,7 @@ impl Operations {
         park: bool,
         mining: bool,
         repair: bool,
+        sunlit_k: f64,
     ) {
         let idle = if park {
             Some(Wait::ManualOperatorHold)
@@ -963,7 +1122,7 @@ impl Operations {
             }
             self.idle = idle;
         }
-        log.activity(now_us(), |a| {
+        log.activity(|a| {
             a.motion = world.snap.speed >= 0.5 || world.ws.leaping;
             a.mining = mining;
             a.contact =
@@ -971,7 +1130,163 @@ impl Operations {
             a.repair = repair;
             a.machines(&world.industry);
         });
+        let now = now_us();
+        let at_ms = now / 1_000;
+        let active_slots = log.current_activity_slots();
+        let fw = log.flight_watch();
+        let shaded = world.snap.is_shaded(sunlit_k);
+        let goal_id = self
+            .active
+            .iter()
+            .find(|(_, e)| e.hold.is_none())
+            .or_else(|| self.active.iter().next())
+            .map(|(id, _)| id.clone());
+        self.update_activity_class(
+            log,
+            now,
+            at_ms,
+            mode,
+            park,
+            goal_id,
+            active_slots,
+            &fw,
+            shaded,
+        );
         self.snapshot(log, mode, world, idle);
+    }
+
+    /// Samples activity class during long-running delegated steps inside `MachineWork::beside`
+    /// so shield cooldowns, cast charging, module work, active printers, and unexplained stops
+    /// emit `activity_changed` transitions promptly without waiting for the step to return.
+    pub(crate) fn sample_beside(
+        &mut self,
+        log: &LogSink,
+        goal_id: &str,
+        owner_held: bool,
+        sunlit_k: f64,
+        at_ms: u64,
+    ) {
+        let active_slots = log.current_activity_slots();
+        let fw = log.flight_watch();
+        let shaded = fw.external_k.is_some_and(|k| k < sunlit_k);
+        self.update_activity_class(
+            log,
+            at_ms.saturating_mul(1_000),
+            at_ms,
+            "Mission",
+            owner_held,
+            Some(goal_id.to_owned()),
+            active_slots,
+            &fw,
+            shaded,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_activity_class(
+        &mut self,
+        log: &LogSink,
+        at_us: u64,
+        at_ms: u64,
+        mode: &str,
+        park: bool,
+        goal_id: Option<String>,
+        active_slots: Vec<Value>,
+        fw: &FlightWatch,
+        shaded: bool,
+    ) {
+        let step_name = goal_id
+            .as_deref()
+            .and_then(|id| self.active.get(id))
+            .map(|e| e.step)
+            .unwrap_or("");
+        let stated_goal_wait = goal_id
+            .as_deref()
+            .and_then(|id| self.active.get(id))
+            .and_then(|e| e.hold.map(|(w, _)| w))
+            .filter(|w| w.is_stated_wait());
+
+        let (class, reason, since_override) = if !active_slots.is_empty() {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Active, None, None)
+        } else if park {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::ManualOperatorHold.as_str()), None)
+        } else if mode == "Escape" {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::SafetyIntervention.as_str()), None)
+        } else if goal_id.is_none() {
+            self.unexplained_since_ms = None;
+            (ActivityClass::NoMission, None, None)
+        } else if fw.shield_cooldown
+            && (step_name == "shield" || goal_id.as_deref() == Some("P1:shield"))
+        {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::ShieldCooldown.as_str()), None)
+        } else if at_ms < fw.cast_busy_until_ms {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::CastCharging.as_str()), None)
+        } else if at_ms < fw.module_work_until_ms || is_module_work_step(step_name) {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::ModuleWork.as_str()), None)
+        } else if let Some(pw) = fw.planned_wait_reason {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(pw), None)
+        } else if let Some(w) = stated_goal_wait {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(w.as_str()), None)
+        } else if step_name == "shield" {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::ShieldCooldown.as_str()), None)
+        } else if step_name == "shade" && shaded {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::ThermalRecovery.as_str()), None)
+        } else if step_name == "wait" {
+            self.unexplained_since_ms = None;
+            (ActivityClass::Waiting, Some(Wait::PlannedRest.as_str()), None)
+        } else {
+            let started = *self.unexplained_since_ms.get_or_insert(at_ms);
+            if self.last_activity.is_some()
+                && at_ms.saturating_sub(started) < UNEXPLAINED_GRACE_MS
+            {
+                return;
+            }
+            (ActivityClass::Unexplained, None, Some(started))
+        };
+
+        let same_class_group = self.last_activity.as_ref().is_some_and(|prev| {
+            prev.class == class && prev.reason == reason && prev.goal_id == goal_id
+        });
+        let since_ms = if same_class_group {
+            self.last_activity
+                .as_ref()
+                .map_or(at_ms, |prev| prev.since_ms)
+        } else {
+            since_override.unwrap_or(at_ms)
+        };
+        let next = EmittedActivity {
+            class,
+            reason,
+            goal_id: goal_id.clone(),
+            since_ms,
+            active_slots: active_slots.clone(),
+        };
+        if self.last_activity.as_ref() == Some(&next) {
+            return;
+        }
+        self.last_activity = Some(next);
+        let mut payload = json!({
+            "class": class,
+            "since_ms": since_ms,
+            "active_slots": active_slots,
+        });
+        if let Some(r) = reason {
+            payload["reason"] = json!(r);
+        }
+        if let Some(id) = goal_id {
+            payload["goal_id"] = json!(id);
+        }
+        log.send_at(at_us, "operation", "activity_changed", json!({"payload": payload}));
     }
 
     pub(crate) fn snapshot(&self, log: &LogSink, mode: &str, world: &ArbiterWorld, idle: Option<Wait>) {

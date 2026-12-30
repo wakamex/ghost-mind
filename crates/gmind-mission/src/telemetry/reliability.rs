@@ -250,3 +250,131 @@ fn lease_hold_and_safety_preemption_resume_before_a_terminal_timeout() {
     }
     assert_eq!(rows.last().unwrap().fields["payload"]["failure_code"], "timeout");
 }
+
+#[test]
+fn activity_changed_emits_at_start_names_waits_and_dates_back_unexplained_stops() {
+    use crate::arbiter::tests::{goal_of, ship_at_rest, world_of};
+
+    let (log, mut rx) = paused_writer(256);
+    let mut ops = Operations::default();
+    let mut world = world_of(ship_at_rest());
+    world.now_ms = 100_000;
+
+    // 1. Right after start with no mission -> emits activity_changed class=no_mission immediately.
+    ops.sample(&log, "Rest", &world, false, false, false, 50.0);
+    let r1: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|r| r.name == "activity_changed")
+        .collect();
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].fields["payload"]["class"], "no_mission");
+    assert!(r1[0].fields["payload"].get("reason").is_none());
+    assert!(r1[0].fields["payload"].get("goal_id").is_none());
+    assert!(r1[0].fields["payload"]["since_ms"].is_u64());
+
+    // 2. Running printer on hull counts as active even when speed is 0.
+    world.industry.insert(
+        "Emergency Printer".into(),
+        crate::arbiter::IndustrySlot {
+            module_id: json!(501),
+            type_name: "Emergency Printer".into(),
+            state: crate::arbiter::IndustryJobState::Running,
+            recipe_id: Some(69),
+            is_refiner: false,
+            online: true,
+        },
+    );
+    ops.sample(&log, "Rest", &world, false, false, false, 50.0);
+    let r2: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|r| r.name == "activity_changed")
+        .collect();
+    assert_eq!(r2.len(), 1);
+    assert_eq!(r2[0].fields["payload"]["class"], "active");
+    assert_eq!(r2[0].fields["payload"]["active_slots"][0]["slot"], "printer");
+    world.industry.clear();
+    log.activity_poll(150_000_000, "list_industry", &json!({"modules": []}));
+
+    // 3. On a mission with CommandResponse / GameEvent intervals: NOT counted as planned waits!
+    let mut goals = [goal_of(r#"[{"do":"travel","point":[1000.0,0.0,0.0]}]"#)];
+    goals[0].id = "m-1".into();
+    ops.sync(&mut goals, Some(&log), false);
+    let _cmd_iv = Interval::new(&log, Wait::CommandResponse, json!({"command": "get_ship_state"}));
+    let _ev_iv = Interval::new(&log, Wait::GameEvent, json!({"events": ["collision"]}));
+    assert!(
+        !log.flight_watch().planned_wait_active,
+        "CommandResponse and GameEvent must not set planned_wait_active"
+    );
+
+    // 4. Shield cooldown via P1:shield (or planned_wait_for("shield_cooldown")) -> waiting with reason=shield_cooldown.
+    log.activity_poll(
+        200_000_000,
+        "list_abilities",
+        &json!({"modules": [{"module_id": 91, "name": "Displacement Shield", "active": false, "cooldown": true}]}),
+    );
+    ops.sample_beside(&log, "P1:shield", false, 50.0, 200_000);
+    let r3: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|r| r.name == "activity_changed")
+        .collect();
+    assert_eq!(r3.last().unwrap().fields["payload"]["class"], "waiting");
+    assert_eq!(r3.last().unwrap().fields["payload"]["reason"], "shield_cooldown");
+    assert_eq!(r3.last().unwrap().fields["payload"]["goal_id"], "P1:shield");
+
+    // Clear shield cooldown, trigger cast charging -> waiting with reason=cast_charging.
+    log.activity_poll(
+        201_000_000,
+        "list_abilities",
+        &json!({"modules": [{"module_id": 91, "name": "Displacement Shield", "active": false, "cooldown": false}]}),
+    );
+    log.activity_poll(201_000_000, "get_cast_status", &json!({"charging": true}));
+    ops.sample_beside(&log, "m-1", false, 50.0, 201_000);
+    let r4: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|r| r.name == "activity_changed")
+        .collect();
+    assert_eq!(r4.last().unwrap().fields["payload"]["class"], "waiting");
+    assert_eq!(r4.last().unwrap().fields["payload"]["reason"], "cast_charging");
+    assert_eq!(r4.last().unwrap().fields["payload"]["goal_id"], "m-1");
+
+    // Module work RPC -> waiting with reason=module_work.
+    log.activity_poll(240_000_000, "install_exterior_module", &json!({"ok": true}));
+    ops.sample_beside(&log, "m-1", false, 50.0, 240_000);
+    let r5: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|r| r.name == "activity_changed")
+        .collect();
+    assert_eq!(r5.last().unwrap().fields["payload"]["class"], "waiting");
+    assert_eq!(r5.last().unwrap().fields["payload"]["reason"], "module_work");
+
+    // 5. After module_work window expires, parked on a non-shield step (even if shield is on post-drop
+    //    cooldown) -> stays quiet during 5 s grace (260_000 -> 264_000), then emits class=unexplained
+    //    at 266_000 with since_ms dated back to 260_000 and no reason field.
+    log.activity_poll(
+        259_000_000,
+        "list_abilities",
+        &json!({"modules": [{"module_id": 91, "name": "Displacement Shield", "active": false, "cooldown": true}]}),
+    );
+    ops.sample_beside(&log, "m-1", false, 50.0, 260_000);
+    ops.sample_beside(&log, "m-1", false, 50.0, 264_000);
+    let during_grace: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|r| r.name == "activity_changed")
+        .collect();
+    assert!(
+        during_grace.is_empty(),
+        "must not flicker unexplained before grace: got {} records",
+        during_grace.len()
+    );
+
+    ops.sample_beside(&log, "m-1", false, 50.0, 266_000);
+    let r6: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter(|r| r.name == "activity_changed")
+        .collect();
+    assert_eq!(r6.len(), 1);
+    assert_eq!(r6[0].fields["payload"]["class"], "unexplained");
+    assert_eq!(r6[0].fields["payload"]["since_ms"], 260_000);
+    assert_eq!(r6[0].fields["payload"]["goal_id"], "m-1");
+    assert!(r6[0].fields["payload"].get("reason").is_none());
+}

@@ -87,7 +87,8 @@ const STATE: [&str; 9] = [
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// Step lifecycle and progress operation records shared with co-pilots so stuck-mission monitors
 /// see planned waits, blocks, resumptions, and step transitions on shared ships.
-const OPERATIONS: [&str; 9] = [
+const OPERATIONS: [&str; 10] = [
+    "activity_changed",
     "progress_changed",
     "step_blocked",
     "step_cancelled",
@@ -1585,6 +1586,11 @@ mod tests {
             let line = record(500, "decision", name, "ok");
             assert!(Record::of(&line).is_some(), "{name} must be forwarded in NEWS");
         }
+        let activity_line = record(501, "operation", "activity_changed", "ok");
+        assert!(
+            Record::of(&activity_line).is_some(),
+            "activity_changed must be forwarded in OPERATIONS"
+        );
     }
 
     #[test]
