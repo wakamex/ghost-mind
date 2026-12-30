@@ -2859,6 +2859,63 @@ pub(crate) fn log_order(goals: &[ActiveGoal], order: &CommandProposal, options: 
     );
 }
 
+/// Checks whether a `list_industry` reply already shows the newly started job on `module_id`
+/// with `seconds_left` (or already `ready`), so fleet logs carry the job's finish window before a
+/// `leave: true` craft moves on to `board_ship` or another step.
+fn list_industry_shows_started_job(ind: &Value, module_id: &Value, recipe_id: u64) -> bool {
+    let id_str = |v: &Value| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_str().map(str::to_owned))
+    };
+    let want_id = id_str(module_id);
+    ind["modules"].as_array().into_iter().flatten().any(|m| {
+        let id_match = m.get("module_id") == Some(module_id)
+            || want_id.is_some() && id_str(&m["module_id"]) == want_id;
+        if !id_match {
+            return false;
+        }
+        let job = &m["job"];
+        let recipe_ok = job["recipe_id"].as_u64().is_none_or(|r| r == recipe_id);
+        let state = job["state"].as_str().unwrap_or("");
+        recipe_ok
+            && ((matches!(state, "running" | "active" | "in_progress")
+                && job["seconds_left"].as_f64().is_some())
+                || matches!(state, "ready" | "complete" | "done"))
+    })
+}
+
+/// Polls `list_industry` after a `leave: true` craft starts so the ship log receives one answer
+/// from this hull showing the new run and its `seconds_left` before the mission advances. Never
+/// fails the mission if `list_industry` errors or lags past the bounded retry window.
+async fn refresh_industry_after_leave_craft(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    recipe_id: u64,
+    options: &RunOptions,
+) {
+    let step = if options.poll_interval.is_zero() {
+        std::time::Duration::ZERO
+    } else {
+        options.poll_interval.clamp(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(500),
+        )
+    };
+    for attempt in 0..4 {
+        match client.call("list_industry", json!({})).await {
+            Ok(ind) if list_industry_shows_started_job(&ind, module_id, recipe_id) => return,
+            Ok(_) if attempt + 1 < 4 => {
+                if !step.is_zero() {
+                    #[allow(clippy::disallowed_methods)]
+                    tokio::time::sleep(step).await;
+                }
+            }
+            Ok(_) | Err(_) => return,
+        }
+    }
+}
+
 /// Carries out an order. The answer is the game's, or what a step has found.
 pub(crate) async fn execute_arbiter_command(
     client: &mut impl GhostClient,
@@ -2934,7 +2991,7 @@ pub(crate) async fn execute_arbiter_command(
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            start_job_with_exact(
+            let started = start_job_with_exact(
                 client,
                 &slot.module_id,
                 *recipe_id,
@@ -2943,7 +3000,11 @@ pub(crate) async fn execute_arbiter_command(
                 *exact_runs,
                 options,
             )
-            .await
+            .await?;
+            if *exact_runs {
+                refresh_industry_after_leave_craft(client, &slot.module_id, *recipe_id, options).await;
+            }
+            Ok(started)
         }
         ShipCommand::CollectCraft {
             machine_key,
@@ -6091,6 +6152,80 @@ pub(crate) mod tests {
         let GoalTick::Propose(c3) = st.goals[0].tick(&world) else { panic!("expected batch 3 CollectCraft") };
         book_craft(&mut st, &mut world.industry, &c3[0], &json!({}), &RunOptions::default());
         assert!(matches!(st.goals[0].tick(&world), GoalTick::Done));
+    }
+
+    #[tokio::test]
+    async fn leave_craft_polls_list_industry_until_running_seconds_left_and_tolerates_poll_error() {
+        let mut world = world_of(ship_at_rest());
+        world.industry = parse_industry_slots(&json!({
+            "modules": [{"module_id": 44, "name": "Small Assembler", "job": null}]
+        }));
+        let leave_cmd = ShipCommand::StartCraft {
+            machine_key: "type:small assembler".into(),
+            recipe_id: 37,
+            runs: 3,
+            keep: Vec::new(),
+            exact_runs: true,
+        };
+        let opts = RunOptions { poll_interval: std::time::Duration::ZERO, ..RunOptions::default() };
+
+        // 1. First list_industry lags with job: null; second shows running + seconds_left -> stops at 2 polls.
+        let mut client = MockClient::new();
+        client.set_default("start_job", json!({"started": true, "runs": 3}));
+        client.push_reply(
+            "list_industry",
+            json!({"modules": [{"module_id": 44, "name": "Small Assembler", "job": null}]}),
+        );
+        client.push_reply(
+            "list_industry",
+            json!({"modules": [{
+                "module_id": 44,
+                "name": "Small Assembler",
+                "job": {"state": "running", "recipe_id": 37, "runs": 3, "seconds_left": 680.5}
+            }]}),
+        );
+        let out = execute_arbiter_command(&mut client, &world, &leave_cmd, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!(out["runs"], json!(3));
+        assert_eq!(
+            client.history().iter().filter(|c| c.command == "list_industry").count(),
+            2
+        );
+
+        // 2. list_industry error must not fail the leave craft step.
+        let mut err_client = MockClient::new();
+        err_client.set_default("start_job", json!({"started": true, "runs": 3}));
+        err_client.push_error(
+            "list_industry",
+            gmind_client::GameError::new(-32000, "timeout", "temporary"),
+        );
+        let out_err = execute_arbiter_command(&mut err_client, &world, &leave_cmd, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!(out_err["runs"], json!(3));
+        assert_eq!(
+            err_client.history().iter().filter(|c| c.command == "list_industry").count(),
+            1
+        );
+
+        // 3. Regular craft (exact_runs: false) does not issue an extra list_industry poll.
+        let mut normal_client = MockClient::new();
+        normal_client.set_default("start_job", json!({"started": true, "runs": 3}));
+        let normal_cmd = ShipCommand::StartCraft {
+            machine_key: "type:small assembler".into(),
+            recipe_id: 37,
+            runs: 3,
+            keep: Vec::new(),
+            exact_runs: false,
+        };
+        execute_arbiter_command(&mut normal_client, &world, &normal_cmd, 0.0, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            normal_client.history().iter().filter(|c| c.command == "list_industry").count(),
+            0
+        );
     }
 
     #[test]
