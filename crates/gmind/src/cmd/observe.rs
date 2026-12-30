@@ -865,7 +865,23 @@ pub(crate) async fn cmd_call_serve(
         if per_call_claim
             && let Err(err) = client.claim("gmind-cli", 60).await
         {
-            let mut reply = json!({"ok": false, "error": format!("{err:#}")});
+            let writer_hint = if is_control_lease_error(&err) {
+                lookup_control_writer(&mut client).await
+            } else {
+                None
+            };
+            let code = err.downcast_ref::<gmind_client::GameError>().map(|e| e.code);
+            let msg = match &writer_hint {
+                Some(writer) => format!("{}: {err:#}", format_control_writer_hint(writer)),
+                None => format!("{err:#}"),
+            };
+            let mut reply = json!({"ok": false, "error": msg});
+            if let Some(c) = code {
+                reply["code"] = json!(c);
+            }
+            if let Some(writer) = writer_hint {
+                reply["writer"] = writer;
+            }
             if let Some(id) = req_id {
                 reply["id"] = id;
             }

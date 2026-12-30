@@ -32,6 +32,13 @@ const SENSOR: &str = "Gravity Sensor";
 pub(crate) const CONE_ANGLE_DEG: f64 = 45.0;
 /// Longest wait for one directional scan to finish.
 pub(crate) const SCAN_LONGEST: Duration = Duration::from_secs(10);
+/// Maximum distance (m) at which signatures or Atlas landmarks/wrecks count as local scan hints.
+/// Farther landmarks (such as AU-scale planets or gates) are outside directional-scan reach and
+/// must not skew local cone priority.
+pub(crate) const SCAN_HINT_REACH_M: f64 = 1_000_000.0;
+/// Minimum distance (m) for an Atlas landmark/wreck hint so points right on top of the ship
+/// (where direction is ill-defined) are ignored.
+const MIN_HINT_DISTANCE_M: f64 = 100.0;
 /// Minimum interval between `list_ships` captures during an `object_added` burst so asteroid belts
 /// or wreck fields emitting dozens of `object_added` events do not saturate the 20 req/s wire limit.
 const BURST_CAPTURE_INTERVAL: Duration = Duration::from_millis(350);
@@ -68,26 +75,203 @@ pub struct ScannedShip {
     pub distance_m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_plane_deg: Option<f64>,
 }
 
-/// Ten unit aim vectors (north/south poles plus two 4-point rings at +/-25 degrees latitude offset
-/// by 45 degrees in azimuth) covering the entire 3D sphere within 42.4 degrees (< 45.0 degrees).
+/// Angle in degrees between `dir` and the system X-Z plane (`0.0` = in-plane, `90.0` = straight
+/// up or down along +/-Y), rounded to 0.1 degrees.
+pub(crate) fn off_plane_deg(dir: Vec3) -> Option<f64> {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !len.is_finite() || len <= 1e-9 {
+        return None;
+    }
+    let deg = (dir[1] / len).abs().clamp(0.0, 1.0).asin().to_degrees();
+    Some((deg * 10.0).round() / 10.0)
+}
+
+/// Ten unit aim vectors covering the entire 3D sphere within 42.4 degrees (< 45.0 degrees).
+///
+/// The system plane is X-Z and Y is up, so indices `0..8` are the two 4-point rings at +/-25
+/// degrees latitude around the X-Z plane (offset by 45 degrees in azimuth), and indices `8` (+Y
+/// up) and `9` (-Y down) are the two polar cones placed last by default.
 pub(crate) fn all_around_directions() -> [Vec3; 10] {
     let lat = 25.0_f64.to_radians();
     let (s, c) = lat.sin_cos();
     let d = c * FRAC_1_SQRT_2;
     [
-        [0.0, 0.0, 1.0],
-        [c, 0.0, s],
-        [0.0, c, s],
-        [-c, 0.0, s],
-        [0.0, -c, s],
-        [d, d, -s],
-        [-d, d, -s],
-        [-d, -d, -s],
-        [d, -d, -s],
-        [0.0, 0.0, -1.0],
+        [c, s, 0.0],
+        [0.0, s, c],
+        [-c, s, 0.0],
+        [0.0, s, -c],
+        [d, -s, d],
+        [-d, -s, d],
+        [-d, -s, -d],
+        [d, -s, -d],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
     ]
+}
+
+/// Whether `cone_idx` is one of the two Y-axis polar cones (`+Y` up or `-Y` down).
+pub(crate) fn is_polar_cone(cone_idx: usize) -> bool {
+    cone_idx >= 8
+}
+
+/// Ranks all 10 scan cones (`0..10`) by usefulness before a full-sky scan:
+/// 1. Cones covering a recent contact or callout (`contact_dirs`), ordered by hit count then best
+///    alignment.
+/// 2. Cones covering an unresolved signature or in-reach landmark/wreck (`hint_dirs`), ordered by
+///    hit count then best alignment.
+/// 3. Remaining ecliptic-plane cones (`0..8`).
+/// 4. Remaining polar cones (`8` = +Y up, `9` = -Y down), always last unless hinted.
+pub(crate) fn rank_scan_cones(contact_dirs: &[Vec3], hint_dirs: &[Vec3]) -> [usize; 10] {
+    let dirs = all_around_directions();
+    let mut contact_hits = [0usize; 10];
+    let mut contact_best = [f64::NEG_INFINITY; 10];
+    let mut hint_hits = [0usize; 10];
+    let mut hint_best = [f64::NEG_INFINITY; 10];
+
+    let unit_of = |v: Vec3| -> Option<Vec3> {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if !len.is_finite() || len <= 1e-9 {
+            return None;
+        }
+        Some([v[0] / len, v[1] / len, v[2] / len])
+    };
+
+    for &raw in contact_dirs {
+        let Some(u) = unit_of(raw) else {
+            continue;
+        };
+        let idx = nearest_cone_index(u);
+        let d = dirs[idx][0] * u[0] + dirs[idx][1] * u[1] + dirs[idx][2] * u[2];
+        contact_hits[idx] += 1;
+        if d > contact_best[idx] {
+            contact_best[idx] = d;
+        }
+    }
+    for &raw in hint_dirs {
+        let Some(u) = unit_of(raw) else {
+            continue;
+        };
+        let idx = nearest_cone_index(u);
+        let d = dirs[idx][0] * u[0] + dirs[idx][1] * u[1] + dirs[idx][2] * u[2];
+        hint_hits[idx] += 1;
+        if d > hint_best[idx] {
+            hint_best[idx] = d;
+        }
+    }
+
+    let tier = |idx: usize| -> u8 {
+        if contact_hits[idx] > 0 {
+            0
+        } else if hint_hits[idx] > 0 {
+            1
+        } else if !is_polar_cone(idx) {
+            2
+        } else {
+            3
+        }
+    };
+
+    let mut order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    order.sort_by(|&a, &b| {
+        let ta = tier(a);
+        let tb = tier(b);
+        ta.cmp(&tb)
+            .then_with(|| match ta {
+                0 => contact_hits[b]
+                    .cmp(&contact_hits[a])
+                    .then_with(|| contact_best[b].total_cmp(&contact_best[a]))
+                    .then_with(|| is_polar_cone(a).cmp(&is_polar_cone(b))),
+                1 => hint_hits[b]
+                    .cmp(&hint_hits[a])
+                    .then_with(|| hint_best[b].total_cmp(&hint_best[a]))
+                    .then_with(|| is_polar_cone(a).cmp(&is_polar_cone(b))),
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+/// Collects local scan hints (`list_signatures` and in-reach Atlas landmarks, wreck fields, and
+/// kill zones within [`SCAN_HINT_REACH_M`]) and returns the ranked 10-cone sweep order.
+pub(crate) async fn gather_scan_cone_ranking(
+    client: &mut impl GhostClient,
+    ctx: &ExecContext<'_>,
+    solar_system_id: Option<u64>,
+    my_pos: Option<Vec3>,
+    contact_dirs: &[Vec3],
+) -> [usize; 10] {
+    let mut hint_dirs: Vec<Vec3> = Vec::new();
+    let mut sys_id = solar_system_id;
+    let mut pos = my_pos;
+
+    if let Ok(reply) = client.call("list_signatures", json!({})).await {
+        let entries = reply["signatures"]
+            .as_array()
+            .or_else(|| reply["items"].as_array());
+        for entry in entries.into_iter().flatten() {
+            if entry["resolved"] == true {
+                continue;
+            }
+            if let Some(d) = entry["distance"].as_f64().filter(|d| d.is_finite())
+                && d > SCAN_HINT_REACH_M
+            {
+                continue;
+            }
+            if let Some(dir) = parse_vec3(&entry["direction"])
+                .or_else(|| parse_vec3(&entry["world_direction"]))
+            {
+                hint_dirs.push(dir);
+            } else if let (Some(here), Some(pt)) = (pos, parse_vec3(&entry["position"])) {
+                let delta = [pt[0] - here[0], pt[1] - here[1], pt[2] - here[2]];
+                let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                if dist.is_finite() && (MIN_HINT_DISTANCE_M..=SCAN_HINT_REACH_M).contains(&dist) {
+                    hint_dirs.push(delta);
+                }
+            }
+        }
+    }
+
+    if let Some(atlas) = ctx.options.atlas.as_ref() {
+        if (sys_id.is_none() || pos.is_none())
+            && let Ok(ship) = client.call("get_ship_state", json!({})).await
+        {
+            if sys_id.is_none() {
+                sys_id = ship["solar_system_id"].as_u64();
+            }
+            if pos.is_none() {
+                pos = parse_vec3(&ship["position"]);
+            }
+        }
+        if let (Some(sid), Some(here)) = (sys_id, pos)
+            && let Some(sys) = atlas.system(sid)
+        {
+            let mut push_in_reach = |pt: Vec3| {
+                let delta = [pt[0] - here[0], pt[1] - here[1], pt[2] - here[2]];
+                let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                if dist.is_finite() && (MIN_HINT_DISTANCE_M..=SCAN_HINT_REACH_M).contains(&dist) {
+                    hint_dirs.push(delta);
+                }
+            };
+            for lm in &sys.landmarks {
+                push_in_reach(lm.position);
+            }
+            for wf in &sys.wreck_fields {
+                for &pt in &wf.places {
+                    push_in_reach(pt);
+                }
+            }
+            for kz in &sys.kill_zones {
+                push_in_reach(kz.position);
+            }
+        }
+    }
+
+    rank_scan_cones(contact_dirs, &hint_dirs)
 }
 
 /// Index in `0..10` of [`all_around_directions`] closest in angle to `dir`.
@@ -158,6 +342,7 @@ async fn capture_player_ships(
             empty_hull,
             distance_m,
             direction: None,
+            off_plane_deg: None,
         });
         if let Some(n) = name {
             record.name = n;
@@ -207,6 +392,7 @@ async fn capture_player_ships(
             };
             if let Some(dir) = parse_vec3(&reply["direction"]) {
                 record.direction = Some(dir);
+                record.off_plane_deg = off_plane_deg(dir);
             }
             if let Some(dist) = reply["centre_distance"]
                 .as_f64()
@@ -280,6 +466,78 @@ pub(crate) enum ConeScanOutcome {
     Unavailable,
 }
 
+/// Captures unit direction, off-plane angle, and identity for every non-NPC ship listed in `ships`
+/// so real directional-scan hits record where player ships actually sit relative to the X-Z plane.
+async fn capture_hit_ship_directions(
+    client: &mut impl GhostClient,
+    ships: &Value,
+) -> Vec<Value> {
+    let entries: Vec<&Value> = ships["ships"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["npc"] != true && parse_id_string(&entry["ball_id"]).is_some())
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let ball_ids: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| parse_id_string(&entry["ball_id"]))
+        .collect();
+    let mut dirs_by_id: BTreeMap<String, (Option<Vec3>, Option<f64>)> = BTreeMap::new();
+    for chunk in ball_ids.chunks(MAX_BATCH_CALLS) {
+        let batch: Vec<(&str, Value)> = chunk
+            .iter()
+            .map(|id| ("get_direction", json!({"ball_id": id})))
+            .collect();
+        let Ok(replies) = client.call_batch(&batch).await else {
+            break;
+        };
+        for (id, reply) in chunk.iter().zip(replies) {
+            let Ok(reply) = reply else {
+                continue;
+            };
+            let dir = parse_vec3(&reply["direction"]);
+            let dist = reply["centre_distance"]
+                .as_f64()
+                .or_else(|| reply["distance"].as_f64())
+                .filter(|d| d.is_finite());
+            dirs_by_id.insert(id.clone(), (dir, dist));
+        }
+    }
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let ball_id = parse_id_string(&entry["ball_id"])?;
+            let (dir, dir_dist) = dirs_by_id.get(&ball_id).copied().unwrap_or((None, None));
+            let distance_m = dir_dist
+                .or_else(|| entry["distance"].as_f64().filter(|d| d.is_finite()));
+            let mut rec = serde_json::Map::new();
+            rec.insert("ball_id".into(), json!(ball_id));
+            if let Some(name) = non_empty_str(&entry["name"]) {
+                rec.insert("name".into(), json!(name));
+            }
+            if let Some(pid) = character_id(&entry["pilot_id"]) {
+                rec.insert("pilot_id".into(), json!(pid));
+            }
+            if let Some(pname) = non_empty_str(&entry["pilot_name"]) {
+                rec.insert("pilot_name".into(), json!(pname));
+            }
+            if let Some(dist) = distance_m {
+                rec.insert("distance_m".into(), json!(dist.round()));
+            }
+            if let Some(d) = dir {
+                rec.insert("direction".into(), json!(d));
+                if let Some(deg) = off_plane_deg(d) {
+                    rec.insert("off_plane_deg".into(), json!(deg));
+                }
+            }
+            Some(Value::Object(rec))
+        })
+        .collect()
+}
+
 /// Scans one cone (`cone_idx` in `0..10`) from `all_around_directions()`, bounded by `max_wait`.
 /// Propagates safety aborts from `ctx.watch` as `Err`.
 pub(crate) async fn scan_one_cone<F>(
@@ -339,9 +597,16 @@ where
                 if let Ok(ships) = client.call("list_ships", json!({})).await
                     && matches_ships(&ships)
                 {
+                    let found_ships = capture_hit_ship_directions(client, &ships).await;
                     ctx.options.log_decision(
                         "drill_scan",
-                        json!({"why": why, "cone": cone_idx + 1, "found": true}),
+                        json!({
+                            "why": why,
+                            "cone": cone_idx + 1,
+                            "cone_aim": [x, y, z],
+                            "found": true,
+                            "ships": found_ships,
+                        }),
                     );
                     return Ok(ConeScanOutcome::Found);
                 }
@@ -360,6 +625,7 @@ where
                 json!({
                     "why": why,
                     "cone": cone_idx + 1,
+                    "cone_aim": [x, y, z],
                     "found": false,
                     "refused": err_text,
                 }),
@@ -370,7 +636,7 @@ where
         let longest = up_to(SCAN_LONGEST, ctx.options.poll_interval).min(overall_end.saturating_duration_since(Instant::now()));
         let ends = Instant::now() + longest;
         let mut last_burst_check: Option<Instant> = None;
-        let mut found_during_cone = false;
+        let mut found_ships_snapshot: Option<Value> = None;
         let outcome = loop {
             let remaining = ends.saturating_duration_since(Instant::now());
             let event = ctx
@@ -391,7 +657,7 @@ where
                     if let Ok(ships) = client.call("list_ships", json!({})).await
                         && matches_ships(&ships)
                     {
-                        found_during_cone = true;
+                        found_ships_snapshot = Some(ships);
                         break event;
                     }
                 }
@@ -399,7 +665,7 @@ where
                     if let Ok(ships) = client.call("list_ships", json!({})).await
                         && matches_ships(&ships)
                     {
-                        found_during_cone = true;
+                        found_ships_snapshot = Some(ships);
                     }
                     break event;
                 }
@@ -408,15 +674,22 @@ where
             if let Ok(ships) = client.call("list_ships", json!({})).await
                 && matches_ships(&ships)
             {
-                found_during_cone = true;
+                found_ships_snapshot = Some(ships);
             }
             break event;
         };
 
-        if found_during_cone {
+        if let Some(ships) = found_ships_snapshot {
+            let found_ships = capture_hit_ship_directions(client, &ships).await;
             ctx.options.log_decision(
                 "drill_scan",
-                json!({"why": why, "cone": cone_idx + 1, "found": true}),
+                json!({
+                    "why": why,
+                    "cone": cone_idx + 1,
+                    "cone_aim": [x, y, z],
+                    "found": true,
+                    "ships": found_ships,
+                }),
             );
             return Ok(ConeScanOutcome::Found);
         }
@@ -453,8 +726,9 @@ where
     }
 }
 
-/// Sweeps overlapping 45-degree directional scan cones covering the full 3D sphere, stopping
-/// early on the first cone where `matches_ships` sees a target in `list_ships`.
+/// Sweeps overlapping 45-degree directional scan cones covering the full 3D sphere in usefulness
+/// order (in-reach signatures/landmarks first, then the X-Z plane, then +Y/-Y poles last),
+/// stopping early on the first cone where `matches_ships` sees a target in `list_ships`.
 pub(crate) async fn scan_until_target<F>(
     client: &mut impl GhostClient,
     ctx: &mut ExecContext<'_>,
@@ -464,9 +738,9 @@ pub(crate) async fn scan_until_target<F>(
 where
     F: FnMut(&Value) -> bool,
 {
-    let dirs = all_around_directions();
+    let order = gather_scan_cone_ranking(client, ctx, None, None, &[]).await;
     let mut cones_scanned = 0usize;
-    for cone_idx in 0..dirs.len() {
+    for cone_idx in order {
         match scan_one_cone(client, ctx, cone_idx, SCAN_LONGEST, why, &mut matches_ships).await? {
             ConeScanOutcome::Found => return Ok(true),
             ConeScanOutcome::Unavailable => return Ok(false),
@@ -741,6 +1015,12 @@ pub async fn execute_scan_around(
     let mut known_npcs: HashSet<String> = HashSet::new();
     capture_player_ships(client, &mut seen, &mut known_npcs).await;
 
+    let contact_dirs: Vec<Vec3> = seen
+        .values()
+        .filter(|s| !s.empty_hull)
+        .filter_map(|s| s.direction)
+        .collect();
+    let order = gather_scan_cone_ranking(client, ctx, solar_system_id, position, &contact_dirs).await;
     let dirs = all_around_directions();
     let mut scans_completed = 0usize;
     let mut scans_failed = 0usize;
@@ -749,7 +1029,8 @@ pub async fn execute_scan_around(
     // Hold NeedsAnswers so background machine orders never delay looks during the 1 to 10 s window.
     let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
 
-    for [x, y, z] in dirs {
+    for cone_idx in order {
+        let [x, y, z] = dirs[cone_idx];
         let mut retries = 0usize;
         let mut busy_retries = 0usize;
         loop {
@@ -951,6 +1232,24 @@ mod tests {
         for d in &dirs {
             assert!((norm(*d) - 1.0).abs() < 1e-9, "not unit length: {d:?}");
         }
+        // Y is up: cones 8 (+Y) and 9 (-Y) are the two polar cones, placed last by default.
+        assert_eq!(dirs[8], [0.0, 1.0, 0.0]);
+        assert_eq!(dirs[9], [0.0, -1.0, 0.0]);
+        for (idx, d) in dirs[..8].iter().enumerate() {
+            assert!(
+                d[1].abs() < 0.5,
+                "plane cone {idx} should sit near X-Z plane (25 deg), got {d:?}"
+            );
+        }
+        // Every direction on the X-Z system plane is covered within 34 deg (< 45 deg) by cones
+        // 0..8 alone (worst azimuth midpoint is acos(cos(25)*cos(22.5)) = 33.1 deg).
+        for k in 0..360 {
+            let a = f64::from(k).to_radians();
+            let p = [a.cos(), 0.0, a.sin()];
+            let best_plane = dirs[..8].iter().map(|d| dot(p, *d)).fold(-1.0_f64, f64::max);
+            let deg = best_plane.clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(deg < 34.0, "X-Z plane angle {k} deg uncovered by plane cones ({deg:.2} deg)");
+        }
         let n = 20_000usize;
         let phi = (1.0 + 5.0_f64.sqrt()) / 2.0;
         let mut worst_cos = 1.0_f64;
@@ -964,6 +1263,83 @@ mod tests {
         }
         let worst_deg = worst_cos.clamp(-1.0, 1.0).acos().to_degrees();
         assert!(worst_deg < 43.0, "worst uncovered angle {worst_deg:.2} deg exceeds 43 deg");
+    }
+
+    #[test]
+    fn rank_scan_cones_puts_contacts_then_hints_then_plane_then_y_poles_last() {
+        let dirs = all_around_directions();
+
+        // With nothing known, all 8 X-Z plane cones come first and +Y/-Y poles (8, 9) are last.
+        assert_eq!(rank_scan_cones(&[], &[]), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        // Recent contact beats hints, multiple hints beat single hint, unhinted plane cones come
+        // before unhinted Y poles.
+        let order = rank_scan_cones(
+            &[dirs[3]],
+            &[dirs[6], dirs[6], dirs[1]],
+        );
+        assert_eq!(order[0], 3, "contact cone must rank first: {order:?}");
+        assert_eq!(order[1], 6, "multi-hint cone must rank second: {order:?}");
+        assert_eq!(order[2], 1, "single-hint cone must rank third: {order:?}");
+        assert_eq!(&order[8..], &[8, 9], "unhinted Y poles must remain last: {order:?}");
+
+        // A real hint straight up (+Y) does promote cone 8 while leaving -Y (9) last.
+        let up_order = rank_scan_cones(&[], &[[0.0, 1.0, 0.0]]);
+        assert_eq!(up_order[0], 8, "hinted +Y cone must move to front: {up_order:?}");
+        assert_eq!(up_order[9], 9, "unhinted -Y cone must remain last: {up_order:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gather_scan_cone_ranking_uses_in_reach_hints_and_ignores_far_landmarks() {
+        let dirs = all_around_directions();
+        let mut mock = gmind_client::MockClient::new();
+        // Unresolved signature within reach in cone 5; resolved signature in cone 2 (ignored);
+        // far signature beyond SCAN_HINT_REACH_M in cone 9 (-Y, ignored).
+        mock.set_default(
+            "list_signatures",
+            json!({
+                "signatures": [
+                    {"scan_id": "1", "distance": 250_000.0, "direction": dirs[5], "resolved": false},
+                    {"scan_id": "2", "distance": 150_000.0, "direction": dirs[2], "resolved": true},
+                    {"scan_id": "3", "distance": 2_500_000.0, "direction": dirs[9], "resolved": false}
+                ]
+            }),
+        );
+        // Atlas has an in-reach landmark in cone 7 (180 km) and a far landmark in cone 8 (+Y, 5,000 km).
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        let sys = atlas.system_mut(30_000_001);
+        sys.landmarks.push(ghost_world::atlas::AtlasLandmark {
+            kind: "gate".into(),
+            name: "Near Gate".into(),
+            position: [dirs[7][0] * 180_000.0, dirs[7][1] * 180_000.0, dirs[7][2] * 180_000.0],
+            to_system_id: None,
+            to_system_name: None,
+            radius_m: None,
+        });
+        sys.landmarks.push(ghost_world::atlas::AtlasLandmark {
+            kind: "planet".into(),
+            name: "Far Planet".into(),
+            position: [0.0, 5_000_000.0, 0.0],
+            to_system_id: None,
+            to_system_name: None,
+            radius_m: None,
+        });
+
+        let opts = RunOptions {
+            atlas: Some(atlas),
+            ..RunOptions::default()
+        };
+        let ctx = ExecContext::new(0.0, &opts);
+        let order = gather_scan_cone_ranking(&mut mock, &ctx, Some(30_000_001), Some([0.0; 3]), &[]).await;
+        assert!(
+            order[..2].contains(&5) && order[..2].contains(&7),
+            "expected in-reach signature (5) and landmark (7) in top 2, got {order:?}"
+        );
+        assert_eq!(
+            &order[8..],
+            &[8, 9],
+            "far landmark (+Y, 5000 km) and far signature (-Y, 2500 km) must not promote poles: {order:?}"
+        );
     }
 
     /// Minimal client simulating a far player ship that only appears briefly on `object_added`
@@ -1229,12 +1605,14 @@ mod tests {
         assert_eq!(ships[0]["owner_name"], "Alice");
         assert_eq!(ships[0]["distance_m"], 180000.0);
         assert_eq!(ships[0]["direction"], json!([1.0, 0.0, 0.0]));
+        assert_eq!(ships[0]["off_plane_deg"], json!(0.0));
 
         assert_eq!(ships[1]["ball_id"], "2002");
         assert_eq!(ships[1]["name"], "Parked Mule");
         assert_eq!(ships[1]["owner_name"], "Bob");
         assert_eq!(ships[1]["empty_hull"], true);
         assert_eq!(ships[1]["direction"], json!([0.0, 1.0, 0.0]));
+        assert_eq!(ships[1]["off_plane_deg"], json!(90.0));
 
         assert_eq!(ships[2]["ball_id"], "2003");
         assert_eq!(ships[2]["name"], "Far Scout");
@@ -1242,6 +1620,12 @@ mod tests {
         assert_eq!(ships[2]["owner_name"], "Cara");
         assert_eq!(ships[2]["distance_m"], 1250000.0);
         assert_eq!(ships[2]["direction"], json!([0.0, 0.0, -1.0]));
+        assert_eq!(ships[2]["off_plane_deg"], json!(0.0));
+
+        // Up (+Y) and down (-Y) poles must be the last two cones scanned when nothing points there.
+        let last_two = &mock.scans[mock.scans.len() - 2..];
+        assert_eq!(last_two[0], [0.0, 1.0, 0.0]);
+        assert_eq!(last_two[1], [0.0, -1.0, 0.0]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1334,6 +1718,7 @@ mod tests {
                 empty_hull: false,
                 distance_m: None,
                 direction: None,
+                off_plane_deg: None,
             },
         );
         seen.insert(
@@ -1349,6 +1734,7 @@ mod tests {
                 empty_hull: false,
                 distance_m: Some(50_000.0),
                 direction: None,
+                off_plane_deg: None,
             },
         );
         let rep = build_report(None, None, 10, 10, 0, false, &seen);

@@ -3454,6 +3454,7 @@ fn test_drill<'a>(params: &'a KiteDrillParams<'a>, eyes: &'a Eyes) -> Drill<'a> 
         left: Vec::new(),
         watch_from: Instant::now(),
         scan_cone: 0,
+        scan_order: None,
         scanner_id: None,
         scan_in_flight: None,
         scan_retry_at: None,
@@ -5300,5 +5301,277 @@ async fn pack_hunt_splits_scans_handles_loss_target_callout_late_far_and_danger_
         );
         assert_eq!(rb["pack_cones_covered"], json!(10));
         assert_eq!(rc["pack_cones_covered"], json!(10));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scan_ranking_finds_likely_target_in_round_one_leaves_poles_last_and_logs_direction() {
+    use crate::exec::scan::{all_around_directions, nearest_cone_index};
+    use crate::hunt_pack::test_hub::PackHub;
+    use std::collections::BTreeSet;
+
+    fn hunt_ship(name: &str, pos: Vec3) -> LeapGame {
+        let mut g = range(&[]);
+        g.position = pos;
+        g.sun_k = 100.0;
+        g.sunny_k = 100.0;
+        g.names.push((0.0, name.to_owned()));
+        g
+    }
+
+    fn scanned_cones(game: &LeapGame) -> Vec<usize> {
+        game.scans.iter().map(|(_, aim)| nearest_cone_index(*aim)).collect()
+    }
+
+    // 1. With nothing known, solo hunt_players scans all 8 X-Z plane cones first and +Y/-Y last.
+    {
+        let mut solo = hunt_ship("Solo", SHIP);
+        let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+        let mut opts = RunOptions::by(overlay);
+        opts.limits.self_character_id = Some(OUR_PILOT);
+        let step: crate::step::Step = serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "watch_s": 90.0,
+            "max_shots": 1,
+            "loot_kills": false
+        }))
+        .unwrap();
+        let _ = solo
+            .share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await)
+            .await
+            .unwrap();
+        let order = scanned_cones(&solo);
+        assert_eq!(order.len(), 10, "expected full 10-cone solo sweep: {order:?}");
+        assert_eq!(
+            &order[8..],
+            &[8, 9],
+            "with nothing known, +Y (8) and -Y (9) must be scanned last: {order:?}"
+        );
+    }
+
+    // 2. Target in the likeliest cone (hinted by an in-reach signature in cone 5, while a far
+    //    5,000 km landmark straight up in +Y is ignored) is found on the very first scan (Round 1),
+    //    and drill_scan logs the found ship's unit direction and off_plane_deg.
+    {
+        let d5 = all_around_directions()[5];
+        let target_pos = add(SHIP, [d5[0] * 14_000.0, d5[1] * 14_000.0, d5[2] * 14_000.0]);
+        let sig_pos = add(SHIP, [d5[0] * 120_000.0, d5[1] * 120_000.0, d5[2] * 120_000.0]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        let sys = atlas.system_mut(30_000_001);
+        sys.landmarks.push(ghost_world::atlas::AtlasLandmark {
+            kind: "planet".into(),
+            name: "Far Up Planet".into(),
+            position: add(SHIP, [0.0, 5_000_000.0, 0.0]),
+            to_system_id: None,
+            to_system_name: None,
+            radius_m: None,
+        });
+
+        let mut overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+        overlay.pilot_hours.insert("42002".into(), 30.0);
+        let mut opts = RunOptions::by(overlay);
+        opts.limits.self_character_id = Some(OUR_PILOT);
+        opts.atlas = Some(atlas);
+        opts.log = Some(crate::telemetry::LogSink::spawn(&log_path, "Solo").unwrap());
+
+        let mut solo = hunt_ship("Solo", SHIP);
+        solo.signatures.push(("Unidentified Signature", sig_pos, 10_000.0));
+        let spawn_on_cone5: Change = |game| {
+            let hit_cone5 = game.scans.iter().any(|(_, aim)| nearest_cone_index(*aim) == 5);
+            if hit_cone5 && game.npcs.is_empty() {
+                let d5 = all_around_directions()[5];
+                let pos = add(SHIP, [d5[0] * 14_000.0, d5[1] * 14_000.0, d5[2] * 14_000.0]);
+                let mut quarry = Npc::player("p-ranked-target", "RankedQuarry", 42002, pos);
+                quarry.velocity = [40.0, 0.0, 0.0];
+                game.npcs.push(quarry);
+            }
+        };
+        solo.later = (1..200).map(|i| (f64::from(i) * 0.5, spawn_on_cone5)).collect();
+
+        let step: crate::step::Step = serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "watch_s": 90.0,
+            "max_shots": 1,
+            "loot_kills": false
+        }))
+        .unwrap();
+        let out = solo
+            .share(async |mut link| execute_step(&mut link, &step, 0.0, &opts).await)
+            .await
+            .unwrap();
+        assert_eq!(out["pilot"], json!(42002));
+        assert_eq!(
+            scanned_cones(&solo),
+            vec![5],
+            "target in the likeliest cone must be found in Round 1 (first scan)"
+        );
+
+        if let Some(sink) = opts.log.as_ref() {
+            sink.flush();
+        }
+        drop(opts);
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        let hit_record: Value = log_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|rec| rec["name"] == "drill_scan" && rec["payload"]["found"] == true)
+            .expect("expected drill_scan found decision in watch.ndjson");
+        let ships = hit_record["payload"]["ships"].as_array().expect("ships array on drill_scan hit");
+        let found = ships
+            .iter()
+            .find(|s| s["ball_id"] == "p-ranked-target")
+            .expect("expected found player ship logged with direction");
+        let logged_dir = found["direction"].as_array().expect("direction array on found ship");
+        assert_eq!(logged_dir.len(), 3);
+        let expected_unit = normalize(sub(target_pos, SHIP)).unwrap();
+        for i in 0..3 {
+            let got = logged_dir[i].as_f64().unwrap();
+            assert!((got - expected_unit[i]).abs() < 0.05, "dir[{i}]: got {got}, expected {}", expected_unit[i]);
+        }
+        assert!(
+            found["off_plane_deg"].as_f64().is_some_and(|d| (d - 25.0).abs() < 2.0),
+            "expected off_plane_deg near 25 deg, got {found}"
+        );
+    }
+
+    // 3. In a 3-ship pack, a target in the likeliest cone (cone 6, hinted by an in-reach signature)
+    //    is found in Round 1 by the ship dealt rank 0 (1 scan), and all 3 ships engage it.
+    {
+        let hub = PackHub::new();
+        let d6 = all_around_directions()[6];
+        let sig_pos = add(SHIP, [d6[0] * 150_000.0, d6[1] * 150_000.0, d6[2] * 150_000.0]);
+        let spawn_on_cone6: Change = |game| {
+            let hit_cone6 = game.scans.iter().any(|(_, aim)| nearest_cone_index(*aim) == 6);
+            if hit_cone6 && game.npcs.is_empty() {
+                let d6 = all_around_directions()[6];
+                let pos = add(SHIP, [d6[0] * 14_000.0, d6[1] * 14_000.0, d6[2] * 14_000.0]);
+                let mut quarry = Npc::player("p-pack-r1", "PackR1", 42003, pos);
+                quarry.velocity = [40.0, 0.0, 0.0];
+                game.npcs.push(quarry);
+            }
+        };
+        let mut alpha = hunt_ship("Alpha", SHIP);
+        let mut bravo = hunt_ship("Bravo", add(SHIP, [1_500.0, 0.0, 0.0]));
+        let mut charlie = hunt_ship("Charlie", add(SHIP, [0.0, 1_500.0, 0.0]));
+        for g in [&mut alpha, &mut bravo, &mut charlie] {
+            g.signatures.push(("Sig", sig_pos, 10_000.0));
+            g.later = (1..200).map(|i| (f64::from(i) * 0.5, spawn_on_cone6)).collect();
+        }
+        let mk_opts = |name: &str| {
+            let mut overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+            overlay.pilot_hours.insert("42003".into(), 30.0);
+            let mut opts = RunOptions::by(overlay);
+            opts.limits.self_character_id = Some(OUR_PILOT);
+            opts.messenger = Some(hub.member(name));
+            opts
+        };
+        let (oa, ob, oc) = (mk_opts("Alpha"), mk_opts("Bravo"), mk_opts("Charlie"));
+        let step: crate::step::Step = serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "pack": {"members": ["Alpha", "Bravo", "Charlie"], "job_id": "pack-r1"},
+            "watch_s": 120.0,
+            "max_shots": 1,
+            "loot_kills": false
+        }))
+        .unwrap();
+        let (ra, rb, rc) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+            charlie.share(async |mut link| execute_step(&mut link, &step, 0.0, &oc).await),
+        );
+        let (ra, rb, rc) = (ra.unwrap(), rb.unwrap(), rc.unwrap());
+        assert_eq!(ra["pilot"], json!(42003));
+        assert_eq!(rb["pilot"], json!(42003));
+        assert_eq!(rc["pilot"], json!(42003));
+        let min_scans = [alpha.scans.len(), bravo.scans.len(), charlie.scans.len()]
+            .into_iter()
+            .min()
+            .unwrap();
+        assert_eq!(
+            min_scans, 1,
+            "finder must hit the likeliest cone on Round 1 (1 scan): a={:?}, b={:?}, c={:?}",
+            scanned_cones(&alpha),
+            scanned_cones(&bravo),
+            scanned_cones(&charlie)
+        );
+    }
+
+    // 4. Two pack members with different local knowledge (different signatures and atlases ->
+    //    different ranked lists) still cover all 10 cones with zero gaps via ConeClear.
+    {
+        let hub = PackHub::new();
+        let dirs = all_around_directions();
+        let mut alpha = hunt_ship("Alpha", SHIP);
+        let mut bravo = hunt_ship("Bravo", add(SHIP, [2_000.0, 0.0, 0.0]));
+        // Alpha sees a signature in cone 5; Bravo sees a signature in cone 2.
+        alpha.signatures.push((
+            "AlphaSig",
+            add(SHIP, [dirs[5][0] * 140_000.0, dirs[5][1] * 140_000.0, dirs[5][2] * 140_000.0]),
+            10_000.0,
+        ));
+        bravo.signatures.push((
+            "BravoSig",
+            add(SHIP, [dirs[2][0] * 140_000.0, dirs[2][1] * 140_000.0, dirs[2][2] * 140_000.0]),
+            10_000.0,
+        ));
+        // Alpha also has an in-reach Atlas landmark in cone 7; Bravo has an empty Atlas.
+        let mut alpha_atlas = ghost_world::atlas::Atlas::default();
+        alpha_atlas
+            .system_mut(30_000_001)
+            .landmarks
+            .push(ghost_world::atlas::AtlasLandmark {
+                kind: "station".into(),
+                name: "Near Station".into(),
+                position: add(
+                    SHIP,
+                    [dirs[7][0] * 200_000.0, dirs[7][1] * 200_000.0, dirs[7][2] * 200_000.0],
+                ),
+                to_system_id: None,
+                to_system_name: None,
+                radius_m: None,
+            });
+        let mk_opts = |name: &str, atlas: Option<ghost_world::atlas::Atlas>| {
+            let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+            let mut opts = RunOptions::by(overlay);
+            opts.limits.self_character_id = Some(OUR_PILOT);
+            opts.messenger = Some(hub.member(name));
+            opts.atlas = atlas;
+            opts
+        };
+        let oa = mk_opts("Alpha", Some(alpha_atlas));
+        let ob = mk_opts("Bravo", None);
+        let step: crate::step::Step = serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "pack": {"members": ["Alpha", "Bravo"], "job_id": "pack-diff-knowledge"},
+            "watch_s": 120.0,
+            "max_shots": 1,
+            "loot_kills": false
+        }))
+        .unwrap();
+        let (ra, rb) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+        );
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        let union: BTreeSet<usize> = scanned_cones(&alpha)
+            .into_iter()
+            .chain(scanned_cones(&bravo))
+            .collect();
+        assert_eq!(
+            union.len(),
+            10,
+            "packmates with different local knowledge must still cover all 10 cones with zero gaps: a={:?} b={:?}",
+            scanned_cones(&alpha),
+            scanned_cones(&bravo)
+        );
+        assert_eq!(ra["pack_cones_covered"], json!(10));
+        assert_eq!(rb["pack_cones_covered"], json!(10));
     }
 }

@@ -263,6 +263,9 @@ async fn pick_hunt_target(
     let mut motion_tracks: std::collections::HashMap<String, (u64, Vec3, Instant, bool)> =
         std::collections::HashMap::new();
     let mut scan_cone: usize = 0;
+    let mut solo_scan_order: Option<[usize; 10]> = None;
+    let mut pack_ranked = false;
+    let mut recent_contact_dirs: Vec<Vec3> = Vec::new();
     let mut scan_unavailable = false;
     let mut last_scan_sweep: Option<Instant> = None;
     let mut verified_duel_policy: Option<Option<&crate::duel::DuelPolicy>> = None;
@@ -513,6 +516,12 @@ async fn pick_hunt_target(
                 let Some((pos, at)) = sample_world_position(client, &cand.ball_id).await else {
                     continue;
                 };
+                if let Some(dir) = normalize(sub(pos, my_pos)) {
+                    recent_contact_dirs.push(dir);
+                    if recent_contact_dirs.len() > 4 {
+                        recent_contact_dirs.remove(0);
+                    }
+                }
                 if let Some(pc) = pack.as_deref_mut() {
                     let dir = normalize(sub(pos, my_pos));
                     if pc
@@ -694,12 +703,37 @@ async fn pick_hunt_target(
                     let since = *last_scan_sweep.get_or_insert_with(Instant::now);
                     if since.elapsed() >= DRILL_RESCAN_MIN {
                         pc.reset_sweep();
+                        pack_ranked = false;
                         last_scan_sweep = None;
                     }
-                } else if !scan_unavailable
-                    && remaining >= Duration::from_secs(2)
-                    && let Some(cone) = pc.next_cone()
-                {
+                } else if !scan_unavailable && remaining >= Duration::from_secs(2) {
+                    if !pack_ranked {
+                        let mut contact_dirs = recent_contact_dirs.clone();
+                        for callout in pc.active_callouts(skip_balls) {
+                            let aim = if let Some(tpos) = callout.position {
+                                sub(tpos, my_pos)
+                            } else if let Some(dir) = callout.direction
+                                && norm(sub(my_pos, callout.origin))
+                                    <= crate::hunt_pack::PACK_COLOCATED_M
+                            {
+                                dir
+                            } else {
+                                sub(callout.origin, my_pos)
+                            };
+                            contact_dirs.push(aim);
+                        }
+                        let ranked = crate::exec::scan::gather_scan_cone_ranking(
+                            client,
+                            ctx,
+                            Some(snap.solar_system_id),
+                            Some(my_pos),
+                            &contact_dirs,
+                        )
+                        .await;
+                        pc.set_ranked_order(&ranked);
+                        pack_ranked = true;
+                    }
+                    if let Some(cone) = pc.next_cone() {
                     let known_balls: std::collections::HashSet<String> = ships["ships"]
                         .as_array()
                         .into_iter()
@@ -753,12 +787,30 @@ async fn pick_hunt_target(
                             continue;
                         }
                     }
+                    }
                 }
             } else {
                 if scan_cone >= 10 && last_scan_sweep.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
                     scan_cone = 0;
+                    solo_scan_order = None;
                 }
                 if !scan_unavailable && scan_cone < 10 && remaining >= Duration::from_secs(2) {
+                    let order = match solo_scan_order {
+                        Some(o) => o,
+                        None => {
+                            let ranked = crate::exec::scan::gather_scan_cone_ranking(
+                                client,
+                                ctx,
+                                Some(snap.solar_system_id),
+                                Some(my_pos),
+                                &recent_contact_dirs,
+                            )
+                            .await;
+                            solo_scan_order = Some(ranked);
+                            ranked
+                        }
+                    };
+                    let cone_idx = order[scan_cone];
                     let known_balls: std::collections::HashSet<String> = ships["ships"]
                         .as_array()
                         .into_iter()
@@ -769,7 +821,7 @@ async fn pick_hunt_target(
                     let outcome = crate::exec::scan::scan_one_cone(
                         client,
                         ctx,
-                        scan_cone,
+                        cone_idx,
                         remaining,
                         "hunt_players",
                         |listed| {
@@ -794,6 +846,7 @@ async fn pick_hunt_target(
                     match outcome {
                         crate::exec::scan::ConeScanOutcome::Found => {
                             scan_cone = 0;
+                            solo_scan_order = None;
                             continue;
                         }
                         crate::exec::scan::ConeScanOutcome::Unavailable => scan_unavailable = true,
@@ -1417,8 +1470,11 @@ pub(super) struct Drill<'a> {
     pub(super) left: Vec<(Kill, String)>,
     /// When the drill last had a target in reach, began or moved up, from which it watches for another.
     pub(super) watch_from: Instant,
-    /// Next directional-scan cone index (`0..10`) for self-scanning when no target is listed.
+    /// Next directional-scan step (`0..10`) within `scan_order` for self-scanning when no target
+    /// is listed.
     pub(super) scan_cone: usize,
+    /// Usefulness-ranked 10-cone sweep order for the current `Drill` sweep.
+    pub(super) scan_order: Option<[usize; 10]>,
     /// Online Directional Scanner module id when resolved, or `None` before resolution.
     pub(super) scanner_id: Option<Value>,
     /// When the current non-blocking directional scan cone was issued, if one is running.
@@ -2283,6 +2339,7 @@ async fn run_drill_engagement(
         left: Vec::new(),
         watch_from: Instant::now(),
         scan_cone: 0,
+        scan_order: None,
         scanner_id: None,
         scan_in_flight: None,
         scan_retry_at: None,
@@ -2793,6 +2850,7 @@ impl Drill<'_> {
         let remaining = self.params.watch.saturating_sub(self.watch_from.elapsed());
         if self.scan_cone >= 10 && self.last_scan.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
             self.scan_cone = 0;
+            self.scan_order = None;
         }
         if self.raiders.is_empty()
             && self.params.spar.is_none()
@@ -2824,10 +2882,26 @@ impl Drill<'_> {
                     }
                 }
                 if let Some(scanner) = self.scanner_id.clone() {
+                    let order = match self.scan_order {
+                        Some(o) => o,
+                        None => {
+                            let ranked = crate::exec::scan::gather_scan_cone_ranking(
+                                client,
+                                ctx,
+                                self.snapshot.as_ref().map(|s| s.solar_system_id),
+                                self.snapshot.as_ref().and_then(|s| s.position),
+                                &[],
+                            )
+                            .await;
+                            self.scan_order = Some(ranked);
+                            ranked
+                        }
+                    };
+                    let cone_idx = order[self.scan_cone];
                     let _ = crate::exec::flight::ensure_uncloaked(client, ctx, "kite_drill scan").await?;
                     let _ = client.wait_event(&[], Duration::ZERO).await;
                     let dirs = crate::exec::scan::all_around_directions();
-                    let [x, y, z] = dirs[self.scan_cone];
+                    let [x, y, z] = dirs[cone_idx];
                     let cone = json!({
                         "module_id": scanner,
                         "angle": crate::exec::scan::CONE_ANGLE_DEG,
@@ -2841,7 +2915,11 @@ impl Drill<'_> {
                             self.scan_in_flight = Some(scan_ordered);
                             ctx.options.log_decision(
                                 "drill_scan",
-                                json!({"why": "kite_drill", "cone": self.scan_cone + 1}),
+                                json!({
+                                    "why": "kite_drill",
+                                    "cone": cone_idx + 1,
+                                    "cone_aim": [x, y, z],
+                                }),
                             );
                         }
                         Err(err) if format!("{err:#}").to_ascii_lowercase().contains("busy") => {
@@ -4228,6 +4306,7 @@ impl Drill<'_> {
         if self.target.is_some() {
             self.watch_from = Instant::now();
             self.scan_cone = 0;
+            self.scan_order = None;
             self.scan_in_flight = None;
             self.last_scan = None;
         }

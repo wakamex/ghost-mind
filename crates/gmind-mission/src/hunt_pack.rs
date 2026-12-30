@@ -110,13 +110,21 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Computes the deterministic 10-cone sweep order for `self_name` within `members` for `job_id`.
+/// Deals a usefulness-ranked 10-cone list (`ranked`, best first) round-robin across `members`
+/// for `job_id`, without any pre-scan handshake.
 ///
-/// Members are sorted and deduplicated case-insensitively so every ship agrees on the same ring
-/// layout without talking first. Starting cones are spaced evenly across `0..10` (offset by a
-/// deterministic hash of `job_id` when non-empty), and every member wraps around all 10 cones so
-/// any lost or late ship leaves no uncovered sector.
-pub fn cone_order_for_member(members: &[String], self_name: &str, job_id: &str) -> Vec<usize> {
+/// Members are sorted and deduplicated case-insensitively and assigned a deterministic slot
+/// `(my_idx + shift) % stride` (where `stride = members.len().clamp(1, 10)`). Each ship scans
+/// its own round-robin stride first (`ranked[slot], ranked[slot + stride], ...`), so in Round 1
+/// the pack covers the top `stride` cones simultaneously and polar cones at the end of `ranked`
+/// stay last. Remaining ranks are appended in priority order so that if a packmate is lost or
+/// arrives late, survivors pick up the highest-priority uncovered cones with zero gaps.
+pub fn cone_order_for_ranked(
+    members: &[String],
+    self_name: &str,
+    job_id: &str,
+    ranked: &[usize; PACK_CONE_COUNT],
+) -> Vec<usize> {
     let mut sorted: Vec<String> = Vec::new();
     for m in members {
         let trimmed = m.trim();
@@ -125,24 +133,56 @@ pub fn cone_order_for_member(members: &[String], self_name: &str, job_id: &str) 
         }
     }
     sorted.sort();
-    let n = sorted.len().max(1);
+    let stride = sorted.len().clamp(1, PACK_CONE_COUNT);
     let needle = self_name.trim().to_ascii_lowercase();
     let my_idx = sorted.iter().position(|m| m == &needle).unwrap_or(0);
-    let seed = if job_id.trim().is_empty() {
+    let shift = if job_id.trim().is_empty() {
         0
     } else {
-        (fnv1a_64(job_id.trim().as_bytes()) as usize) % PACK_CONE_COUNT
+        (fnv1a_64(job_id.trim().as_bytes()) as usize) % stride
     };
-    let start = (seed + (my_idx * PACK_CONE_COUNT) / n) % PACK_CONE_COUNT;
-    (0..PACK_CONE_COUNT)
-        .map(|offset| (start + offset) % PACK_CONE_COUNT)
-        .collect()
+    let slot = (my_idx + shift) % stride;
+
+    // Sanitize `ranked` into a guaranteed full permutation of `0..PACK_CONE_COUNT`.
+    let mut perm = Vec::with_capacity(PACK_CONE_COUNT);
+    let mut seen = [false; PACK_CONE_COUNT];
+    for &c in ranked {
+        if c < PACK_CONE_COUNT && !seen[c] {
+            seen[c] = true;
+            perm.push(c);
+        }
+    }
+    for (c, already) in seen.iter().enumerate() {
+        if !already {
+            perm.push(c);
+        }
+    }
+
+    let mut out = Vec::with_capacity(PACK_CONE_COUNT);
+    let mut r = slot;
+    while r < PACK_CONE_COUNT {
+        out.push(perm[r]);
+        r += stride;
+    }
+    for (rank_idx, &cone) in perm.iter().enumerate() {
+        if rank_idx % stride != slot {
+            out.push(cone);
+        }
+    }
+    out
+}
+
+/// Computes the deterministic 10-cone sweep order for `self_name` within `members` for `job_id`
+/// against the default cone ranking (`0..8` plane cones first, `8..10` Y poles last).
+pub fn cone_order_for_member(members: &[String], self_name: &str, job_id: &str) -> Vec<usize> {
+    cone_order_for_ranked(members, self_name, job_id, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
 }
 
 /// Per-step pack coordinator holding cone coverage, fast callouts, and peer messaging state.
 pub struct PackCoord<'a> {
     messenger: Option<&'a dyn Messenger>,
     self_name: String,
+    members: Vec<String>,
     peers: Vec<String>,
     job: String,
     order: Vec<usize>,
@@ -179,6 +219,7 @@ impl<'a> PackCoord<'a> {
         Self {
             messenger,
             self_name: self_trimmed,
+            members: members.to_vec(),
             peers,
             job,
             order,
@@ -191,6 +232,21 @@ impl<'a> PackCoord<'a> {
             done_balls: HashSet::new(),
             announced_targets: HashSet::new(),
         }
+    }
+
+    /// Updates this ship's sweep order from a freshly computed usefulness ranking (`ranked`, best
+    /// first), dealt round-robin across the pack. Already-cleared cones remain cleared.
+    pub fn set_ranked_order(&mut self, ranked: &[usize; PACK_CONE_COUNT]) {
+        self.order = cone_order_for_ranked(&self.members, &self.self_name, &self.job, ranked);
+    }
+
+    /// Returns all active callouts not excluded by `skip_balls`, newest first.
+    pub fn active_callouts(&self, skip_balls: &HashSet<String>) -> Vec<&PackCallout> {
+        self.callouts
+            .iter()
+            .rev()
+            .filter(|c| !skip_balls.contains(&c.ball_id) && !self.done_balls.contains(&c.ball_id))
+            .collect()
     }
 
     pub fn self_name(&self) -> &str {
@@ -522,6 +578,36 @@ mod tests {
         // Order is independent of the input list order.
         let reversed = vec!["Bravo".into(), "Charlie".into(), "Alpha".into()];
         assert_eq!(a, cone_order_for_member(&reversed, "Alpha", "job-1"));
+
+        // With nothing known (default ranking), Round 1 scans top 3 plane cones {0, 1, 2}, Round 2
+        // scans {3, 4, 5}, and neither Y pole (8 or 9) appears before Round 3 (index >= 2).
+        let round1: HashSet<usize> = [a[0], b[0], c[0]].into_iter().collect();
+        let round2: HashSet<usize> = [a[1], b[1], c[1]].into_iter().collect();
+        assert_eq!(round1, HashSet::from([0, 1, 2]));
+        assert_eq!(round2, HashSet::from([3, 4, 5]));
+        for order in [&a, &b, &c] {
+            assert!(order[0] < 8 && order[1] < 8, "Y poles must not appear in rounds 1-2: {order:?}");
+        }
+    }
+
+    #[test]
+    fn cone_order_for_ranked_deals_top_cones_round_robin_and_leaves_poles_last() {
+        let members = vec!["Alpha".into(), "Bravo".into(), "Charlie".into()];
+        let ranked = [5, 2, 7, 0, 1, 3, 4, 6, 8, 9];
+        let a = cone_order_for_ranked(&members, "Alpha", "ranked-job", &ranked);
+        let b = cone_order_for_ranked(&members, "Bravo", "ranked-job", &ranked);
+        let c = cone_order_for_ranked(&members, "Charlie", "ranked-job", &ranked);
+
+        // Round 1 covers the top 3 ranked cones simultaneously across the 3 ships.
+        let round1: HashSet<usize> = [a[0], b[0], c[0]].into_iter().collect();
+        assert_eq!(round1, HashSet::from([5, 2, 7]), "Round 1 must cover top 3: a={a:?} b={b:?} c={c:?}");
+        // Round 2 covers ranks 3..6 = {0, 1, 3}.
+        let round2: HashSet<usize> = [a[1], b[1], c[1]].into_iter().collect();
+        assert_eq!(round2, HashSet::from([0, 1, 3]));
+        // Every ship still wraps all 10 unique cones.
+        for order in [&a, &b, &c] {
+            assert_eq!(order.iter().copied().collect::<HashSet<_>>().len(), 10);
+        }
     }
 
     #[tokio::test(start_paused = true)]
