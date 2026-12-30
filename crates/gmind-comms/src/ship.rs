@@ -99,7 +99,7 @@ const OPERATIONS: [&str; 9] = [
     "step_waiting",
 ];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 129] = [
+const NEWS: [&str; 130] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -211,6 +211,7 @@ const NEWS: [&str; 129] = [
     "respawn_map",
     "rock_left_out",
     "round_done",
+    "route_leg_hit",
     "scan_around",
     "scan_event",
     "server_shutdown",

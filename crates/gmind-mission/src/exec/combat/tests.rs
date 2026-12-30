@@ -582,6 +582,31 @@ async fn only_a_friend_may_stand_within_abort_other_m_of_a_drill() {
             assert!(err.contains(why), "{who}: {err}");
         }
     }
+
+    // An unpiloted Assembly Wreck (pilot_id: null, npc: false) within abort_other_m must NOT
+    // end the drill, while an untyped ship (cannot be told apart from a manned ship) still must.
+    let mut wreck_game = range(&[[0.0, 14_000.0, 0.0]]);
+    let wreck_opts = among(&mut wreck_game, "Assembly Wreck #TEST", [20_000.0, 0.0, 0.0], [0.0; 3]);
+    wreck_game.adrift = vec!["Assembly Wreck #TEST"];
+    wreck_game.owned = vec![("Assembly Wreck #TEST", "Keeper")];
+    let (wreck_out, wreck_shots) = drill(
+        &mut wreck_game,
+        json!({"max_shots": 2, "abort_other_m": 60_000.0}),
+        wreck_opts,
+    )
+    .await;
+    assert_eq!(wreck_shots.len(), 2, "unpiloted wreck must not abort drill: {wreck_out:?}");
+
+    let mut untyped_game = range(&[[0.0, 14_000.0, 0.0]]);
+    let untyped_opts = among(&mut untyped_game, "Unknown", [20_000.0, 0.0, 0.0], [0.0; 3]);
+    untyped_game.untold = Some("Unknown");
+    let (untyped_out, untyped_shots) = drill(
+        &mut untyped_game,
+        json!({"max_shots": 2, "abort_other_m": 60_000.0}),
+        untyped_opts,
+    )
+    .await;
+    assert_eq!(untyped_shots.len(), 0, "untyped ship must still abort drill: {untyped_out:?}");
 }
 
 #[tokio::test(start_paused = true)]

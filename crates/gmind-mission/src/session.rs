@@ -2697,14 +2697,39 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     return (ScriptResponse::Outcome { outcome, claim_seq }, true);
                 }
 
-                let advisory = self.fuel_headroom(&world.snap).and_then(|headroom| {
-                    (headroom.ready_fuel_kg < headroom.bingo_floor_kg).then(|| {
-                        format!(
-                            "fuel advisory: {:.0} kg ready is below the {:.0} kg return-home reserve",
-                            headroom.ready_fuel_kg, headroom.bingo_floor_kg
+                let suppress_fuel_advisory = !steps.is_empty()
+                    && steps.iter().all(|ms| {
+                        matches!(
+                            ms.step,
+                            Step::Route { .. }
+                                | Step::Travel { .. }
+                                | Step::CrecheExit { .. }
+                                | Step::Dock { .. }
+                                | Step::MergeSection { .. }
+                                | Step::DetachSection { .. }
+                                | Step::Install { .. }
+                                | Step::InstallExterior { .. }
+                                | Step::Uninstall { .. }
+                                | Step::MoveModule { .. }
+                                | Step::LinkModules { .. }
+                                | Step::UnlinkModules { .. }
+                                | Step::SetModuleOnline { .. }
+                                | Step::Look { .. }
+                                | Step::DeliverSection { .. }
+                                | Step::LootNearby { .. }
                         )
-                    })
-                });
+                    });
+                let advisory = (!suppress_fuel_advisory)
+                    .then(|| self.fuel_headroom(&world.snap))
+                    .flatten()
+                    .and_then(|headroom| {
+                        (headroom.ready_fuel_kg < headroom.bingo_floor_kg).then(|| {
+                            format!(
+                                "fuel advisory: {:.0} kg ready is below the {:.0} kg return-home reserve",
+                                headroom.ready_fuel_kg, headroom.bingo_floor_kg
+                            )
+                        })
+                    });
 
                 let is_repeating_wreck_round = steps.len() == 1
                     && matches!(steps[0].step, Step::WreckRound { repeat: Some(true), .. });
@@ -6715,7 +6740,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.lease_draining_since = None;
             self.lease_draining_last_alert = None;
             self.lease_draining_last_probe = None;
-            let own_predecessor = why.contains(&format!("\"{DAEMON_CONTROLLER_ID}\""));
+            let own_predecessor =
+                why.contains(&format!("\"{DAEMON_CONTROLLER_ID}\"")) || why.contains("held by null");
             let low = why.to_ascii_lowercase();
             if !own_predecessor
                 && (low.contains("lease") || low.contains("controller") || low.contains("claimed") || low.contains("held"))

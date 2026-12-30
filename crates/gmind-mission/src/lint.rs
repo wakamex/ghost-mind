@@ -14,6 +14,71 @@ use std::fmt;
 /// The longest name that the game takes for a ship.
 const MAX_SHIP_NAME: usize = 20;
 
+const KNOWN_EXTERIOR_MODULES: &[&str] = &[
+    "Cast Torch",
+    "Crude Matter Extractor",
+    "Cutting Laser",
+    "Directional Scanner",
+    "Docking Clamp",
+    "Hatch",
+    "Headlight",
+    "Leap Booster",
+    "Leap Twin Booster",
+    "Mining Laser",
+    "Needle",
+    "Railgun",
+    "Stuttergun",
+    "Thruster",
+    "Transmitter",
+];
+
+const KNOWN_INTERIOR_MODULES: &[&str] = &[
+    "Assembler",
+    "CHISTA",
+    "Capacitor",
+    "Cargo Blister",
+    "Cargo Hold",
+    "Command Pod",
+    "Crude Matter Hold",
+    "D-Reactor",
+    "Displacement Shield",
+    "Emergency Assembler",
+    "Emergency Generator",
+    "Emergency Printer",
+    "Emergency Processor",
+    "Fire Control Unit",
+    "Fuel Bay",
+    "Gravity Sensor",
+    "Handling Room",
+    "Headlight Controller",
+    "Leap",
+    "Matter Processor",
+    "Nest",
+    "Network Relay",
+    "Nursery",
+    "Ore Hold",
+    "Printer",
+    "Propulsion Engine R10",
+    "Section Repair Unit (SRU)",
+    "Structural Brace",
+    "Torch Ejector",
+    "Torchlighter",
+];
+
+fn is_known_exterior_module(name: &str) -> bool {
+    let trimmed = name.trim();
+    KNOWN_EXTERIOR_MODULES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(trimmed))
+}
+
+fn is_known_interior_module(name: &str) -> bool {
+    let trimmed = name.trim();
+    KNOWN_INTERIOR_MODULES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(trimmed))
+}
+
 /// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
 /// `--allow-raw-call` is enabled: Sigils 0.8.3.0's `self_destruct`, and what signs or pays with the player's wallet.
 pub fn is_forbidden_raw_command(command: &str) -> bool {
@@ -421,6 +486,18 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         message: "install step requires type or from_module".into(),
                     });
                 }
+                if let Some(ty) = module_type.as_deref()
+                    && is_known_exterior_module(ty)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "install_wrong_side".into(),
+                        message: format!(
+                            "\"{ty}\" is an exterior module; use install_exterior instead of install"
+                        ),
+                    });
+                }
                 if let Some(spot) = spot
                     && let Some(rot) = spot.rotation
                     && !matches!(rot, 0 | 90 | 180 | 270)
@@ -434,32 +511,45 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
             }
             Step::InstallExterior {
+                module_type,
                 section_id,
-                spot: Some(spot),
+                spot,
                 ..
             } => {
-                if let Some(sid) = section_id
-                    && spot.section_id != *sid
-                {
+                if is_known_interior_module(module_type) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
                         step: Some(idx),
-                        code: "install_exterior_section_mismatch".into(),
+                        code: "install_wrong_side".into(),
                         message: format!(
-                            "install_exterior section_id ({sid}) does not match spot.section_id ({})",
-                            spot.section_id
+                            "\"{module_type}\" is an interior module; use install instead of install_exterior"
                         ),
                     });
                 }
-                if let Some(rot) = spot.rotation
-                    && !(0..=3).contains(&rot)
-                {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "invalid_spot_rotation".into(),
-                        message: format!("install_exterior spot rotation must be in 0..=3, got {rot}"),
-                    });
+                if let Some(spot) = spot {
+                    if let Some(sid) = section_id
+                        && spot.section_id != *sid
+                    {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "install_exterior_section_mismatch".into(),
+                            message: format!(
+                                "install_exterior section_id ({sid}) does not match spot.section_id ({})",
+                                spot.section_id
+                            ),
+                        });
+                    }
+                    if let Some(rot) = spot.rotation
+                        && !(0..=3).contains(&rot)
+                    {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "invalid_spot_rotation".into(),
+                            message: format!("install_exterior spot rotation must be in 0..=3, got {rot}"),
+                        });
+                    }
                 }
             }
             Step::MoveModule {
@@ -1518,10 +1608,24 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_unused".into(), message });
                 }
             }
-            Step::GoHome { point: Some(p), .. } => {
-                check_vec3(p, idx, "point", &mut diagnostics);
+            Step::GoHome {
+                system_id,
+                system_name,
+                point,
+                ..
+            } => {
+                if let Some(p) = point {
+                    check_vec3(p, idx, "point", &mut diagnostics);
+                }
+                if system_id.is_none() && system_name.is_none() && point.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        step: Some(idx),
+                        code: "go_home_relies_on_overlay".into(),
+                        message: "go_home has no system_id, system_name, or point and only works on a ship whose [fuel] overlay names a home".into(),
+                    });
+                }
             }
-            Step::GoHome { point: None, .. } => {}
             Step::Call {
                 command, arguments, ..
             } => {
@@ -2044,5 +2148,49 @@ mod tests {
             .find(|d| d.code == "craft_split_batches")
             .expect("expected craft_split_batches warning");
         assert!(diag.message.contains("runs=40"), "{}", diag.message);
+    }
+
+    #[test]
+    fn lint_warns_on_bare_go_home_and_flags_install_side_mismatches() {
+        let bare = lint_str(r#"[{"do": "go_home"}]"#, LintOptions::default());
+        assert_eq!(bare.error_count(), 0, "{:?}", bare.diagnostics);
+        assert!(
+            bare.diagnostics.iter().any(|d| d.code == "go_home_relies_on_overlay" && d.severity == Severity::Warning),
+            "bare go_home must warn: {:?}",
+            bare.diagnostics
+        );
+
+        let explicit = lint_str(
+            r#"[{"do": "go_home", "system_name": "Example-1", "point": [1000.0, 0.0, 0.0]}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(explicit.error_count(), 0, "{:?}", explicit.diagnostics);
+        assert!(
+            !explicit.diagnostics.iter().any(|d| d.code == "go_home_relies_on_overlay"),
+            "explicit go_home must not warn: {:?}",
+            explicit.diagnostics
+        );
+
+        let ext_in_int = lint_str(
+            r#"[{"do": "install", "type": "Cast Torch"}]"#,
+            LintOptions::default(),
+        );
+        let d1 = ext_in_int
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "install_wrong_side")
+            .expect("expected install_wrong_side for Cast Torch in install");
+        assert!(d1.message.contains("install_exterior"), "{}", d1.message);
+
+        let int_in_ext = lint_str(
+            r#"[{"do": "install_exterior", "type": "Cargo Hold"}]"#,
+            LintOptions::default(),
+        );
+        let d2 = int_in_ext
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "install_wrong_side")
+            .expect("expected install_wrong_side for Cargo Hold in install_exterior");
+        assert!(d2.message.contains("use install instead of install_exterior"), "{}", d2.message);
     }
 }

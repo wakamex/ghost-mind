@@ -2362,10 +2362,15 @@ impl LeapGame {
                     let owner = self.owned.iter().find(|(id, _)| *id == name).map(|(_, owner)| *owner);
                     let is_flown = !self.adrift.contains(&name);
                     let (ship, pilot) = if is_flown { (ship, Some(name)) } else { (Some(ship.unwrap_or(name)), None) };
+                    let type_name = if !is_flown && name.contains("Wreck") {
+                        "Assembly Wreck"
+                    } else {
+                        "Assembly"
+                    };
                     json!({"ball_id": name, "name": ship, "pilot_name": pilot, "pilot_id": pilot.map(pilot_id),
                         "owner_name": owner, "owner_id": owner.map(pilot_id),
                         "npc": false, "distance": distance, "speed": null,
-                        "attacking_me": self.attackers.contains(&name), "type_name": "Assembly"})
+                        "attacking_me": self.attackers.contains(&name), "type_name": type_name})
                 });
                 let hulls = self.laid.hulls.iter().map(|(name, distance)| {
                     json!({"ball_id": name, "name": name, "pilot_name": null, "pilot_id": null, "npc": false,

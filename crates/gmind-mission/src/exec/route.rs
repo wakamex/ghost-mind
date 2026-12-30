@@ -590,12 +590,101 @@ async fn fly_way(
         } else {
             TURN_M
         };
-        if fly_straight_leg(client, point, near_m, !last, ctx).await? > near_m.max(MISSED_M) {
+        let left_m = fly_straight_leg(client, point, near_m, !last, ctx).await?;
+        if left_m > near_m.max(MISSED_M) {
+            log_route_leg_hit(client, i, chain.len(), prev, point, left_m, ctx).await;
             return Ok(false);
         }
         prev = Some(point);
     }
     Ok(true)
+}
+
+/// Logs `decision/route_leg_hit` when a polyline leg stops short so missed interior obstacles
+/// (ball ID, type, gap, leg index, and distance along the leg) can be fed back to the detour hook.
+async fn log_route_leg_hit(
+    client: &mut impl GhostClient,
+    leg_index: usize,
+    leg_count: usize,
+    from: Option<Vec3>,
+    to: Vec3,
+    remaining_m: f64,
+    ctx: &ExecContext<'_>,
+) {
+    let at = ctx.seen.as_ref().and_then(|s| s.position);
+    let leg_length_m = from.map(|f| norm(sub(to, f)));
+    let distance_along_leg_m = match (from, at) {
+        (Some(f), Some(p)) => Some(norm(sub(p, f))),
+        (Some(f), None) => Some((norm(sub(to, f)) - remaining_m).max(0.0)),
+        _ => None,
+    };
+    let collision_ev = client
+        .recent_events("collision", Duration::from_secs(5))
+        .and_then(|evs| evs.into_iter().last());
+    let had_collision_event = collision_ev.is_some();
+    let mut obstacle_ball_id = collision_ev.as_ref().and_then(|ev| {
+        let p = &ev["payload"];
+        p["ball_id"]
+            .as_str()
+            .or_else(|| p["other_ball_id"].as_str())
+            .or_else(|| p["collider_ball_id"].as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                p["ball_id"]
+                    .as_u64()
+                    .or_else(|| p["other_ball_id"].as_u64())
+                    .map(|n| n.to_string())
+            })
+    });
+    let mut obstacle_type_name = collision_ev.as_ref().and_then(|ev| {
+        let p = &ev["payload"];
+        p["type_name"]
+            .as_str()
+            .or_else(|| p["name"].as_str())
+            .map(str::to_owned)
+    });
+    let mut obstacle_gap_m: Option<f64> = None;
+    if obstacle_ball_id.is_none()
+        && let Ok(listed) = client.call("list_collision_objects", json!({"max_distance": 500.0})).await
+        && let Some(nearest) = listed["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["gap"].as_f64().is_some_and(|g| g > 0.0))
+            .min_by(|a, b| {
+                a["gap"]
+                    .as_f64()
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b["gap"].as_f64().unwrap_or(f64::INFINITY))
+            })
+    {
+        obstacle_ball_id = nearest["ball_id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| nearest["ball_id"].as_u64().map(|n| n.to_string()));
+        obstacle_type_name = nearest["type_name"]
+            .as_str()
+            .or_else(|| nearest["name"].as_str())
+            .map(str::to_owned);
+        obstacle_gap_m = nearest["gap"].as_f64();
+    }
+    ctx.options.log_decision(
+        "route_leg_hit",
+        json!({
+            "leg_index": leg_index,
+            "leg_count": leg_count,
+            "from": from,
+            "to": to,
+            "at": at,
+            "leg_length_m": leg_length_m,
+            "distance_along_leg_m": distance_along_leg_m,
+            "remaining_m": remaining_m,
+            "had_collision_event": had_collision_event,
+            "obstacle_ball_id": obstacle_ball_id,
+            "obstacle_type_name": obstacle_type_name,
+            "obstacle_gap_m": obstacle_gap_m,
+        }),
+    );
 }
 
 /// Flies straight at a point until the ship is within `near_m` of it or its flight ends, and returns how

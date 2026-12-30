@@ -4271,7 +4271,21 @@ impl Drill<'_> {
             recalled.into_iter().partition(is_target)
         };
         let is_friend = |ship: &Value| friends.is_friend(&NearbyShipSummary::read(ship));
-        (self.friends, self.others) = others.into_iter().partition(is_friend);
+        let is_unpiloted_wreck = |ship: &Value| {
+            crate::safety::is_empty_hull(ship)
+                && ship["targeting_me"] != true
+                && ship["attacking_me"] != true
+                && (ship["group_name"]
+                    .as_str()
+                    .is_some_and(|g| g.eq_ignore_ascii_case("Wreck"))
+                    || ship["type_name"]
+                        .as_str()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("wreck")))
+        };
+        (self.friends, self.others) = others
+            .into_iter()
+            .filter(|ship| !is_unpiloted_wreck(ship))
+            .partition(is_friend);
         let players = self.players();
         self.passers.keep(&players);
         *self.eyes.players.borrow_mut() = players;

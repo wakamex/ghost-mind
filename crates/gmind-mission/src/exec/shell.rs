@@ -535,7 +535,7 @@ impl AutoRespawn {
                 if self.scope_denied || self.cooling_down("sever_connection") {
                     return true;
                 }
-                match client.call("sever_connection", json!({})).await {
+                match Self::call_mutating(client, "sever_connection", json!({})).await {
                     Ok(reply) => {
                         self.last_action = Some(("sever_connection", Instant::now()));
                         self.last_error_key = None;

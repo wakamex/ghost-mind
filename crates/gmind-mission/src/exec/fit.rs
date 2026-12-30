@@ -1920,6 +1920,18 @@ async fn in_the_hold(client: &mut impl GhostClient, module_type: &str) -> Result
     item_id.with_context(|| format!("no \"{module_type}\" found in cargo"))
 }
 
+fn hint_install_side_error(err: anyhow::Error, exterior_step: bool) -> anyhow::Error {
+    let text = format!("{err:#}");
+    let low = text.to_ascii_lowercase();
+    if !exterior_step && low.contains("not an interior module") {
+        err.context("use install_exterior instead of install for exterior modules")
+    } else if exterior_step && low.contains("not an exterior module") {
+        err.context("use install instead of install_exterior for interior modules")
+    } else {
+        err
+    }
+}
+
 /// Finds a matching interior placement spot via `list_fit_spots`, paging when looking for an exact spot.
 async fn find_interior_spot(
     client: &mut impl GhostClient,
@@ -1955,7 +1967,10 @@ async fn find_interior_spot(
         if offset > 0 {
             order["offset"] = json!(offset);
         }
-        let page = client.call("list_fit_spots", order).await?;
+        let page = client
+            .call("list_fit_spots", order)
+            .await
+            .map_err(|err| hint_install_side_error(err, false))?;
         let listed = page["spots"].as_array().cloned().unwrap_or_default();
         let count = listed.len();
         let truncated = page["truncated"].as_bool();
@@ -2005,7 +2020,10 @@ pub(crate) async fn fit_inside_at(
     if let Some(ty) = spot["tip_y"].as_i64().filter(|&v| v != 0) {
         order["tip_y"] = json!(ty);
     }
-    let reply = client.call("install_module", order).await?;
+    let reply = client
+        .call("install_module", order)
+        .await
+        .map_err(|err| hint_install_side_error(err, false))?;
     Ok(Some((spot, reply)))
 }
 
@@ -2119,7 +2137,10 @@ pub(crate) async fn fit_outside_named_excluding(
     let mut offset: usize = 0;
     while offset < 6_000 {
         let order = json!({"item_id": item_id, "offset": offset});
-        let page = client.call("list_exterior_spots", order).await?;
+        let page = client
+            .call("list_exterior_spots", order)
+            .await
+            .map_err(|err| hint_install_side_error(err, true))?;
         let listed = page["spots"].as_array().cloned().unwrap_or_default();
         let count = listed.len();
         total_listed = total_listed.saturating_add(count);
@@ -2248,7 +2269,10 @@ pub(crate) async fn fit_outside_named_excluding(
         "x": spot["x"],
         "y": spot["y"],
     });
-    let reply = client.call("install_exterior_module", order).await?;
+    let reply = client
+        .call("install_exterior_module", order)
+        .await
+        .map_err(|err| hint_install_side_error(err, true))?;
     Ok(ExteriorFitOutcome::Fitted(spot, reply))
 }
 
