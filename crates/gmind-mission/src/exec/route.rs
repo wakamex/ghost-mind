@@ -1973,6 +1973,10 @@ async fn fly_way(
         let last = i + 1 == chain.len();
         let next_point = chain.get(i + 1).map(|t| t.point);
         let near_m = if last { gap_m.max(near_m) } else { near_m };
+        // At the last corner the way to the end is clear. A ship that is close enough there has arrived.
+        if last && i > 0 && ctx.seen.as_ref().and_then(|s| s.position).is_some_and(|at| norm(sub(point, at)) <= near_m) {
+            break;
+        }
         let remaining_after_leg_m: f64 = chain[i..]
             .windows(2)
             .map(|w| norm(sub(w[1].point, w[0].point)))
@@ -1987,6 +1991,8 @@ async fn fly_way(
             client,
             point,
             near_m,
+            // Well inside the gap, because a ship at rest just outside it has missed the end.
+            if last { gap_m / 2.0 } else { 0.0 },
             !last,
             Some(guard),
             obstacle_watch.as_deref_mut(),
@@ -2246,7 +2252,7 @@ async fn fly_straight(
     near_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<f64> {
-    match fly_straight_leg(client, point, near_m, false, None, None, None, 0, 1, ctx).await? {
+    match fly_straight_leg(client, point, near_m, 0.0, false, None, None, None, 0, 1, ctx).await? {
         LegOutcome::Ended(left_m) => Ok(left_m),
         LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay => {
             unreachable!("retreat leg runs without sun-edge guard or obstacle watch")
@@ -2254,11 +2260,13 @@ async fn fly_straight(
     }
 }
 
+/// One leg of a way. The game's flight goes on when the leg is over, and comes to rest `stop_m` from the point.
 #[allow(clippy::too_many_arguments)]
 async fn fly_straight_leg(
     client: &mut impl GhostClient,
     point: Vec3,
     near_m: f64,
+    stop_m: f64,
     advance_if_passed: bool,
     mut sun_guard: Option<SunEdgeGuard<'_>>,
     mut obstacle_watch: Option<&mut ObstacleWatch<'_>>,
@@ -2268,7 +2276,8 @@ async fn fly_straight_leg(
     ctx: &mut ExecContext<'_>,
 ) -> Result<LegOutcome> {
     let [x, y, z] = point;
-    let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 1, "go_around": false});
+    let flight =
+        json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": stop_m.max(1.0), "go_around": false});
     order_flight(client, flight).await.context("fly_to waypoint failed")?;
     let poll = ctx.options.poll_interval;
     let tau_s = coast_tau_s(client).await;
@@ -2538,6 +2547,19 @@ mod tests {
         assert!(!queries[1].saved_site);
         let around = queries[1].surroundings.as_ref().unwrap();
         assert_eq!((around.objects.len(), around.samples.len()), (3, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_way_ends_at_the_last_corner_when_that_is_near_enough_and_the_ship_stays_there() {
+        for (gap_m, legs, rests_m) in [(1_000.0, 2, 780.0..=820.0), (100.0, 3, 45.0..=55.0)] {
+            let (opts, _queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+            let mut game = ship_in_the_hull();
+            fly_route(&mut game, END, gap_m, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!(game.ship.flown_from.len(), legs, "gap {gap_m}");
+            game.wait_event(&[], Duration::from_secs(60)).await.unwrap();
+            let left_m = norm(sub(game.ship.position, END));
+            assert!(rests_m.contains(&left_m), "gap {gap_m}: at rest {left_m} m from the end");
+        }
     }
 
     #[tokio::test(start_paused = true)]
