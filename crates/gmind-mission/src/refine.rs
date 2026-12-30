@@ -86,7 +86,13 @@ pub(crate) fn refining(
                     continue;
                 };
                 let (machine_key, keep) = (machine_key.into(), Vec::new());
-                let put_in = ShipCommand::StartCraft { machine_key, recipe_id, runs, keep };
+                let put_in = ShipCommand::StartCraft {
+                    machine_key,
+                    recipe_id,
+                    runs,
+                    keep,
+                    exact_runs: false,
+                };
                 (put_in, format!("refine {name} in {runs} runs of recipe {recipe_id}"))
             }
             _ => continue,

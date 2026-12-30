@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
+/// Fatal error prefix when `craft` with `leave: true` cannot start all requested runs in one job.
+pub(crate) const CRAFT_LEAVE_SHORT_PREFIX: &str = "craft with leave: true ";
+
 /// Maximum `move_to_container` transfers attempted to consolidate fragmented free cargo space
 /// across general holds when `collect_output` hits `DestinationFull`.
 const MAX_CONSOLIDATE_MOVES: usize = 12;
@@ -308,6 +311,18 @@ pub(crate) async fn start_job(
     keep: &[String],
     options: &RunOptions,
 ) -> Result<Value> {
+    start_job_with_exact(client, module_id, recipe_id, runs, keep, false, options).await
+}
+
+pub(crate) async fn start_job_with_exact(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    recipe_id: u64,
+    runs: Option<u64>,
+    keep: &[String],
+    exact_runs: bool,
+    options: &RunOptions,
+) -> Result<Value> {
     let mut job = json!({"module_id": module_id, "recipe_id": recipe_id});
     let mut requested_runs = runs;
     let initial_want = runs.unwrap_or(1).max(1);
@@ -329,6 +344,11 @@ pub(crate) async fn start_job(
             .unwrap_or(Value::Null);
         let plan = plan_stacks_inner(&recipe, &cargo, keep, initial_want, true)?;
         if let Some(adj_runs) = plan.adjusted_runs {
+            if exact_runs && adj_runs < initial_want {
+                bail!(
+                    "{CRAFT_LEAVE_SHORT_PREFIX}requires all {initial_want} runs in one job, but aboard stock only allows {adj_runs}"
+                );
+            }
             requested_runs = Some(adj_runs);
         }
         used_shared_split = plan.split.is_some();
@@ -430,7 +450,9 @@ pub(crate) async fn start_job(
             };
             cached_recipe = Some(recipe);
             cached_cargo = Some(cargo);
-            if let Some(plan) = fallback_plan {
+            if let Some(plan) = fallback_plan
+                && !(exact_runs && plan.adjusted_runs.is_some_and(|r| r < initial_want))
+            {
                 let cargo_ref = cached_cargo.as_ref().expect("just set");
                 let mut try_job = job.clone();
                 let mut try_runs = requested_runs;
@@ -505,32 +527,54 @@ pub(crate) async fn start_job(
     }
 
     let Some((most, facility_cap)) = started.as_ref().err().and_then(most_runs_limit) else {
-        if let Ok(ref mut val) = started
-            && let Some(sent_runs) = job["runs"].as_u64()
-            && sent_runs < initial_want
-        {
-            let has_more = cached_recipe
-                .as_ref()
-                .zip(cached_cargo.as_ref())
-                .is_some_and(|(recipe, cargo)| {
-                    has_more_stock_after_batch(
-                        recipe,
-                        cargo,
-                        keep,
-                        active_plan.as_ref(),
-                        sent_runs,
-                        !shared_deferral_failed,
-                    )
-                });
-            if let Some(obj) = val.as_object_mut() {
-                obj.entry("runs").or_insert_with(|| json!(sent_runs));
-                if !has_more {
-                    obj.insert("clipped_to_stock".into(), json!(true));
+        if let Ok(ref mut val) = started {
+            let actual_runs = val["runs"]
+                .as_u64()
+                .or_else(|| job["runs"].as_u64())
+                .unwrap_or(initial_want);
+            if exact_runs && actual_runs < initial_want {
+                bail!(
+                    "{CRAFT_LEAVE_SHORT_PREFIX}requires all {initial_want} runs in one job, but only {actual_runs} started"
+                );
+            }
+            if let Some(sent_runs) = job["runs"].as_u64()
+                && sent_runs < initial_want
+            {
+                let has_more = cached_recipe
+                    .as_ref()
+                    .zip(cached_cargo.as_ref())
+                    .is_some_and(|(recipe, cargo)| {
+                        has_more_stock_after_batch(
+                            recipe,
+                            cargo,
+                            keep,
+                            active_plan.as_ref(),
+                            sent_runs,
+                            !shared_deferral_failed,
+                        )
+                    });
+                if let Some(obj) = val.as_object_mut() {
+                    obj.entry("runs").or_insert_with(|| json!(sent_runs));
+                    if !has_more {
+                        obj.insert("clipped_to_stock".into(), json!(true));
+                    }
                 }
             }
         }
         return started;
     };
+    if exact_runs && most < initial_want {
+        if let Some(cap) = facility_cap
+            && most >= cap
+        {
+            bail!(
+                "{CRAFT_LEAVE_SHORT_PREFIX}requires all {initial_want} runs in one job, but facility caps recipe {recipe_id} at {cap} run(s) per job"
+            );
+        }
+        bail!(
+            "{CRAFT_LEAVE_SHORT_PREFIX}requires all {initial_want} runs in one job, but aboard stock only allows {most}"
+        );
+    }
     job["runs"] = json!(most);
     let mut retried = client.call("start_job", job).await?;
     let facility_limited = facility_cap.is_some_and(|cap| most >= cap);
@@ -1505,9 +1549,12 @@ pub(crate) struct CraftCheckEntry {
     pub recipe_id: u64,
     pub runs: u64,
     pub keep: Vec<String>,
-    /// True when a following `install { from_module }`, `deliver_section`, or `jettison_section`
-    /// handles the finished output directly without collecting it into cargo.
+    /// True when a following `install { from_module }`, `deliver_section`, `jettison_section`,
+    /// or `leave: true` leaves the finished output in the machine rather than collecting into cargo.
     pub leaves_in_machine: bool,
+    /// True when the craft step sets `leave: true` (must start all requested runs in one job and
+    /// does not collect outputs for later steps in the same mission).
+    pub leave: bool,
 }
 
 /// Whether a step can acquire new craft inputs into cargo or switch ships, ending the cumulative
@@ -1579,6 +1626,7 @@ pub(crate) fn collect_craft_checks_from_steps<'a>(
             recipe_id,
             runs,
             keep,
+            leave,
             ..
         } = step
         {
@@ -1588,7 +1636,7 @@ pub(crate) fn collect_craft_checks_from_steps<'a>(
                 (None, None) => "type:printer".into(),
             };
             let leaves_in_machine =
-                step_leaves_craft_in_machine(&machine_key, all[idx + 1..].iter().copied());
+                *leave || step_leaves_craft_in_machine(&machine_key, all[idx + 1..].iter().copied());
             out.push(CraftCheckEntry {
                 step_no: idx + 1,
                 machine_key,
@@ -1596,6 +1644,7 @@ pub(crate) fn collect_craft_checks_from_steps<'a>(
                 runs: runs.unwrap_or(1).max(1),
                 keep: keep.clone(),
                 leaves_in_machine,
+                leave: *leave,
             });
         }
     }
@@ -1615,6 +1664,7 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
             target_batches,
             completed_batches,
             batch_started,
+            leave,
             in_flight,
             rest,
             ..
@@ -1631,7 +1681,8 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
                     recipe_id: *recipe_id,
                     runs: total_runs,
                     keep: keep.clone(),
-                    leaves_in_machine: false,
+                    leaves_in_machine: *leave,
+                    leave: *leave,
                 });
             }
         }
@@ -1647,6 +1698,7 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
                         target_batches,
                         completed_batches,
                         batch_started,
+                        leave,
                         in_flight,
                         rest,
                         ..
@@ -1661,8 +1713,11 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
                                 u64::from(target_batches - completed_batches)
                                     * u64::from((*runs).max(1))
                             };
-                            let mut leaves_in_machine = false;
+                            let mut leaves_in_machine = *leave;
                             for later in &tail[offset + 1..] {
+                                if leaves_in_machine {
+                                    break;
+                                }
                                 match later {
                                     GoalKind::CraftOrder { machine_key: mk, .. } if mk == machine_key => {
                                         break;
@@ -1699,6 +1754,7 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
                                 runs: total_runs,
                                 keep: keep.clone(),
                                 leaves_in_machine,
+                                leave: *leave,
                             });
                         }
                     }
@@ -2348,16 +2404,18 @@ pub(crate) async fn check_mission_craft_inputs(
         if step_shortages.is_empty() {
             stock = next_stock;
             consumed = next_consumed;
-            for out in recipe_outputs(recipe) {
-                let key = out.name.to_ascii_lowercase();
-                let added = out.qty * entry.runs as f64;
-                *produced.entry(key.clone()).or_default() += added;
-                stock
-                    .entry(key)
-                    .and_modify(|(_, q)| *q += added)
-                    .or_insert((out.name, added));
+            if !entry.leave {
+                for out in recipe_outputs(recipe) {
+                    let key = out.name.to_ascii_lowercase();
+                    let added = out.qty * entry.runs as f64;
+                    *produced.entry(key.clone()).or_default() += added;
+                    stock
+                        .entry(key)
+                        .and_modify(|(_, q)| *q += added)
+                        .or_insert((out.name, added));
+                }
             }
-        } else if entry.runs > 1 && achievable >= 1 && achievable < entry.runs {
+        } else if !entry.leave && entry.runs > 1 && achievable >= 1 && achievable < entry.runs {
             let (clipped_stock, clipped_consumed, _, _) = eval_runs(&stock, &consumed, achievable);
             stock = clipped_stock;
             consumed = clipped_consumed;
@@ -3654,6 +3712,7 @@ pub(crate) mod tests {
                 completed_batches: 0,
                 batch_started,
                 fit: false,
+                leave: false,
                 in_flight,
                 recovered_in_flight: false,
                 rest: 0,
@@ -3670,5 +3729,211 @@ pub(crate) mod tests {
         let dispatched = make(true, false);
         assert!(!goal_cursor_is_unstarted_craft(&dispatched));
         assert!(collect_craft_checks_from_goal(&dispatched).is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_job_with_exact_refuses_short_batches_without_starting_partial_job() {
+        let opts = RunOptions::default();
+
+        // 1. Facility cap refusal (30 requested, facility caps at 1) must fail cleanly without
+        //    retrying start_job with runs=1.
+        let mut cap_mock = MockClient::new();
+        cap_mock.set_holds_lease(true);
+        cap_mock.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "invalid_input",
+                "30 runs is more than these stacks allow here: at most 1 (each input takes one material, drawn from every stack of it the job lists, and the facility caps the runs at 1)",
+            ),
+        );
+        let err = start_job_with_exact(&mut cap_mock, &json!(7), 97, Some(30), &[], true, &opts)
+            .await
+            .expect_err("exact_runs must fail on facility cap");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(CRAFT_LEAVE_SHORT_PREFIX), "{msg}");
+        assert!(msg.contains("facility caps recipe 97 at 1"), "{msg}");
+        assert_eq!(
+            cap_mock.history().iter().filter(|c| c.command == "start_job").count(),
+            1,
+            "must not start a reduced 1-run job when exact_runs is true"
+        );
+
+        // 2. Stock shortage refusal (30 requested, only 12 in stock, facility cap 200) must also
+        //    fail cleanly without starting a 12-run job.
+        let mut short_mock = MockClient::new();
+        short_mock.set_holds_lease(true);
+        short_mock.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "invalid_input",
+                "30 runs is more than these stacks allow here: at most 12 (each input takes one material, drawn from every stack of it the job lists, and the facility caps the runs at 200)",
+            ),
+        );
+        short_mock.set_default("list_recipes", json!({"recipes": []}));
+        short_mock.set_default("list_cargo", json!({"containers": []}));
+        let err2 = start_job_with_exact(&mut short_mock, &json!(7), 37, Some(30), &[], true, &opts)
+            .await
+            .expect_err("exact_runs must fail on stock shortage");
+        let msg2 = format!("{err2:#}");
+        assert!(msg2.contains(CRAFT_LEAVE_SHORT_PREFIX), "{msg2}");
+        assert!(msg2.contains("only allows 12"), "{msg2}");
+        assert_eq!(
+            short_mock.history().iter().filter(|c| c.command == "start_job").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn check_mission_craft_inputs_handles_leave_oversized_uncollected_and_partial_stock() {
+        let industry = json!({"modules": [
+            {"module_id": 10, "name": "Small Assembler", "state": "idle"},
+            {"module_id": 11, "name": "Emergency Printer", "state": "idle"},
+        ]});
+
+        // 1. Oversized output (384 m3 Cargo Hold on 349.8 m3 container) is rejected when leave: false
+        //    but allowed when leave: true because the finished product stays in the machine.
+        let mut oversized = MockClient::new();
+        oversized.set_default("list_industry", industry.clone());
+        oversized.set_default(
+            "list_cargo",
+            json!({
+                "items": [{"item_id": 101, "type_name": "Plate", "quantity": 100.0}],
+                "containers": [{
+                    "container_id": 1,
+                    "dedicated": false,
+                    "capacity": 349.8
+                }]
+            }),
+        );
+        oversized.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 200,
+                "name": "Cargo Hold",
+                "inputs_per_run": [{"type_name": "Plate", "per_run": 10.0}],
+                "outputs_per_run": [{"type_name": "Cargo Hold", "quantity": 1.0, "volume": 384.0}]
+            }]}),
+        );
+        let collect_steps = crate::step::parse_mission_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 200, "runs": 1}]"#,
+        )
+        .unwrap();
+        let collect_entries = collect_craft_checks_from_steps(collect_steps.iter().map(|s| &s.step));
+        let oversized_err = check_mission_craft_inputs(&mut oversized, &collect_entries, None, None)
+            .await
+            .expect_err("leave: false must reject oversized output");
+        assert!(format!("{oversized_err:#}").contains(CRAFT_OUTPUT_TOO_LARGE_PREFIX), "{oversized_err:#}");
+
+        let leave_steps = crate::step::parse_mission_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 200, "runs": 1, "leave": true}]"#,
+        )
+        .unwrap();
+        let entries = collect_craft_checks_from_steps(leave_steps.iter().map(|s| &s.step));
+        assert!(entries[0].leave && entries[0].leaves_in_machine);
+        check_mission_craft_inputs(&mut oversized, &entries, None, None)
+            .await
+            .expect("leave: true must allow oversized output that stays in machine");
+
+        // 2. Uncollected output from a leave: true step must NOT be credited to a later step that
+        //    consumes that output (whereas leave: false credits it).
+        let mut chain_mock = MockClient::new();
+        chain_mock.set_default("list_industry", industry.clone());
+        chain_mock.set_default(
+            "list_cargo",
+            json!({
+                "items": [{"item_id": 101, "type_name": "Copper", "quantity": 100.0}],
+                "containers": [{
+                    "container_id": 1,
+                    "dedicated": false,
+                    "capacity": 500.0
+                }]
+            }),
+        );
+        chain_mock.set_default(
+            "list_recipes",
+            json!({"recipes": [
+                {
+                    "recipe_id": 301,
+                    "name": "Wire",
+                    "inputs_per_run": [{"type_name": "Copper", "per_run": 10.0}],
+                    "outputs_per_run": [{"type_name": "Wire", "quantity": 10.0}]
+                },
+                {
+                    "recipe_id": 302,
+                    "name": "Coil",
+                    "inputs_per_run": [{"type_name": "Wire", "per_run": 5.0}],
+                    "outputs_per_run": [{"type_name": "Coil", "quantity": 1.0}]
+                }
+            ]}),
+        );
+        let collected_chain = crate::step::parse_mission_str(
+            r#"[
+                {"do": "craft", "module": "Small Assembler", "recipe_id": 301, "runs": 1},
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 302, "runs": 1}
+            ]"#,
+        )
+        .unwrap();
+        let collected_entries = collect_craft_checks_from_steps(collected_chain.iter().map(|s| &s.step));
+        check_mission_craft_inputs(&mut chain_mock, &collected_entries, None, None)
+            .await
+            .expect("leave: false must credit collected Wire to step 2");
+
+        let dep_steps = crate::step::parse_mission_str(
+            r#"[
+                {"do": "craft", "module": "Small Assembler", "recipe_id": 301, "runs": 1, "leave": true},
+                {"do": "craft", "module": "Emergency Printer", "recipe_id": 302, "runs": 1}
+            ]"#,
+        )
+        .unwrap();
+        let dep_entries = collect_craft_checks_from_steps(dep_steps.iter().map(|s| &s.step));
+        let dep_err = check_mission_craft_inputs(&mut chain_mock, &dep_entries, None, None)
+            .await
+            .expect_err("leave: true output must not be credited to dependent step");
+        assert!(format!("{dep_err:#}").contains("Wire"), "{dep_err:#}");
+
+        // 3. Partial stock (12 of 30 runs) passes preflight when leave: false (clipped to stock),
+        //    but fails preflight as a hard shortage when leave: true.
+        let mut partial_mock = MockClient::new();
+        partial_mock.set_default("list_industry", industry);
+        partial_mock.set_default(
+            "list_cargo",
+            json!({
+                "items": [{"item_id": 101, "type_name": "Copper", "quantity": 120.0}],
+                "containers": [{
+                    "container_id": 1,
+                    "dedicated": false,
+                    "capacity": 500.0
+                }]
+            }),
+        );
+        partial_mock.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 37,
+                "name": "Ion Detector (Tube)",
+                "inputs_per_run": [{"type_name": "Copper", "per_run": 10.0}],
+                "outputs_per_run": [{"name": "Ion Detector Tube", "quantity": 1.0}]
+            }]}),
+        );
+        let clip_ok_steps = crate::step::parse_mission_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 37, "runs": 30}]"#,
+        )
+        .unwrap();
+        let clip_ok_entries = collect_craft_checks_from_steps(clip_ok_steps.iter().map(|s| &s.step));
+        check_mission_craft_inputs(&mut partial_mock, &clip_ok_entries, None, None)
+            .await
+            .expect("leave: false with 12/30 stock is allowed as clipped_to_stock");
+
+        let partial_steps = crate::step::parse_mission_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 37, "runs": 30, "leave": true}]"#,
+        )
+        .unwrap();
+        let partial_entries = collect_craft_checks_from_steps(partial_steps.iter().map(|s| &s.step));
+        let partial_err = check_mission_craft_inputs(&mut partial_mock, &partial_entries, None, None)
+            .await
+            .expect_err("leave: true with partial stock (12/30) must fail preflight");
+        assert!(format!("{partial_err:#}").contains(CRAFT_SHORTAGES_PREFIX), "{partial_err:#}");
     }
 }

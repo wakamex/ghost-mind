@@ -486,6 +486,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             recipe_id,
             runs,
             fit,
+            leave,
             ..
         } => {
             let mtarget = match (module, module_id) {
@@ -501,6 +502,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "recipe_id": recipe_id,
                 "runs": runs,
                 "fit": fit,
+                "leave": leave,
             })
         }
         Step::FinishOrders {

@@ -447,7 +447,13 @@ pub(crate) fn fuel_printing(
                 priority,
                 goal_id: FUEL_PRINT.into(),
                 resource: slot.resource(),
-                command: ShipCommand::StartCraft { machine_key, recipe_id, runs, keep },
+                command: ShipCommand::StartCraft {
+                    machine_key,
+                    recipe_id,
+                    runs,
+                    keep,
+                    exact_runs: false,
+                },
                 reason: why,
             })
         }

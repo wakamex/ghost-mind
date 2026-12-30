@@ -1134,6 +1134,7 @@ async fn resolve_step(
             runs,
             keep,
             fit,
+            leave,
         } => {
             let mtarget = match (module, module_id) {
                 (Some(m), _) => m.clone(),
@@ -1152,6 +1153,7 @@ async fn resolve_step(
                     "runs": runs,
                     "keep": keep,
                     "fit": fit,
+                    "leave": leave,
                 }),
             )
         }

@@ -824,14 +824,16 @@ pub(crate) fn describe_step(step: &Step) -> String {
             runs,
             keep,
             fit,
+            leave,
         } => {
             let mlabel = module
                 .as_ref()
                 .map(ModuleTarget::describe)
                 .unwrap_or_else(|| format!("module_id {}", module_id.unwrap_or(0)));
             let without = if keep.is_empty() { String::new() } else { format!(" without {}", keep.join(", ")) };
+            let mode = if *leave { ", leave=true" } else { "" };
             format!(
-                "Craft recipe {recipe_id} on {mlabel}{without} (runs={:?}, fit={fit})",
+                "Craft recipe {recipe_id} on {mlabel}{without} (runs={:?}, fit={fit}{mode})",
                 runs
             )
         }

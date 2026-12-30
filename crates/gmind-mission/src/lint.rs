@@ -79,6 +79,43 @@ fn is_known_interior_module(name: &str) -> bool {
         .any(|known| known.eq_ignore_ascii_case(trimmed))
 }
 
+/// Known single-job `max_runs` caps for game recipes (sorted by `recipe_id`). Used by lint when
+/// `craft` sets `leave: true`, because a fire-and-leave craft must start all requested runs in one job.
+const KNOWN_RECIPE_MAX_RUNS: &[(u64, u64)] = &[
+    (12, 25), (13, 25), (14, 25), (15, 25), (16, 25), (17, 25), (18, 25), (19, 25),
+    (20, 25), (21, 25), (22, 25), (23, 25), (24, 25), (25, 25), (26, 25), (27, 25),
+    (28, 25), (30, 5), (31, 5), (32, 5), (33, 5), (34, 5), (35, 3), (36, 5),
+    (37, 200), (38, 5), (40, 5), (41, 15), (42, 150), (43, 20), (44, 5), (45, 5),
+    (46, 20), (54, 5), (55, 333), (56, 10), (57, 10), (58, 133), (59, 133), (60, 133),
+    (61, 60), (62, 133), (63, 40), (64, 40), (65, 1000), (66, 1000), (67, 1000), (68, 1000),
+    (69, 1000), (70, 1000), (71, 1000), (72, 1000), (73, 1000), (80, 5), (81, 1), (82, 5),
+    (83, 1), (85, 5), (86, 1), (87, 5), (89, 5), (90, 5), (91, 1), (92, 1),
+    (93, 5), (94, 5), (97, 1), (100, 5), (102, 5), (103, 1), (104, 1), (106, 5),
+    (107, 5), (108, 5), (109, 1), (110, 1), (112, 5), (113, 5), (114, 5), (115, 5),
+    (116, 5), (117, 5), (118, 5), (119, 5), (120, 5), (121, 5), (122, 5), (127, 30),
+    (128, 100), (129, 5), (130, 5), (131, 5), (133, 5), (134, 5), (135, 5), (136, 5),
+    (137, 5), (138, 5), (139, 5), (140, 5), (141, 5), (142, 5), (143, 5), (147, 5),
+    (148, 5), (149, 5), (150, 5), (151, 5), (152, 5), (153, 5), (154, 5), (155, 5),
+    (156, 5), (157, 5), (158, 10), (173, 375), (197, 5), (198, 5), (199, 1), (200, 1),
+    (201, 1), (225, 1), (226, 1), (233, 5), (237, 1), (248, 1), (249, 5), (270, 1000),
+    (280, 1), (285, 40), (286, 1), (287, 5), (288, 1), (289, 1), (290, 1), (291, 1),
+    (292, 1), (298, 2), (299, 5), (300, 5), (301, 1000), (302, 1), (303, 1), (304, 1),
+    (305, 1), (306, 1), (307, 1), (308, 1), (309, 1), (310, 1), (311, 1), (312, 1),
+    (313, 1), (315, 5), (316, 5), (318, 1), (319, 1), (321, 1), (322, 1), (323, 1),
+    (324, 1), (325, 1), (326, 1), (327, 1), (328, 1), (329, 1), (330, 1), (331, 1),
+    (332, 1), (333, 1), (334, 1), (335, 1), (336, 1), (337, 5), (338, 5), (339, 5),
+    (340, 5), (341, 5), (342, 5), (343, 5), (344, 1), (345, 1), (346, 1), (347, 1),
+    (348, 1), (349, 1), (350, 1), (351, 5), (352, 1), (353, 5), (354, 1), (355, 1),
+    (356, 5),
+];
+
+fn known_recipe_max_runs(recipe_id: u64) -> Option<u64> {
+    KNOWN_RECIPE_MAX_RUNS
+        .binary_search_by_key(&recipe_id, |&(id, _)| id)
+        .ok()
+        .map(|i| KNOWN_RECIPE_MAX_RUNS[i].1)
+}
+
 /// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
 /// `--allow-raw-call` is enabled: Sigils 0.8.3.0's `self_destruct`, and what signs or pays with the player's wallet.
 pub fn is_forbidden_raw_command(command: &str) -> bool {
@@ -752,8 +789,8 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 recipe_id,
                 runs,
                 fit,
+                leave,
                 keep,
-                ..
             } => {
                 if module.is_none() && module_id.is_none() {
                     diagnostics.push(Diagnostic {
@@ -771,16 +808,41 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         message: "craft uses a numeric module_id; resolve by module type name instead".into(),
                     });
                 }
-                if idx > 0
+                if *fit && *leave {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "craft_fit_and_leave".into(),
+                        message: "craft cannot set both fit: true and leave: true (fitting requires waiting to collect the output)".into(),
+                    });
+                }
+                if *leave {
+                    let want = runs.unwrap_or(1);
+                    if let Some(max_runs) = known_recipe_max_runs(*recipe_id)
+                        && want > max_runs
+                    {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "craft_leave_exceeds_max_runs".into(),
+                            message: format!(
+                                "craft with leave: true requests {want} runs of recipe {recipe_id}, but the game allows at most {max_runs} run(s) per job; reduce runs to {max_runs} or remove leave"
+                            ),
+                        });
+                    }
+                }
+                if !*leave
+                    && idx > 0
                     && let Step::Craft {
                         module: prev_mod,
                         module_id: prev_mid,
                         recipe_id: prev_rec,
                         runs: prev_runs,
                         fit: prev_fit,
+                        leave: prev_leave,
                         keep: prev_keep,
-                        ..
                     } = &steps[idx - 1].step
+                    && !*prev_leave
                     && prev_mod == module
                     && prev_mid == module_id
                     && prev_rec == recipe_id
@@ -2192,5 +2254,56 @@ mod tests {
             .find(|d| d.code == "install_wrong_side")
             .expect("expected install_wrong_side for Cargo Hold in install_exterior");
         assert!(d2.message.contains("use install instead of install_exterior"), "{}", d2.message);
+    }
+
+    #[test]
+    fn lint_validates_craft_leave_against_fit_and_single_job_max_runs() {
+        // leave: true with runs <= max_runs passes cleanly.
+        let ok = lint_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 37, "runs": 30, "leave": true}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(ok.error_count(), 0, "{:?}", ok.diagnostics);
+
+        let one_ok = lint_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 97, "runs": 1, "leave": true}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(one_ok.error_count(), 0, "{:?}", one_ok.diagnostics);
+
+        // leave: true exceeding single-job max_runs fails lint.
+        let over_cap = lint_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 97, "runs": 2, "leave": true}]"#,
+            LintOptions::default(),
+        );
+        assert!(
+            over_cap
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "craft_leave_exceeds_max_runs" && d.severity == Severity::Error),
+            "{:?}",
+            over_cap.diagnostics
+        );
+
+        // Multi-batch craft without leave still allows runs > max_runs.
+        let multi_ok = lint_str(
+            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 300, "runs": 20}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(multi_ok.error_count(), 0, "{:?}", multi_ok.diagnostics);
+
+        // fit: true + leave: true is rejected.
+        let fit_leave = lint_str(
+            r#"[{"do": "craft", "module": "Small Assembler", "recipe_id": 97, "runs": 1, "fit": true, "leave": true}]"#,
+            LintOptions::default(),
+        );
+        assert!(
+            fit_leave
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "craft_fit_and_leave" && d.severity == Severity::Error),
+            "{:?}",
+            fit_leave.diagnostics
+        );
     }
 }

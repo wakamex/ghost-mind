@@ -567,6 +567,10 @@ pub enum Step {
         keep: Vec<String>,
         #[serde(default)]
         fit: bool,
+        /// When `true`, finish this step once the job is running with all requested runs (after
+        /// collecting any finished output already in the machine) instead of waiting to collect.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leave: bool,
     },
     FinishOrders {
         #[serde(default)]
@@ -2014,8 +2018,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "craft",
         executable: true,
-        fields: "module (type name or {type}) | module_id, recipe_id, runs?, keep?, fit?",
-        summary: "Run an industry job on a module resolved by type, wait, collect output, and with fit put it into the ship. It takes nothing of the materials that keep names",
+        fields: "module (type name or {type}) | module_id, recipe_id, runs?, keep?, fit?, leave?",
+        summary: "Run an industry job on a module resolved by type, wait, collect output, and with fit put it into the ship; with leave finish as soon as all requested runs are running. It takes nothing of the materials that keep names",
     },
     StepDoc {
         kind: "finish_orders",

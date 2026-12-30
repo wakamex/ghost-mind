@@ -10,7 +10,7 @@
 use crate::daemon::{DaemonStatus, now_ms};
 use crate::duel::{DuelAction, DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
 use crate::exec::combat::{FightMoves, SHOT_MIN_CAP_MJ, shoot_back};
-use crate::exec::craft::{collect_output, start_job};
+use crate::exec::craft::{collect_output, start_job_with_exact};
 use crate::exec::dock::{DropGoods, effective_drop};
 use crate::exec::fit::fit_collected;
 use crate::exec::leap::AT_REST_MPS;
@@ -167,6 +167,8 @@ pub enum ShipCommand {
         recipe_id: u64,
         runs: u32,
         keep: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_runs: bool,
     },
     CollectCraft {
         machine_key: String,
@@ -482,6 +484,10 @@ pub enum GoalKind {
         clipped_to_stock: bool,
         #[serde(default)]
         fit: bool,
+        /// When `true`, complete this step once the job is running with all requested runs
+        /// (after emptying any finished output already in the machine) instead of waiting to collect.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leave: bool,
         /// Write-ahead flag persisted before sending `StartCraft` so a crash mid-call can recover
         /// into `batch_started` (if the printer took the job) or fail `outcome_unknown` (never double-start).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -792,14 +798,18 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             machine_key,
             recipe_id,
             runs,
+            requested_runs,
             keep,
             target_batches,
             completed_batches,
             batch_started,
+            rest,
+            runs_made,
+            clipped_to_stock,
             fit,
+            leave,
             in_flight,
             recovered_in_flight,
-            ..
         } => {
             if *completed_batches >= *target_batches {
                 return GoalTick::Done;
@@ -816,6 +826,10 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     // The game accepted `start_job` before the daemon died: adopt the live job
                     // rather than starting a second one.
                     *batch_started = true;
+                    if *leave {
+                        *completed_batches = *target_batches;
+                        return GoalTick::Done;
+                    }
                 } else {
                     return GoalTick::Failed(format!(
                         "outcome_unknown: daemon restarted while start_job (recipe {recipe_id}) was in flight on {machine_key} and printer is idle"
@@ -844,6 +858,18 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     }])
                 }
                 IndustryJobState::Running => {
+                    if *leave && *batch_started {
+                        let req = if *requested_runs > 0 { *requested_runs } else { *runs }
+                            .saturating_mul((*target_batches).max(1));
+                        if *runs_made >= req && !*clipped_to_stock && *rest == 0 {
+                            *completed_batches = *target_batches;
+                            return GoalTick::Done;
+                        }
+                        return GoalTick::Failed(format!(
+                            "{}started only {runs_made} of {req} requested runs on {machine_key}",
+                            crate::exec::craft::CRAFT_LEAVE_SHORT_PREFIX
+                        ));
+                    }
                     GoalTick::Blocked(format!("printer {machine_key} busy"))
                 }
                 IndustryJobState::Idle => {
@@ -859,6 +885,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                             recipe_id: *recipe_id,
                             runs: *runs,
                             keep: keep.clone(),
+                            exact_runs: *leave,
                         },
                         reason: format!(
                             "start craft recipe {recipe_id} x{runs} on {machine_key} ({}/{target_batches})",
@@ -2595,7 +2622,7 @@ fn lift(step: &Step) -> GoalKind {
             GoalKind::WaitUntil { duration_ms: (*seconds * 1000.0).max(0.0) as u64, until_ms: None }
         }
         Step::Recharge { to } => GoalKind::RechargeCap { target_mj: *to, stays: None },
-        Step::Craft { module, module_id, recipe_id, runs, keep, fit } => {
+        Step::Craft { module, module_id, recipe_id, runs, keep, fit, leave } => {
             let machine_key = match (module, module_id) {
                 (Some(target), _) => module_target_machine_key(target),
                 (None, Some(id)) => format!("id:{id}"),
@@ -2615,6 +2642,7 @@ fn lift(step: &Step) -> GoalKind {
                 runs_made: 0,
                 clipped_to_stock: false,
                 fit: *fit,
+                leave: *leave,
                 in_flight: false,
                 recovered_in_flight: false,
             }
@@ -2797,11 +2825,21 @@ pub(crate) async fn execute_arbiter_command(
             recipe_id,
             runs,
             keep,
+            exact_runs,
         } => {
             let slot = world
                 .find_printer(machine_key)
                 .with_context(|| format!("printer slot \"{machine_key}\" not found"))?;
-            start_job(client, &slot.module_id, *recipe_id, Some(u64::from(*runs)), keep, options).await
+            start_job_with_exact(
+                client,
+                &slot.module_id,
+                *recipe_id,
+                Some(u64::from(*runs)),
+                keep,
+                *exact_runs,
+                options,
+            )
+            .await
         }
         ShipCommand::CollectCraft {
             machine_key,
@@ -3506,6 +3544,7 @@ pub(crate) fn craft_outcome_summary(goal: &ActiveGoal) -> (String, Option<Value>
     let mut total_requested: u32 = 0;
     let mut total_made: u32 = 0;
     let mut any_clipped = false;
+    let mut any_left_running = false;
     let mut single_recipe: Option<u64> = None;
 
     for step in goal.steps() {
@@ -3517,6 +3556,7 @@ pub(crate) fn craft_outcome_summary(goal: &ActiveGoal) -> (String, Option<Value>
             completed_batches,
             runs_made,
             clipped_to_stock,
+            leave,
             ..
         } = step
         {
@@ -3533,13 +3573,18 @@ pub(crate) fn craft_outcome_summary(goal: &ActiveGoal) -> (String, Option<Value>
             total_requested = total_requested.saturating_add(req);
             total_made = total_made.saturating_add(made);
             any_clipped |= trimmed;
+            any_left_running |= *leave;
             single_recipe = if crafts.is_empty() { Some(*recipe_id) } else { None };
-            crafts.push(json!({
+            let mut item = json!({
                 "recipe_id": recipe_id,
                 "requested_runs": req,
                 "runs": made,
                 "clipped_to_stock": trimmed,
-            }));
+            });
+            if *leave {
+                item["left_running"] = json!(true);
+            }
+            crafts.push(item);
         }
     }
     if crafts.is_empty() {
@@ -3552,6 +3597,9 @@ pub(crate) fn craft_outcome_summary(goal: &ActiveGoal) -> (String, Option<Value>
     detail.insert("requested_runs".into(), json!(total_requested));
     detail.insert("runs".into(), json!(total_made));
     detail.insert("clipped_to_stock".into(), json!(any_clipped));
+    if any_left_running {
+        detail.insert("left_running".into(), json!(true));
+    }
     detail.insert("crafts".into(), Value::Array(crafts));
     let text = if any_clipped {
         format!("craft trimmed to stock: {total_made} of {total_requested} runs")
@@ -3571,7 +3619,7 @@ pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonSt
     if let (_, Some(detail)) = craft_outcome_summary(&done)
         && let (Some(dst), Some(src)) = (done_log.as_object_mut(), detail.as_object())
     {
-        for key in ["recipe_id", "requested_runs", "runs", "clipped_to_stock"] {
+        for key in ["recipe_id", "requested_runs", "runs", "clipped_to_stock", "left_running"] {
             if let Some(val) = src.get(key) {
                 dst.insert(key.to_owned(), val.clone());
             }
@@ -3630,19 +3678,37 @@ pub(crate) fn book_craft(
             let clipped_to_stock = found["clipped_to_stock"] == true;
             let remaining = if clipped_to_stock { 0 } else { runs.saturating_sub(started) };
             let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
+            let mut left_running = false;
             if let Some(GoalKind::CraftOrder {
+                runs: step_runs,
+                requested_runs,
+                target_batches,
+                completed_batches,
                 batch_started,
                 rest,
                 runs_made,
                 clipped_to_stock: step_clipped,
+                leave,
                 ..
             }) = goal.and_then(craft_order)
             {
                 (*batch_started, *rest) = (true, remaining);
                 *runs_made = runs_made.saturating_add(started);
                 *step_clipped |= clipped_to_stock;
+                if *leave {
+                    let req = if *requested_runs > 0 { *requested_runs } else { *step_runs }
+                        .saturating_mul((*target_batches).max(1));
+                    if *runs_made >= req && !*step_clipped && *rest == 0 {
+                        *completed_batches = *target_batches;
+                        left_running = true;
+                    }
+                }
             }
-            let told = if clipped_to_stock {
+            if left_running {
+                state.active_jobs.remove(machine_key);
+                state.active_job_owners.remove(machine_key);
+            }
+            let mut told = if clipped_to_stock {
                 json!({
                     "goal_id": goal_id,
                     "machine": machine_key,
@@ -3654,6 +3720,9 @@ pub(crate) fn book_craft(
             } else {
                 json!({"goal_id": goal_id, "machine": machine_key, "recipe_id": recipe_id, "runs": started})
             };
+            if left_running {
+                told["left_running"] = json!(true);
+            }
             (module_of(machine_key), IndustryJobState::Running, Some(*recipe_id), "craft_started", told)
         }
         ShipCommand::CollectCraft { machine_key, recipe_id, .. } => {
@@ -3923,6 +3992,7 @@ pub(crate) mod tests {
                     recipe_id: 99,
                     runs: 1,
                     keep: Vec::new(),
+                    exact_runs: false,
                 },
                 reason: "lower priority craft".into(),
             },
@@ -3952,6 +4022,7 @@ pub(crate) mod tests {
                     recipe_id: 42,
                     runs: 2,
                     keep: Vec::new(),
+                    exact_runs: false,
                 },
                 reason: "higher priority craft".into(),
             },
@@ -4037,6 +4108,7 @@ pub(crate) mod tests {
                 runs_made: 2,
                 clipped_to_stock: false,
                 fit: false,
+                leave: false,
                 in_flight: false,
                 recovered_in_flight: false,
             },
@@ -4387,6 +4459,7 @@ pub(crate) mod tests {
                     recipe_id: 121,
                     runs: 2,
                     keep: Vec::new(),
+                    exact_runs: false,
                 },
                 0.0,
                 &opts,
@@ -5638,7 +5711,7 @@ pub(crate) mod tests {
             state.goals.iter_mut().map(batches).collect::<Vec<_>>()
         };
         for (goal_id, key) in [("small", "type:emergency printer"), ("big", "type:printer")] {
-            book(goal_id, ShipCommand::StartCraft { machine_key: key.into(), recipe_id: 300, runs: 5, keep: Vec::new() });
+            book(goal_id, ShipCommand::StartCraft { machine_key: key.into(), recipe_id: 300, runs: 5, keep: Vec::new(), exact_runs: false });
         }
         let mut collect = |recipe_id| {
             book("small", ShipCommand::CollectCraft { machine_key: "id:1".into(), recipe_id, fit: false, collect_mode: CollectMode::DeliverSection })
@@ -5664,7 +5737,7 @@ pub(crate) mod tests {
         book_craft(
             &mut st,
             &mut p_slots,
-            &prop("clipped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 20, keep: Vec::new() }),
+            &prop("clipped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 20, keep: Vec::new(), exact_runs: false }),
             &json!({"started": true, "runs": 17, "clipped_to_stock": true}),
             &RunOptions::default(),
         );
@@ -5684,7 +5757,7 @@ pub(crate) mod tests {
         book_craft(
             &mut st,
             &mut p_slots,
-            &prop("capped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 50, keep: Vec::new() }),
+            &prop("capped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 50, keep: Vec::new(), exact_runs: false }),
             &json!({"started": true, "runs": 25}),
             &RunOptions::default(),
         );
@@ -5707,7 +5780,7 @@ pub(crate) mod tests {
         book_craft(
             &mut st,
             &mut p_slots,
-            &prop("capped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 25, keep: Vec::new() }),
+            &prop("capped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 25, keep: Vec::new(), exact_runs: false }),
             &json!({"started": true, "runs": 25}),
             &RunOptions::default(),
         );
@@ -5785,6 +5858,65 @@ pub(crate) mod tests {
         assert_eq!(md["runs"], json!(89));
         assert_eq!(md["clipped_to_stock"], json!(true));
         assert_eq!(md["crafts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn craft_with_leave_collects_prior_output_starts_exact_and_finishes_without_waiting() {
+        let mission_json = json!([
+            {"do": "craft", "module": "Small Assembler", "recipe_id": 37, "runs": 30, "leave": true}
+        ])
+        .to_string();
+        let steps = crate::step::parse_mission_str(&mission_json).unwrap();
+        let mut goal = mission_to_active_goal("leave-30", 2, "sha", &steps).unwrap();
+        goal.order_id = Some("ord-leave".into());
+
+        let mut world = world_of(ship_at_rest());
+        world.industry = parse_industry_slots(&json!({
+            "modules": [{
+                "module_id": 44,
+                "name": "Small Assembler",
+                "job": {"state": "ready", "recipe_id": 37}
+            }]
+        }));
+
+        // 1. Machine holds finished output from an earlier visit -> collects it first.
+        let tick1 = goal.tick(&world);
+        let GoalTick::Propose(orders1) = tick1 else { panic!("expected CollectCraft first, got {tick1:?}") };
+        assert!(matches!(orders1[0].command, ShipCommand::CollectCraft { recipe_id: 37, fit: false, .. }));
+
+        let mut st = ArbiterState { goals: vec![goal], ..ArbiterState::default() };
+        book_craft(&mut st, &mut world.industry, &orders1[0], &json!({}), &RunOptions::default());
+
+        // 2. Machine is now Idle -> proposes StartCraft with exact_runs: true.
+        let tick2 = st.goals[0].tick(&world);
+        let GoalTick::Propose(orders2) = tick2 else { panic!("expected StartCraft, got {tick2:?}") };
+        assert!(matches!(
+            orders2[0].command,
+            ShipCommand::StartCraft { recipe_id: 37, runs: 30, exact_runs: true, .. }
+        ));
+
+        // 3. Game accepts all 30 runs -> book_craft completes the step immediately and clears
+        //    active_job ownership so the job runs unattended while the mission moves on.
+        book_craft(
+            &mut st,
+            &mut world.industry,
+            &orders2[0],
+            &json!({"started": true, "runs": 30}),
+            &RunOptions::default(),
+        );
+        assert!(st.active_jobs.is_empty(), "left-running job must not pin active_jobs");
+        assert!(matches!(st.goals[0].tick(&world), GoalTick::Done));
+        assert_eq!(world.industry["type:small assembler"].state, IndustryJobState::Running);
+
+        let done = st.goals.remove(0);
+        st.remember(done);
+        let out = st.order_outcomes.get("ord-leave").expect("leave outcome recorded");
+        assert!(out.done);
+        let d = out.detail.as_ref().expect("detail present");
+        assert_eq!(d["recipe_id"], json!(37));
+        assert_eq!(d["requested_runs"], json!(30));
+        assert_eq!(d["runs"], json!(30));
+        assert_eq!(d["left_running"], json!(true));
     }
 
     /// Print steps for the ship's printer, each for a job of its own.
