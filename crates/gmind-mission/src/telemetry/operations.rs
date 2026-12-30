@@ -78,6 +78,7 @@ pub(crate) enum ActivityClass {
     Waiting,
     Unexplained,
     NoMission,
+    NoShip,
 }
 
 /// Maps an in-step `ExecContext::watch` description to a concrete stated wait reason (never `"unknown"`).
@@ -137,6 +138,7 @@ pub(crate) struct FlightWatch {
     pub max_speed_mps: Option<f64>,
     pub external_k: Option<f64>,
     pub in_space: bool,
+    pub has_ship: Option<bool>,
     pub last_ship_poll_ms: u64,
     pub cast_busy_until_ms: u64,
     pub module_work_until_ms: u64,
@@ -232,10 +234,19 @@ impl LogSink {
                 if let Some(speed) = reply["speed"].as_f64() {
                     self.activity(|a| a.motion = speed >= 0.5);
                 }
+                let has_ship = reply["in_space"].as_bool() == Some(true)
+                    || reply["docked"].as_bool() == Some(true)
+                    || reply
+                        .get("ship_item_id")
+                        .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0))
+                    || reply
+                        .get("ball_id")
+                        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
                 if let Ok(mut w) = self.source.health.flight.try_lock() {
                     w.speed_mps = reply["speed"].as_f64();
                     w.max_speed_mps = reply["max_speed"].as_f64();
                     w.in_space = reply["in_space"].as_bool().unwrap_or(true);
+                    w.has_ship = Some(has_ship);
                     w.last_ship_poll_ms = at_ms;
                 }
             }
@@ -1230,6 +1241,37 @@ impl Operations {
         );
     }
 
+    /// Emits `activity_changed` with class `no_ship` and clears any stale waiting reason in the
+    /// heartbeat snapshot when the character currently has no ship (e.g. `auto_respawn_wait` or
+    /// `get_ship_state` reporting null `ball_id` / `ship_item_id`).
+    pub(crate) fn report_no_ship(&mut self, log: &LogSink, at_ms: u64) {
+        let fw = FlightWatch {
+            has_ship: Some(false),
+            ..FlightWatch::default()
+        };
+        self.update_activity_class(
+            log,
+            at_ms.saturating_mul(1_000),
+            at_ms,
+            "Respawn",
+            false,
+            None,
+            Vec::new(),
+            &fw,
+            false,
+        );
+        let view = Arc::new(json!({
+            "mode": "Respawn",
+            "missions": [],
+            "waiting_reason": Value::Null,
+            "speed_mps": 0.0,
+            "tick": 0,
+        }));
+        if let Ok(mut snapshot) = log.source.health.snapshot.try_lock() {
+            *snapshot = Some(view);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn update_activity_class(
         &mut self,
@@ -1254,7 +1296,12 @@ impl Operations {
             .and_then(|e| e.hold.map(|(w, _)| w))
             .filter(|w| w.is_stated_wait());
 
-        let (class, reason, since_override) = if !active_slots.is_empty() {
+        let no_ship = fw.has_ship == Some(false) || mode == "Respawn";
+        let (class, reason, since_override) = if no_ship {
+            self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
+            (ActivityClass::NoShip, None, None)
+        } else if !active_slots.is_empty() {
             self.unexplained_since_ms = None;
             self.unexplained_reported = false;
             (ActivityClass::Active, None, None)
@@ -1314,6 +1361,11 @@ impl Operations {
             (ActivityClass::Unexplained, None, Some(started))
         };
 
+        let (goal_id, step_name, active_slots) = if class == ActivityClass::NoShip {
+            (None, "", Vec::new())
+        } else {
+            (goal_id, step_name, active_slots)
+        };
         let same_class_group = self.last_activity.as_ref().is_some_and(|prev| {
             prev.class == class && prev.reason == reason && prev.goal_id == goal_id
         });

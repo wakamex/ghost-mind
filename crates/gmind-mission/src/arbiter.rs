@@ -661,6 +661,11 @@ impl ActiveGoal {
             && matches!(current_step(&self.goal), Some(GoalKind::DelegatedStep { completed: true, .. }))
     }
 
+    /// Whether the currently active step is the final non-repeating step of this mission.
+    pub(crate) fn is_on_last_step(&self) -> bool {
+        self.steps_done() + 1 >= self.steps().len() && !self.repeats()
+    }
+
     /// Its next round, once it has flown one.
     pub(crate) fn next_round(&self) -> Option<&NextRound> {
         match current_step(&self.goal) {
@@ -2436,12 +2441,27 @@ impl ArbiterState {
     /// Remembers the mission of a goal that completed cleanly, so that the stack file does not bring it back.
     pub(crate) fn remember(&mut self, goal: ActiveGoal) {
         let step_idx = goal.steps_done() as i64;
-        let (craft_text, craft_detail) = craft_outcome_summary(&goal);
+        let (mut outcome_text, mut outcome_detail) = craft_outcome_summary(&goal);
+        if shield_pending_raise(&goal) {
+            if outcome_text.is_empty() {
+                outcome_text = "shield raise pending cooldown".to_owned();
+            } else {
+                outcome_text.push_str("; shield raise pending cooldown");
+            }
+            match outcome_detail.as_mut().and_then(Value::as_object_mut) {
+                Some(obj) => {
+                    obj.insert("shield_pending_raise".to_owned(), json!(true));
+                }
+                None => {
+                    outcome_detail = Some(json!({"shield_pending_raise": true}));
+                }
+            }
+        }
         if let Some(order_id) = goal.order_id.clone() {
             crate::script_ipc::record_outcome_tracked(
                 &mut self.order_outcomes,
                 &mut self.pruned_order_ids,
-                crate::script_ipc::OrderOutcome::done(order_id, craft_text, step_idx, craft_detail),
+                crate::script_ipc::OrderOutcome::done(order_id, outcome_text, step_idx, outcome_detail),
             );
         }
         if let Some(script_id) = goal.script_id.as_deref() {
@@ -3785,6 +3805,17 @@ pub(crate) fn craft_outcome_summary(goal: &ActiveGoal) -> (String, Option<Value>
     (text, Some(Value::Object(detail)))
 }
 
+/// Returns `true` when `goal` finished with a trailing `Step::Shield { up: true }` handed off to
+/// daemon pending `raise_shield` because the shield was still on cooldown.
+pub(crate) fn shield_pending_raise(goal: &ActiveGoal) -> bool {
+    matches!(
+        goal.steps().last(),
+        Some(GoalKind::DelegatedStep { step, progress, .. })
+            if matches!(**step, Step::Shield { up: true, .. })
+                && progress["shield_pending_raise"] == true
+    )
+}
+
 /// Takes a finished goal off the list and remembers its mission, so that the stack file does not bring it back.
 /// Returns what the hooks are told.
 pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonStatus, options: &RunOptions) -> Value {
@@ -3800,6 +3831,11 @@ pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonSt
                 dst.insert(key.to_owned(), val.clone());
             }
         }
+    }
+    if shield_pending_raise(&done)
+        && let Some(dst) = done_log.as_object_mut()
+    {
+        dst.insert("shield_pending_raise".to_owned(), json!(true));
     }
     options.log_decision("mission_done", done_log);
     let told = json!({"goal_id": done.id, "priority": done.priority});

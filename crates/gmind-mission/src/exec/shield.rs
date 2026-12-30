@@ -168,7 +168,7 @@ async fn see_again(client: &mut impl GhostClient, options: &RunOptions) -> Resul
 /// Whether the ship stands in overheating sunlight (by live temperature or immediate position
 /// forecast right after a cast landing) where raising the Displacement Shield would pin it in
 /// lethal heat.
-fn in_overheating_sunlight(
+pub(crate) fn in_overheating_sunlight(
     snap: &SafetySnapshot,
     limits: &SafetyLimits,
     atlas: Option<&ghost_world::Atlas>,

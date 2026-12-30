@@ -698,11 +698,32 @@ mod session_loading_tests {
         )
         .await;
 
-        // 1. enter_auto_respawn_wait releases a held daemon lease immediately.
+        // 1. enter_auto_respawn_wait releases a held daemon lease immediately and emits
+        //    activity_changed with class "no_ship" (never "waiting" / "safety_intervention").
+        let log_path = dir.path().join("respawn.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+        session.options.log = Some(sink);
         assert!(session.client.holds_lease());
         session.enter_auto_respawn_wait().await;
         assert!(!session.client.holds_lease(), "auto_respawn_wait must release the writer lease");
         assert_eq!(session.status.last_event.as_deref(), Some("auto_respawn_wait"));
+        if let Some(log) = session.options.log.take() {
+            log.flush();
+        }
+        let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let activity_records: Vec<Value> = log_text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["kind"] == "operation" && v["name"] == "activity_changed")
+            .collect();
+        assert!(
+            activity_records.iter().any(|r| {
+                r["payload"]["class"] == "no_ship"
+                    && r["payload"].get("reason").is_none()
+                    && r["payload"].get("goal_id").is_none()
+            }),
+            "enter_auto_respawn_wait must emit activity_changed class=no_ship without reason or goal_id: {activity_records:?}"
+        );
 
         // 2. hand-back releases an idle daemon-held lease when no foreground work exists.
         session.client.set_holds_lease(true);
@@ -7520,6 +7541,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.flown = false;
         self.status.last_event = Some("auto_respawn_wait".into());
         self.write_status();
+        if let Some(log) = &self.options.log {
+            self.operations.report_no_ship(log, now_ms());
+        }
         if let Some(ipc) = self.script_ipc.clone() {
             if let Some(phase_str) = self
                 .auto_respawn
@@ -8101,6 +8125,35 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             anyhow::bail!("refused before {} for upcoming harvest of \"{kind}\": {why}", step.kind());
         }
+        if self.daemon.is_some()
+            && !is_own(&win.goal_id)
+            && let ShipCommand::ExecuteStep { step, .. } = &win.command
+            && matches!(**step, Step::Shield { up: true, .. })
+            && self
+                .state
+                .goals
+                .iter()
+                .find(|g| g.id == win.goal_id)
+                .is_some_and(ActiveGoal::is_on_last_step)
+            && let Ok(abilities) = self.client.call("list_abilities", json!({})).await
+            && shield::has_shield(&abilities)
+            && !shield::is_up(&abilities)
+            && shield::is_cooling(&abilities)
+        {
+            // Hand off a trailing `shield up` on cooldown to daemon pending `raise_shield` so the
+            // mission completes immediately instead of sitting out the ~66 s cooldown; the daemon
+            // raises the shield as soon as cooldown ends unless a new mission starts first.
+            let cur = crate::safety::read_safety_snapshot(self.client, &options.limits).await?;
+            if !shield::in_overheating_sunlight(&cur, &options.limits, options.atlas.as_ref())
+                && !crate::safety::cast_activity(self.client).await.1
+            {
+                return Ok(json!({
+                    "shield": "pending",
+                    "ordered": false,
+                    "shield_pending_raise": true,
+                }));
+            }
+        }
         if let ShipCommand::ExecuteStep { step, .. } = &win.command
             && self.signals.is_cloaked()
             && step_needs_uncloaked(step)
@@ -8297,6 +8350,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 if matches!(step.as_ref(), Step::Shield { up: false, .. }) {
                     self.escape.cast_backoff_until_ms = 0;
+                }
+                if matches!(step.as_ref(), Step::Shield { up: true, .. })
+                    && found["shield_pending_raise"] == true
+                {
+                    if let Some(progress) = progress_of(&mut self.state.goals, &win.goal_id) {
+                        *progress = json!({"shield_pending_raise": true});
+                    }
+                    self.raise_shield = Some(format!("pending shield raise from {}", win.goal_id));
                 }
                 if matches!(
                     step.as_ref(),

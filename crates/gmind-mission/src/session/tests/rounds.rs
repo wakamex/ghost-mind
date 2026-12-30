@@ -693,12 +693,24 @@ async fn a_mission_lowers_the_shield_for_its_cast_and_raises_it_again_at_the_oth
     let there = json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false});
     let trip = json!([{"do": "shield", "up": false}, there, {"do": "shield", "up": true}]).to_string();
     let (_, log) = watch_game(&mut game, "shield_trip", 200, Some(&trip)).await;
+    let done_records = named(&log, "mission_done");
     let done = told(&log, "mission_done");
     let [(_, done_s)] = done[..] else { panic!("{:?}", named(&log, "goal_error")) };
     assert!(game.casts.len() == 1 && game.is_shielded(), "done at {done_s} s, cast to {:?}", game.casts);
-    // It is up as soon as it can go up again.
-    assert!((78.0..84.0).contains(&done_s), "done at {done_s} s");
-    assert!(game.leases.last().is_some_and(|(at_s, is_held)| !is_held && (done_s..done_s + 3.0).contains(at_s)));
+    // The trailing shield raise hands off to the daemon during cooldown so the mission finishes right
+    // after the cast lands, and the daemon raises the shield as soon as cooldown expires.
+    assert!(
+        done_s < 60.0 && done_records[0]["shield_pending_raise"] == true,
+        "done at {done_s} s: {:?}",
+        done_records
+    );
+    assert!(
+        game.leases
+            .last()
+            .is_some_and(|(at_s, is_held)| !is_held && (78.0..88.0).contains(at_s)),
+        "leases: {:?}",
+        game.leases
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -863,6 +875,78 @@ async fn shield_at_rest_raises_when_idle_and_lowers_before_moving_casting_or_rep
         "expected directional_scan to run after lowering shield"
     );
     assert!(game.is_shielded(), "expected shield raised again at rest after scan_around");
+}
+
+#[tokio::test(start_paused = true)]
+async fn trailing_shield_up_on_cooldown_hands_off_to_daemon_and_middle_shield_up_waits() {
+    // 1. Trailing `shield up` while on cooldown finishes immediately with shield_pending_raise: true,
+    //    then the daemon raises the shield automatically once cooldown ends.
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::up());
+    let mission = json!([{"do": "shield", "up": false}, {"do": "shield", "up": true}]).to_string();
+    let (_, log) = watch_game(&mut game, "trailing_shield_handoff", 100, Some(&mission)).await;
+    let done_events = named(&log, "mission_done");
+    assert_eq!(done_events.len(), 1, "expected mission_done: {done_events:?}");
+    assert_eq!(
+        done_events[0]["shield_pending_raise"], true,
+        "mission_done must report shield_pending_raise: true: {done_events:?}"
+    );
+    let [(_, done_s)] = told(&log, "mission_done")[..] else { panic!("expected mission_done timing") };
+    assert!(
+        done_s < 30.0,
+        "trailing shield up must not block mission for the ~66 s cooldown, finished at {done_s} s"
+    );
+    assert!(
+        game.is_shielded(),
+        "daemon must raise the pending shield once cooldown expires"
+    );
+
+    // 2. When a new mission arrives during cooldown, the pending shield raise is cancelled and the
+    //    new mission starts without raising/lowering the shield.
+    let (mut game, there) = game_at_rest();
+    game.shield = Some(Shield::up());
+    let dir = temp_dir("trailing_shield_cancelled_by_next");
+    put_on_stack(
+        &dir,
+        &json!([{"do": "shield", "up": false}, {"do": "shield", "up": true}]).to_string(),
+    );
+    let stack_dir = dir.clone();
+    let second = json!([{"do": "travel", "point": there, "gap": 100}]).to_string();
+    game.then = Some((25.0, Box::new(move || put_all_on_stack(&stack_dir, &[("next_flight", &second)]))));
+    let (_, log2) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let done2 = named(&log2, "mission_done");
+    assert_eq!(done2.len(), 2, "expected both missions to complete: {done2:?}");
+    assert_eq!(done2[0]["shield_pending_raise"], true);
+    assert_eq!(
+        game.calls.get("activate_module").copied().unwrap_or(0),
+        0,
+        "pending shield raise must be dropped when a new mission starts during cooldown"
+    );
+
+    // 3. `shield up` in the MIDDLE of a mission (not last step) still waits out the cooldown before
+    //    advancing to the following step.
+    let (mut game, _) = game_at_rest();
+    game.shield = Some(Shield::up());
+    let mid_mission = json!([
+        {"do": "shield", "up": false},
+        {"do": "shield", "up": true},
+        {"do": "inspect", "command": "get_vitals"}
+    ])
+    .to_string();
+    let (_, log3) = watch_game(&mut game, "middle_shield_waits_cooldown", 120, Some(&mid_mission)).await;
+    let done3 = named(&log3, "mission_done");
+    assert_eq!(done3.len(), 1, "expected middle-shield mission_done: {done3:?}");
+    assert!(
+        done3[0].get("shield_pending_raise").is_none(),
+        "middle shield up must wait out cooldown, not hand off: {done3:?}"
+    );
+    let [(_, done3_s)] = told(&log3, "mission_done")[..] else { panic!("expected mission_done timing") };
+    assert!(
+        done3_s >= 65.0,
+        "middle shield up must wait out the ~66 s cooldown before inspect, finished at {done3_s} s"
+    );
+    assert!(game.is_shielded(), "shield must be up after middle shield step");
 }
 
 #[tokio::test(start_paused = true)]
