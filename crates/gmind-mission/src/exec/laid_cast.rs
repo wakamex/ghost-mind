@@ -143,7 +143,7 @@ pub(crate) async fn execute_laid_cast(
         _ if to_system.is_some_and(|id| last["solar_system_id"] == id) => JUMP_LOOKS,
         _ => 0,
     };
-    if looks == 0 || !comes_down(client, &goal, &from, last, looks, along, !along.is_empty(), ctx).await? {
+    if looks == 0 || !comes_down(client, &goal, &from, last, looks, along, !along.is_empty(), None, ctx).await? {
         if client
             .call("list_abilities", json!({}))
             .await
@@ -153,10 +153,10 @@ pub(crate) async fn execute_laid_cast(
             crate::exec::shield::execute_shield(client, false, ctx).await?;
         }
         from = come_to_rest(client, ctx).await?;
-        let (laid_from, all_berthed) = lay(client, &goal, from, along, one_way, min_chance, ctx).await?;
+        let (laid_from, all_berthed, laid_at) = lay(client, &goal, from, along, one_way, min_chance, ctx).await?;
         from = laid_from;
         let check_payload = !along.is_empty() && !all_berthed;
-        if !comes_down(client, &goal, &from, last, LOOKS, along, check_payload, ctx).await? {
+        if !comes_down(client, &goal, &from, last, LOOKS, along, check_payload, Some(laid_at), ctx).await? {
             bail!("laid cast to {} failed: the ship did not get there", goal.label);
         }
     }
@@ -245,9 +245,90 @@ async fn by_gates(client: &mut impl GhostClient, query: Value) -> Result<Vec<u64
     Ok(reached.filter_map(|system| system["id"].as_u64()).collect())
 }
 
+/// Remaining landing duration (s) when `get_cast_status` reports an active `"landing"` phase
+/// (`left_s > 0.0`). Steady-state idle after a cast keeps `phase.name == "landing"` with
+/// `left_s == 0.0`, which returns `None`.
+fn landing_left_s(status: &Value) -> Option<f64> {
+    let cast = parse_cast_status(status)?;
+    if cast.phase_name.as_deref() == Some("landing") {
+        cast.phase_left_s.filter(|&s| s.is_finite() && s > 0.0)
+    } else {
+        None
+    }
+}
+
+/// Maximum wall time to wait for a previous cast's active landing phase (`left_s > 0.0`) to
+/// finish before calling `deploy_cast`.
+const LANDING_WAIT_MAX: Duration = Duration::from_secs(60);
+
+/// Waits while `get_cast_status` still reports an active `"landing"` phase (`left_s > 0.0`) from
+/// an earlier cast, so back-to-back `laid_cast` steps do not deploy Torches into a fizzle.
+async fn wait_for_landing_done(
+    client: &mut impl GhostClient,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut waited = false;
+    loop {
+        let Ok(status) = client.call("get_cast_status", json!({})).await else {
+            return Ok(());
+        };
+        let Some(left_s) = landing_left_s(&status) else {
+            if waited {
+                let margin = crate::exec::pace::up_to(Duration::from_millis(500), ctx.options.poll_interval);
+                if !margin.is_zero() {
+                    let _ = ctx
+                        .watch(client, &[], margin, "settling after previous cast landing")
+                        .await?;
+                }
+            }
+            return Ok(());
+        };
+        if !waited {
+            waited = true;
+            ctx.options.log_decision(
+                "laid_cast_waiting_landing",
+                json!({"left_s": (left_s * 100.0).round() / 100.0}),
+            );
+            ctx.options.say(&format!(
+                "Waiting {:.1} s for the previous cast landing to finish before laying Torches.",
+                left_s
+            ));
+        }
+        if started.elapsed() >= LANDING_WAIT_MAX {
+            bail!("previous cast landing did not finish within {} s (left_s={left_s:.1})", LANDING_WAIT_MAX.as_secs());
+        }
+        let step_wait = if ctx.options.poll_interval.is_zero() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(left_s.clamp(0.25, 2.0))
+                .min(ctx.options.poll_interval.max(Duration::from_millis(250)))
+        };
+        let _ = ctx
+            .watch(client, &[], step_wait, "waiting for previous cast landing to finish")
+            .await?;
+    }
+}
+
+/// Checks recent `game_message` events within `within` for a Cast Torch formation fizzle notice.
+fn recent_fizzle_message(client: &impl GhostClient, within: Duration) -> Option<String> {
+    let events = client.recent_events("game_message", within)?;
+    for ev in events.into_iter().rev() {
+        let text = ev["payload"]["text"]
+            .as_str()
+            .or_else(|| ev["text"].as_str())
+            .unwrap_or("")
+            .trim();
+        if text.to_ascii_lowercase().contains("fizzled") {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
 /// Lays the Torches round the ship at rest, once all is known that has to be before they are gone. Flies aside
 /// first when somebody is too near or something is in the line of the cast. Returns the state of the ship at the place
-/// where it laid them.
+/// where it laid them, whether all passengers are berthed, and the instant `deploy_cast` was issued.
 async fn lay(
     client: &mut impl GhostClient,
     goal: &Goal,
@@ -256,7 +337,7 @@ async fn lay(
     one_way: bool,
     min_chance: Option<f64>,
     ctx: &mut ExecContext<'_>,
-) -> Result<(SafetySnapshot, bool)> {
+) -> Result<(SafetySnapshot, bool, Instant)> {
     let label = &goal.label;
     let mut left: Vec<Vec3> = Vec::new();
     let (order, all_berthed) = loop {
@@ -291,13 +372,15 @@ async fn lay(
         fly_aside(client, &from, line, &mut left, ctx).await?;
         from = come_to_rest(client, ctx).await?;
     };
+    wait_for_landing_done(client, ctx).await?;
+    let laid_at = Instant::now();
     let laid = client.call("deploy_cast", order).await?;
     let count = laid["lanterns"].as_array().map_or(0, Vec::len);
     if count < TORCHES {
         let _ = client.call("cast_abort", json!({})).await;
         bail!("laid cast to {label} aborted: the game laid {count} of {TORCHES} Torches");
     }
-    Ok((from, all_berthed))
+    Ok((from, all_berthed, laid_at))
 }
 
 /// Checks what has to be known before the Torches are gone. Returns the order that lays them, whether nothing
@@ -684,6 +767,7 @@ async fn comes_down(
     looks: usize,
     along: &[String],
     check_payload: bool,
+    laid_at: Option<Instant>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
     let (label, poll) = (&goal.label, ctx.options.poll_interval);
@@ -702,6 +786,12 @@ async fn comes_down(
         None
     };
     loop {
+        if !charged
+            && let Some(at) = laid_at
+            && let Some(msg) = recent_fizzle_message(client, at.elapsed().max(Duration::from_millis(1)))
+        {
+            bail!("laid cast to {label} failed: {msg}");
+        }
         let ship = client.call("get_ship_state", json!({})).await?;
         let is_down = has_come_down(from, &ship);
         if is_down && goal.system_id().is_none_or(|id| ship["solar_system_id"] == id) {
@@ -766,7 +856,12 @@ async fn comes_down(
             }
             bail!("laid cast to {label} missed: the ship came down elsewhere");
         }
-        if !patience.wait(client, &["cast_arrived", "jumped"], poll).await {
+        let wait_events: &[&str] = if !charged && laid_at.is_some() {
+            &["cast_arrived", "jumped", "game_message"]
+        } else {
+            &["cast_arrived", "jumped"]
+        };
+        if !patience.wait(client, wait_events, poll).await {
             return Ok(false);
         }
     }
@@ -1543,7 +1638,7 @@ mod tests {
         let mut cm1 = ClockMock(make_client("charge", 3_950_000.0, true));
         let from1 = crate::safety::read_safety_snapshot(&mut cm1, &opts.limits).await.unwrap();
         let mut ctx1 = ExecContext::new(0.0, &opts);
-        let err1 = comes_down(&mut cm1, &goal, &from1, &Value::Null, 20, &along, true, &mut ctx1)
+        let err1 = comes_down(&mut cm1, &goal, &from1, &Value::Null, 20, &along, true, None, &mut ctx1)
             .await
             .unwrap_err()
             .to_string();
@@ -1554,21 +1649,21 @@ mod tests {
         let mut cm2 = ClockMock(make_client("charge", 0.0, true));
         let from2 = crate::safety::read_safety_snapshot(&mut cm2, &opts.limits).await.unwrap();
         let mut ctx2 = ExecContext::new(0.0, &opts);
-        assert!(comes_down(&mut cm2, &goal, &from2, &Value::Null, 20, &along, true, &mut ctx2).await.unwrap());
+        assert!(comes_down(&mut cm2, &goal, &from2, &Value::Null, 20, &along, true, None, &mut ctx2).await.unwrap());
         assert!(!cm2.0.history().iter().any(|c| c.command == "cast_abort"));
 
         // 3. phase == "formation" -> must NOT call cast_abort, lands cleanly.
         let mut cm3 = ClockMock(make_client("formation", 3_950_000.0, true));
         let from3 = crate::safety::read_safety_snapshot(&mut cm3, &opts.limits).await.unwrap();
         let mut ctx3 = ExecContext::new(0.0, &opts);
-        assert!(comes_down(&mut cm3, &goal, &from3, &Value::Null, 20, &along, true, &mut ctx3).await.unwrap());
+        assert!(comes_down(&mut cm3, &goal, &from3, &Value::Null, 20, &along, true, None, &mut ctx3).await.unwrap());
         assert!(!cm3.0.history().iter().any(|c| c.command == "cast_abort"));
 
         // 4. cast_abort fails during "charge" -> does NOT falsely report aborted, finishes tracking jump.
         let mut cm4 = ClockMock(make_client("charge", 3_950_000.0, false));
         let from4 = crate::safety::read_safety_snapshot(&mut cm4, &opts.limits).await.unwrap();
         let mut ctx4 = ExecContext::new(0.0, &opts);
-        assert!(comes_down(&mut cm4, &goal, &from4, &Value::Null, 20, &along, true, &mut ctx4).await.unwrap());
+        assert!(comes_down(&mut cm4, &goal, &from4, &Value::Null, 20, &along, true, None, &mut ctx4).await.unwrap());
         assert_eq!(cm4.0.history().iter().filter(|c| c.command == "cast_abort").count(), 1);
     }
 
@@ -1792,10 +1887,132 @@ mod tests {
         let from = crate::safety::read_safety_snapshot(&mut mock, &opts.limits).await.unwrap();
         let goal = Goal { label: "SYS-B".into(), to: Place::System { id: SYS_B, size_m: Some(9.6e12) } };
         let mut ctx4 = ExecContext::new(0.0, &opts);
-        let err_same = comes_down(&mut mock, &goal, &from, &Value::Null, 5, &[], false, &mut ctx4)
+        let err_same = comes_down(&mut mock, &goal, &from, &Value::Null, 5, &[], false, None, &mut ctx4)
             .await
             .unwrap_err()
             .to_string();
         assert!(err_same.contains("stayed in system"), "{err_same}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_waits_for_active_landing_left_s_and_fails_immediately_on_fizzle() {
+        // 1. wait_for_landing_done polls while phase.name == "landing" && phase.left_s > 0.0,
+        //    and returns once left_s drops to 0.0 (idle steady state).
+        let mut mock = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut mock);
+        mock.push_reply(
+            "get_cast_status",
+            json!({"charging": false, "phase": {"name": "landing", "left_s": 2.8, "within_system": false}}),
+        );
+        mock.push_reply(
+            "get_cast_status",
+            json!({"charging": false, "phase": {"name": "landing", "left_s": 0.6, "within_system": false}}),
+        );
+        mock.set_default(
+            "get_cast_status",
+            json!({"charging": false, "phase": {"name": "landing", "left_s": 0.0, "within_system": false}}),
+        );
+        let opts = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        wait_for_landing_done(&mut mock, &mut ctx).await.unwrap();
+        let status_polls = mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_cast_status")
+            .count();
+        assert_eq!(status_polls, 3, "must wait until landing left_s hits 0.0, got {status_polls}");
+
+        // 2. When left_s is already 0.0 (idle steady state), wait_for_landing_done returns in 1 poll.
+        let mut idle = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut idle);
+        idle.set_default(
+            "get_cast_status",
+            json!({"charging": false, "phase": {"name": "landing", "left_s": 0.0, "within_system": false}}),
+        );
+        let mut ctx_idle = ExecContext::new(0.0, &opts);
+        wait_for_landing_done(&mut idle, &mut ctx_idle).await.unwrap();
+        let idle_polls = idle
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_cast_status")
+            .count();
+        assert_eq!(idle_polls, 1, "steady-state left_s == 0.0 must not block");
+
+        // 3. comes_down fails immediately when a Cast Torch formation fizzle game_message arrives,
+        //    instead of polling for minutes on charging=false + phase=landing left_s=0.0.
+        struct FizzleMock {
+            inner: gmind_client::MockClient,
+            fizzle: &'static str,
+        }
+        impl GhostClient for FizzleMock {
+            type Beside = gmind_client::MockClient;
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                self.inner.call(command, arguments).await
+            }
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool { true }
+            async fn try_claim(&mut self, id: &str, ttl: u32) -> Result<Value> {
+                self.inner.try_claim(id, ttl).await
+            }
+            async fn release(&mut self) -> Result<()> { self.inner.release().await }
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                self.inner.wait_event(names, timeout).await
+            }
+            fn recent_events(&self, name: &str, _within: Duration) -> Option<Vec<Value>> {
+                if name == "game_message" {
+                    Some(vec![json!({"payload": {"kind": "notify", "text": self.fizzle}})])
+                } else {
+                    Some(Vec::new())
+                }
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> { None }
+            fn since_landing(&self) -> Option<Duration> { None }
+            fn set_harmless(&self, _: std::collections::HashSet<String>) {}
+            fn is_in_front(&self) -> Option<bool> { None }
+        }
+
+        let mut inner = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut inner);
+        inner.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": BEYOND,
+                "ball_id": "ship-202",
+                "position": [1.0e12, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        inner.set_default(
+            "get_cast_status",
+            json!({
+                "plotted": false,
+                "charging": false,
+                "phase": {"name": "landing", "left_s": 0.0, "within_system": false},
+                "arrival": {"outcome": "arrived", "solar_system_id": SYS_A}
+            }),
+        );
+        let mut fm = FizzleMock {
+            inner,
+            fizzle: "The Cast Torch formation fizzled: This ship is still landing from its last cast",
+        };
+        let from = crate::safety::read_safety_snapshot(&mut fm, &opts.limits).await.unwrap();
+        let goal = Goal { label: "SYS-B".into(), to: Place::System { id: SYS_B, size_m: Some(9.6e12) } };
+        let mut ctx_f = ExecContext::new(0.0, &opts);
+        let err = comes_down(&mut fm, &goal, &from, &Value::Null, 200, &[], false, Some(Instant::now()), &mut ctx_f)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fizzled") && err.contains("still landing"), "{err}");
+        let status_calls = fm
+            .inner
+            .history()
+            .iter()
+            .filter(|c| c.command == "get_cast_status")
+            .count();
+        assert_eq!(status_calls, 0, "fizzle must abort before entering get_cast_status wait loop");
     }
 }
