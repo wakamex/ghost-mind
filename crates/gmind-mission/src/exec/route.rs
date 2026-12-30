@@ -7,7 +7,7 @@ use crate::exec::ExecContext;
 use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    DetourQuery, DetourReply, ObstacleBall, Surroundings, WaypointDetourHook, fly_point,
+    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ObstacleBall, Surroundings, WaypointDetourHook, fly_point,
     order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
@@ -26,6 +26,8 @@ use tokio::time::Instant;
 const ROUTE_TRIES: usize = 3;
 /// Maximum in-flight replans triggered by drifting obstacles before giving up.
 const MAX_OBSTACLE_REPLANS: usize = 3;
+/// How often to plan the corners of a way that also leads over open space, where the ship plans again after each Leap.
+const CORNER_PLANS: usize = 8;
 /// Include floating obstacle balls within this surface distance of the ship at query time.
 const NEAR_SHIP_BALL_M: f64 = 1_000.0;
 /// Include floating obstacle balls within this surface distance of the planned segment.
@@ -161,7 +163,7 @@ pub(crate) async fn fly_near(
 ) -> Result<()> {
     if let Some(place) = place_of(client, ball_id).await?
         && let Flight::NoWay(why) =
-            fly_planned_excluding(client, place, gap_m, Some(ball_id), ctx).await?
+            fly_planned_excluding(client, place, gap_m, Some(ball_id), false, ctx).await?
         && why.contains("missed the way")
         && let Ok(way) = client.call("get_direction", json!({"ball_id": ball_id})).await
         && way["distance"].as_f64().is_some_and(|d| d > gap_m.max(500.0))
@@ -170,6 +172,31 @@ pub(crate) async fn fly_near(
     }
     steer_to_object(client, ball_id, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
     Ok(())
+}
+
+/// Flies round the walls between the ship and an object: by the corners of the hook's plan, with a Leap to one that is
+/// far off, up to the last. From there the way to the object is clear, and left to a flight that can Leap and that
+/// follows an object under way. Without a wall in between, the ship stays where it is.
+pub(crate) async fn fly_round_walls(
+    client: &mut impl GhostClient,
+    ball_id: &str,
+    distance_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Flight> {
+    if ctx.options.detour_hook.is_none() || !walls_within(client, distance_m).await {
+        return Ok(Flight::Unplanned);
+    }
+    match place_of(client, ball_id).await? {
+        Some(place) => fly_planned_excluding(client, place, END_M, Some(ball_id), true, ctx).await,
+        None => Ok(Flight::Unplanned),
+    }
+}
+
+/// Whether a structure with walls to fly round, as a Creche or a shipyard, stands within `reach_m` of the ship.
+async fn walls_within(client: &mut impl GhostClient, reach_m: f64) -> bool {
+    let listed = client.call("list_collision_objects", json!({})).await.unwrap_or_default();
+    let mut objects = listed["objects"].as_array().into_iter().flatten();
+    objects.any(|object| has_inside(object) && object["gap"].as_f64().is_none_or(|gap_m| gap_m < reach_m))
 }
 
 /// The centre of an object that does not move.
@@ -226,7 +253,7 @@ pub(crate) async fn fly_planned(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Flight> {
-    fly_planned_excluding(client, point, gap_m, None, ctx).await
+    fly_planned_excluding(client, point, gap_m, None, false, ctx).await
 }
 
 async fn fly_planned_excluding(
@@ -234,6 +261,7 @@ async fn fly_planned_excluding(
     point: Vec3,
     gap_m: f64,
     exclude_ball_id: Option<&str>,
+    corners_only: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Flight> {
     wait_for_flight_unsuppressed(client, ctx.options).await;
@@ -252,7 +280,7 @@ async fn fly_planned_excluding(
         } else {
             None
         };
-        let (waypoints, radii_m, balls, ship_radius_m, own_ball_id, route_enclosing) = match saved {
+        let (mut waypoints, mut radii_m, balls, ship_radius_m, own_ball_id, route_enclosing) = match saved {
             Some(SavedPlan {
                 reply: DetourReply::RockPath { waypoints, turn_radii_m },
                 balls,
@@ -343,6 +371,27 @@ async fn fly_planned_excluding(
                 }
             },
         };
+        let mut leads_on = false;
+        if corners_only {
+            let here = ctx.read(client).await?.position.context("ship position unavailable")?;
+            let starts = std::iter::once(&here).chain(&waypoints);
+            let far = starts.zip(&waypoints).position(|(a, b)| norm(sub(*b, *a)) >= MULTIHOP_LEAP_MIN_M);
+            let last = waypoints.len() - 1;
+            let near = far.unwrap_or(last).min(last);
+            leads_on = near < last;
+            if leads_on && plans >= CORNER_PLANS {
+                return Ok(Flight::NoWay(format!("no way round the walls to {point:?} after {plans} plans")));
+            }
+            if near == 0 {
+                if !leads_on {
+                    return Ok(Flight::Unplanned);
+                }
+                Box::pin(fly_point(client, waypoints[0], TURN_M, ctx)).await?;
+                continue;
+            }
+            waypoints.truncate(near);
+            radii_m = radii_m.map(|radii| radii.into_iter().take(near).collect());
+        }
         // Pre-departure heat check over the full planned polyline when already in sunlight (or
         // outside an enclosing structure where the route is known sunlit) so infeasible routes
         // fail immediately instead of flying several minutes before SunEdgeGuard turns them back.
@@ -449,6 +498,7 @@ async fn fly_planned_excluding(
             last_checked_at: Some(Instant::now()),
         };
         match fly_way(client, &waypoints, radii_m.as_deref(), gap_m, Some(&mut watch), ctx).await? {
+            WayOutcome::Arrived if leads_on => {}
             WayOutcome::Arrived => {
                 let flown = json!({"point": point, "plans": plans, "waypoints": waypoints.len()});
                 return Ok(Flight::Flown(flown));
@@ -2424,7 +2474,9 @@ pub(crate) async fn plan_escape_waypoints(
 mod tests {
     use super::*;
     use crate::exec::creche_game::CrecheGame;
+    use crate::exec::flight::fly_object_guarded;
     use crate::exec::leap_game::LeapGame;
+    use crate::resolve::object_ball_id;
     use crate::runner::RunOptions;
 
     const START: Vec3 = [500_000.0, 0.0, 0.0];
@@ -2636,6 +2688,50 @@ mod tests {
         let mut game = ship_in_the_hull();
         fly_by(&mut game, END, 50.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
         assert!(norm(sub(game.ship.position, END)) <= 60.0);
+    }
+
+    /// Flies to a ship at `target` by these answers of the hook, and returns the game, the time taken and the error.
+    async fn fly_to_partner(target: Vec3, answers: Vec<DetourReply>) -> (CrecheGame, f64, Option<String>) {
+        let (opts, _queries) = hook_that_says(answers);
+        let mut game = ship_in_the_hull();
+        game.ship.players = vec![("Partner", target, [0.0; 3])];
+        let id = object_ball_id(&game.call("list_ships", json!({})).await.unwrap()["ships"][0]).unwrap();
+        let begun_s = game.ship.time_s;
+        let flown = fly_object_guarded(&mut game, &id, 150.0, 0.0, &opts).await;
+        let took_s = game.ship.time_s - begun_s;
+        (game, took_s, flown.err().map(|err| format!("{err:#}")))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_to_a_ship_goes_round_the_walls_and_leaps_over_open_space() {
+        let behind = add(DOOR, [0.0, 30_000.0, 0.0]);
+        let ahead = add(START, [0.0, 30_000.0, 0.0]);
+        let far_door = add(START, [30_000.0, 0.0, 0.0]);
+        let inside = add(far_door, [0.0, 0.0, 900.0]);
+        let cases = [
+            ("in the next hall", END, vec![way(&[HALL, DOOR, END])], 2, false),
+            ("far off, behind walls", behind, vec![way(&[HALL, DOOR, behind])], 2, true),
+            ("far off, no wall between", ahead, vec![way(&[ahead])], 0, true),
+            ("inside, from far off", inside, vec![way(&[far_door, inside]), way(&[inside]), way(&[inside])], 2, true),
+        ];
+        // Inside, from far off: one order to aim the Leap, and one from where it ends short of the door.
+        for (case, target, answers, legs, leaps) in cases {
+            let (game, took_s, err) = fly_to_partner(target, answers).await;
+            assert_eq!(err, None, "{case}");
+            let left_m = norm(sub(game.ship.position, target));
+            assert!(left_m <= 190.0, "{case}: {left_m}");
+            assert!(took_s < 120.0, "{case}: {took_s} s");
+            assert_eq!(!game.ship.engaged.is_empty(), leaps, "{case}");
+            assert_eq!(game.ship.flown_from.len(), legs, "{case}: {:?}", game.ship.flown_from);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_to_a_ship_behind_walls_with_no_way_round_does_not_start() {
+        let shut = DetourReply::Shut { reason: None };
+        let (game, _, err) = fly_to_partner(END, vec![shut.clone(), shut]).await;
+        assert!(err.unwrap().contains("no way through"));
+        assert!(norm(sub(game.ship.position, START)) <= 1.0, "{:?}", game.ship.position);
     }
 
     #[tokio::test(start_paused = true)]

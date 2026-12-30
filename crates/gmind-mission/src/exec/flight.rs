@@ -7,6 +7,7 @@ use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near, travel_near_for_drill};
 use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
+use crate::exec::route::{Flight, fly_round_walls};
 use crate::exec::shell::look_after;
 use crate::resolve::{add, norm, object_ball_id, parse_vec3, resolve_ability, scale, sub};
 use crate::runner::RunOptions;
@@ -897,7 +898,8 @@ async fn wait_for_collision(client: &mut impl GhostClient, wait: Duration) -> Re
 
 /// Flies to `gap_m` from an object, most of a long way by Leap, and returns once the ship is there.
 /// When the target is a ship in `list_ships`, closes with the real-time closed-loop rendezvous
-/// controller so stationary and moving ships are intercepted without stale-position overshoot.
+/// controller so stationary and moving ships are intercepted without stale-position overshoot. Where walls of a
+/// structure stand in between, it flies round them first.
 pub(crate) async fn fly_object_guarded(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -928,7 +930,14 @@ async fn fly_object_guarded_inner(
     options: &RunOptions,
     check_arrived: bool,
 ) -> Result<SafetySnapshot> {
-    if listed_distance_m(client, ball_id).await.is_some() {
+    if let Some(distance_m) = listed_distance_m(client, ball_id).await {
+        // The rendezvous steers straight at the ship.
+        if distance_m > gap_m {
+            let mut ctx = ExecContext::new(baseline_hull_damage, options);
+            if let Flight::NoWay(why) = Box::pin(fly_round_walls(client, ball_id, distance_m, &mut ctx)).await? {
+                return Err(NoWay(why).into());
+            }
+        }
         let ready_m = (gap_m + 15.0).max(gap_m * 1.15);
         return match rendezvous_with_ship_inner(
             client,
