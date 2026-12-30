@@ -1615,10 +1615,11 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
             target_batches,
             completed_batches,
             batch_started,
+            in_flight,
             rest,
             ..
         } => {
-            if !*batch_started && *completed_batches < *target_batches {
+            if !*batch_started && !*in_flight && *completed_batches < *target_batches {
                 let total_runs = if *rest > 0 {
                     u64::from(*rest)
                 } else {
@@ -1646,10 +1647,11 @@ pub(crate) fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckE
                         target_batches,
                         completed_batches,
                         batch_started,
+                        in_flight,
                         rest,
                         ..
                     } => {
-                        if *batch_started {
+                        if *batch_started || *in_flight {
                             break;
                         }
                         if *completed_batches < *target_batches {
@@ -1720,14 +1722,16 @@ pub(crate) fn goal_cursor_is_unstarted_craft(goal: &GoalKind) -> bool {
     match goal {
         GoalKind::CraftOrder {
             batch_started,
+            in_flight,
             completed_batches,
             target_batches,
             ..
-        } => !*batch_started && *completed_batches < *target_batches,
+        } => !*batch_started && !*in_flight && *completed_batches < *target_batches,
         GoalKind::Sequence { steps, cursor } => matches!(
             steps.get(*cursor),
             Some(GoalKind::CraftOrder {
                 batch_started: false,
+                in_flight: false,
                 completed_batches,
                 target_batches,
                 ..
@@ -3633,5 +3637,38 @@ pub(crate) mod tests {
         );
         let call = unknown_dens.history().iter().rfind(|c| c.command == "start_job").unwrap();
         assert_eq!(call.arguments["item_ids"], json!([5001, 5002]));
+    }
+
+    #[test]
+    fn in_flight_craft_order_is_not_rechecked_as_unstarted() {
+        let make = |in_flight: bool, batch_started: bool| GoalKind::Sequence {
+            steps: vec![GoalKind::CraftOrder {
+                machine_key: "type:nursery".into(),
+                recipe_id: 280,
+                runs: 1,
+                requested_runs: 1,
+                runs_made: 0,
+                clipped_to_stock: false,
+                keep: Vec::new(),
+                target_batches: 1,
+                completed_batches: 0,
+                batch_started,
+                fit: false,
+                in_flight,
+                recovered_in_flight: false,
+                rest: 0,
+            }],
+            cursor: 0,
+        };
+
+        let unstarted = make(false, false);
+        assert!(goal_cursor_is_unstarted_craft(&unstarted));
+        assert_eq!(collect_craft_checks_from_goal(&unstarted).len(), 1);
+
+        // Once StartCraft has been dispatched asynchronously (in_flight: true) before book_craft
+        // sets batch_started: true, preflight must not re-run against the already-consumed cargo.
+        let dispatched = make(true, false);
+        assert!(!goal_cursor_is_unstarted_craft(&dispatched));
+        assert!(collect_craft_checks_from_goal(&dispatched).is_empty());
     }
 }

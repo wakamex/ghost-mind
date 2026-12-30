@@ -548,6 +548,168 @@ mod session_loading_tests {
         assert!(!compute_daemon_at_rest(false, 0.0, false, false, true, true));
         assert!(!compute_daemon_at_rest(false, 0.0, false, false, false, false));
     }
+
+    #[tokio::test]
+    async fn own_predecessor_lease_does_not_set_owner_held_and_lease_taken_clears_when_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = gmind_client::MockClient::new();
+        client.set_holds_lease(false);
+        // 1. Predecessor gmind-daemon holding the lease on restart must NOT trigger owner_held.
+        client.push_error(
+            "try_claim",
+            gmind_client::GameError::new(
+                -32001,
+                "control_busy",
+                "writer lease is held by \"gmind-daemon\": A writer already holds control",
+            ),
+        );
+        // 2. External writer holding the lease DOES set owner_held ("lease_taken: ...").
+        client.push_error(
+            "try_claim",
+            gmind_client::GameError::new(
+                -32001,
+                "control_busy",
+                "writer lease is held by \"gmind-cli\": A writer already holds control",
+            ),
+        );
+        // 3. control_status while external writer holds lease -> keeps owner_held.
+        client.push_reply(
+            "control_status",
+            json!({"writer": {"controller_id": "gmind-cli", "seconds_left": 15.0}}),
+        );
+        // 4. control_status after external writer releases -> clears lease_taken automatically.
+        client.push_reply("control_status", json!({"writer": null}));
+
+        let options = RunOptions::default();
+        let mut session = Session::begin(
+            &mut client,
+            None,
+            StackWatch::new(dir.path().join("stack.toml")),
+            &options,
+            0,
+            Arc::new(EventSignals::default()),
+            Arc::new(LeaseHeartbeat::default()),
+        )
+        .await;
+        let steps = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+        let mut goal =
+            crate::arbiter::mission_to_active_goal("script-flight", 2, "sha", &steps).unwrap();
+        goal.script_id = Some("s1".into());
+        goal.order_id = Some("o1".into());
+        session.state.goals.push(goal);
+
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 30000001, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"internal": 150.0, "external": 100.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1000.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let world = ArbiterWorld {
+            tick: 1,
+            now_ms: 0,
+            snap,
+            ws: ghost_world::safety_filter::WorldState::default(),
+            chain_state: ghost_world::safety_filter::ChainState::Open {
+                contact: ghost_world::safety_filter::SafetyContact::Cover,
+                plan: None,
+                reason: "test".into(),
+            },
+            industry: HashMap::new(),
+            fitted_leap_id: None,
+            fitted_weapon_id: None,
+            fitted_weapon_range_m: 0.0,
+            fitted_weapon_aimed: false,
+            has_cast_gear: false,
+            craft_held_reason: None,
+            ship_is_busy: false,
+            active_duel_assessment: None,
+            active_feral_fight: None,
+            feral_must_escape: false,
+        };
+
+        // Restart collision with predecessor "gmind-daemon": fails claim, keeps mission, owner_held stays false.
+        assert!(!session.claim_lease(&world).await);
+        assert!(!session.state.owner_held);
+        assert_eq!(session.state.goals.len(), 1);
+
+        // External writer ("gmind-cli") takes lease: sets owner_held with lease_taken reason.
+        assert!(!session.claim_lease(&world).await);
+        assert!(session.state.owner_held);
+        assert!(
+            session
+                .state
+                .owner_held_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("lease_taken"))
+        );
+
+        // While external writer still holds lease, maybe_clear_lease_taken_hold keeps owner_held.
+        session.maybe_clear_lease_taken_hold().await;
+        assert!(session.state.owner_held);
+
+        // Once external writer releases lease, maybe_clear_lease_taken_hold clears owner_held even while idle.
+        session.maybe_clear_lease_taken_hold().await;
+        assert!(!session.state.owner_held);
+
+        // Manual takeover (flown_by_hand) must NOT clear automatically when lease is reclaimed.
+        assert!(session.state.set_owner_held("flown_by_hand"));
+        assert!(session.claim_lease(&world).await);
+        assert!(session.state.owner_held);
+        assert_eq!(session.state.owner_held_reason.as_deref(), Some("flown_by_hand"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_respawn_wait_and_idle_hand_back_release_daemon_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let control_path = dir.path().join("daemon.control.json");
+        let status_path = dir.path().join("daemon.status.json");
+        let mut client = gmind_client::MockClient::new();
+        client.set_holds_lease(true);
+        let options = RunOptions {
+            control_file: Some(control_path.clone()),
+            ..RunOptions::default()
+        };
+        let cfg = DaemonConfig {
+            stack_file: dir.path().join("stack.toml"),
+            control_file: control_path.clone(),
+            status_file: status_path,
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::from_millis(10),
+            max_ticks: 1,
+        };
+        let mut session = Session::begin(
+            &mut client,
+            Some(&cfg),
+            StackWatch::new(cfg.stack_file.clone()),
+            &options,
+            0,
+            Arc::new(EventSignals::default()),
+            Arc::new(LeaseHeartbeat::default()),
+        )
+        .await;
+
+        // 1. enter_auto_respawn_wait releases a held daemon lease immediately.
+        assert!(session.client.holds_lease());
+        session.enter_auto_respawn_wait().await;
+        assert!(!session.client.holds_lease(), "auto_respawn_wait must release the writer lease");
+        assert_eq!(session.status.last_event.as_deref(), Some("auto_respawn_wait"));
+
+        // 2. hand-back releases an idle daemon-held lease when no foreground work exists.
+        session.client.set_holds_lease(true);
+        std::fs::write(&control_path, r#"{"action":"hand_back","reason":"test"}"#).unwrap();
+        // Run just the hand_back block by checking step_once? Use helper logic via observe returning None.
+        let _ = session.step_once().await;
+        assert!(!session.client.holds_lease(), "idle hand-back must release daemon-held lease");
+    }
 }
 
 /// Pure predicate for `DaemonStatus::at_rest`: true only when the ship is safely parked (in shade,
@@ -1826,15 +1988,41 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if was_held {
                 self.save();
             }
+            let lease_kept_reason = if self.escape.active {
+                Some("escape_active")
+            } else if self.ship.leap.is_some() {
+                Some("leap_active")
+            } else if self.is_order_out() {
+                Some("order_in_flight")
+            } else if self.state.has_live_script_claim() {
+                Some("script_claim_active")
+            } else if self.state.goals.iter().any(ActiveGoal::needs_ship) {
+                Some("foreground_mission_active")
+            } else {
+                None
+            };
+            let released_lease = if self.client.holds_lease() && lease_kept_reason.is_none() {
+                let _ = self.client.release().await;
+                self.flown = false;
+                true
+            } else {
+                false
+            };
             self.has_done_as_asked();
             self.options.log_decision(
                 "owner_hand_back",
-                json!({"reason": reason, "was_held": was_held}),
+                json!({
+                    "reason": reason,
+                    "was_held": was_held,
+                    "released_lease": released_lease,
+                    "lease_kept_reason": if self.client.holds_lease() { lease_kept_reason } else { None },
+                }),
             );
             self.status.last_event = Some(format!("hand_back: {reason}"));
         }
         self.ticks += 1;
         self.reload_files();
+        self.maybe_clear_lease_taken_hold().await;
         let Some(mut tick) = self.observe().await? else {
             if let Some(ipc) = self.script_ipc.clone() {
                 crate::machines::service_beside_script_ipc(
@@ -3485,9 +3673,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 )
                 .await
         {
-            self.status.last_event = Some("auto_respawn_wait".into());
-            self.write_status();
-            self.signals.wait_or_timeout(self.tick_interval).await;
+            self.enter_auto_respawn_wait().await;
             return Ok(None);
         }
 
@@ -3567,9 +3753,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         )
                         .await
                 {
-                    self.status.last_event = Some("auto_respawn_wait".into());
-                    self.write_status();
-                    self.signals.wait_or_timeout(self.tick_interval).await;
+                    self.enter_auto_respawn_wait().await;
                     return Ok(None);
                 }
                 return Err(err);
@@ -3604,9 +3788,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     false
                 };
                 if handled_respawn {
-                    self.status.last_event = Some("auto_respawn_wait".into());
-                    self.write_status();
-                    self.signals.wait_or_timeout(self.tick_interval).await;
+                    self.enter_auto_respawn_wait().await;
                     return Ok(None);
                 }
                 if !suspicious_dead {
@@ -6408,6 +6590,64 @@ impl<'a, G: GhostClient> Session<'a, G> {
         )
     }
 
+    /// Releases any daemon-held writer lease before sleeping in `auto_respawn_wait` so external
+    /// callers or pilots can run `respawn_at` / `enter_game` without hitting `control_busy`.
+    async fn enter_auto_respawn_wait(&mut self) {
+        if self.client.holds_lease() {
+            let _ = self.client.release().await;
+        }
+        self.flown = false;
+        self.status.last_event = Some("auto_respawn_wait".into());
+        self.write_status();
+        self.signals.wait_or_timeout(self.tick_interval).await;
+    }
+
+    /// Clears an `owner_held` lock that came solely from `lease_taken` once the daemon holds the
+    /// lease or `control_status` shows no external writer holds it. Holds set by manual flight
+    /// (`flown_by_hand`) or an owner stack stay active until `gmind daemon hand-back`.
+    fn clear_lease_taken_owner_hold(&mut self, reason: &str) {
+        if self.state.owner_held
+            && self
+                .state
+                .owner_held_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("lease_taken"))
+            && self.state.clear_owner_held()
+        {
+            self.save();
+            self.options.log_decision(
+                "owner_hand_back",
+                json!({"reason": reason, "was_held": true, "automatic": true}),
+            );
+        }
+    }
+
+    async fn maybe_clear_lease_taken_hold(&mut self) {
+        if !self.state.owner_held
+            || !self
+                .state
+                .owner_held_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("lease_taken"))
+        {
+            return;
+        }
+        if self.client.holds_lease() {
+            self.clear_lease_taken_owner_hold("lease_reclaimed");
+            return;
+        }
+        if let Ok(status) = self.client.call("control_status", json!({})).await {
+            let writer = &status["writer"];
+            let free_or_ours = writer.is_null()
+                || writer["controller_id"]
+                    .as_str()
+                    .is_some_and(|id| id == DAEMON_CONTROLLER_ID);
+            if free_or_ours {
+                self.clear_lease_taken_owner_hold("lease_reclaimed");
+            }
+        }
+    }
+
     /// Claims the lease unless it is held. While another program has it, that one acts on the ship, and the next look
     /// decides anew.
     async fn claim_lease(&mut self, world: &ArbiterWorld) -> bool {
@@ -6415,6 +6655,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.lease_draining_since = None;
             self.lease_draining_last_alert = None;
             self.lease_draining_last_probe = None;
+            self.clear_lease_taken_owner_hold("lease_reclaimed");
             return true;
         }
         let refused = self.client.try_claim(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await.err();
@@ -6424,6 +6665,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.lease_draining_since = None;
             self.lease_draining_last_alert = None;
             self.lease_draining_last_probe = None;
+            self.clear_lease_taken_owner_hold("lease_reclaimed");
             return true;
         }
         if why.contains("control_draining") {
@@ -6473,8 +6715,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.lease_draining_since = None;
             self.lease_draining_last_alert = None;
             self.lease_draining_last_probe = None;
+            let own_predecessor = why.contains(&format!("\"{DAEMON_CONTROLLER_ID}\""));
             let low = why.to_ascii_lowercase();
-            if (low.contains("lease") || low.contains("controller") || low.contains("claimed") || low.contains("held"))
+            if !own_predecessor
+                && (low.contains("lease") || low.contains("controller") || low.contains("claimed") || low.contains("held"))
                 && self.state.set_owner_held(&format!("lease_taken: {why}"))
             {
                 self.cancel_removed_under_way();

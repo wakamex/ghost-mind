@@ -567,6 +567,32 @@ impl AutoRespawn {
     }
 
     /// Inspects `get_respawn_state` (and, when `check_char_select` is true and no death/respawn
+    /// Executes a mutating respawn/character-select RPC under a brief writer lease when the client
+    /// does not already hold one, releasing that temporary lease immediately afterwards so the
+    /// daemon never stays parked on a lease during `auto_respawn_wait`.
+    async fn call_mutating(
+        client: &mut impl GhostClient,
+        command: &str,
+        args: Value,
+    ) -> anyhow::Result<Value> {
+        let claimed = if client.holds_lease() {
+            false
+        } else {
+            client
+                .try_claim(
+                    crate::daemon::DAEMON_CONTROLLER_ID,
+                    crate::daemon::DAEMON_LEASE_TTL_S,
+                )
+                .await
+                .is_ok()
+        };
+        let outcome = client.call(command, args).await;
+        if claimed {
+            let _ = client.release().await;
+        }
+        outcome
+    }
+
     /// phase is active, `list_characters`) to recover from death or character selection without
     /// manual intervention. Returns `true` when the client is actively in a death/respawn or
     /// character-select state so the daemon stays connected and waits instead of disconnecting.
@@ -590,7 +616,7 @@ impl AutoRespawn {
                     if self.scope_denied || self.cooling_down("sever_connection") {
                         return true;
                     }
-                    match client.call("sever_connection", json!({})).await {
+                    match Self::call_mutating(client, "sever_connection", json!({})).await {
                         Ok(reply) => {
                             self.last_action = Some(("sever_connection", Instant::now()));
                             self.last_error_key = None;
@@ -625,7 +651,7 @@ impl AutoRespawn {
                             "spawn_index": choice.spawn_index,
                             "method_index": choice.method_index,
                         });
-                        match client.call("respawn_at", args).await {
+                        match Self::call_mutating(client, "respawn_at", args).await {
                             Ok(reply) => {
                                 self.last_action = Some(("respawn_at", Instant::now()));
                                 self.active_phase = false;
@@ -709,9 +735,12 @@ impl AutoRespawn {
             if self.scope_denied || self.cooling_down("enter_game") {
                 return true;
             }
-            match client
-                .call("enter_game", json!({"character_id": choice.character_id}))
-                .await
+            match Self::call_mutating(
+                client,
+                "enter_game",
+                json!({"character_id": choice.character_id}),
+            )
+            .await
             {
                 Ok(reply) => {
                     self.last_action = Some(("enter_game", Instant::now()));

@@ -713,16 +713,52 @@ async fn lookup_control_writer(client: &mut gmind_client::Client) -> Option<Valu
     (!writer.is_null()).then_some(writer)
 }
 
-fn format_control_writer_hint(writer: &Value) -> String {
-    let holder = writer["controller_id"]
-        .as_str()
+fn local_daemon_event_hint(character: Option<&str>) -> Option<String> {
+    let path = crate::cmd::daemon_status_file(None).ok()?;
+    if gmind_mission::daemon_status_lock_held(&path) == Some(false) {
+        return None;
+    }
+    let status = gmind_mission::read_daemon_status(&path).ok()??;
+    if let (Some(want), Some(have)) = (character, status.character_name.as_deref())
+        && !want.eq_ignore_ascii_case(have)
+    {
+        return None;
+    }
+    status
+        .last_event
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn format_control_writer_hint_with_event(writer: &Value, daemon_event: Option<&str>) -> String {
+    let controller = writer["controller_id"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let holder = controller
         .map(|s| format!("\"{s}\""))
         .unwrap_or_else(|| "another writer".to_owned());
-    match writer["seconds_left"].as_f64().filter(|s| s.is_finite() && *s > 0.0) {
-        Some(left) => format!("writer lease is held by {holder} ({left:.0}s left)"),
-        None => format!("writer lease is held by {holder}"),
+    let daemon_note = daemon_event
+        .filter(|_| controller == Some(gmind_mission::DAEMON_CONTROLLER_ID))
+        .map(|e| format!("daemon: {e}"));
+    let left_note = writer["seconds_left"]
+        .as_f64()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|left| format!("{left:.0}s left"));
+    match (left_note, daemon_note) {
+        (Some(left), Some(note)) => format!("writer lease is held by {holder} ({left}; {note})"),
+        (Some(left), None) => format!("writer lease is held by {holder} ({left})"),
+        (None, Some(note)) => format!("writer lease is held by {holder} ({note})"),
+        (None, None) => format!("writer lease is held by {holder}"),
     }
+}
+
+fn format_control_writer_hint(writer: &Value, character: Option<&str>) -> String {
+    let daemon_event = (writer["controller_id"].as_str() == Some(gmind_mission::DAEMON_CONTROLLER_ID))
+        .then(|| local_daemon_event_hint(character))
+        .flatten();
+    format_control_writer_hint_with_event(writer, daemon_event.as_deref())
 }
 
 pub(crate) async fn cmd_call(
@@ -748,8 +784,15 @@ pub(crate) async fn cmd_call(
     let arguments: Value =
         serde_json::from_str(raw).context("parsing command arguments as JSON")?;
     let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
-    if claim {
-        client.claim("gmind-cli", 60).await?;
+    if claim
+        && let Err(err) = client.claim("gmind-cli", 60).await
+    {
+        if is_control_lease_error(&err)
+            && let Some(writer) = lookup_control_writer(&mut client).await
+        {
+            return Err(err.context(format_control_writer_hint(&writer, character)));
+        }
+        return Err(err);
     }
     let outcome = if goes_beside_flight(command) {
         client.call_beside_flight(command, arguments).await
@@ -767,7 +810,7 @@ pub(crate) async fn cmd_call(
         Ok(res) => res,
         Err(err) => {
             if let Some(writer) = writer_hint {
-                return Err(err.context(format_control_writer_hint(&writer)));
+                return Err(err.context(format_control_writer_hint(&writer, character)));
             }
             return Err(err);
         }
@@ -872,7 +915,7 @@ pub(crate) async fn cmd_call_serve(
             };
             let code = err.downcast_ref::<gmind_client::GameError>().map(|e| e.code);
             let msg = match &writer_hint {
-                Some(writer) => format!("{}: {err:#}", format_control_writer_hint(writer)),
+                Some(writer) => format!("{}: {err:#}", format_control_writer_hint(writer, character)),
                 None => format!("{err:#}"),
             };
             let mut reply = json!({"ok": false, "error": msg});
@@ -936,7 +979,7 @@ pub(crate) async fn cmd_call_serve(
             Err(err) => {
                 let code = err.downcast_ref::<gmind_client::GameError>().map(|e| e.code);
                 let msg = match &writer_hint {
-                    Some(writer) => format!("{}: {err:#}", format_control_writer_hint(writer)),
+                    Some(writer) => format!("{}: {err:#}", format_control_writer_hint(writer, character)),
                     None => format!("{err:#}"),
                 };
                 let mut obj = json!({"ok": false, "error": msg});
@@ -1046,7 +1089,8 @@ pub(crate) async fn cmd_detour(
 
 #[cfg(test)]
 mod detour_arg_tests {
-    use super::parse_point_arg;
+    use super::{format_control_writer_hint_with_event, parse_point_arg};
+    use serde_json::json;
 
     #[test]
     fn parse_point_arg_accepts_csv_json_and_whitespace() {
@@ -1054,5 +1098,19 @@ mod detour_arg_tests {
         assert_eq!(parse_point_arg("[-10, 20, -30.5]").unwrap(), [-10.0, 20.0, -30.5]);
         assert_eq!(parse_point_arg("1 2 3").unwrap(), [1.0, 2.0, 3.0]);
         assert!(parse_point_arg("1,2").is_err());
+    }
+
+    #[test]
+    fn control_writer_hint_includes_daemon_last_event_only_for_gmind_daemon() {
+        let daemon_writer = json!({"controller_id": "gmind-daemon", "seconds_left": 29.0});
+        assert_eq!(
+            format_control_writer_hint_with_event(&daemon_writer, Some("auto_respawn_wait")),
+            "writer lease is held by \"gmind-daemon\" (29s left; daemon: auto_respawn_wait)"
+        );
+        let cli_writer = json!({"controller_id": "gmind-cli", "seconds_left": 12.0});
+        assert_eq!(
+            format_control_writer_hint_with_event(&cli_writer, Some("auto_respawn_wait")),
+            "writer lease is held by \"gmind-cli\" (12s left)"
+        );
     }
 }
