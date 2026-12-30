@@ -512,6 +512,8 @@ pub enum ScriptResponse {
         order_id: String,
         step: usize,
         claim_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     Outcome {
         outcome: OrderOutcome,
@@ -652,6 +654,7 @@ impl ScriptIpcPaths {
                 order_id: order_id.to_owned(),
                 step: goal.steps_done(),
                 claim_seq,
+                reason: goal.cancelling.then(|| "cast_goes_on".to_owned()),
             });
         }
         if state.pruned_order_ids.contains(order_id) {
@@ -669,9 +672,9 @@ impl ScriptIpcPaths {
     }
 
     /// Reads and drains pending requests that can be answered immediately while a foreground step
-    /// or safety escape is running (`CancelOrder`, `Heartbeat`, `Poll`, and cached `See("ship")`),
-    /// leaving mutating or live-RPC requests (`Fly`, `Release`, `EvictPrefix`, `See("hold"|...)`)
-    /// for the main arbiter tick.
+    /// or safety escape is running (`CancelOrder`, `Heartbeat`, `Poll`, `Release`, `Fly`,
+    /// `EvictPrefix`, and cached `See("ship")`), leaving only live-RPC `See("hold"|"surroundings"|"machines")`
+    /// requests for the main arbiter tick.
     pub fn drain_beside_requests(&self) -> Vec<IpcEnvelope> {
         let Ok(entries) = std::fs::read_dir(&self.requests) else {
             return Vec::new();
@@ -687,9 +690,11 @@ impl ScriptIpcPaths {
                 && match &env.request {
                     ScriptRequest::CancelOrder { .. }
                     | ScriptRequest::Heartbeat { .. }
-                    | ScriptRequest::Poll { .. } => true,
+                    | ScriptRequest::Poll { .. }
+                    | ScriptRequest::Release { .. }
+                    | ScriptRequest::Fly { .. }
+                    | ScriptRequest::EvictPrefix { .. } => true,
                     ScriptRequest::See { what } => what == "ship",
-                    _ => false,
                 }
             {
                 let _ = std::fs::remove_file(&path);

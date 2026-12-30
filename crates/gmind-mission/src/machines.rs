@@ -82,15 +82,317 @@ pub(crate) struct MachineWork<'a> {
     pub cached_modules: Option<&'a Value>,
 }
 
-/// Answers non-blocking script IPC requests (`CancelOrder`, `Heartbeat`, `Poll`, and cached
-/// `See("ship")`) without waiting for a foreground step or safety escape to finish. Returns true
-/// if `state` changed and was saved.
+/// Validates and enqueues a `ScriptRequest::Fly` order (whose `requires` are already satisfied or
+/// empty) into `state`, returning `(ScriptResponse, state_changed)`. Shared between the main
+/// arbiter tick (`Session::service_script_ipc`) and the beside loop (`service_beside_script_ipc`)
+/// so incoming script orders are answered immediately even while a foreground step or `P1:shield`
+/// runs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accept_script_fly_state(
+    state: &mut ArbiterState,
+    options: &RunOptions,
+    sys_id: u64,
+    current_ms: u64,
+    advisory: Option<String>,
+    script_id: String,
+    claim_seq: Option<u64>,
+    order_id: String,
+    steps: Vec<crate::step::MissionStep>,
+    requires: crate::mission::Requirements,
+    when_attacked: Option<crate::duel::WhenAttacked>,
+    max_death_chance: Option<f64>,
+    avoid_zones: Vec<crate::overlay::AvoidZone>,
+    allow_rights: Vec<crate::step::Right>,
+    mode: crate::script_ipc::ClaimMode,
+) -> (crate::script_ipc::ScriptResponse, bool) {
+    use crate::script_ipc::{
+        CLAIM_LAPSE_MS, ClaimMode, OrderOutcome, ScriptClaim, ScriptResponse,
+        record_outcome_tracked, remember_evicted,
+    };
+    use crate::step::Step;
+    use ghost_world::shapes::Vec3;
+
+    if let Some(outcome) = state.order_outcomes.get(&order_id).cloned() {
+        let seq = state
+            .script_claim
+            .as_ref()
+            .filter(|c| c.script_id == script_id)
+            .map(|c| c.claim_seq)
+            .or(claim_seq);
+        return (ScriptResponse::Outcome { outcome, claim_seq: seq }, false);
+    }
+    if state.pruned_order_ids.contains(&order_id) {
+        let seq = state
+            .script_claim
+            .as_ref()
+            .filter(|c| c.script_id == script_id)
+            .map(|c| c.claim_seq)
+            .or(claim_seq);
+        let outcome = OrderOutcome::refused(
+            &order_id,
+            "order_pruned",
+            "order was previously recorded and its outcome was pruned past retention cap",
+            -1,
+        );
+        return (ScriptResponse::Outcome { outcome, claim_seq: seq }, false);
+    }
+    if state
+        .goals
+        .iter()
+        .any(|g| g.order_id.as_deref() == Some(order_id.as_str()))
+    {
+        let seq = state
+            .script_claim
+            .as_ref()
+            .filter(|c| c.script_id == script_id)
+            .map(|c| c.claim_seq)
+            .or(claim_seq);
+        return (
+            ScriptResponse::Accepted {
+                order_id,
+                claim_seq: seq,
+                advisory: None,
+            },
+            false,
+        );
+    }
+    if state.evicted_scripts.contains(&script_id) {
+        return (
+            ScriptResponse::Evicted {
+                reason: "script claim was evicted".to_owned(),
+            },
+            false,
+        );
+    }
+
+    let lint = crate::lint::lint_steps(steps.clone(), crate::lint::LintOptions::default());
+    if let Err(err) = lint.refuse_errors() {
+        let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+    }
+    let mut needed_rights = crate::step::Right::needed_by(&steps);
+    let widens_fight = when_attacked.is_some_and(|w| w != crate::duel::WhenAttacked::Leave)
+        || max_death_chance.is_some_and(|v| v > crate::group_fire::MAX_DEATH_CHANCE);
+    if widens_fight && !needed_rights.contains(&crate::step::Right::AttackPlayer) {
+        needed_rights.push(crate::step::Right::AttackPlayer);
+    }
+    if needed_rights.contains(&crate::step::Right::AttackPlayer)
+        && !allow_rights.contains(&crate::step::Right::AttackPlayer)
+    {
+        let outcome = OrderOutcome::refused(
+            &order_id,
+            "missing_right",
+            "attacking a player requires --allow attack-player (or an owner grant)",
+            0,
+        );
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+    }
+    for (idx, ms) in steps.iter().enumerate() {
+        let points: Vec<Vec3> = match &ms.step {
+            Step::Travel { point: Some(p), .. }
+            | Step::Route { point: Some(p), .. }
+            | Step::Cast { point: Some(p), .. } => vec![*p],
+            Step::WreckRound { lookouts: Some(l), .. } => l.iter().map(|lo| lo.point).collect(),
+            _ => Vec::new(),
+        };
+        for pt in points {
+            if let Err(err) = options.check_destination(sys_id, pt) {
+                let outcome = OrderOutcome::refused(
+                    &order_id,
+                    "avoid_zone",
+                    format!("{err:#}"),
+                    idx as i64,
+                );
+                record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+                return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+            }
+        }
+    }
+
+    let is_repeating_wreck_round = steps.len() == 1
+        && matches!(steps[0].step, Step::WreckRound { repeat: Some(true), .. });
+    let background = steps.iter().all(|ms| ms.step.is_background())
+        && when_attacked.is_none()
+        && max_death_chance.is_none();
+
+    let mut granted_seq = claim_seq;
+    if !background && state.owner_held {
+        let why = state
+            .owner_held_reason
+            .as_deref()
+            .unwrap_or("owner holds the ship");
+        let outcome = OrderOutcome::refused(
+            &order_id,
+            "owner_stopped",
+            format!(
+                "owner holds the ship ({why}); owner must run `gmind daemon hand-back` to return control"
+            ),
+            -1,
+        );
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq: None }, true);
+    }
+    if !background && !is_repeating_wreck_round {
+        let existing_holder: Option<(String, bool)> = state
+            .script_claim
+            .as_ref()
+            .filter(|c| !c.is_lapsed(current_ms, CLAIM_LAPSE_MS))
+            .map(|c| (c.script_id.clone(), true))
+            .or_else(|| {
+                state
+                    .goals
+                    .iter()
+                    .find(|g| {
+                        !g.background
+                            && g.script_id.as_deref() != Some(script_id.as_str())
+                            && g.rests_until(Some(sys_id)).is_none()
+                    })
+                    .map(|g| (g.id.clone(), false))
+            });
+
+        if let Some((holder, is_script)) = existing_holder {
+            if is_script && holder == script_id {
+                if let Some(claim) = &mut state.script_claim {
+                    claim.last_seen_ms = current_ms;
+                    claim.has_active_order = true;
+                    granted_seq = Some(claim.claim_seq);
+                }
+            } else {
+                match mode {
+                    ClaimMode::Normal => {
+                        let outcome = OrderOutcome::refused(
+                            &order_id,
+                            "ship_claimed",
+                            format!("another script or flight ({holder}) holds the ship"),
+                            -1,
+                        );
+                        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+                        return (ScriptResponse::Outcome { outcome, claim_seq: None }, true);
+                    }
+                    ClaimMode::Next => {
+                        return (ScriptResponse::Queued { holder }, false);
+                    }
+                    ClaimMode::Replace => {
+                        if is_script {
+                            state.evict_script_claim(
+                                "claim_lost",
+                                "replaced by another script (--replace)",
+                            );
+                        } else {
+                            state.goals.retain(|g| g.background || g.id != holder);
+                            state.claim_epoch = state.claim_epoch.saturating_add(1);
+                        }
+                        let seq = state.claim_epoch.max(1);
+                        state.claim_epoch = seq;
+                        state.script_claim = Some(ScriptClaim {
+                            script_id: script_id.clone(),
+                            claim_seq: seq,
+                            last_seen_ms: current_ms,
+                            has_active_order: true,
+                        });
+                        granted_seq = Some(seq);
+                    }
+                }
+            }
+        } else {
+            if let Some(prev_seq) = claim_seq
+                && prev_seq != state.claim_epoch
+            {
+                remember_evicted(&mut state.evicted_scripts, script_id);
+                return (
+                    ScriptResponse::Evicted {
+                        reason: "another holder flew the ship while claim was lapsed".to_owned(),
+                    },
+                    true,
+                );
+            }
+            if let Some(lapsed) = state.script_claim.take()
+                && lapsed.script_id != script_id
+            {
+                remember_evicted(&mut state.evicted_scripts, lapsed.script_id);
+            }
+            let seq = if claim_seq == Some(state.claim_epoch) && state.claim_epoch > 0 {
+                state.claim_epoch
+            } else {
+                state.claim_epoch = state.claim_epoch.saturating_add(1);
+                state.claim_epoch
+            };
+            state.script_claim = Some(ScriptClaim {
+                script_id: script_id.clone(),
+                claim_seq: seq,
+                last_seen_ms: current_ms,
+                has_active_order: true,
+            });
+            granted_seq = Some(seq);
+        }
+    }
+
+    let sha = format!("order-{order_id}");
+    let priority = if is_repeating_wreck_round { 5 } else { 2 };
+    let Some(mut goal) = crate::arbiter::mission_to_active_goal(&order_id, priority, &sha, &steps)
+    else {
+        let outcome = OrderOutcome::refused(&order_id, "invalid_step", "empty step list", 0);
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq: granted_seq }, true);
+    };
+    if let Some(why) =
+        crate::session::goal_missing_go_home_destination(&goal.goal, &options.overlay.fuel)
+    {
+        let outcome = OrderOutcome::refused(&order_id, "missing_requirement", why, 0);
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        if !background {
+            state.refresh_script_claim_after_order(&script_id);
+        }
+        return (ScriptResponse::Outcome { outcome, claim_seq: granted_seq }, true);
+    }
+    goal.order_id = Some(order_id.clone());
+    goal.script_id = (!is_repeating_wreck_round).then(|| script_id.clone());
+    goal.background = background;
+    goal.requires = requires;
+    goal.when_attacked = when_attacked;
+    goal.max_death_chance = max_death_chance;
+    goal.avoid_zones = avoid_zones;
+    if options.log.is_some() {
+        goal.execution_id = Some(crate::telemetry::unique_id());
+    }
+    state.goals.push(goal);
+    state.goals.sort_by_key(|g| g.priority);
+
+    if is_repeating_wreck_round {
+        let outcome = OrderOutcome::done(
+            &order_id,
+            advisory
+                .as_deref()
+                .unwrap_or("repeating wreck_round queued on stack"),
+            0,
+            None,
+        );
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq: None }, true);
+    }
+
+    (
+        ScriptResponse::Accepted {
+            order_id,
+            claim_seq: granted_seq,
+            advisory,
+        },
+        true,
+    )
+}
+
+/// Answers non-blocking script IPC requests (`CancelOrder`, `Heartbeat`, `Poll`, `Release`, `Fly`
+/// with empty `requires`, and cached `See("ship")`) without waiting for a foreground step or
+/// safety escape to finish. Returns true if `state` changed and was saved.
 pub(crate) fn service_beside_script_ipc(
     ipc: &crate::script_ipc::ScriptIpcPaths,
     state: &mut ArbiterState,
     failures: &mut HashMap<String, GoalFailure>,
     see_ship: Option<&Value>,
     under_way: Option<&mut Option<UnderWay>>,
+    options: Option<&RunOptions>,
 ) -> bool {
     use crate::script_ipc::{OrderOutcome, ScriptRequest, ScriptResponse};
     let envelopes = ipc.drain_beside_requests();
@@ -98,6 +400,11 @@ pub(crate) fn service_beside_script_ipc(
         return false;
     }
     let current_ms = now_ms();
+    let default_opts = RunOptions::default();
+    let eff_opts = options.unwrap_or(&default_opts);
+    let sys_id = see_ship
+        .and_then(|v| v["solar_system_id"].as_u64())
+        .unwrap_or(0);
     let mut dirty = false;
     let mut under_way = under_way;
     for env in envelopes {
@@ -125,6 +432,48 @@ pub(crate) fn service_beside_script_ipc(
                     ScriptResponse::HeartbeatOk { claim_seq: None }
                 }
             }
+            ScriptRequest::Release { script_id, claim_seq } => {
+                if let Some(claim) = &state.script_claim
+                    && claim.script_id == script_id
+                    && claim_seq.is_none_or(|seq| seq == claim.claim_seq)
+                {
+                    state.script_claim = None;
+                    dirty = true;
+                }
+                ScriptResponse::Released
+            }
+            ScriptRequest::Fly {
+                script_id,
+                claim_seq,
+                order_id,
+                steps,
+                requires,
+                when_attacked,
+                max_death_chance,
+                avoid_zones,
+                allow_rights,
+                mode,
+            } => {
+                let (resp, changed) = accept_script_fly_state(
+                    state,
+                    eff_opts,
+                    sys_id,
+                    current_ms,
+                    None,
+                    script_id,
+                    claim_seq,
+                    order_id,
+                    steps,
+                    requires,
+                    when_attacked,
+                    max_death_chance,
+                    avoid_zones,
+                    allow_rights,
+                    mode,
+                );
+                dirty |= changed;
+                resp
+            }
             ScriptRequest::Poll { script_id, claim_seq, order_id } => {
                 if let Some(claim) = state.script_claim.as_mut()
                     && claim.script_id == script_id
@@ -149,6 +498,7 @@ pub(crate) fn service_beside_script_ipc(
                         order_id,
                         step: goal.steps_done(),
                         claim_seq: seq,
+                        reason: goal.cancelling.then(|| "cast_goes_on".to_owned()),
                     }
                 } else if state.pruned_order_ids.contains(&order_id) {
                     ScriptResponse::Outcome {
@@ -177,32 +527,110 @@ pub(crate) fn service_beside_script_ipc(
                 }
             }
             ScriptRequest::CancelOrder { script_id, claim_seq, order_id } => {
-                let (cancel_outcome, _was_fg, changed) =
-                    state.cancel_script_order(&script_id, &order_id);
-                if changed {
-                    dirty = true;
-                    failures.retain(|id, _| state.goals.iter().any(|g| g.id == *id));
-                    if let Some(uw) = under_way.as_mut()
-                        && uw.as_ref().is_some_and(|u| {
-                            u.order.options.is_script_order
-                                && !state.goals.iter().any(|g| g.id == u.order.win.goal_id)
-                        })
-                    {
-                        **uw = None;
-                    }
-                }
+                let cast_live = state
+                    .goals
+                    .iter()
+                    .find(|g| {
+                        g.order_id.as_deref() == Some(order_id.as_str())
+                            && g.script_id.as_deref() == Some(script_id.as_str())
+                            && !g.background
+                    })
+                    .is_some_and(|g| state.own_cast_active || g.current_step_may_cast());
                 let seq = state
                     .script_claim
                     .as_ref()
                     .filter(|c| c.script_id == script_id)
                     .map(|c| c.claim_seq)
                     .or(claim_seq);
-                ScriptResponse::Outcome {
-                    outcome: cancel_outcome,
-                    claim_seq: seq,
+                if cast_live
+                    && let Some((step, _)) =
+                        state.mark_script_order_cancelling(&script_id, &order_id)
+                {
+                    dirty = true;
+                    state.own_cast_active = true;
+                    if let Some(uw) = under_way.as_mut()
+                        && uw.as_ref().is_some_and(|u| u.order.win.goal_id == order_id)
+                    {
+                        **uw = None;
+                    }
+                    ScriptResponse::Pending {
+                        order_id,
+                        step,
+                        claim_seq: seq,
+                        reason: Some("cast_goes_on".to_owned()),
+                    }
+                } else {
+                    let (cancel_outcome, _was_fg, changed) =
+                        state.cancel_script_order(&script_id, &order_id);
+                    if changed {
+                        dirty = true;
+                        failures.retain(|id, _| state.goals.iter().any(|g| g.id == *id));
+                        if let Some(uw) = under_way.as_mut()
+                            && uw.as_ref().is_some_and(|u| {
+                                u.order.options.is_script_order
+                                    && !state.goals.iter().any(|g| g.id == u.order.win.goal_id)
+                            })
+                        {
+                            **uw = None;
+                        }
+                    }
+                    ScriptResponse::Outcome {
+                        outcome: cancel_outcome,
+                        claim_seq: seq,
+                    }
                 }
             }
-            _ => continue,
+            ScriptRequest::EvictPrefix { prefix, reason, text } => {
+                if state
+                    .script_claim
+                    .as_ref()
+                    .is_some_and(|c| c.script_id.starts_with(&prefix))
+                {
+                    let _ = state.evict_script_claim(&reason, &text);
+                    dirty = true;
+                }
+                let mut evicted_goals = Vec::new();
+                state.goals.retain(|g| {
+                    let matches = g
+                        .script_id
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with(&prefix))
+                        || g.order_id
+                            .as_deref()
+                            .is_some_and(|o| o.starts_with(&prefix));
+                    if matches {
+                        evicted_goals.push(g.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for g in evicted_goals {
+                    dirty = true;
+                    if !g.background {
+                        state.own_cast_active = true;
+                    }
+                    if let Some(sid) = g.script_id.clone() {
+                        crate::script_ipc::remember_evicted(&mut state.evicted_scripts, sid);
+                    }
+                    if let Some(oid) = g.order_id.as_deref() {
+                        crate::script_ipc::record_outcome_tracked(
+                            &mut state.order_outcomes,
+                            &mut state.pruned_order_ids,
+                            OrderOutcome::refused(oid, &reason, text.clone(), g.steps_done() as i64),
+                        );
+                    }
+                }
+                if let Some(uw) = under_way.as_mut()
+                    && uw.as_ref().is_some_and(|u| {
+                        u.order.options.is_script_order
+                            && !state.goals.iter().any(|g| g.id == u.order.win.goal_id)
+                    })
+                {
+                    **uw = None;
+                }
+                ScriptResponse::Released
+            }
         };
         let _ = ipc.write_response(&env.req_id, &resp);
     }
@@ -519,6 +947,7 @@ impl MachineWork<'_> {
                             failures,
                             see_ship.as_ref(),
                             Some(&mut under_way),
+                            Some(options),
                         );
                     }
                     operations.sync(&mut state.goals, options.log.as_ref(), false);
@@ -556,7 +985,9 @@ impl MachineWork<'_> {
                     if let Some(outcome) = &mut outcome {
                         outcome.reloads.extend(changes);
                     }
-                    if flying_is_script && !state.goals.iter().any(|g| g.id == flying) {
+                    if flying_is_script
+                        && !state.goals.iter().any(|g| g.id == flying && !g.cancelling)
+                    {
                         // Evicted by owner stack takeover or cancelled by CancelOrder; cancel promptly.
                         if under_way.as_ref().is_some_and(|u| u.order.win.goal_id == flying) {
                             under_way = None;

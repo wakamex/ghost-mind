@@ -414,6 +414,10 @@ fn park_control_client_exit_window_and_daemon_health_behave_as_specified() {
         external_k: Some(2.7),
         character_name: None,
         at_rest: false,
+        safe_to_restart: None,
+        auto_update_state: None,
+        auto_update_wait_reason: None,
+        auto_update_checked_ms: None,
     };
     write_daemon_status(&status_file, &fresh);
     assert!(check_daemon_health(&status_file, Some(&log_file), 20).healthy);

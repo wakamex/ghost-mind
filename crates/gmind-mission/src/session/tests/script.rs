@@ -1663,16 +1663,18 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
     use crate::machines::service_beside_script_ipc;
     use crate::script_ipc::{ScriptClaim, ScriptIpcPaths, ScriptRequest, ScriptResponse};
 
-    // 1. service_beside_script_ipc answers See("ship"), Heartbeat, and Poll while a step or
-    //    escape is active without touching non-beside requests like Fly.
+    // 1. service_beside_script_ipc answers See("ship"), Heartbeat, Poll, Release, CancelOrder,
+    //    and Fly while a step or escape is active, leaving live-RPC requests like See("hold") for
+    //    the main arbiter tick.
     let dir = std::env::temp_dir().join(format!("gmind-beside-ipc-{}", now_ms()));
     let ipc = ScriptIpcPaths::from_daemon_dir(&dir);
     ipc.ensure_dirs().unwrap();
     let mut state = ArbiterState {
+        claim_epoch: 4,
         script_claim: Some(ScriptClaim {
             script_id: "s-live".into(),
             claim_seq: 4,
-            last_seen_ms: 1,
+            last_seen_ms: now_ms(),
             has_active_order: false,
         }),
         ..Default::default()
@@ -1694,6 +1696,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
         std::fs::write(ipc.request_path(id), serde_json::to_vec(&env).unwrap()).unwrap();
     };
     write_req("r-see", ScriptRequest::See { what: "ship".into() });
+    write_req("r-see-hold", ScriptRequest::See { what: "hold".into() });
     write_req("r-hb", ScriptRequest::Heartbeat { script_id: "s-live".into(), claim_seq: Some(4), sleep: None });
     write_req(
         "r-fly",
@@ -1701,7 +1704,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
             script_id: "s-live".into(),
             claim_seq: Some(4),
             order_id: "ord-1".into(),
-            steps: vec![],
+            steps: crate::step::parse_mission_str(r#"[{"do": "look"}]"#).unwrap(),
             requires: crate::mission::Requirements::default(),
             when_attacked: None,
             max_death_chance: None,
@@ -1711,7 +1714,14 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
         },
     );
 
-    service_beside_script_ipc(&ipc, &mut state, &mut failures, Some(&ship_snap), None);
+    service_beside_script_ipc(
+        &ipc,
+        &mut state,
+        &mut failures,
+        Some(&ship_snap),
+        None,
+        Some(&RunOptions::default()),
+    );
 
     let see_resp: ScriptResponse =
         serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-see")).unwrap()).unwrap();
@@ -1725,7 +1735,20 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
     let hb_resp: ScriptResponse =
         serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-hb")).unwrap()).unwrap();
     assert!(matches!(hb_resp, ScriptResponse::HeartbeatOk { claim_seq: Some(4) }));
-    assert!(ipc.request_path("r-fly").exists(), "Fly must stay queued for main arbiter tick");
+    let fly_resp: ScriptResponse =
+        serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-fly")).unwrap()).unwrap();
+    assert!(
+        matches!(fly_resp, ScriptResponse::Accepted { ref order_id, .. } if order_id == "ord-1"),
+        "Fly must be accepted immediately during beside servicing to avoid 15 s IPC timeouts, got {fly_resp:?}"
+    );
+    assert!(
+        state.goals.iter().any(|g| g.order_id.as_deref() == Some("ord-1")),
+        "accepted Fly must be queued in daemon state"
+    );
+    assert!(
+        ipc.request_path("r-see-hold").exists(),
+        "live-RPC See(hold) must stay queued for main arbiter tick"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // 2. Thermal safety preemptions (reached warning margin) under auto_escape do NOT fail a goal
@@ -2016,6 +2039,375 @@ async fn see_ship_refreshes_leap_speed_immediately_after_install_or_online() {
     assert!(
         after["leap_max_speed_mps"].as_f64().unwrap_or(0.0) > 0.0,
         "expected non-zero leap_max_speed_mps right after set_module_online, got {after}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_transit_lands() {
+    use crate::script_ipc::{OrderState, ScriptRequest, ScriptResponse};
+
+    // Case A: plotted (abortable) cast -> CancelOrder calls cast_abort and answers Outcome cancelled immediately.
+    let (dir, config) = in_folder("cancel_order_plotted_cast");
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game.fit_cast_gear();
+    let far = [200_000_000.0, 0.0, 0.0];
+    game.call(
+        "cast_plot",
+        json!({"target_id": 0, "x": far[0], "y": far[1], "z": far[2], "distance": 200_000_000.0}),
+    )
+    .await
+    .unwrap();
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    let tick = session.observe().await.unwrap().expect("tick");
+    let steps = crate::step::parse_mission_str(
+        r#"[{"do": "cast", "point": [200000000.0, 0.0, 0.0]}]"#,
+    )
+    .unwrap();
+    let (fly_resp, _) = session
+        .handle_script_request(
+            ScriptRequest::Fly {
+                script_id: "coord-1".into(),
+                claim_seq: None,
+                order_id: "ord-plotted".into(),
+                steps: steps.clone(),
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                allow_rights: vec![],
+                mode: crate::script_ipc::ClaimMode::Normal,
+            },
+            &tick.world,
+        )
+        .await;
+    assert!(matches!(fly_resp, ScriptResponse::Accepted { .. }), "{fly_resp:?}");
+    session.state.own_cast_active = true;
+
+    let (cancel_resp, _) = session
+        .handle_script_request(
+            ScriptRequest::CancelOrder {
+                script_id: "coord-1".into(),
+                claim_seq: Some(1),
+                order_id: "ord-plotted".into(),
+            },
+            &tick.world,
+        )
+        .await;
+    match cancel_resp {
+        ScriptResponse::Outcome { outcome, .. } => {
+            assert_eq!(outcome.state, OrderState::Refused);
+            assert_eq!(outcome.reason, "cancelled");
+        }
+        other => panic!("abortable plotted cast should cancel immediately, got {other:?}"),
+    }
+    assert!(!session.state.own_cast_active);
+    assert!(session.client.aborts >= 1, "expected cast_abort on plotted cast");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Case B: committed in-transit cast (cast_abort refused) -> CancelOrder answers Pending
+    // with reason == "cast_goes_on", Poll keeps reporting Pending cast_goes_on while cast flies,
+    // and clear_orphan_cast completes the order as Outcome cancelled once the ship lands.
+    let (dir2, config2) = in_folder("cancel_order_transit_cast");
+    let mut transit = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    transit.fit_cast_gear();
+    transit
+        .call(
+            "cast_plot",
+            json!({"target_id": 0, "x": far[0], "y": far[1], "z": far[2], "distance": 200_000_000.0}),
+        )
+        .await
+        .unwrap();
+    transit.pass(4.0).await;
+    let committed = transit.call("cast_commit", json!({})).await.unwrap();
+    let charge_s = committed["charge_s"].as_f64().unwrap_or(8.0);
+    transit.pass(charge_s + 0.5).await;
+
+    let mut session2 = begin(&mut transit, &config2, &overlay).await;
+    let tick2 = session2.observe().await.unwrap().expect("tick2");
+    let (fly2, _) = session2
+        .handle_script_request(
+            ScriptRequest::Fly {
+                script_id: "coord-2".into(),
+                claim_seq: None,
+                order_id: "ord-transit".into(),
+                steps,
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                allow_rights: vec![],
+                mode: crate::script_ipc::ClaimMode::Normal,
+            },
+            &tick2.world,
+        )
+        .await;
+    assert!(matches!(fly2, ScriptResponse::Accepted { .. }), "{fly2:?}");
+    session2.state.own_cast_active = true;
+
+    let (cancel2, _) = session2
+        .handle_script_request(
+            ScriptRequest::CancelOrder {
+                script_id: "coord-2".into(),
+                claim_seq: Some(1),
+                order_id: "ord-transit".into(),
+            },
+            &tick2.world,
+        )
+        .await;
+    match cancel2 {
+        ScriptResponse::Pending { order_id, reason, .. } => {
+            assert_eq!(order_id, "ord-transit");
+            assert_eq!(reason.as_deref(), Some("cast_goes_on"));
+        }
+        other => panic!("committed cast must stay Pending cast_goes_on, got {other:?}"),
+    }
+    let (poll_mid, _) = session2
+        .handle_script_request(
+            ScriptRequest::Poll {
+                script_id: "coord-2".into(),
+                claim_seq: Some(1),
+                order_id: "ord-transit".into(),
+            },
+            &tick2.world,
+        )
+        .await;
+    match poll_mid {
+        ScriptResponse::Pending { order_id, reason, .. } => {
+            assert_eq!(order_id, "ord-transit");
+            assert_eq!(reason.as_deref(), Some("cast_goes_on"));
+        }
+        other => panic!("Poll during in-transit cast must report Pending cast_goes_on, got {other:?}"),
+    }
+    // While cast is still in transit, clear_orphan_cast holds steps and keeps the order pending.
+    let mut tick_hold = session2.observe().await.unwrap().expect("tick_hold");
+    assert!(session2.clear_orphan_cast(&mut tick_hold).await);
+    assert!(session2.state.goals.iter().any(|g| g.id == "ord-transit" && g.cancelling));
+
+    // Advance past cast landing -> clear_orphan_cast clears own_cast_active and finishes the order as cancelled.
+    session2.client.pass(30.0).await;
+    let mut tick_landed = session2.observe().await.unwrap().expect("tick_landed");
+    assert!(!session2.clear_orphan_cast(&mut tick_landed).await);
+    assert!(!session2.state.own_cast_active);
+    let (poll_done, _) = session2
+        .handle_script_request(
+            ScriptRequest::Poll {
+                script_id: "coord-2".into(),
+                claim_seq: Some(1),
+                order_id: "ord-transit".into(),
+            },
+            &tick_landed.world,
+        )
+        .await;
+    match poll_done {
+        ScriptResponse::Outcome { outcome, .. } => {
+            assert_eq!(outcome.state, OrderState::Refused);
+            assert_eq!(outcome.reason, "cancelled");
+        }
+        other => panic!("Poll after landing must return Cancelled Outcome, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test]
+async fn auto_update_and_swap_run_during_auto_respawn_wait_and_report_status_fields() {
+    use crate::daemon::{
+        AutoUpdateConfig, AutoUpdateFetcher, DaemonStatus, SWAP_RELAUNCH_EXIT_CODE,
+        StagedAutoUpdate, save_auto_update, write_swap_request_full,
+    };
+
+    let (dir, mut config) = in_folder("auto_update_during_respawn_wait");
+    config.tick_interval = Duration::from_millis(50);
+    save_auto_update(
+        &config.status_file,
+        &AutoUpdateConfig {
+            enabled: true,
+            no_relaunch: true,
+            interval_s: 30,
+            ..AutoUpdateConfig::default()
+        },
+    )
+    .unwrap();
+    let stage_dir = dir.join("stage_edge");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let staged_exe = stage_dir.join("gmind_staged");
+    std::fs::write(&staged_exe, b"fake-binary").unwrap();
+    let stage_dir_bg = stage_dir.clone();
+    let staged_exe_bg = staged_exe.clone();
+    config.auto_update_fetcher = Some(AutoUpdateFetcher::new(move |_| {
+        Ok(Some(StagedAutoUpdate {
+            id: "deadbeef".into(),
+            version: "edge-deadbeef".into(),
+            staged_exe: staged_exe_bg.clone(),
+            cleanup_dir: stage_dir_bg.clone(),
+        }))
+    }));
+
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game.mock.set_default(
+        "get_respawn_state",
+        json!({
+            "phase": "choosing_location",
+            "locations": [{
+                "title": "Test Creche",
+                "method": "new_hull",
+                "solar_system_id": 42001,
+                "solar_system_name": "TestSys",
+                "spawn_index": 0,
+                "method_index": 0,
+                "available": true,
+            }]
+        }),
+    );
+
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    // Clear exe_path so watch_auto_update stages the binary and records a wait reason without
+    // spawning a real OS swap helper process during this unit test.
+    session.status.exe_path = None;
+
+    // Tick 1 launches the off-thread update check while in auto_respawn_wait.
+    assert!(session.step_once().await.unwrap().is_none());
+    // Wait briefly for the blocking stub fetcher to finish, then run Tick 2 to collect it.
+    for _ in 0..20 {
+        if session.auto_update.staged.is_some() {
+            break;
+        }
+        #[allow(clippy::disallowed_methods)]
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(session.step_once().await.unwrap().is_none());
+    }
+    assert!(
+        session.auto_update.staged.is_some(),
+        "auto_update must check and stage updates while waiting on the respawn screen"
+    );
+
+    let status_raw = std::fs::read_to_string(&config.status_file).unwrap();
+    let st: DaemonStatus = serde_json::from_str(&status_raw).unwrap();
+    assert!(st.ticks >= 1, "daemon.status.json must advance ticks during auto_respawn_wait");
+    assert!(st.updated_ms > 0, "daemon.status.json must refresh updated_ms");
+    assert_eq!(st.safe_to_restart, Some(true), "respawn screen wait must report safe_to_restart=true");
+    assert!(
+        matches!(st.auto_update_state.as_deref(), Some("staged" | "waiting")),
+        "expected staged/waiting auto_update_state, got {:?}",
+        st.auto_update_state
+    );
+    assert!(
+        st.auto_update_checked_ms.is_some(),
+        "expected auto_update_checked_ms after completed check"
+    );
+    assert!(
+        session
+            .client
+            .mock
+            .history()
+            .iter()
+            .all(|c| c.command != "respawn_at"),
+        "auto-update on respawn screen must never pick a respawn location"
+    );
+
+    // Writing a safe-only no-relaunch swap request (as ghub or gmind update does) must be
+    // honored immediately during auto_respawn_wait.
+    write_swap_request_full(
+        &config.control_file,
+        "ghub backup auto-update",
+        true,
+        true,
+    )
+    .unwrap();
+    let report = session
+        .step_once()
+        .await
+        .unwrap()
+        .expect("swap request must be honored during auto_respawn_wait");
+    assert_eq!(report.exit_code, Some(SWAP_RELAUNCH_EXIT_CODE));
+    assert!(
+        report.stop_reason.as_deref().is_some_and(|r| r.contains("ghub backup auto-update")),
+        "{:?}",
+        report.stop_reason
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
+    use crate::script_ipc::{ClaimMode, ScriptIpcPaths, ScriptRequest, ScriptResponse};
+
+    // Replays the 15 s script IPC timeout during a slow post-failure P1:shield raise (~19 s):
+    // while carry_out runs a non-goal step (!is_of_goal) for 20 s, an incoming Fly request on
+    // disk must be accepted within ~1-2 s instead of waiting for carry_out to finish and timing out.
+    let (dir, config) = in_folder("fly_during_slow_non_goal_step");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    ipc.ensure_dirs().unwrap();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    // Raising a Displacement Shield takes ~18-20 s inside carry_out (exact P1:shield window).
+    game.shield = Some(crate::exec::leap_game::Shield::down());
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    let mut tick = session.observe().await.unwrap().expect("tick");
+    let shield_order = Order::new(
+        CommandProposal {
+            priority: 1,
+            goal_id: "P1:shield".into(),
+            resource: ResourceSlot::ShipSystem,
+            command: ShipCommand::ExecuteStep {
+                step: Box::new(Step::Shield { up: true, beside_parked: None }),
+                known_wrecks: Vec::new(),
+                drill_reach_m: None,
+                drill_standoff_m: None,
+                has_following_drill: false,
+                next_drill_pilot: None,
+            },
+            reason: "raise shield after failure".into(),
+        },
+        RunOptions {
+            active_goal_id: None,
+            ..session.options.clone()
+        },
+        None,
+    );
+
+    let ipc_client = ipc.clone();
+    let steps = crate::step::parse_mission_str(r#"[{"do": "look"}]"#).unwrap();
+    let (carry_res, fly_res) = tokio::join!(
+        session.carry_out(&shield_order, &mut tick),
+        async move {
+            #[allow(clippy::disallowed_methods)]
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            ipc_client
+                .round_trip(
+                    "req-fly-during-shield",
+                    ScriptRequest::Fly {
+                        script_id: "coord-ipc".into(),
+                        claim_seq: None,
+                        order_id: "ord-during-shield".into(),
+                        steps,
+                        requires: Default::default(),
+                        when_attacked: None,
+                        max_death_chance: None,
+                        avoid_zones: vec![],
+                        allow_rights: vec![],
+                        mode: ClaimMode::Normal,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await
+        }
+    );
+    carry_res.expect("P1:shield raise should succeed");
+    let resp = fly_res.expect("Fly must be answered before 15 s timeout while P1:shield waits");
+    assert!(
+        matches!(resp, ScriptResponse::Accepted { ref order_id, .. } if order_id == "ord-during-shield"),
+        "expected Accepted during P1:shield raise, got {resp:?}"
+    );
+    assert!(
+        session
+            .state
+            .goals
+            .iter()
+            .any(|g| g.order_id.as_deref() == Some("ord-during-shield")),
+        "accepted order must be queued in daemon state"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

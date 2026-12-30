@@ -1596,6 +1596,7 @@ struct AutoUpdateWatch {
     last_cfg_poll: Option<Instant>,
     cfg: Option<AutoUpdateConfig>,
     last_check: Option<Instant>,
+    last_check_ms: Option<u64>,
     in_flight: Option<tokio::task::JoinHandle<Result<Option<StagedAutoUpdate>>>>,
     staged: Option<StagedAutoUpdate>,
     last_wait_reason: Option<String>,
@@ -1818,7 +1819,7 @@ fn upcoming_can_put_fuel_kg(goal: &GoalKind) -> f64 {
 
 /// Returns an error string when any remaining step in `goal` is `Step::GoHome` with no
 /// destination in either the step itself or `fuel` overlay.
-fn goal_missing_go_home_destination(
+pub(crate) fn goal_missing_go_home_destination(
     goal: &GoalKind,
     fuel: &crate::fuel::FuelPolicy,
 ) -> Option<&'static str> {
@@ -1988,6 +1989,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Until it starts again, a picture that somebody turns on is theirs.
         let has_stopped_drawing = options.instance_id.is_some() && state.stopped_drawing == options.instance_id;
         let character_name = options.character_name.clone();
+        let orphan_from_persisted_cast = state.own_cast_active;
         let mut session = Self {
             operations: Operations::default(),
             client,
@@ -2060,8 +2062,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             flown: false,
             escape: EscapeMode::default(),
             cast_plotted: false,
-            check_orphan_cast: daemon.is_some(),
-            orphan_cast_from_cancel: false,
+            check_orphan_cast: daemon.is_some() || orphan_from_persisted_cast,
+            orphan_cast_from_cancel: orphan_from_persisted_cast,
             orphan_cast_wait_since: None,
             escape_occluder: None,
             recent_escape_occluders: Vec::new(),
@@ -2226,8 +2228,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         &mut self.failures,
                         self.last_see_ship.as_ref(),
                         None,
+                        Some(&self.options),
                     );
                 }
+            }
+            if self.status.last_event.as_deref() == Some("auto_respawn_wait") {
+                if let Some(report) = self.hand_over_if_asked(None).await {
+                    return Ok(Some(report));
+                }
+                self.watch_auto_update(None).await;
+                self.status.ticks = self.ticks;
+                self.status.updated_ms = now_ms();
+                self.status.safe_to_restart = Some(!self.is_order_out() && !self.auto_update_swapping_now());
+                self.sync_auto_update_status();
+                self.write_status();
             }
             return Ok(None);
         };
@@ -2236,7 +2250,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.shield(&mut tick).await;
         self.watch_dodge(&mut tick);
         self.free_ship_for_escape(&tick).await;
-        if let Some(report) = self.hand_over_if_asked(&tick).await {
+        if let Some(report) = self.hand_over_if_asked(Some(&tick)).await {
             return Ok(Some(report));
         }
         let is_parking = Box::pin(self.park(&mut tick)).await;
@@ -2273,7 +2287,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.log_mode(&tick.world);
         self.watch_loss_forecast(&tick);
         self.update_at_rest(&tick);
-        self.watch_auto_update(&tick).await;
+        self.watch_auto_update(Some(&tick)).await;
+        self.sync_auto_update_status();
+        self.status.safe_to_restart = Some(
+            self.auto_swap_busy_reason(&tick).is_none()
+                && !tick.world.ws.cast_plotted
+                && !self.cast_plotted
+                && !self.auto_update_swapping_now(),
+        );
         let (speed_mps, stood_raiders, docked) =
             (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
         self.act(tick).await?;
@@ -2324,8 +2345,36 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
-    /// Updates `self.status.at_rest` for `daemon.status.json` so external supervisors know when
-    /// the ship is safely parked (in shade, docked, or behind a raised Displacement Shield) vs flying.
+    fn auto_update_swapping_now(&self) -> bool {
+        self.auto_update
+            .swap_spawned_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
+    }
+
+    fn sync_auto_update_status(&mut self) {
+        let state = if self.auto_update_swapping_now() {
+            "swapping"
+        } else if self.auto_update.in_flight.is_some() {
+            "checking"
+        } else if self.auto_update.staged.is_some() && self.auto_update.last_wait_reason.is_some() {
+            "waiting"
+        } else if self.auto_update.staged.is_some() {
+            "staged"
+        } else {
+            "idle"
+        };
+        self.status.auto_update_state = Some(state.to_owned());
+        self.status.auto_update_wait_reason = if state == "waiting" {
+            self.auto_update.last_wait_reason.clone()
+        } else {
+            None
+        };
+        self.status.auto_update_checked_ms = self.auto_update.last_check_ms;
+    }
+
+    /// Updates `self.status.at_rest` and `safe_to_restart` for `daemon.status.json` so external
+    /// supervisors know when the ship is safely parked (in shade, docked, or behind a raised
+    /// Displacement Shield) vs flying.
     fn update_at_rest(&mut self, tick: &Tick) {
         let snap = &tick.world.snap;
         let ws = &tick.world.ws;
@@ -2341,6 +2390,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             !snap.aggressors.is_empty() || ws.threats.targeting_me || ws.threats.attacking_me,
             has_flight_order || self.ship.leap.is_some() || self.is_order_out(),
             ws.docked || shielded || snap.is_shaded(self.options.limits.sunlit_k),
+        );
+        self.status.safe_to_restart = Some(
+            self.auto_swap_busy_reason(tick).is_none()
+                && !ws.cast_plotted
+                && !self.cast_plotted
+                && !self.auto_update_swapping_now(),
         );
     }
 
@@ -2741,29 +2796,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 (ScriptResponse::Released, changed)
             }
             ScriptRequest::CancelOrder { script_id, claim_seq, order_id } => {
-                let was_in_flight = self
-                    .under_way
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|u| u.order.win.goal_id == order_id);
-                let (outcome, was_fg, changed) =
-                    self.state.cancel_script_order(&script_id, &order_id);
-                if changed {
-                    self.failures
-                        .retain(|id, _| self.state.goals.iter().any(|g| g.id == *id));
-                    self.cancel_removed_under_way();
-                    if was_fg {
-                        self.check_orphan_cast = true;
-                        self.orphan_cast_from_cancel = true;
-                    }
-                    if was_fg && (was_in_flight || !self.state.goals.iter().any(|g| !g.background)) {
-                        self.stop_own_flight().await;
-                    }
-                    self.options.log_decision(
-                        "script_order_cancelled",
-                        json!({"script_id": script_id, "order_id": order_id}),
-                    );
-                }
+                let target_fg = self
+                    .state
+                    .goals
+                    .iter()
+                    .find(|g| {
+                        g.order_id.as_deref() == Some(order_id.as_str())
+                            && g.script_id.as_deref() == Some(script_id.as_str())
+                            && !g.background
+                    })
+                    .cloned();
                 let seq = self
                     .state
                     .script_claim
@@ -2771,6 +2813,106 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     .filter(|c| c.script_id == script_id)
                     .map(|c| c.claim_seq)
                     .or(claim_seq);
+                if let Some(goal) = target_fg {
+                    let was_in_flight = self
+                        .under_way
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|u| u.order.win.goal_id == order_id);
+                    if was_in_flight {
+                        let _ = self.under_way.borrow_mut().take();
+                    }
+                    let (plotted0, under_way0) = crate::safety::cast_activity(self.client).await;
+                    let cast_relevant = self.state.own_cast_active
+                        || goal.cancelling
+                        || goal.current_step_may_cast()
+                        || plotted0
+                        || under_way0;
+                    if cast_relevant
+                        && !self.manual_owner_hold()
+                        && (plotted0 || under_way0)
+                        && self.claim_lease(world).await
+                    {
+                        let aborted = self.client.call("cast_abort", json!({})).await;
+                        self.options.log_decision(
+                            "orphan_cast_aborted",
+                            json!({
+                                "plotted": plotted0,
+                                "under_way": under_way0,
+                                "ok": aborted.is_ok(),
+                                "error": aborted.err().map(|e| format!("{e:#}")),
+                                "source": "cancel_order",
+                                "order_id": order_id,
+                            }),
+                        );
+                    }
+                    if was_in_flight
+                        || !self
+                            .state
+                            .goals
+                            .iter()
+                            .any(|g| !g.background && g.id != goal.id)
+                    {
+                        self.stop_own_flight().await;
+                    }
+                    let (plotted, under_way) = crate::safety::cast_activity(self.client).await;
+                    if (plotted || under_way) && !self.manual_owner_hold() {
+                        let (step, _) = self
+                            .state
+                            .mark_script_order_cancelling(&script_id, &order_id)
+                            .unwrap_or((goal.steps_done(), false));
+                        self.state.own_cast_active = true;
+                        self.check_orphan_cast = true;
+                        self.orphan_cast_from_cancel = true;
+                        self.cast_plotted = true;
+                        self.options.log_decision(
+                            "script_order_cancelling_cast",
+                            json!({
+                                "script_id": script_id,
+                                "order_id": order_id,
+                                "plotted": plotted,
+                                "under_way": under_way,
+                            }),
+                        );
+                        return (
+                            ScriptResponse::Pending {
+                                order_id,
+                                step,
+                                claim_seq: seq,
+                                reason: Some("cast_goes_on".to_owned()),
+                            },
+                            true,
+                        );
+                    }
+                    let (outcome, _was_fg, changed) =
+                        self.state.cancel_script_order(&script_id, &order_id);
+                    if changed {
+                        self.failures
+                            .retain(|id, _| self.state.goals.iter().any(|g| g.id == *id));
+                        self.cancel_removed_under_way();
+                        self.state.own_cast_active = false;
+                        self.check_orphan_cast = false;
+                        self.orphan_cast_from_cancel = false;
+                        self.orphan_cast_wait_since = None;
+                        self.cast_plotted = false;
+                        self.options.log_decision(
+                            "script_order_cancelled",
+                            json!({"script_id": script_id, "order_id": order_id}),
+                        );
+                    }
+                    return (ScriptResponse::Outcome { outcome, claim_seq: seq }, changed);
+                }
+                let (outcome, _was_fg, changed) =
+                    self.state.cancel_script_order(&script_id, &order_id);
+                if changed {
+                    self.failures
+                        .retain(|id, _| self.state.goals.iter().any(|g| g.id == *id));
+                    self.cancel_removed_under_way();
+                    self.options.log_decision(
+                        "script_order_cancelled",
+                        json!({"script_id": script_id, "order_id": order_id}),
+                    );
+                }
                 (ScriptResponse::Outcome { outcome, claim_seq: seq }, changed)
             }
             ScriptRequest::Poll { script_id, claim_seq, order_id } => {
@@ -2791,6 +2933,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     .find(|g| g.order_id.as_deref() == Some(order_id.as_str()))
                 {
                     let step = goal.steps_done();
+                    let reason = goal.cancelling.then(|| "cast_goes_on".to_owned());
                     let mut changed = false;
                     let mut seq = claim_seq;
                     if let Some(claim) = &mut self.state.script_claim
@@ -2800,7 +2943,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         seq = Some(claim.claim_seq);
                         changed = true;
                     }
-                    return (ScriptResponse::Pending { order_id, step, claim_seq: seq }, changed);
+                    return (
+                        ScriptResponse::Pending { order_id, step, claim_seq: seq, reason },
+                        changed,
+                    );
                 }
                 if self.state.pruned_order_ids.contains(&order_id) {
                     return (
@@ -3471,28 +3617,34 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Ends the session for a swap of the binary, which Windows only lets go of when the process ends. It waits until
     /// the ship is safe and no order is out that must not go out twice (and for `safe_only` auto-update swaps, until
-    /// the ship is at a full safe rest moment with no cast plotted).
-    async fn hand_over_if_asked(&mut self, tick: &Tick) -> Option<DaemonReport> {
+    /// the ship is at a full safe rest moment with no cast plotted, or the pilot is on the respawn screen with no live
+    /// ship and writer lease released).
+    async fn hand_over_if_asked(&mut self, tick: Option<&Tick>) -> Option<DaemonReport> {
         let (reason, safe_only, no_relaunch) = self
             .options
             .control_file
             .as_deref()
             .and_then(swap_request_full)?;
-        if self.escape.active || !tick.world.chain_state.is_closed() || self.is_order_out() {
+        if let Some(tick) = tick {
+            if self.escape.active || !tick.world.chain_state.is_closed() || self.is_order_out() {
+                self.status.last_event = Some("swap_waiting_for_safe_boundary".into());
+                return None;
+            }
+            if safe_only {
+                if let Some(busy) = self.auto_swap_busy_reason(tick) {
+                    self.status.last_event = Some(format!("auto_swap_waiting: {busy}"));
+                    return None;
+                }
+                if crate::safety::is_cast_plotted(self.client).await {
+                    self.status.last_event = Some("auto_swap_waiting: cast plotted".into());
+                    return None;
+                }
+            }
+            self.stop_own_flight().await;
+        } else if self.is_order_out() {
             self.status.last_event = Some("swap_waiting_for_safe_boundary".into());
             return None;
         }
-        if safe_only {
-            if let Some(busy) = self.auto_swap_busy_reason(tick) {
-                self.status.last_event = Some(format!("auto_swap_waiting: {busy}"));
-                return None;
-            }
-            if crate::safety::is_cast_plotted(self.client).await {
-                self.status.last_event = Some("auto_swap_waiting: cast plotted".into());
-                return None;
-            }
-        }
-        self.stop_own_flight().await;
         self.has_done_as_asked();
         self.save_atlas();
         let event = format!("swap: {reason}");
@@ -3506,8 +3658,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Polls opt-in `auto_update.json` beside `status_file`, checks for newer builds off-thread at
-    /// `interval_s`, and spawns a detached self-swap helper once the ship reaches a safe rest moment.
-    async fn watch_auto_update(&mut self, tick: &Tick) {
+    /// `interval_s`, and spawns a detached self-swap helper once the ship reaches a safe rest moment
+    /// (or while waiting on the respawn screen with no live ship).
+    async fn watch_auto_update(&mut self, tick: Option<&Tick>) {
         let Some(daemon) = self.daemon else { return };
         let Some(fetcher) = daemon.auto_update_fetcher.clone() else { return };
 
@@ -3526,6 +3679,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && let Some(handle) = self.auto_update.in_flight.take()
         {
             self.auto_update.last_check = Some(Instant::now());
+            self.auto_update.last_check_ms = Some(now_ms());
             match handle.await {
                 Ok(Ok(Some(staged))) => {
                     self.auto_update.last_check_error = None;
@@ -3579,11 +3733,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         // Wait while a previously spawned swap helper is still finishing its handoff.
-        if self
-            .auto_update
-            .swap_spawned_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
-        {
+        if self.auto_update_swapping_now() {
             return;
         }
 
@@ -3612,17 +3762,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
 
-        // A verified binary is staged: wait for a verified safe rest moment, then hand off to a
-        // detached swap helper running our current known-good executable.
-        if let Some(busy) = self.auto_swap_busy_reason(tick) {
-            if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
-                self.auto_update.last_wait_reason = Some(busy.clone());
-                self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+        // A verified binary is staged: wait for a verified safe rest moment (or confirmed respawn
+        // wait with no in-flight order), then hand off to a detached swap helper running our
+        // current known-good executable.
+        if let Some(tick) = tick {
+            if let Some(busy) = self.auto_swap_busy_reason(tick) {
+                if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
+                    self.auto_update.last_wait_reason = Some(busy.clone());
+                    self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+                }
+                return;
             }
-            return;
-        }
-        if crate::safety::is_cast_plotted(self.client).await {
-            let busy = "cast plotted".to_owned();
+            if crate::safety::is_cast_plotted(self.client).await {
+                let busy = "cast plotted".to_owned();
+                if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
+                    self.auto_update.last_wait_reason = Some(busy.clone());
+                    self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+                }
+                return;
+            }
+        } else if self.is_order_out() {
+            let busy = "order in flight".to_owned();
             if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
                 self.auto_update.last_wait_reason = Some(busy.clone());
                 self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
@@ -3630,8 +3790,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
 
-        let Some(ref exe_str) = self.status.exe_path else { return };
+        let Some(ref exe_str) = self.status.exe_path else {
+            let busy = "missing executable path".to_owned();
+            if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
+                self.auto_update.last_wait_reason = Some(busy.clone());
+                self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+            }
+            return;
+        };
         if !cfg.no_relaunch && self.status.launch_args.is_empty() {
+            let busy = "missing launch args".to_owned();
+            if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
+                self.auto_update.last_wait_reason = Some(busy.clone());
+                self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+            }
             return;
         }
         let Some(staged) = self.auto_update.staged.take() else { return };
@@ -3666,6 +3838,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             Ok(_) => {
                 self.auto_update.swap_spawned_at = Some(Instant::now());
                 self.auto_update.last_wait_reason = None;
+                self.status.safe_to_restart = Some(false);
+                self.sync_auto_update_status();
+                self.write_status();
                 self.options.log_decision(
                     "auto_update_swapping",
                     json!({
@@ -3693,6 +3868,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.save();
         self.status.state = state.into();
         self.status.at_rest = false;
+        self.status.safe_to_restart = Some(false);
+        self.sync_auto_update_status();
         self.status.updated_ms = now_ms();
         self.write_status();
         DaemonReport {
@@ -3743,26 +3920,54 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// co-pilot/coordinator `script_claim`s still run this check because the daemon itself flies
     /// those orders and scripts can only cast through `Session::execute`.
     async fn clear_orphan_cast(&mut self, tick: &mut Tick) -> bool {
-        if self.manual_owner_hold() {
+        let has_cancelling = self.state.goals.iter().any(|g| g.cancelling);
+        if self.manual_owner_hold() && !has_cancelling {
             self.check_orphan_cast = false;
             self.orphan_cast_from_cancel = false;
             self.orphan_cast_wait_since = None;
             return false;
         }
-        if !self.check_orphan_cast
+        if !(self.state.own_cast_active
+            || has_cancelling
+            || (self.check_orphan_cast
+                && (!self.state.goals.is_empty() || self.orphan_cast_from_cancel)))
             || self.is_order_out()
             || self.escape.active
-            || (self.state.goals.is_empty() && !self.orphan_cast_from_cancel)
         {
             return false;
         }
+        let finish_clear = |session: &mut Self, tick: &mut Tick| {
+            let mut dirty = session.state.own_cast_active;
+            session.state.own_cast_active = false;
+            session.check_orphan_cast = false;
+            session.orphan_cast_from_cancel = false;
+            session.orphan_cast_wait_since = None;
+            session.cast_plotted = false;
+            tick.world.ws.cast_plotted = false;
+            let done = session.state.finish_cancelling_script_orders();
+            if !done.is_empty() {
+                dirty = true;
+                session
+                    .failures
+                    .retain(|id, _| session.state.goals.iter().any(|g| g.id == *id));
+                for (script_id, order_id) in done {
+                    session.options.log_decision(
+                        "script_order_cancelled",
+                        json!({
+                            "script_id": script_id,
+                            "order_id": order_id,
+                            "after_cast": true,
+                        }),
+                    );
+                }
+            }
+            if dirty {
+                session.save();
+            }
+        };
         let (plotted, under_way) = crate::safety::cast_activity(self.client).await;
         if !plotted && !under_way {
-            self.check_orphan_cast = false;
-            self.orphan_cast_from_cancel = false;
-            self.orphan_cast_wait_since = None;
-            self.cast_plotted = false;
-            tick.world.ws.cast_plotted = false;
+            finish_clear(self, tick);
             return false;
         }
         if self.claim_lease(&tick.world).await {
@@ -3779,30 +3984,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let (plotted2, under_way2) = crate::safety::cast_activity(self.client).await;
         if !plotted2 && !under_way2 {
-            self.check_orphan_cast = false;
-            self.orphan_cast_from_cancel = false;
-            self.orphan_cast_wait_since = None;
-            self.cast_plotted = false;
-            tick.world.ws.cast_plotted = false;
+            finish_clear(self, tick);
             return false;
         }
-        if self.daemon.is_none() {
+        if self.daemon.is_none() && !has_cancelling {
             // Standalone one-shot `run_mission` already aborted once; do not loop forever when a
             // synthetic client or failing single step keeps reporting an active cast.
-            self.check_orphan_cast = false;
-            self.orphan_cast_from_cancel = false;
-            self.orphan_cast_wait_since = None;
+            finish_clear(self, tick);
             return false;
         }
         let since = *self.orphan_cast_wait_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= Duration::from_secs(60) {
+        let timeout_s = if has_cancelling { 120 } else { 60 };
+        if since.elapsed() >= Duration::from_secs(timeout_s) {
             self.options.log_decision(
                 "orphan_cast_wait_timeout",
                 json!({"plotted": plotted2, "under_way": under_way2, "waited_s": since.elapsed().as_secs()}),
             );
-            self.check_orphan_cast = false;
-            self.orphan_cast_from_cancel = false;
-            self.orphan_cast_wait_since = None;
+            finish_clear(self, tick);
             return false;
         }
         self.cast_plotted = true;
@@ -4577,6 +4775,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Waits, for a tick at most, until the ship is in the system it has come to. Until then it can do nothing, and a
     /// whole look every moment is more than the game answers.
     async fn wait_for_system(&mut self) {
+        self.status.ticks = self.ticks;
+        self.status.updated_ms = now_ms();
+        self.status.safe_to_restart = Some(false);
+        self.sync_auto_update_status();
         self.status.last_event = Some("system_loading_wait".into());
         self.write_status();
         let tick_ends = Instant::now() + self.tick_interval;
@@ -7585,6 +7787,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let _ = self.client.release().await;
         }
         self.flown = false;
+        self.status.ticks = self.ticks;
+        self.status.updated_ms = now_ms();
+        self.status.safe_to_restart = Some(!self.is_order_out() && !self.auto_update_swapping_now());
+        self.sync_auto_update_status();
         self.status.last_event = Some("auto_respawn_wait".into());
         self.write_status();
         if let Some(log) = &self.options.log {
@@ -7610,6 +7816,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     &mut self.failures,
                     self.last_see_ship.as_ref(),
                     None,
+                    Some(&self.options),
                 );
             }
         }
@@ -8224,33 +8431,61 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             self.polls.forget_hold();
         }
+        let is_cast_cmd = matches!(win.command, ShipCommand::EscapeCast)
+            || matches!(
+                &win.command,
+                ShipCommand::ExecuteStep { step, .. }
+                    if matches!(
+                        step.as_ref(),
+                        Step::Cast { .. }
+                            | Step::GoHome { .. }
+                            | Step::Jump { .. }
+                            | Step::LaidCast { .. }
+                            | Step::DuoCast { .. }
+                            | Step::StaticCast { .. }
+                    )
+            );
+        if is_cast_cmd && !self.state.own_cast_active {
+            self.state.own_cast_active = true;
+            self.save();
+        }
         let is_of_goal = matches!(win.command, ShipCommand::ExecuteStep { .. }) && options.active_goal_id.is_some();
         let see_ship_snap = Some(self.build_script_see_ship(&tick.world));
         // The step has this connection to itself until it ends.
         let other = if is_of_goal { self.client.beside().await.ok() } else { None };
         let step = execute_arbiter_command(self.client, &tick.world, &win.command, tick.base_hull, options);
-        let mut step = Box::pin(Action::scope(action.clone(), step));
+        let step = Box::pin(Action::scope(action.clone(), step));
         if !is_of_goal {
-            let Some(ipc) = self.script_ipc.as_ref() else {
-                return step.await;
-            };
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    res = &mut step => return res,
-                    _ = ticker.tick() => {
-                        crate::machines::service_beside_script_ipc(
-                            ipc,
-                            &mut self.state,
-                            &mut self.failures,
-                            see_ship_snap.as_ref(),
-                            None,
-                        );
+            let res = {
+                let mut step = step;
+                if let Some(ipc) = self.script_ipc.as_ref() {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut step => break res,
+                            _ = ticker.tick() => {
+                                crate::machines::service_beside_script_ipc(
+                                    ipc,
+                                    &mut self.state,
+                                    &mut self.failures,
+                                    see_ship_snap.as_ref(),
+                                    None,
+                                    Some(&self.options),
+                                );
+                            }
+                        }
                     }
+                } else {
+                    step.await
                 }
+            };
+            if is_cast_cmd && res.is_ok() && self.state.own_cast_active {
+                self.state.own_cast_active = false;
+                self.save();
             }
+            return res;
         }
         let work = MachineWork {
             operations: &mut self.operations,
@@ -8285,8 +8520,51 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.tell_hooks("stack_complete", done);
         }
         match flown.step {
-            Some(res) => res,
+            Some(res) => {
+                if is_cast_cmd
+                    && res.is_ok()
+                    && self.state.own_cast_active
+                    && !self.state.goals.iter().any(|g| g.cancelling)
+                {
+                    self.state.own_cast_active = false;
+                    self.save();
+                }
+                res
+            }
             None => {
+                let is_cancelling = self
+                    .state
+                    .goals
+                    .iter()
+                    .any(|g| g.id == win.goal_id && g.cancelling);
+                if is_cancelling {
+                    self.stop_own_flight().await;
+                    let (plotted, under_way) = crate::safety::cast_activity(self.client).await;
+                    if !plotted && !under_way {
+                        self.state.own_cast_active = false;
+                        self.check_orphan_cast = false;
+                        self.orphan_cast_from_cancel = false;
+                        self.orphan_cast_wait_since = None;
+                        self.cast_plotted = false;
+                        let done = self.state.finish_cancelling_script_orders();
+                        self.failures
+                            .retain(|id, _| self.state.goals.iter().any(|g| g.id == *id));
+                        for (script_id, order_id) in done {
+                            self.options.log_decision(
+                                "script_order_cancelled",
+                                json!({"script_id": script_id, "order_id": order_id}),
+                            );
+                        }
+                        self.save();
+                        return Err(anyhow::anyhow!("cancelled: order cancelled by script during step"));
+                    }
+                    self.state.own_cast_active = true;
+                    self.check_orphan_cast = true;
+                    self.orphan_cast_from_cancel = true;
+                    self.cast_plotted = true;
+                    self.save();
+                    return Err(anyhow::anyhow!("cancelled: cast goes on after script cancel"));
+                }
                 let _ = self.client.call("stop", json!({})).await;
                 let was_cancelled = self
                     .state
@@ -8513,6 +8791,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The next look at the stack file takes one off that is no longer in it, or has done so while its order was out.
         let is_removed = error.contains("removed from stack manifest");
         let is_feral_yield = error.contains(crate::exec::wreck::YIELD_FERAL_FIGHT);
+        let is_cancelling = self
+            .state
+            .goals
+            .iter()
+            .any(|goal| goal.id == goal_id && goal.cancelling);
         let is_gone = is_removed || !self.state.goals.iter().any(|goal| goal.id == goal_id);
         let immediate_swap = self
             .options
@@ -8521,6 +8804,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .and_then(swap_request_full)
             .is_some_and(|(_, safe_only, _)| !safe_only);
         if is_gone
+            || is_cancelling
             || is_feral_yield
             || immediate_swap
             || [stop_requested, park_requested]

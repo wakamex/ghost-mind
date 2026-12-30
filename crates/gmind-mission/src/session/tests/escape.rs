@@ -2687,6 +2687,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
+        cancelling: false,
         goal: crate::arbiter::GoalKind::Sequence {
             steps: vec![crate::arbiter::GoalKind::DelegatedStep {
                 step: Box::new(crate::step::Step::GoHome {
@@ -2717,6 +2718,68 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         "owner_held ship must never abort the human pilot's charging cast: {log3:?}"
     );
     assert_eq!(manual.aborts, 0, "must not call cast_abort when owner_held");
+
+    // 4. Persisted own_cast_active == true in daemon_state.json with an EMPTY goal stack:
+    //    reconnect must still abort the daemon's own orphaned cast immediately without waiting
+    //    for any new mission to arrive, and clear own_cast_active once gone.
+    let (mut persisted_own, _) = game_at_rest();
+    persisted_own.fit_cast_gear();
+    let home4 = persisted_own.position;
+    let far4 = add(home4, [200_000_000.0, 0.0, 0.0]);
+    persisted_own
+        .call(
+            "cast_plot",
+            json!({"target_id": 0, "x": far4[0], "y": far4[1], "z": far4[2], "distance": 200_000_000.0}),
+        )
+        .await
+        .unwrap();
+    persisted_own.pass(4.0).await;
+    persisted_own.call("cast_commit", json!({})).await.unwrap();
+    let dir4 = temp_dir("orphan_cast_persisted_own_empty_stack");
+    let own_state = crate::arbiter::ArbiterState {
+        own_cast_active: true,
+        ..Default::default()
+    };
+    std::fs::write(
+        dir4.join("daemon_state.json"),
+        serde_json::to_string(&own_state).unwrap(),
+    )
+    .unwrap();
+    let (_, log4) = Box::pin(watch_session(&mut persisted_own, &dir4, 10, None)).await.unwrap();
+    let saved4 = crate::arbiter::ArbiterState::load(&dir4.join("daemon_state.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir4);
+    assert!(
+        !named(&log4, "orphan_cast_aborted").is_empty(),
+        "persisted own_cast_active with empty stack must abort orphaned cast on reconnect: {log4:?}"
+    );
+    assert!(persisted_own.aborts >= 1, "expected cast_abort on persisted own_cast_active");
+    assert!(
+        !saved4.own_cast_active,
+        "own_cast_active must clear after orphaned cast is aborted"
+    );
+
+    // 5. Control: empty goal stack and own_cast_active == false must NOT abort an un-noted cast.
+    let (mut external_cast, _) = game_at_rest();
+    external_cast.fit_cast_gear();
+    let home5 = external_cast.position;
+    let far5 = add(home5, [200_000_000.0, 0.0, 0.0]);
+    external_cast
+        .call(
+            "cast_plot",
+            json!({"target_id": 0, "x": far5[0], "y": far5[1], "z": far5[2], "distance": 200_000_000.0}),
+        )
+        .await
+        .unwrap();
+    external_cast.pass(4.0).await;
+    external_cast.call("cast_commit", json!({})).await.unwrap();
+    let dir5 = temp_dir("orphan_cast_unnoted_empty_stack");
+    let (_, log5) = Box::pin(watch_session(&mut external_cast, &dir5, 10, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir5);
+    assert!(
+        named(&log5, "orphan_cast_aborted").is_empty(),
+        "empty stack with own_cast_active == false must leave un-noted cast untouched: {log5:?}"
+    );
+    assert_eq!(external_cast.aborts, 0, "must not abort un-noted cast");
 }
 
 #[tokio::test(start_paused = true)]

@@ -621,12 +621,19 @@ pub struct ActiveGoal {
     /// Additional avoid zones carried by this mission (merged with `overlay.toml` while it runs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
+    /// True while a script cancellation is waiting for an already-committed cast of this goal to
+    /// abort or finish landing before recording its terminal `"cancelled"` outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelling: bool,
     pub goal: GoalKind,
 }
 
 impl ActiveGoal {
     /// Non-blocking per-tick evaluation of this goal against live `ArbiterWorld`.
     pub fn tick(&mut self, world: &ArbiterWorld) -> GoalTick {
+        if self.cancelling {
+            return GoalTick::Blocked("cancelling while cast continues".into());
+        }
         if !self.requires.is_empty() {
             return GoalTick::Blocked("what it requires of the ship is not checked yet".into());
         }
@@ -634,9 +641,30 @@ impl ActiveGoal {
         tick_goal_kind(&self.id, arbiter_prio, &mut self.goal, world)
     }
 
+    /// True when this goal's current step can plot or commit a cast.
+    pub(crate) fn current_step_may_cast(&self) -> bool {
+        matches!(
+            current_step(&self.goal),
+            Some(GoalKind::DelegatedStep { step, .. })
+                if matches!(
+                    step.as_ref(),
+                    Step::Cast { .. }
+                        | Step::LaidCast { .. }
+                        | Step::DuoCast { .. }
+                        | Step::Jump { .. }
+                        | Step::GoHome { .. }
+                        | Step::StaticCast { .. }
+                        | Step::Extract { .. }
+                )
+        )
+    }
+
     /// Whether it has more to do than to work the machines, or has to do that where the ship is. Until then no mission
     /// after it may take the ship elsewhere.
     pub(crate) fn needs_ship(&self) -> bool {
+        if self.cancelling {
+            return !self.background;
+        }
         let is_for_machines = |step: &GoalKind| matches!(step, GoalKind::CraftOrder { .. } | GoalKind::FinishOrders { .. });
         let mut left = self.steps().iter().enumerate().skip(self.steps_done());
         !self.background && left.any(|(at, step)| !is_for_machines(step) || self.parked_ok.contains_key(&at))
@@ -2349,6 +2377,11 @@ pub struct ArbiterState {
     /// Human-readable reason for the current `owner_held` state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_held_reason: Option<String>,
+    /// True while a cast started by this daemon is plotted, charging, or in transit; persisted in
+    /// `daemon_state.json` so a reconnect/restart with an empty mission stack still aborts our own
+    /// orphaned cast without touching an un-noted player cast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_cast_active: bool,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2382,6 +2415,7 @@ impl Default for ArbiterState {
             pruned_order_ids: BTreeSet::new(),
             owner_held: false,
             owner_held_reason: None,
+            own_cast_active: false,
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),
@@ -2578,6 +2612,57 @@ impl ArbiterState {
     /// Cancels a single script-owned order (`order_id`) belonging to `script_id` (whether queued,
     /// in-flight foreground, or background) without releasing `script_id`'s claim or touching any
     /// other holder's orders. Returns `(outcome, was_active_foreground, state_changed)`.
+    /// Marks a matching script order as cancelling (waiting for a live cast to abort or land)
+    /// without removing it from `goals`. Returns `Some((steps_done, was_foreground))` when found.
+    pub(crate) fn mark_script_order_cancelling(
+        &mut self,
+        script_id: &str,
+        order_id: &str,
+    ) -> Option<(usize, bool)> {
+        let goal = self.goals.iter_mut().find(|g| {
+            g.order_id.as_deref() == Some(order_id)
+                && g.script_id.as_deref() == Some(script_id)
+        })?;
+        goal.cancelling = true;
+        Some((goal.steps_done(), !goal.background))
+    }
+
+    /// Completes all goals marked `cancelling` once no cast is plotted or under way, recording a
+    /// terminal `"cancelled"` outcome for each and returning `(script_id, order_id)` pairs.
+    pub(crate) fn finish_cancelling_script_orders(&mut self) -> Vec<(String, String)> {
+        use crate::script_ipc::{OrderOutcome, record_outcome_tracked};
+        let mut finished = Vec::new();
+        let mut idx = 0;
+        while idx < self.goals.len() {
+            if self.goals[idx].cancelling {
+                let removed = self.goals.remove(idx);
+                if let Some(order_id) = removed.order_id.clone() {
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "cancelled",
+                        "order cancelled by script",
+                        removed.steps_done() as i64,
+                    );
+                    record_outcome_tracked(
+                        &mut self.order_outcomes,
+                        &mut self.pruned_order_ids,
+                        outcome,
+                    );
+                    let sid = removed.script_id.clone().unwrap_or_default();
+                    if !sid.is_empty() {
+                        self.refresh_script_claim_after_order(&sid);
+                    }
+                    finished.push((sid, order_id));
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        finished
+    }
+
+    /// Cancels one active script order owned by `script_id` and records a terminal `"cancelled"`
+    /// outcome without releasing the script's claim or touching any other holder's orders.
     pub(crate) fn cancel_script_order(
         &mut self,
         script_id: &str,
@@ -2715,6 +2800,7 @@ pub fn mission_to_active_goal(
         when_attacked: None,
         max_death_chance: None,
         avoid_zones: Vec::new(),
+        cancelling: false,
         goal,
     })
 }
@@ -4319,6 +4405,7 @@ pub(crate) mod tests {
             when_attacked: None,
             max_death_chance: None,
             avoid_zones: Vec::new(),
+            cancelling: false,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

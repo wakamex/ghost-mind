@@ -284,6 +284,23 @@ pub struct DaemonStatus {
     /// Displacement Shield with speed < 1 m/s, no escape/cast/lock/aggressor, and no active flight order).
     #[serde(default)]
     pub at_rest: bool,
+    /// Authoritative signal to external supervisors (such as `ghub`) whether restarting/swapping
+    /// `gmind` right now is safe: `Some(true)` only at full auto-update rest with no cast
+    /// plotted/charging, or during `auto_respawn_wait` (no ship in space); `Some(false)` on all
+    /// other live ticks (mid-flight, cast charging/plotted, escaping, active mission/order, threat,
+    /// sunlit unshielded, or system loading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_to_restart: Option<bool>,
+    /// Current state of `gmind`'s built-in auto-updater (`"idle"`, `"checking"`, `"staged"`,
+    /// `"waiting"`, or `"swapping"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_state: Option<String>,
+    /// Human-readable reason `gmind`'s built-in auto-updater is waiting to swap a staged build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_wait_reason: Option<String>,
+    /// Unix milliseconds of the last completed built-in auto-update check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_checked_ms: Option<u64>,
 }
 
 impl DaemonStatus {
@@ -311,6 +328,10 @@ impl DaemonStatus {
             external_k: None,
             character_name: None,
             at_rest: false,
+            safe_to_restart: None,
+            auto_update_state: None,
+            auto_update_wait_reason: None,
+            auto_update_checked_ms: None,
         }
     }
 

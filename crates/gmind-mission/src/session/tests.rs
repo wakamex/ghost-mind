@@ -618,6 +618,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         mission_sha256: None,
         script_id: None,
         order_id: None,
+        cancelling: false,
     };
 
     let travel_goal = make_goal(
