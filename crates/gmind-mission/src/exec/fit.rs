@@ -669,6 +669,8 @@ pub(crate) async fn install_exterior_aligned(
     let aft_constrained = is_aft_constrained_name(module_type);
     let can_retry_aft = want_spot.is_none() && !(section_id.is_some() && facing.is_some());
     let mut tried_aft: Vec<String> = Vec::new();
+    // An attempt that is taken back leaves the same spots free.
+    let mut known = SpotLists::new();
 
     for attempt_idx in 0..MAX_AFT_ATTEMPTS {
         let item_id = if attempt_idx == 0 {
@@ -737,6 +739,7 @@ pub(crate) async fn install_exterior_aligned(
                 section_id,
                 want_spot,
                 excluded,
+                &mut known,
             )
             .await
             {
@@ -764,6 +767,7 @@ pub(crate) async fn install_exterior_aligned(
                         section_id,
                         want_spot,
                         excluded,
+                        &mut known,
                     )
                     .await?;
                     break;
@@ -2057,15 +2061,55 @@ pub(crate) async fn fit_outside(
     facing: Option<&str>,
     want_spot: Option<&ExteriorSpot>,
 ) -> Result<Option<(Value, Value)>> {
-    match fit_outside_named_excluding(client, item_id, None, facing, None, want_spot, &[]).await? {
+    match fit_outside_named_excluding(client, item_id, None, facing, None, want_spot, &[], &mut SpotLists::new()).await? {
         ExteriorFitOutcome::Fitted(spot, reply) => Ok(Some((spot, reply))),
         ExteriorFitOutcome::NoSpot { .. } => Ok(None),
     }
 }
 
+/// The free spots on the outside for one module, by the Section that the game was asked for, or `None` for all of them.
+pub(crate) type SpotLists = std::collections::BTreeMap<Option<u64>, Vec<Value>>;
+
+/// Lists the spots of one Section, or of the whole ship, unless `known` has them. The game works out every spot of
+/// the ship anew for each page, half a second on a ship of nine Sections, so one Section costs a fraction of them all.
+/// Stops at a spot that is `wanted`.
+async fn list_spots(
+    client: &mut impl GhostClient,
+    item_id: &Value,
+    section_id: Option<u64>,
+    wanted: impl Fn(&Value) -> bool,
+    known: &mut SpotLists,
+) -> Result<()> {
+    if known.contains_key(&section_id) || known.contains_key(&None) {
+        return Ok(());
+    }
+    let mut spots: Vec<Value> = Vec::new();
+    while spots.len() < 6_000 {
+        let mut order = json!({"item_id": item_id, "offset": spots.len()});
+        if let Some(id) = section_id {
+            order["section_id"] = json!(id);
+        }
+        let page = client
+            .call("list_exterior_spots", order)
+            .await
+            .map_err(|err| hint_install_side_error(err, true))?;
+        let listed = page["spots"].as_array().cloned().unwrap_or_default();
+        let (count, truncated) = (listed.len(), page["truncated"].as_bool());
+        let is_found = listed.iter().any(&wanted);
+        spots.extend(listed);
+        if is_found || count == 0 || truncated == Some(false) || (truncated.is_none() && count < 60) {
+            break;
+        }
+    }
+    known.insert(section_id, spots);
+    Ok(())
+}
+
 /// Same as [`fit_outside`], additionally filtering to `section_id` when given, preferring the
 /// `(section_id, facing)` of already-online same-type (or aft-constrained) modules, excluding
 /// previously rejected `(section_id, facing)` pairs, and returning spot/section/facing diagnostics.
+/// `known` keeps the listed spots for another attempt with the same type of module on the same ship.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fit_outside_named_excluding(
     client: &mut impl GhostClient,
     item_id: &Value,
@@ -2074,6 +2118,7 @@ pub(crate) async fn fit_outside_named_excluding(
     section_id: Option<u64>,
     want_spot: Option<&ExteriorSpot>,
     excluded: &[SectionFacing],
+    known: &mut SpotLists,
 ) -> Result<ExteriorFitOutcome> {
     check_power(client, item_id).await?;
     let place = |at: &Value| {
@@ -2131,57 +2176,38 @@ pub(crate) async fn fit_outside_named_excluding(
             && want.rotation.is_none_or(|rot| spot_rotation(spot) == Some(rot))
     };
 
-    let mut spots: Vec<Value> = Vec::new();
-    let mut matched: Option<Value> = None;
-    let mut total_listed: usize = 0;
-    let mut seen_facings: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut seen_sections: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let section_facing =
+        |spot: &Value| (parse_u64_id(&spot["section_id"]), spot["facing"].as_str().unwrap_or("").to_ascii_lowercase());
     let want_section = want_spot.map(|s| s.section_id).or(section_id);
-    let mut offset: usize = 0;
-    while offset < 6_000 {
-        let order = json!({"item_id": item_id, "offset": offset});
-        let page = client
-            .call("list_exterior_spots", order)
-            .await
-            .map_err(|err| hint_install_side_error(err, true))?;
-        let listed = page["spots"].as_array().cloned().unwrap_or_default();
-        let count = listed.len();
-        total_listed = total_listed.saturating_add(count);
-        for s in &listed {
-            if let Some(f) = s["facing"].as_str() {
-                seen_facings.insert(f.to_owned());
-            }
-            if let Some(sid) = parse_u64_id(&s["section_id"]) {
-                seen_sections.insert(sid);
-            }
+    let is_wanted = |spot: &Value| want_spot.is_some_and(|want| matches_want(spot, want));
+    let is_open = |spot: &Value| {
+        let at = section_facing(spot);
+        want_section.is_none_or(|sid| at.0 == Some(sid))
+            && facing.is_none_or(|f| at.1.eq_ignore_ascii_case(f))
+            && if want_spot.is_some() { is_wanted(spot) } else { !excluded.contains(&at) }
+    };
+    // A spot beside a module that already works there wins over all others, so its Section is enough when it has one.
+    let is_best = |spot: &Value| want_section.is_some() || preferred_section_facings.contains(&section_facing(spot));
+    let mut near: Vec<Option<u64>> = match want_section {
+        Some(_) => vec![want_section],
+        None => preferred_section_facings.iter().map(|at| at.0).filter(Option::is_some).collect(),
+    };
+    near.sort_unstable();
+    near.dedup();
+    let mut spots: Vec<Value> = Vec::new();
+    for asked in [near, vec![None]] {
+        for section in &asked {
+            list_spots(client, item_id, *section, is_wanted, known).await?;
         }
-        let truncated = page["truncated"].as_bool();
-        let filtered = listed.into_iter().filter(|s| {
-            let spot_sec = parse_u64_id(&s["section_id"]);
-            let spot_face = s["facing"].as_str().unwrap_or("").to_ascii_lowercase();
-            let is_excluded = want_spot.is_none()
-                && excluded
-                    .iter()
-                    .any(|(ex_sec, ex_face)| *ex_sec == spot_sec && *ex_face == spot_face);
-            !is_excluded
-                && want_section.is_none_or(|sid| spot_sec == Some(sid))
-                && facing.is_none_or(|f| spot_face.eq_ignore_ascii_case(f))
-        });
-        if let Some(want) = want_spot {
-            if let Some(found) = filtered.into_iter().find(|spot| matches_want(spot, want)) {
-                matched = Some(found);
-                break;
-            }
-        } else {
-            spots.extend(filtered);
-        }
-        if count == 0 || truncated == Some(false) || (truncated.is_none() && count < 60) {
+        let all = if known.contains_key(&None) { vec![None] } else { asked };
+        let listed = all.iter().filter_map(|section| known.get(section)).flatten();
+        spots = listed.filter(|spot| is_open(spot)).cloned().collect();
+        if spots.iter().any(is_best) {
             break;
         }
-        offset = offset.saturating_add(count);
     }
     let chosen = match want_spot {
-        Some(_) => matched,
+        Some(_) => spots.into_iter().next(),
         None => {
             let way_to_power = |spot: &Value| {
                 let (section, level, x, y) = place(spot)?;
@@ -2223,14 +2249,10 @@ pub(crate) async fn fit_outside_named_excluding(
                     if preferred_section_facings.is_empty() {
                         return 0;
                     }
-                    let spot_sec = parse_u64_id(&spot["section_id"]);
-                    let spot_face = spot["facing"].as_str().unwrap_or("").to_ascii_lowercase();
-                    if preferred_section_facings
-                        .iter()
-                        .any(|(ps, pf)| *ps == spot_sec && *pf == spot_face)
-                    {
+                    let at = section_facing(spot);
+                    if preferred_section_facings.contains(&at) {
                         0
-                    } else if preferred_section_facings.iter().any(|(_, pf)| *pf == spot_face) {
+                    } else if preferred_section_facings.iter().any(|(_, pf)| *pf == at.1) {
                         1
                     } else {
                         2
@@ -2254,10 +2276,13 @@ pub(crate) async fn fit_outside_named_excluding(
         }
     };
     let Some(spot) = chosen else {
+        let listed = known.get(&None).map(Vec::as_slice).unwrap_or_default();
+        let facings: std::collections::BTreeSet<_> = listed.iter().filter_map(|s| s["facing"].as_str()).collect();
+        let sections: std::collections::BTreeSet<_> = listed.iter().filter_map(|s| parse_u64_id(&s["section_id"])).collect();
         return Ok(ExteriorFitOutcome::NoSpot {
-            total_listed,
-            facings: seen_facings.into_iter().collect(),
-            sections: seen_sections.into_iter().collect(),
+            total_listed: listed.len(),
+            facings: facings.into_iter().map(str::to_owned).collect(),
+            sections: sections.into_iter().collect(),
         });
     };
     let quarter_turns = spot_rotation(&spot)
@@ -3458,6 +3483,123 @@ mod tests {
                 .any(|c| c.command == "uninstall_module" && c.arguments["module_id"] == 504),
             "must roll back misaligned module instead of leaving it bolted on"
         );
+    }
+
+    /// A ship of nine Sections with 190 spots each, of which the game lists 60 at a time, for one Section when asked.
+    struct ManySpots {
+        client: MockClient,
+        fitted: Vec<Value>,
+        pages: Vec<Option<u64>>,
+        works_at: (u64, &'static str),
+    }
+
+    impl GhostClient for ManySpots {
+        type Beside = MockClient;
+
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.client.beside().await
+        }
+
+        fn holds_lease(&self) -> bool {
+            self.client.holds_lease()
+        }
+
+        async fn try_claim(&mut self, controller_id: &str, ttl_s: u32) -> Result<Value> {
+            self.client.try_claim(controller_id, ttl_s).await
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            self.client.release().await
+        }
+
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.client.wait_event(names, timeout).await
+        }
+
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.client.kept()
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
+            self.client.since_landing()
+        }
+
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.client.recent_events(name, within)
+        }
+
+        fn set_harmless(&self, ships: HashSet<String>) {
+            self.client.set_harmless(ships);
+        }
+
+        fn is_in_front(&self) -> Option<bool> {
+            self.client.is_in_front()
+        }
+
+        async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+            match command {
+                "list_exterior_spots" => {
+                    let only = args["section_id"].as_u64();
+                    self.pages.push(only);
+                    let all: Vec<_> = (1..=9_u64)
+                        .filter(|section| only.is_none_or(|id| id == *section))
+                        .flat_map(|section| (0..190).map(move |x| {
+                            let side = ["up", "down", "x-", "x+", "y-"][x % 5];
+                            json!({"section_id": section, "level": 3, "x": x, "y": 1, "quarter_turns": 0, "facing": side})
+                        }))
+                        .filter(|spot| !self.fitted.iter().any(|m| m["placement"]["section_id"] == spot["section_id"]
+                            && m["placement"]["x"] == spot["x"]))
+                        .collect();
+                    let first = args["offset"].as_u64().unwrap() as usize;
+                    let page: Vec<_> = all.iter().skip(first).take(60).cloned().collect();
+                    Ok(json!({"count": all.len(), "spots": page}))
+                }
+                "install_exterior_module" => {
+                    let is_good = (args["section_id"].as_u64().unwrap(), args["facing"].as_str().unwrap()) == self.works_at;
+                    self.fitted.push(json!({
+                        "module_id": 700 + self.fitted.len(), "type_name": "Leap Booster", "online": is_good,
+                        "offline_reason": if is_good { Value::Null } else { json!("must face backward") },
+                        "placement": args,
+                    }));
+                    Ok(json!({"fitted": true}))
+                }
+                "uninstall_module" => {
+                    self.fitted.retain(|m| m["module_id"] != args["module_id"]);
+                    Ok(json!({"ok": true}))
+                }
+                "list_modules" => Ok(json!({"modules": self.fitted})),
+                _ => self.client.call(command, args).await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn boosters_on_a_large_ship_list_its_spots_once_and_then_only_the_section_that_works() {
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default("get_vitals", json!({"engine_output": 100.0, "engine_output_max": 100.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("list_cargo", json!({"items": [{"item_id": 502, "type_name": "Leap Booster", "quantity": 6}]}));
+        client.set_default("show_info", json!({"title": "Leap Booster", "attributes": []}));
+        let mut ship = ManySpots { client, fitted: Vec::new(), pages: Vec::new(), works_at: (3, "x-") };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // Several places are refused before the one that works, and the spots are listed once for all of them.
+        let first = execute_install_exterior(&mut ship, "Leap Booster", None, None, None, &mut ctx).await.unwrap();
+        assert_eq!((&first["spot"]["section_id"], &first["spot"]["facing"]), (&json!(3), &json!("x-")));
+        assert_eq!(ship.pages, vec![None; 29]);
+
+        // The next one goes beside it, and the game is asked for that Section alone.
+        ship.pages.clear();
+        let second = execute_install_exterior(&mut ship, "Leap Booster", None, None, None, &mut ctx).await.unwrap();
+        assert_eq!((&second["spot"]["section_id"], &second["spot"]["facing"]), (&json!(3), &json!("x-")));
+        assert_eq!(ship.pages, vec![Some(3); 4]);
+
+        // A Section without the wanted side still says what the whole ship has.
+        let none = execute_install_exterior(&mut ship, "Leap Booster", Some("y+"), Some(3), None, &mut ctx).await;
+        let none = none.unwrap_err().to_string();
+        assert!(none.contains("1708 spot(s) listed across sections [1, 2, 3, 4, 5, 6, 7, 8, 9]"), "{none}");
     }
 
     #[tokio::test]
