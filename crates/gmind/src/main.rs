@@ -187,17 +187,22 @@ enum Command {
         json: bool,
     },
 
-    /// Run one Ghost Protocol catalog command.
+    /// Run one Ghost Protocol catalog command, or stay connected and serve JSON-line RPC calls with `--serve`.
     Call {
-        /// Catalog command name, such as get_temperature or list_nearby.
-        command: String,
+        /// Catalog command name, such as get_temperature or list_nearby (omit when using --serve).
+        command: Option<String>,
         /// Optional JSON object of arguments (defaults to {}; pass "-" to read JSON from stdin, e.g. on PowerShell).
         #[arg(default_value = "{}")]
         arguments: String,
-        /// Claim the writer lease for this call and release it afterward, so that no other program acts meanwhile. While
-        /// nobody holds it, a call that acts works without it too, and a flight ordered under it ends with it.
+        /// Claim the writer lease for this call (or session under --serve) and release it afterward, so that no other
+        /// program acts meanwhile. While nobody holds it, a call that acts works without it too, and a flight ordered
+        /// under it ends with it.
         #[arg(long)]
         claim: bool,
+        /// Stay connected and serve one JSON-line request per line on stdin (`{"command":"...","args":{},"id":...}`),
+        /// writing one compact JSON reply per line on stdout until EOF.
+        #[arg(long)]
+        serve: bool,
     },
 
     /// Read-only dry-run query against a local `--hook` detour planner using the live ship and nearby structures.
@@ -1954,16 +1959,27 @@ async fn rt_dispatch(
             command,
             arguments,
             claim,
+            serve,
         } => {
-            cmd_call(
-                &program,
-                character.as_deref(),
-                pid,
-                &command,
-                &arguments,
-                claim,
-            )
-            .await
+            if serve {
+                if command.is_some() {
+                    bail!("gmind call --serve reads commands as JSON lines from stdin; omit the positional command");
+                }
+                cmd_call_serve(&program, character.as_deref(), pid, claim).await
+            } else {
+                let Some(command) = command else {
+                    bail!("gmind call requires a command name (or pass --serve)");
+                };
+                cmd_call(
+                    &program,
+                    character.as_deref(),
+                    pid,
+                    &command,
+                    &arguments,
+                    claim,
+                )
+                .await
+            }
         }
         Command::Detour {
             to,

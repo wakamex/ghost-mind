@@ -19,6 +19,6 @@ pub(crate) use mission::{
 #[cfg(feature = "comms")]
 pub(crate) use mission::{findings, parse_peer_kind, signature_state};
 pub(crate) use observe::{
-    cmd_call, cmd_catalog, cmd_detour, cmd_doctor, cmd_events, cmd_instances, cmd_pair, cmd_status,
+    cmd_call, cmd_call_serve, cmd_catalog, cmd_detour, cmd_doctor, cmd_events, cmd_instances, cmd_pair, cmd_status,
     cmd_steps,
 };

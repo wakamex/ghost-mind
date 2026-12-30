@@ -702,6 +702,29 @@ pub(crate) async fn cmd_catalog(
     Ok(())
 }
 
+fn is_control_lease_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("control_busy") || text.contains("control_required")
+}
+
+async fn lookup_control_writer(client: &mut gmind_client::Client) -> Option<Value> {
+    let status = client.control_status().await.ok()?;
+    let writer = status.get("writer")?.clone();
+    (!writer.is_null()).then_some(writer)
+}
+
+fn format_control_writer_hint(writer: &Value) -> String {
+    let holder = writer["controller_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{s}\""))
+        .unwrap_or_else(|| "another writer".to_owned());
+    match writer["seconds_left"].as_f64().filter(|s| s.is_finite() && *s > 0.0) {
+        Some(left) => format!("writer lease is held by {holder} ({left:.0}s left)"),
+        None => format!("writer lease is held by {holder}"),
+    }
+}
+
 pub(crate) async fn cmd_call(
     program: &str,
     character: Option<&str>,
@@ -733,11 +756,193 @@ pub(crate) async fn cmd_call(
     } else {
         client.call(command, arguments).await
     };
+    let writer_hint = match &outcome {
+        Err(err) if is_control_lease_error(err) => lookup_control_writer(&mut client).await,
+        _ => None,
+    };
     if claim {
         let _ = client.release().await;
     }
-    let result = outcome?;
+    let result = match outcome {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(writer) = writer_hint {
+                return Err(err.context(format_control_writer_hint(&writer)));
+            }
+            return Err(err);
+        }
+    };
     println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+/// Resident JSON-line RPC server (`gmind call --serve`): keeps one authenticated Ghost Protocol
+/// connection open and serves one JSON object per line on stdin (`{"command":"...","args":{}}`),
+/// writing one compact JSON reply per line on stdout until EOF.
+pub(crate) async fn cmd_call_serve(
+    program: &str,
+    character: Option<&str>,
+    pid: Option<u64>,
+    session_claim: bool,
+) -> Result<()> {
+    use std::io::Write as _;
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let (_inst, mut client) = connect_authenticated(program, character, pid).await?;
+    let mut last_renew = Instant::now();
+    if session_claim {
+        client.claim("gmind-cli", 60).await?;
+        last_renew = Instant::now();
+    }
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = std::io::stdout();
+    let mut need_reconnect = false;
+
+    while let Some(line) = lines.next_line().await.context("reading request from stdin")? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                writeln!(
+                    stdout,
+                    "{}",
+                    json!({"ok": false, "error": format!("invalid JSON request: {err}")})
+                )?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        let req_id = req.get("id").cloned();
+        let Some(command) = req["command"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            let mut reply = json!({"ok": false, "error": "request missing non-empty \"command\""});
+            if let Some(id) = req_id {
+                reply["id"] = id;
+            }
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
+            continue;
+        };
+        let arguments = req
+            .get("args")
+            .or_else(|| req.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let per_call_claim = !session_claim && req["claim"].as_bool().unwrap_or(false);
+
+        if need_reconnect {
+            match connect_authenticated(program, character, pid).await {
+                Ok((_inst, fresh)) => {
+                    client = fresh;
+                    need_reconnect = false;
+                    if session_claim {
+                        let _ = client.claim("gmind-cli", 60).await;
+                        last_renew = Instant::now();
+                    }
+                }
+                Err(err) => {
+                    let mut reply = json!({"ok": false, "error": format!("reconnect failed: {err:#}")});
+                    if let Some(id) = req_id {
+                        reply["id"] = id;
+                    }
+                    writeln!(stdout, "{reply}")?;
+                    stdout.flush()?;
+                    continue;
+                }
+            }
+        }
+
+        if session_claim && last_renew.elapsed() >= Duration::from_secs(25) {
+            if client.renew(60).await.is_err() {
+                let _ = client.try_claim("gmind-cli", 60).await;
+            }
+            last_renew = Instant::now();
+        }
+        if per_call_claim
+            && let Err(err) = client.claim("gmind-cli", 60).await
+        {
+            let mut reply = json!({"ok": false, "error": format!("{err:#}")});
+            if let Some(id) = req_id {
+                reply["id"] = id;
+            }
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
+            continue;
+        }
+
+        let mut outcome = if goes_beside_flight(command) {
+            client.call_beside_flight(command, arguments.clone()).await
+        } else {
+            client.call(command, arguments.clone()).await
+        };
+
+        // Ghost Protocol closes idle connections after ~30 s. On a transport drop (not a GameError),
+        // transparently reconnect and retry once for read-only observe calls; for mutating calls,
+        // mark reconnect for the next request without retrying the mutation twice.
+        if let Err(ref err) = outcome
+            && err.downcast_ref::<gmind_client::GameError>().is_none()
+        {
+            let is_observe = gmind_client::scope_of(command) == Some("observe");
+            if is_observe {
+                if let Ok((_inst, fresh)) = connect_authenticated(program, character, pid).await {
+                    client = fresh;
+                    if session_claim {
+                        let _ = client.claim("gmind-cli", 60).await;
+                        last_renew = Instant::now();
+                    }
+                    outcome = if goes_beside_flight(command) {
+                        client.call_beside_flight(command, arguments).await
+                    } else {
+                        client.call(command, arguments).await
+                    };
+                } else {
+                    need_reconnect = true;
+                }
+            } else {
+                need_reconnect = true;
+            }
+        }
+
+        let writer_hint = match &outcome {
+            Err(err) if is_control_lease_error(err) => lookup_control_writer(&mut client).await,
+            _ => None,
+        };
+        if per_call_claim {
+            let _ = client.release().await;
+        }
+
+        let mut reply = match outcome {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(err) => {
+                let code = err.downcast_ref::<gmind_client::GameError>().map(|e| e.code);
+                let msg = match &writer_hint {
+                    Some(writer) => format!("{}: {err:#}", format_control_writer_hint(writer)),
+                    None => format!("{err:#}"),
+                };
+                let mut obj = json!({"ok": false, "error": msg});
+                if let Some(c) = code {
+                    obj["code"] = json!(c);
+                }
+                if let Some(writer) = writer_hint {
+                    obj["writer"] = writer;
+                }
+                obj
+            }
+        };
+        if let Some(id) = req_id {
+            reply["id"] = id;
+        }
+        writeln!(stdout, "{reply}")?;
+        stdout.flush()?;
+    }
+
+    if session_claim {
+        let _ = client.release().await;
+    }
     Ok(())
 }
 

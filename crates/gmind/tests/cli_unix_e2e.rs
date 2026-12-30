@@ -1380,3 +1380,55 @@ async fn a_run_does_not_begin_without_what_its_mission_requires() {
         assert!(!out.status.success() && why.contains("missing module \"Refinery\""), "{how:?}: {why}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_serve_reuses_one_connection_and_reports_control_writer_on_busy() {
+    use std::io::Write as _;
+
+    let game = FakeGame::start(ControlLoss::Never, "serve");
+    let mut proc = game.gmind();
+    proc.args(["call", "--serve"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = proc.spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"id":1,"command":"get_ship_state","args":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"id":2,"command":"get_temperature"}}"#).unwrap();
+        writeln!(stdin, "not valid json").unwrap();
+        writeln!(stdin, r#"{{"id":4,"command":"fly_to","args":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"id":5,"command":"get_ship_state"}}"#).unwrap();
+    }
+    let ended = child.wait_with_output().unwrap();
+    assert!(
+        ended.status.success(),
+        "gmind call --serve must exit 0 on EOF: {:?}, stderr={}",
+        ended.status,
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ended.stdout);
+    let replies: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad JSON line {l:?}: {e}")))
+        .collect();
+    assert_eq!(replies.len(), 5, "{replies:?}");
+    assert_eq!(replies[0]["ok"], json!(true));
+    assert_eq!(replies[0]["id"], json!(1));
+    assert!(replies[0]["result"]["solar_system_id"].is_number());
+    assert_eq!(replies[1]["ok"], json!(true));
+    assert_eq!(replies[1]["id"], json!(2));
+    assert_eq!(replies[2]["ok"], json!(false));
+    assert!(replies[2]["error"].as_str().unwrap_or("").contains("invalid JSON"));
+    assert_eq!(replies[3]["ok"], json!(false));
+    assert_eq!(replies[3]["id"], json!(4));
+    assert_eq!(replies[3]["code"], json!(-32001));
+    assert_eq!(replies[3]["writer"]["controller_id"], json!("other-guard"));
+    assert!(
+        replies[3]["error"].as_str().unwrap_or("").contains("other-guard"),
+        "expected writer hint in error: {}",
+        replies[3]
+    );
+    assert_eq!(replies[4]["ok"], json!(true));
+    assert_eq!(replies[4]["id"], json!(5));
+}
