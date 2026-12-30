@@ -21,7 +21,7 @@ use crate::exec::harvest::RocksSeen;
 use crate::exec::home::execute_go_home;
 use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
-use crate::exec::nav::{WaypointDetourHook, check_place, fly_into_shade, fly_point};
+use crate::exec::nav::{WaypointDetourHook, check_place, fly_into_shade};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
 use crate::exec::route::{fly_route, place_of};
 use crate::exec::shade::seek_shade;
@@ -595,6 +595,7 @@ async fn execute_step_inner(
             point: _,
             gap,
             shade,
+            leap,
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             match resolve_target_settling(client, target, &mut ctx).await {
@@ -602,15 +603,56 @@ async fn execute_step_inner(
                     if *shade == Some(true) {
                         let clearance_m = gap.unwrap_or(DEFAULT_SHADE_CLEARANCE_M);
                         let place = compute_anti_sun_shade_point(client, &resolved.ball_id, clearance_m).await?;
-                        let flight = on_heap(|| fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx));
-                        let mut flown = flight.await?;
+                        let mut flown = if *leap == Some(true) {
+                            let mut f = on_heap(|| {
+                                crate::exec::nav::fly_point_with_leap(
+                                    client,
+                                    place.shade_point,
+                                    POINT_GAP_M,
+                                    true,
+                                    &mut ctx,
+                                )
+                            })
+                            .await?;
+                            f["shade_point"] = json!(place.shade_point);
+                            f
+                        } else {
+                            let flight = on_heap(|| {
+                                fly_into_shade(client, place, clearance_m, POINT_GAP_M, &mut ctx)
+                            });
+                            flight.await?
+                        };
                         flown["target_ball_id"] = json!(resolved.ball_id);
                         flown["target_type"] = json!(resolved.type_name);
                         flown
                     } else {
                         on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
                         let mut leapt_hot_object = false;
-                        if !options.override_escape
+                        if *leap == Some(true) {
+                            let ship = client.call("get_ship_state", json!({})).await?;
+                            let here = crate::resolve::parse_vec3(&ship["position"])
+                                .ok_or_else(|| anyhow::anyhow!("ship position unavailable"))?;
+                            let dest_pos = client
+                                .call("get_direction", json!({"ball_id": &resolved.ball_id}))
+                                .await
+                                .ok()
+                                .and_then(|w| crate::resolve::place_told(&w, here))
+                                .map(|b| b.center)
+                                .ok_or_else(|| {
+                                    crate::exec::nav::NoWay(
+                                        "leap_required: cannot resolve target coordinates for Leap".into(),
+                                    )
+                                })?;
+                            let _ = crate::exec::nav::fly_point_with_leap(
+                                client,
+                                dest_pos,
+                                gap.unwrap_or(OBJECT_GAP_M).max(500.0),
+                                true,
+                                &mut ctx,
+                            )
+                            .await?;
+                            leapt_hot_object = true;
+                        } else if !options.override_escape
                             && !options.is_fleeing
                             && !ctx.limits.allow_hot_salved_step
                             && resolved.distance_m.is_finite()
@@ -706,7 +748,16 @@ async fn execute_step_inner(
                     };
                     options.check_destination(sys_id, dest)?;
                     let gap_m = if *shade == Some(true) { POINT_GAP_M } else { gap.unwrap_or(OBJECT_GAP_M) };
-                    let mut flown = on_heap(|| fly_point(client, dest, gap_m, &mut ctx)).await?;
+                    let mut flown = on_heap(|| {
+                        crate::exec::nav::fly_point_with_leap(
+                            client,
+                            dest,
+                            gap_m,
+                            *leap == Some(true),
+                            &mut ctx,
+                        )
+                    })
+                    .await?;
                     flown["source"] = json!("landmarks");
                     flown["landmark_kind"] = json!(lm.kind);
                     flown["landmark_name"] = json!(lm.name);
@@ -717,10 +768,20 @@ async fn execute_step_inner(
         Step::Travel {
             point: Some(point),
             gap,
+            leap,
             ..
         } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| fly_point(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
+            on_heap(|| {
+                crate::exec::nav::fly_point_with_leap(
+                    client,
+                    *point,
+                    gap.unwrap_or(POINT_GAP_M),
+                    *leap == Some(true),
+                    &mut ctx,
+                )
+            })
+            .await?
         }
         Step::Route { point: Some(point), outside: false, gap } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);

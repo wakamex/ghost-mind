@@ -6045,7 +6045,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.escape.route_left_m =
             self.escape_route.as_ref().zip(world.snap.position).map(|(route, here)| route.left_m(here));
         match self.escape.tick(world, tick.base_hull, &options) {
-            EscapeTick::Nominal => {}
+            EscapeTick::Nominal => {
+                if was_escaping && world.snap.is_shaded(self.options.limits.sunlit_k) {
+                    self.heat_checked.clear();
+                }
+            }
             EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
                 if let Some(stalled_pt) = self.escape.take_stalled_shade_point() {
                     self.options.no_shade.add(
@@ -7593,11 +7597,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
             {
                 self.heat_checked.insert((goal.id.clone(), cursor));
                 if let Some(here) = world.snap.position {
-                    let has_online_leap = self
+                    let fitted_modules = self
                         .polls
                         .cached_modules()
-                        .is_some_and(|m| ghost_world::wire::parse_fitted_modules(m).has_online_leap)
-                        || world.fitted_leap_id.is_some();
+                        .map(ghost_world::wire::parse_fitted_modules);
+                    let has_online_leap = fitted_modules
+                        .as_ref()
+                        .is_some_and(|f| f.has_online_leap && f.online_boosters > 0)
+                        || (world.fitted_leap_id.is_some()
+                            && world.ws.ship_params.online_boosters > 0);
                     let is_shaded_here = world.ws.indoors
                         || world.snap.is_shaded(self.options.limits.sunlit_k);
                     let cruise_mps = world
@@ -7606,6 +7614,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         .unwrap_or(world.ws.ship_params.cruise_speed_mps)
                         .max(world.snap.speed)
                         .max(25.0);
+                    let mut ship_params_for_check = world.ws.ship_params.clone();
+                    ship_params_for_check.cruise_speed_mps = cruise_mps;
                     let mut pos = here;
                     let mut total_sublight_m = 0.0_f64;
                     let mut sublight_legs = 0usize;
@@ -7621,17 +7631,50 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             break;
                         };
                         match step.as_ref() {
-                            Step::Travel { point: Some(dest), .. }
-                            | Step::Route { point: Some(dest), .. } => {
+                            Step::Travel { point: Some(dest), gap, leap, .. } => {
                                 let leg_m = norm(sub(*dest, pos));
-                                let is_travel = matches!(step.as_ref(), Step::Travel { .. });
-                                if is_travel {
-                                    has_travel_leg = true;
+                                let gap_m = gap.unwrap_or(50.0);
+                                let is_first_move = first_dest.is_none();
+                                has_travel_leg = true;
+                                if *leap == Some(true) {
+                                    if leg_m < crate::exec::nav::DRILL_LEAP_MIN_M {
+                                        failed = Some((
+                                            goal.id.clone(),
+                                            format!(
+                                                "leap_required: target is {leg_m:.0} m away (minimum Leap distance is {:.0} m)",
+                                                crate::exec::nav::DRILL_LEAP_MIN_M
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                    if !has_online_leap {
+                                        failed = Some((
+                                            goal.id.clone(),
+                                            "leap_required: ship lacks an online Leap and online Leap Booster".to_owned(),
+                                        ));
+                                        break;
+                                    }
+                                    if is_first_move && world.ws.indoors {
+                                        failed = Some((
+                                            goal.id.clone(),
+                                            "leap_required: ship is inside an enclosing structure and cannot Leap".to_owned(),
+                                        ));
+                                        break;
+                                    }
+                                    if is_first_move && world.ws.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ {
+                                        failed = Some((
+                                            goal.id.clone(),
+                                            format!(
+                                                "leap_required: capacitor {:.1} MJ is below Leap minimum ({ESCAPE_LEAP_MIN_CAP_MJ:.0} MJ)",
+                                                world.ws.cap_mj
+                                            ),
+                                        ));
+                                        break;
+                                    }
                                 }
                                 let use_leap = has_online_leap
-                                    && world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ
-                                    && !world.ws.indoors
-                                    && is_travel
+                                    && (!is_first_move || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ)
+                                    && (!is_first_move || !world.ws.indoors)
                                     && leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M;
                                 let env_k = if !is_shaded_here {
                                     Some(world.snap.external_k)
@@ -7644,31 +7687,50 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 };
                                 if let Some(ext_k) = env_k {
                                     sunlit_k_for_sublight.get_or_insert(ext_k);
-                                    let (dur_s, mode) = if use_leap {
-                                        let sim = ghost_world::leap::simulate_leap_leg(
-                                            &world.ws.ship_params,
-                                            leg_m,
-                                            1_500.0,
-                                            0.8,
-                                            false,
-                                        );
-                                        (sim.total_flight_s, ghost_world::thermal::HeatOffsetMode::Leap)
-                                    } else {
-                                        (leg_m / cruise_mps, ghost_world::thermal::HeatOffsetMode::Sublight)
-                                    };
-                                    trip_legs.push(ghost_world::thermal::TripHeatLeg {
-                                        external_k: Some(ext_k),
-                                        seconds: dur_s,
-                                        offset: mode,
-                                        starts_cast: false,
-                                        is_landing: false,
-                                        label: Some(format!("flight leg {}", trip_legs.len() + 1)),
-                                    });
+                                    trip_legs.extend(ghost_world::thermal::point_flight_heat_legs(
+                                        &ship_params_for_check,
+                                        leg_m,
+                                        gap_m,
+                                        Some(ext_k),
+                                        use_leap,
+                                        ghost_world::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
+                                        Some(format!("travel leg {}", trip_legs.len() + 1)),
+                                    ));
                                 }
                                 if !use_leap {
                                     total_sublight_m += leg_m;
                                     sublight_legs += 1;
                                 }
+                                first_dest.get_or_insert(*dest);
+                                last_dest = Some(*dest);
+                                pos = *dest;
+                            }
+                            Step::Route { point: Some(dest), gap, .. } => {
+                                let leg_m = norm(sub(*dest, pos));
+                                let gap_m = gap.unwrap_or(50.0);
+                                let env_k = if !is_shaded_here {
+                                    Some(world.snap.external_k)
+                                } else {
+                                    crate::exec::route::estimate_sunlit_external_k(
+                                        &world.snap,
+                                        *dest,
+                                        &self.options,
+                                    )
+                                };
+                                if let Some(ext_k) = env_k {
+                                    sunlit_k_for_sublight.get_or_insert(ext_k);
+                                    trip_legs.extend(ghost_world::thermal::point_flight_heat_legs(
+                                        &ship_params_for_check,
+                                        leg_m,
+                                        gap_m,
+                                        Some(ext_k),
+                                        false,
+                                        0.0,
+                                        Some(format!("route leg {}", trip_legs.len() + 1)),
+                                    ));
+                                }
+                                total_sublight_m += leg_m;
+                                sublight_legs += 1;
                                 first_dest.get_or_insert(*dest);
                                 last_dest = Some(*dest);
                                 pos = *dest;
@@ -7732,10 +7794,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         }
                     }
 
-                    // Shaded indoor Creche corridors (single leg <= 7.5 km or ending in a known
-                    // atlas shade) stay allowed while shaded and rely on SunEdgeGuard if a leg
-                    // exits shade. Multi-leg flights exiting shade (> 7.5 km total to a non-shade
-                    // point, e.g. a two-step Creche exit) and any cast landing are checked pre-flight.
+                    // Shaded indoor Creche corridors stay allowed while shaded and rely on
+                    // SunEdgeGuard if a leg exits shade. Outdoor travel legs (even shade-to-shade,
+                    // since the ship crosses the sunlit space between them) and multi-leg sublight
+                    // routes exiting shade (> 7.5 km total) are checked pre-flight.
                     let ends_at_known_shade = last_dest.is_some_and(|d| {
                         world
                             .ws
@@ -7748,15 +7810,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     });
                     let check_non_cast_legs = !is_shaded_here
                         || (!world.ws.indoors
-                            && !ends_at_known_shade
                             && (has_travel_leg
-                                || (sublight_legs >= 2 && total_sublight_m > 7_500.0)));
+                                || (!ends_at_known_shade
+                                    && sublight_legs >= 2
+                                    && total_sublight_m > 7_500.0)));
 
                     let overheating_now = (world.snap.overheat_at_k > 0.0
                         && world.snap.external_k >= world.snap.overheat_at_k)
                         || world.snap.heat_triggered
                         || world.snap.heat_grace > 0.0;
-                    if !trip_legs.is_empty() && (check_non_cast_legs || has_cast_leg) {
+                    if failed.is_none() && !trip_legs.is_empty() && (check_non_cast_legs || has_cast_leg) {
                         let legs_to_check: Vec<_> = if check_non_cast_legs {
                             trip_legs
                         } else {
@@ -7769,21 +7832,40 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     .and_then(|l| l.external_k)
                                     .is_some_and(|k| k < world.snap.external_k);
                             let th_ship = build_trip_heat_ship(world);
-                            if let Ok(th) = ghost_world::thermal::trip_heat(&th_ship, &legs_to_check)
-                                && let Some(reason) = th.refused
-                            {
-                                let crit_ceiling =
-                                    ghost_world::safety_filter::SafetyCalibration::default()
-                                        .critical_temp_ceiling_k;
-                                let safe_escape_to_cooler = overheating_now
-                                    && dest_cooler_or_shade
-                                    && th.landings.iter().all(|l| l.can_start_cast)
-                                    && th.peak_k < crit_ceiling;
-                                if !safe_escape_to_cooler {
-                                    failed = Some((
-                                        goal.id.clone(),
-                                        format!("too_hot: planned trip refused by trip_heat: {reason}"),
-                                    ));
+                            if let Ok(th) = ghost_world::thermal::trip_heat(&th_ship, &legs_to_check) {
+                                let warning_k = (world.snap.overheat_at_k
+                                    - self.options.limits.overheat_margin_k)
+                                    .max(100.0);
+                                let warning_refusal = if th.refused.is_none()
+                                    && check_non_cast_legs
+                                    && !has_cast_leg
+                                    && !overheating_now
+                                    && total_sublight_m > 0.0
+                                    && world.ws.thermal_salves == 0
+                                    && !world.snap.heat_immune
+                                    && th.peak_k >= warning_k
+                                {
+                                    Some(format!(
+                                        "planned trip reaches {:.0} K internal (>= warning limit {:.0} K, overheat {:.0} K) with 0 Thermal Salves",
+                                        th.peak_k, warning_k, world.snap.overheat_at_k
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if let Some(reason) = th.refused.or(warning_refusal) {
+                                    let crit_ceiling =
+                                        ghost_world::safety_filter::SafetyCalibration::default()
+                                            .critical_temp_ceiling_k;
+                                    let safe_escape_to_cooler = overheating_now
+                                        && dest_cooler_or_shade
+                                        && th.landings.iter().all(|l| l.can_start_cast)
+                                        && th.peak_k < crit_ceiling;
+                                    if !safe_escape_to_cooler {
+                                        failed = Some((
+                                            goal.id.clone(),
+                                            format!("too_hot: planned trip refused by trip_heat: {reason}"),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -9758,14 +9840,42 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let before = self.failures.remove(goal_id);
-        // Thermal safety preemptions under auto_escape reset consecutive failure attempts whenever
-        // the ship made spatial progress (>= 500 m) since the previous preemption so multi-stop
-        // cooling across sunlit stretches resumes instead of aborting at MAX_GOAL_CONSECUTIVE_FAILURES.
+        // After a heat stop or refusal once the ship is back in shade (or cooled below the warning
+        // line), clear `heat_checked` for this goal so the next tick re-checks the remaining legs
+        // from the ship's new position before retrying.
         let is_thermal_preemption = self.options.auto_escape
-            && (error.contains("reached warning margin") || error.contains("overheat"));
+            && (error.contains("reached warning margin")
+                || error.contains("overheat")
+                || error.contains("return-to-shade margin")
+                || error.contains("too_hot"));
+        if is_thermal_preemption && world.snap.is_shaded(self.options.limits.sunlit_k) {
+            self.heat_checked.retain(|(id, _)| id != goal_id);
+        }
+        // Thermal safety preemptions under auto_escape reset consecutive failure attempts ONLY
+        // when the ship actually came nearer (>= 500 m) to its current step's destination (not for
+        // retreating away from the goal), so multi-stop cooling across sunlit stretches resumes
+        // while an unflyable order ends cleanly instead of looping forever.
+        let active_dest = self
+            .state
+            .goals
+            .iter()
+            .find(|g| g.id == goal_id)
+            .and_then(|g| g.steps().get(g.steps_done()))
+            .and_then(|gk| match gk {
+                GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
+                    Step::Travel { point: Some(p), .. }
+                    | Step::Route { point: Some(p), .. }
+                    | Step::Cast { point: Some(p), .. } => Some(*p),
+                    _ => None,
+                },
+                _ => None,
+            });
         let thermal_made_progress = is_thermal_preemption
-            && match (world.snap.position, before.as_ref().and_then(|b| b.position)) {
-                (Some(now), Some(prev)) => norm(sub(now, prev)) >= 500.0,
+            && match (world.snap.position, before.as_ref().and_then(|b| b.position), active_dest) {
+                (Some(now), Some(prev), Some(dest)) => {
+                    norm(sub(dest, now)) + 500.0 <= norm(sub(dest, prev))
+                }
+                (Some(now), Some(prev), None) => norm(sub(now, prev)) >= 500.0,
                 _ => false,
             };
         let attempts = if thermal_made_progress {

@@ -58,6 +58,9 @@ pub(crate) const LONGEST_LOOK_M: f64 = 50_000.0;
 const TURNS_ASIDE_S: f64 = 0.125;
 /// A leg ends at least this far before what stands in its way.
 const SHORTEST_STOP_M: f64 = 2_000.0;
+/// Extra distance looked past a `LeapLeg::into` target (`stop_short_m == 0`) so a wall or rock
+/// standing directly behind the target forces a safe stop instead of an overshoot collision.
+const OVERSHOOT_GUARD_M: f64 = 1_000.0;
 /// Of the directions the ship looks in, only the one straight ahead is this near to its nose.
 const STRAIGHT_AHEAD_RAD: f64 = 0.2;
 /// Something big that reaches into a line, or into where the nose swings onto it, shows in a direction this near.
@@ -282,6 +285,9 @@ pub(crate) struct LeapLeg {
     /// What stood in the way when the leg had to end elsewhere, and whether it flies aside of that.
     pub(crate) met: Option<String>,
     pub(crate) flies_aside: bool,
+    /// Whether `look_around` / `look_ahead` also guard `OVERSHOOT_GUARD_M` past `target` so a
+    /// `LeapLeg::into` point Leap stops short before a wall directly behind the target.
+    guard_rear_wall: bool,
     /// The way was seen to be free up to this far from `target`, or beyond it when this is negative.
     unseen_m: f64,
     /// How far beyond `target` the next thing stands that a ship could run into while it turns round to brake.
@@ -335,6 +341,7 @@ impl LeapLeg {
             brake: None,
             met: None,
             flies_aside: false,
+            guard_rear_wall: false,
             unseen_m: 0.0,
             behind_m: f64::INFINITY,
             tau_s,
@@ -365,6 +372,12 @@ impl LeapLeg {
     ) -> Self {
         let leg = Self::toward(client, module_id, target, 0.0, options).await;
         Self { stop_short_m: 0.0, spare_s: 0.0, leap_mps: Some(leap_mps), ..leg }
+    }
+
+    /// Enables the `OVERSHOOT_GUARD_M` rear-wall stop check for point Leaps (`LeapLeg::into`).
+    pub(crate) fn with_rear_wall_guard(mut self) -> Self {
+        self.guard_rear_wall = true;
+        self
     }
 
     /// Ends the leg as soon as the coasting ship comes into `reach` and will rest inside it.
@@ -522,9 +535,15 @@ impl LeapLeg {
                 };
                 // Whoever only opens range does not even turn to a line with something near it. A Leap back only slows
                 // the ship down, so what stands on its line is not in the way.
+                let guard_rear_wall = self.stop_short_m == 0.0 && self.guard_rear_wall;
+                let turn_look_reach_m = if guard_rear_wall {
+                    way_m + OVERSHOOT_GUARD_M
+                } else {
+                    way_m - self.stop_short_m
+                };
                 if (is_ready || (self.swings_in && last_look.is_none()))
                     && self.brake.is_none()
-                    && let Ok(mut around) = look_around(client, way_m - self.stop_short_m).await
+                    && let Ok(mut around) = look_around(client, turn_look_reach_m).await
                 {
                     // A wide look that touches geometry from the start can return 0/26 hits (a
                     // blank look). When a collision object is within `LANE_M` (including `gap <= 0`),
@@ -533,7 +552,7 @@ impl LeapLeg {
                     if around.blocked.is_empty()
                         && let Some(near_obj) = nearby_collision_object_within(client, LANE_M).await
                     {
-                        match look_around_width(client, way_m - self.stop_short_m, 0.0).await {
+                        match look_around_width(client, turn_look_reach_m, 0.0).await {
                             Ok(thin) if !thin.blocked.is_empty() => around = thin,
                             _ => {
                                 self.order_turn(client, true).await?;
@@ -548,7 +567,16 @@ impl LeapLeg {
                         let gain_m = |way: &Vec3| dot(to_target, *way);
                         let goal_m = norm(to_target);
                         let met_m = met["distance"].as_f64().unwrap_or(goal_m);
-                        if let Some(target) = self.other_line(from, met_m) {
+                        // For `LeapLeg::into` without an explicit `reach` (point Leaps), an
+                        // obstacle standing directly behind `target` (within `OVERSHOOT_GUARD_M`)
+                        // does not block the approach lane: switch to a conservative stop-short
+                        // before the rear wall instead of flying aside or overshooting into it.
+                        if guard_rear_wall && met_m >= goal_m {
+                            self.stop_short_m =
+                                (goal_m - met_m + SHORTEST_STOP_M).max(500.0);
+                            self.spare_s = RELEASE_SPARE_S;
+                            self.reach = None;
+                        } else if let Some(target) = self.other_line(from, met_m) {
                             self.target = target;
                             self.lines_tried += 1;
                         } else {
@@ -813,8 +841,16 @@ impl LeapLeg {
         };
         let Some(Some(lane)) = seen.next() else { return };
         let ahead = first(&lane, "ahead");
-        if let Some(after_m) = ahead["distance"].as_f64().filter(|m| *m < left_m - self.stop_short_m) {
-            self.stop_short_m = left_m - after_m + SHORTEST_STOP_M;
+        let overshoot_m = if self.stop_short_m == 0.0 && self.guard_rear_wall {
+            (lets_go_mps * 0.45).clamp(500.0, SHORTEST_STOP_M)
+        } else {
+            0.0
+        };
+        if let Some(after_m) = ahead["distance"]
+            .as_f64()
+            .filter(|m| *m < left_m - self.stop_short_m + overshoot_m)
+        {
+            self.stop_short_m = (left_m - after_m + SHORTEST_STOP_M).max(self.stop_short_m);
             self.ends_elsewhere("stops before what is in the way", self.stop_short_m, &ahead);
         }
         // A look that is so wide that it touches something from the start shows nothing at all, not even the object.
@@ -1577,5 +1613,55 @@ mod tests {
             clear_ahead.history().iter().any(|c| c.command == "activate_module"),
             "expected activate_module when straight ahead is free"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leap_into_stops_short_of_wall_directly_behind_target() {
+        let start = [0.0, 0.0, 0.0];
+        let target = [20_000.0, 0.0, 0.0];
+        let options = RunOptions::default();
+
+        let mut mock = gmind_client::MockClient::new();
+        mock.set_default("get_ship_stats", json!({"sections": []}));
+        mock.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true, "ball_id": "self-1", "position": start,
+                "velocity": [0.0, 0.0, 0.0], "forward": [1.0, 0.0, 0.0],
+                "speed": 0.0, "max_speed": 61.4
+            }),
+        );
+        mock.set_default(
+            "get_flight_input",
+            json!({"forward": [1.0, 0.0, 0.0], "guided": {"flight": "fly_to"}}),
+        );
+        mock.set_default("list_collision_objects", json!({"objects": []}));
+        mock.set_default("fly_to", json!({"ok": true}));
+        mock.set_default("activate_module", json!({"ok": true}));
+        // Wall stands 200 m BEHIND target (at 20,200 m, within OVERSHOOT_GUARD_M = 1,000 m).
+        mock.set_default(
+            "look_around",
+            json!({"looks": [
+                {"name": "ahead", "direction": [1.0, 0.0, 0.0], "distance": 20_200.0, "type_name": "Structure Hull"},
+                {"name": "left", "direction": [0.0, 0.0, 1.0], "distance": null}
+            ]}),
+        );
+
+        let mut leg = LeapLeg::into(&mut mock, json!(LEAP_ID), target, 2_061.4, &options)
+            .await
+            .with_rear_wall_guard();
+        assert_eq!(leg.stop_short_m, 0.0);
+        let _ = leg.look(&mut mock).await.unwrap();
+        let state = leg.look(&mut mock).await.unwrap();
+        assert!(
+            matches!(state, LegState::Flying(_)),
+            "expected Leap to engage with shortened stop margin before rear wall, got {state:?}"
+        );
+        assert!(
+            (leg.stop_short_m - 1_800.0).abs() < 1.0,
+            "wall 200 m behind target must set stop_short_m to 1,800 m (2 km before wall), got {}",
+            leg.stop_short_m
+        );
+        assert!(leg.reach.is_none(), "reach must clear when stopping short of rear wall");
     }
 }

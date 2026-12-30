@@ -671,25 +671,98 @@ fn past(here: Vec3, way: Vec3, center: Vec3, keep_m: f64) -> Option<Vec3> {
     })
 }
 
-/// Flies to a point, from `MULTIHOP_LEAP_MIN_M` on by Leap (or from `DRILL_LEAP_MIN_M` when a
-/// `< 12 km` leg would overheat at sublight speed and an online Leap can really Leap it).
+/// Flies to a point, from `MULTIHOP_LEAP_MIN_M` on by Leap (or from `DRILL_LEAP_MIN_M` in
+/// dangerous sunlight when an online Leap can fly it).
 pub(crate) async fn fly_point(
     client: &mut impl GhostClient,
     point: Vec3,
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    fly_point_with_leap(client, point, gap_m, false, ctx).await
+}
+
+/// Like [`fly_point`], optionally requiring a Leap (`require_leap = true`, from `Step::Travel`
+/// `leap: true`). When `require_leap` is set, refuses before leaving shade if the ship has no
+/// online Leap/boosters, is inside an enclosing structure, or is closer than `DRILL_LEAP_MIN_M`.
+pub(crate) async fn fly_point_with_leap(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    require_leap: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
     let ship = client.call("get_ship_state", json!({})).await.unwrap_or_default();
     let here = parse_vec3(&ship["position"]);
     if let Some(here_pos) = here {
         let dist_m = norm(sub(point, here_pos));
+        if require_leap {
+            if dist_m < DRILL_LEAP_MIN_M {
+                return Err(NoWay(format!(
+                    "leap_required: target is {:.0} m away (minimum Leap distance is {:.0} m)",
+                    dist_m, DRILL_LEAP_MIN_M
+                ))
+                .into());
+            }
+            let fitted = client
+                .call("list_modules", json!({}))
+                .await
+                .ok()
+                .map(|m| ghost_world::wire::parse_fitted_modules(&m));
+            let has_ready_leap = fitted
+                .as_ref()
+                .is_some_and(|f| f.has_online_leap && f.online_boosters > 0);
+            if !has_ready_leap {
+                return Err(NoWay(
+                    "leap_required: ship lacks an online Leap and online Leap Booster".into(),
+                )
+                .into());
+            }
+            let indoors = client
+                .call("list_collision_objects", json!({}))
+                .await
+                .ok()
+                .is_some_and(|listed| {
+                    listed["objects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|o| {
+                            o["type_name"] != "Dungeon Decor"
+                                && o["gap"].as_f64().is_some_and(|g| g <= 0.0)
+                                && o["radius"].as_f64().is_some_and(|r| r >= 100.0)
+                        })
+                });
+            if indoors {
+                return Err(NoWay(
+                    "leap_required: ship is inside an enclosing structure and cannot Leap".into(),
+                )
+                .into());
+            }
+            let style = TravelStyle {
+                min_leap_m: DRILL_LEAP_MIN_M,
+                leap_into: true,
+                plan_shaded: true,
+                require_leap: true,
+                leap_only: false,
+            };
+            let legs = travel_styled(client, &spot(point), gap_m, None, None, style, ctx).await?;
+            let arrival = ctx.seen.as_ref();
+            let external_k = arrival.map_or(0.0, |s| s.external_k);
+            let shaded = arrival.is_some_and(|s| s.is_shaded(ctx.options.limits.sunlit_k));
+            return Ok(json!({
+                "point": point,
+                "multihop": legs,
+                "external_k": external_k,
+                "shaded": shaded,
+            }));
+        }
         if dist_m >= MULTIHOP_LEAP_MIN_M {
             let legs = travel_point_multihop(client, point, gap_m, ctx).await?;
             return Ok(json!({"point": point, "multihop": legs}));
         }
-        if !ctx.options.override_escape
-            && !ctx.options.is_fleeing
-            && let Err(heat_err) = crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
+        if !ctx.options.override_escape && !ctx.options.is_fleeing {
+            let heat_check = crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
                 client,
                 here_pos,
                 point,
@@ -697,37 +770,42 @@ pub(crate) async fn fly_point(
                 false,
                 ctx,
             )
-            .await
-        {
-            // Look-back 656 Fix 2: when a hot 4-12 km leg has an online Leap, really Leap it
-            // via `min_leap_m = DRILL_LEAP_MIN_M` and `require_leap = true`; if Leap cannot
-            // engage (e.g. blocked or no cap), fail `too_hot` instead of flying sublight.
-            let has_leap = dist_m >= DRILL_LEAP_MIN_M
-                && client
-                    .call("list_modules", json!({}))
-                    .await
-                    .ok()
-                    .is_some_and(|m| ghost_world::wire::parse_fitted_modules(&m).has_online_leap);
-            if has_leap {
-                let style = TravelStyle {
-                    min_leap_m: DRILL_LEAP_MIN_M,
-                    plan_shaded: true,
-                    require_leap: true,
-                    ..TravelStyle::default()
-                };
-                let legs =
-                    travel_styled(client, &spot(point), gap_m, None, None, style, ctx).await?;
-                let arrival = ctx.seen.as_ref();
-                let external_k = arrival.map_or(0.0, |s| s.external_k);
-                let shaded = arrival.is_some_and(|s| s.is_shaded(ctx.options.limits.sunlit_k));
-                return Ok(json!({
-                    "point": point,
-                    "multihop": legs,
-                    "external_k": external_k,
-                    "shaded": shaded,
-                }));
+            .await;
+            // When a 4-12 km sunlit leg would overheat on engines (heat_check refused), Leap it
+            // with `require_leap = true` and `leap_into = true` if an online Leap + booster is
+            // fitted; otherwise fail `too_hot` in shade before moving.
+            if let Err(heat_err) = heat_check {
+                let has_leap = dist_m >= DRILL_LEAP_MIN_M
+                    && client
+                        .call("list_modules", json!({}))
+                        .await
+                        .ok()
+                        .is_some_and(|m| {
+                            let f = ghost_world::wire::parse_fitted_modules(&m);
+                            f.has_online_leap && f.online_boosters > 0
+                        });
+                if has_leap {
+                    let style = TravelStyle {
+                        min_leap_m: DRILL_LEAP_MIN_M,
+                        leap_into: true,
+                        plan_shaded: true,
+                        require_leap: true,
+                        leap_only: false,
+                    };
+                    let legs =
+                        travel_styled(client, &spot(point), gap_m, None, None, style, ctx).await?;
+                    let arrival = ctx.seen.as_ref();
+                    let external_k = arrival.map_or(0.0, |s| s.external_k);
+                    let shaded = arrival.is_some_and(|s| s.is_shaded(ctx.options.limits.sunlit_k));
+                    return Ok(json!({
+                        "point": point,
+                        "multihop": legs,
+                        "external_k": external_k,
+                        "shaded": shaded,
+                    }));
+                }
+                return Err(heat_err);
             }
-            return Err(heat_err);
         }
     }
     fly_point_direct(client, point, gap_m, ctx).await
@@ -1296,6 +1374,7 @@ pub(crate) async fn travel_point_hot_leap(
 ) -> Result<Value> {
     let style = TravelStyle {
         min_leap_m,
+        leap_into: true,
         plan_shaded: true,
         require_leap: true,
         ..TravelStyle::default()
@@ -1546,12 +1625,68 @@ async fn travel_styled_inner(
         }
         let leap_m = aim.map_or(0.0, |aim| norm(sub(aim, here)));
 
+        // In dangerous sunlight for open point travels (`to.radius == 0`, no rock `around`), drop
+        // the Leap threshold to DRILL_LEAP_MIN_M (4 km) when the remaining distance would reach
+        // warning temperature on engines (or when `require_leap` is set).
+        let sunlit_ext_k = if !snap.is_shaded(sunlit_k) {
+            Some(snap.external_k)
+        } else {
+            crate::exec::route::estimate_sunlit_external_k(&snap, destination, ctx.options)
+        };
+        let dangerous_sun_now = snap.overheat_at_k > 0.0
+            && sunlit_ext_k.is_some_and(|k| k >= snap.overheat_at_k);
+        let sublight_would_warn = dangerous_sun_now && {
+            let cruise = snap
+                .max_speed
+                .filter(|&v| v > 1.0 && v <= 500.0)
+                .unwrap_or(60.0)
+                .max(25.0);
+            let ext_k = sunlit_ext_k.unwrap_or(snap.external_k);
+            let tm = snap.thermal_model_for(ext_k);
+            let warn_k = (snap.overheat_at_k - ctx.limits.overheat_margin_k).max(100.0);
+            ghost_world::thermal::predict_temp_after(
+                snap.internal_k,
+                ext_k + tm.flight_offset_k,
+                dist / cruise,
+                tm.tau_heat_s,
+            ) >= warn_k
+        };
+        let effective_min_leap_m = if style.require_leap
+            || (to.radius == 0.0 && pass.is_none() && around.is_none() && sublight_would_warn)
+        {
+            style.min_leap_m.min(DRILL_LEAP_MIN_M)
+        } else {
+            style.min_leap_m
+        };
+
+        // For final sublight approaches (< effective_min_leap_m) to a point beside a structure in
+        // dangerous sunlight when a detour hook is configured, plan around the walls via
+        // `fly_planned` instead of letting the game's `fly_to(go_around: true)` detour away into
+        // overheating sun.
+        if dangerous_sun_now
+            && to.radius == 0.0
+            && !style.leap_only
+            && dist < effective_min_leap_m
+            && ctx.options.detour_hook.is_some()
+            && crate::exec::route::walls_within(client, dist.max(1_000.0)).await
+        {
+            match crate::exec::route::fly_planned(client, destination, gap_m, ctx).await? {
+                crate::exec::route::Flight::Flown(flown) => {
+                    let mut done = report(&snap, hops, leaps_used, 0.0);
+                    done["planned_approach"] = flown;
+                    return Ok(done);
+                }
+                crate::exec::route::Flight::NoWay(why) => return Err(NoWay(why).into()),
+                crate::exec::route::Flight::Unplanned => {}
+            }
+        }
+
         // A long leg goes by Leap when the ship has one online and the capacitor covers the distance.
         let mut leap_id: Option<Value> = None;
         let mut leap_speed_mps: Option<f64> = None;
         let mut recharging_for_mps: Option<f64> = None;
         let mut can_brake = false;
-        if beside.is_some() || leap_m >= style.min_leap_m {
+        if beside.is_some() || leap_m >= effective_min_leap_m {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
                     .await;
@@ -1685,6 +1820,16 @@ async fn travel_styled_inner(
                             );
                             let mut total_hops = 0usize;
                             let mut total_leaps = 0usize;
+                            // Pace the sub-leg start so the parent `evaluate_guard_chain` plus
+                            // the child `travel` startup do not burst over the game's rate limit.
+                            crate::exec::pace::wait_out(
+                                client,
+                                crate::exec::pace::up_to(
+                                    Duration::from_secs(2),
+                                    ctx.options.poll_interval,
+                                ),
+                            )
+                            .await;
                             for idx in 0..plan.legs.len() {
                                 let leg = &plan.legs[idx];
                                 if leg.is_cooling_stop {
@@ -1758,14 +1903,14 @@ async fn travel_styled_inner(
             if leap_id.is_none() {
                 log_sublight_leg(ctx.options, &snap, leg_target, why_not);
             }
-        } else if norm(sub(leg_target, here)) >= style.min_leap_m {
+        } else if norm(sub(leg_target, here)) >= effective_min_leap_m {
             log_sublight_leg(ctx.options, &snap, leg_target, "no room to Leap past what is in the way");
         }
 
-        if style.require_leap && leap_id.is_none() && dist >= style.min_leap_m {
+        if style.require_leap && leap_id.is_none() && dist >= effective_min_leap_m {
             let _ = client.call("stop", json!({})).await;
             return Err(NoWay(format!(
-                "too_hot: sunlit leg ({dist:.0} m) requires Leap, but Leap could not engage"
+                "leap_required: leg ({dist:.0} m) requires Leap, but Leap could not engage"
             ))
             .into());
         }
@@ -1790,6 +1935,12 @@ async fn travel_styled_inner(
         });
         order_flight(client, flight).await.context("fly_to multi-hop leg failed")?;
 
+        let use_point_leap_into = !style.leap_into
+            && dangerous_sun_now
+            && to.radius == 0.0
+            && pass.is_none()
+            && around.is_none()
+            && beside.is_none();
         let mut leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, reach })) => {
                 let body = pass.and_then(|pass| pass.ball_id).filter(|_| can_brake).map(str::to_owned);
@@ -1798,7 +1949,20 @@ async fn travel_styled_inner(
             (Some(id), None) if style.leap_into => {
                 let mps = leap_speed_mps.unwrap_or(7_000.0);
                 let reach = Sphere { center: leg_target, radius: gap_m.max(1_500.0) };
-                Some(LeapLeg::into(client, id, leg_target, mps, ctx.options).await.with_reach(reach))
+                let leg = LeapLeg::into(client, id, leg_target, mps, ctx.options)
+                    .await
+                    .with_reach(reach);
+                Some(if around.is_none() { leg.with_rear_wall_guard() } else { leg })
+            }
+            (Some(id), None) if use_point_leap_into => {
+                let mps = leap_speed_mps.unwrap_or(7_000.0);
+                let reach = Sphere { center: leg_target, radius: gap_m.max(500.0) };
+                Some(
+                    LeapLeg::into(client, id, leg_target, mps, ctx.options)
+                        .await
+                        .with_reach(reach)
+                        .with_rear_wall_guard(),
+                )
             }
             (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
             (None, _) => None,
@@ -1810,14 +1974,18 @@ async fn travel_styled_inner(
             Some(ref leap) => leap.tau_s,
             None => coast_tau_s(client).await,
         };
+        let initial_shade = snap.is_shaded(sunlit_k).then_some(here);
         let mut leg = TravelLeg {
             leap,
             target: leg_target,
             to: to.clone(),
             gap_m,
             leap_only: style.leap_only,
+            require_leap: style.require_leap,
             recharging_for_mps,
             tau_s,
+            last_shade_pos: initial_shade,
+            min_left_m: norm(sub(leg_target, here)),
         };
         // Look-back 699 Fix 1: while actively Leaping to a verified atlas shade (or finishing the
         // short post-Leap glide into it), tell ExecContext::read the planned arrival ETA so
@@ -1842,7 +2010,7 @@ async fn travel_styled_inner(
         } else if target_is_verified_shade
             && leaps_used > 0
             && met.is_none()
-            && dist < style.min_leap_m
+            && dist < effective_min_leap_m
         {
             let cruise = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
             let leg_dist = norm(sub(leg_target, here));
@@ -1890,9 +2058,45 @@ struct TravelLeg {
     gap_m: f64,
     /// Never fall back to a sublight crawl toward `target` if the Leap is refused.
     leap_only: bool,
+    /// Hard-fail (`leap_required`) instead of falling back to sublight engines if the Leap is refused.
+    require_leap: bool,
     /// Leap speed to resume at once the capacitor covers the distance left.
     recharging_for_mps: Option<f64>,
     tau_s: f64,
+    /// Most recent shaded ship position seen on this leg (for return-to-shade margin and retreat).
+    last_shade_pos: Option<Vec3>,
+    /// Closest distance to `target` seen during a sublight leg (detects `go_around` wandering away).
+    min_left_m: f64,
+}
+
+fn nearest_known_shade_point(
+    snap: &SafetySnapshot,
+    last_shade_pos: Option<Vec3>,
+    atlas: Option<&ghost_world::Atlas>,
+) -> Option<Vec3> {
+    let here = snap.position?;
+    let mut best: Option<(f64, Vec3)> = last_shade_pos.map(|p| (norm(sub(p, here)), p));
+    if let Some(sys) = atlas.and_then(|a| a.system(snap.solar_system_id)) {
+        for sh in &sys.shades {
+            let d = norm(sub(sh.point, here));
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, sh.point));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+async fn steer_to_shade_without_stop(client: &mut impl GhostClient, shade_pt: Vec3) {
+    let flight = json!({
+        "ball_id": 0,
+        "x": shade_pt[0],
+        "y": shade_pt[1],
+        "z": shade_pt[2],
+        "distance": 50.0,
+        "go_around": true,
+    });
+    let _ = order_flight(client, flight).await;
 }
 
 impl TravelLeg {
@@ -1944,6 +2148,11 @@ impl TravelLeg {
                 if wrap_salve(client, &snap, &ctx.limits, options).await {
                     snap.heat_immune = true;
                 }
+                if snap.is_shaded(ctx.limits.sunlit_k)
+                    && let Some(pos) = snap.position
+                {
+                    self.last_shade_pos = Some(pos);
+                }
                 if let Err(reasons) = check_step_snapshot(
                     client,
                     &snap,
@@ -1953,6 +2162,29 @@ impl TravelLeg {
                 ) {
                     if let Some(ref mut leap) = self.leap {
                         leap.release(client).await;
+                    }
+                    let heat_only = !reasons.is_empty()
+                        && reasons.iter().all(|r| {
+                            r.contains("internal temperature")
+                                || r.contains("too_hot")
+                                || r.contains("heat")
+                        });
+                    if heat_only
+                        && let Some(shade_pt) = nearest_known_shade_point(
+                            &snap,
+                            self.last_shade_pos,
+                            options.atlas.as_ref(),
+                        )
+                        && snap
+                            .position
+                            .is_some_and(|here| norm(sub(shade_pt, here)) < DRILL_LEAP_MIN_M)
+                    {
+                        steer_to_shade_without_stop(client, shade_pt).await;
+                        return Err(NoWay(format!(
+                            "aborted during multi-hop travel: {}",
+                            reasons.join("; ")
+                        ))
+                        .into());
                     }
                     return Err(break_off(client, "aborted during multi-hop travel", &reasons).await);
                 }
@@ -1977,6 +2209,13 @@ impl TravelLeg {
                         ctx.shaded_leap_plan = None;
                         wait = poll;
                         log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
+                        if self.require_leap {
+                            let _ = client.call("stop", json!({})).await;
+                            return Err(NoWay(format!(
+                                "leap_required: Leap was refused ({err:#}); refusing to fly on engines"
+                            ))
+                            .into());
+                        }
                         if self.leap_only {
                             let _ = client.call("stop", json!({})).await;
                             return Ok(());
@@ -1995,6 +2234,7 @@ impl TravelLeg {
                 }
                 continue;
             }
+            let mut left_m_now = f64::INFINITY;
             if let Some(pos) = snap.position {
                 let to_go_m = to_go_m(pos);
                 if to_go_m <= 50.0 {
@@ -2002,6 +2242,70 @@ impl TravelLeg {
                 }
                 wait = arrival_due(to_go_m, 50.0, snap.speed, self.tau_s, poll);
                 let left_m = norm(sub(self.target, pos));
+                left_m_now = left_m;
+                if left_m < self.min_left_m {
+                    self.min_left_m = left_m;
+                }
+                if !snap.heat_immune
+                    && !options.override_escape
+                    && !options.is_fleeing
+                    && snap.overheat_at_k > 0.0
+                    && snap.external_k >= snap.overheat_at_k
+                    && let Some(shade_pt) = nearest_known_shade_point(
+                        &snap,
+                        self.last_shade_pos,
+                        options.atlas.as_ref(),
+                    )
+                {
+                    let retreat_dist = norm(sub(shade_pt, pos));
+                    // Use true sublight cruise speed rather than an elevated post-Leap coast speed.
+                    let cruise = snap
+                        .max_speed
+                        .filter(|&v| v > 1.0 && v <= 500.0)
+                        .unwrap_or(50.0)
+                        .max(25.0);
+                    let target_is_shade = crate::exec::route::is_known_atlas_shade(
+                        options.atlas.as_ref(),
+                        snap.solar_system_id,
+                        self.target,
+                    );
+                    let thermal = snap.thermal_model_for(snap.external_k);
+                    let warning_k = (snap.overheat_at_k - ctx.limits.overheat_margin_k).max(100.0);
+                    let retreat_s = retreat_dist / cruise + 6.0;
+                    let retreat_peak_k = ghost_world::thermal::predict_temp_after(
+                        snap.internal_k,
+                        snap.external_k + thermal.flight_offset_k,
+                        retreat_s,
+                        thermal.tau_heat_s,
+                    );
+                    let target_peak_k = if target_is_shade {
+                        ghost_world::thermal::predict_temp_after(
+                            snap.internal_k,
+                            snap.external_k + thermal.flight_offset_k,
+                            left_m / cruise + 2.0,
+                            thermal.tau_heat_s,
+                        )
+                    } else {
+                        f64::INFINITY
+                    };
+                    // Only trigger a sublight return-to-shade retreat when `shade_pt` is a nearby
+                    // sublight shade (< DRILL_LEAP_MIN_M) and closer than the remaining target
+                    // distance (so a post-Leap final approach to an unrecorded point never aborts
+                    // 400 m from arrival to fly sublight backward toward a multi-km departure shade).
+                    if retreat_dist > 50.0
+                        && retreat_dist < DRILL_LEAP_MIN_M
+                        && retreat_dist < left_m
+                        && retreat_peak_k >= warning_k
+                        && (!target_is_shade || target_peak_k >= warning_k)
+                    {
+                        steer_to_shade_without_stop(client, shade_pt).await;
+                        return Err(NoWay(format!(
+                            "too_hot: return-to-shade margin reached ({:.0} K internal, nearest shade {:.0} m at {:.0} m/s would reach {:.0} K >= {:.0} K); retreating to shade",
+                            snap.internal_k, retreat_dist, cruise, retreat_peak_k, warning_k
+                        ))
+                        .into());
+                    }
+                }
                 if let Some(leap_mps) = self.recharging_for_mps
                     && left_m >= MULTIHOP_LEAP_MIN_M
                 {
@@ -2013,6 +2317,34 @@ impl TravelLeg {
                 }
             }
             let flight = client.call("get_flight_input", json!({})).await?;
+            if !snap.heat_immune
+                && !options.override_escape
+                && !options.is_fleeing
+                && snap.overheat_at_k > 0.0
+                && snap.external_k >= snap.overheat_at_k
+                && flight["guided"]["detours"].as_u64().unwrap_or(0) > 0
+                && left_m_now.is_finite()
+                && left_m_now > self.min_left_m + 200.0
+            {
+                if let Some(shade_pt) = nearest_known_shade_point(
+                    &snap,
+                    self.last_shade_pos,
+                    options.atlas.as_ref(),
+                )
+                .filter(|&p| {
+                    snap.position
+                        .is_some_and(|here| norm(sub(p, here)) < DRILL_LEAP_MIN_M)
+                }) {
+                    steer_to_shade_without_stop(client, shade_pt).await;
+                } else {
+                    let _ = client.call("stop", json!({})).await;
+                }
+                return Err(NoWay(format!(
+                    "too_hot: guided fly_to detoured away from target ({:.0} m -> {:.0} m) in {:.0} K sunlight",
+                    self.min_left_m, left_m_now, snap.external_k
+                ))
+                .into());
+            }
             if flight["guided"]["flight"].is_null() {
                 return Ok(());
             }

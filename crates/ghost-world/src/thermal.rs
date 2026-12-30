@@ -1413,9 +1413,193 @@ pub fn trip_heat(ship: &TripHeatShip, legs: &[TripHeatLeg]) -> Result<TripHeat, 
     })
 }
 
+/// Turn-to-align overhead (s) before a Leap engages (live logs show ~1.1 to 2.5 s).
+pub const LEAP_ALIGN_OVERHEAD_S: f64 = 2.0;
+/// Expected residual sublight engine approach distance (m) after a `LeapLeg::into` point Leap
+/// (release latency and coast scatter along the line; capped at 15% of leg distance).
+pub const LEAP_INTO_RESIDUAL_TAIL_M: f64 = 400.0;
+/// Residual sublight engine approach distance (m) when a Leap stops short of a wall or obstacle.
+pub const LEAP_STOP_SHORT_TAIL_M: f64 = 2_000.0;
+
+/// Builds the ordered `TripHeatLeg` sequence for flying `distance_m` through `external_k` as
+/// `gmind` actually flies it: either a Leap (turn/align + Leap/coast + residual sublight engine
+/// tail at `cruise_speed_mps`), or a pure sublight engine leg.
+///
+/// Both `gmind` and the fleet coordinator call this helper so pre-departure heat checks count the
+/// real Leap plus engine tail rather than Leap time alone.
+pub fn point_flight_heat_legs(
+    params: &crate::leap::LeapShipParams,
+    distance_m: f64,
+    gap_m: f64,
+    external_k: Option<f64>,
+    use_leap: bool,
+    residual_tail_m: f64,
+    label: Option<String>,
+) -> Vec<TripHeatLeg> {
+    let dist_m = distance_m.max(0.0);
+    let gap = gap_m.max(0.0);
+    let cruise_mps = params.cruise_speed_mps.max(25.0);
+    if !use_leap || dist_m <= gap {
+        let run_m = (dist_m - gap).max(0.0);
+        let dur_s = if run_m > 0.0 { run_m / cruise_mps + 2.0 } else { 0.0 };
+        return vec![TripHeatLeg {
+            external_k,
+            seconds: dur_s,
+            offset: HeatOffsetMode::Sublight,
+            starts_cast: false,
+            is_landing: false,
+            label,
+        }];
+    }
+
+    let tail_m = residual_tail_m.max(0.0).min(dist_m * 0.25);
+    let leap_d = (dist_m - tail_m).max(0.0);
+    let kin = crate::leap::simulate_leap_leg(params, leap_d, 0.0, 0.2, false);
+    let base_label = label.unwrap_or_else(|| "flight leg".to_owned());
+    let mut legs = Vec::with_capacity(4);
+    legs.push(TripHeatLeg {
+        external_k,
+        seconds: LEAP_ALIGN_OVERHEAD_S,
+        offset: HeatOffsetMode::Sublight,
+        starts_cast: false,
+        is_landing: false,
+        label: Some(format!("{base_label} (align)")),
+    });
+    if kin.hold_s > 0.0 {
+        legs.push(TripHeatLeg {
+            external_k,
+            seconds: kin.hold_s,
+            offset: HeatOffsetMode::Leap,
+            starts_cast: false,
+            is_landing: false,
+            label: Some(format!("{base_label} (leap hold)")),
+        });
+    }
+    if kin.decel_s > 0.0 {
+        legs.push(TripHeatLeg {
+            external_k,
+            seconds: kin.decel_s,
+            offset: HeatOffsetMode::Idle,
+            starts_cast: false,
+            is_landing: false,
+            label: Some(format!("{base_label} (leap coast)")),
+        });
+    }
+    let tail_run_m = (tail_m - gap).max(0.0);
+    if tail_run_m > 0.0 {
+        legs.push(TripHeatLeg {
+            external_k,
+            seconds: tail_run_m / cruise_mps,
+            offset: HeatOffsetMode::Sublight,
+            starts_cast: false,
+            is_landing: false,
+            label: Some(format!("{base_label} (engine tail {:.0} m)", tail_run_m)),
+        });
+    }
+    legs
+}
+
+/// Simulates total flight time (s), peak internal temperature (K), and capacitor burn (MJ) for one
+/// point-to-point leg using [`point_flight_heat_legs`] (align + Leap with `leap_offset_k` +
+/// residual sublight engine tail with `flight_offset_k`).
+pub fn simulate_point_flight_thermal(
+    params: &crate::leap::LeapShipParams,
+    thermal: &ThermalModel,
+    start_internal_k: f64,
+    distance_m: f64,
+    gap_m: f64,
+    use_leap: bool,
+    residual_tail_m: f64,
+) -> (f64, f64, f64) {
+    let legs = point_flight_heat_legs(
+        params,
+        distance_m,
+        gap_m,
+        Some(thermal.sunlit_external_k),
+        use_leap,
+        residual_tail_m,
+        None,
+    );
+    let mut cur_k = start_internal_k;
+    let mut peak_k = start_internal_k;
+    let mut total_s = 0.0;
+    for leg in &legs {
+        let eq = thermal.sunlit_external_k + thermal.offset_for_mode(leg.offset);
+        let tau = if eq >= cur_k { thermal.tau_heat_s } else { thermal.tau_cool_s };
+        cur_k = predict_temp_after(cur_k, eq, leg.seconds, tau);
+        peak_k = peak_k.max(cur_k);
+        total_s += leg.seconds;
+    }
+    let cap_used_mj = if use_leap {
+        let tail_m = residual_tail_m.max(0.0).min(distance_m.max(0.0) * 0.25);
+        crate::leap::simulate_leap_leg(params, (distance_m - tail_m).max(0.0), 0.0, 0.2, false)
+            .cap_used_mj
+    } else {
+        0.0
+    };
+    (total_s, peak_k, cap_used_mj)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_flight_heat_legs_counts_leap_and_residual_engine_tail() {
+        let params = crate::leap::LeapShipParams {
+            mass_kg: 1_750_000.0,
+            agility: 2.1,
+            cruise_speed_mps: 61.35,
+            leap_speed_mps: 2_061.4,
+            cap_mj: 257.0,
+            cap_max_mj: 257.0,
+            leap_cap_drain_mw: 2.0,
+            fuel_units: 700.0,
+            leap_fuel_rate_per_s: 0.03,
+            brake_decel_mps2: 0.0,
+            has_online_leap: true,
+            online_boosters: 2,
+        };
+        let thermal = ThermalModel { sunlit_external_k: 666.2, ..ThermalModel::default() };
+        let (_, peak_into_k, _) = simulate_point_flight_thermal(
+            &params,
+            &thermal,
+            11.4,
+            19_900.0,
+            20.0,
+            true,
+            LEAP_INTO_RESIDUAL_TAIL_M,
+        );
+        let (_, peak_long_tail_k, _) = simulate_point_flight_thermal(
+            &params,
+            &thermal,
+            11.4,
+            19_900.0,
+            20.0,
+            true,
+            2_600.0,
+        );
+        assert!(
+            peak_into_k < 450.0,
+            "LeapLeg::into 800 m tail must stay below 450 K warning: {peak_into_k:.1} K"
+        );
+        assert!(
+            peak_long_tail_k > 490.0,
+            "2.6 km engine tail must expose overheat risk in pre-flight check: {peak_long_tail_k:.1} K"
+        );
+        let legs = point_flight_heat_legs(
+            &params,
+            19_900.0,
+            20.0,
+            Some(666.2),
+            true,
+            2_600.0,
+            Some("19.9km hop".into()),
+        );
+        let ship = TripHeatShip { internal_k: 11.4, thermal, ..TripHeatShip::default() };
+        let th = trip_heat(&ship, &legs).unwrap();
+        assert!(th.peak_k > 490.0, "trip_heat must match tail peak: {th:?}");
+    }
 
     #[test]
     fn empirical_heating_to_overheat_is_58_seconds() {

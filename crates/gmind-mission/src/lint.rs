@@ -385,6 +385,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 point,
                 gap,
                 shade,
+                ..
             } => {
                 if target.is_none() && point.is_none() {
                     diagnostics.push(Diagnostic {

@@ -1068,6 +1068,7 @@ async fn resolve_step(
             target: Some(target),
             gap,
             shade,
+            leap,
             ..
         } => {
             let resolved = resolve_target(client, target).await?;
@@ -1076,6 +1077,7 @@ async fn resolve_step(
                 point: None,
                 gap: *gap,
                 shade: *shade,
+                leap: *leap,
             };
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(

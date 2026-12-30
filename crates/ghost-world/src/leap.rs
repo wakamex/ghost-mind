@@ -607,24 +607,30 @@ pub fn plan_shaded_transit(
     let can_leap = ship.has_online_leap && ship.online_boosters > 0 && ship.leap_speed_mps > 200.0;
     let cruise_mps = ship.cruise_speed_mps.max(25.0);
 
-    let leg_flight_and_cap = |d: f64| -> (f64, f64) {
+    let leg_thermal_and_cap = |start_k: f64, d: f64| -> (f64, f64, f64) {
         let hot_short_leap = d >= crate::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M
             && sunlit_eq >= warning_k
             && predict_temp_after(cool_k, sunlit_eq, d / cruise_mps, thermal.tau_heat_s)
                 >= warning_k;
-        if can_leap && (d >= MIN_LEAP_DISTANCE_M || hot_short_leap) {
-            let kin = simulate_leap_leg(ship, d, gap_m, 0.8, false);
-            (kin.total_flight_s + 2.0, kin.cap_used_mj)
-        } else {
-            (d / cruise_mps, 0.0)
-        }
+        let use_leap = can_leap && (d >= MIN_LEAP_DISTANCE_M || hot_short_leap);
+        crate::thermal::simulate_point_flight_thermal(
+            ship,
+            thermal,
+            start_k,
+            d,
+            gap_m,
+            use_leap,
+            crate::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
+        )
     };
 
     let cooled_time_to_warn = seconds_to_temp(cool_k, sunlit_eq, warning_k, thermal.tau_heat_s);
     let max_therm_dist = if cooled_time_to_warn.is_finite() {
         let speed = if can_leap { ship.leap_speed_mps.max(cruise_mps) } else { cruise_mps };
         let overhead_s = if can_leap {
-            ship.stop_time_s(speed, cruise_mps.max(50.0), false) + 2.5
+            ship.stop_time_s(speed, cruise_mps.max(50.0), false)
+                + crate::thermal::LEAP_ALIGN_OVERHEAD_S
+                + crate::thermal::LEAP_INTO_RESIDUAL_TAIL_M / cruise_mps
         } else {
             0.0
         };
@@ -640,9 +646,8 @@ pub fn plan_shaded_transit(
     let max_single_leg_m = max_therm_dist.min(max_cap_dist);
 
     let direct_d = norm(sub(goal, start));
-    let (direct_flight_s, direct_cap_mj) = leg_flight_and_cap(direct_d);
-    let direct_peak_k =
-        predict_temp_after(initial_internal_k, sunlit_eq, direct_flight_s, thermal.tau_heat_s);
+    let (direct_flight_s, direct_peak_k, direct_cap_mj) =
+        leg_thermal_and_cap(initial_internal_k, direct_d);
     let direct_cap_ok = !can_leap
         || direct_cap_mj <= 0.0
         || ship.cap_max_mj <= 0.0
@@ -703,7 +708,7 @@ pub fn plan_shaded_transit(
             return None;
         }
         let start_k = if u == 0 { initial_internal_k } else { cool_k };
-        let (flight_s, cap_used_mj) = leg_flight_and_cap(d);
+        let (flight_s, peak_k, cap_used_mj) = leg_thermal_and_cap(start_k, d);
         let cap_budget = if u == 0 {
             ship.cap_mj.max(0.0)
         } else {
@@ -712,7 +717,6 @@ pub fn plan_shaded_transit(
         if can_leap && cap_used_mj > 0.0 && ship.cap_max_mj > 0.0 && cap_used_mj > cap_budget * 0.90 {
             return None;
         }
-        let peak_k = predict_temp_after(start_k, sunlit_eq, flight_s, thermal.tau_heat_s);
         if peak_k >= warning_k {
             return None;
         }

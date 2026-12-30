@@ -157,7 +157,9 @@ async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
     ] {
         let mut game = LeapGame::new([501_100.0, 0.0, 0.0], [0.0; 3], 0.0);
         (game.rock, game.others) = (Some((rock, 1_000.0)), vec![("rock-2", other, 1_000.0)]);
-        game.sunny_k = 300.0;
+        // Keep the ship cool enough that a 100 km goal Leap in 560 K sun (with Leap engine heat
+        // and residual tail counted) stays below the 450 K warning line while testing company escape.
+        game.sunny_k = 200.0;
         let dir = temp_dir(tag);
         mission.inspect(|steps| put_on_stack(&dir, steps));
         if tag == "next_round" {
@@ -3785,6 +3787,363 @@ async fn rejoin_after_drop_restores_online_modules_stops_coasting_raises_shield_
         "unshielded ship on rejoin must raise Displacement Shield first"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn replay_1715_hot_leap_into_and_leap_required_and_detour_abort_without_stop() {
+    // 1. Replay of the 19.9 km sunlit hop from 11.4 K in 666.2 K sun (61.4 m/s engines, ~2 km/s
+    //    Leap): with LeapLeg::into enabled for point Leaps, the ship lands close to the target
+    //    instead of crawling 2.6-3.6 km on engines and finishes well below the 450 K warning line.
+    let start = [1.0e9, 0.0, 0.0];
+    let dest = [1.0e9, 19_900.0, 0.0];
+    let mut game = LeapGame::new(start, dest, 0.0);
+    game.rock = Some(([start[0] - 500.0, start[1], start[2]], 300.0));
+    game.others.push(("dest-shade", [dest[0] - 1_200.0, dest[1], dest[2]], 800.0));
+    (game.sun_k, game.sunny_k, game.shade_k) = (666.2, 220.0, 2.7);
+    game.ship.internal_k = 11.4;
+    let opts = RunOptions::default();
+    let mut ctx = crate::exec::ExecContext::new(0.0, &opts);
+    let out = crate::exec::nav::fly_point_with_leap(&mut game, dest, 20.0, true, &mut ctx)
+        .await
+        .expect("19.9 km LeapLeg::into hop with clear lane must succeed below 450 K");
+    assert!(
+        out["multihop"]["leaps_used"].as_u64().unwrap_or(0) >= 1,
+        "19.9 km hop must use Leap: {out:?}"
+    );
+    assert!(
+        game.engaged.len() == 1 && !game.released.is_empty(),
+        "expected a single clean Leap engagement and release"
+    );
+    // Any post-Leap sublight correction (after coasting to rest) must be short (< 1.5 km),
+    // not the old 2.6-3.6 km engine crawl left by LeapLeg::toward.
+    if game.flown_from.len() > 1 {
+        let post_coast_tail_m = norm(sub(dest, game.flown_from[1].1));
+        assert!(
+            post_coast_tail_m < 1_500.0,
+            "LeapLeg::into must leave a short residual tail (< 1.5 km), got {post_coast_tail_m:.0} m"
+        );
+    }
+
+    // 2. Step::Travel with `leap: true` parses cleanly, refuses in shade before moving when the
+    //    ship has no Leap/boosters or is < 4 km away, and aborts instead of crawling on engines
+    //    when Leap engagement is refused (`most_leaps = 0`).
+    let step: crate::step::Step = serde_json::from_value(json!({
+        "do": "travel",
+        "point": dest,
+        "gap": 20.0,
+        "leap": true
+    }))
+    .unwrap();
+    assert!(matches!(step, crate::step::Step::Travel { leap: Some(true), .. }));
+
+    let mut no_leap = MockClient::new();
+    crate::runner::tests::seed_safe_space(&mut no_leap);
+    no_leap.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": start, "speed": 0.0, "max_speed": 61.4}),
+    );
+    no_leap.set_default("list_modules", json!({"modules": []}));
+    let mut ctx_no_leap = crate::exec::ExecContext::new(0.0, &opts);
+    let err_no_leap = crate::exec::nav::fly_point_with_leap(&mut no_leap, dest, 20.0, true, &mut ctx_no_leap)
+        .await
+        .expect_err("leap: true without online Leap/booster must refuse in shade");
+    assert!(
+        format!("{err_no_leap:#}").contains("leap_required"),
+        "expected leap_required error, got {err_no_leap:#}"
+    );
+    assert!(
+        no_leap.history().iter().all(|c| c.command != "fly_to"),
+        "must refuse leap_required before sending any fly_to"
+    );
+
+    let mut refused_game = LeapGame::new(start, dest, 0.0);
+    refused_game.rock = Some(([start[0] - 500.0, start[1], start[2]], 300.0));
+    (refused_game.sun_k, refused_game.sunny_k, refused_game.shade_k) = (666.2, 220.0, 2.7);
+    refused_game.most_leaps = 0;
+    let mut ctx_refused = crate::exec::ExecContext::new(0.0, &opts);
+    let err_refused =
+        crate::exec::nav::fly_point_with_leap(&mut refused_game, dest, 20.0, true, &mut ctx_refused)
+            .await
+            .expect_err("leap: true must abort on LegState::Refused instead of crawling on engines");
+    assert!(
+        format!("{err_refused:#}").contains("leap_required"),
+        "expected leap_required on Leap refusal, got {err_refused:#}"
+    );
+
+    // 3. Sublight fly_to(go_around: true) detouring away from target in 666.2 K sunlight aborts
+    //    immediately and steers straight toward the shade just left WITHOUT calling `stop`.
+    let shade_pt = [1.0e9, 0.0, 0.0];
+    let target_pt = [1.0e9, 700.0, 0.0];
+    let mut detour_mock = MockClient::new();
+    crate::runner::tests::seed_safe_space(&mut detour_mock);
+    detour_mock.set_default("fly_to", json!({"ok": true}));
+    detour_mock.set_default("stop", json!({"ok": true}));
+    detour_mock.set_default("list_modules", json!({"modules": []}));
+    detour_mock.set_default("list_collision_objects", json!({"objects": []}));
+    // Initial read at shade_pt (2.7 K), then ship flies away to y = -300 m (1,000 m from target,
+    // > 200 m farther than min_left_m = 700 m) in 666.2 K sun with `detours: 1`.
+    detour_mock.push_reply(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": shade_pt, "speed": 0.0, "max_speed": 61.4}),
+    );
+    detour_mock.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [1.0e9, -300.0, 0.0], "speed": 61.4, "max_speed": 61.4}),
+    );
+    detour_mock.push_reply(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 290.0, "overheat_at": 500.0}),
+    );
+    detour_mock.set_default(
+        "get_temperature",
+        json!({"external": 666.2, "internal": 310.0, "overheat_at": 500.0}),
+    );
+    detour_mock.set_default(
+        "get_flight_input",
+        json!({"forward": [0.0, -1.0, 0.0], "guided": {"flight": "fly_to", "detours": 1}}),
+    );
+    let mut ctx_detour = crate::exec::ExecContext::new(0.0, &opts);
+    let err_detour =
+        crate::exec::nav::travel_point_multihop(&mut detour_mock, target_pt, 20.0, &mut ctx_detour)
+            .await
+            .expect_err("detour wandering away in 666.2 K sun must abort immediately");
+    assert!(
+        format!("{err_detour:#}").contains("detoured away"),
+        "expected detour-away abort, got {err_detour:#}"
+    );
+    assert!(
+        detour_mock.history().iter().all(|c| c.command != "stop"),
+        "heat detour retreat to known shade must hand straight over to fly_to without braking via stop"
+    );
+    let last_fly = detour_mock
+        .history()
+        .iter()
+        .rev()
+        .find(|c| c.command == "fly_to")
+        .expect("must issue retreat fly_to toward shade_pt");
+    assert_eq!(last_fly.arguments["y"].as_f64(), Some(shade_pt[1]));
+
+    // 4. Look-back 768 Fix 3: return-to-shade margin guard turns back BEFORE 450 K (e.g. 370 K at
+    //    600 m from shade at 61.4 m/s -> 600/61.4 + 6 = 15.8 s -> predicted arrival ~462 K >= 450 K)
+    //    and steers straight back to shade without calling `stop`.
+    let mut margin_mock = MockClient::new();
+    crate::runner::tests::seed_safe_space(&mut margin_mock);
+    margin_mock.set_default("fly_to", json!({"ok": true}));
+    margin_mock.set_default("stop", json!({"ok": true}));
+    margin_mock.set_default("list_modules", json!({"modules": []}));
+    margin_mock.set_default("list_collision_objects", json!({"objects": []}));
+    margin_mock.push_reply(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": shade_pt, "speed": 0.0, "max_speed": 61.4}),
+    );
+    margin_mock.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [1.0e9, 600.0, 0.0], "speed": 61.4, "max_speed": 61.4}),
+    );
+    margin_mock.push_reply(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 290.0, "overheat_at": 500.0}),
+    );
+    margin_mock.set_default(
+        "get_temperature",
+        json!({"external": 666.2, "internal": 370.0, "overheat_at": 500.0}),
+    );
+    margin_mock.set_default(
+        "get_flight_input",
+        json!({"forward": [0.0, 1.0, 0.0], "guided": {"flight": "fly_to", "detours": 0}}),
+    );
+    let mut ctx_margin = crate::exec::ExecContext::new(0.0, &opts);
+    let err_margin = crate::exec::nav::travel_point_multihop(
+        &mut margin_mock,
+        [1.0e9, 2_500.0, 0.0],
+        20.0,
+        &mut ctx_margin,
+    )
+    .await
+    .expect_err("return-to-shade margin guard must turn back before 450 K");
+    assert!(
+        format!("{err_margin:#}").contains("return-to-shade margin"),
+        "expected return-to-shade margin abort, got {err_margin:#}"
+    );
+    assert!(
+        margin_mock.history().iter().all(|c| c.command != "stop"),
+        "return-to-shade margin retreat must hand straight over without braking via stop"
+    );
+
+    // 5. Look-back 768 Fix 1: two-step order (19.9 km travel + 4,272 m route) in 666 K sun with
+    //    0 Salves is refused in shade even when the final point is a known atlas shade, whereas a
+    //    single 17.1 km Leap leg from 9.3 K stays below 450 K.
+    let params = ghost_world::leap::LeapShipParams {
+        mass_kg: 1_750_000.0,
+        agility: 2.1,
+        cruise_speed_mps: 61.35,
+        leap_speed_mps: 2_061.4,
+        cap_mj: 257.0,
+        cap_max_mj: 257.0,
+        leap_cap_drain_mw: 2.0,
+        fuel_units: 740.0,
+        leap_fuel_rate_per_s: 0.03,
+        brake_decel_mps2: 0.0,
+        has_online_leap: true,
+        online_boosters: 2,
+    };
+    let thermal = ghost_world::thermal::ThermalModel {
+        sunlit_external_k: 666.2,
+        ..ghost_world::thermal::ThermalModel::default()
+    };
+    let mut two_step_legs = ghost_world::thermal::point_flight_heat_legs(
+        &params,
+        19_900.0,
+        20.0,
+        Some(666.2),
+        true,
+        ghost_world::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
+        Some("step 1 travel".into()),
+    );
+    two_step_legs.extend(ghost_world::thermal::point_flight_heat_legs(
+        &params,
+        4_272.0,
+        20.0,
+        Some(666.2),
+        false,
+        0.0,
+        Some("step 2 route".into()),
+    ));
+    let th_ship = ghost_world::thermal::TripHeatShip {
+        internal_k: 9.3,
+        thermal,
+        ..ghost_world::thermal::TripHeatShip::default()
+    };
+    let th_two = ghost_world::thermal::trip_heat(&th_ship, &two_step_legs).unwrap();
+    assert!(
+        th_two.peak_k >= 550.0,
+        "19.9 km Leap + 4,272 m engine route must predict >= 550 K peak: {th_two:?}"
+    );
+    let one_step_17km = ghost_world::thermal::point_flight_heat_legs(
+        &params,
+        17_100.0,
+        20.0,
+        Some(666.2),
+        true,
+        ghost_world::thermal::LEAP_INTO_RESIDUAL_TAIL_M,
+        Some("17.1 km hop".into()),
+    );
+    let th_one = ghost_world::thermal::trip_heat(&th_ship, &one_step_17km).unwrap();
+    assert!(
+        th_one.peak_k < 450.0,
+        "17.1 km LeapLeg::into hop from 9.3 K must stay below 450 K: {th_one:?}"
+    );
+
+    // 6. Post-Leap final sublight approach (400 m from unrecorded point B, 320 K in 666.2 K sun)
+    //    when options.atlas holds departure Shade A 19.9 km away must NOT abort or fly backward
+    //    toward Shade A.
+    let mut atlas_dep_only = Atlas::default();
+    atlas_dep_only.system_mut(1).record_verified_shade(ghost_world::AtlasShade {
+        point: start,
+        occluder_ball_id: "dep-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: "departure shade 19.9 km away".into(),
+    });
+    let opts_atlas = RunOptions { atlas: Some(atlas_dep_only), ..RunOptions::default() };
+    let mut post_leap_mock = MockClient::new();
+    crate::runner::tests::seed_safe_space(&mut post_leap_mock);
+    post_leap_mock.set_default("fly_to", json!({"ok": true}));
+    post_leap_mock.set_default("stop", json!({"ok": true}));
+    post_leap_mock.set_default("list_modules", json!({"modules": []}));
+    post_leap_mock.set_default("list_collision_objects", json!({"objects": []}));
+    post_leap_mock.push_reply(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [1.0e9, 19_500.0, 0.0], "speed": 61.4, "max_speed": 61.4}),
+    );
+    post_leap_mock.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": dest, "speed": 0.0, "max_speed": 61.4}),
+    );
+    post_leap_mock.set_default(
+        "get_temperature",
+        json!({"external": 666.2, "internal": 320.0, "overheat_at": 500.0}),
+    );
+    post_leap_mock.set_default(
+        "get_flight_input",
+        json!({"forward": [0.0, 1.0, 0.0], "guided": {"flight": null}}),
+    );
+    let mut ctx_post = crate::exec::ExecContext::new(0.0, &opts_atlas);
+    crate::exec::nav::travel_point_multihop(&mut post_leap_mock, dest, 20.0, &mut ctx_post)
+        .await
+        .expect("400 m post-Leap glide into unrecorded dest must not abort toward 19.9 km departure shade");
+    assert!(
+        post_leap_mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "fly_to")
+            .all(|c| c.arguments["y"].as_f64().is_some_and(|y| y > 10_000.0)),
+        "must never steer sublight backward to 19.9 km departure shade"
+    );
+
+    // 7. Multi-step goal [route(outside_door), travel(next_shade, leap=true)] starting inside an
+    //    enclosing structure must NOT falsely refuse step 2 as `leap_required: inside an enclosing
+    //    structure` because step 1 exits the structure first.
+    let (dir_ind, mut cfg_ind) = in_folder("indoors_then_leap");
+    cfg_ind.tick_interval = Duration::from_secs(1);
+    cfg_ind.max_ticks = 2;
+    let two_step_exit = json!([
+        {"do": "route", "point": [1.0e9, 500.0, 0.0], "gap": 50.0},
+        {"do": "travel", "point": [1.0e9, 20_500.0, 0.0], "gap": 50.0, "leap": true}
+    ]);
+    put_on_stack(&dir_ind, &two_step_exit.to_string());
+    let log_ind = dir_ind.join("indoors_leap.ndjson");
+    let sink_ind = crate::telemetry::LogSink::spawn(&log_ind, "gmind-daemon").unwrap();
+    let mut ind_mock = MockClient::new();
+    crate::runner::tests::seed_safe_space(&mut ind_mock);
+    ind_mock.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "ship_item_id": 8888, "solar_system_id": 1, "position": start, "speed": 0.0, "max_speed": 61.4}),
+    );
+    ind_mock.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 20.0, "overheat_at": 500.0}),
+    );
+    ind_mock.set_default(
+        "list_modules",
+        json!({"modules": [
+            {"module_id": 10, "type_name": "Leap", "online": true},
+            {"module_id": 11, "type_name": "Leap Booster", "online": true}
+        ]}),
+    );
+    ind_mock.set_default(
+        "list_collision_objects",
+        json!({"objects": [{"ball_id": "9001", "type_name": "Creche Structure", "gap": 0.0, "radius": 2000.0, "boxes": 10}]}),
+    );
+    ind_mock.set_default("fly_to", json!({"ok": true}));
+    ind_mock.set_default("stop", json!({"ok": true}));
+    let opts_ind = RunOptions {
+        log: Some(sink_ind.clone()),
+        poll_interval: Duration::from_millis(50),
+        ..RunOptions::default()
+    };
+    let _ = Box::pin(run_arbiter_daemon_session(
+        &mut ind_mock,
+        &cfg_ind,
+        &opts_ind,
+        0,
+        Arc::new(EventSignals::default()),
+        LeaseHeartbeat::new(),
+    ))
+    .await;
+    sink_ind.flush();
+    let failed_ind = named(&decisions(&log_ind), "goal_failed");
+    assert!(
+        failed_ind.iter().all(|f| {
+            !f["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("inside an enclosing structure")
+        }),
+        "route(outside) followed by travel(leap=true) must not refuse step 2 for starting indoors: {failed_ind:?}"
+    );
+}
+
 
 
 

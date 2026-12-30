@@ -337,6 +337,12 @@ pub enum Step {
         gap: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shade: Option<bool>,
+        /// When `true`, requires this leg to be Leaped; refuses before leaving shade if the ship
+        /// lacks an online Leap/booster or capacitor, is inside an enclosing structure, or is
+        /// closer than the minimum Leap distance, and aborts instead of crawling on engines if
+        /// Leap engagement is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leap: Option<bool>,
     },
     Route {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1825,8 +1831,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "travel",
         executable: true,
-        fields: "target ({type|category|ball_id}) OR point [x,y,z], gap?, shade?",
-        summary: "Fly to a target object, anti-sun shade point behind it (shade: true), or coordinate",
+        fields: "target ({type|category|ball_id}) OR point [x,y,z], gap?, shade?, leap?",
+        summary: "Fly to a target object, anti-sun shade point behind it (shade: true), or coordinate (leap: true requires Leap and refuses in shade if unavailable)",
     },
     StepDoc {
         kind: "route",
