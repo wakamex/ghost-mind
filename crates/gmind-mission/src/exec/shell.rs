@@ -440,18 +440,39 @@ fn is_respawn_transition_err(err: &anyhow::Error, code: &str) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct AutoRespawn {
     last_action: Option<(&'static str, Instant)>,
+    active_phase: bool,
+    last_probe: Option<Instant>,
     scope_denied: bool,
     reported_no_emergency: Option<String>,
     reported_ambiguous_chars: bool,
     last_error_key: Option<String>,
 }
 
+const AUTO_RESPAWN_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
 impl AutoRespawn {
     /// Clears per-incident deduplication flags once a normal in-space/docked tick succeeds.
     pub(crate) fn note_healthy_tick(&mut self) {
+        self.active_phase = false;
         self.reported_no_emergency = None;
         self.reported_ambiguous_chars = false;
         self.last_error_key = None;
+        if self.last_probe.is_none() {
+            self.last_probe = Some(Instant::now());
+        }
+    }
+
+    /// True while a death/respawn phase (`dying`, `death_screen`, `choosing_location`) was seen
+    /// and has not yet resolved back to a live ship.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active_phase
+    }
+
+    /// True when the periodic safety probe for silent death screens (for example after
+    /// `self_destruct` without a Pipe 1 event or tick error) is due.
+    pub(crate) fn probe_due(&self) -> bool {
+        self.last_probe
+            .is_some_and(|at| at.elapsed() >= AUTO_RESPAWN_PROBE_INTERVAL)
     }
 
     fn cooling_down(&self, command: &str) -> bool {
@@ -492,6 +513,59 @@ impl AutoRespawn {
         }
     }
 
+    /// Periodic safety probe run on live-looking ticks: checks `get_respawn_state` for silent
+    /// `dying` or `death_screen` states (e.g. after `self_destruct` with no event or tick error)
+    /// without ever issuing `respawn_at` while a live ship is in space.
+    pub(crate) async fn probe_death_screen_only(
+        &mut self,
+        client: &mut impl GhostClient,
+        options: &RunOptions,
+    ) -> bool {
+        self.last_probe = Some(Instant::now());
+        let Ok(state) = client.call("get_respawn_state", json!({})).await else {
+            return false;
+        };
+        match state["phase"].as_str().unwrap_or("") {
+            "dying" => {
+                self.active_phase = true;
+                true
+            }
+            "death_screen" => {
+                self.active_phase = true;
+                if self.scope_denied || self.cooling_down("sever_connection") {
+                    return true;
+                }
+                match client.call("sever_connection", json!({})).await {
+                    Ok(reply) => {
+                        self.last_action = Some(("sever_connection", Instant::now()));
+                        self.last_error_key = None;
+                        options.log_decision(
+                            "auto_respawn_severed",
+                            json!({
+                                "death": state["death"],
+                                "reply": reply,
+                            }),
+                        );
+                        options.say("death screen detected; severed connection to open respawn map");
+                    }
+                    Err(err) if is_character_scope_refusal(&err) => {
+                        self.note_scope_denied("sever_connection", &err, options);
+                    }
+                    Err(err) if is_respawn_transition_err(&err, "no_death_screen") => {}
+                    Err(err) => {
+                        self.last_action = Some(("sever_connection", Instant::now()));
+                        self.note_error("sever_connection", &err, options);
+                    }
+                }
+                true
+            }
+            _ => {
+                self.active_phase = false;
+                false
+            }
+        }
+    }
+
     /// Inspects `get_respawn_state` (and, when `check_char_select` is true and no death/respawn
     /// phase is active, `list_characters`) to recover from death or character selection without
     /// manual intervention. Returns `true` when the client is actively in a death/respawn or
@@ -504,10 +578,15 @@ impl AutoRespawn {
         check_char_select: bool,
         options: &RunOptions,
     ) -> bool {
+        self.last_probe = Some(Instant::now());
         if let Ok(state) = client.call("get_respawn_state", json!({})).await {
             match state["phase"].as_str().unwrap_or("") {
-                "dying" => return true,
+                "dying" => {
+                    self.active_phase = true;
+                    return true;
+                }
                 "death_screen" => {
+                    self.active_phase = true;
                     if self.scope_denied || self.cooling_down("sever_connection") {
                         return true;
                     }
@@ -540,6 +619,7 @@ impl AutoRespawn {
                         if self.scope_denied || self.cooling_down("respawn_at") {
                             return true;
                         }
+                        self.active_phase = true;
                         let args = json!({
                             "solar_system_id": choice.solar_system_id,
                             "spawn_index": choice.spawn_index,
@@ -548,6 +628,7 @@ impl AutoRespawn {
                         match client.call("respawn_at", args).await {
                             Ok(reply) => {
                                 self.last_action = Some(("respawn_at", Instant::now()));
+                                self.active_phase = false;
                                 self.reported_no_emergency = None;
                                 self.last_error_key = None;
                                 options.log_decision(
@@ -577,6 +658,7 @@ impl AutoRespawn {
                             }
                         }
                     } else {
+                        self.active_phase = true;
                         let offered: Vec<Value> = state["locations"]
                             .as_array()
                             .into_iter()
@@ -608,7 +690,9 @@ impl AutoRespawn {
                     }
                     return true;
                 }
-                _ => {}
+                _ => {
+                    self.active_phase = false;
+                }
             }
         }
 
@@ -1031,5 +1115,94 @@ mod tests {
             .filter(|v: &Value| v["name"] == "auto_respawn_scope_missing")
             .collect();
         assert_eq!(records.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_respawn_stays_active_from_dying_through_death_screen() {
+        let opts = RunOptions::default();
+        let mut client = MockClient::new();
+        client.push_reply("get_respawn_state", json!({"phase": "dying", "death": null, "locations": null}));
+        client.push_reply(
+            "get_respawn_state",
+            json!({"phase": "death_screen", "death": {"title": "Self-destructed"}, "locations": null}),
+        );
+        client.push_reply("get_respawn_state", json!({"phase": "none", "death": null, "locations": null}));
+        client.set_default("sever_connection", json!({"ok": true}));
+
+        let mut auto = AutoRespawn::default();
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, false, &opts).await);
+        assert!(auto.is_active(), "must stay active after dying phase so next tick polls death_screen");
+        assert!(auto.handle_respawn_or_char_select(&mut client, None, None, false, &opts).await);
+        assert!(auto.is_active());
+        assert_eq!(
+            client
+                .history()
+                .iter()
+                .filter(|c| c.command == "sever_connection")
+                .count(),
+            1,
+            "must call sever_connection as soon as phase transitions to death_screen"
+        );
+        assert!(!auto.handle_respawn_or_char_select(&mut client, None, None, false, &opts).await);
+        assert!(!auto.is_active(), "must clear active_phase once respawn finishes");
+
+        // Live-looking periodic probe catches death_screen, latches active_phase, and hands off
+        // to handle_respawn_or_char_select to complete choosing_location -> respawn_at.
+        let mut live_client = MockClient::new();
+        live_client.push_reply(
+            "get_respawn_state",
+            json!({"phase": "death_screen", "death": {"title": "Self-destructed"}, "locations": null}),
+        );
+        live_client.push_reply(
+            "get_respawn_state",
+            json!({
+                "phase": "choosing_location",
+                "death": null,
+                "locations": [{
+                    "solar_system_id": 2002,
+                    "solar_system_name": "HOME-1",
+                    "title": "Emergency Shell",
+                    "method": "emergency_shell",
+                    "spawn_index": 0,
+                    "method_index": 1,
+                    "available": true,
+                    "ship_type_id": 500
+                }]
+            }),
+        );
+        live_client.set_default("sever_connection", json!({"ok": true}));
+        live_client.set_default("respawn_at", json!({"issued": true}));
+
+        let mut live_auto = AutoRespawn::default();
+        assert!(live_auto.probe_death_screen_only(&mut live_client, &opts).await);
+        assert!(
+            live_auto.is_active(),
+            "probe_death_screen_only must latch active_phase after death_screen"
+        );
+        assert!(
+            live_auto
+                .handle_respawn_or_char_select(&mut live_client, None, None, false, &opts)
+                .await
+        );
+        assert!(
+            !live_auto.is_active(),
+            "active_phase must clear once respawn_at succeeds"
+        );
+        assert_eq!(
+            live_client
+                .history()
+                .iter()
+                .filter(|c| c.command == "sever_connection")
+                .count(),
+            1
+        );
+        assert_eq!(
+            live_client
+                .history()
+                .iter()
+                .filter(|c| c.command == "respawn_at")
+                .count(),
+            1
+        );
     }
 }

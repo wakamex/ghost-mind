@@ -306,7 +306,7 @@ impl DaemonStatus {
     }
 
     /// Whether its last session is over, so that nobody flies the ship any more.
-    pub(super) fn is_over(&self) -> bool {
+    pub fn is_over(&self) -> bool {
         matches!(self.state.as_str(), "stopped" | "ready_for_swap" | "idle_done" | "deadman_released")
     }
 }
@@ -660,6 +660,18 @@ pub fn check_daemon_health(
             status: Some(status),
         };
     }
+    if daemon_status_lock_held(status_file) == Some(false) {
+        return DaemonHealth {
+            healthy: false,
+            reason: format!(
+                "daemon process {} is gone (status lock not held; last state={}, age={}s)",
+                status.pid, status.state, status_age_s
+            ),
+            status_age_s: Some(status_age_s),
+            log_age_s,
+            status: Some(status),
+        };
+    }
     if status_age_s > max_stale_s {
         return DaemonHealth {
             healthy: false,
@@ -791,6 +803,21 @@ pub fn daemon_status_lock_path(status_file: &Path) -> PathBuf {
         .unwrap_or_else(|| std::ffi::OsString::from("daemon"));
     name.push(".lock");
     status_file.with_file_name(name)
+}
+
+/// Probes whether a live daemon process still holds the OS exclusive file lock for `status_file`.
+/// Returns `Some(true)` when a live daemon holds the lock, `Some(false)` when the lock file exists
+/// but no process holds it (the daemon died or exited), or `None` when no lock file exists.
+pub fn daemon_status_lock_held(status_file: &Path) -> Option<bool> {
+    let lock_path = daemon_status_lock_path(status_file);
+    if !lock_path.exists() {
+        return None;
+    }
+    match ghost_world::try_lock_exclusive_file(&lock_path) {
+        Ok(Some(_guard)) => Some(false),
+        Ok(None) => Some(true),
+        Err(_) => None,
+    }
 }
 
 fn lock_info_path(lock_path: &Path) -> PathBuf {

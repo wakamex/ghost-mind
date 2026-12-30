@@ -1918,5 +1918,28 @@ async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_a
         !game2.is_shielded(),
         "non-threat failure with shield_at_rest = false must not raise the shield"
     );
+
+    // 3. Shield lowered via P0:shield_down (shield_at_rest = true) then foreground go_home fails
+    //    in cold open space (120 K > sunlit_k 50 K, below overheat): daemon must raise the shield
+    //    back up automatically instead of staying unshielded in sunlight.
+    let dir3 = temp_dir("shield_at_rest_cold_fail");
+    let overlay3 = dir3.join("overlay.toml");
+    std::fs::write(&overlay3, "shield_at_rest = true\n").unwrap();
+    let (mut game3, _) = game_at_rest();
+    game3.sunny_k = 120.0;
+    game3.shield = Some(Shield::up());
+    game3.mock.set_default("list_known_systems", json!({"systems": []}));
+    game3.mock.set_default("clear_route", json!({"ok": true}));
+    game3.mock.set_default("add_waypoint", json!({"pending": false}));
+    game3.mock.set_default("get_route", json!({"jumps": []}));
+    let mission3 = json!([{"do": "go_home", "system_id": 30_000_999, "shade": false}]).to_string();
+    put_on_stack(&dir3, &mission3);
+    let (_, log3) = Box::pin(watch_session(&mut game3, &dir3, 140, Some(overlay3))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir3);
+    assert_eq!(named(&log3, "goal_failed").len(), 1, "unroutable go_home must fail on attempt 1");
+    assert!(
+        game3.is_shielded(),
+        "shield_at_rest ship must raise Displacement Shield back up after failed go_home in cold space: {log3:?}"
+    );
 }
 

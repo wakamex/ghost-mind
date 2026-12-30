@@ -91,7 +91,7 @@ pub async fn execute_creche_exit(
         json!({"outfit": outfit_enabled, "require_leap": require_leap, "take_all": take_all}),
         "Starting creche exit.",
     );
-    client.call("set_ship_power", json!({"on": true})).await?;
+    ensure_ship_powered(client, ctx).await?;
     if docked(client).await {
         note(ctx, "undock", Value::Null, "Undocking from the berth.");
         undock(client, ctx.options).await?;
@@ -213,6 +213,72 @@ pub async fn execute_creche_exit(
     } else {
         Ok(json!({"boosters": boosters, "fuel": fuel}))
     }
+}
+
+/// Powers on a freshly respawned hull and verifies that capacitor capacity comes up above 0 MJ
+/// (retrying `set_ship_power` and bringing offline generator/command modules online if needed).
+async fn ensure_ship_powered(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
+    const MAX_ATTEMPTS: usize = 5;
+    let pause = ctx.options.poll_interval.min(Duration::from_secs(2));
+    let mut last_cap: Option<f64> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 && !pause.is_zero() {
+            #[allow(clippy::disallowed_methods)]
+            tokio::time::sleep(pause).await;
+        }
+        let res = client.call("set_ship_power", json!({"on": true})).await;
+        if let Err(err) = res {
+            if attempt + 1 >= MAX_ATTEMPTS {
+                return Err(err);
+            }
+            continue;
+        }
+        let vitals = client.call("get_vitals", json!({})).await.ok();
+        let cap_max = vitals.as_ref().and_then(|v| {
+            v["capacitor_capacity"]
+                .as_f64()
+                .or_else(|| v["capacitor_max"].as_f64())
+                .or_else(|| v["capacitor"]["max"].as_f64())
+        });
+        last_cap = cap_max;
+        if cap_max.is_none_or(|cap| cap > 0.0) {
+            return Ok(());
+        }
+        if let Ok(mods) = client.call("list_modules", json!({})).await {
+            for m in mods["modules"].as_array().into_iter().flatten() {
+                let online = m["online"].as_bool().unwrap_or(true);
+                let ty = m["type_name"]
+                    .as_str()
+                    .or_else(|| m["name"].as_str())
+                    .unwrap_or("");
+                let is_core = ty.contains("Generator")
+                    || ty.contains("Reactor")
+                    || ty.contains("Command Pod")
+                    || ty.contains("Capacitor");
+                if !online
+                    && is_core
+                    && let Some(mid) = m.get("module_id").filter(|v| !v.is_null())
+                {
+                    let _ = client
+                        .call("set_module_online", json!({"module_id": mid, "online": true}))
+                        .await;
+                }
+            }
+        }
+        note(
+            ctx,
+            "power_retry",
+            json!({"attempt": attempt + 1, "capacitor_capacity": cap_max}),
+            &format!(
+                "Ship capacitor capacity still 0.0 MJ after set_ship_power (attempt {}/{MAX_ATTEMPTS}); retrying.",
+                attempt + 1
+            ),
+        );
+    }
+    bail!(
+        "ship remained unpowered after {MAX_ATTEMPTS} set_ship_power attempts (capacitor_capacity={:.1} MJ)",
+        last_cap.unwrap_or(0.0)
+    )
 }
 
 /// Executes `Step::Route { outside: true, .. }`: powers on / undocks if needed, finds or derives an
@@ -943,10 +1009,12 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
     }
     for dock in docks {
         ctx.options.say("Flying to a Fueling Dock.");
-        let order = place_of(client, &dock).await?.map(|place| nearest_first(&ways.out, place));
-        if let Some(&beside) = order.unwrap_or_default().first() {
-            let mut way = Way::new(&ways.out[..=beside], ways);
-            while way.go_on(client, ctx).await? {}
+        if ways.unknown.is_none() {
+            let order = place_of(client, &dock).await?.map(|place| nearest_first(&ways.out, place));
+            if let Some(&beside) = order.unwrap_or_default().first() {
+                let mut way = Way::new(&ways.out[..=beside], ways);
+                while way.go_on(client, ctx).await? {}
+            }
         }
         fly_near(client, &dock, BESIDE_M, ctx).await?;
         refused = match dock_at(client, &dock, ctx).await? {
@@ -1760,5 +1828,40 @@ mod tests {
             .filter(|(kind, _)| *kind == TWIN_BOOSTER)
             .count();
         assert_eq!(twin_online, 2, "default creche_exit must fit Twin Leap Boosters");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ensure_ship_powered_retries_zero_capacitor_and_enables_offline_generator() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("set_ship_power", json!({"on": true}));
+        client.push_reply("get_vitals", json!({"capacitor": 0.0, "capacitor_capacity": 0.0}));
+        client.push_reply("get_vitals", json!({"capacitor": 10.3, "capacitor_capacity": 128.6}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 101, "type_name": "Emergency Generator", "online": false},
+                {"module_id": 102, "type_name": "Command Pod", "online": false},
+                {"module_id": 103, "type_name": "Cargo Blister", "online": true}
+            ]}),
+        );
+        client.set_default("set_module_online", json!({"ok": true}));
+
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        ensure_ship_powered(&mut client, &mut ctx).await.unwrap();
+
+        let power_calls = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_ship_power")
+            .count();
+        assert_eq!(power_calls, 2, "must retry set_ship_power when capacitor starts at 0.0 MJ");
+        let online_ids: Vec<u64> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online")
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(online_ids, vec![101, 102], "must bring offline Generator and Command Pod online");
     }
 }

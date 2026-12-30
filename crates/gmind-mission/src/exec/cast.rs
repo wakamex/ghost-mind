@@ -304,6 +304,66 @@ pub(crate) async fn fly_instead_of_cast(
     Ok(json!({"destination": "point", "flown": flown, "legs": 0}))
 }
 
+/// True when a `cast` to `gate_to` moves the ship closer to its configured home system (either
+/// directly into `home_system_name`, or along a strictly shorter Stargate route toward home in
+/// `atlas` or `list_known_systems`), so the bingo fuel floor never traps a returning ship.
+async fn is_homeward_gate_cast(
+    client: &mut impl GhostClient,
+    cur_sys_id: u64,
+    gate_to: &str,
+    options: &RunOptions,
+) -> bool {
+    let policy = &options.overlay.fuel;
+    let home_name = policy.home_system_name.as_deref();
+    let home_id = policy.home_system_id.or_else(|| {
+        home_name
+            .zip(options.atlas.as_ref())
+            .and_then(|(name, at)| at.system_id_by_name(name))
+    });
+    if home_id.is_none() && home_name.is_none() {
+        return false;
+    }
+    if home_id == Some(cur_sys_id) {
+        return false;
+    }
+    if home_name.is_some_and(|h| h.eq_ignore_ascii_case(gate_to)) {
+        return true;
+    }
+    if let (Some(at), Some(hid)) = (options.atlas.as_ref(), home_id)
+        && let Some(from_here) = at.shortest_gate_route(cur_sys_id, hid)
+    {
+        if from_here
+            .first()
+            .is_some_and(|(_, name)| name.eq_ignore_ascii_case(gate_to))
+        {
+            return true;
+        }
+        if let Some(gate_id) = at.system_id_by_name(gate_to)
+            && let Some(from_gate) = at.shortest_gate_route(gate_id, hid)
+            && from_gate.len() < from_here.len()
+        {
+            return true;
+        }
+    }
+    if let Ok(rep) = client
+        .call(
+            "list_known_systems",
+            json!({"reachable_only": true, "limit": 25}),
+        )
+        .await
+        && let Some(hops) = crate::exec::home::extract_route_names_from_known_systems(
+            &rep,
+            cur_sys_id,
+            home_id,
+            home_name,
+        )
+        && hops.first().is_some_and(|h| h.eq_ignore_ascii_case(gate_to))
+    {
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_cast_depth(
     client: &mut impl GhostClient,
@@ -366,9 +426,15 @@ async fn execute_cast_depth(
     } else {
         bail!("cast requires gate_to, point, or target_id");
     };
-    let going_home = force_going_home
+    let mut going_home = force_going_home
         || options.exempt_from_bingo
         || options.overlay.fuel.is_at_home_point(snap.solar_system_id, dest_pos);
+    if !going_home
+        && options.overlay.fuel.bingo_enforced()
+        && let Some(gate) = gate_to
+    {
+        going_home = is_homeward_gate_cast(client, snap.solar_system_id, gate, options).await;
+    }
     let max_split_depth = forced_max_split.unwrap_or(if going_home || gate_to.is_some() {
         MAX_HOME_POINT_HOP_SPLIT_DEPTH
     } else {
@@ -3871,6 +3937,43 @@ mod tests {
             requested_amount,
             Some(180),
             "expected deficit-capped refuel amount (floor 530 - bay 350 = 180 kg < 700 kg stack), got {first_refuel:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bingo_fuel_allows_homeward_gate_cast_while_blocking_outbound() {
+        let mut atlas = ghost_world::Atlas::default();
+        atlas.record_gate_link(30_000_003, Some("SYS-FAR"), 30_000_002, Some("SYS-MID"), 1_000);
+        atlas.record_gate_link(30_000_002, Some("SYS-MID"), 30_000_001, Some("SYS-HOME"), 1_000);
+        atlas.record_gate_link(30_000_003, Some("SYS-FAR"), 30_000_004, Some("SYS-DEEP"), 1_000);
+
+        let mut overlay = crate::overlay::LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_001);
+        overlay.fuel.home_system_name = Some("SYS-HOME".to_owned());
+        overlay.fuel.bingo_enforce = Some(true);
+        let opts = RunOptions {
+            atlas: Some(atlas),
+            overlay: std::sync::Arc::new(overlay),
+            ..RunOptions::default()
+        };
+
+        let mut client = MockClient::new();
+        client.set_default("list_known_systems", json!({"systems": []}));
+        assert!(
+            is_homeward_gate_cast(&mut client, 30_000_003, "SYS-MID", &opts).await,
+            "first Stargate hop toward home must be treated as homeward"
+        );
+        assert!(
+            is_homeward_gate_cast(&mut client, 30_000_002, "SYS-HOME", &opts).await,
+            "direct Stargate hop into home system must be treated as homeward"
+        );
+        assert!(
+            !is_homeward_gate_cast(&mut client, 30_000_003, "SYS-DEEP", &opts).await,
+            "outbound Stargate hop away from home must still be checked by bingo floor"
+        );
+        assert!(
+            !is_homeward_gate_cast(&mut client, 30_000_001, "SYS-MID", &opts).await,
+            "leaving the home system is outbound"
         );
     }
 }

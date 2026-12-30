@@ -5,7 +5,7 @@
 //! in which order the missions come to their steps.
 
 use crate::arbiter::{ActiveGoal, ArbiterState, mission_to_active_goal};
-use crate::daemon::{now_ms, read_daemon_status};
+use crate::daemon::{daemon_status_lock_held, now_ms, read_daemon_status};
 use crate::lint::{LintOptions, lint_mission};
 use crate::mission::{
     Mission, Requirements, beyond_routine, derive_mission_permissions, describe_step,
@@ -292,6 +292,8 @@ fn load_entry(stack: &Path, entry: &StackFileEntry) -> Result<StackedMission> {
 pub enum StackedState {
     /// It flies the ship, or waits for its turn to.
     Flies,
+    /// It is waiting on the stack, but no live daemon owns it.
+    Queued,
     /// It has flown a round and waits until the next one is due.
     Rests,
     /// It only works the printers and refineries, beside the one that flies.
@@ -326,16 +328,38 @@ pub struct StackProgress {
 pub struct SavedWork {
     state: ArbiterState,
     solar_system_id: Option<u64>,
+    daemon_live: Option<bool>,
 }
+
+/// Age threshold (s) after which a daemon status file with no lock file is treated as stale.
+const STALE_STATUS_NO_LOCK_S: u64 = 60;
 
 impl SavedWork {
     /// Reads it beside the status file of the daemon. Without a daemon there is none.
     pub fn load(status_file: &Path) -> Result<Self> {
         let status = read_daemon_status(status_file)?;
+        let (solar_system_id, daemon_live) = match status {
+            Some(st) => {
+                let age_s = now_ms().saturating_sub(st.updated_ms) / 1000;
+                let live = !st.is_over()
+                    && match daemon_status_lock_held(status_file) {
+                        Some(held) => held,
+                        None => age_s <= STALE_STATUS_NO_LOCK_S,
+                    };
+                (st.solar_system_id, Some(live))
+            }
+            None => (None, None),
+        };
         Ok(Self {
             state: ArbiterState::load(&status_file.with_file_name("daemon_state.json"))?,
-            solar_system_id: status.and_then(|status| status.solar_system_id),
+            solar_system_id,
+            daemon_live,
         })
+    }
+
+    /// Whether the daemon owning this status file is currently alive (`None` when no status file exists).
+    pub fn daemon_live(&self) -> Option<bool> {
+        self.daemon_live
     }
 
     /// How far the daemon is with an entry of the stack file at `stack`.
@@ -381,6 +405,7 @@ impl SavedWork {
             progress.state = match progress.due_ms {
                 Some(_) => StackedState::Rests,
                 None if goal.background => StackedState::Machines,
+                None if self.daemon_live == Some(false) => StackedState::Queued,
                 None => StackedState::Flies,
             };
             progress.steps_left = mission.steps.into_iter().skip(goal.steps_done()).collect();
@@ -425,7 +450,12 @@ impl StackFile {
         mut new: StackFileEntry,
         progress: impl Fn(&StackFileEntry) -> Result<StackProgress>,
     ) -> Result<()> {
-        let part = |of: &StackProgress| (of.repeats, of.repeats || of.state == StackedState::Flies);
+        let part = |of: &StackProgress| {
+            (
+                of.repeats,
+                of.repeats || matches!(of.state, StackedState::Flies | StackedState::Queued),
+            )
+        };
         let (repeats, flies) = part(&progress(&new)?);
         let (mut place, mut kept) = (None, Vec::new());
         self.missions.sort_by_key(|entry| entry.priority);
@@ -909,7 +939,7 @@ mod tests {
             Some("go_home cast to home_point failed: cast destination unreachable")
         );
 
-        let saved = SavedWork { state: state.clone(), solar_system_id: None };
+        let saved = SavedWork { state: state.clone(), solar_system_id: None, daemon_live: None };
         let prog = saved.progress(&stack_path, &entry).unwrap();
         assert_eq!(prog.state, StackedState::Failed);
         assert_eq!(prog.error.as_deref(), Some("go_home cast to home_point failed: cast destination unreachable"));
@@ -1026,5 +1056,42 @@ mod tests {
         assert_eq!(stack.missions[0].priority, 1);
         assert_eq!(stack.missions[1].id, "haul-2");
         assert_eq!(stack.missions[1].priority, 2);
+    }
+
+    #[test]
+    fn saved_work_reports_queued_when_daemon_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let status_file = dir.path().join("daemon.status.json");
+        let stack_path = dir.path().join("stack.toml");
+        let mission_path = dir.path().join("trip.json");
+        std::fs::write(&mission_path, r#"[{"do":"undock"}]"#).unwrap();
+        let st = crate::daemon::DaemonStatus::for_current_process("arbiter", 0, None);
+        std::fs::write(&status_file, serde_json::to_string(&st).unwrap()).unwrap();
+
+        let lock_path = crate::daemon::daemon_status_lock_path(&status_file);
+        let guard = crate::daemon::DaemonInstanceLock::acquire(&lock_path, None, &stack_path)
+            .unwrap()
+            .expect("lock must acquire");
+        let entry = StackFileEntry {
+            assignment_id: None,
+            id: "trip".into(),
+            priority: 1,
+            path: "trip.json".into(),
+            params: BTreeMap::new(),
+        };
+
+        let live = SavedWork::load(&status_file).unwrap();
+        assert_eq!(live.daemon_live(), Some(true));
+        assert_eq!(live.progress(&stack_path, &entry).unwrap().state, StackedState::Flies);
+        assert!(crate::daemon::check_daemon_health(&status_file, None, 60).healthy);
+
+        // Simulate daemon death: lock is released while daemon.status.json still says "arbiter".
+        drop(guard);
+        let dead = SavedWork::load(&status_file).unwrap();
+        assert_eq!(dead.daemon_live(), Some(false));
+        assert_eq!(dead.progress(&stack_path, &entry).unwrap().state, StackedState::Queued);
+        let health = crate::daemon::check_daemon_health(&status_file, None, 60);
+        assert!(!health.healthy, "dead daemon must fail health check immediately: {health:?}");
+        assert!(health.reason.contains("is gone"), "{health:?}");
     }
 }

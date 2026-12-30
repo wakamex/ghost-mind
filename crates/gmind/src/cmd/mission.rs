@@ -938,7 +938,11 @@ pub(crate) fn cmd_stack(action: StackCommand) -> Result<()> {
             let missions = stack.missions.iter().map(|entry| saved.progress(&file, entry));
             let missions = missions.collect::<Result<Vec<_>>>()?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&json!({"missions": missions}))?);
+                let mut out = json!({"missions": missions});
+                if let Some(live) = saved.daemon_live() {
+                    out["daemon_live"] = json!(live);
+                }
+                println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
             }
             for mission in &missions {
@@ -952,6 +956,7 @@ pub(crate) fn cmd_stack(action: StackCommand) -> Result<()> {
                 }
                 let now = match mission.state {
                     StackedState::Flies => "flies the ship".to_owned(),
+                    StackedState::Queued => "is queued (no live daemon)".to_owned(),
                     StackedState::Rests => format!("flies its next round in {due_min} min"),
                     StackedState::Machines => "works the printers and refineries".to_owned(),
                     StackedState::Ended => "is over".to_owned(),

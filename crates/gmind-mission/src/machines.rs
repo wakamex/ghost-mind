@@ -5,9 +5,10 @@
 //! does both beside the step, and has [Debris refined](crate::refine) while the step only waits.
 
 use crate::arbiter::{
-    ActiveGoal, ArbiterState, ArbiterWorld, GoalFailure, GoalKind, GoalTick, IndustryJobState, IndustrySlot, Outcome,
-    ShipCommand, StackWatch, arbitrate, book_craft, book_jobs_gone, clear_goal_in_flight, current_step, log_order,
-    mark_goal_in_flight, parse_industry_slots, retire,
+    ActiveGoal, ArbiterState, ArbiterWorld, CollectMode, GoalFailure, GoalKind, GoalTick,
+    IndustryJobState, IndustrySlot, Outcome, ShipCommand, StackWatch, arbitrate, book_craft,
+    book_jobs_gone, clear_goal_in_flight, current_step, log_order, mark_goal_in_flight,
+    parse_industry_slots, retire, skip_oversized_finish_orders,
 };
 use crate::daemon::{DaemonStatus, EventSignals, now_ms};
 use crate::exec::dock::{free_room_m3, room_needed_m3};
@@ -179,6 +180,21 @@ impl MachineWork<'_> {
                                     look_at = Instant::now() + LOOK_AGAIN;
                                     continue;
                                 }
+                            } else if let ShipCommand::CollectCraft {
+                                ref machine_key,
+                                collect_mode: CollectMode::DeliverSection,
+                                ..
+                            } = win.command
+                                && skip_oversized_finish_orders(
+                                    state,
+                                    slots,
+                                    &win.goal_id,
+                                    machine_key,
+                                    &text,
+                                    options,
+                                )
+                            {
+                                failures.remove(&win.goal_id);
                             } else {
                                 operations.retry(&win.goal_id, &text, 1);
                                 refused.insert(win.goal_id, Instant::now());

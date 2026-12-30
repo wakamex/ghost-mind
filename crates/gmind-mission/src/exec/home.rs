@@ -17,7 +17,7 @@ use std::time::Duration;
 /// Maximum Stargate hops a single `Step::GoHome` execution will traverse.
 const MAX_GO_HOME_HOPS: usize = 16;
 
-fn extract_route_names_from_known_systems(
+pub(crate) fn extract_route_names_from_known_systems(
     reply: &Value,
     cur_sys_id: u64,
     home_sys_id: Option<u64>,
@@ -190,14 +190,38 @@ async fn plan_home_route_hops(
     }
 
     // 4. Direct local Stargate fallback.
-    if let Some(name) = home_sys_name
+    let direct_name = home_sys_name.map(str::to_owned).or_else(|| {
+        atlas.zip(home_sys_id).and_then(|(at, id)| {
+            at.systems
+                .get(&id)
+                .map(|s| s.system_name.trim())
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+        })
+    });
+    if let Some(ref name) = direct_name
         && resolve_stargate(client, name).await.is_ok()
     {
-        return Ok(vec![name.to_owned()]);
+        return Ok(vec![name.clone()]);
     }
 
+    let cur_name = atlas
+        .and_then(|at| at.systems.get(&cur_sys_id))
+        .map(|s| s.system_name.trim())
+        .filter(|n| !n.is_empty());
+    let cur_desc = match cur_name {
+        Some(name) => format!("{cur_sys_id} ({name})"),
+        None => cur_sys_id.to_string(),
+    };
+    let target_desc = match (home_sys_id, direct_name.as_deref()) {
+        (Some(id), Some(name)) => format!("id={id}, name={name}"),
+        (Some(id), None) => format!("id={id}"),
+        (None, Some(name)) => format!("name={name}"),
+        (None, None) => "unspecified".to_owned(),
+    };
+
     bail!(
-        "go_home could not find a Stargate route from system {cur_sys_id} to home (id={home_sys_id:?}, name={home_sys_name:?})"
+        "go_home could not find a Stargate route from system {cur_desc} to target ({target_desc}); no connected Stargate path exists between these systems (an unbridged gap may require laid_cast)"
     )
 }
 
@@ -245,11 +269,42 @@ pub(crate) async fn execute_go_home(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
-    let target_sys_id = system_id.or(options.overlay.fuel.home_system_id);
-    let target_sys_name = system_name
-        .map(str::to_owned)
-        .or_else(|| options.overlay.fuel.home_system_name.clone());
-    let target_point = point.or(options.overlay.fuel.home_point);
+    let explicit_system = system_id.is_some() || system_name.is_some();
+    let matches_overlay_home = !explicit_system
+        || ((options.overlay.fuel.home_system_id.is_some()
+            || options.overlay.fuel.home_system_name.is_some())
+            && system_id.is_none_or(|id| options.overlay.fuel.home_system_id == Some(id))
+            && system_name.is_none_or(|name| {
+                options
+                    .overlay
+                    .fuel
+                    .home_system_name
+                    .as_deref()
+                    .is_some_and(|home| home.eq_ignore_ascii_case(name))
+            }));
+    let target_sys_id = if explicit_system {
+        system_id.or_else(|| {
+            matches_overlay_home
+                .then_some(options.overlay.fuel.home_system_id)
+                .flatten()
+        })
+    } else {
+        options.overlay.fuel.home_system_id
+    };
+    let target_sys_name = if explicit_system {
+        system_name.map(str::to_owned).or_else(|| {
+            matches_overlay_home
+                .then(|| options.overlay.fuel.home_system_name.clone())
+                .flatten()
+        })
+    } else {
+        options.overlay.fuel.home_system_name.clone()
+    };
+    let target_point = point.or_else(|| {
+        matches_overlay_home
+            .then_some(options.overlay.fuel.home_point)
+            .flatten()
+    });
     if target_sys_id.is_none() && target_sys_name.is_none() && target_point.is_none() {
         bail!(
             "go_home requires home_system_id, home_system_name, or home_point (in step or [fuel] overlay)"
@@ -727,5 +782,40 @@ mod tests {
             parse_mission_str(&json!([{"do": "go_home", "if_below_kg": 800.0, "point": HOME}]).to_string()).is_err(),
             "removed if_below_kg must be rejected as an unknown field"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_home_explicit_system_id_does_not_mix_overlay_home_name_or_point() {
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_name = Some("HOME-SYS".to_owned());
+        overlay.fuel.home_point = Some([10_000.0, 0.0, 0.0]);
+        let opts = RunOptions {
+            overlay: std::sync::Arc::new(overlay),
+            ..RunOptions::default()
+        };
+        let mut client = MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 30_000_009, "position": [0.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_shell_status", json!({"destroyed": false}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 200.0, "capacitor_capacity": 200.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("get_temperature", json!({"internal": 40.0, "external": 40.0}));
+        client.set_default("list_known_systems", json!({"systems": []}));
+        client.set_default("clear_route", json!({"ok": true}));
+        client.set_default("add_waypoint", json!({"pending": false}));
+        client.set_default("get_route", json!({"jumps": []}));
+
+        let err = execute_go_home(&mut client, Some(30_000_005), None, None, false, false, 0.0, &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("id=30000005"), "must name requested system id: {err}");
+        assert!(
+            !err.contains("HOME-SYS"),
+            "must not mix overlay home_system_name into explicit system_id target: {err}"
+        );
+        assert!(err.contains("laid_cast"), "must explain unbridged Stargate gap: {err}");
     }
 }

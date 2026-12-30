@@ -485,6 +485,9 @@ pub enum GoalKind {
     FinishOrders {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         jettison_uncollectable: bool,
+        /// Machines skipped because their finished output exceeds the largest cargo container aboard.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped_machines: Vec<String>,
     },
     /// Everything that takes the ship, which `runner::execute_step` sees through.
     DelegatedStep {
@@ -842,11 +845,18 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 }
             }
         }
-        GoalKind::FinishOrders { jettison_uncollectable } => {
+        GoalKind::FinishOrders {
+            jettison_uncollectable,
+            skipped_machines,
+        } => {
+            let is_skipped = |k: &String, s: &IndustrySlot| {
+                let mid = s.module_id.to_string();
+                skipped_machines.iter().any(|sk| sk == k || sk == &mid)
+            };
             if let Some((key, slot)) = world
                 .industry
                 .iter()
-                .find(|(_, s)| s.state == IndustryJobState::Ready)
+                .find(|(k, s)| s.state == IndustryJobState::Ready && !is_skipped(k, s))
             {
                 let collect_mode = if *jettison_uncollectable {
                     CollectMode::JettisonUncollectable
@@ -868,8 +878,8 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             }
             if world
                 .industry
-                .values()
-                .any(|s| s.state == IndustryJobState::Running)
+                .iter()
+                .any(|(k, s)| s.state == IndustryJobState::Running && !is_skipped(k, s))
             {
                 return GoalTick::Blocked("waiting for running industry jobs".into());
             }
@@ -2354,6 +2364,7 @@ fn lift(step: &Step) -> GoalKind {
         }
         Step::FinishOrders { jettison_uncollectable, .. } => GoalKind::FinishOrders {
             jettison_uncollectable: *jettison_uncollectable,
+            skipped_machines: Vec::new(),
         },
         step => GoalKind::DelegatedStep {
             step: Box::new(step.clone()),
@@ -3343,6 +3354,54 @@ pub(crate) fn book_craft(
     if let Some(sink) = &options.log {
         sink.write("decision", what, told);
     }
+}
+
+/// If `goal_id` is currently executing `GoalKind::FinishOrders` without `jettison_uncollectable`
+/// and `error` reports an oversized finished output (`CRAFT_OUTPUT_TOO_LARGE_PREFIX`), records
+/// `machine_key` in `skipped_machines` so `finish_orders` can skip that machine, log a warning,
+/// and collect the remaining ready machines instead of failing the entire step.
+pub(crate) fn skip_oversized_finish_orders(
+    state: &mut ArbiterState,
+    slots: &HashMap<String, IndustrySlot>,
+    goal_id: &str,
+    machine_key: &str,
+    error: &str,
+    options: &RunOptions,
+) -> bool {
+    if !error.contains(crate::exec::craft::CRAFT_OUTPUT_TOO_LARGE_PREFIX) {
+        return false;
+    }
+    let Some(goal) = state.goals.iter_mut().find(|g| g.id == goal_id) else {
+        return false;
+    };
+    let Some(GoalKind::FinishOrders {
+        jettison_uncollectable: false,
+        skipped_machines,
+    }) = current_step_mut(&mut goal.goal)
+    else {
+        return false;
+    };
+    let canonical = find_slot(slots, machine_key)
+        .map(|s| s.module_id.to_string())
+        .unwrap_or_else(|| machine_key.to_owned());
+    if !skipped_machines.iter().any(|k| k == &canonical) {
+        skipped_machines.push(canonical);
+    }
+    if !skipped_machines.iter().any(|k| k == machine_key) {
+        skipped_machines.push(machine_key.to_owned());
+    }
+    options.log_decision(
+        "finish_orders_skipped_oversized",
+        json!({
+            "goal_id": goal_id,
+            "machine": machine_key,
+            "error": error,
+        }),
+    );
+    options.say(&format!(
+        "{goal_id}: skipped oversized finished job on {machine_key} (use install with from_module or finish_orders with jettison_uncollectable: true to clear it): {error}"
+    ));
+    true
 }
 
 /// Counts the batch of a craft that is out of its machine, or goes on with the runs that its job could not take.
@@ -5983,6 +6042,58 @@ pub(crate) mod tests {
                 .history()
                 .iter()
                 .any(|c| c.command == "jettison_industry_items" && c.arguments == json!({"module_id": 22}))
+        );
+
+        // 8. finish_orders without jettison_uncollectable skips an oversized uncollectable machine
+        //    and proceeds to collect the remaining ready machine instead of failing the step.
+        let mut two_world = asm_world.clone();
+        two_world.industry.insert(
+            "Emergency Printer".into(),
+            IndustrySlot {
+                module_id: json!(11),
+                type_name: "Emergency Printer".into(),
+                state: IndustryJobState::Ready,
+                recipe_id: Some(9),
+                is_refiner: false,
+                online: true,
+            },
+        );
+        let mut state = ArbiterState::default();
+        let finish_plain =
+            mission_to_active_goal("collect-all", 2, "sha2", &crate::step::parse_mission_str(r#"[{"do": "finish_orders"}]"#).unwrap())
+                .unwrap();
+        state.goals.push(finish_plain);
+        let oversized_err = format!(
+            "{}: finished job on module 22 requires 384.0 m3, larger than largest cargo container (349.8 m3)",
+            crate::exec::craft::CRAFT_OUTPUT_TOO_LARGE_PREFIX
+        );
+        assert!(skip_oversized_finish_orders(
+            &mut state,
+            &two_world.industry,
+            "collect-all",
+            "id:22",
+            &oversized_err,
+            &opts
+        ));
+        let next_tick = tick_goal_kind("collect-all", 2, &mut state.goals[0].goal, &two_world);
+        match next_tick {
+            GoalTick::Propose(ps) => {
+                assert!(
+                    matches!(
+                        &ps[0].command,
+                        ShipCommand::CollectCraft { machine_key, .. } if machine_key == "Emergency Printer"
+                    ),
+                    "must skip oversized Emergency Assembler and collect Emergency Printer, got {ps:?}"
+                );
+            }
+            other => panic!("expected CollectCraft on Emergency Printer, got {other:?}"),
+        }
+        // Once Emergency Printer finishes (becomes Idle), finish_orders completes cleanly despite
+        // the skipped oversized job on Emergency Assembler.
+        two_world.industry.get_mut("Emergency Printer").unwrap().state = IndustryJobState::Idle;
+        assert_eq!(
+            tick_goal_kind("collect-all", 2, &mut state.goals[0].goal, &two_world),
+            GoalTick::Done
         );
     }
 }

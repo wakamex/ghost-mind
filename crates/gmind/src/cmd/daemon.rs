@@ -287,8 +287,47 @@ pub(crate) fn cmd_daemon_status(
     }
     match read_daemon_status(&path)? {
         Some(st) => {
+            let age_s = now_unix_ms().saturating_sub(st.updated_ms) / 1000;
+            let lock_held = gmind_mission::daemon_status_lock_held(&path);
+            let gone = !st.is_over() && lock_held == Some(false);
+            let alive = !st.is_over() && lock_held.unwrap_or(age_s <= 60);
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&st)?);
+                let mut val = serde_json::to_value(&st)?;
+                if let Some(obj) = val.as_object_mut() {
+                    if gone {
+                        obj.insert("last_state".to_owned(), json!(st.state));
+                        obj.insert("state".to_owned(), json!("gone"));
+                    }
+                    obj.insert("alive".to_owned(), json!(alive));
+                    obj.insert("status_age_s".to_owned(), json!(age_s));
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if gone {
+                println!(
+                    "Daemon pid={} version={} state=gone (last={} age={}s) ticks={} reconnects={} escapes={} stack_runs={} last={}",
+                    st.pid,
+                    st.version.as_deref().unwrap_or("-"),
+                    st.state,
+                    age_s,
+                    st.ticks,
+                    st.reconnects,
+                    st.guard_escapes,
+                    st.stack_runs,
+                    st.last_event.as_deref().unwrap_or("-")
+                );
+            } else if !st.is_over() && !alive {
+                println!(
+                    "Daemon pid={} version={} state={} (stale {}s) ticks={} reconnects={} escapes={} stack_runs={} last={}",
+                    st.pid,
+                    st.version.as_deref().unwrap_or("-"),
+                    st.state,
+                    age_s,
+                    st.ticks,
+                    st.reconnects,
+                    st.guard_escapes,
+                    st.stack_runs,
+                    st.last_event.as_deref().unwrap_or("-")
+                );
             } else {
                 println!(
                     "Daemon pid={} version={} state={} ticks={} reconnects={} escapes={} stack_runs={} last={}",

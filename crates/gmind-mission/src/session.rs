@@ -3150,7 +3150,43 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 return Err(err);
             }
             Ok(look) => {
-                self.auto_respawn.note_healthy_tick();
+                let docked = look
+                    .1
+                    .dock_status
+                    .as_ref()
+                    .is_some_and(|d| d["docked"] == true);
+                let suspicious_dead = (!look.0.in_space && !docked)
+                    || look.0.position.is_none()
+                    || (look.0.hull_hp + look.0.hull_damage > 0.0
+                        && look.0.hull_hp <= look.0.hull_damage);
+                let handled_respawn = if self.daemon.is_some()
+                    && (suspicious_dead || self.auto_respawn.is_active())
+                {
+                    self.auto_respawn
+                        .handle_respawn_or_char_select(
+                            self.client,
+                            self.options.character_name.as_deref(),
+                            self.options.limits.self_character_id,
+                            false,
+                            &self.options,
+                        )
+                        .await
+                } else if self.daemon.is_some() && self.auto_respawn.probe_due() {
+                    self.auto_respawn
+                        .probe_death_screen_only(self.client, &self.options)
+                        .await
+                } else {
+                    false
+                };
+                if handled_respawn {
+                    self.status.last_event = Some("auto_respawn_wait".into());
+                    self.write_status();
+                    self.signals.wait_or_timeout(self.tick_interval).await;
+                    return Ok(None);
+                }
+                if !suspicious_dead {
+                    self.auto_respawn.note_healthy_tick();
+                }
                 look
             }
         };
@@ -5500,8 +5536,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             return;
         }
-        let wants_move = want_ship(&self.state.goals, snap.solar_system_id).next().is_some();
-        if wants_move || self.ship.flown_by_hand {
+        let wants_move = want_ship(&self.state.goals, snap.solar_system_id).next();
+        if let Some(mover) = wants_move {
+            // Keep a post-failure shield raise latched across daemon-queued bingo-home so that if
+            // bingo-home fails (e.g. unbridged gap), the shield is raised back up immediately.
+            if mover.id != "bingo-home" {
+                self.raise_shield = None;
+            }
+            return;
+        }
+        if self.ship.flown_by_hand {
             self.raise_shield = None;
             return;
         }
@@ -6264,6 +6308,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if matches!(win.command, ShipCommand::EngageTarget { .. }) && world.fitted_weapon_aimed {
             self.escape.gun_out = true;
         }
+        if !is_own(&win.goal_id)
+            && let ShipCommand::CollectCraft {
+                ref machine_key,
+                collect_mode: crate::arbiter::CollectMode::DeliverSection,
+                ..
+            } = win.command
+            && crate::arbiter::skip_oversized_finish_orders(
+                &mut self.state,
+                &self.ship.machines,
+                &win.goal_id,
+                machine_key,
+                error,
+                &self.options,
+            )
+        {
+            self.failures.remove(&win.goal_id);
+            return;
+        }
         if is_own(&win.goal_id) {
             if win.goal_id == "P1:fuel_guard" && is_fuel_guard_resource_refusal(error) {
                 let cargo_tenths =
@@ -6352,6 +6414,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "no harvestable",
                 "no hold has room for another unit of ",
                 "go_home requires home_system_id",
+                "go_home could not find a Stargate route",
                 "and travel covers ",
                 UNMET,
                 NO_TARGET,
@@ -6395,10 +6458,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.status.last_event = Some(format!("{what}: {goal_id}: {error}"));
         self.failures.remove(goal_id);
         let mut dropped_lowered_shield = false;
+        let mut dropped_was_background = false;
         if !comes_back && let Some(at) = self.state.goals.iter().position(|goal| goal.id == goal_id) {
             self.operations.fail(goal_id, error);
             let dropped = self.state.goals.remove(at);
             dropped_lowered_shield = goal_lowered_shield(&dropped);
+            dropped_was_background = dropped.background;
             if let Some(outcome) = &mut self.outcome {
                 outcome.give_up(&dropped, error);
             }
@@ -6457,7 +6522,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .polls
             .cached_abilities()
             .is_none_or(|ab| shield::has_shield(ab) && !shield::is_up(ab));
-        let needs_shield_raise = (dropped_lowered_shield && shield_is_down_or_unknown)
+        let daemon_shielded = dropped_lowered_shield
+            || goal_id == "bingo-home"
+            || (self.options.overlay.shield_at_rest && !dropped_was_background);
+        let needs_shield_raise = (daemon_shielded && shield_is_down_or_unknown)
             || (threat_fail
                 && self
                     .polls
@@ -6481,7 +6549,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         if !world.snap.is_shaded(self.options.limits.sunlit_k) {
             let prefer_shield_over_shade =
-                self.raise_shield.is_some() && threat_fail && world.snap.external_k < world.snap.overheat_at_k;
+                self.raise_shield.is_some() && world.snap.external_k < world.snap.overheat_at_k;
             if !prefer_shield_over_shade {
                 self.seek_shade = Some(format!("post-failure shade seek ({goal_id})"));
             }
