@@ -29,6 +29,11 @@ fn is_leap_engine_name(name: &str) -> bool {
     lower == "leap" || (lower.contains("leap") && !lower.contains("booster"))
 }
 
+fn is_leap_booster_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("leap") && lower.contains("booster")
+}
+
 fn is_mining_beam_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "cutting laser"
@@ -89,15 +94,17 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     };
     let cast_gear = fitted(|name| name.eq_ignore_ascii_case("Torchlighter"))
         && fitted(|name| name.eq_ignore_ascii_case("Cast Torch"));
-    summary.stranded = !arr.is_empty() && !cast_gear && !fitted(is_leap_engine_name);
+    let has_leap_pair = fitted(is_leap_engine_name) && fitted(is_leap_booster_name);
+    summary.stranded = !arr.is_empty() && !cast_gear && !has_leap_pair;
 
+    let mut online_leap_engine = false;
     for m in arr {
         let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
         let online = m["online"].as_bool().unwrap_or(true);
         let mid = m.get("module_id").filter(|v| !v.is_null()).cloned();
 
         if online && is_leap_engine_name(ty) {
-            summary.has_online_leap = true;
+            online_leap_engine = true;
             if summary.leap_module_id.is_none() || ty.eq_ignore_ascii_case("Leap") {
                 summary.leap_module_id = mid.clone();
             }
@@ -114,7 +121,7 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
         }
         if online && ty.eq_ignore_ascii_case("Leap Twin Booster") {
             twin_boosters += 1;
-        } else if online && ty.to_ascii_lowercase().contains("leap booster") {
+        } else if online && is_leap_booster_name(ty) {
             plain_boosters += 1;
         }
         if online && ty.eq_ignore_ascii_case("Torchlighter") {
@@ -126,6 +133,12 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     }
 
     summary.online_boosters = twin_boosters + plain_boosters;
+    // A Leap engine without at least one online Leap Booster cannot activate (`LeapNeedsBooster`),
+    // so it does not count as an online usable Leap for planning or escape decisions.
+    summary.has_online_leap = online_leap_engine && summary.online_boosters > 0;
+    if !summary.has_online_leap {
+        summary.leap_module_id = None;
+    }
     summary.estimated_leap_speed_mps = if twin_boosters >= 2 {
         6_500.0
     } else if twin_boosters == 1 {
@@ -171,6 +184,8 @@ pub struct AbilitiesSummary {
     /// Whether the game would start the Leap now, or it is running. The game refuses it while the ship's
     /// power is off, the Leap is offline, or it has no booster or no fuel.
     pub leap_usable: bool,
+    /// True when `list_abilities` explicitly reports `activate_effect` unusable with `reason: "no_booster"`.
+    pub leap_no_booster: bool,
     pub leap_module_id: Option<Value>,
 }
 
@@ -204,6 +219,7 @@ pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
         ship_powered: root.get("ship_powered").and_then(Value::as_bool),
         has_online_leap: None,
         leap_usable: false,
+        leap_no_booster: false,
         leap_module_id: None,
     };
     let Some(arr) = root
@@ -228,14 +244,27 @@ pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
             .or_else(|| entry["available"].as_bool())
             .unwrap_or(true);
         if online {
+            let abilities = entry["abilities"].as_array();
+            let no_booster = abilities.into_iter().flatten().any(|a| {
+                a["ability"] == "activate_effect"
+                    && a["usable"] == false
+                    && a["reason"] == "no_booster"
+            });
+            if no_booster {
+                summary.leap_no_booster = true;
+                continue;
+            }
             found_leap = true;
-            summary.leap_usable |= entry["abilities"].as_array().into_iter().flatten().any(|a| {
+            summary.leap_usable |= abilities.into_iter().flatten().any(|a| {
                 a["ability"] == "activate_effect" && (a["usable"] == true || a["reason"] == "active")
             });
             if summary.leap_module_id.is_none() || name.eq_ignore_ascii_case("Leap") {
                 summary.leap_module_id = entry.get("module_id").filter(|v| !v.is_null()).cloned();
             }
         }
+    }
+    if found_leap {
+        summary.leap_no_booster = false;
     }
     summary.has_online_leap = Some(found_leap);
     summary
@@ -354,12 +383,56 @@ mod tests {
     }
 
     #[test]
+    fn leap_without_online_booster_does_not_count_as_usable_leap() {
+        let leap_only = json!({
+            "modules": [
+                {"module_id": 1002, "type_name": "Leap", "online": true},
+                {"module_id": 1003, "type_name": "Thruster", "online": true}
+            ]
+        });
+        let parsed = parse_fitted_modules(&leap_only);
+        assert!(!parsed.has_online_leap);
+        assert!(parsed.leap_module_id.is_none());
+        assert!(parsed.stranded);
+
+        let leap_offline_booster = json!({
+            "modules": [
+                {"module_id": 1002, "type_name": "Leap", "online": true},
+                {"module_id": 1003, "type_name": "Leap Booster", "online": false}
+            ]
+        });
+        let parsed_off = parse_fitted_modules(&leap_offline_booster);
+        assert!(!parsed_off.has_online_leap);
+        assert!(parsed_off.leap_module_id.is_none());
+        assert!(!parsed_off.stranded);
+
+        let abilities_no_booster = json!({
+            "ship_powered": true,
+            "modules": [{
+                "module_id": 1002,
+                "name": "Leap",
+                "online": true,
+                "abilities": [
+                    {"ability": "activate_effect", "usable": false, "reason": "no_booster"}
+                ]
+            }]
+        });
+        let ab = parse_abilities(&abilities_no_booster);
+        assert!(ab.leap_no_booster);
+        assert!(!ab.leap_usable);
+        assert_eq!(ab.has_online_leap, Some(false));
+        assert!(ab.leap_module_id.is_none());
+    }
+
+    #[test]
     fn a_ship_is_stranded_without_a_leap_and_without_both_parts_of_the_cast_gear() {
         for (names, stranded) in [
             (vec!["Thruster", "Leap Booster"], true),
             (vec!["Thruster", "Torchlighter"], true),
             (vec!["Torchlighter", "Cast Torch"], false),
-            (vec!["Leap"], false),
+            (vec!["Leap"], true),
+            (vec!["Leap", "Leap Booster"], false),
+            (vec!["Leap", "Leap Twin Booster"], false),
             (vec![], false),
         ] {
             // What is offline can come online, and `list_abilities` calls the type `name`.

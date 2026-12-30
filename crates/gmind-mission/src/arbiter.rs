@@ -1149,6 +1149,13 @@ pub struct EscapeMode {
     pub cast_backoff_until_ms: u64,
     /// Until when its cast does not wait for a Leap to make room, because the last one did not start.
     pub leap_backoff_until_ms: u64,
+    /// Consecutive escape Leap activation refusals without engaging.
+    pub leap_refusal_streak: u32,
+    /// True after a permanent Leap refusal (e.g. `LeapNeedsBooster`) until a usable Leap is fitted.
+    pub leap_permanently_refused: bool,
+    /// True while the ship is physically inside an enclosing structure (such as a Creche) so
+    /// escapes never fire a multi-km Leap into interior walls.
+    pub indoors: bool,
     /// Until when a pure non-combat shade escape stays sublight instead of retrying a Leap that
     /// hit an obstacle (`leap_ends_elsewhere`).
     pub shade_leap_backoff_until_ms: u64,
@@ -1203,9 +1210,28 @@ impl EscapeMode {
         self.fleeing_balls.clear();
     }
 
-    /// Records that its Leap did not start, so that for 15 s the ship casts from where it is.
+    /// Records that its Leap did not start, backing off Leap activation so repeated refusals do
+    /// not hold the ship in a tight retry loop.
     pub(crate) fn note_leap_refused(&mut self, now_ms: u64) {
-        self.leap_backoff_until_ms = now_ms.saturating_add(15_000);
+        self.leap_refusal_streak = self.leap_refusal_streak.saturating_add(1);
+        let backoff_ms = if self.leap_refusal_streak >= 3 { 60_000 } else { 15_000 };
+        self.leap_backoff_until_ms = now_ms.saturating_add(backoff_ms);
+    }
+
+    /// Records a permanent Leap activation refusal (such as `LeapNeedsBooster`) that will not pass
+    /// on its own until module fitment changes.
+    pub(crate) fn note_leap_unavailable(&mut self, now_ms: u64) {
+        self.leap_refusal_streak = self.leap_refusal_streak.saturating_add(1);
+        self.leap_permanently_refused = true;
+        self.leap_backoff_until_ms = now_ms.saturating_add(300_000);
+        self.clear_escape_fly();
+    }
+
+    /// Clears Leap refusal tracking once a Leap engages cleanly or fitment restores a usable Leap.
+    pub(crate) fn note_leap_usable(&mut self) {
+        self.leap_refusal_streak = 0;
+        self.leap_permanently_refused = false;
+        self.leap_backoff_until_ms = 0;
     }
 
     /// Records that a shade escape Leap ended early because an obstacle stood in its path, so for
@@ -1922,8 +1948,10 @@ impl EscapeMode {
                     } else {
                         BACKUP_LEAP_MIN_DISTANCE_M
                     };
-                    let leap_backed_off =
-                        pure_shade && world.now_ms < self.shade_leap_backoff_until_ms;
+                    let leap_backed_off = self.indoors
+                        || self.leap_permanently_refused
+                        || world.now_ms < self.leap_backoff_until_ms
+                        || (pure_shade && world.now_ms < self.shade_leap_backoff_until_ms);
                     let emergency_leap = !leap_backed_off
                         && dist >= leap_min_m
                         && world.fitted_leap_id.is_some()
@@ -1984,11 +2012,18 @@ impl EscapeMode {
                 && no_move_escape
                 && pure_sunlight_no_route
                 && is_hot(&world.snap, &options.limits);
-            if hot_in_sun_stuck {
+            let non_combat_leap_blocked = (self.leap_permanently_refused || self.leap_refusal_streak >= 3)
+                && !world.ws.threats.under_active_fire
+                && !world.ws.threats.attacking_me
+                && world.snap.aggressors.is_empty()
+                && !is_hot(&world.snap, &options.limits)
+                && !world.can_cast_away();
+            if hot_in_sun_stuck || non_combat_leap_blocked {
                 self.active = false;
                 self.rests_here = false;
                 self.clear_escape_fly();
                 self.stalled_shade_point = None;
+                self.leap_refusal_streak = 0;
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.fleeing_balls.clear();
@@ -2042,6 +2077,7 @@ impl EscapeMode {
                 self.active = false;
                 self.clear_escape_fly();
                 self.stalled_shade_point = None;
+                self.leap_refusal_streak = 0;
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.fleeing_balls.clear();
@@ -6591,5 +6627,71 @@ pub(crate) mod tests {
             }
             other => panic!("expected Active, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn permanent_leap_refusal_resolves_non_combat_company_escape_and_indoors_blocks_escape_leap() {
+        let mut world = hot_world();
+        world.snap.external_k = 2.7;
+        world.snap.internal_k = 40.0;
+        world.has_cast_gear = false;
+        world.fitted_leap_id = Some(json!(102));
+        world.ws.ship_params.has_online_leap = true;
+        world.ws.cap_mj = 200.0;
+        world.chain_state = ChainState::Open {
+            contact: SafetyContact::Company,
+            plan: Some(BackupPlan {
+                primitive: BackupPrimitive::Shade {
+                    occluder_ball_id: "far-rock".into(),
+                    point: [62_000.0, 0.0, 0.0],
+                    use_leap: true,
+                    from_atlas_fallback: false,
+                    in_kill_zone: false,
+                    despawnable: false,
+                    undock_first: false,
+                },
+                use_thermal_salve: false,
+                recharge_to_mj: None,
+                outcome: ghost_world::safety_filter::RolloutOutcome {
+                    survived_to_safe: true,
+                    survival_time_s: 300.0,
+                    is_hold: false,
+                    new_shell_injuries: 0.0,
+                    hull_lost_frac: 0.0,
+                    salves_used: 0,
+                    time_to_safe_s: 30.0,
+                    peak_heat_grace: 0.0,
+                    peak_internal_k: 80.0,
+                    end_cap_mj: 150.0,
+                    certified: true,
+                    in_kill_zone: false,
+                    from_atlas_fallback: false,
+                },
+            }),
+            reason: "company".into(),
+        };
+
+        // 1. Indoors flag prevents firing a 62 km Leap inside an enclosing structure.
+        let mut indoors_esc = EscapeMode { indoors: true, ..EscapeMode::default() };
+        match indoors_esc.tick(&world, 0.0, &RunOptions::default()) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    !proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { activate_leap: true, .. })),
+                    "indoors escape must never propose activate_leap=true: {proposals:?}"
+                );
+            }
+            other => panic!("expected Active, got {other:?}"),
+        }
+
+        // 2. Permanent Leap refusal (`LeapNeedsBooster`) resolves a non-combat Company escape
+        //    instead of holding the ship for minutes.
+        let mut esc = EscapeMode::default();
+        assert!(matches!(esc.tick(&world, 0.0, &RunOptions::default()), EscapeTick::Active { .. }));
+        esc.note_leap_unavailable(1_000);
+        world.now_ms = 2_000;
+        assert!(
+            matches!(esc.tick(&world, 0.0, &RunOptions::default()), EscapeTick::Resolved { drop_foreground: false, .. }),
+            "permanent Leap refusal on non-combat Company escape must resolve instead of looping"
+        );
     }
 }

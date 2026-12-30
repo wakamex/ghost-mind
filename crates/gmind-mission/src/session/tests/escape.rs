@@ -2417,4 +2417,64 @@ async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_b
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(start_paused = true)]
+async fn boosterless_leap_and_enclosing_structure_do_not_loop_company_leap_escape() {
+    let here = [500_000.0, 0.0, 0.0];
+    let mission = r#"[{"do": "call", "command": "stop"}]"#;
+
+    // 1. Ship has an online Leap but NO Leap Booster (`reason: "no_booster"`), with 3 nearby
+    //    neutral players: must not enter a looping Company Leap escape and must let the mission run.
+    let mut no_booster = LeapGame::new(here, [500_000.0, 0.0, 60_000.0], 200.0);
+    no_booster.players = vec![
+        ("Stranger A", [500_000.0, 12_000.0, 0.0], [0.0; 3]),
+        ("Stranger B", [500_000.0, 14_000.0, 0.0], [0.0; 3]),
+        ("Stranger C", [500_000.0, 16_000.0, 0.0], [0.0; 3]),
+    ];
+    no_booster.mock.set_default(
+        "list_modules",
+        json!({"modules": [
+            {"module_id": 102, "type_name": "Leap", "online": true},
+            {"module_id": 105, "type_name": "Thruster", "online": true}
+        ]}),
+    );
+    no_booster.mock.set_default(
+        "list_abilities",
+        json!({"ship_powered": true, "modules": [
+            {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                {"ability": "activate_effect", "usable": false, "reason": "no_booster"}
+            ]}
+        ]}),
+    );
+    let (_, log1) = watch_game(&mut no_booster, "boosterless_leap_company", 30, Some(mission)).await;
+    assert_eq!(named(&log1, "mission_done").len(), 1, "boosterless Leap must not block mission: {log1:?}");
+    assert!(named(&log1, "leap_activate_error").is_empty(), "must never try activating boosterless Leap");
+    assert!(no_booster.engaged.is_empty(), "must not engage Leap without boosters");
+
+    // 2. Ship WITH online Leap + 2 Leap Twin Boosters physically inside an enclosing structure
+    //    (gap=0, parts>20, e.g. a Creche) with 3 nearby neutral players: must stay stranded indoors
+    //    and never fire a 60 km Company Leap into the structure walls.
+    let mut indoors = LeapGame::new(here, [500_000.0, 0.0, 60_000.0], 200.0);
+    indoors.players = vec![
+        ("Stranger A", [500_000.0, 12_000.0, 0.0], [0.0; 3]),
+        ("Stranger B", [500_000.0, 14_000.0, 0.0], [0.0; 3]),
+        ("Stranger C", [500_000.0, 16_000.0, 0.0], [0.0; 3]),
+    ];
+    indoors.mock.set_default(
+        "list_collision_objects",
+        json!({
+            "objects": [{
+                "ball_id": "struct-creche-99",
+                "type_name": "Test Enclosing Hull",
+                "gap": 0.0,
+                "boxes": 30,
+                "pieces": 30,
+                "triangles": 400,
+            }]
+        }),
+    );
+    let (_, log2) = watch_game(&mut indoors, "enclosing_structure_no_company_leap", 30, Some(mission)).await;
+    assert_eq!(named(&log2, "mission_done").len(), 1, "ship inside enclosing structure must not block mission with Company escape: {log2:?}");
+    assert!(indoors.engaged.is_empty(), "ship inside enclosing structure must never fire a Company Leap into walls");
+}
+
 

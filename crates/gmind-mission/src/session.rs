@@ -953,6 +953,10 @@ struct Session<'a, G: GhostClient> {
     /// Last live `ship_item_id` seen on an in-space or docked tick, used to detect unexpected hull
     /// replacement across a death/respawn so dead-ship orders never run on a new hull.
     last_live_ship_item_id: Option<u64>,
+    /// Cached physical enclosing-structure check `(solar_system_id, pos, checked_at, inside)` so
+    /// ships inside a Creche never fire a multi-km Company Leap into walls even on steps like
+    /// `install_exterior` or `dock`.
+    enclosing_structure: Option<(u64, Vec3, Instant, bool)>,
     /// Whether the ship was flown under the lease held now. The game ends such a flight with the lease.
     flown: bool,
 
@@ -1896,6 +1900,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             escape_route: None,
             escape_surroundings: None,
             last_live_ship_item_id: None,
+            enclosing_structure: None,
             flown: false,
             escape: EscapeMode::default(),
             cast_plotted: false,
@@ -3743,11 +3748,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let flees = leap.flees();
             let look = leap.look(self.client, &self.options).await;
             self.ship.leap = look.ongoing;
-            if look.refused {
+            if look.permanent_refusal {
+                self.ship.fitted.leap_id = None;
+                self.polls.invalidate_modules();
+                self.polls.forget_abilities();
+                self.escape.note_leap_unavailable(now_ms());
+            } else if look.refused {
                 self.escape.note_leap_refused(now_ms());
             } else {
                 if look.blocked {
                     self.escape.note_shade_leap_blocked(now_ms());
+                } else if self.ship.leap.is_none() {
+                    self.escape.note_leap_usable();
                 }
                 self.escape.has_fled |= flees && self.ship.leap.is_none();
             }
@@ -4000,8 +4012,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(outcome) = &mut self.outcome {
             outcome.reloads.extend(changes);
         }
-        // The stack can have named a step inside a structure only now.
-        if is_indoors(&self.state.goals, snap.solar_system_id) {
+        // The stack can have named a step inside a structure only now, or the ship may be physically
+        // inside an enclosing structure (e.g. a Creche during fit/dock steps), or lack boosters for
+        // its Leap. Never fire a multi-km Company Leap into Creche walls or on a boosterless Leap.
+        let docked_now = extras.dock_status.as_ref().is_some_and(|d| d["docked"] == true);
+        let physically_indoors = self.detect_inside_enclosing_structure(&snap, docked_now).await;
+        self.escape.indoors = physically_indoors;
+        let modules_stranded = self
+            .polls
+            .cached_modules()
+            .is_some_and(|m| ghost_world::wire::parse_fitted_modules(m).stranded);
+        if physically_indoors || modules_stranded {
             snap.strand();
         }
         let parked_ok = active_step_parked_ok(&self.state.goals, snap.solar_system_id);
@@ -4422,22 +4443,87 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.recent_contacts.iter().map(|(place, at)| (*place, at.elapsed().as_secs_f64())).collect();
     }
 
+    /// Checks whether the ship is inside a structure: immediately true for indoor steps
+    /// (`creche_exit`, `route(outside=true)`), and otherwise cached for 60 s / 2 km via a single
+    /// `list_collision_objects` check whenever other players are in view or an escape is active.
+    async fn detect_inside_enclosing_structure(
+        &mut self,
+        snap: &SafetySnapshot,
+        docked: bool,
+    ) -> bool {
+        if is_indoors(&self.state.goals, snap.solar_system_id) {
+            return true;
+        }
+        if !snap.in_space || docked {
+            return false;
+        }
+        let Some(here) = snap.position else {
+            return false;
+        };
+        if let Some((sys, at, checked_at, inside)) = self.enclosing_structure
+            && sys == snap.solar_system_id
+            && checked_at.elapsed() < Duration::from_secs(60)
+            && norm(sub(here, at)) < 2_000.0
+        {
+            return inside;
+        }
+        // Never spend an extra RPC while leaping, moving fast in open space, or under fire/targeted
+        // (an existing cached `inside` hit above already returned immediately).
+        let under_attack = !snap.aggressors.is_empty()
+            || snap.all_players.iter().any(|p| p.attacking_me || p.targeting_me);
+        if under_attack
+            || self.ship.leap.is_some()
+            || snap.speed >= 200.0
+            || snap.all_players.is_empty()
+        {
+            return false;
+        }
+        let inside = self
+            .client
+            .call("list_collision_objects", json!({}))
+            .await
+            .ok()
+            .and_then(|listed| listed["objects"].as_array().cloned())
+            .is_some_and(|objects| {
+                objects.iter().any(|o| {
+                    let parts: u64 = ["boxes", "pieces"]
+                        .iter()
+                        .filter_map(|part| o[part].as_u64())
+                        .sum();
+                    parts > 20
+                        && o["type_name"] != "Dungeon Decor"
+                        && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+                })
+            });
+        self.enclosing_structure = Some((snap.solar_system_id, here, Instant::now(), inside));
+        inside
+    }
+
     /// Finds the modules that the daemon works with in the list of modules, or else among the abilities.
     fn find_modules(&mut self, extras: &LiveTickExtras) {
         let fitted = &mut self.ship.fitted;
-        if self.ticks > 1 && fitted.leap_id.is_some() && fitted.weapon_id.is_some() {
-            return;
+        let parsed_ab = extras
+            .abilities
+            .as_ref()
+            .map(ghost_world::wire::parse_abilities);
+        if parsed_ab.as_ref().is_some_and(|ab| ab.leap_no_booster) {
+            fitted.leap_id = None;
+        } else if let Some(mods) = self.polls.cached_modules() {
+            let parsed_mods = ghost_world::wire::parse_fitted_modules(mods);
+            fitted.leap_id = parsed_mods.leap_module_id;
+        } else {
+            fitted.leap_id = parsed_ab.as_ref().and_then(|ab| ab.leap_module_id.clone());
         }
-        if fitted.leap_id.is_none() {
-            let abilities = || ghost_world::wire::parse_abilities(extras.abilities.as_ref()?).leap_module_id;
-            fitted.leap_id = self.polls.leap_module_id().or_else(abilities);
+        if self.escape.leap_permanently_refused
+            && fitted.leap_id.is_some()
+            && parsed_ab.as_ref().is_some_and(|ab| ab.leap_usable)
+        {
+            self.escape.note_leap_usable();
         }
-        if fitted.weapon_id.is_none() {
-            let weapon = self.polls.weapon_module();
-            fitted.weapon_id = weapon.as_ref().map(|weapon| weapon.module_id.clone());
-            fitted.weapon_range_m = weapon.as_ref().map_or(0.0, |weapon| weapon.range_m);
-            fitted.weapon_aimed = weapon.is_some_and(|weapon| weapon.aimed);
-        }
+        let weapon = self.polls.weapon_module();
+        fitted.weapon_id = weapon.as_ref().map(|weapon| weapon.module_id.clone());
+        fitted.weapon_range_m = weapon.as_ref().map_or(0.0, |weapon| weapon.range_m);
+        fitted.weapon_aimed = weapon.is_some_and(|weapon| weapon.aimed);
     }
 
     /// Records the shade that the ship rests in in the atlas. One that flies on is past the place, or past the shade, by
@@ -7454,10 +7540,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let leap = LeapUnderWay { goal_id: win.goal_id.clone(), leg, coasts: false, due: Instant::now() };
                     let look = leap.look(self.client, options).await;
                     self.ship.leap = look.ongoing;
-                    if look.refused {
+                    if look.permanent_refusal {
+                        self.ship.fitted.leap_id = None;
+                        self.polls.invalidate_modules();
+                        self.polls.forget_abilities();
+                        self.escape.note_leap_unavailable(world.now_ms);
+                    } else if look.refused {
                         self.escape.note_leap_refused(world.now_ms);
                     } else if look.blocked {
                         self.escape.note_shade_leap_blocked(world.now_ms);
+                    } else if self.ship.leap.is_none() {
+                        self.escape.note_leap_usable();
                     }
                 }
             }
@@ -7906,11 +7999,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
         )
         .await;
         self.ship.leap = look.ongoing;
-        if look.refused {
+        if look.permanent_refusal {
+            self.ship.fitted.leap_id = None;
+            self.polls.invalidate_modules();
+            self.polls.forget_abilities();
+            self.escape.note_leap_unavailable(now_ms());
+        } else if look.refused {
             self.escape.note_leap_refused(now_ms());
         } else {
             if look.blocked {
                 self.escape.note_shade_leap_blocked(now_ms());
+            } else if self.ship.leap.is_none() {
+                self.escape.note_leap_usable();
             }
             self.escape.has_fled |= flees && self.ship.leap.is_none();
         }
@@ -8015,7 +8115,12 @@ async fn wait_for_tick(
         let due = [fight_due, leap_due, holds_due].into_iter().flatten().fold(tick_ends, Instant::min);
         let woken = signals.wait_or_timeout(due - Instant::now()).await;
         if woken || Instant::now() >= tick_ends {
-            return LeapLook { ongoing: leap_leg, refused: false, blocked: false };
+            return LeapLook {
+                ongoing: leap_leg,
+                refused: false,
+                blocked: false,
+                permanent_refusal: false,
+            };
         }
         let is_due = |due: Option<Instant>| due.is_some_and(|due| due <= Instant::now());
         if let Some((track, link)) = fight.as_mut() {
@@ -8062,6 +8167,18 @@ struct LeapLook {
     refused: bool,
     /// True when an escape Leap ended early because an obstacle stood in its path.
     blocked: bool,
+    /// True when the refusal cannot clear on its own (e.g. `LeapNeedsBooster` / `no_booster`).
+    permanent_refusal: bool,
+}
+
+fn is_permanent_leap_refusal(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("leapneedsbooster")
+        || lower.contains("no_booster")
+        || lower.contains("no booster")
+        || lower.contains("moduleoffline")
+        || lower.contains("not online")
+        || lower.contains("module not found")
 }
 
 /// A Leap the daemon is flying.
@@ -8084,23 +8201,37 @@ impl LeapUnderWay {
     /// Engages or releases the Leap when a look is due. Returns `ongoing: None` once the leg is over.
     async fn look(mut self, client: &mut impl GhostClient, options: &RunOptions) -> LeapLook {
         if Instant::now() < self.due {
-            return LeapLook { ongoing: Some(self), refused: false, blocked: false };
+            return LeapLook {
+                ongoing: Some(self),
+                refused: false,
+                blocked: false,
+                permanent_refusal: false,
+            };
         }
         let state = self.leg.look(client).await;
         self.coasts = matches!(state, Ok(LegState::Coasting(_)));
         match state {
             Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {
                 self.due = Instant::now() + wait;
-                LeapLook { ongoing: Some(self), refused: false, blocked: false }
+                LeapLook {
+                    ongoing: Some(self),
+                    refused: false,
+                    blocked: false,
+                    permanent_refusal: false,
+                }
             }
             ended => {
+                let permanent_refusal = matches!(
+                    &ended,
+                    Ok(LegState::Refused(err)) if is_permanent_leap_refusal(err)
+                );
                 if let Ok(LegState::Refused(err)) = &ended {
                     options.log_decision("leap_activate_error", json!({"error": format!("{err:#}")}));
                 }
                 let refused = ended.is_ok() && self.flees() && !self.leg.engaged();
                 let blocked = ended.is_ok() && self.flees() && self.leg.blocked();
                 self.leg.release(client).await;
-                LeapLook { ongoing: None, refused, blocked }
+                LeapLook { ongoing: None, refused, blocked, permanent_refusal }
             }
         }
     }

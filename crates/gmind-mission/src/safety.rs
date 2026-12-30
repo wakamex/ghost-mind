@@ -2056,15 +2056,17 @@ async fn build_live_world_state_inner(
     }
     if let Some(mods) = mods {
         let parsed = ghost_world::wire::parse_fitted_modules(&mods);
-        if parsed.has_online_leap {
-            ws.ship_params.has_online_leap = true;
-        }
-        if parsed.online_boosters > 0 {
-            ws.ship_params.online_boosters = parsed.online_boosters;
-        }
+        ws.ship_params.has_online_leap = parsed.has_online_leap;
+        ws.ship_params.online_boosters = parsed.online_boosters;
         if parsed.estimated_leap_speed_mps > ws.ship_params.leap_speed_mps {
             ws.ship_params.leap_speed_mps = parsed.estimated_leap_speed_mps;
         }
+    }
+    if extras
+        .and_then(|e| e.abilities.as_ref())
+        .is_some_and(|ab| ghost_world::wire::parse_abilities(ab).leap_no_booster)
+    {
+        ws.ship_params.has_online_leap = false;
     }
     let of_this_ship = |told: Option<(String, f64)>| {
         told.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, value)| value)
@@ -2603,9 +2605,35 @@ pub(crate) fn judge_company(
     snapshot.leap_out_mps = leap_out_now(abilities, dock, snapshot.capacitor);
     rejudge_company(snapshot, limits);
     snapshot.judge_raiders(limits);
-    if limits.indoors || ghost_world::wire::parse_fitted_modules(abilities).stranded {
+    let ab = ghost_world::wire::parse_abilities(abilities);
+    let fitted = ghost_world::wire::parse_fitted_modules(abilities);
+    // In live `list_abilities`, a Leap without boosters reports `reason: "no_booster"`. Minimal
+    // mock fixtures may list only an offline Leap (`reason: "offline"`) while `list_modules` holds
+    // the boosters, so defer `stranded` for that case to `list_modules`.
+    let offline_leap_only_mock =
+        ab.has_online_leap == Some(false) && !ab.leap_no_booster && abilities_lists_leap_module(abilities);
+    if limits.indoors
+        || (ab.leap_no_booster && !fitted.has_casting_gear)
+        || (fitted.stranded && !offline_leap_only_mock)
+    {
         snapshot.strand();
     }
+}
+
+fn abilities_lists_leap_module(abilities: &Value) -> bool {
+    let root = abilities.get("result").unwrap_or(abilities);
+    let arr = root
+        .get("modules")
+        .and_then(Value::as_array)
+        .or_else(|| root.get("abilities").and_then(Value::as_array));
+    arr.into_iter().flatten().any(|entry| {
+        let name = entry["name"]
+            .as_str()
+            .or_else(|| entry["type_name"].as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        name == "leap" || (name.contains("leap") && !name.contains("booster"))
+    })
 }
 
 /// Recomputes `snapshot.danger` and `snapshot.stronger` under `limits` using the already-computed
