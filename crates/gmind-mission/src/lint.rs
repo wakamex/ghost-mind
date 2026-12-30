@@ -1146,6 +1146,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 min_hours,
                 hunt,
                 lookouts,
+                pack,
                 repeat,
                 between_wrecks,
                 opportunistic,
@@ -1234,6 +1235,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                             }
                         }
                     }
+                    if let Some(p) = pack
+                        && (p.members.is_empty() || p.members.iter().any(|m| m.trim().is_empty()))
+                    {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "kite_drill_hunt".into(),
+                            message: "kite_drill pack.members must contain non-empty member names".into(),
+                        });
+                    }
                     diagnostics.push(Diagnostic {
                         severity: Severity::Warning,
                         step: Some(idx),
@@ -1246,6 +1257,13 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         step: Some(idx),
                         code: "kite_drill_hunt".into(),
                         message: "kite_drill lookouts requires hunt_players: true".into(),
+                    });
+                } else if pack.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "kite_drill_hunt".into(),
+                        message: "kite_drill pack requires hunt_players: true".into(),
                     });
                 } else if *repeat == Some(true) || *between_wrecks == Some(true) {
                     diagnostics.push(Diagnostic {

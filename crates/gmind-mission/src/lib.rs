@@ -20,6 +20,7 @@ mod fuel_print;
 pub mod slug_print;
 pub mod group_fire;
 pub mod guard;
+pub mod hunt_pack;
 pub mod lint;
 mod machines;
 pub mod mission;

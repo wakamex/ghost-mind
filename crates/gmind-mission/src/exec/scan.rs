@@ -90,6 +90,24 @@ pub(crate) fn all_around_directions() -> [Vec3; 10] {
     ]
 }
 
+/// Index in `0..10` of [`all_around_directions`] closest in angle to `dir`.
+pub(crate) fn nearest_cone_index(dir: Vec3) -> usize {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !len.is_finite() || len <= 1e-9 {
+        return 0;
+    }
+    let u = [dir[0] / len, dir[1] / len, dir[2] / len];
+    all_around_directions()
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let da = a[0] * u[0] + a[1] * u[1] + a[2] * u[2];
+            let db = b[0] * u[0] + b[1] * u[1] + b[2] * u[2];
+            da.total_cmp(&db)
+        })
+        .map_or(0, |(idx, _)| idx)
+}
+
 fn non_empty_str(val: &Value) -> Option<String> {
     val.as_str()
         .map(str::trim)

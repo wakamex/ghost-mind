@@ -1,7 +1,7 @@
 //! What a step does about danger: it only stops the ship. The loop (`session.rs`) flies the escape and starts the step
 //! again.
 
-use crate::daemon::{park_requested, stop_requested, swap_requested};
+use crate::daemon::{park_requested, stop_requested, swap_request_full};
 use crate::runner::RunOptions;
 use crate::safety::SafetyLimits;
 use gmind_client::GhostClient;
@@ -36,7 +36,9 @@ pub(crate) fn stop_asked(options: &RunOptions) -> Option<String> {
         if let Some(reason) = stop_requested(ctrl) {
             return Some(format!("daemon stop requested: {reason}"));
         }
-        if let Some(reason) = swap_requested(ctrl) {
+        if let Some((reason, safe_only, _)) = swap_request_full(ctrl)
+            && !safe_only
+        {
             return Some(format!("daemon swap requested: {reason}"));
         }
         if let Some(reason) = park_requested(ctrl) {
@@ -117,5 +119,32 @@ mod tests {
             game.tell_of_hit("90 from Partner [TAG] - Railgun - Hits");
             assert_eq!(ctx.look(&mut game, "weaving").await.is_ok(), partner.is_some());
         }
+    }
+
+    #[test]
+    fn safe_only_swap_request_does_not_cut_in_flight_mission_steps() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind_safe_only_swap_test_{}_{}",
+            std::process::id(),
+            crate::daemon::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("daemon.control.json");
+        let options = RunOptions {
+            control_file: Some(ctrl.clone()),
+            ..RunOptions::default()
+        };
+
+        // safe_only = true waits for the active mission to finish before swapping, so stop_asked
+        // must NOT cut in-flight mission steps (otherwise mission and swap deadlock).
+        crate::daemon::write_swap_request_full(&ctrl, "auto-update", true, true).unwrap();
+        assert_eq!(stop_asked(&options), None);
+
+        // Immediate (safe_only = false) swap still cuts in-flight steps cleanly.
+        crate::daemon::write_swap_request_full(&ctrl, "manual swap", false, false).unwrap();
+        let cut = stop_asked(&options).expect("immediate swap must cut step");
+        assert!(cut.contains("daemon swap requested: manual swap"), "{cut}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

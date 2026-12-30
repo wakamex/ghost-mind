@@ -32,7 +32,7 @@ use crate::daemon::{
     clear_control_file, dispatch_hooks, is_incoming_combat_hit,
     hand_back_requested, load_auto_update, now_ms, park_requested, passive_cast,
     spawn_detached_process, stop_requested,
-    swap_request_full, swap_requested, write_daemon_status,
+    swap_request_full, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
 use crate::exec::Progress;
@@ -5544,6 +5544,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             min_hours: self.options.overlay.opportunistic_min_hours,
             hunt: None,
             lookouts: None,
+            pack: None,
             repeat: None,
             between_wrecks: None,
             opportunistic: None,
@@ -6533,7 +6534,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let is_removed = error.contains("removed from stack manifest");
         let is_feral_yield = error.contains(crate::exec::wreck::YIELD_FERAL_FIGHT);
         let is_gone = is_removed || !self.state.goals.iter().any(|goal| goal.id == goal_id);
-        if is_gone || is_feral_yield || [stop_requested, swap_requested, park_requested].iter().any(|to| self.is_asked(*to).is_some()) {
+        let immediate_swap = self
+            .options
+            .control_file
+            .as_deref()
+            .and_then(swap_request_full)
+            .is_some_and(|(_, safe_only, _)| !safe_only);
+        if is_gone
+            || is_feral_yield
+            || immediate_swap
+            || [stop_requested, park_requested]
+                .iter()
+                .any(|to| self.is_asked(*to).is_some())
+        {
             return;
         }
         if is_session_loading_refusal(error)

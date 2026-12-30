@@ -1455,6 +1455,7 @@ impl Round {
             min_hours: None,
             hunt: None,
             lookouts: None,
+            pack: None,
             repeat: false,
             between_wrecks: false,
             opportunistic: false,

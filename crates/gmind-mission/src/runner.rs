@@ -1400,6 +1400,7 @@ async fn execute_step_inner(
             min_hours,
             hunt,
             lookouts,
+            pack,
             repeat,
             between_wrecks,
             opportunistic,
@@ -1431,8 +1432,16 @@ async fn execute_step_inner(
                         );
                     }
                 }
+                if let Some(p) = pack {
+                    anyhow::ensure!(
+                        !p.members.is_empty() && p.members.iter().all(|m| !m.trim().is_empty()),
+                        "kite_drill pack.members must contain non-empty member names"
+                    );
+                }
             } else if lookouts.is_some() {
                 bail!("kite_drill lookouts requires hunt_players: true");
+            } else if pack.is_some() {
+                bail!("kite_drill pack requires hunt_players: true");
             } else if *repeat == Some(true) || *between_wrecks == Some(true) {
                 bail!("kite_drill repeat and between_wrecks require hunt_players: true");
             }
@@ -1530,6 +1539,7 @@ async fn execute_step_inner(
                 min_hours: *min_hours,
                 hunt: hunt.as_deref(),
                 lookouts: lookouts.as_deref(),
+                pack: pack.as_deref(),
                 repeat: *repeat == Some(true),
                 between_wrecks: *between_wrecks == Some(true),
                 opportunistic: *opportunistic == Some(true),

@@ -621,6 +621,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             min_hours,
             hunt,
             lookouts,
+            pack,
             opportunistic,
             max_death_chance,
             spar,
@@ -648,6 +649,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "min_hours": min_hours,
                 "hunt": hunt,
                 "lookouts": lookouts,
+                "pack": pack,
                 "max_death_chance": max_death_chance,
                 "spar_with": spar.as_ref().map(|spar| &spar.with),
             })

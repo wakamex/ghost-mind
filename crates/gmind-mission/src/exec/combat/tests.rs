@@ -3385,6 +3385,7 @@ fn test_drill_params(kills_wanted: &BTreeMap<String, u32>) -> KiteDrillParams<'_
         min_hours: None,
         hunt: None,
         lookouts: None,
+        pack: None,
         repeat: false,
         between_wrecks: false,
         opportunistic: false,
@@ -5018,4 +5019,286 @@ async fn cutting_laser_hunt_players_uses_laser_reach_closes_and_tracks_with_aim_
     assert!(!g0.aims.is_empty() && !g1.aims.is_empty(), "both lasers must track with aim_weapon");
     assert!(!g0.stops.is_empty() && !g1.stops.is_empty(), "both lasers must call stop_weapon");
     assert!(!g0.beam_firing && !g1.beam_firing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pack_hunt_splits_scans_handles_loss_target_callout_late_far_and_danger_reflex() {
+    use crate::hunt_pack::{PackMessage, test_hub::PackHub};
+    use crate::exec::scan::{all_around_directions, nearest_cone_index};
+    use std::collections::BTreeSet;
+
+    fn pack_ship(name: &str, pos: Vec3) -> LeapGame {
+        let mut g = range(&[]);
+        g.position = pos;
+        g.sun_k = 100.0;
+        g.sunny_k = 100.0;
+        g.names.push((0.0, name.to_owned()));
+        g
+    }
+
+    fn pack_opts(hub: &PackHub, name: &str) -> RunOptions {
+        let mut overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
+        overlay.pilot_hours.insert("42001".into(), 30.0);
+        let mut opts = RunOptions::by(overlay);
+        opts.limits.self_character_id = Some(OUR_PILOT);
+        opts.messenger = Some(hub.member(name));
+        opts
+    }
+
+    fn scanned_cones(game: &LeapGame) -> BTreeSet<usize> {
+        game.scans.iter().map(|(_, aim)| nearest_cone_index(*aim)).collect()
+    }
+
+    fn make_pack_step(job_id: &str) -> crate::step::Step {
+        serde_json::from_value(json!({
+            "do": "kite_drill",
+            "hunt_players": true,
+            "pack": {
+                "members": ["Alpha", "Bravo", "Charlie"],
+                "job_id": job_id
+            },
+            "watch_s": 120.0,
+            "max_shots": 1,
+            "loot_kills": false
+        }))
+        .unwrap()
+    }
+
+    // 1. Three ships land together: the whole 10-cone sky is covered in clearly fewer rounds than
+    //    one ship needs (each ship scans at most 4 cones instead of 10), using the exact same step.
+    {
+        let hub = PackHub::new();
+        let step = make_pack_step("pack-together");
+        let mut alpha = pack_ship("Alpha", SHIP);
+        let mut bravo = pack_ship("Bravo", add(SHIP, [3_000.0, 0.0, 0.0]));
+        let mut charlie = pack_ship("Charlie", add(SHIP, [0.0, 3_000.0, 0.0]));
+        let (oa, ob, oc) = (
+            pack_opts(&hub, "Alpha"),
+            pack_opts(&hub, "Bravo"),
+            pack_opts(&hub, "Charlie"),
+        );
+        let (ra, rb, rc) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+            charlie.share(async |mut link| execute_step(&mut link, &step, 0.0, &oc).await),
+        );
+        let (ra, rb, rc) = (ra.unwrap(), rb.unwrap(), rc.unwrap());
+        let union: BTreeSet<usize> = scanned_cones(&alpha)
+            .into_iter()
+            .chain(scanned_cones(&bravo))
+            .chain(scanned_cones(&charlie))
+            .collect();
+        assert_eq!(union.len(), 10, "all 10 cones must be covered: {union:?}");
+        for (name, g, out) in [("Alpha", &alpha, &ra), ("Bravo", &bravo, &rb), ("Charlie", &charlie, &rc)] {
+            assert!(
+                g.scans.len() <= 5,
+                "{name} should scan clearly fewer than 10 cones when splitting in a 3-ship pack, scanned {} ({out})",
+                g.scans.len()
+            );
+            assert_eq!(out["pack_cones_covered"], json!(10), "{name}: {out}");
+        }
+    }
+
+    // 2. One ship (Bravo) is lost mid-scan: Alpha and Charlie keep wrapping around and still cover
+    //    all 10 cones of the sky with zero gaps.
+    {
+        let hub = PackHub::new();
+        let step = make_pack_step("pack-lost-ship");
+        let mut alpha = pack_ship("Alpha", SHIP);
+        let mut bravo = pack_ship("Bravo", add(SHIP, [2_000.0, 0.0, 0.0]));
+        let mut charlie = pack_ship("Charlie", add(SHIP, [0.0, 2_000.0, 0.0]));
+        let (oa, ob, oc) = (
+            pack_opts(&hub, "Alpha"),
+            pack_opts(&hub, "Bravo"),
+            pack_opts(&hub, "Charlie"),
+        );
+        let (ra, _rb, rc) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+            ),
+            charlie.share(async |mut link| execute_step(&mut link, &step, 0.0, &oc).await),
+        );
+        let (ra, rc) = (ra.unwrap(), rc.unwrap());
+        let union: BTreeSet<usize> = scanned_cones(&alpha)
+            .into_iter()
+            .chain(scanned_cones(&bravo))
+            .chain(scanned_cones(&charlie))
+            .collect();
+        assert_eq!(union.len(), 10, "whole sky must still be covered after Bravo is lost: {union:?}");
+        assert_eq!(ra["pack_cones_covered"], json!(10), "Alpha: {ra}");
+        assert_eq!(rc["pack_cones_covered"], json!(10), "Charlie: {rc}");
+    }
+
+    // 3. One ship finds a hidden target in cone 6: it broadcasts TargetFound immediately, and the
+    //    other two break off scanning and turn on the exact same target.
+    {
+        let hub = PackHub::new();
+        let step = make_pack_step("pack-target-callout");
+        let spawn_when_cone6_scanned: Change = |game| {
+            let hit_cone6 = game.scans.iter().any(|(_, aim)| nearest_cone_index(*aim) == 6);
+            if hit_cone6 && game.npcs.is_empty() {
+                let d6 = all_around_directions()[6];
+                let pos = add(SHIP, [d6[0] * 14_000.0, d6[1] * 14_000.0, d6[2] * 14_000.0]);
+                let mut quarry = Npc::player("p-pack-target", "PackTarget", 42001, pos);
+                quarry.velocity = [40.0, 0.0, 0.0];
+                game.npcs.push(quarry);
+            }
+        };
+        let mut alpha = pack_ship("Alpha", SHIP);
+        let mut bravo = pack_ship("Bravo", add(SHIP, [1_500.0, 0.0, 0.0]));
+        let mut charlie = pack_ship("Charlie", add(SHIP, [0.0, 1_500.0, 0.0]));
+        for g in [&mut alpha, &mut bravo, &mut charlie] {
+            g.later = (1..300)
+                .map(|i| (f64::from(i) * 0.5, spawn_when_cone6_scanned))
+                .collect();
+        }
+        let (oa, ob, oc) = (
+            pack_opts(&hub, "Alpha"),
+            pack_opts(&hub, "Bravo"),
+            pack_opts(&hub, "Charlie"),
+        );
+        let (ra, rb, rc) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+            charlie.share(async |mut link| execute_step(&mut link, &step, 0.0, &oc).await),
+        );
+        let (ra, rb, rc) = (ra.unwrap(), rb.unwrap(), rc.unwrap());
+        for (name, g, out) in [("Alpha", &alpha, &ra), ("Bravo", &bravo, &rb), ("Charlie", &charlie, &rc)] {
+            assert_eq!(out["pilot"], json!(42001), "{name} must turn on the same target: {out}");
+            assert_eq!(out["shots_fired"], json!(1), "{name} must engage the called target: {out}");
+            assert!(
+                g.scans.len() <= 5,
+                "{name} must break off full-sky scanning upon callout (ran {} scans)",
+                g.scans.len()
+            );
+        }
+        let any_callout = ["Alpha", "Bravo", "Charlie"]
+            .into_iter()
+            .flat_map(|name| hub.messages_from(name))
+            .any(|(_, msg)| matches!(msg, PackMessage::TargetFound { pilot_id: 42001, .. }));
+        assert!(any_callout, "expected at least one fast TargetFound pack callout");
+    }
+
+    // 4a. One ship (Charlie) lands late: Alpha and Bravo start first, Charlie joins late, skips
+    //     cones already cleared, and the whole 10-cone sky is covered with zero gaps.
+    {
+        let hub = PackHub::new();
+        let step = make_pack_step("pack-late-ship");
+        let mut alpha = pack_ship("Alpha", SHIP);
+        let mut bravo = pack_ship("Bravo", add(SHIP, [2_000.0, 0.0, 0.0]));
+        let mut charlie = pack_ship("Charlie", add(SHIP, [0.0, 2_000.0, 0.0]));
+        let (oa, ob, oc) = (
+            pack_opts(&hub, "Alpha"),
+            pack_opts(&hub, "Bravo"),
+            pack_opts(&hub, "Charlie"),
+        );
+        let (ra, rb, rc) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+            async {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                charlie
+                    .share(async |mut link| execute_step(&mut link, &step, 0.0, &oc).await)
+                    .await
+            }
+        );
+        let (ra, rb, rc) = (ra.unwrap(), rb.unwrap(), rc.unwrap());
+        let union: BTreeSet<usize> = scanned_cones(&alpha)
+            .into_iter()
+            .chain(scanned_cones(&bravo))
+            .chain(scanned_cones(&charlie))
+            .collect();
+        assert_eq!(union.len(), 10, "late arrival must still leave zero missed sky: {union:?}");
+        assert!(
+            charlie.scans.len() < 10,
+            "late ship should skip cones already cleared by packmates (ran {} scans)",
+            charlie.scans.len()
+        );
+        assert_eq!(ra["pack_cones_covered"], json!(10));
+        assert_eq!(rb["pack_cones_covered"], json!(10));
+        assert_eq!(rc["pack_cones_covered"], json!(10));
+    }
+
+    // 4b. Ships land far apart (500 km > PACK_COLOCATED_M): each ship sweeps all 10 cones of its
+    //     own sky so no part of any ship's sky is missed.
+    {
+        let hub = PackHub::new();
+        let step = make_pack_step("pack-far-apart");
+        let mut alpha = pack_ship("Alpha", SHIP);
+        let mut bravo = pack_ship("Bravo", add(SHIP, [500_000.0, 0.0, 0.0]));
+        let mut charlie = pack_ship("Charlie", add(SHIP, [0.0, 500_000.0, 0.0]));
+        let (oa, ob, oc) = (
+            pack_opts(&hub, "Alpha"),
+            pack_opts(&hub, "Bravo"),
+            pack_opts(&hub, "Charlie"),
+        );
+        let (ra, rb, rc) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+            charlie.share(async |mut link| execute_step(&mut link, &step, 0.0, &oc).await),
+        );
+        let _ = (ra.unwrap(), rb.unwrap(), rc.unwrap());
+        for (name, g) in [("Alpha", &alpha), ("Bravo", &bravo), ("Charlie", &charlie)] {
+            assert_eq!(
+                scanned_cones(g).len(),
+                10,
+                "{name} landed far apart and must cover all 10 cones of its own sky, got {:?}",
+                scanned_cones(g)
+            );
+        }
+    }
+
+    // 5. Danger reflexes interrupt pack scanning: when a lethal threat appears beside Alpha
+    //    mid-scan, Alpha immediately aborts with escape::Interrupted while Bravo and Charlie still
+    //    finish covering all 10 cones of the sky.
+    {
+        let hub = PackHub::new();
+        let step = make_pack_step("pack-danger-reflex");
+        let mut alpha = pack_ship("Alpha", SHIP);
+        let spawn_lethal_pack: Change = |game| {
+            game.raiders = vec![("Shambler", add(game.position, [0.0, 5_000.0, 0.0]), [0.0; 3]); 15];
+            game.attackers = vec!["Shambler"];
+            game.tell_of_attack("Shambler");
+            game.ship.hull_damage += 150.0;
+            game.tell_of_hit("150 from Shambler - Hits");
+        };
+        alpha.later = vec![(1.0, spawn_lethal_pack)];
+        let mut bravo = pack_ship("Bravo", add(SHIP, [2_000.0, 0.0, 0.0]));
+        let mut charlie = pack_ship("Charlie", add(SHIP, [0.0, 2_000.0, 0.0]));
+        let (oa, ob, oc) = (
+            pack_opts(&hub, "Alpha"),
+            pack_opts(&hub, "Bravo"),
+            pack_opts(&hub, "Charlie"),
+        );
+        let (ra, rb, rc) = tokio::join!(
+            alpha.share(async |mut link| execute_step(&mut link, &step, 0.0, &oa).await),
+            bravo.share(async |mut link| execute_step(&mut link, &step, 0.0, &ob).await),
+            charlie.share(async |mut link| execute_step(&mut link, &step, 0.0, &oc).await),
+        );
+        let err = ra.expect_err("Alpha must abort on lethal danger during pack scan");
+        assert!(
+            err.is::<crate::exec::escape::Interrupted>(),
+            "expected escape::Interrupted on lethal threat, got: {err:#}"
+        );
+        assert!(
+            alpha.scans.len() <= 2,
+            "Alpha must break off immediately on danger, ran {} scans",
+            alpha.scans.len()
+        );
+        let (rb, rc) = (rb.unwrap(), rc.unwrap());
+        let union: BTreeSet<usize> = scanned_cones(&alpha)
+            .into_iter()
+            .chain(scanned_cones(&bravo))
+            .chain(scanned_cones(&charlie))
+            .collect();
+        assert_eq!(
+            union.len(),
+            10,
+            "Bravo and Charlie must still cover all 10 cones after Alpha escapes danger: {union:?}"
+        );
+        assert_eq!(rb["pack_cones_covered"], json!(10));
+        assert_eq!(rc["pack_cones_covered"], json!(10));
+    }
 }

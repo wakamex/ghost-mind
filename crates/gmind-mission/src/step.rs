@@ -309,6 +309,20 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Pack coordination settings for `kite_drill` with `hunt_players: true`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HuntPack {
+    /// Comms roster aliases of all ships in the pack (including this ship).
+    pub members: Vec<String>,
+    /// Optional override for this ship's own name in `members` when it differs from `ship_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_name: Option<String>,
+    /// Optional shared hunt/job identifier to isolate messages from prior hunts and seed cone order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
 /// One typed mission step. Every variant refuses unknown fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
@@ -1034,6 +1048,11 @@ pub enum Step {
         /// fairest duel odds, loots kills, and moves on to the next look/lookout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lookouts: Option<Vec<WreckLookout>>,
+        /// Optional pack coordination (`members`, optional `self_name`, optional `job_id`) for
+        /// `hunt_players: true`: splits directional scans across co-located packmates and shares
+        /// fast target-found callouts over `gmind comms`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pack: Option<Box<HuntPack>>,
         /// Keep hunting across passes (`hunt_players: true`) until fuel, slugs, hull, or a new
         /// mission on the stack ends it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2100,7 +2119,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "kite_drill",
         executable: true,
-        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, hunt?, lookouts?, repeat?, between_wrecks?, opportunistic?, max_death_chance?, spar?",
+        fields: "weapon?, types?, ship?, frail_only?, target_ball_id?, max_shots?, max_kills?, kills_wanted?, loot_kills?, room?, min_range_m?, max_range_m?, move_up_m?, hop_trigger_m?, watch_s?, leap_backoff?, slug_speed_mps?, abort_other_m?, break_on_lock?, follow_lead?, alternate_follow_lead?, launch_s?, alternate_launch_s?, unarmed?, max_ship_mps?, cross_mps?, moves?, offline_after?, pilot?, hunt_players?, min_hours?, hunt?, lookouts?, pack?, repeat?, between_wrecks?, opportunistic?, max_death_chance?, spar?",
         summary: "ROE-gated NPC kiting drill with Leap pulses, a move up to a listed target out of reach, lead ballistics, and player-free line checks, an ordered attack on one player (where odds and lists advise), a dynamic hunt loop across grid or lookouts picking the fairest target by duel odds and looting kills, an unarmed circle round one empty resting ship, or a spar against one player's ship, slug by slug as its pilot agrees over gmind comms",
     },
     StepDoc {

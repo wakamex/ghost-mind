@@ -187,6 +187,7 @@ async fn pick_hunt_target(
     ctx: &mut ExecContext<'_>,
     require_policy: bool,
     skip_balls: &std::collections::HashSet<String>,
+    mut pack: Option<&mut crate::hunt_pack::PackCoord<'_>>,
 ) -> Result<HuntPick> {
     let mut skips: Vec<String> = Vec::new();
     let mut record_skip = |options: &RunOptions, payload: Value, summary: String| {
@@ -265,6 +266,8 @@ async fn pick_hunt_target(
     let mut scan_unavailable = false;
     let mut last_scan_sweep: Option<Instant> = None;
     let mut verified_duel_policy: Option<Option<&crate::duel::DuelPolicy>> = None;
+    let mut callout_scans: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut exhausted_callouts: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
         let snap = ctx.look(client, "checking hunt area").await?;
@@ -283,6 +286,23 @@ async fn pick_hunt_target(
         let state = replies.next().context("missing get_ship_state")??;
         let ships = replies.next().context("missing list_ships")??;
         let own_ball_id = ball_id_text(&state["ball_id"]);
+        let my_pos = parse_vec3(&state["position"]).unwrap_or([0.0; 3]);
+
+        if let Some(pc) = pack.as_deref_mut() {
+            let newly_called = pc.poll(snap.solar_system_id, my_pos).await;
+            for callout in newly_called {
+                ctx.options.log_decision(
+                    "pack_callout_received",
+                    json!({
+                        "from": callout.from,
+                        "pilot_id": callout.pilot_id,
+                        "ball_id": callout.ball_id,
+                        "position": callout.position,
+                        "engaging": callout.engaging,
+                    }),
+                );
+            }
+        }
 
         let mut strangers: Vec<(u64, &Value)> = Vec::new();
         let mut friendly_on_grid = false;
@@ -465,11 +485,18 @@ async fn pick_hunt_target(
             }
         }
 
-        // Rank qualifying targets: friendly focus-fire first when it raises odds, then lowest
-        // worst-case loss, highest worst-case win, and nearest range.
+        // Rank qualifying targets: active pack callout first, then friendly focus-fire when it
+        // raises odds, then lowest worst-case loss, highest worst-case win, and nearest range.
+        let active_callout_ball = pack
+            .as_deref()
+            .and_then(|pc| pc.active_callout(skip_balls))
+            .map(|c| c.ball_id.clone());
         candidates.sort_by(|a, b| {
-            b.friendly_focus
-                .cmp(&a.friendly_focus)
+            let a_called = active_callout_ball.as_deref() == Some(a.ball_id.as_str());
+            let b_called = active_callout_ball.as_deref() == Some(b.ball_id.as_str());
+            b_called
+                .cmp(&a_called)
+                .then_with(|| b.friendly_focus.cmp(&a.friendly_focus))
                 .then_with(|| a.max_loss.total_cmp(&b.max_loss))
                 .then_with(|| b.min_win.total_cmp(&a.min_win))
                 .then_with(|| a.range_m.total_cmp(&b.range_m))
@@ -486,6 +513,33 @@ async fn pick_hunt_target(
                 let Some((pos, at)) = sample_world_position(client, &cand.ball_id).await else {
                     continue;
                 };
+                if let Some(pc) = pack.as_deref_mut() {
+                    let dir = normalize(sub(pos, my_pos));
+                    if pc
+                        .announce_target_found(
+                            snap.solar_system_id,
+                            cand.pid,
+                            cand.ball_id.clone(),
+                            Some(pos),
+                            None,
+                            Some(cand.range_m),
+                            dir,
+                            my_pos,
+                            false,
+                        )
+                        .await
+                    {
+                        ctx.options.log_decision(
+                            "pack_target_found",
+                            json!({
+                                "pilot_id": cand.pid,
+                                "ball_id": cand.ball_id,
+                                "position": pos,
+                                "engaging": false,
+                            }),
+                        );
+                    }
+                }
                 match motion_tracks.get(&cand.ball_id).copied() {
                     Some((prev_pid, first_pos, first_at, confirmed_parked)) if prev_pid == cand.pid => {
                         let dt = at.saturating_duration_since(first_at).as_secs_f64();
@@ -494,6 +548,26 @@ async fn pick_hunt_target(
                             let speed_mps = moved_m / dt.max(0.001);
                             if speed_mps >= HUNT_MIN_SPEED_MPS && moved_m >= HUNT_MIN_MOVED_M {
                                 if !waiting_on_fairer {
+                                    if let Some(pc) = pack.as_deref_mut() {
+                                        let vel = [
+                                            (pos[0] - first_pos[0]) / dt.max(0.001),
+                                            (pos[1] - first_pos[1]) / dt.max(0.001),
+                                            (pos[2] - first_pos[2]) / dt.max(0.001),
+                                        ];
+                                        let dir = normalize(sub(pos, my_pos));
+                                        pc.announce_target_found(
+                                            snap.solar_system_id,
+                                            cand.pid,
+                                            cand.ball_id.clone(),
+                                            Some(pos),
+                                            Some(vel),
+                                            Some(cand.range_m),
+                                            dir,
+                                            my_pos,
+                                            true,
+                                        )
+                                        .await;
+                                    }
                                     let picked = json!({
                                         "pilot": cand.pid,
                                         "pilot_name": cand.pilot_name,
@@ -542,54 +616,194 @@ async fn pick_hunt_target(
         } else if strangers.is_empty() {
             motion_tracks.clear();
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if scan_cone >= 10 && last_scan_sweep.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
-                scan_cone = 0;
-            }
-            if !scan_unavailable && scan_cone < 10 && remaining >= Duration::from_secs(2) {
-                let known_balls: std::collections::HashSet<String> = ships["ships"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|s| ball_id_text(&s["ball_id"]))
-                    .collect();
-                let own_id = own_ball_id.clone();
-                let outcome = crate::exec::scan::scan_one_cone(
-                    client,
-                    ctx,
-                    scan_cone,
-                    remaining,
-                    "hunt_players",
-                    |listed| {
-                        listed["ships"].as_array().into_iter().flatten().any(|s| {
-                            if s["npc"] == true {
-                                return false;
-                            }
-                            let Some(bid) = ball_id_text(&s["ball_id"]) else {
-                                return false;
-                            };
-                            if own_id.as_deref() == Some(bid.as_str())
-                                || known_balls.contains(&bid)
-                                || skip_balls.contains(&bid)
-                            {
-                                return false;
-                            }
-                            character_id(&s["pilot_id"]).is_none_or(|pid| pid != me_id)
-                        })
-                    },
-                )
-                .await?;
-                match outcome {
-                    crate::exec::scan::ConeScanOutcome::Found => {
-                        scan_cone = 0;
-                        continue;
-                    }
-                    crate::exec::scan::ConeScanOutcome::Unavailable => scan_unavailable = true,
-                    crate::exec::scan::ConeScanOutcome::Clear => {
-                        scan_cone += 1;
-                        if scan_cone >= 10 {
-                            last_scan_sweep = Some(Instant::now());
+            if let Some(pc) = pack.as_deref_mut() {
+                let mut skip_callout = skip_balls.clone();
+                skip_callout.extend(exhausted_callouts.iter().cloned());
+                if let Some(callout) = pc.active_callout(&skip_callout).cloned() {
+                    if !scan_unavailable && remaining >= Duration::from_secs(2) {
+                        let attempts = callout_scans.entry(callout.ball_id.clone()).or_insert(0);
+                        *attempts += 1;
+                        if *attempts >= 2 {
+                            exhausted_callouts.insert(callout.ball_id.clone());
                         }
-                        continue;
+                        let aim_dir = if let Some(tpos) = callout.position {
+                            sub(tpos, my_pos)
+                        } else if let Some(dir) = callout.direction
+                            && norm(sub(my_pos, callout.origin))
+                                <= crate::hunt_pack::PACK_COLOCATED_M
+                        {
+                            dir
+                        } else {
+                            sub(callout.origin, my_pos)
+                        };
+                        let target_cone = crate::exec::scan::nearest_cone_index(aim_dir);
+                        let known_balls: std::collections::HashSet<String> = ships["ships"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| ball_id_text(&s["ball_id"]))
+                            .collect();
+                        let own_id = own_ball_id.clone();
+                        let outcome = crate::exec::scan::scan_one_cone(
+                            client,
+                            ctx,
+                            target_cone,
+                            remaining,
+                            "pack_hunt_callout",
+                            |listed| {
+                                listed["ships"].as_array().into_iter().flatten().any(|s| {
+                                    if s["npc"] == true {
+                                        return false;
+                                    }
+                                    let Some(bid) = ball_id_text(&s["ball_id"]) else {
+                                        return false;
+                                    };
+                                    if own_id.as_deref() == Some(bid.as_str())
+                                        || known_balls.contains(&bid)
+                                        || skip_balls.contains(&bid)
+                                    {
+                                        return false;
+                                    }
+                                    character_id(&s["pilot_id"]).is_none_or(|pid| pid != me_id)
+                                })
+                            },
+                        )
+                        .await?;
+                        match outcome {
+                            crate::exec::scan::ConeScanOutcome::Found => continue,
+                            crate::exec::scan::ConeScanOutcome::Unavailable => {
+                                scan_unavailable = true;
+                            }
+                            crate::exec::scan::ConeScanOutcome::Clear => continue,
+                        }
+                    }
+                } else if pc.all_cones_cleared() {
+                    if !params.repeat {
+                        ctx.options.log_decision(
+                            "pack_scan_complete",
+                            json!({
+                                "own_cones_scanned": pc.own_cleared_count(),
+                                "pack_cones_covered": pc.cleared_count(),
+                            }),
+                        );
+                        return Ok(HuntPick::None {
+                            why: "pack scan complete (all 10 cones covered)".to_owned(),
+                            skips,
+                        });
+                    }
+                    let since = *last_scan_sweep.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= DRILL_RESCAN_MIN {
+                        pc.reset_sweep();
+                        last_scan_sweep = None;
+                    }
+                } else if !scan_unavailable
+                    && remaining >= Duration::from_secs(2)
+                    && let Some(cone) = pc.next_cone()
+                {
+                    let known_balls: std::collections::HashSet<String> = ships["ships"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| ball_id_text(&s["ball_id"]))
+                        .collect();
+                    let own_id = own_ball_id.clone();
+                    let outcome = crate::exec::scan::scan_one_cone(
+                        client,
+                        ctx,
+                        cone,
+                        remaining,
+                        "pack_hunt",
+                        |listed| {
+                            listed["ships"].as_array().into_iter().flatten().any(|s| {
+                                if s["npc"] == true {
+                                    return false;
+                                }
+                                let Some(bid) = ball_id_text(&s["ball_id"]) else {
+                                    return false;
+                                };
+                                if own_id.as_deref() == Some(bid.as_str())
+                                    || known_balls.contains(&bid)
+                                    || skip_balls.contains(&bid)
+                                {
+                                    return false;
+                                }
+                                character_id(&s["pilot_id"]).is_none_or(|pid| pid != me_id)
+                            })
+                        },
+                    )
+                    .await?;
+                    match outcome {
+                        crate::exec::scan::ConeScanOutcome::Found => continue,
+                        crate::exec::scan::ConeScanOutcome::Unavailable => {
+                            scan_unavailable = true;
+                        }
+                        crate::exec::scan::ConeScanOutcome::Clear => {
+                            pc.announce_cone_clear(snap.solar_system_id, cone, my_pos).await;
+                            ctx.options.log_decision(
+                                "pack_cone_clear",
+                                json!({
+                                    "cone": cone,
+                                    "own_cones_scanned": pc.own_cleared_count(),
+                                    "pack_cones_covered": pc.cleared_count(),
+                                }),
+                            );
+                            if pc.all_cones_cleared() {
+                                last_scan_sweep = Some(Instant::now());
+                            }
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                if scan_cone >= 10 && last_scan_sweep.is_some_and(|at| at.elapsed() >= DRILL_RESCAN_MIN) {
+                    scan_cone = 0;
+                }
+                if !scan_unavailable && scan_cone < 10 && remaining >= Duration::from_secs(2) {
+                    let known_balls: std::collections::HashSet<String> = ships["ships"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| ball_id_text(&s["ball_id"]))
+                        .collect();
+                    let own_id = own_ball_id.clone();
+                    let outcome = crate::exec::scan::scan_one_cone(
+                        client,
+                        ctx,
+                        scan_cone,
+                        remaining,
+                        "hunt_players",
+                        |listed| {
+                            listed["ships"].as_array().into_iter().flatten().any(|s| {
+                                if s["npc"] == true {
+                                    return false;
+                                }
+                                let Some(bid) = ball_id_text(&s["ball_id"]) else {
+                                    return false;
+                                };
+                                if own_id.as_deref() == Some(bid.as_str())
+                                    || known_balls.contains(&bid)
+                                    || skip_balls.contains(&bid)
+                                {
+                                    return false;
+                                }
+                                character_id(&s["pilot_id"]).is_none_or(|pid| pid != me_id)
+                            })
+                        },
+                    )
+                    .await?;
+                    match outcome {
+                        crate::exec::scan::ConeScanOutcome::Found => {
+                            scan_cone = 0;
+                            continue;
+                        }
+                        crate::exec::scan::ConeScanOutcome::Unavailable => scan_unavailable = true,
+                        crate::exec::scan::ConeScanOutcome::Clear => {
+                            scan_cone += 1;
+                            if scan_cone >= 10 {
+                                last_scan_sweep = Some(Instant::now());
+                            }
+                            continue;
+                        }
                     }
                 }
             }
@@ -899,6 +1113,8 @@ pub struct KiteDrillParams<'a> {
     pub hunt: Option<&'a crate::step::HuntRoster>,
     /// Optional patrol lookouts to visit in order during `hunt_players`.
     pub lookouts: Option<&'a [crate::step::WreckLookout]>,
+    /// Optional pack coordination (`members`, optional `self_name`, optional `job_id`) for `hunt_players`.
+    pub pack: Option<&'a crate::step::HuntPack>,
     /// Keep hunting across passes until fuel, slugs, hull, or an order on the stack ends it.
     pub repeat: bool,
     /// Run one `wreck_round` over known wreck fields between passes when no targets qualify.
@@ -1401,7 +1617,7 @@ async fn execute_kite_drill_inner(
                     fallback.hunt_players = true;
                     fallback.watch = Duration::ZERO;
                     let empty = std::collections::HashSet::new();
-                    match pick_hunt_target(client, &fallback, ctx, true, &empty).await? {
+                    match pick_hunt_target(client, &fallback, ctx, true, &empty, None).await? {
                         HuntPick::Picked { pilot_id: new_pid, ball_id, moves, .. } => {
                             ctx.options.log_decision(
                                 "target_switch",
@@ -1533,6 +1749,48 @@ async fn execute_hunt_players(
         Some(list) if !list.is_empty() => list.iter().map(Some).collect(),
         _ => vec![None],
     };
+    let mut pack_coord = if let Some(pack_cfg) = params.pack {
+        let resolved_self = if let Some(ref explicit) = pack_cfg.self_name
+            && !explicit.trim().is_empty()
+        {
+            explicit.trim().to_owned()
+        } else {
+            let ship_name = client
+                .call("get_ship_state", json!({}))
+                .await
+                .ok()
+                .and_then(|s| s["ship_name"].as_str().map(|n| n.trim().to_owned()))
+                .filter(|n| !n.is_empty());
+            match ship_name {
+                Some(name) => pack_cfg
+                    .members
+                    .iter()
+                    .find(|m| m.trim().eq_ignore_ascii_case(&name))
+                    .map(|m| m.trim().to_owned())
+                    .unwrap_or(name),
+                None => pack_cfg
+                    .members
+                    .first()
+                    .map(|m| m.trim().to_owned())
+                    .unwrap_or_default(),
+            }
+        };
+        let job = pack_cfg
+            .job_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pack")
+            .to_owned();
+        Some(crate::hunt_pack::PackCoord::new(
+            ctx.options.messenger.as_deref(),
+            &pack_cfg.members,
+            &resolved_self,
+            job,
+        ))
+    } else {
+        None
+    };
     let stacked_before = stacked_ids(ctx.options);
     let mut total_shots: usize = 0;
     let mut total_hits: usize = 0;
@@ -1554,6 +1812,7 @@ async fn execute_hunt_players(
         }
     };
 
+    let mut pass_idx = 0usize;
     'hunt: loop {
         if params.repeat
             && let Some(why) = hunt_stop_condition(client, ctx, &stacked_before).await
@@ -1565,6 +1824,11 @@ async fn execute_hunt_players(
         let pass_engagements_before = engagements.len();
 
         'lookouts: for (spot_idx, spot) in spots.iter().enumerate() {
+            if (pass_idx > 0 || spot_idx > 0)
+                && let Some(pc) = pack_coord.as_mut()
+            {
+                pc.reset_sweep();
+            }
             if let Some(lookout) = spot {
                 let spot_name = lookout
                     .name
@@ -1626,7 +1890,16 @@ async fn execute_hunt_players(
                 let mut look_params = params.clone();
                 look_params.max_shots = remaining_shots;
                 look_params.max_kills = remaining_kills;
-                match pick_hunt_target(client, &look_params, ctx, false, &tried_balls).await? {
+                match pick_hunt_target(
+                    client,
+                    &look_params,
+                    ctx,
+                    false,
+                    &tried_balls,
+                    pack_coord.as_mut(),
+                )
+                .await?
+                {
                     HuntPick::None { why, skips } => {
                         last_why = why;
                         for s in skips {
@@ -1692,7 +1965,15 @@ async fn execute_hunt_players(
                                 total_damage += damage;
                                 engagements.push(out);
                                 if kills == 0 {
-                                    tried_balls.insert(ball_id);
+                                    tried_balls.insert(ball_id.clone());
+                                }
+                                if let Some(pc) = pack_coord.as_mut()
+                                    && kills > 0
+                                    && let Ok(st) = client.call("get_ship_state", json!({})).await
+                                    && let Some(sys_id) = st["solar_system_id"].as_u64()
+                                {
+                                    pc.announce_target_done(sys_id, pilot_id, ball_id, ended.clone())
+                                        .await;
                                 }
                                 if ended.starts_with(BROKE_OFF)
                                     || ended.contains("was put on the stack")
@@ -1729,6 +2010,7 @@ async fn execute_hunt_players(
         if !params.repeat {
             break 'hunt;
         }
+        pass_idx += 1;
         if engagements.len() == pass_engagements_before {
             if params.between_wrecks {
                 announce_once(
@@ -1781,7 +2063,7 @@ async fn execute_hunt_players(
         } else {
             "no qualifying targets found".to_owned()
         };
-        return Ok(json!({
+        let mut out = json!({
             "hunt_players": true,
             "picked": null,
             "why": why,
@@ -1789,12 +2071,21 @@ async fn execute_hunt_players(
             "shots_fired": 0,
             "hits": 0,
             "kills": 0,
-        }));
+        });
+        if let Some(pc) = pack_coord.as_ref() {
+            out["pack_own_cones_scanned"] = json!(pc.own_cleared_count());
+            out["pack_cones_covered"] = json!(pc.cleared_count());
+        }
+        return Ok(out);
     }
 
     if engagements.len() == 1 && params.lookouts.is_none() {
         let mut single = engagements.remove(0);
         single["hunt_players"] = json!(true);
+        if let Some(pc) = pack_coord.as_ref() {
+            single["pack_own_cones_scanned"] = json!(pc.own_cleared_count());
+            single["pack_cones_covered"] = json!(pc.cleared_count());
+        }
         return Ok(single);
     }
 
@@ -1805,7 +2096,7 @@ async fn execute_hunt_players(
             "hunt complete".to_owned()
         }
     });
-    let summary = json!({
+    let mut summary = json!({
         "hunt_players": true,
         "shots_fired": total_shots,
         "hits": total_hits,
@@ -1816,6 +2107,10 @@ async fn execute_hunt_players(
         "engagements": engagements,
         "ended": ended,
     });
+    if let Some(pc) = pack_coord.as_ref() {
+        summary["pack_own_cones_scanned"] = json!(pc.own_cleared_count());
+        summary["pack_cones_covered"] = json!(pc.cleared_count());
+    }
     if let Some(ref sink) = ctx.options.log {
         sink.write("decision", "hunt_summary", summary.clone());
     }
