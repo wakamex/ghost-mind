@@ -327,7 +327,7 @@ pub(crate) async fn start_job(
     let mut started = client.call("start_job", job.clone()).await;
     if let Err(ref err) = started
         && keep.is_empty()
-        && is_shared_input_refusal(err)
+        && (is_shared_input_refusal(err) || is_auto_pick_short_refusal(err))
         && let Ok(listed) = client
             .call("list_recipes", json!({"module_id": module_id, "recipe_id": recipe_id}))
             .await
@@ -337,28 +337,40 @@ pub(crate) async fn start_job(
             .into_iter()
             .flatten()
             .find(|recipe| recipe["recipe_id"] == recipe_id)
-        && let Ok(plan) = plan_shared_fallback(recipe, &cargo, requested_runs.unwrap_or(1).max(1))
     {
-        if let Some(adj_runs) = plan.adjusted_runs {
-            requested_runs = Some(adj_runs);
-            job["runs"] = json!(adj_runs);
-        }
-        let had_split = plan.split.is_some();
-        if let Ok(stacks) = materialize_plan(client, plan, &cargo, options).await
-            && !stacks.is_empty()
-        {
-            options.log_decision(
+        let (fallback_plan, decision_name) = if is_shared_input_refusal(err) {
+            (
+                plan_shared_fallback(recipe, &cargo, requested_runs.unwrap_or(1).max(1)).ok(),
                 "craft_shared_input_partition",
-                json!({
-                    "module_id": module_id,
-                    "recipe_id": recipe_id,
-                    "item_ids": stacks,
-                    "split": had_split,
-                    "runs": requested_runs,
-                }),
-            );
-            job["item_ids"] = json!(stacks);
-            started = client.call("start_job", job.clone()).await;
+            )
+        } else {
+            (
+                plan_auto_pick_fallback(recipe, &cargo, requested_runs.unwrap_or(1).max(1)).ok(),
+                "craft_auto_pick_fallback",
+            )
+        };
+        if let Some(plan) = fallback_plan {
+            if let Some(adj_runs) = plan.adjusted_runs {
+                requested_runs = Some(adj_runs);
+                job["runs"] = json!(adj_runs);
+            }
+            let had_split = plan.split.is_some();
+            if let Ok(stacks) = materialize_plan(client, plan, &cargo, options).await
+                && !stacks.is_empty()
+            {
+                options.log_decision(
+                    decision_name,
+                    json!({
+                        "module_id": module_id,
+                        "recipe_id": recipe_id,
+                        "item_ids": stacks,
+                        "split": had_split,
+                        "runs": requested_runs,
+                    }),
+                );
+                job["item_ids"] = json!(stacks);
+                started = client.call("start_job", job.clone()).await;
+            }
         }
     }
     let Some((most, facility_cap)) = started.as_ref().err().and_then(most_runs_limit) else {
@@ -379,6 +391,12 @@ pub(crate) async fn start_job(
 fn is_shared_input_refusal(err: &anyhow::Error) -> bool {
     let low = err.to_string().to_ascii_lowercase();
     low.contains("nothing in reach fits") || low.contains("missing_input") || low.contains("no_run")
+}
+
+fn is_auto_pick_short_refusal(err: &anyhow::Error) -> bool {
+    let low = err.to_string().to_ascii_lowercase();
+    low.contains("the stacks picked cover not even one run")
+        || low.contains("name another material's stacks with item_ids")
 }
 
 /// Parses `(most_runs, facility_cap)` from the game's run-limit refusal. Returns `None` if `most`
@@ -413,6 +431,8 @@ struct StackPlan {
     split: Option<StackSplit>,
     /// Lowered run count if the shared material only covers fewer runs than requested.
     adjusted_runs: Option<u64>,
+    /// True when every planned input's qualifying stacks cover at least one full run.
+    covers_one_run: bool,
 }
 
 #[derive(Clone)]
@@ -759,10 +779,28 @@ fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -
         }
     }
 
+    let mut covers_one_run = !inputs.is_empty();
+    for (idx, mat) in chosen_material.iter().enumerate() {
+        if deferred_inputs.contains(&idx) {
+            continue;
+        }
+        if let Some(material) = mat {
+            let total: f64 = input_abords[idx]
+                .get(material)
+                .map_or(0.0, |st| st.iter().map(|s| s.qty).sum());
+            let need = per_run_kg_for_material(&inputs[idx], cargo, material);
+            if need > 0.0 && total + 1e-6 < need {
+                covers_one_run = false;
+                break;
+            }
+        }
+    }
+
     Ok(StackPlan {
         slots,
         split,
         adjusted_runs,
+        covers_one_run,
     })
 }
 
@@ -775,6 +813,16 @@ fn plan_shared_fallback(recipe: &Value, cargo: &Value, want_runs: u64) -> Result
     let plan = plan_stacks(recipe, cargo, &[], want_runs)?;
     let has_deferred = plan.slots.iter().any(Vec::is_empty);
     ensure!(has_deferred, "no shared-material input collision detected");
+    Ok(plan)
+}
+
+/// Fallback planner when `keep` is empty and the game's auto-pick chose a short material while
+/// another qualifying material in `list_recipes` covers at least one run.
+fn plan_auto_pick_fallback(recipe: &Value, cargo: &Value, want_runs: u64) -> Result<StackPlan> {
+    let inputs = recipe["inputs_per_run"].as_array().map_or(&[][..], Vec::as_slice);
+    ensure!(!inputs.is_empty(), "recipe has no inputs");
+    let plan = plan_stacks(recipe, cargo, &[], want_runs)?;
+    ensure!(plan.covers_one_run, "no qualifying material covers even one run");
     Ok(plan)
 }
 
@@ -1135,6 +1183,7 @@ struct CraftInputShortage {
     input_name: String,
     needed: f64,
     have: f64,
+    non_qualifying: f64,
     material: Option<String>,
     kept_only: bool,
 }
@@ -1151,6 +1200,15 @@ impl CraftInputShortage {
         };
         let suffix = if self.kept_only {
             "all matching materials are kept".to_owned()
+        } else if let Some(mat) = &self.material
+            && self.non_qualifying > 1e-6
+        {
+            format!(
+                "have {} qualifying {mat} ({} in cargo does not qualify), short {}",
+                fmt_qty(self.have),
+                fmt_qty(self.non_qualifying),
+                fmt_qty(short)
+            )
         } else if let Some(mat) = &self.material
             && self.have > 1e-6
         {
@@ -1179,6 +1237,7 @@ impl CraftInputShortage {
             "input": self.input_name,
             "needed": (self.needed * 100.0).round() / 100.0,
             "have": (self.have * 100.0).round() / 100.0,
+            "non_qualifying": (self.non_qualifying * 100.0).round() / 100.0,
             "short": ((self.needed - self.have).max(0.0) * 100.0).round() / 100.0,
             "material": self.material,
             "kept_only": self.kept_only,
@@ -1542,6 +1601,8 @@ pub(crate) async fn check_mission_craft_inputs(
         }
     }
 
+    let mut produced: BTreeMap<String, f64> = BTreeMap::new();
+    let mut consumed: BTreeMap<String, f64> = BTreeMap::new();
     let mut hard_shortages: Vec<CraftInputShortage> = Vec::new();
     let mut clipped_shortages: Vec<CraftInputShortage> = Vec::new();
 
@@ -1560,36 +1621,74 @@ pub(crate) async fn check_mission_craft_inputs(
                 .any(|k| k.trim().eq_ignore_ascii_case(mat.trim()))
         };
 
+        // When list_recipes provides an explicit `stacks` array for an input, the game has already
+        // filtered out stacks whose per-stack traits/grade do not qualify (even if they share the
+        // same `type_name`). Cap that input's initial cargo stock to those qualifying stacks while
+        // still crediting outputs produced by earlier craft steps in this mission.
+        let qualifying_caps: Vec<Option<BTreeMap<String, f64>>> = inputs
+            .iter()
+            .map(|inp| {
+                let arr = inp.get("stacks").and_then(Value::as_array)?;
+                let mut by_mat: BTreeMap<String, f64> = BTreeMap::new();
+                for st in arr {
+                    if let Some(tn) = st["type_name"].as_str()
+                        && let Some(qty) = st["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)
+                    {
+                        *by_mat.entry(tn.trim().to_ascii_lowercase()).or_default() += qty;
+                    }
+                }
+                Some(by_mat)
+            })
+            .collect();
+
         // Evaluate inputs most-constrained-first (fewest un-kept qualifying materials currently
         // present in stock), preserving recipe order on ties.
         let parsed: Vec<(String, Vec<String>)> = inputs.iter().map(input_accepts).collect();
+        let avail_for_input = |idx: usize,
+                               key: &str,
+                               cur_stock: &BTreeMap<String, (String, f64)>,
+                               cur_consumed: &BTreeMap<String, f64>|
+         -> (f64, f64) {
+            let cargo_avail = cur_stock.get(key).map_or(0.0, |(_, q)| *q);
+            if let Some(ref caps) = qualifying_caps[idx] {
+                let qual_init = caps.get(key).copied().unwrap_or(0.0);
+                let prod = produced.get(key).copied().unwrap_or(0.0);
+                let used = cur_consumed.get(key).copied().unwrap_or(0.0);
+                let qual_cap = (qual_init + prod - used).max(0.0);
+                let avail = cargo_avail.min(qual_cap);
+                let non_qual = (cargo_avail - avail).max(0.0);
+                (avail, non_qual)
+            } else {
+                (cargo_avail, 0.0)
+            }
+        };
         let mut order: Vec<usize> = (0..inputs.len()).collect();
         order.sort_by_key(|&idx| {
             let count = parsed[idx]
                 .1
                 .iter()
                 .filter(|m| {
-                    !is_kept(m)
-                        && stock
-                            .get(&m.to_ascii_lowercase())
-                            .is_some_and(|(_, q)| *q > 1e-6)
+                    !is_kept(m) && avail_for_input(idx, &m.to_ascii_lowercase(), &stock, &consumed).0 > 1e-6
                 })
                 .count();
             (count, idx)
         });
 
-        let eval_runs = |base_stock: &BTreeMap<String, (String, f64)>, runs: u64| {
+        let eval_runs = |base_stock: &BTreeMap<String, (String, f64)>,
+                         base_consumed: &BTreeMap<String, f64>,
+                         runs: u64| {
             let mut next_stock = base_stock.clone();
+            let mut next_consumed = base_consumed.clone();
             let mut shortages: Vec<(usize, CraftInputShortage)> = Vec::new();
             let mut min_achievable = runs;
             for &idx in &order {
                 let inp = &inputs[idx];
                 let (ref label, ref accepts) = parsed[idx];
-                let mut best: Option<(String, String, f64, f64)> = None;
+                let mut best: Option<(String, String, f64, f64, f64)> = None;
                 let mut had_kept_stock = false;
                 for mat in accepts {
                     let key = mat.to_ascii_lowercase();
-                    let avail = next_stock.get(&key).map_or(0.0, |(_, q)| *q);
+                    let (avail, non_qual) = avail_for_input(idx, &key, &next_stock, &next_consumed);
                     if is_kept(mat) {
                         if avail > 1e-6 {
                             had_kept_stock = true;
@@ -1601,17 +1700,19 @@ pub(crate) async fn check_mission_craft_inputs(
                         continue;
                     }
                     let ratio = avail / per_run;
-                    let better = best
-                        .as_ref()
-                        .is_none_or(|(_, _, b_avail, b_per)| ratio > *b_avail / *b_per);
+                    let better = best.as_ref().is_none_or(|(_, _, b_avail, b_per, b_non_qual)| {
+                        let b_ratio = *b_avail / *b_per;
+                        ratio > b_ratio + 1e-9
+                            || ((ratio - b_ratio).abs() <= 1e-9 && non_qual > *b_non_qual + 1e-6)
+                    });
                     if better {
                         let disp = next_stock
                             .get(&key)
                             .map_or_else(|| mat.clone(), |(d, _)| d.clone());
-                        best = Some((key, disp, avail, per_run));
+                        best = Some((key, disp, avail, per_run, non_qual));
                     }
                 }
-                let Some((key, disp, avail, per_run)) = best else {
+                let Some((key, disp, avail, per_run, non_qual)) = best else {
                     let fallback_per = inp["per_run"]
                         .as_f64()
                         .or_else(|| inp["quantity"].as_f64())
@@ -1628,6 +1729,7 @@ pub(crate) async fn check_mission_craft_inputs(
                                 input_name: label.clone(),
                                 needed: fallback_per * runs as f64,
                                 have: 0.0,
+                                non_qualifying: 0.0,
                                 material: None,
                                 kept_only: had_kept_stock,
                             },
@@ -1646,10 +1748,12 @@ pub(crate) async fn check_mission_craft_inputs(
                     if let Some((_, q)) = next_stock.get_mut(&key) {
                         *q = (*q - need_total).max(0.0);
                     }
+                    *next_consumed.entry(key).or_default() += need_total;
                 } else {
                     if let Some((_, q)) = next_stock.get_mut(&key) {
-                        *q = 0.0;
+                        *q = (*q - avail).max(0.0);
                     }
+                    *next_consumed.entry(key).or_default() += avail;
                     shortages.push((
                         idx,
                         CraftInputShortage {
@@ -1660,34 +1764,40 @@ pub(crate) async fn check_mission_craft_inputs(
                             input_name: label.clone(),
                             needed: need_total,
                             have: avail,
-                            material: (avail > 1e-6).then_some(disp),
-                            kept_only: avail <= 1e-6 && had_kept_stock,
+                            non_qualifying: non_qual,
+                            material: (avail > 1e-6 || non_qual > 1e-6).then_some(disp),
+                            kept_only: avail <= 1e-6 && non_qual <= 1e-6 && had_kept_stock,
                         },
                     ));
                 }
             }
             shortages.sort_by_key(|(idx, _)| *idx);
             let shortages: Vec<CraftInputShortage> = shortages.into_iter().map(|(_, s)| s).collect();
-            (next_stock, shortages, min_achievable)
+            (next_stock, next_consumed, shortages, min_achievable)
         };
 
-        let (next_stock, step_shortages, achievable) = eval_runs(&stock, entry.runs);
+        let (next_stock, next_consumed, step_shortages, achievable) =
+            eval_runs(&stock, &consumed, entry.runs);
         if step_shortages.is_empty() {
             stock = next_stock;
+            consumed = next_consumed;
             for out in recipe_outputs(recipe) {
                 let key = out.name.to_ascii_lowercase();
                 let added = out.qty * entry.runs as f64;
+                *produced.entry(key.clone()).or_default() += added;
                 stock
                     .entry(key)
                     .and_modify(|(_, q)| *q += added)
                     .or_insert((out.name, added));
             }
         } else if entry.runs > 1 && achievable >= 1 && achievable < entry.runs {
-            let (clipped_stock, _, _) = eval_runs(&stock, achievable);
+            let (clipped_stock, clipped_consumed, _, _) = eval_runs(&stock, &consumed, achievable);
             stock = clipped_stock;
+            consumed = clipped_consumed;
             for out in recipe_outputs(recipe) {
                 let key = out.name.to_ascii_lowercase();
                 let added = out.qty * achievable as f64;
+                *produced.entry(key.clone()).or_default() += added;
                 stock
                     .entry(key)
                     .and_modify(|(_, q)| *q += added)
@@ -1696,6 +1806,7 @@ pub(crate) async fn check_mission_craft_inputs(
             clipped_shortages.extend(step_shortages);
         } else {
             stock = next_stock;
+            consumed = next_consumed;
             hard_shortages.extend(step_shortages);
         }
     }
@@ -2461,5 +2572,149 @@ pub(crate) mod tests {
             .to_string();
         assert!(err_col.starts_with(CRAFT_OUTPUT_TOO_LARGE_PREFIX), "{err_col}");
         assert!(err_col.contains("jettison_uncollectable"), "{err_col}");
+    }
+
+    #[tokio::test]
+    async fn check_mission_craft_inputs_respects_qualifying_stacks_when_cargo_has_non_qualifying_grade() {
+        // Cargo holds 12,143 kg of a higher-density non-qualifying Pyroxene stack plus 650.6 kg of
+        // qualifying Pyroxene stacks. list_recipes only lists the qualifying stacks in `stacks`.
+        // Preflight must catch the shortage upfront and distinguish qualifying vs non-qualifying cargo.
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_industry",
+            json!({"modules": [{"module_id": 50, "name": "Emergency Printer", "job": {"state": "idle"}}]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"item_id": 1001, "type_name": "Pyroxene", "quantity": 12143.0, "volume": 3.5959},
+                {"item_id": 1002, "type_name": "Pyroxene", "quantity": 214.0, "volume": 0.066875},
+                {"item_id": 1003, "type_name": "Pyroxene", "quantity": 436.6, "volume": 0.1364375},
+                {"item_id": 1004, "type_name": "Chromite-spinel", "quantity": 3922.2, "volume": 1.0},
+            ]}),
+        );
+        client.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 30,
+                "name": "Fusion Head",
+                "output_name": "Fusion Head",
+                "output_qty": 1.0,
+                "inputs_per_run": [{
+                    "name": "Any item carrying: Melt Containment",
+                    "per_run": 11480.0,
+                    "qualifying_types": ["Chromite-spinel", "Olivine", "Pyroxene", "Silica"],
+                    "stacks": [
+                        {"item_id": 1002, "type_name": "Pyroxene", "quantity": 214.0},
+                        {"item_id": 1003, "type_name": "Pyroxene", "quantity": 436.6},
+                        {"item_id": 1004, "type_name": "Chromite-spinel", "quantity": 3922.2},
+                    ]
+                }]
+            }]}),
+        );
+        let steps = crate::parse_mission_str(
+            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 30, "runs": 1, "keep": ["Chromite-spinel", "Silica", "Olivine"]}]"#,
+        )
+        .unwrap();
+        let err = check_mission_craft_inputs(
+            &mut client,
+            &collect_craft_checks_from_steps(steps.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with(CRAFT_SHORTAGES_PREFIX), "{err}");
+        assert!(err.contains("have 650.6 qualifying Pyroxene"), "{err}");
+        assert!(err.contains("12143 in cargo does not qualify"), "{err}");
+        assert!(err.contains("short 10829.4"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn start_job_retries_with_explicit_item_ids_when_auto_pick_chooses_short_material() {
+        let opts = RunOptions::default();
+
+        // 1. Auto-pick chooses short Chromite-spinel while qualifying Pyroxene covers the run ->
+        //    start_job retries with explicit Pyroxene item_ids.
+        let mut client = MockClient::new();
+        client.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "The stacks picked cover not even one run: Any item carrying: Melt Containment drew Chromite-spinel (3922.2 of 11480 kg a run: short). Name another material's stacks with item_ids",
+            ),
+        );
+        client.set_default("start_job", json!({"started": true}));
+        client.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 30,
+                "name": "Fusion Head",
+                "inputs_per_run": [{
+                    "name": "Any item carrying: Melt Containment",
+                    "per_run": 11480.0,
+                    "stacks": [
+                        {"item_id": 2001, "type_name": "Chromite-spinel", "quantity": 3922.2},
+                        {"item_id": 2002, "type_name": "Pyroxene", "quantity": 12000.0},
+                    ]
+                }]
+            }]}),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [
+                {"item_id": 2001, "type_name": "Chromite-spinel", "quantity": 3922.2, "volume": 1.0},
+                {"item_id": 2002, "type_name": "Pyroxene", "quantity": 12000.0, "volume": 3.75},
+            ]}),
+        );
+        start_job(&mut client, &json!(7), 30, Some(1), &[], &opts)
+            .await
+            .unwrap();
+        let starts: Vec<_> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "start_job")
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[0].arguments.get("item_ids").is_none());
+        assert_eq!(starts[1].arguments["item_ids"], json!([2002]));
+
+        // 2. When no qualifying material covers a full run, do not retry and keep original error.
+        let mut short = MockClient::new();
+        short.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "The stacks picked cover not even one run: Any item carrying: Melt Containment drew Chromite-spinel (3922.2 of 11480 kg a run: short)",
+            ),
+        );
+        short.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 30,
+                "name": "Fusion Head",
+                "inputs_per_run": [{
+                    "name": "Any item carrying: Melt Containment",
+                    "per_run": 11480.0,
+                    "stacks": [
+                        {"item_id": 2001, "type_name": "Chromite-spinel", "quantity": 3922.2},
+                        {"item_id": 2002, "type_name": "Pyroxene", "quantity": 650.6},
+                    ]
+                }]
+            }]}),
+        );
+        short.set_default("list_cargo", json!({"items": []}));
+        let err = start_job(&mut short, &json!(7), 30, Some(1), &[], &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("The stacks picked cover not even one run"), "{err}");
+        assert_eq!(
+            short.history().iter().filter(|c| c.command == "start_job").count(),
+            1
+        );
     }
 }
