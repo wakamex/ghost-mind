@@ -420,6 +420,17 @@ pub enum ClaimMode {
     Replace,
 }
 
+/// Structured wait metadata attached to a sleeping script's `Heartbeat` so daemon telemetry
+/// records what the script is waiting for, how it tells the wait is over, and its longest time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScriptSleepInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    pub max_s: f64,
+}
+
 /// One request written by `gmind run` into `<daemon_dir>/script_ipc/requests/<req_id>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -462,6 +473,8 @@ pub enum ScriptRequest {
         script_id: String,
         #[serde(default)]
         claim_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sleep: Option<ScriptSleepInfo>,
     },
     Release {
         script_id: String,

@@ -271,11 +271,13 @@ pub(crate) async fn execute_shield(
         check_raise_allowed(client, start_sys, start_pos, step_started, ctx).await?;
         ensure_uncloaked(client, ctx, "shield").await?;
     }
-    let _shield_wait = ctx
-        .options
-        .log
-        .as_ref()
-        .map(|log| log.planned_wait_for("shield_cooldown"));
+    let _shield_wait = ctx.options.log.as_ref().map(|log| {
+        log.planned_wait_with(
+            "shield_cooldown",
+            "shield_state_changed",
+            Some(TAKES_WITHIN.as_millis() as u64),
+        )
+    });
     // Nothing gets the ship away once the order is out, so in danger as well the step sees it through.
     let ends = Instant::now() + TAKES_WITHIN;
     let mut broke_cloak = false;

@@ -1318,6 +1318,7 @@ impl ScriptTransport for CommsScriptTransport {
         let req = ScriptRequest::Heartbeat {
             script_id: self.script_id.clone(),
             claim_seq: self.claim_seq,
+            sleep: None,
         };
         match self.round_trip(req).await? {
             ScriptResponse::HeartbeatOk { claim_seq } => {

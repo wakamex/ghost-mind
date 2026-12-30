@@ -87,7 +87,7 @@ const STATE: [&str; 9] = [
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
 /// Step lifecycle and progress operation records shared with co-pilots so stuck-mission monitors
 /// see planned waits, blocks, resumptions, and step transitions on shared ships.
-const OPERATIONS: [&str; 10] = [
+const OPERATIONS: [&str; 12] = [
     "activity_changed",
     "progress_changed",
     "step_blocked",
@@ -98,9 +98,11 @@ const OPERATIONS: [&str; 10] = [
     "step_resumed",
     "step_timed_out",
     "step_waiting",
+    "wait_entered",
+    "wait_exited",
 ];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 131] = [
+const NEWS: [&str; 132] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -230,6 +232,7 @@ const NEWS: [&str; 131] = [
     "step_mismatch",
     "target_opportunity",
     "target_switch",
+    "unexplained_stop",
     "wait_peer_done",
     "wrecks_opened",
 ];

@@ -10,6 +10,8 @@
     {
       "do": "wait",
       "seconds": 30,
+      "reason": "hold_in_shade",
+      "until": "timer_elapsed",
       "note": "Hold position in shade for 30 seconds while monitoring threats"
     }
   ]

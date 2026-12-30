@@ -308,11 +308,9 @@ impl<'a> ExecContext<'a> {
         doing: &str,
     ) -> Result<Option<Value>> {
         let reason = crate::telemetry::classify_watch_reason(doing);
-        let _planned_wait = self
-            .options
-            .log
-            .as_ref()
-            .map(|log| log.planned_wait_for(reason));
+        let _planned_wait = self.options.log.as_ref().map(|log| {
+            log.planned_wait_with(reason, doing, Some(longest.as_millis() as u64))
+        });
         let ends = Instant::now() + longest;
         loop {
             let left = ends.saturating_duration_since(Instant::now());

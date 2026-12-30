@@ -109,7 +109,7 @@ pub(crate) fn service_beside_script_ipc(
                     text: "ship snapshot not yet available".to_owned(),
                 },
             },
-            ScriptRequest::Heartbeat { script_id, claim_seq } => {
+            ScriptRequest::Heartbeat { script_id, claim_seq, .. } => {
                 if let Some(claim) = state.script_claim.as_mut()
                     && claim.script_id == script_id
                     && claim_seq.is_none_or(|s| s == claim.claim_seq)

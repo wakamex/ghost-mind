@@ -10,7 +10,7 @@ r = fly(
         cut_s=15,
     ),
     shade(),
-    wait(seconds=15),
+    wait(seconds=15, reason="hold_in_shade", until="timer_elapsed"),
     requires={"modules": ["Cutting Laser"]},
 )
 if not r.done:

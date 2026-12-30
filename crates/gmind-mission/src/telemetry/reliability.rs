@@ -368,8 +368,9 @@ fn activity_changed_emits_at_start_names_waits_and_dates_back_unexplained_stops(
     );
 
     ops.sample_beside(&log, "m-1", false, 50.0, 266_000);
-    let r6: Vec<_> = drain(&mut rx)
-        .into_iter()
+    let r6_all = drain(&mut rx);
+    let r6: Vec<_> = r6_all
+        .iter()
         .filter(|r| r.name == "activity_changed")
         .collect();
     assert_eq!(r6.len(), 1);
@@ -377,4 +378,32 @@ fn activity_changed_emits_at_start_names_waits_and_dates_back_unexplained_stops(
     assert_eq!(r6[0].fields["payload"]["since_ms"], 260_000);
     assert_eq!(r6[0].fields["payload"]["goal_id"], "m-1");
     assert!(r6[0].fields["payload"].get("reason").is_none());
+    let stops: Vec<_> = r6_all
+        .iter()
+        .filter(|r| r.kind == "decision" && r.name == "unexplained_stop")
+        .collect();
+    assert_eq!(stops.len(), 1, "entering unexplained must emit one unexplained_stop diagnostic");
+    assert_eq!(stops[0].fields["payload"]["goal_id"], "m-1");
+    assert_eq!(stops[0].fields["payload"]["since_ms"], 260_000);
+
+    // 6. planned_wait_with records paired wait_entered and wait_exited with reason, until, and
+    //    expected_duration_ms, and classifies the ship as waiting while held.
+    {
+        let _guard = log.planned_wait_with("cooldown", "shield_ready", Some(66_000));
+        ops.sample_beside(&log, "m-1", false, 50.0, 270_000);
+    }
+    let r7 = drain(&mut rx);
+    let entered = r7
+        .iter()
+        .find(|r| r.kind == "operation" && r.name == "wait_entered")
+        .expect("planned_wait_with must emit operation/wait_entered");
+    assert_eq!(entered.fields["payload"]["reason"], "cooldown");
+    assert_eq!(entered.fields["payload"]["until"], "shield_ready");
+    assert_eq!(entered.fields["payload"]["expected_duration_ms"], 66_000);
+    let exited = r7
+        .iter()
+        .find(|r| r.kind == "operation" && r.name == "wait_exited")
+        .expect("dropping PlannedWaitGuard must emit operation/wait_exited");
+    assert_eq!(exited.fields["payload"]["wait_id"], entered.fields["payload"]["wait_id"]);
+    assert_eq!(exited.fields["payload"]["reason"], "cooldown");
 }

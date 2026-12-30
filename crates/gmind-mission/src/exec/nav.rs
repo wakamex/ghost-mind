@@ -1040,15 +1040,17 @@ pub(crate) async fn cool_at_transit_stop(
     next_cap_mj: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
-    let _planned_wait = ctx
-        .options
-        .log
-        .as_ref()
-        .map(|log| log.planned_wait_for("thermal_recovery"));
     let options = ctx.options;
     let sunlit_k = ctx.limits.sunlit_k;
     let poll = options.poll_interval.max(Duration::from_millis(200));
     let max_polls = 240usize;
+    let _planned_wait = ctx.options.log.as_ref().map(|log| {
+        log.planned_wait_with(
+            "thermal_recovery",
+            "internal_temp_cooled",
+            Some((poll * max_polls as u32).as_millis() as u64),
+        )
+    });
     let mut settled_in_sun = 0usize;
     let mut cool_sample: Option<(f64, tokio::time::Instant)> = None;
     for _ in 0..max_polls {

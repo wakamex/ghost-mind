@@ -351,7 +351,33 @@ impl LogSink {
         if let Ok(mut stack) = self.source.health.planned_wait_reasons.lock() {
             stack.push((token, reason));
         }
-        PlannedWaitGuard { log: self.clone(), token }
+        PlannedWaitGuard { log: self.clone(), token, wait_id: None, reason }
+    }
+
+    /// Marks an intentional in-step wait and records `operation/wait_entered` + `wait_exited`
+    /// with what it waits for (`reason`), how gmind tells it is over (`until`), and longest time (`max_ms`).
+    pub(crate) fn planned_wait_with(
+        &self,
+        reason: &'static str,
+        until: &str,
+        max_ms: Option<u64>,
+    ) -> PlannedWaitGuard {
+        let token = self.source.health.planned_wait_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut stack) = self.source.health.planned_wait_reasons.lock() {
+            stack.push((token, reason));
+        }
+        let wait_id = unique_id();
+        let mut payload = json!({
+            "scope": "step",
+            "wait_id": wait_id,
+            "reason": reason,
+            "until": until,
+        });
+        if let Some(ms) = max_ms {
+            payload["expected_duration_ms"] = json!(ms);
+        }
+        self.write("operation", "wait_entered", payload);
+        PlannedWaitGuard { log: self.clone(), token, wait_id: Some(wait_id), reason }
     }
 
     pub(crate) fn flight_watch(&self) -> FlightWatch {
@@ -623,6 +649,8 @@ fn compact(progress: &Value) -> Value {
 pub(crate) struct PlannedWaitGuard {
     log: LogSink,
     token: u64,
+    wait_id: Option<String>,
+    reason: &'static str,
 }
 
 impl Drop for PlannedWaitGuard {
@@ -631,6 +659,13 @@ impl Drop for PlannedWaitGuard {
             && let Some(pos) = stack.iter().rposition(|(t, _)| *t == self.token)
         {
             stack.remove(pos);
+        }
+        if let Some(ref wait_id) = self.wait_id {
+            self.log.write(
+                "operation",
+                "wait_exited",
+                json!({"scope": "step", "wait_id": wait_id, "reason": self.reason}),
+            );
         }
     }
 }
@@ -818,8 +853,15 @@ impl Execution {
         self.progress = Value::Null;
         let (kind, slot, expected) = match step {
             GoalKind::RechargeCap { target_mj, .. } => ("recharge", None, json!({"capacitor_mj_at_least":target_mj})),
-            GoalKind::WaitUntil { duration_ms, until_ms } => {
-                ("wait", None, json!({"duration_ms":duration_ms,"until_ms":until_ms}))
+            GoalKind::WaitUntil { duration_ms, until_ms, reason, until } => {
+                let mut exp = json!({"duration_ms": duration_ms, "until_ms": until_ms});
+                if let Some(r) = reason {
+                    exp["reason"] = json!(r);
+                }
+                if let Some(u) = until {
+                    exp["until"] = json!(u);
+                }
+                ("wait", None, exp)
             }
             GoalKind::FinishOrders { .. } => ("finish_orders", None, json!({"all_machines_idle":true})),
             GoalKind::CraftOrder { machine_key, recipe_id, target_batches, .. } => (
@@ -895,6 +937,7 @@ pub(crate) struct Operations {
     idle: Option<Wait>,
     last_activity: Option<EmittedActivity>,
     unexplained_since_ms: Option<u64>,
+    unexplained_reported: bool,
 }
 
 impl Operations {
@@ -1032,11 +1075,16 @@ impl Operations {
                 e.hold(Wait::MissingResources, Hold::Blocked, json!({"requires":goal.requires}))
             }
             GoalTick::Blocked(_) => match step {
-                GoalKind::WaitUntil { duration_ms, until_ms } => e.hold(
-                    Wait::PlannedRest,
-                    Hold::Waiting,
-                    json!({"expected_duration_ms":duration_ms,"until_ms":until_ms}),
-                ),
+                GoalKind::WaitUntil { duration_ms, until_ms, reason, until } => {
+                    let mut detail = json!({"expected_duration_ms": duration_ms, "until_ms": until_ms});
+                    if let Some(r) = reason {
+                        detail["wait_for"] = json!(r);
+                    }
+                    if let Some(u) = until {
+                        detail["until"] = json!(u);
+                    }
+                    e.hold(Wait::PlannedRest, Hold::Waiting, detail)
+                }
                 GoalKind::RechargeCap { target_mj, .. } => {
                     e.hold(Wait::Cooldown, Hold::Waiting, json!({"capacitor_mj_at_least":target_mj}))
                 }
@@ -1208,41 +1256,53 @@ impl Operations {
 
         let (class, reason, since_override) = if !active_slots.is_empty() {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Active, None, None)
         } else if park {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::ManualOperatorHold.as_str()), None)
         } else if mode == "Escape" {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::SafetyIntervention.as_str()), None)
         } else if goal_id.is_none() {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::NoMission, None, None)
         } else if fw.shield_cooldown
             && (step_name == "shield" || goal_id.as_deref() == Some("P1:shield"))
         {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::ShieldCooldown.as_str()), None)
         } else if at_ms < fw.cast_busy_until_ms {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::CastCharging.as_str()), None)
         } else if at_ms < fw.module_work_until_ms || is_module_work_step(step_name) {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::ModuleWork.as_str()), None)
         } else if let Some(pw) = fw.planned_wait_reason {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(pw), None)
         } else if let Some(w) = stated_goal_wait {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(w.as_str()), None)
         } else if step_name == "shield" {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::ShieldCooldown.as_str()), None)
         } else if step_name == "shade" && shaded {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::ThermalRecovery.as_str()), None)
         } else if step_name == "wait" {
             self.unexplained_since_ms = None;
+            self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::PlannedRest.as_str()), None)
         } else {
             let started = *self.unexplained_since_ms.get_or_insert(at_ms);
@@ -1271,22 +1331,41 @@ impl Operations {
             since_ms,
             active_slots: active_slots.clone(),
         };
-        if self.last_activity.as_ref() == Some(&next) {
-            return;
+        if self.last_activity.as_ref() != Some(&next) {
+            self.last_activity = Some(next);
+            let mut payload = json!({
+                "class": class,
+                "since_ms": since_ms,
+                "active_slots": active_slots,
+            });
+            if let Some(r) = reason {
+                payload["reason"] = json!(r);
+            }
+            if let Some(id) = goal_id.as_ref() {
+                payload["goal_id"] = json!(id);
+            }
+            if !step_name.is_empty() {
+                payload["step"] = json!(step_name);
+            }
+            log.send_at(at_us, "operation", "activity_changed", json!({"payload": payload}));
         }
-        self.last_activity = Some(next);
-        let mut payload = json!({
-            "class": class,
-            "since_ms": since_ms,
-            "active_slots": active_slots,
-        });
-        if let Some(r) = reason {
-            payload["reason"] = json!(r);
+        if class == ActivityClass::Unexplained
+            && !self.unexplained_reported
+            && at_ms.saturating_sub(since_ms) >= UNEXPLAINED_GRACE_MS
+        {
+            self.unexplained_reported = true;
+            log.send_at(
+                at_us,
+                "decision",
+                "unexplained_stop",
+                json!({"payload": {
+                    "goal_id": goal_id,
+                    "step": step_name,
+                    "since_ms": since_ms,
+                    "duration_ms": at_ms.saturating_sub(since_ms),
+                }}),
+            );
         }
-        if let Some(id) = goal_id {
-            payload["goal_id"] = json!(id);
-        }
-        log.send_at(at_us, "operation", "activity_changed", json!({"payload": payload}));
     }
 
     pub(crate) fn snapshot(&self, log: &LogSink, mode: &str, world: &ArbiterWorld, idle: Option<Wait>) {

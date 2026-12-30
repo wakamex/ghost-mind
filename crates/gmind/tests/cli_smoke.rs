@@ -498,7 +498,12 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     assert!(out.contains("P0 Safety"), "unexpected output: {out}");
     let merged_section = out.split("Merged execution order:").nth(1).unwrap();
     let place_of = |step: &str| merged_section.find(step).unwrap_or_else(|| panic!("no {step}: {merged_section}"));
-    let places = ["1. [P1 shade-run | fg] Fly into", "2. [P2 salve-batch | bg] Craft", "3. [P1 shade-run | fg] Hold"].map(place_of);
+    let places = [
+        "1. [P1 shade-run | fg] Fly into",
+        "2. [P2 salve-batch | bg] Craft",
+        "3. [P1 shade-run | fg] Wait up to 30 seconds for hold_in_shade (until timer_elapsed)",
+    ]
+    .map(place_of);
     assert!(places.is_sorted(), "unexpected merged order:\n{merged_section}");
 
     let rm = Command::new(gmind_bin())

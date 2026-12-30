@@ -458,7 +458,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     check_non_negative(*c, idx, "clearance", &mut diagnostics);
                 }
             }
-            Step::Wait { seconds } => {
+            Step::Wait { seconds, reason, until } => {
                 if !seconds.is_finite() || *seconds < 0.0 {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -472,6 +472,42 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         step: Some(idx),
                         code: "zero_wait".into(),
                         message: "wait step has seconds = 0".into(),
+                    });
+                }
+                if let Some(r) = reason {
+                    let trimmed = r.trim();
+                    if trimmed.is_empty() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "empty_wait_field".into(),
+                            message: "wait reason must not be empty".into(),
+                        });
+                    } else if trimmed.eq_ignore_ascii_case("unknown") {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "invalid_wait_reason".into(),
+                            message: "wait reason must not be \"unknown\"".into(),
+                        });
+                    }
+                }
+                if let Some(u) = until
+                    && u.trim().is_empty()
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "empty_wait_field".into(),
+                        message: "wait until must not be empty".into(),
+                    });
+                }
+                if reason.is_none() || until.is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        step: Some(idx),
+                        code: "bare_wait".into(),
+                        message: "wait step should state reason (what it waits for) and until (how to tell it is over) alongside seconds (longest time)".into(),
                     });
                 }
             }
@@ -1835,7 +1871,7 @@ mod tests {
     fn clean_starter_mission_passes_strict_lint() {
         let raw = r#"[
             {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
-            {"do": "wait", "seconds": 30}
+            {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}
         ]"#;
         let report = lint_str(raw, LintOptions { strict: true });
         assert_eq!(report.error_count(), 0);
@@ -2305,5 +2341,51 @@ mod tests {
             "{:?}",
             fit_leave.diagnostics
         );
+    }
+
+    #[test]
+    fn lint_warns_on_bare_wait_and_accepts_structured_wait() {
+        let bare = lint_str(r#"[{"do": "wait", "seconds": 15}]"#, LintOptions::default());
+        assert_eq!(bare.error_count(), 0, "{:?}", bare.diagnostics);
+        assert!(
+            bare.diagnostics
+                .iter()
+                .any(|d| d.code == "bare_wait" && d.severity == Severity::Warning),
+            "{:?}",
+            bare.diagnostics
+        );
+
+        let empty = lint_str(
+            r#"[{"do": "wait", "seconds": 15, "reason": "  ", "until": "elapsed"}]"#,
+            LintOptions::default(),
+        );
+        assert!(
+            empty
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "empty_wait_field" && d.severity == Severity::Error),
+            "{:?}",
+            empty.diagnostics
+        );
+
+        let unknown = lint_str(
+            r#"[{"do": "wait", "seconds": 15, "reason": "unknown", "until": "elapsed"}]"#,
+            LintOptions::default(),
+        );
+        assert!(
+            unknown
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_wait_reason" && d.severity == Severity::Error),
+            "{:?}",
+            unknown.diagnostics
+        );
+
+        let structured = lint_str(
+            r#"[{"do": "shade"}, {"do": "wait", "seconds": 15, "reason": "thermal_recovery", "until": "elapsed"}]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(structured.error_count(), 0, "{:?}", structured.diagnostics);
+        assert_eq!(structured.warning_count(), 0, "{:?}", structured.diagnostics);
     }
 }

@@ -183,7 +183,16 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             let snap = read_safety_snapshot(client, &options.limits).await?;
             shade::preview(client, &snap, *radius, options).await
         }
-        Step::Wait { seconds } => json!({"action": "wait", "seconds": seconds}),
+        Step::Wait { seconds, reason, until } => {
+            let mut v = json!({"action": "wait", "seconds": seconds});
+            if let Some(r) = reason {
+                v["reason"] = json!(r);
+            }
+            if let Some(u) = until {
+                v["until"] = json!(u);
+            }
+            v
+        }
         Step::Use { item_type } => json!({"action": "use_item", "type": item_type}),
         Step::CreateCrown { memory_ids } => json!({
             "action": "create_crown",

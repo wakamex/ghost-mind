@@ -360,6 +360,12 @@ pub enum Step {
     Wait {
         #[schemars(range(min = 0.0))]
         seconds: f64,
+        /// What this wait is waiting for (for example "thermal_recovery", "cooldown", "planned_rest").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// How gmind or the caller tells the wait is over (for example "elapsed", "temperature_below_100k").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
     },
     Use {
         #[serde(rename = "type")]
@@ -1838,8 +1844,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "wait",
         executable: true,
-        fields: "seconds",
-        summary: "Wait for N seconds and look out for danger meanwhile",
+        fields: "seconds, reason, until",
+        summary: "Hold position for at most seconds while stating what it waits for (reason) and how to tell it is over (until)",
     },
     StepDoc {
         kind: "recharge",

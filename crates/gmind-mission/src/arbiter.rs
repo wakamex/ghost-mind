@@ -455,6 +455,10 @@ pub enum GoalKind {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
     },
     /// Background craft + collect loop on one onboard printer (`target_batches` runs).
     CraftOrder {
@@ -783,15 +787,18 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
         GoalKind::WaitUntil {
             duration_ms,
             until_ms,
+            reason,
+            ..
         } => {
             let deadline = *until_ms.get_or_insert_with(|| world.now_ms.saturating_add(*duration_ms));
             if world.now_ms >= deadline {
                 GoalTick::Done
             } else {
-                GoalTick::Blocked(format!(
-                    "waiting {:.1} s",
-                    deadline.saturating_sub(world.now_ms) as f64 / 1000.0
-                ))
+                let left = deadline.saturating_sub(world.now_ms) as f64 / 1000.0;
+                match reason.as_deref() {
+                    Some(why) => GoalTick::Blocked(format!("waiting {left:.1} s ({why})")),
+                    None => GoalTick::Blocked(format!("waiting {left:.1} s")),
+                }
             }
         }
         GoalKind::CraftOrder {
@@ -2703,9 +2710,12 @@ pub(crate) fn module_target_machine_key(target: &ModuleTarget) -> String {
 /// The loop itself waits and works the machines, and `runner::execute_step` does everything else.
 fn lift(step: &Step) -> GoalKind {
     match step {
-        Step::Wait { seconds } => {
-            GoalKind::WaitUntil { duration_ms: (*seconds * 1000.0).max(0.0) as u64, until_ms: None }
-        }
+        Step::Wait { seconds, reason, until } => GoalKind::WaitUntil {
+            duration_ms: (*seconds * 1000.0).max(0.0) as u64,
+            until_ms: None,
+            reason: reason.clone(),
+            until: until.clone(),
+        },
         Step::Recharge { to } => GoalKind::RechargeCap { target_mj: *to, stays: None },
         Step::Craft { module, module_id, recipe_id, runs, keep, fit, leave } => {
             let machine_key = match (module, module_id) {

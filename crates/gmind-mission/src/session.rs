@@ -989,6 +989,9 @@ struct Session<'a, G: GhostClient> {
     /// Cached `see("ship")` payload from the latest observe tick, served during active steps,
     /// escape casts, and respawn/loading waits so read-only `see("ship")` calls never time out.
     last_see_ship: Option<Value>,
+    /// Active script `sleep(seconds, reason=..., until=...)` currently logged via `wait_entered`
+    /// so repeated keepalive heartbeats do not duplicate `wait_entered` and end cleanly with `wait_exited`.
+    active_script_sleep: Option<(String, Option<String>, Option<String>)>,
 }
 
 /// Non-blocking waypoint route followed across daemon ticks during a sublight shade escape inside
@@ -1940,6 +1943,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             hold_stuck: HoldStuckTracker::default(),
             step_mismatch: StepMismatchTracker::default(),
             last_see_ship: None,
+            active_script_sleep: None,
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -2446,6 +2450,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let _ = self.state.evict_script_claim(&reason, &text);
                     changed = true;
                 }
+                if let Some((prev_sid, prev_r, _)) =
+                    self.active_script_sleep.take_if(|(sid, _, _)| sid.starts_with(&prefix))
+                    && let Some(log) = &self.options.log
+                {
+                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                    if let Some(r) = prev_r {
+                        exit["reason"] = json!(r);
+                    }
+                    log.write("operation", "wait_exited", exit);
+                }
                 let mut evicted_goals = Vec::new();
                 self.state.goals.retain(|g| {
                     let matches_prefix = g
@@ -2482,7 +2496,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 (ScriptResponse::Released, changed)
             }
-            ScriptRequest::Heartbeat { script_id, claim_seq } => {
+            ScriptRequest::Heartbeat { script_id, claim_seq, sleep } => {
                 if self.state.evicted_scripts.contains(&script_id) {
                     return (
                         ScriptResponse::Evicted {
@@ -2491,10 +2505,51 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         false,
                     );
                 }
+                let mut record_sleep = |sid: &str, sleep_opt: Option<crate::script_ipc::ScriptSleepInfo>| {
+                    if let Some(info) = sleep_opt {
+                        let key = (sid.to_owned(), info.reason.clone(), info.until.clone());
+                        if self.active_script_sleep.as_ref() != Some(&key) {
+                            if let Some((prev_sid, prev_r, _)) = self.active_script_sleep.take()
+                                && let Some(log) = &self.options.log
+                            {
+                                let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                                if let Some(r) = prev_r {
+                                    exit["reason"] = json!(r);
+                                }
+                                log.write("operation", "wait_exited", exit);
+                            }
+                            if let Some(log) = &self.options.log {
+                                let mut payload = json!({
+                                    "scope": "script",
+                                    "script_id": sid,
+                                    "expected_duration_ms": (info.max_s.max(0.0) * 1000.0).round() as u64,
+                                });
+                                if let Some(r) = info.reason.as_deref() {
+                                    payload["reason"] = json!(r);
+                                }
+                                if let Some(u) = info.until.as_deref() {
+                                    payload["until"] = json!(u);
+                                }
+                                log.write("operation", "wait_entered", payload);
+                            }
+                            self.active_script_sleep = Some(key);
+                        }
+                    } else if let Some((prev_sid, prev_r, _)) =
+                        self.active_script_sleep.take_if(|(s, _, _)| s == sid)
+                        && let Some(log) = &self.options.log
+                    {
+                        let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                        if let Some(r) = prev_r {
+                            exit["reason"] = json!(r);
+                        }
+                        log.write("operation", "wait_exited", exit);
+                    }
+                };
                 if let Some(claim) = &mut self.state.script_claim {
                     if claim.script_id == script_id {
                         claim.last_seen_ms = current_ms;
                         let seq = claim.claim_seq;
+                        record_sleep(&script_id, sleep);
                         return (ScriptResponse::HeartbeatOk { claim_seq: Some(seq) }, true);
                     }
                     if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS) {
@@ -2512,6 +2567,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 if let Some(prev_seq) = claim_seq {
                     if prev_seq == self.state.claim_epoch {
+                        record_sleep(&script_id, sleep);
                         self.state.script_claim = Some(ScriptClaim {
                             script_id,
                             claim_seq: prev_seq,
@@ -2531,6 +2587,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 (ScriptResponse::HeartbeatOk { claim_seq: None }, false)
             }
             ScriptRequest::Release { script_id, claim_seq } => {
+                if let Some((prev_sid, prev_r, _)) =
+                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
+                    && let Some(log) = &self.options.log
+                {
+                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                    if let Some(r) = prev_r {
+                        exit["reason"] = json!(r);
+                    }
+                    log.write("operation", "wait_exited", exit);
+                }
                 let mut changed = false;
                 if let Some(claim) = &self.state.script_claim
                     && claim.script_id == script_id
@@ -2650,6 +2716,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 allow_rights,
                 mode,
             } => {
+                if let Some((prev_sid, prev_r, _)) =
+                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
+                    && let Some(log) = &self.options.log
+                {
+                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                    if let Some(r) = prev_r {
+                        exit["reason"] = json!(r);
+                    }
+                    log.write("operation", "wait_exited", exit);
+                }
                 if let Some(outcome) = self.state.order_outcomes.get(&order_id).cloned() {
                     let seq = self
                         .state

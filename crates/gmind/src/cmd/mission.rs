@@ -128,23 +128,52 @@ pub(crate) fn cmd_lint(path: &Path, strict: bool, as_json: bool) -> Result<()> {
     {
         let source = std::fs::read_to_string(path)
             .with_context(|| format!("reading script {}", path.display()))?;
-        let syntax = gmind_mission::check_script_syntax(&source, &path.display().to_string());
-        match syntax {
-            Ok(()) => {
+        let linted = gmind_mission::lint_script(&source, &path.display().to_string());
+        match linted {
+            Ok(diagnostics) => {
+                let errors = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .count();
+                let warnings = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == Severity::Warning)
+                    .count();
+                let ok = errors == 0 && (!strict || warnings == 0);
                 if as_json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
                             "file": path.display().to_string(),
-                            "ok": true,
+                            "ok": ok,
                             "kind": "python_script",
-                            "errors": 0,
-                            "warnings": 0,
-                            "diagnostics": [],
+                            "errors": errors,
+                            "warnings": warnings,
+                            "diagnostics": diagnostics,
                         }))?
                     );
                 } else {
-                    println!("{}: python script syntax ok, 0 error(s), 0 warning(s)", path.display());
+                    println!(
+                        "{}: python script syntax ok, {} error(s), {} warning(s)",
+                        path.display(),
+                        errors,
+                        warnings
+                    );
+                    for diag in &diagnostics {
+                        let sev = match diag.severity {
+                            Severity::Error => "ERROR",
+                            Severity::Warning => "WARN",
+                        };
+                        println!("  {sev} {diag}");
+                    }
+                }
+                if !ok {
+                    bail!(
+                        "script lint failed for {} ({} error(s), {} warning(s))",
+                        path.display(),
+                        errors,
+                        warnings
+                    );
                 }
                 return Ok(());
             }

@@ -824,7 +824,11 @@ async fn mission_fight_settings_apply_while_flying_and_revert_on_end_failure_and
         "crashed-hunt",
         1,
         "deadbeef",
-        &[crate::step::MissionStep::new(crate::step::Step::Wait { seconds: 60.0 })],
+        &[crate::step::MissionStep::new(crate::step::Step::Wait {
+            seconds: 60.0,
+            reason: None,
+            until: None,
+        })],
     )
     .unwrap();
     goal.when_attacked = Some(crate::duel::WhenAttacked::Fight);

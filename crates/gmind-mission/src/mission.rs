@@ -472,7 +472,13 @@ pub(crate) fn describe_step(step: &Step) -> String {
         ),
         Step::Route { .. } => "Route (invalid: missing point or outside)".into(),
         Step::Shade { .. } => "If sunlit, fly into the nearest shade that the ship knows of".into(),
-        Step::Wait { seconds } => format!("Hold position for {seconds:.0} seconds while monitoring threats"),
+        Step::Wait { seconds, reason, until } => match (reason.as_deref(), until.as_deref()) {
+            (Some(r), Some(u)) => {
+                format!("Wait up to {seconds:.0} seconds for {r} (until {u}) while monitoring threats")
+            }
+            (Some(r), None) => format!("Wait up to {seconds:.0} seconds for {r} while monitoring threats"),
+            _ => format!("Hold position for {seconds:.0} seconds while monitoring threats"),
+        },
         Step::Recharge { to } => format!("Hold until capacitor reaches {to:.0} MJ"),
         Step::Use { item_type } => format!("Use consumable \"{item_type}\" from cargo"),
         Step::Refuel { amount, .. } => match amount {

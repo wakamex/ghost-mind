@@ -1694,7 +1694,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
         std::fs::write(ipc.request_path(id), serde_json::to_vec(&env).unwrap()).unwrap();
     };
     write_req("r-see", ScriptRequest::See { what: "ship".into() });
-    write_req("r-hb", ScriptRequest::Heartbeat { script_id: "s-live".into(), claim_seq: Some(4) });
+    write_req("r-hb", ScriptRequest::Heartbeat { script_id: "s-live".into(), claim_seq: Some(4), sleep: None });
     write_req(
         "r-fly",
         ScriptRequest::Fly {
@@ -1836,6 +1836,7 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
         ScriptRequest::Heartbeat {
             script_id: "scr-1".to_owned(),
             claim_seq: Some(1),
+            sleep: None,
         },
     );
     write_req(

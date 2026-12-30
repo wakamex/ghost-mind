@@ -71,6 +71,12 @@ pub trait ScriptTransport {
     ) -> Result<OrderOutcome>;
     async fn see(&mut self, what: &str) -> Result<Value>;
     async fn heartbeat(&mut self) -> Result<HeartbeatStatus>;
+    async fn heartbeat_sleeping(
+        &mut self,
+        _sleep: Option<crate::script_ipc::ScriptSleepInfo>,
+    ) -> Result<HeartbeatStatus> {
+        self.heartbeat().await
+    }
     async fn release(&mut self) -> Result<()>;
     /// True when the daemon has granted this transport an active ship claim (`claim_seq.is_some()`).
     fn has_claim(&self) -> bool;
@@ -225,10 +231,18 @@ impl ScriptTransport for LocalDaemonTransport {
     }
 
     async fn heartbeat(&mut self) -> Result<HeartbeatStatus> {
+        self.heartbeat_sleeping(None).await
+    }
+
+    async fn heartbeat_sleeping(
+        &mut self,
+        sleep: Option<crate::script_ipc::ScriptSleepInfo>,
+    ) -> Result<HeartbeatStatus> {
         let req_id = self.next_req_id();
         let req = ScriptRequest::Heartbeat {
             script_id: self.script_id.clone(),
             claim_seq: self.claim_seq,
+            sleep,
         };
         match self.ipc.round_trip(&req_id, req, self.ipc_timeout).await? {
             ScriptResponse::HeartbeatOk { claim_seq } => {
@@ -366,8 +380,12 @@ def see(what):
         raise ValueError(res["__gmind_error__"])
     return res
 
-def sleep(seconds):
-    res = json.loads(_sleep(str(seconds)))
+def sleep(seconds, reason=None, until=None):
+    res = json.loads(_sleep(json.dumps({
+        "seconds": seconds,
+        "reason": reason,
+        "until": until,
+    })))
     if isinstance(res, dict) and "__gmind_error__" in res:
         raise RuntimeError(res["__gmind_error__"])
     return None
@@ -449,6 +467,331 @@ pub fn check_script_syntax(source: &str, filename: &str) -> Result<()> {
     MontyRun::new(full_source, filename, input_names, CompileOptions::default())
         .map_err(|e| anyhow!("script syntax error: {e}"))?;
     Ok(())
+}
+
+/// Verifies Python syntax and checks `sleep(...)` / `wait(...)` calls for explicit `reason` and
+/// `until` wait metadata.
+pub fn lint_script(source: &str, filename: &str) -> Result<Vec<crate::lint::Diagnostic>> {
+    check_script_syntax(source, filename)?;
+    Ok(lint_script_waits(source))
+}
+
+/// Scans Python script source for bare `sleep(...)` and `wait(...)` calls missing `reason` or
+/// `until`, skipping comments and string literals.
+fn lint_script_waits(source: &str) -> Vec<crate::lint::Diagnostic> {
+    use crate::lint::{Diagnostic, Severity};
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut diagnostics = Vec::new();
+
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        match bytes[i] {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let (next, nl) = skip_py_string(bytes, i);
+                i = next;
+                line += nl;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < len && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &source[start..i];
+                if ident != "sleep" && ident != "wait" {
+                    continue;
+                }
+                // Skip attribute access (`.sleep(`) and function definitions (`def sleep(`).
+                let mut prev = start;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev > 0 && bytes[prev - 1] == b'.' {
+                    continue;
+                }
+                if prev >= 3
+                    && &source[prev - 3..prev] == "def"
+                    && (prev == 3 || !is_ident_char(bytes[prev - 4]))
+                {
+                    continue;
+                }
+                let mut j = i;
+                while j < len && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j >= len || bytes[j] != b'(' {
+                    continue;
+                }
+                let call_line = line;
+                let (args_end, nl) = find_matching_paren(bytes, j);
+                let inner = &source[j + 1..args_end];
+                let args = split_top_level_args(inner);
+                let mut has_reason = false;
+                let mut has_until = false;
+                let mut positional = 0usize;
+                for raw_arg in &args {
+                    let arg = raw_arg.trim();
+                    if arg.is_empty() {
+                        continue;
+                    }
+                    if let Some((kw, val)) = split_kwarg(arg) {
+                        if kw == "reason" {
+                            has_reason = true;
+                            check_py_wait_field(val, "reason", ident, call_line, &mut diagnostics);
+                        } else if kw == "until" {
+                            has_until = true;
+                            check_py_wait_field(val, "until", ident, call_line, &mut diagnostics);
+                        }
+                    } else if !arg.starts_with('*') {
+                        positional += 1;
+                        if positional == 2 {
+                            has_reason = true;
+                            check_py_wait_field(arg, "reason", ident, call_line, &mut diagnostics);
+                        } else if positional == 3 {
+                            has_until = true;
+                            check_py_wait_field(arg, "until", ident, call_line, &mut diagnostics);
+                        }
+                    }
+                }
+                if !has_reason || !has_until {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        step: Some(call_line),
+                        code: if ident == "sleep" { "bare_sleep" } else { "bare_wait" }.into(),
+                        message: format!(
+                            "line {call_line}: {ident}() should state reason (what it waits for) and until (how to tell it is over) alongside seconds (longest time)"
+                        ),
+                    });
+                }
+                i = (args_end + 1).min(len);
+                line += nl;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    diagnostics
+}
+
+fn skip_py_string(bytes: &[u8], start: usize) -> (usize, usize) {
+    let quote = bytes[start];
+    let len = bytes.len();
+    let triple = start + 2 < len && bytes[start + 1] == quote && bytes[start + 2] == quote;
+    let mut i = start + if triple { 3 } else { 1 };
+    let mut nl = 0usize;
+    while i < len {
+        if bytes[i] == b'\\' {
+            if i + 1 < len && bytes[i + 1] == b'\n' {
+                nl += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            nl += 1;
+        }
+        if triple {
+            if i + 2 < len && bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                return (i + 3, nl);
+            }
+        } else if bytes[i] == quote {
+            return (i + 1, nl);
+        }
+        i += 1;
+    }
+    (len, nl)
+}
+
+fn find_matching_paren(bytes: &[u8], open: usize) -> (usize, usize) {
+    let len = bytes.len();
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    let mut nl = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'\n' => {
+                nl += 1;
+                i += 1;
+            }
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let (next, s_nl) = skip_py_string(bytes, i);
+                i = next;
+                nl += s_nl;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i, nl);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (len, nl)
+}
+
+fn split_top_level_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let (next, _) = skip_py_string(bytes, i);
+                i = next;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                out.push(&inner[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < len {
+        out.push(&inner[start..len]);
+    }
+    out
+}
+
+fn split_kwarg(arg: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = arg.split_once('=')?;
+    if rhs.starts_with('=') {
+        return None;
+    }
+    let key = lhs.trim();
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some((key, rhs.trim()))
+    } else {
+        None
+    }
+}
+
+fn check_py_wait_field(
+    expr: &str,
+    field: &str,
+    ident: &str,
+    call_line: usize,
+    diagnostics: &mut Vec<crate::lint::Diagnostic>,
+) {
+    let t = expr.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        let inner = t[1..t.len() - 1].trim();
+        if inner.is_empty() {
+            diagnostics.push(crate::lint::Diagnostic {
+                severity: crate::lint::Severity::Error,
+                step: Some(call_line),
+                code: "empty_wait_field".into(),
+                message: format!("line {call_line}: {ident}() {field} must not be empty"),
+            });
+        } else if field == "reason" && inner.eq_ignore_ascii_case("unknown") {
+            diagnostics.push(crate::lint::Diagnostic {
+                severity: crate::lint::Severity::Error,
+                step: Some(call_line),
+                code: "invalid_wait_reason".into(),
+                message: format!("line {call_line}: {ident}() reason must not be \"unknown\""),
+            });
+        }
+    }
+}
+
+fn parse_sleep_payload(
+    raw: &str,
+) -> std::result::Result<(f64, Option<crate::script_ipc::ScriptSleepInfo>), String> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && let Some(obj) = v.as_object()
+    {
+        let secs = obj
+            .get("seconds")
+            .and_then(|s| s.as_f64().or_else(|| s.as_str()?.trim().parse().ok()))
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .ok_or_else(|| {
+                format!(
+                    "sleep() requires a non-negative finite number of seconds, got `{}`",
+                    obj.get("seconds").cloned().unwrap_or(Value::Null)
+                )
+            })?;
+        let parse_opt = |key: &str| -> std::result::Result<Option<String>, String> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        Err(format!("sleep() `{key}` must be a non-empty string"))
+                    } else if key == "reason" && t.eq_ignore_ascii_case("unknown") {
+                        Err("sleep() `reason` must not be `unknown`".into())
+                    } else {
+                        Ok(Some(t.to_owned()))
+                    }
+                }
+                Some(other) => Err(format!("sleep() `{key}` must be a string, got `{other}`")),
+            }
+        };
+        let reason = parse_opt("reason")?;
+        let until = parse_opt("until")?;
+        let info = if reason.is_some() || until.is_some() {
+            Some(crate::script_ipc::ScriptSleepInfo {
+                reason,
+                until,
+                max_s: secs,
+            })
+        } else {
+            None
+        };
+        return Ok((secs, info));
+    }
+    let secs: f64 = trimmed.parse::<f64>().map_err(|_| {
+        format!("sleep() requires a non-negative finite number of seconds, got `{raw}`")
+    })?;
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(format!(
+            "sleep() requires a non-negative finite number of seconds, got `{raw}`"
+        ));
+    }
+    Ok((secs, None))
 }
 
 /// Runs a Python script source under `monty` 1.7.0 with strict resource limits, dispatching host
@@ -551,10 +894,10 @@ pub async fn run_script<T: ScriptTransport>(
                 }
             }
             "_sleep" => {
-                let secs: f64 = match arg0.trim().parse::<f64>() {
-                    Ok(s) if s.is_finite() && s >= 0.0 => s,
-                    _ => {
-                        let err = json!({"__gmind_error__": format!("sleep() requires a non-negative finite number of seconds, got `{arg0}`")}).to_string();
+                let (secs, sleep_info) = match parse_sleep_payload(&arg0) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => {
+                        let err = json!({"__gmind_error__": msg}).to_string();
                         progress = call.resume(ExtFunctionResult::Return(MontyObject::string(err)), PrintWriter::Stdout);
                         continue;
                     }
@@ -562,14 +905,26 @@ pub async fn run_script<T: ScriptTransport>(
                 let mut remaining = Duration::from_secs_f64(secs);
                 let chunk = config.heartbeat_interval.max(Duration::from_millis(10));
                 let mut evicted: Option<String> = None;
+                let mut sent_sleep_meta = false;
                 while !remaining.is_zero() {
+                    if !sent_sleep_meta && transport.has_claim() && sleep_info.is_some() {
+                        sent_sleep_meta = true;
+                        match transport.heartbeat_sleeping(sleep_info.clone()).await {
+                            Ok(HeartbeatStatus::Alive) => {}
+                            Ok(HeartbeatStatus::Evicted(why)) => {
+                                evicted = Some(why);
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     let wait = remaining.min(chunk);
                     // Script-requested sleep(seconds) chunked at heartbeat_interval to keep claim alive.
                     #[allow(clippy::disallowed_methods)]
                     tokio::time::sleep(wait).await;
                     remaining = remaining.saturating_sub(wait);
                     if transport.has_claim() {
-                        match transport.heartbeat().await {
+                        match transport.heartbeat_sleeping(sleep_info.clone()).await {
                             Ok(HeartbeatStatus::Alive) => {}
                             Ok(HeartbeatStatus::Evicted(why)) => {
                                 evicted = Some(why);
@@ -580,6 +935,13 @@ pub async fn run_script<T: ScriptTransport>(
                             }
                         }
                     }
+                }
+                if sent_sleep_meta
+                    && evicted.is_none()
+                    && transport.has_claim()
+                    && let Ok(HeartbeatStatus::Evicted(why)) = transport.heartbeat().await
+                {
+                    evicted = Some(why);
                 }
                 if let Some(why) = evicted {
                     // Plan item 4: "the script is ended there, not told, and never flies over somebody else."
@@ -1031,5 +1393,61 @@ for stop in sweep["stops"]:
             transport.flown[0][1].step,
             Step::ScanAround { point: Some(_), angle_deg: Some(45.0), .. }
         ));
+    }
+
+    #[test]
+    fn lint_script_flags_bare_sleep_and_wait_and_accepts_structured_waits() {
+        let bare = r#"
+# sleep(10) in comment is ignored
+msg = "wait(seconds=5)"
+sleep(15)
+fly(wait(seconds=30))
+"#;
+        let diags = lint_script(bare, "bare.py").unwrap();
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, vec!["bare_sleep", "bare_wait"], "{diags:?}");
+
+        let blank = r#"
+sleep(5, reason="", until="timer_elapsed")
+"#;
+        let diags_blank = lint_script(blank, "blank.py").unwrap();
+        assert!(
+            diags_blank
+                .iter()
+                .any(|d| d.code == "empty_wait_field" && d.severity == crate::lint::Severity::Error),
+            "{diags_blank:?}"
+        );
+
+        let unknown = r#"
+sleep(5, reason="unknown", until="timer_elapsed")
+"#;
+        let diags_unknown = lint_script(unknown, "unknown.py").unwrap();
+        assert!(
+            diags_unknown
+                .iter()
+                .any(|d| d.code == "invalid_wait_reason" && d.severity == crate::lint::Severity::Error),
+            "{diags_unknown:?}"
+        );
+
+        let clean = r#"
+sleep(15, reason="cool_in_shade", until="timer_elapsed")
+fly(wait(seconds=30, reason="hold_in_shade", until="timer_elapsed"))
+obj.sleep(5)
+"#;
+        let diags_clean = lint_script(clean, "clean.py").unwrap();
+        assert!(diags_clean.is_empty(), "expected 0 diagnostics, got {diags_clean:?}");
+
+        let (secs, info) = parse_sleep_payload(
+            r#"{"seconds": 12.5, "reason": "cooldown", "until": "shield_ready"}"#,
+        )
+        .unwrap();
+        assert_eq!(secs, 12.5);
+        let info = info.expect("expected ScriptSleepInfo");
+        assert_eq!(info.reason.as_deref(), Some("cooldown"));
+        assert_eq!(info.until.as_deref(), Some("shield_ready"));
+        assert_eq!(info.max_s, 12.5);
+        assert!(parse_sleep_payload(r#"{"seconds": 5, "reason": "   ", "until": "done"}"#).is_err());
+        assert!(parse_sleep_payload(r#"{"seconds": 5, "reason": "unknown", "until": "done"}"#).is_err());
+        assert_eq!(parse_sleep_payload("7.5").unwrap(), (7.5, None));
     }
 }
