@@ -207,6 +207,13 @@ impl ShipLog {
                 }
             }
             "copilot_order" => {
+                let took_off = |name: &str| {
+                    let off = payload["took_off"].as_array();
+                    off.is_some_and(|off| off.iter().any(|id| id == name))
+                };
+                if self.mission.as_ref().is_some_and(|m| m.at_ms <= ts_ms && took_off(&m.name)) {
+                    self.mission = None;
+                }
                 if let Some(id) = payload["flies"].as_str().filter(|s| !s.is_empty())
                     && !self.ended_after(id, ts_ms)
                 {
@@ -363,6 +370,13 @@ mod tests {
         );
         assert_eq!(log.mission.as_ref().unwrap().since_ms, 10_000);
         assert!(!log.mission.as_ref().unwrap().begun);
+
+        // Taken off before it has begun, it is no mission any more. Another one taken off changes nothing.
+        let mut off = log.clone();
+        off.feed(&json!({"ts_ms": 11_000, "name": "copilot_order", "payload": {"took_off": ["haul-0"]}}));
+        assert!(off.mission.is_some());
+        off.feed(&json!({"ts_ms": 12_000, "name": "copilot_order", "payload": {"took_off": ["haul-1"]}}));
+        assert!(off.mission.is_none());
 
         // Daemon begins step 1, preserves since_ms
         log.feed(&json!({"ts_ms": 20_000, "name": "arbiter", "payload": {"goal_id": "haul-1", "step": 1, "steps": 3, "reason": "casting"}}));
