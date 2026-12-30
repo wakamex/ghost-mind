@@ -3233,6 +3233,124 @@ async fn overheating_ship_casting_to_saved_home_shade_bookmark_is_allowed_by_che
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(start_paused = true)]
+async fn session_logs_and_serves_trip_heat_ship_and_leap_ship_params_consistently() {
+    let (dir, config) = in_folder("trip_heat_ship_shared");
+    let log_path = dir.join("ship.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+
+    struct StatsOverrideGame(LeapGame);
+    impl GhostClient for StatsOverrideGame {
+        type Beside = <LeapGame as GhostClient>::Beside;
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.0.beside().await
+        }
+        fn holds_lease(&self) -> bool {
+            self.0.holds_lease()
+        }
+        async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+            self.0.try_claim(holder, lease_s).await
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.0.release().await
+        }
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            if command == "get_ship_stats" {
+                return Ok(json!({
+                    "sections": [{
+                        "stats": [
+                            {"label": "Mass", "value": 8_000_000.0, "unit": "kg"},
+                            {"label": "Inertia Modifier", "value": 2.4},
+                            {"label": "Specific Heat", "value": 2.5},
+                            {"label": "Heat conductance", "value": 250.0},
+                            {"label": "Fuel Thermal Inefficiency", "value": 25.0, "unit": "%"}
+                        ]
+                    }]
+                }));
+            }
+            self.0.call(command, arguments).await
+        }
+        async fn wait_event(&mut self, events: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.0.wait_event(events, timeout).await
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.0.kept()
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            self.0.since_landing()
+        }
+        fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+            self.0.set_harmless(ids);
+        }
+        fn is_in_front(&self) -> Option<bool> {
+            self.0.is_in_front()
+        }
+        fn recent_events(&self, event: &str, within: Duration) -> Option<Vec<Value>> {
+            self.0.recent_events(event, within)
+        }
+    }
+
+    let here = [2.0e9, 0.0, 0.0];
+    let mut inner = LeapGame::new(here, [2.0e9, 0.0, 9e4], 0.0);
+    inner.fit_cast_gear();
+    (inner.sun_k, inner.sunny_k, inner.shade_k) = (666.0, 666.0, 2.7);
+    inner.ship.internal_k = 315.0;
+    inner.mock.set_default(
+        "get_shell_status",
+        json!({
+            "shell_points": 92.0,
+            "shell_points_cap": 100.0,
+            "effects": [{"key": "heat", "armed": true, "grace": 0.25, "triggered": false, "immune": false}]
+        }),
+    );
+    let mut game = StatsOverrideGame(inner);
+
+    let overlay = LocalOverlay::default();
+    let options = RunOptions { log: Some(sink.clone()), ..RunOptions::by(overlay) };
+    let signals = Arc::clone(&game.0.signals);
+    let stack = StackWatch::new(config.stack_file.clone());
+    let mut session =
+        Session::begin(&mut game, Some(&config), stack, &options, 0, signals, LeaseHeartbeat::new())
+            .await;
+    let tick = session.observe().await.unwrap().expect("tick");
+    let see_ship = session.build_script_see_ship(&tick.world);
+
+    let seen_trip: ghost_world::thermal::TripHeatShip =
+        serde_json::from_value(see_ship["trip_heat_ship"].clone())
+            .expect("see('ship').trip_heat_ship must deserialize to TripHeatShip");
+    let seen_leap: ghost_world::leap::LeapShipParams =
+        serde_json::from_value(see_ship["leap_ship_params"].clone())
+            .expect("see('ship').leap_ship_params must deserialize to LeapShipParams");
+    // tau = 2.5 * 8000 / 250 = 80.0 s
+    assert!((seen_trip.thermal.tau_heat_s - 80.0).abs() < 0.5, "tau={}", seen_trip.thermal.tau_heat_s);
+    assert!((seen_trip.heat_grace - 0.25).abs() < 1e-6);
+    assert!(seen_trip.has_cast_gear);
+    assert!((seen_leap.mass_kg - 8_000_000.0).abs() < 1.0);
+    assert!((seen_leap.agility - 2.4).abs() < 1e-3);
+
+    sink.flush();
+    let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let rec = lines
+        .iter()
+        .find(|v| v["kind"] == "decision" && v["name"] == "trip_heat_ship")
+        .expect("trip_heat_ship decision record must be emitted");
+    let logged_trip: ghost_world::thermal::TripHeatShip =
+        serde_json::from_value(rec["payload"]["ship"].clone())
+            .expect("logged payload.ship must deserialize to TripHeatShip");
+    let logged_leap: ghost_world::leap::LeapShipParams =
+        serde_json::from_value(rec["payload"]["leap_ship_params"].clone())
+            .expect("logged payload.leap_ship_params must deserialize to LeapShipParams");
+    assert_eq!(logged_trip, seen_trip, "log and see('ship') TripHeatShip must match exactly");
+    assert_eq!(logged_leap, seen_leap, "log and see('ship') LeapShipParams must match exactly");
+    assert_eq!(rec["payload"]["solar_system_id"], tick.world.snap.solar_system_id);
+    assert_eq!(rec["payload"]["shaded"], tick.world.snap.is_shaded(session.options.limits.sunlit_k));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

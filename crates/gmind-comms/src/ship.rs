@@ -101,8 +101,11 @@ const OPERATIONS: [&str; 12] = [
     "wait_entered",
     "wait_exited",
 ];
+/// Decision snapshots kept as latest-state (like `STATE` polls) in every `now` report so
+/// viewers always have the current thermal model without displacing event/decision `NEWS`.
+const LATEST_DECISIONS: [&str; 1] = ["trip_heat_ship"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 138] = [
+const NEWS: [&str; 140] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -222,6 +225,8 @@ const NEWS: [&str; 138] = [
     "rock_left_out",
     "round_done",
     "route_leg_hit",
+    "route_obstacle_replan",
+    "route_plan_fallback",
     "scan_around",
     "scan_event",
     "server_shutdown",
@@ -579,6 +584,7 @@ impl Record {
             "poll" if record.get("result").is_none() => return None,
             "poll" if STATE.contains(&name) => NOW,
             "poll" => LISTS.into_iter().find(|list| *list == name)?,
+            "decision" if LATEST_DECISIONS.contains(&name) => NOW,
             "event" | "decision" if NEWS.contains(&name) => NOW,
             "operation" if OPERATIONS.contains(&name) => NOW,
             _ => return None,
@@ -646,20 +652,24 @@ impl Ship {
                 self.news.pop_front();
             }
         } else {
-            if TRAIL_STATE.contains(&record.name.as_str()) {
+            if TRAIL_STATE.contains(&record.name.as_str())
+                || LATEST_DECISIONS.contains(&record.name.as_str())
+            {
                 match self.latest.get(&record.name) {
                     None => self.has_changed_state = true,
                     Some(prev) if prev.content != record.content => {
                         self.has_changed_state = true;
-                        let due = self
-                            .last_sampled_ms
-                            .get(&record.name)
-                            .is_none_or(|&ms| record.at.0.saturating_sub(ms) >= STATE_SAMPLE_MS);
-                        if due {
-                            self.last_sampled_ms.insert(record.name.clone(), record.at.0);
-                            self.state_trail.push_back(record.clone());
-                            if self.state_trail.len() > MAX_STATE_TRAIL {
-                                self.state_trail.pop_front();
+                        if TRAIL_STATE.contains(&record.name.as_str()) {
+                            let due = self
+                                .last_sampled_ms
+                                .get(&record.name)
+                                .is_none_or(|&ms| record.at.0.saturating_sub(ms) >= STATE_SAMPLE_MS);
+                            if due {
+                                self.last_sampled_ms.insert(record.name.clone(), record.at.0);
+                                self.state_trail.push_back(record.clone());
+                                if self.state_trail.len() > MAX_STATE_TRAIL {
+                                    self.state_trail.pop_front();
+                                }
                             }
                         }
                     }
@@ -2008,5 +2018,54 @@ mod tests {
             assert!(report.contains(&format!("\"name\":\"{name}\"")), "report missing {name}");
         }
         assert!(report.contains("\"name\":\"step_mismatch\""), "report missing step_mismatch");
+    }
+
+    #[test]
+    fn shared_ship_forwards_trip_heat_ship_as_latest_state_and_route_decisions_in_news() {
+        let mut ship = Ship::default();
+        let line1 = serde_json::json!({
+            "kind": "decision",
+            "name": "trip_heat_ship",
+            "ts_ms": 1_800_000_001_000u64,
+            "seq": 1,
+            "payload": {"external_k": 2.7, "shaded": true, "solar_system_id": 1, "ship": {"internal_k": 200.0}},
+        })
+        .to_string();
+        let line2 = serde_json::json!({
+            "kind": "decision",
+            "name": "trip_heat_ship",
+            "ts_ms": 1_800_000_002_000u64,
+            "seq": 2,
+            "payload": {"external_k": 666.0, "shaded": false, "solar_system_id": 1, "ship": {"internal_k": 310.0}},
+        })
+        .to_string();
+        for line in [&line1, &line2] {
+            let rec = Record::of(line).expect("Record::of must accept decision/trip_heat_ship");
+            assert_eq!(rec.topic, NOW);
+            assert!(ReceivedRecord::of(line).is_some());
+            ship.take(rec);
+        }
+        assert!(ship.has_changed_state, "trip_heat_ship change must mark has_changed_state");
+        assert!(ship.news.is_empty(), "trip_heat_ship must live in latest, not news");
+        assert!(ship.latest.contains_key("trip_heat_ship"));
+
+        for (idx, name) in ["route_obstacle_replan", "route_plan_fallback"].iter().enumerate() {
+            let line = serde_json::json!({
+                "kind": "decision",
+                "name": name,
+                "ts_ms": 1_800_000_003_000u64 + idx as u64 * 1000,
+                "seq": 3 + idx as u64,
+                "payload": {"reason": "test"},
+            })
+            .to_string();
+            let rec = Record::of(&line).unwrap_or_else(|| panic!("Record::of dropped {name}"));
+            assert_eq!(rec.topic, NOW);
+            ship.take(rec);
+        }
+        let (_ts, report) = ship.report(NOW).unwrap();
+        assert!(report.contains("\"name\":\"trip_heat_ship\"") && report.contains("310.0"));
+        assert!(!report.contains("200.0"), "latest must replace older trip_heat_ship snapshot");
+        assert!(report.contains("\"name\":\"route_obstacle_replan\""));
+        assert!(report.contains("\"name\":\"route_plan_fallback\""));
     }
 }

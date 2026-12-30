@@ -7,7 +7,8 @@ use crate::exec::ExecContext;
 use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    DetourQuery, DetourReply, Surroundings, WaypointDetourHook, fly_point, order_flight,
+    DetourQuery, DetourReply, ObstacleBall, Surroundings, WaypointDetourHook, fly_point,
+    order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
 use crate::resolve::{parse_vec3, place_told};
@@ -17,12 +18,28 @@ use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Hull, Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::{GhostClient, MAX_BATCH_CALLS, rate_limit_wait};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
 /// How often to plan a way before giving it up. A ship that missed a point has to plan again.
 const ROUTE_TRIES: usize = 3;
+/// Maximum in-flight replans triggered by drifting obstacles before giving up.
+const MAX_OBSTACLE_REPLANS: usize = 3;
+/// Include floating obstacle balls within this surface distance of the ship at query time.
+const NEAR_SHIP_BALL_M: f64 = 1_000.0;
+/// Include floating obstacle balls within this surface distance of the planned segment.
+const NEAR_WAY_BALL_M: f64 = 500.0;
+/// Maximum floating balls resolved via `get_direction` per detour query.
+const MAX_FLOATING_BALLS: usize = 32;
+/// Maximum nearby collision objects given world positions in `attach_nearby_obstacle_positions`.
+const MAX_OBSTACLE_POS_ATTACH: usize = 48;
+/// Extra lateral clearance beyond `ship_radius_m + ball.radius_m` when checking for drifting balls.
+const DRIFT_CLEARANCE_MARGIN_M: f64 = 10.0;
+/// Minimum centre displacement before a previously planned ball counts as having drifted.
+const DRIFT_MOVE_TRIGGER_M: f64 = 5.0;
+/// Minimum cadence between `list_nearby` checks for newly drifted obstacles during a planned leg.
+const DRIFT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Turning at a point any earlier cuts the corner, and a planned way keeps only some metres off the walls.
 const TURN_M: f64 = 18.0;
 /// Earlier waypoint switch on gentle bends (<= 25 deg) so sublight flight stays smooth instead of
@@ -141,7 +158,8 @@ pub(crate) async fn fly_near(
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
     if let Some(place) = place_of(client, ball_id).await?
-        && let Flight::NoWay(why) = fly_planned(client, place, gap_m, ctx).await?
+        && let Flight::NoWay(why) =
+            fly_planned_excluding(client, place, gap_m, Some(ball_id), ctx).await?
         && why.contains("missed the way")
         && let Ok(way) = client.call("get_direction", json!({"ball_id": ball_id})).await
         && way["distance"].as_f64().is_some_and(|d| d > gap_m.max(500.0))
@@ -168,44 +186,217 @@ pub(crate) enum Flight {
     NoWay(String),
 }
 
+struct StructureContext {
+    ball_id: Option<String>,
+    type_name: Option<String>,
+    enclosing: bool,
+    samples: usize,
+}
+
+struct SavedPlan {
+    reply: DetourReply,
+    balls: Vec<ObstacleBall>,
+    ship_radius_m: f64,
+    own_ball_id: Option<String>,
+}
+
+enum PlanOutcome {
+    NoLargeStructure,
+    Asked {
+        reply: std::result::Result<DetourReply, String>,
+        balls: Vec<ObstacleBall>,
+        ship_radius_m: f64,
+        own_ball_id: Option<String>,
+        from: Vec3,
+        structure: StructureContext,
+    },
+}
+
+enum WayOutcome {
+    Arrived,
+    Missed,
+    ObstacleReplan,
+}
+
 pub(crate) async fn fly_planned(
     client: &mut impl GhostClient,
     point: Vec3,
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Flight> {
+    fly_planned_excluding(client, point, gap_m, None, ctx).await
+}
+
+async fn fly_planned_excluding(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    exclude_ball_id: Option<&str>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Flight> {
     wait_for_flight_unsuppressed(client, ctx.options).await;
     let Some(hook) = ctx.options.detour_hook.as_ref() else {
         return Ok(Flight::Unplanned);
     };
-    for plans in 1..=ROUTE_TRIES {
+    let mut plans = 0usize;
+    let mut missed = 0usize;
+    let mut replans = 0usize;
+    let mut prefer_saved = true;
+    loop {
+        plans += 1;
         // A ship that missed the way looks round again, which also renews what the hook keeps.
-        let saved = if plans == 1 { plan_saved(client, hook, point, ctx).await? } else { None };
-        let planned = match saved {
-            Some(reply) => Ok(reply),
-            None => plan(client, hook, point, ctx).await?,
+        let saved = if prefer_saved {
+            plan_saved(client, hook, point, exclude_ball_id, ctx).await?
+        } else {
+            None
         };
-        let (waypoints, radii_m) = match planned {
-            Ok(DetourReply::RockPath { waypoints, turn_radii_m }) if !waypoints.is_empty() => {
-                (waypoints, turn_radii_m)
-            }
-            Ok(DetourReply::Shut { reason }) => {
-                let why = match reason.as_deref().filter(|r| !r.is_empty()) {
-                    Some(r) => format!("no way through the structure to {point:?}: {r}"),
-                    None => format!("no way through the structure to {point:?}"),
-                };
-                return Ok(Flight::NoWay(why));
-            }
-            Ok(_) => return Ok(Flight::Unplanned),
-            Err(why) => return Ok(Flight::NoWay(why)),
+        let (waypoints, radii_m, balls, ship_radius_m, own_ball_id) = match saved {
+            Some(SavedPlan {
+                reply: DetourReply::RockPath { waypoints, turn_radii_m },
+                balls,
+                ship_radius_m,
+                own_ball_id,
+            }) if !waypoints.is_empty() => (waypoints, turn_radii_m, balls, ship_radius_m, own_ball_id),
+            _ => match plan(client, hook, point, exclude_ball_id, ctx).await? {
+                PlanOutcome::NoLargeStructure => return Ok(Flight::Unplanned),
+                PlanOutcome::Asked { reply, balls, ship_radius_m, own_ball_id, from, structure } => {
+                    match reply {
+                        Ok(DetourReply::RockPath { waypoints, turn_radii_m })
+                            if !waypoints.is_empty() =>
+                        {
+                            (waypoints, turn_radii_m, balls, ship_radius_m, own_ball_id)
+                        }
+                        Ok(DetourReply::Shut { reason }) => {
+                            let why = match reason.as_deref().filter(|r| !r.is_empty()) {
+                                Some(r) => format!("no way through the structure to {point:?}: {r}"),
+                                None => format!("no way through the structure to {point:?}"),
+                            };
+                            log_plan_fallback(
+                                ctx,
+                                "shut",
+                                reason.as_deref().unwrap_or("detour hook found no way"),
+                                "no_way",
+                                &structure,
+                                balls.len(),
+                                from,
+                                point,
+                            );
+                            return Ok(Flight::NoWay(why));
+                        }
+                        Ok(other) => {
+                            let (reply_kind, reason) = match other {
+                                DetourReply::Clear => (
+                                    "clear",
+                                    "detour hook answered clear while inside/beside a large structure",
+                                ),
+                                DetourReply::UnknownSite => (
+                                    "unknown_site",
+                                    "detour hook answered unknown_site for structure surroundings",
+                                ),
+                                DetourReply::LeapVia { .. } => (
+                                    "leap_via",
+                                    "detour hook answered leap_via inside/beside a large structure",
+                                ),
+                                DetourReply::RockPath { .. } => (
+                                    "empty_rock_path",
+                                    "detour hook returned empty waypoints for large structure",
+                                ),
+                                DetourReply::Shut { .. } => unreachable!(),
+                            };
+                            log_plan_fallback(
+                                ctx,
+                                reply_kind,
+                                reason,
+                                "fallback_game_steering",
+                                &structure,
+                                balls.len(),
+                                from,
+                                point,
+                            );
+                            return Ok(Flight::Unplanned);
+                        }
+                        Err(why) => {
+                            log_plan_fallback(
+                                ctx,
+                                "error",
+                                &why,
+                                "no_way",
+                                &structure,
+                                balls.len(),
+                                from,
+                                point,
+                            );
+                            return Ok(Flight::NoWay(why));
+                        }
+                    }
+                }
+            },
         };
-        if fly_way(client, &waypoints, radii_m.as_deref(), gap_m, ctx).await? {
-            let flown = json!({"point": point, "plans": plans, "waypoints": waypoints.len()});
-            return Ok(Flight::Flown(flown));
+        let planned_balls: HashMap<String, Vec3> = balls
+            .iter()
+            .filter_map(|b| Some((b.ball_id.clone()?, b.center)))
+            .collect();
+        let mut watch = ObstacleWatch {
+            planned: planned_balls,
+            ship_radius_m,
+            own_ball_id,
+            exclude_ball_id,
+            last_checked_at: Some(Instant::now()),
+        };
+        match fly_way(client, &waypoints, radii_m.as_deref(), gap_m, Some(&mut watch), ctx).await? {
+            WayOutcome::Arrived => {
+                let flown = json!({"point": point, "plans": plans, "waypoints": waypoints.len()});
+                return Ok(Flight::Flown(flown));
+            }
+            WayOutcome::ObstacleReplan => {
+                replans += 1;
+                if replans > MAX_OBSTACLE_REPLANS {
+                    return Ok(Flight::NoWay(format!(
+                        "drifting obstacle blocked planned route {replans} times"
+                    )));
+                }
+                come_to_rest(client, ctx).await?;
+                prefer_saved = true;
+            }
+            WayOutcome::Missed => {
+                missed += 1;
+                if missed >= ROUTE_TRIES {
+                    break;
+                }
+                back_off(client, ctx).await?;
+                prefer_saved = false;
+            }
         }
-        back_off(client, ctx).await?;
     }
     Ok(Flight::NoWay(format!("missed the way to the point {ROUTE_TRIES} times")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_plan_fallback(
+    ctx: &ExecContext<'_>,
+    reply_kind: &str,
+    reason: &str,
+    action: &str,
+    structure: &StructureContext,
+    balls_count: usize,
+    from: Vec3,
+    to: Vec3,
+) {
+    ctx.options.log_decision(
+        "route_plan_fallback",
+        json!({
+            "reply_kind": reply_kind,
+            "reason": reason,
+            "action": action,
+            "enclosing": structure.enclosing,
+            "structure_ball_id": structure.ball_id,
+            "structure_type_name": structure.type_name,
+            "samples": structure.samples,
+            "balls": balls_count,
+            "from": from,
+            "to": to,
+        }),
+    );
 }
 
 /// The way to `point` through a structure that the hook has kept, without stopping the ship or looking
@@ -215,13 +406,29 @@ async fn plan_saved(
     client: &mut impl GhostClient,
     hook: &WaypointDetourHook,
     point: Vec3,
+    exclude_ball_id: Option<&str>,
     ctx: &mut ExecContext<'_>,
-) -> Result<Option<DetourReply>> {
+) -> Result<Option<SavedPlan>> {
     let mut has_stopped = false;
     loop {
         let ship = client.call("get_ship_state", json!({})).await?;
         let Some(from) = parse_vec3(&ship["position"]) else { return Ok(None) };
-        let query = DetourQuery { saved_site: true, ..query_from(&ship, from, point) };
+        let own_ball_id = ball_id_str(&ship["ball_id"]);
+        let balls = collect_nearby_floating_balls(
+            client,
+            from,
+            point,
+            own_ball_id.as_deref(),
+            exclude_ball_id,
+            None,
+        )
+        .await;
+        let query = DetourQuery {
+            saved_site: true,
+            balls: balls.clone(),
+            ..query_from(&ship, from, point)
+        };
+        let ship_radius_m = query.ship_radius_m;
         let reply = ask(client, hook, &query, ctx).await?;
         let first = match &reply {
             Ok(DetourReply::RockPath { waypoints, .. }) => waypoints.first().copied(),
@@ -241,7 +448,7 @@ async fn plan_saved(
         if let Some(seen) = ctx.seen.as_mut() {
             seen.position = Some(from);
         }
-        return Ok(reply.ok());
+        return Ok(reply.ok().map(|reply| SavedPlan { reply, balls, ship_radius_m, own_ball_id }));
     }
 }
 
@@ -249,20 +456,51 @@ fn is_gentle_turn(along: Vec3, next: Vec3) -> bool {
     matches!((normalize(along), normalize(next)), (Some(a), Some(b)) if dot(a, b) >= GENTLE_TURN_COS)
 }
 
-/// What the hook answers about the way to `point`, or why it does not. `Clear` when nothing large stands
-/// around the ship.
+/// What the hook answers about the way to `point`, or why it does not. `NoLargeStructure` when nothing
+/// large stands around the ship.
 async fn plan(
     client: &mut impl GhostClient,
     hook: &WaypointDetourHook,
     point: Vec3,
+    exclude_ball_id: Option<&str>,
     ctx: &mut ExecContext<'_>,
-) -> Result<std::result::Result<DetourReply, String>> {
+) -> Result<PlanOutcome> {
     let Some((ship, surroundings)) = surroundings(client, ctx).await? else {
-        return Ok(Ok(DetourReply::Clear));
+        return Ok(PlanOutcome::NoLargeStructure);
     };
     let from = parse_vec3(&ship["position"]).context("ship position unavailable")?;
-    let query = DetourQuery { surroundings: Some(surroundings), ..query_from(&ship, from, point) };
-    ask(client, hook, &query, ctx).await
+    let own_ball_id = ball_id_str(&ship["ball_id"]);
+    let structure = summarize_structure(&surroundings);
+    let balls = collect_nearby_floating_balls(
+        client,
+        from,
+        point,
+        own_ball_id.as_deref(),
+        exclude_ball_id,
+        Some(&surroundings.objects),
+    )
+    .await;
+    let query = DetourQuery {
+        surroundings: Some(surroundings),
+        balls: balls.clone(),
+        ..query_from(&ship, from, point)
+    };
+    let ship_radius_m = query.ship_radius_m;
+    let reply = ask(client, hook, &query, ctx).await?;
+    Ok(PlanOutcome::Asked { reply, balls, ship_radius_m, own_ball_id, from, structure })
+}
+
+fn summarize_structure(surroundings: &Surroundings) -> StructureContext {
+    let enclosing_obj = surroundings.objects.iter().find(|o| {
+        has_inside(o) && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+    });
+    let primary = enclosing_obj.or_else(|| surroundings.objects.iter().find(|o| has_inside(o)));
+    StructureContext {
+        ball_id: primary.and_then(|o| ball_id_str(&o["ball_id"])),
+        type_name: primary.and_then(|o| o["type_name"].as_str().map(str::to_owned)),
+        enclosing: enclosing_obj.is_some(),
+        samples: surroundings.samples.len(),
+    }
 }
 
 fn query_from(ship: &Value, from: Vec3, to: Vec3) -> DetourQuery {
@@ -273,6 +511,7 @@ fn query_from(ship: &Value, from: Vec3, to: Vec3) -> DetourQuery {
         ship_radius_m: ship["radius"].as_f64().unwrap_or(30.0),
         surroundings: None,
         saved_site: false,
+        balls: Vec::new(),
     }
 }
 
@@ -534,49 +773,250 @@ pub async fn collect_surroundings_readonly(
     Ok((ship, around))
 }
 
+fn ball_id_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+fn is_floating_obstacle_entry(obj: &Value) -> bool {
+    let cat = obj["category_name"].as_str().unwrap_or("");
+    let grp = obj["group_name"].as_str().unwrap_or("");
+    let typ = obj["type_name"].as_str().unwrap_or("");
+    if grp.eq_ignore_ascii_case("Dungeon Decor")
+        || typ.eq_ignore_ascii_case("Dungeon Decor")
+        || cat.eq_ignore_ascii_case("Asteroid")
+        || grp.eq_ignore_ascii_case("Asteroid")
+        || grp.eq_ignore_ascii_case("Ore")
+        || grp.eq_ignore_ascii_case("Cloud")
+        || grp.eq_ignore_ascii_case("Cosmic Anomaly")
+        || grp.eq_ignore_ascii_case("Effect Beacon")
+        || grp.eq_ignore_ascii_case("Stargate")
+        || grp.eq_ignore_ascii_case("Sun")
+        || typ.contains("Fueling Dock")
+        || typ.contains("Invisible")
+        || typ.contains("Guide Path")
+    {
+        return false;
+    }
+    cat.eq_ignore_ascii_case("Ship")
+        || grp.eq_ignore_ascii_case("Wreck")
+        || grp.eq_ignore_ascii_case("Cargo Container")
+        || grp.eq_ignore_ascii_case("Spawn Container")
+        || typ.contains("Wreck")
+        || typ.contains("Container")
+        || typ.contains("Assembly")
+        || obj["lootable"] == true
+}
+
+/// Collects nearby floating obstacles (ships, wrecks, containers, and small 0-part assemblies)
+/// near `from` or along `from -> to` in world coordinates for `DetourQuery::balls`.
+pub(crate) async fn collect_nearby_floating_balls(
+    client: &mut impl GhostClient,
+    from: Vec3,
+    to: Vec3,
+    own_ball_id: Option<&str>,
+    exclude_ball_id: Option<&str>,
+    existing_objects: Option<&[Value]>,
+) -> Vec<ObstacleBall> {
+    let search_m = (norm(sub(to, from)) + NEAR_SHIP_BALL_M).clamp(2_000.0, 20_000.0);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut resolved: Vec<ObstacleBall> = Vec::new();
+    let mut to_resolve: Vec<(f64, Value, String, Option<String>)> = Vec::new();
+
+    let is_ignored = |id: &str| {
+        own_ball_id == Some(id) || exclude_ball_id == Some(id)
+    };
+
+    // 1. Reuse already-positioned floating or 0-part small objects from `surroundings.objects`.
+    if let Some(objects) = existing_objects {
+        for obj in objects {
+            if obj["type_name"] == "Dungeon Decor" || has_inside(obj) {
+                continue;
+            }
+            if !is_floating_obstacle_entry(obj) && parts(obj) > 0 {
+                continue;
+            }
+            let Some(id) = ball_id_str(&obj["ball_id"]) else { continue };
+            if is_ignored(&id) || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            if let (Some(center), Some(radius_m)) = (
+                parse_vec3(&obj["position"]),
+                obj["radius"].as_f64().filter(|r| r.is_finite() && *r >= 1.0),
+            ) {
+                resolved.push(ObstacleBall {
+                    center,
+                    radius_m,
+                    ball_id: Some(id),
+                    type_name: obj["type_name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                });
+            }
+        }
+    }
+
+    // 2. Collect live ships/assemblies from `list_ships` and floating wrecks/containers from `list_nearby`.
+    let mut push_candidate = |entry: &Value| {
+        let Some(id) = ball_id_str(&entry["ball_id"]) else { return };
+        if is_ignored(&id) || seen_ids.contains(&id) {
+            return;
+        }
+        let dist = entry["distance"]
+            .as_f64()
+            .or_else(|| entry["gap"].as_f64())
+            .unwrap_or(0.0);
+        if dist.is_finite() && dist > search_m {
+            return;
+        }
+        seen_ids.insert(id.clone());
+        let type_name = entry["type_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let (Some(center), Some(radius_m)) = (
+            parse_vec3(&entry["position"]),
+            entry["radius"].as_f64().filter(|r| r.is_finite() && *r >= 1.0),
+        ) {
+            resolved.push(ObstacleBall { center, radius_m, ball_id: Some(id), type_name });
+        } else if let Some(bid) = entry.get("ball_id").filter(|v| !v.is_null()) {
+            to_resolve.push((dist, bid.clone(), id, type_name));
+        }
+    };
+
+    if let Ok(ships) = client.call("list_ships", json!({})).await {
+        for entry in ships["ships"].as_array().into_iter().flatten() {
+            push_candidate(entry);
+        }
+    }
+    if let Ok(nearby) = client
+        .call("list_nearby", json!({"distance": search_m, "skip_category_ids": [2]}))
+        .await
+    {
+        for entry in nearby["objects"].as_array().into_iter().flatten() {
+            if is_floating_obstacle_entry(entry) {
+                push_candidate(entry);
+            }
+        }
+    }
+
+    // 3. Resolve centre + radius for candidates lacking inline coordinates via batched `get_direction`.
+    if !to_resolve.is_empty() {
+        to_resolve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        to_resolve.truncate(MAX_FLOATING_BALLS);
+        for chunk in to_resolve.chunks(MAX_BATCH_CALLS) {
+            let asks: Vec<(&str, Value)> = chunk
+                .iter()
+                .map(|(_, bid, _, _)| ("get_direction", json!({"ball_id": bid})))
+                .collect();
+            let Ok(replies) = client.call_batch(&asks).await else {
+                break;
+            };
+            for ((_, _, id, type_name), way) in chunk.iter().zip(replies) {
+                if let Ok(way) = way
+                    && let Some(body) = place_told(&way, from)
+                {
+                    let radius_m = body
+                        .radius
+                        .max(way["radius"].as_f64().unwrap_or(0.0));
+                    if radius_m.is_finite() && radius_m >= 1.0 {
+                        resolved.push(ObstacleBall {
+                            center: body.center,
+                            radius_m,
+                            ball_id: Some(id.clone()),
+                            type_name: type_name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Keep only balls near the ship or near the planned segment `from -> to`, ordered by way clearance.
+    let mut kept: Vec<(f64, ObstacleBall)> = resolved
+        .into_iter()
+        .filter_map(|ball| {
+            if !ball.radius_m.is_finite() || ball.radius_m < 1.0 {
+                return None;
+            }
+            let dist_to_ship = norm(sub(ball.center, from)) - ball.radius_m;
+            let dist_to_way = point_to_segment_distance(ball.center, from, to) - ball.radius_m;
+            (dist_to_ship <= NEAR_SHIP_BALL_M || dist_to_way <= NEAR_WAY_BALL_M)
+                .then_some((dist_to_way, ball))
+        })
+        .collect();
+    kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+    kept.into_iter().map(|(_, b)| b).collect()
+}
+
+/// Read-only helper for dry-run CLI detour queries (`gmind detour`) to populate `DetourQuery::balls`.
+pub async fn collect_nearby_floating_balls_readonly(
+    client: &mut impl GhostClient,
+    from: Vec3,
+    to: Vec3,
+    own_ball_id: Option<&str>,
+    existing_objects: Option<&[Value]>,
+) -> Vec<ObstacleBall> {
+    collect_nearby_floating_balls(client, from, to, own_ball_id, None, existing_objects).await
+}
+
 /// Populates world-space `"position": [x, y, z]` via one batched `get_direction` call on nearby
-/// smaller structural obstacles (`1 <= boxes + pieces <= LARGE_PARTS`, `radius >= 20 m`,
-/// `gap <= 10 km`, such as creche interior pipes, constructs, and shipyard modules) so external
-/// detour hooks can route around them without rate-limited `get_collision_shapes` calls.
+/// non-decor obstacles that are not large sampled structures (including 0-part `< 20 m` wrecks,
+/// player Assemblies, containers, and interior pipes/constructs within `10 km`) so external detour
+/// hooks receive every solid obstacle around the ship.
 async fn attach_nearby_obstacle_positions(
     client: &mut impl GhostClient,
     objects: &mut [Value],
     here: Vec3,
 ) {
-    let mut targets: Vec<(usize, Value)> = Vec::new();
+    let mut targets: Vec<(f64, usize, Value)> = Vec::new();
     for (idx, obj) in objects.iter().enumerate() {
-        if obj.get("position").is_some() || obj["type_name"] == "Dungeon Decor" {
+        if obj.get("position").is_some()
+            || obj["type_name"] == "Dungeon Decor"
+            || has_inside(obj)
+        {
             continue;
         }
         let n_parts = parts(obj);
-        let big_enough = obj["radius"].as_f64().is_some_and(|r| r >= 20.0);
-        let close_enough = obj["gap"].as_f64().is_some_and(|g| g <= 10_000.0);
-        if n_parts > 0
-            && n_parts <= LARGE_PARTS
+        let big_enough = obj["radius"].as_f64().is_some_and(|r| r.is_finite() && r >= 2.0);
+        let gap = obj["gap"].as_f64();
+        let close_enough = gap.is_some_and(|g| g.is_finite() && g <= 10_000.0);
+        if n_parts <= LARGE_PARTS
             && big_enough
             && close_enough
             && let Some(bid) = obj.get("ball_id").filter(|v| !v.is_null())
         {
-            targets.push((idx, bid.clone()));
+            targets.push((gap.unwrap_or(0.0), idx, bid.clone()));
         }
     }
     if targets.is_empty() {
         return;
     }
+    targets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    targets.truncate(MAX_OBSTACLE_POS_ATTACH);
     for chunk in targets.chunks(MAX_BATCH_CALLS) {
         let asks: Vec<(&str, Value)> = chunk
             .iter()
-            .map(|(_, bid)| ("get_direction", json!({"ball_id": bid})))
+            .map(|(_, _, bid)| ("get_direction", json!({"ball_id": bid})))
             .collect();
         let Ok(replies) = client.call_batch(&asks).await else {
             break;
         };
-        for ((idx, _), way) in chunk.iter().zip(replies) {
+        for ((_, idx, _), way) in chunk.iter().zip(replies) {
             if let Ok(way) = way
                 && let Some(body) = place_told(&way, here)
                 && let Some(map) = objects[*idx].as_object_mut()
             {
                 map.insert("position".to_owned(), json!(body.center));
+                if !map
+                    .get("radius")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|r| r.is_finite() && r > 0.0)
+                    && body.radius.is_finite()
+                    && body.radius > 0.0
+                {
+                    map.insert("radius".to_owned(), json!(body.radius));
+                }
             }
         }
     }
@@ -989,6 +1429,109 @@ pub(crate) async fn check_short_sunlit_flight_heat(
 enum LegOutcome {
     Ended(f64),
     TooHotInSun(SunEdgeRefusal),
+    ObstacleInWay,
+}
+
+struct ObstacleWatch<'a> {
+    /// Floating obstacles already passed to the detour hook when this route was planned.
+    planned: HashMap<String, Vec3>,
+    ship_radius_m: f64,
+    own_ball_id: Option<String>,
+    exclude_ball_id: Option<&'a str>,
+    last_checked_at: Option<Instant>,
+}
+
+/// Checks whether a newly appeared or drifted floating obstacle intersects `here -> leg_end`
+/// (or the next planned leg `leg_end -> next_end`).
+#[allow(clippy::too_many_arguments)]
+async fn check_drifting_obstacle(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    here: Vec3,
+    leg_end: Vec3,
+    next_end: Option<Vec3>,
+    leg_index: usize,
+    leg_count: usize,
+    watch: &mut ObstacleWatch<'_>,
+    ctx: &ExecContext<'_>,
+) -> bool {
+    let periodic_due = watch
+        .last_checked_at
+        .is_none_or(|t| t.elapsed() >= DRIFT_CHECK_INTERVAL);
+    let obj_added = client
+        .recent_events("object_added", DRIFT_CHECK_INTERVAL)
+        .is_some_and(|evs| !evs.is_empty());
+    let close_new_ship = snap.all_players.iter().chain(&snap.npcs).any(|s| {
+        !s.ball_id.is_empty()
+            && watch.own_ball_id.as_deref() != Some(s.ball_id.as_str())
+            && watch.exclude_ball_id != Some(s.ball_id.as_str())
+            && s.distance_m <= 600.0
+            && !watch.planned.contains_key(&s.ball_id)
+    });
+    if !periodic_due && !obj_added && !close_new_ship {
+        return false;
+    }
+    watch.last_checked_at = Some(Instant::now());
+    let check_to = next_end.unwrap_or(leg_end);
+    let balls = collect_nearby_floating_balls(
+        client,
+        here,
+        check_to,
+        watch.own_ball_id.as_deref(),
+        watch.exclude_ball_id,
+        None,
+    )
+    .await;
+    let segments: Vec<(Vec3, Vec3)> = match next_end {
+        Some(next) => vec![(here, leg_end), (leg_end, next)],
+        None => vec![(here, leg_end)],
+    };
+    for ball in balls {
+        let is_new_or_moved = match ball
+            .ball_id
+            .as_deref()
+            .and_then(|id| watch.planned.get(id))
+        {
+            None => true,
+            Some(&old_center) => norm(sub(ball.center, old_center)) >= DRIFT_MOVE_TRIGGER_M,
+        };
+        if !is_new_or_moved {
+            continue;
+        }
+        for &(a, b) in &segments {
+            let ab = sub(b, a);
+            let ab_len = norm(ab);
+            if ab_len < 1.0 {
+                continue;
+            }
+            let proj_m = dot(sub(ball.center, a), ab) / ab_len;
+            if proj_m < 0.0 || proj_m > ab_len + ball.radius_m {
+                continue;
+            }
+            let dist_to_line = point_to_segment_distance(ball.center, a, b);
+            let clearance_m =
+                dist_to_line - (ball.radius_m + watch.ship_radius_m + DRIFT_CLEARANCE_MARGIN_M);
+            if clearance_m < 0.0 {
+                let dist_to_ship = norm(sub(ball.center, here)) - ball.radius_m;
+                ctx.options.log_decision(
+                    "route_obstacle_replan",
+                    json!({
+                        "ball_id": ball.ball_id,
+                        "type_name": ball.type_name,
+                        "center": ball.center,
+                        "radius_m": ball.radius_m,
+                        "distance_m": dist_to_ship.round(),
+                        "clearance_m": clearance_m.round(),
+                        "leg_index": leg_index,
+                        "leg_count": leg_count,
+                        "reason": "new_or_drifted_obstacle_in_path",
+                    }),
+                );
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Evaluates whether the remaining planned route from the current sunlit position will overheat
@@ -1081,8 +1624,9 @@ async fn fly_way(
     waypoints: &[Vec3],
     radii_m: Option<&[f64]>,
     gap_m: f64,
+    mut obstacle_watch: Option<&mut ObstacleWatch<'_>>,
     ctx: &mut ExecContext<'_>,
-) -> Result<bool> {
+) -> Result<WayOutcome> {
     let start_pos = match ctx.seen.as_ref().and_then(|s| s.position) {
         Some(pos) => Some(pos),
         None => client
@@ -1104,6 +1648,7 @@ async fn fly_way(
     while i < chain.len() {
         let Turn { point, near_m } = chain[i];
         let last = i + 1 == chain.len();
+        let next_point = chain.get(i + 1).map(|t| t.point);
         let near_m = if last { gap_m.max(near_m) } else { near_m };
         let remaining_after_leg_m: f64 = chain[i..]
             .windows(2)
@@ -1114,14 +1659,30 @@ async fn fly_way(
             last_shaded_pos: &mut last_shaded_pos,
             deeper_shaded_pos: None,
         };
-        match fly_straight_leg(client, point, near_m, !last, Some(guard), ctx).await? {
+        match fly_straight_leg(
+            client,
+            point,
+            near_m,
+            !last,
+            Some(guard),
+            obstacle_watch.as_deref_mut(),
+            next_point,
+            i,
+            chain.len(),
+            ctx,
+        )
+        .await?
+        {
             LegOutcome::Ended(left_m) => {
                 if left_m > missed_m(near_m) {
                     log_route_leg_hit(client, i, chain.len(), prev, point, left_m, ctx).await;
-                    return Ok(false);
+                    return Ok(WayOutcome::Missed);
                 }
                 prev = Some(point);
                 i += 1;
+            }
+            LegOutcome::ObstacleInWay => {
+                return Ok(WayOutcome::ObstacleReplan);
             }
             LegOutcome::TooHotInSun(refusal) => {
                 // Step back a few hundred metres into the shade we just left.
@@ -1209,7 +1770,7 @@ async fn fly_way(
             }
         }
     }
-    Ok(true)
+    Ok(WayOutcome::Arrived)
 }
 
 /// Logs `decision/route_leg_hit` when a polyline leg stops short so missed interior obstacles
@@ -1307,18 +1868,25 @@ async fn fly_straight(
     near_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<f64> {
-    match fly_straight_leg(client, point, near_m, false, None, ctx).await? {
+    match fly_straight_leg(client, point, near_m, false, None, None, None, 0, 1, ctx).await? {
         LegOutcome::Ended(left_m) => Ok(left_m),
-        LegOutcome::TooHotInSun(_) => unreachable!("retreat leg runs without sun-edge guard"),
+        LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay => {
+            unreachable!("retreat leg runs without sun-edge guard or obstacle watch")
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fly_straight_leg(
     client: &mut impl GhostClient,
     point: Vec3,
     near_m: f64,
     advance_if_passed: bool,
     mut sun_guard: Option<SunEdgeGuard<'_>>,
+    mut obstacle_watch: Option<&mut ObstacleWatch<'_>>,
+    next_point: Option<Vec3>,
+    leg_index: usize,
+    leg_count: usize,
     ctx: &mut ExecContext<'_>,
 ) -> Result<LegOutcome> {
     let [x, y, z] = point;
@@ -1337,6 +1905,15 @@ async fn fly_straight_leg(
         let left_m = snap.position.map_or(f64::INFINITY, |here| norm(sub(point, here)));
         if left_m <= near_m {
             return Ok(LegOutcome::Ended(left_m));
+        }
+        if let (Some(watch), Some(here)) = (obstacle_watch.as_deref_mut(), snap.position)
+            && check_drifting_obstacle(
+                client, &snap, here, point, next_point, leg_index, leg_count, watch, ctx,
+            )
+            .await
+        {
+            let _ = client.call("stop", json!({})).await;
+            return Ok(LegOutcome::ObstacleInWay);
         }
         if let Some(ref mut guard) = sun_guard {
             if snap.is_shaded(ctx.limits.sunlit_k) {
@@ -1488,12 +2065,21 @@ pub(crate) async fn plan_escape_waypoints(
         translate_surroundings(&around, sub(sampled_at, ship_pos))
     };
 
-    let ship_radius_m = client
-        .call("get_ship_state", json!({}))
-        .await
-        .ok()
+    let ship_state = client.call("get_ship_state", json!({})).await.ok();
+    let ship_radius_m = ship_state
+        .as_ref()
         .and_then(|s| s["radius"].as_f64())
         .unwrap_or(30.0);
+    let own_ball_id = ship_state.as_ref().and_then(|s| ball_id_str(&s["ball_id"]));
+    let balls = collect_nearby_floating_balls(
+        client,
+        ship_pos,
+        point,
+        own_ball_id.as_deref(),
+        None,
+        Some(&surroundings.objects),
+    )
+    .await;
     let query = DetourQuery {
         solar_system_id,
         from: ship_pos,
@@ -1501,6 +2087,7 @@ pub(crate) async fn plan_escape_waypoints(
         ship_radius_m,
         surroundings: Some(surroundings),
         saved_site: false,
+        balls,
     };
     hook.clone().with_timeout(PLAN_TIME).query(&query).await
 }
@@ -2102,5 +2689,206 @@ mod tests {
             game.inner.ship.flown_from.len()
         );
         assert!(norm(sub(game.inner.ship.position, dest)) <= 100.0);
+    }
+
+    #[tokio::test]
+    async fn attach_nearby_obstacle_positions_includes_zero_part_wrecks_and_small_assemblies() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [1_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "list_collision_objects",
+            json!({"objects": [
+                {"ball_id": "10", "type_name": "Creche 01", "boxes": 360, "pieces": 7889, "triangles": 269548, "radius": 47673.0, "gap": 0.0},
+                {"ball_id": "41", "type_name": "Assembly Wreck", "boxes": 0, "pieces": 0, "triangles": 0, "radius": 16.0, "gap": 12.0},
+                {"ball_id": "42", "type_name": "Assembly", "boxes": 0, "pieces": 0, "triangles": 0, "radius": 12.0, "gap": 35.0},
+            ]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "10", "type_name": "Creche 01", "boxes": [], "spheres": [], "faces": []}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [0.0, 0.0, 1.0], "distance": 12.0, "centre_distance": 28.0, "radius": 16.0}),
+        );
+        let (_ship, around) = collect_surroundings_readonly(&mut client, 100).await.unwrap();
+        let around = around.expect("expected surroundings");
+        for id in ["41", "42"] {
+            let obj = around
+                .objects
+                .iter()
+                .find(|o| o["ball_id"] == id)
+                .expect("small zero-part object present");
+            let pos = parse_vec3(&obj["position"]).expect("zero-part wreck/assembly must get world position");
+            assert!((pos[2] - 28.0).abs() < 1e-3, "id={id} got {pos:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_site_detour_query_carries_nearby_wrecks_containers_and_ships_as_balls() {
+        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        let wreck_pos = [START[0], START[1], START[2] + 40.0];
+        let can_pos = [START[0] + 15.0, START[1], START[2] + 200.0];
+        let ship_pos = [START[0] - 20.0, START[1], START[2] + 300.0];
+        game.ship.extra_nearby = vec![
+            json!({"ball_id": "wreck-1", "type_name": "Assembly Wreck", "group_name": "Wreck", "distance": 24.0, "position": wreck_pos, "radius": 16.0}),
+            json!({"ball_id": "can-1", "type_name": "Cargo Container", "group_name": "Cargo Container", "distance": 195.0, "position": can_pos, "radius": 5.0}),
+        ];
+        game.ship.mock.set_default(
+            "list_ships",
+            json!({"ships": [
+                {"ball_id": "ship-1", "type_name": "Assembly", "name": "Other", "distance": 288.0, "position": ship_pos, "radius": 12.0}
+            ]}),
+        );
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let qs = queries();
+        assert_eq!(qs.len(), 1);
+        assert!(qs[0].saved_site);
+        let ids: Vec<&str> = qs[0]
+            .balls
+            .iter()
+            .filter_map(|b| b.ball_id.as_deref())
+            .collect();
+        assert!(ids.contains(&"wreck-1"), "saved_site query must include wreck ball: {ids:?}");
+        assert!(ids.contains(&"can-1"), "saved_site query must include container ball: {ids:?}");
+        assert!(ids.contains(&"ship-1"), "saved_site query must include ship ball: {ids:?}");
+        let wreck = qs[0].balls.iter().find(|b| b.ball_id.as_deref() == Some("wreck-1")).unwrap();
+        assert_eq!(wreck.center, wreck_pos);
+        assert!((wreck.radius_m - 16.0).abs() < 1e-6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drifting_obstacle_in_flight_stops_and_replans_with_new_ball() {
+        let bypass = [START[0] + 180.0, START[1], START[2] + 450.0];
+        let (opts, queries) = hook_that_says(vec![
+            way(&[HALL, DOOR, END]),
+            way(&[bypass, HALL, DOOR, END]),
+        ]);
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("drift.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let opts = RunOptions { log: Some(sink.clone()), ..opts };
+        struct DriftingWreckGame {
+            inner: CrecheGame,
+            spawned: bool,
+            wreck_pos: Vec3,
+        }
+        impl GhostClient for DriftingWreckGame {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+                self.inner.try_claim(holder, lease_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                if !self.spawned && self.inner.ship.position[2] >= START[2] + 150.0 {
+                    self.spawned = true;
+                    self.inner.ship.extra_nearby = vec![json!({
+                        "ball_id": "drift-wreck-9",
+                        "type_name": "Assembly Wreck",
+                        "group_name": "Wreck",
+                        "distance": 180.0,
+                        "position": self.wreck_pos,
+                        "radius": 18.0
+                    })];
+                }
+                self.inner.call(command, arguments).await
+            }
+            async fn wait_event(&mut self, events: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                self.inner.wait_event(events, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn recent_events(&self, event: &str, within: Duration) -> Option<Vec<Value>> {
+                if event == "object_added" && self.spawned {
+                    return Some(vec![json!({"event": "object_added"})]);
+                }
+                self.inner.recent_events(event, within)
+            }
+        }
+        let inner = ship_in_the_hull();
+        let wreck_pos = [START[0], START[1], START[2] + 450.0];
+        let mut game = DriftingWreckGame { inner, spawned: false, wreck_pos };
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let qs = queries();
+        assert_eq!(qs.len(), 2, "must replan once new wreck drifts into leg");
+        assert!(qs[0].balls.is_empty());
+        assert!(
+            qs[1].balls.iter().any(|b| b.ball_id.as_deref() == Some("drift-wreck-9")),
+            "replan query must carry the newly drifted wreck ball: {:?}",
+            qs[1].balls
+        );
+        sink.flush();
+        let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert!(
+            lines.iter().any(|v| {
+                v["kind"] == "decision"
+                    && v["name"] == "route_obstacle_replan"
+                    && v["payload"]["ball_id"] == "drift-wreck-9"
+            }),
+            "must log route_obstacle_replan decision: {lines:?}"
+        );
+        assert!(norm(sub(game.inner.ship.position, END)) <= 100.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clear_or_shut_reply_inside_large_structure_logs_route_plan_fallback_decision() {
+        for (reply, expected_kind, expected_action, expect_ok) in [
+            (DetourReply::Clear, "clear", "fallback_game_steering", true),
+            (
+                DetourReply::Shut { reason: Some("unknown enclosing structure".into()) },
+                "shut",
+                "no_way",
+                false,
+            ),
+        ] {
+            let (opts, _queries) = hook_that_says(vec![DetourReply::UnknownSite, reply]);
+            let log_dir = tempfile::tempdir().unwrap();
+            let log_path = log_dir.path().join("fallback.ndjson");
+            let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+            let opts = RunOptions { log: Some(sink.clone()), ..opts };
+            let mut game = ship_in_the_hull();
+            let res = fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await;
+            assert_eq!(res.is_ok(), expect_ok, "expected_kind={expected_kind} res={res:?}");
+            sink.flush();
+            let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            let hit = lines
+                .iter()
+                .find(|v| v["kind"] == "decision" && v["name"] == "route_plan_fallback")
+                .unwrap_or_else(|| panic!("missing route_plan_fallback for {expected_kind}: {lines:?}"));
+            assert_eq!(hit["payload"]["reply_kind"], expected_kind);
+            assert_eq!(hit["payload"]["action"], expected_action);
+            assert_eq!(hit["payload"]["enclosing"], true);
+            assert_eq!(hit["payload"]["structure_ball_id"], "hull");
+        }
     }
 }

@@ -1305,6 +1305,8 @@ pub fn trip_heat(ship: &TripHeatShip, legs: &[TripHeatLeg]) -> Result<TripHeat, 
             step_span(&mut probe, settle_s, ext_k, ship.thermal.idle_offset_k, true);
             let ready_internal_k = probe.internal_k;
             let mut charge_probe = probe.clone();
+            // Measure only the post-landing charge window, not pre-landing peaks from earlier legs.
+            charge_probe.peak_k = ready_internal_k;
             let charge_s = ship.cast_charge_s.max(0.0);
             step_span(&mut charge_probe, charge_s, ext_k, ship.thermal.cast_offset_k, true);
             let cast_charge_peak_k = charge_probe.peak_k.max(ready_internal_k);
@@ -1313,6 +1315,7 @@ pub fn trip_heat(ship: &TripHeatShip, legs: &[TripHeatLeg]) -> Result<TripHeat, 
             // Second question: does the ship survive if the first escape cast fails and a second
             // escape cast has to charge?
             let mut retry_probe = charge_probe.clone();
+            retry_probe.peak_k = charge_probe.internal_k;
             let second_can_start = retry_probe.internal_k < cast_limit_k;
             step_span(&mut retry_probe, charge_s, ext_k, ship.thermal.cast_offset_k, true);
             let survives_failed_escape_cast = ship.has_cast_gear
@@ -1926,5 +1929,60 @@ mod tests {
         )
         .unwrap();
         assert!(star_trap.refused.is_some(), "triggered ship into 1,250 K star must stay refused");
+
+        // 10. Pre-landing charge peak in hot sunlight (640 K inside, 1,100 K outside -> ~813 K)
+        //     must NOT leak into cast_charge_peak_k / can_start_cast at a cool 67 K landing.
+        let hot_escape = trip_heat(
+            &TripHeatShip {
+                internal_k: 640.0,
+                has_cast_gear: true,
+                thermal: ThermalModel {
+                    tau_heat_s: 45.0,
+                    tau_cool_s: 45.0,
+                    ..ThermalModel::default()
+                },
+                ..TripHeatShip::default()
+            },
+            &[
+                TripHeatLeg {
+                    external_k: Some(1_100.0),
+                    seconds: 0.0,
+                    offset: HeatOffsetMode::Idle,
+                    starts_cast: true,
+                    is_landing: false,
+                    label: Some("hot departure".into()),
+                },
+                TripHeatLeg {
+                    external_k: Some(67.0),
+                    seconds: 20.0,
+                    offset: HeatOffsetMode::Idle,
+                    starts_cast: false,
+                    is_landing: true,
+                    label: Some("cool landing".into()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(hot_escape.landings.len(), 1);
+        let landing = &hot_escape.landings[0];
+        assert!(
+            landing.ready_internal_k < 600.0,
+            "landing ready_internal_k should cool below 600 K, got {}",
+            landing.ready_internal_k
+        );
+        assert!(
+            landing.cast_charge_peak_k < 600.0,
+            "landing cast_charge_peak_k must measure post-landing charge only, got {}",
+            landing.cast_charge_peak_k
+        );
+        assert!(
+            landing.can_start_cast,
+            "cool 67 K landing must allow starting next cast despite prior 813 K departure peak: {landing:?}"
+        );
+        assert!(
+            hot_escape.peak_k > 800.0,
+            "overall trip peak_k still records the hot departure peak: {}",
+            hot_escape.peak_k
+        );
     }
 }

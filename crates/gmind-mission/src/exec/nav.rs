@@ -41,6 +41,18 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+/// A nearby floating or small solid obstacle (ship, wreck, container, or small assembly) passed
+/// to an external detour hook in world coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObstacleBall {
+    pub center: Vec3,
+    pub radius_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ball_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+}
+
 /// JSON request sent over stdin to an optional private local collision/octree detour hook.
 /// Keeps client-extracted collision meshes and octree caches strictly outside public `gmind`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +68,10 @@ pub struct DetourQuery {
     /// `surroundings`. A hook that keeps none there answers [`DetourReply::UnknownSite`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_site: bool,
+    /// Nearby floating obstacles (ships, wrecks, containers, small assemblies) near the ship or
+    /// along the planned way, in world coordinates. Sent on every query including `saved_site`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub balls: Vec<ObstacleBall>,
 }
 
 /// What stands around a ship at rest in `DetourQuery::from`, as the game tells it.
@@ -1378,12 +1394,36 @@ async fn travel_styled(
         (leg_from_m, leg_since) = (dist, tokio::time::Instant::now());
 
         // Consult optional external local collision/octree detour hook (strictly timed).
+        let nearby_balls = if ctx.options.detour_hook.is_some() {
+            crate::exec::route::collect_nearby_floating_balls(
+                client,
+                here,
+                destination,
+                snap.ship_ball_id.as_deref(),
+                None,
+                None,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
         let detour_hook = ctx.options.detour_hook.as_ref();
         let solar_system_id = snap.solar_system_id;
-        let ask_hook = |to: Vec3| async move {
-            let hook = detour_hook?;
-            let way = DetourQuery { solar_system_id, from: here, to, ship_radius_m: 30.0, surroundings: None, saved_site: false };
-            hook.query(&way).await.ok()
+        let ask_hook = |to: Vec3| {
+            let balls = nearby_balls.clone();
+            async move {
+                let hook = detour_hook?;
+                let way = DetourQuery {
+                    solar_system_id,
+                    from: here,
+                    to,
+                    ship_radius_m: 30.0,
+                    surroundings: None,
+                    saved_site: false,
+                    balls,
+                };
+                hook.query(&way).await.ok()
+            }
         };
         let pass_from_m = if passed { MULTIHOP_LEAP_MIN_M } else { PASS_FROM_M };
         let beside = pass.filter(|_| dist >= pass_from_m).and_then(|pass| aim_beside(here, to, pass));
@@ -3097,6 +3137,7 @@ mod tests {
                 ship_radius_m: 30.0,
                 surroundings: None,
                 saved_site: false,
+                balls: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -3123,7 +3164,7 @@ done"#;
         std::fs::write(&file, script).unwrap();
         let hook = WaypointDetourHook { command: vec!["/bin/sh".into(), file.display().to_string(), SERVE.into()], timeout: Duration::from_millis(500) };
         let ask = async |to: f64| {
-            let query = DetourQuery { solar_system_id: 1, from: [0.0; 3], to: [to, 0.0, 0.0], ship_radius_m: 30.0, surroundings: None, saved_site: false };
+            let query = DetourQuery { solar_system_id: 1, from: [0.0; 3], to: [to, 0.0, 0.0], ship_radius_m: 30.0, surroundings: None, saved_site: false, balls: Vec::new() };
             match hook.query(&query).await {
                 Ok(DetourReply::Shut { reason: Some(reason) }) => reason,
                 other => format!("{:#}", other.unwrap_err()),

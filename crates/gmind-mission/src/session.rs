@@ -1661,6 +1661,124 @@ impl Drop for AutoUpdateWatch {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TripHeatLogState {
+    ship_ball_id: Option<String>,
+    solar_system_id: u64,
+    shaded: bool,
+    tau_heat_tenth: i64,
+    tau_cool_tenth: i64,
+    flight_off_tenth: i64,
+    idle_off_tenth: i64,
+    leap_off_tenth: i64,
+    cast_off_tenth: i64,
+    grace_hundredth: i64,
+    triggered: bool,
+    immune: bool,
+    salves: u32,
+    has_cast_gear: bool,
+    shield_drop_tenth: i64,
+    has_online_leap: bool,
+    online_boosters: usize,
+    leap_speed_int: i64,
+    cruise_speed_tenth: i64,
+    mass_tonnes_int: i64,
+    agility_hundredth: i64,
+    internal_k_int: i64,
+    external_k_int: i64,
+}
+
+impl TripHeatLogState {
+    fn from_snapshot(
+        world: &ArbiterWorld,
+        ship: &ghost_world::thermal::TripHeatShip,
+        shaded: bool,
+    ) -> Self {
+        let q10 = |v: f64| (v * 10.0).round() as i64;
+        let lp = &world.ws.ship_params;
+        Self {
+            ship_ball_id: world.snap.ship_ball_id.clone(),
+            solar_system_id: world.snap.solar_system_id,
+            shaded,
+            tau_heat_tenth: q10(ship.thermal.tau_heat_s),
+            tau_cool_tenth: q10(ship.thermal.tau_cool_s),
+            flight_off_tenth: q10(ship.thermal.flight_offset_k),
+            idle_off_tenth: q10(ship.thermal.idle_offset_k),
+            leap_off_tenth: q10(ship.thermal.leap_offset_k),
+            cast_off_tenth: q10(ship.thermal.cast_offset_k),
+            grace_hundredth: (ship.heat_grace * 100.0).round() as i64,
+            triggered: ship.heat_triggered,
+            immune: ship.heat_immune,
+            salves: ship.salves,
+            has_cast_gear: ship.has_cast_gear,
+            shield_drop_tenth: q10(ship.shield_drop_s),
+            has_online_leap: lp.has_online_leap,
+            online_boosters: lp.online_boosters,
+            leap_speed_int: lp.leap_speed_mps.round() as i64,
+            cruise_speed_tenth: q10(lp.cruise_speed_mps),
+            mass_tonnes_int: (lp.mass_kg / 1_000.0).round() as i64,
+            agility_hundredth: (lp.agility * 100.0).round() as i64,
+            internal_k_int: ship.internal_k.round() as i64,
+            external_k_int: world.snap.external_k.round() as i64,
+        }
+    }
+
+    fn structural_changed(&self, other: &Self) -> bool {
+        self.ship_ball_id != other.ship_ball_id
+            || self.solar_system_id != other.solar_system_id
+            || self.shaded != other.shaded
+            || self.tau_heat_tenth != other.tau_heat_tenth
+            || self.tau_cool_tenth != other.tau_cool_tenth
+            || self.flight_off_tenth != other.flight_off_tenth
+            || self.idle_off_tenth != other.idle_off_tenth
+            || self.leap_off_tenth != other.leap_off_tenth
+            || self.cast_off_tenth != other.cast_off_tenth
+            || self.grace_hundredth != other.grace_hundredth
+            || self.triggered != other.triggered
+            || self.immune != other.immune
+            || self.salves != other.salves
+            || self.has_cast_gear != other.has_cast_gear
+            || self.shield_drop_tenth != other.shield_drop_tenth
+            || self.has_online_leap != other.has_online_leap
+            || self.online_boosters != other.online_boosters
+            || self.leap_speed_int != other.leap_speed_int
+            || self.cruise_speed_tenth != other.cruise_speed_tenth
+            || self.mass_tonnes_int != other.mass_tonnes_int
+            || self.agility_hundredth != other.agility_hundredth
+    }
+
+    fn temp_changed(&self, other: &Self) -> bool {
+        self.internal_k_int != other.internal_k_int || self.external_k_int != other.external_k_int
+    }
+}
+
+/// Builds the ship's exact `TripHeatShip` snapshot shared across `Session::check_requirements`,
+/// `see("ship")`, and the `trip_heat_ship` telemetry record so local and coordinator checks never diverge.
+fn build_trip_heat_ship(world: &ArbiterWorld) -> ghost_world::thermal::TripHeatShip {
+    ghost_world::thermal::TripHeatShip {
+        internal_k: world.snap.internal_k,
+        overheat_at_k: world.snap.overheat_at_k.max(100.0),
+        heat_grace: world.snap.heat_grace,
+        heat_triggered: world.snap.heat_triggered,
+        heat_immune: world.snap.heat_immune,
+        salve_immune_s: world.ws.salve_immune_s,
+        thermal: world.ws.thermal_model(),
+        salves: world.ws.thermal_salves,
+        salve_duration_s: 30.0,
+        shell_points: world.snap.shell_points,
+        shell_points_cap: world.snap.shell_points_cap.max(1.0),
+        shield_drop_s: if world.snap.cannot_move() {
+            shield::DROPS_S
+        } else {
+            0.0
+        },
+        cast_settle_s: 20.0,
+        cast_charge_s: 18.6,
+        has_cast_gear: world.has_cast_gear,
+        cast_heat_margin_k: None,
+    }
+}
+
 /// What the log has already, because it is told of changes only.
 struct Logged {
     mode: &'static str,
@@ -1670,6 +1788,8 @@ struct Logged {
     park: bool,
     /// What an escape gets away from whose first order is still to go out.
     contact: Option<String>,
+    /// Last emitted `trip_heat_ship` snapshot and timestamp.
+    trip_heat_ship: Option<(Instant, TripHeatLogState)>,
 }
 
 /// What holds for the ship that the pilot is aboard. Nothing of it holds for another one.
@@ -2059,7 +2179,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 st.character_name = character_name;
                 st
             },
-            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None },
+            logged: Logged { mode: "Rest", chain: None, duel_gate: None, heat_guard: false, park: false, contact: None, trip_heat_ship: None },
             duel_policy_path: None,
             duel_policy_written: None,
             landmarks_path: None,
@@ -3461,6 +3581,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "owner_held_reason": self.state.owner_held_reason,
             "mode": self.logged.mode,
             "escaping": self.escape.active,
+            "trip_heat_ship": build_trip_heat_ship(world),
+            "leap_ship_params": world.ws.ship_params,
         })
     }
 
@@ -4823,6 +4945,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             active_feral_fight,
             feral_must_escape,
         };
+        self.log_trip_heat_ship(&world);
         // No leg of this session holds a Leap that was already running, so nothing would let it go,
         // and the game refuses every fly_to until something does.
         if self.ticks == 1 && world.ws.leaping {
@@ -5348,6 +5471,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.logged.chain.as_ref() != Some(&key) {
             self.logged.chain = Some(key);
             sink.write_chain_snapshot("arbiter_chain", None, ws, envelope, state);
+        }
+    }
+
+    fn log_trip_heat_ship(&mut self, world: &ArbiterWorld) {
+        let Some(sink) = &self.options.log else { return };
+        let th_ship = build_trip_heat_ship(world);
+        let shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
+        let key = TripHeatLogState::from_snapshot(world, &th_ship, shaded);
+        let now = Instant::now();
+        let due = match &self.logged.trip_heat_ship {
+            None => true,
+            Some((last_at, prev)) => {
+                prev.structural_changed(&key)
+                    || (prev.temp_changed(&key) && last_at.elapsed() >= Duration::from_secs(1))
+                    || last_at.elapsed() >= Duration::from_secs(20)
+            }
+        };
+        if due {
+            self.logged.trip_heat_ship = Some((now, key));
+            sink.write(
+                "decision",
+                "trip_heat_ship",
+                json!({
+                    "ship": th_ship,
+                    "leap_ship_params": world.ws.ship_params,
+                    "ship_ball_id": world.snap.ship_ball_id,
+                    "external_k": world.snap.external_k,
+                    "shaded": shaded,
+                    "solar_system_id": world.snap.solar_system_id,
+                    "position": world.snap.position,
+                }),
+            );
         }
     }
 
@@ -6056,6 +6211,31 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         let here = world.snap.position.unwrap_or(world.ws.pos);
         let dist = norm(sub(shade, here));
+        let balls: Vec<crate::exec::nav::ObstacleBall> = world
+            .snap
+            .all_players
+            .iter()
+            .chain(&world.snap.npcs)
+            .filter(|s| {
+                !s.ball_id.is_empty()
+                    && world.snap.ship_ball_id.as_deref() != Some(s.ball_id.as_str())
+            })
+            .filter_map(|s| {
+                let center = s.position?;
+                let radius_m = 20.0;
+                let near_ship = norm(sub(center, here)) - radius_m <= 1_000.0;
+                let near_way =
+                    ghost_world::safety_filter::point_to_segment_distance(center, here, shade)
+                        - radius_m
+                        <= 500.0;
+                (near_ship || near_way).then(|| crate::exec::nav::ObstacleBall {
+                    center,
+                    radius_m,
+                    ball_id: Some(s.ball_id.clone()),
+                    type_name: (!s.type_name.is_empty()).then(|| s.type_name.clone()),
+                })
+            })
+            .collect();
         let query = DetourQuery {
             solar_system_id: world.snap.solar_system_id,
             from: here,
@@ -6063,6 +6243,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ship_radius_m: world.ws.ship_radius_m.max(28.0),
             surroundings: None,
             saved_site: false,
+            balls,
         };
         let detour = match self.options.detour_hook.as_ref() {
             Some(hook) => hook.query(&query).await.ok(),
@@ -7526,29 +7707,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     .last()
                                     .and_then(|l| l.external_k)
                                     .is_some_and(|k| k < world.snap.external_k);
-                            let ship_tm = world.ws.thermal_model();
-                            let th_ship = ghost_world::thermal::TripHeatShip {
-                                internal_k: world.snap.internal_k,
-                                overheat_at_k: world.snap.overheat_at_k.max(100.0),
-                                heat_grace: world.snap.heat_grace,
-                                heat_triggered: world.snap.heat_triggered,
-                                heat_immune: world.snap.heat_immune,
-                                salve_immune_s: world.ws.salve_immune_s,
-                                thermal: ship_tm,
-                                salves: world.ws.thermal_salves,
-                                salve_duration_s: 30.0,
-                                shell_points: world.snap.shell_points,
-                                shell_points_cap: world.snap.shell_points_cap.max(1.0),
-                                shield_drop_s: if world.snap.cannot_move() {
-                                    shield::DROPS_S
-                                } else {
-                                    0.0
-                                },
-                                cast_settle_s: 20.0,
-                                cast_charge_s: 18.6,
-                                has_cast_gear: world.has_cast_gear,
-                                cast_heat_margin_k: None,
-                            };
+                            let th_ship = build_trip_heat_ship(world);
                             if let Ok(th) = ghost_world::thermal::trip_heat(&th_ship, &legs_to_check)
                                 && let Some(reason) = th.refused
                             {

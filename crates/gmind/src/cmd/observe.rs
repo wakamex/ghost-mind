@@ -1061,6 +1061,19 @@ pub(crate) async fn cmd_detour(
     };
     let solar_system_id = ship["solar_system_id"].as_u64().unwrap_or(0);
     let ship_radius_m = ship["radius"].as_f64().unwrap_or(30.0);
+    let own_ball_id = ship["ball_id"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| ship["ball_id"].as_u64().map(|n| n.to_string()));
+    let balls = gmind_mission::collect_nearby_floating_balls_readonly(
+        &mut client,
+        from,
+        to,
+        own_ball_id.as_deref(),
+        surroundings.as_ref().map(|s| s.objects.as_slice()),
+    )
+    .await;
+    let balls_count = balls.len();
     let large_objects = surroundings.as_ref().map_or(0, |s| s.samples.len());
     let query = gmind_mission::DetourQuery {
         solar_system_id,
@@ -1069,6 +1082,7 @@ pub(crate) async fn cmd_detour(
         ship_radius_m,
         surroundings,
         saved_site: false,
+        balls,
     };
     let started = std::time::Instant::now();
     let reply = hook.query(&query).await?;
@@ -1083,6 +1097,7 @@ pub(crate) async fn cmd_detour(
             "to": to,
             "ship_radius_m": ship_radius_m,
             "large_objects": large_objects,
+            "balls": balls_count,
         }))?
     );
     Ok(())

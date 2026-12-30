@@ -90,10 +90,13 @@ pub use exec::wreck_fields::{
     filter_wreck_fields, plan_wreck_tour, wreck_table_beside,
 };
 pub use exec::nav::{
-    DEFAULT_DETOUR_HOOK_TIMEOUT, DetourQuery, DetourReply, Surroundings, WaypointDetourHook,
-    leap_resume_cap_mj,
+    DEFAULT_DETOUR_HOOK_TIMEOUT, DetourQuery, DetourReply, ObstacleBall, Surroundings,
+    WaypointDetourHook, leap_resume_cap_mj,
 };
-pub use exec::route::{PLAN_TIME as DETOUR_ROUTE_PLAN_TIME, collect_surroundings_readonly};
+pub use exec::route::{
+    PLAN_TIME as DETOUR_ROUTE_PLAN_TIME, collect_nearby_floating_balls_readonly,
+    collect_surroundings_readonly,
+};
 pub use fuel::{
     DEFAULT_ESCAPE_CAST_RESERVE_KG, DEFAULT_HOME_RETURN_CASTS_AWAY,
     DEFAULT_HOME_RETURN_CASTS_IN_HOME, DEFAULT_PER_CAST_FUEL_KG,
