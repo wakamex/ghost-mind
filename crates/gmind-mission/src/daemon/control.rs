@@ -241,6 +241,15 @@ pub enum DaemonControl {
         #[serde(default)]
         requested_ms: u64,
     },
+    /// Explicit owner hand-back command: clears `owner_held` in `daemon_state.json` so remote
+    /// scripts / co-pilots may fly the ship again after a manual takeover, ghub lease takeover,
+    /// daemon stop, or owner stack mission.
+    HandBack {
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        requested_ms: u64,
+    },
 }
 
 /// Status snapshot written periodically by `gmind daemon run` and read by `gmind daemon status`.
@@ -458,7 +467,9 @@ pub fn stop_requested(control_file: &Path) -> Option<String> {
         } else {
             reason
         }),
-        DaemonControl::Swap { .. } | DaemonControl::Park { .. } => None,
+        DaemonControl::Swap { .. }
+        | DaemonControl::Park { .. }
+        | DaemonControl::HandBack { .. } => None,
     }
 }
 
@@ -516,7 +527,9 @@ pub fn swap_request_full(control_file: &Path) -> Option<(String, bool, bool)> {
             safe_only,
             no_relaunch,
         )),
-        DaemonControl::Stop { .. } | DaemonControl::Park { .. } => None,
+        DaemonControl::Stop { .. }
+        | DaemonControl::Park { .. }
+        | DaemonControl::HandBack { .. } => None,
     }
 }
 
@@ -558,7 +571,43 @@ pub fn park_requested(control_file: &Path) -> Option<String> {
         } else {
             reason
         }),
-        DaemonControl::Stop { .. } | DaemonControl::Swap { .. } => None,
+        DaemonControl::Stop { .. }
+        | DaemonControl::Swap { .. }
+        | DaemonControl::HandBack { .. } => None,
+    }
+}
+
+/// Writes an explicit owner `HandBack` request into `control_file` so the running daemon clears
+/// `owner_held` and returns control to scripts/co-pilots.
+pub fn write_hand_back_request(control_file: &Path, reason: &str) -> Result<()> {
+    if let Some(parent) = control_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let ctrl = DaemonControl::HandBack {
+        reason: reason.to_owned(),
+        requested_ms: now_ms(),
+    };
+    let tmp = control_file.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&ctrl)?)?;
+    std::fs::rename(&tmp, control_file)?;
+    Ok(())
+}
+
+/// Returns `Some(reason)` when `control_file` currently requests an explicit owner hand-back.
+pub fn hand_back_requested(control_file: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(control_file).ok()?;
+    let ctrl: DaemonControl = serde_json::from_str(&raw).ok()?;
+    match ctrl {
+        DaemonControl::HandBack { reason, .. } => Some(if reason.is_empty() {
+            "owner handed ship back".into()
+        } else {
+            reason
+        }),
+        DaemonControl::Stop { .. } | DaemonControl::Swap { .. } | DaemonControl::Park { .. } => {
+            None
+        }
     }
 }
 

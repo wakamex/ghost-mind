@@ -30,7 +30,17 @@ pub(crate) const CAN_THREAT_RANGE_M: f64 = 100_000.0;
 /// Fail-closed check for whether a ship's distance falls within [`CAN_THREAT_RANGE_M`] (treating
 /// omitted / non-finite distances such as `f64::INFINITY` as within range).
 pub(crate) fn within_can_threat_range(distance_m: f64) -> bool {
-    !distance_m.is_finite() || distance_m <= CAN_THREAT_RANGE_M
+    within_can_threat_range_with(distance_m, None)
+}
+
+/// Fail-closed check for whether a ship's distance falls within `clear_m` (defaulting to
+/// [`CAN_THREAT_RANGE_M`]). Passing `Some(0.0)` disables the stranger-clearance check explicitly.
+pub(crate) fn within_can_threat_range_with(distance_m: f64, clear_m: Option<f64>) -> bool {
+    let limit = clear_m.unwrap_or(CAN_THREAT_RANGE_M);
+    if limit <= 0.0 {
+        return false;
+    }
+    !distance_m.is_finite() || distance_m <= limit
 }
 /// Maximum number of 1 s polls while waiting for a new can or for looted stacks to reach the hold.
 const CAN_LOOKS: usize = 90;
@@ -333,9 +343,13 @@ pub(crate) async fn execute_can_put(
     client: &mut impl GhostClient,
     items: &BTreeMap<String, CanAmount>,
     require_friend: bool,
+    clear_m: Option<f64>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     ensure!(!items.is_empty(), "can_put requires at least one item");
+    if let Some(m) = clear_m {
+        ensure!(m.is_finite() && m >= 0.0, "can_put clear_m must be finite and >= 0");
+    }
     for (name, amount) in items {
         ensure!(!name.trim().is_empty(), "can_put item name must not be empty");
         if let CanAmount::Quantity(q) = amount {
@@ -392,7 +406,7 @@ pub(crate) async fn execute_can_put(
                     .unwrap_or_else(|| summary.label().to_owned());
                 nearby_friends.push(peer_label);
             }
-        } else if within_can_threat_range(summary.distance_m) {
+        } else if within_can_threat_range_with(summary.distance_m, clear_m) {
             let label = if !summary.name.is_empty() {
                 summary.name
             } else if !summary.ship_name.is_empty() {
@@ -405,7 +419,7 @@ pub(crate) async fn execute_can_put(
     }
     if strangers.is_empty() && !snap.all_players.is_empty() {
         for p in &snap.all_players {
-            if within_can_threat_range(p.distance_m) {
+            if within_can_threat_range_with(p.distance_m, clear_m) {
                 strangers.push(p.label().to_owned());
             }
         }
@@ -1042,7 +1056,7 @@ mod tests {
             ("Water".into(), CanAmount::Quantity(130.0)),
             ("Carbon".into(), CanAmount::All(CanAll::All)),
         ]);
-        let res = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap();
+        let res = execute_can_put(&mut game, &items, true, None, &mut ctx).await.unwrap();
         drop(ctx);
         if let Some(sink) = opts.log.as_ref() {
             sink.flush();
@@ -1075,7 +1089,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        let err = execute_can_put(&mut game, &items, true, None, &mut ctx).await.unwrap_err().to_string();
         assert!(err.contains("non-friend") && err.contains("Scout"), "{err}");
         assert!(!game.thrown);
 
@@ -1088,7 +1102,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        let err = execute_can_put(&mut game, &items, true, None, &mut ctx).await.unwrap_err().to_string();
         assert!(err.contains("no friendly ship within 2500 m"), "{err}");
 
         // 3. Ship moving (not at rest).
@@ -1098,7 +1112,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        let err = execute_can_put(&mut game, &items, true, None, &mut ctx).await.unwrap_err().to_string();
         assert!(err.contains("at rest"), "{err}");
 
         // 4. Second item missing -> first item is NOT split!
@@ -1111,7 +1125,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        assert!(execute_can_put(&mut game, &two, true, &mut ctx).await.is_err());
+        assert!(execute_can_put(&mut game, &two, true, None, &mut ctx).await.is_err());
         assert!(!game.calls.iter().any(|(c, _)| c == "split_stack" || c == "jettison"));
 
         // 5. Own ship in list_ships at 0 m must NOT satisfy require_friend.
@@ -1123,7 +1137,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap_err().to_string();
+        let err = execute_can_put(&mut game, &items, true, None, &mut ctx).await.unwrap_err().to_string();
         assert!(err.contains("no friendly ship within 2500 m"), "{err}");
 
         // 6. Distant unresolved/unpiloted ships beyond 100 km (e.g. 122 km and 189 km) cannot
@@ -1138,7 +1152,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let res = execute_can_put(&mut game, &items, false, &mut ctx).await.unwrap();
+        let res = execute_can_put(&mut game, &items, false, None, &mut ctx).await.unwrap();
         assert_eq!(res["ball_id"], "777001");
 
         // 7. New distant (>2.5 km) and farther in-range cans with smaller ball_ids are skipped in favor of nearest <=2.5 km.
@@ -1148,7 +1162,7 @@ mod tests {
             ..CanGame::default()
         };
         let mut ctx = ExecContext::new(0.0, &opts);
-        let res = execute_can_put(&mut game, &items, true, &mut ctx).await.unwrap();
+        let res = execute_can_put(&mut game, &items, true, None, &mut ctx).await.unwrap();
         assert_eq!(res["ball_id"], "777001");
     }
 
@@ -1258,7 +1272,7 @@ mod tests {
         let mut ctx = ExecContext::new(0.0, &opts);
         let items = BTreeMap::from([("Water".to_owned(), CanAmount::All(crate::step::CanAll::All))]);
         let start = tokio::time::Instant::now();
-        let res = execute_can_put(&mut game, &items, false, &mut ctx).await.unwrap();
+        let res = execute_can_put(&mut game, &items, false, None, &mut ctx).await.unwrap();
         let elapsed_s = start.elapsed().as_secs_f64();
         assert_eq!(res["ball_id"], "777001");
         assert!((54.5..65.0).contains(&elapsed_s), "expected ~55 s rate-limit wait, got {elapsed_s:.1} s");
@@ -1315,7 +1329,7 @@ mod tests {
         let opts = test_options(None);
         let mut ctx = ExecContext::new(0.0, &opts);
         let items = BTreeMap::from([("Pyroxenite".to_owned(), CanAmount::Quantity(18.0))]);
-        let res = execute_can_put(&mut client, &items, false, &mut ctx).await.unwrap();
+        let res = execute_can_put(&mut client, &items, false, None, &mut ctx).await.unwrap();
         assert_eq!(res["ball_id"], "888001");
         assert!(
             client.history().iter().any(|c| c.command == "move_to_container" && c.arguments["container_id"] == json!(2)),
@@ -1559,12 +1573,59 @@ mod tests {
         let mut put_ctx = ExecContext::new(0.0, &put_opts);
         let mut items = BTreeMap::new();
         items.insert("Crown".to_owned(), CanAmount::Quantity(1.0));
-        let err_put = execute_can_put(&mut put_client, &items, true, &mut put_ctx)
+        let err_put = execute_can_put(&mut put_client, &items, true, None, &mut put_ctx)
             .await
             .unwrap_err()
             .to_string();
         assert!(err_put.contains("has no cargo container that accepts"), "{err_put}");
         assert!(err_put.contains("Crown"), "{err_put}");
         assert!(put_client.calls.iter().all(|(cmd, _)| cmd != "jettison"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_clear_m_overrides_stranger_distance_threshold() {
+        let opts = test_options(None);
+        let items = BTreeMap::from([("Hydrocarbons".into(), CanAmount::Quantity(100.0))]);
+
+        // Parked non-friend hulls 50 km away with our friendly ship 2.2 km away:
+        // default clear_m (100 km) refuses; explicit clear_m = 10 km succeeds.
+        let make_game = |stranger_dist_m: f64| CanGame {
+            hold: vec![(1, "Hydrocarbons".into(), 200.0)],
+            ships: json!({"ships": [
+                {"ball_id": "200", "npc": false, "pilot_id": TRIBE_FRIEND, "pilot_name": "Mate", "name": "Hauler", "type_name": "Assembly", "distance": 2_200.0, "speed": 0.0},
+                {"ball_id": "300", "npc": false, "pilot_id": STRANGER, "pilot_name": "ParkedOne", "name": "ParkedOne", "type_name": "Assembly", "distance": stranger_dist_m, "speed": null},
+            ]}),
+            ..CanGame::default()
+        };
+
+        let mut g1 = make_game(50_000.0);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut g1, &items, true, None, &mut ctx).await.unwrap_err().to_string();
+        assert!(err.contains("non-friend") && err.contains("ParkedOne"), "{err}");
+
+        let mut g2 = make_game(50_000.0);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let ok = execute_can_put(&mut g2, &items, true, Some(10_000.0), &mut ctx).await.unwrap();
+        assert_eq!(ok["ball_id"], "777001");
+
+        // Stranger at 28 km (outside default 25 km survival clearance) is refused under
+        // clear_m = 30 km, and allowed under clear_m = 0.
+        let mut g3 = make_game(28_000.0);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut g3, &items, true, Some(30_000.0), &mut ctx).await.unwrap_err().to_string();
+        assert!(err.contains("non-friend") && err.contains("ParkedOne"), "{err}");
+
+        let mut g4 = make_game(28_000.0);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let ok = execute_can_put(&mut g4, &items, true, Some(0.0), &mut ctx).await.unwrap();
+        assert_eq!(ok["ball_id"], "777001");
+
+        // Negative clear_m fails validation.
+        let bad = crate::step::Step::CanPut {
+            items: items.clone(),
+            require_friend: Some(true),
+            clear_m: Some(-1.0),
+        };
+        assert!(bad.validate_can().is_err());
     }
 }

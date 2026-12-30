@@ -805,10 +805,10 @@ async fn execute_step_inner(
             }
             json!({"type": object_type, "looted": looted, "dropped": dropped, "left": left})
         }
-        Step::CanPut { items, require_friend } => {
+        Step::CanPut { items, require_friend, clear_m } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;
-            on_heap(|| execute_can_put(client, items, require_friend.unwrap_or(true), &mut ctx)).await?
+            on_heap(|| execute_can_put(client, items, require_friend.unwrap_or(true), *clear_m, &mut ctx)).await?
         }
         Step::CanTake { ball_id } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);

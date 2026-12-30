@@ -1023,6 +1023,7 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
             Ok(())
         }
         ScriptRequest::Poll { .. }
+        | ScriptRequest::CancelOrder { .. }
         | ScriptRequest::Heartbeat { .. }
         | ScriptRequest::Release { .. } => Ok(()),
         ScriptRequest::EvictPrefix { .. } => {
@@ -1044,7 +1045,8 @@ fn remote_npub_of_id(id: &str) -> Option<&str> {
 fn namespace_script_request(prefix: &str, req: &mut ScriptRequest) {
     match req {
         ScriptRequest::Fly { script_id, order_id, .. }
-        | ScriptRequest::Poll { script_id, order_id, .. } => {
+        | ScriptRequest::Poll { script_id, order_id, .. }
+        | ScriptRequest::CancelOrder { script_id, order_id, .. } => {
             *script_id = format!("{prefix}{script_id}");
             *order_id = format!("{prefix}{order_id}");
         }
@@ -2090,6 +2092,7 @@ mod tests {
         let daemon_loop = tokio::spawn(async move {
             let mut state = gmind_mission::ArbiterState::load(&state_bg).unwrap_or_default();
             state.file = Some(state_bg);
+            let mut active_orders: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                 for env in ipc_bg.drain_requests() {
                     let resp = match env.request {
@@ -2104,6 +2107,7 @@ mod tests {
                             } else {
                                 state.claim_epoch += 1;
                                 let seq = state.claim_epoch;
+                                active_orders.insert(order_id.clone(), script_id.clone());
                                 state.script_claim = Some(gmind_mission::ScriptClaim {
                                     script_id,
                                     claim_seq: seq,
@@ -2117,6 +2121,21 @@ mod tests {
                                     advisory: None,
                                 }
                             }
+                        }
+                        ScriptRequest::CancelOrder { script_id, claim_seq, order_id } => {
+                            let outcome = if active_orders.get(&order_id).is_some_and(|owner| owner == &script_id) {
+                                active_orders.remove(&order_id);
+                                OrderOutcome::refused(&order_id, "cancelled", "order cancelled by script", 0)
+                            } else {
+                                OrderOutcome::refused(&order_id, "order_unknown", "no order recorded with this id", -1)
+                            };
+                            let seq = state
+                                .script_claim
+                                .as_ref()
+                                .filter(|c| c.script_id == script_id)
+                                .map(|c| c.claim_seq)
+                                .or(claim_seq);
+                            ScriptResponse::Outcome { outcome, claim_seq: seq }
                         }
                         ScriptRequest::Release { script_id, .. } => {
                             if state.script_claim.as_ref().is_some_and(|c| c.script_id == script_id) {
@@ -2155,13 +2174,13 @@ mod tests {
             mode: ClaimMode::Normal,
         };
         let bob_ans = crew.gets(Order::Script(bob_fly.clone()), now_unix_ms()).await.unwrap();
-        let ScriptResponse::Accepted { order_id, claim_seq: Some(_), .. } = bob_ans.script_response.unwrap() else {
+        let ScriptResponse::Accepted { order_id, claim_seq: Some(bob_seq), .. } = bob_ans.script_response.unwrap() else {
             panic!("Bob's script order should be accepted");
         };
         // Returned order_id has the internal remote:<npub>: prefix stripped cleanly.
         assert_eq!(order_id, "shared-name:1");
 
-        // 2. Carol attempts to spoof Bob's script_id with Release (claim_seq: None) and Fly.
+        // 2. Carol attempts to spoof Bob's script_id with Release (claim_seq: None), CancelOrder, and Fly.
         let cfg = CommsConfig::load(&crew.alice.config).unwrap();
         let carol_release = Given {
             at_ms: now_unix_ms() + 100,
@@ -2179,6 +2198,41 @@ mod tests {
             Some(format!("{bob_prefix}shared-name").as_str()),
             "Carol must not be able to release Bob's claim (carol prefix={carol_prefix})"
         );
+
+        let carol_cancel = Given {
+            at_ms: now_unix_ms() + 150,
+            order: Order::Script(ScriptRequest::CancelOrder {
+                script_id: "shared-name".into(),
+                claim_seq: None,
+                order_id: "shared-name:1".into(),
+            }),
+        };
+        let ev_cancel = seal(&carol.keys(), &crew.alice.keys().public_key(), ORDER, &serde_json::to_string(&carol_cancel).unwrap()).unwrap();
+        let carol_cancel_ans = crew.cockpit.take(&cfg, &crew.alice.keys(), &ev_cancel).await.unwrap();
+        let ScriptResponse::Outcome { outcome, .. } = carol_cancel_ans.script_response.as_ref().unwrap() else {
+            panic!("Carol's CancelOrder should get order_unknown, got {carol_cancel_ans:?}");
+        };
+        assert_eq!(outcome.reason, "order_unknown");
+        assert_eq!(outcome.order_id, "shared-name:1");
+
+        // Bob can cancel his own order by id without dropping his claim.
+        let bob_cancel = crew
+            .gets(
+                Order::Script(ScriptRequest::CancelOrder {
+                    script_id: "shared-name".into(),
+                    claim_seq: Some(bob_seq),
+                    order_id: "shared-name:1".into(),
+                }),
+                now_unix_ms() + 175,
+            )
+            .await
+            .unwrap();
+        let ScriptResponse::Outcome { outcome, claim_seq } = bob_cancel.script_response.as_ref().unwrap() else {
+            panic!("Bob's CancelOrder should return Outcome, got {bob_cancel:?}");
+        };
+        assert_eq!(outcome.reason, "cancelled");
+        assert_eq!(outcome.order_id, "shared-name:1");
+        assert_eq!(*claim_seq, Some(bob_seq));
 
         let carol_fly = Given { at_ms: now_unix_ms() + 200, order: Order::Script(bob_fly) };
         let ev_fly = seal(&carol.keys(), &crew.alice.keys().public_key(), ORDER, &serde_json::to_string(&carol_fly).unwrap()).unwrap();

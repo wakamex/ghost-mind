@@ -2049,6 +2049,18 @@ pub struct ArbiterState {
     /// Persisted terminal outcomes keyed by `order_id` so orders survive restarts and never fly twice.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub order_outcomes: BTreeMap<String, crate::script_ipc::OrderOutcome>,
+    /// Tombstone set of `order_id`s whose full outcomes were pruned past `MAX_STORED_OUTCOMES`,
+    /// distinguishing `order_pruned` (had it; do not resend) from `order_unknown` (never had it).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pruned_order_ids: BTreeSet<String>,
+    /// True when the ship owner has taken manual/local control (flying by hand, writer lease taken
+    /// by another controller, daemon stopped, or owner foreground stack mission) and has not yet
+    /// explicitly handed control back via `gmind daemon hand-back`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_held: bool,
+    /// Human-readable reason for the current `owner_held` state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_held_reason: Option<String>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2079,6 +2091,9 @@ impl Default for ArbiterState {
             claim_epoch: 0,
             evicted_scripts: BTreeSet::new(),
             order_outcomes: BTreeMap::new(),
+            pruned_order_ids: BTreeSet::new(),
+            owner_held: false,
+            owner_held_reason: None,
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),
@@ -2139,8 +2154,9 @@ impl ArbiterState {
     pub(crate) fn remember(&mut self, goal: ActiveGoal) {
         let step_idx = goal.steps_done() as i64;
         if let Some(order_id) = goal.order_id.clone() {
-            crate::script_ipc::record_outcome(
+            crate::script_ipc::record_outcome_tracked(
                 &mut self.order_outcomes,
+                &mut self.pruned_order_ids,
                 crate::script_ipc::OrderOutcome::done(order_id, "", step_idx, None),
             );
         }
@@ -2160,8 +2176,9 @@ impl ArbiterState {
     pub(crate) fn remember_failed(&mut self, goal: ActiveGoal, error: &str) {
         let step_idx = goal.steps_done() as i64;
         if let Some(order_id) = goal.order_id.clone() {
-            crate::script_ipc::record_outcome(
+            crate::script_ipc::record_outcome_tracked(
                 &mut self.order_outcomes,
+                &mut self.pruned_order_ids,
                 crate::script_ipc::OrderOutcome::failed(order_id, error, step_idx),
             );
         }
@@ -2210,8 +2227,9 @@ impl ArbiterState {
             for goal in self.goals.drain(..) {
                 if goal.script_id.as_deref() == Some(sid.as_str()) && !goal.background {
                     if let Some(order_id) = goal.order_id.clone() {
-                        crate::script_ipc::record_outcome(
+                        crate::script_ipc::record_outcome_tracked(
                             &mut self.order_outcomes,
+                            &mut self.pruned_order_ids,
                             crate::script_ipc::OrderOutcome::refused(
                                 order_id,
                                 reason,
@@ -2227,6 +2245,95 @@ impl ArbiterState {
             self.goals = kept;
         }
         evicted_id
+    }
+
+    /// Marks the ship as held by its owner (e.g. manual flight, ghub lease takeover, daemon stop,
+    /// or owner foreground stack mission), evicting any active script claim and foreground orders
+    /// with `owner_stopped`. Only an explicit owner hand-back clears `owner_held`.
+    pub(crate) fn set_owner_held(&mut self, reason: &str) -> bool {
+        let mut changed = false;
+        if !self.owner_held || self.owner_held_reason.as_deref() != Some(reason) {
+            self.owner_held = true;
+            self.owner_held_reason = Some(reason.to_owned());
+            changed = true;
+        }
+        if self.evict_script_claim("owner_stopped", reason).is_some() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Explicitly returns ship control from the owner to scripts/co-pilots.
+    pub fn clear_owner_held(&mut self) -> bool {
+        let was_held = self.owner_held || self.owner_held_reason.is_some();
+        self.owner_held = false;
+        self.owner_held_reason = None;
+        was_held
+    }
+
+    /// Cancels a single script-owned order (`order_id`) belonging to `script_id` (whether queued,
+    /// in-flight foreground, or background) without releasing `script_id`'s claim or touching any
+    /// other holder's orders. Returns `(outcome, was_active_foreground, state_changed)`.
+    pub(crate) fn cancel_script_order(
+        &mut self,
+        script_id: &str,
+        order_id: &str,
+    ) -> (crate::script_ipc::OrderOutcome, bool, bool) {
+        use crate::script_ipc::{OrderOutcome, record_outcome_tracked};
+        if let Some(existing) = self.order_outcomes.get(order_id).cloned() {
+            return (existing, false, false);
+        }
+        if let Some(pos) = self
+            .goals
+            .iter()
+            .position(|g| g.order_id.as_deref() == Some(order_id))
+        {
+            if self.goals[pos].script_id.as_deref() != Some(script_id) {
+                return (
+                    OrderOutcome::refused(
+                        order_id,
+                        "order_unknown",
+                        "order does not belong to this script",
+                        -1,
+                    ),
+                    false,
+                    false,
+                );
+            }
+            let removed = self.goals.remove(pos);
+            let was_foreground = !removed.background;
+            let outcome = OrderOutcome::refused(
+                order_id,
+                "cancelled",
+                "order cancelled by script",
+                removed.steps_done() as i64,
+            );
+            record_outcome_tracked(&mut self.order_outcomes, &mut self.pruned_order_ids, outcome.clone());
+            self.refresh_script_claim_after_order(script_id);
+            return (outcome, was_foreground, true);
+        }
+        if self.pruned_order_ids.contains(order_id) {
+            return (
+                OrderOutcome::refused(
+                    order_id,
+                    "order_pruned",
+                    "order was previously recorded and its outcome was pruned past retention cap",
+                    -1,
+                ),
+                false,
+                false,
+            );
+        }
+        (
+            OrderOutcome::refused(
+                order_id,
+                "order_unknown",
+                "daemon has never seen this order_id",
+                -1,
+            ),
+            false,
+            false,
+        )
     }
 }
 
@@ -3138,11 +3245,22 @@ impl StackWatch {
                 }
             } else {
                 if let Some(mut goal) = stacked_goal(&sm, sha) {
-                    if !goal.background && state.script_claim.is_some() {
-                        state.evict_script_claim(
-                            "owner_stopped",
-                            "owner added a foreground mission to the stack",
-                        );
+                    if !goal.background {
+                        let is_copilot = sm.source.as_deref().is_some_and(|src| {
+                            let comps: Vec<_> = Path::new(src)
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .collect();
+                            comps.windows(2).any(|w| w[0] == "copilot" && w[1].starts_with("npub1"))
+                        });
+                        if is_copilot {
+                            state.evict_script_claim(
+                                "owner_stopped",
+                                "another mission was added to the stack",
+                            );
+                        } else {
+                            state.set_owner_held("owner added a foreground mission to the stack");
+                        }
                     }
                     if options.log.is_some() {
                         goal.execution_id = Some(crate::telemetry::unique_id());

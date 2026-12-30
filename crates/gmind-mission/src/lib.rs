@@ -63,12 +63,13 @@ pub use daemon::{
     SwapOptions, SwapReport, auto_update_path, canonical_daemon_lock_dir, check_daemon_health,
     classify_skills_pipe_event, clear_control_file, daemon_game_lock_path, daemon_status_lock_held,
     daemon_status_lock_path,
-    default_daemon_dir, execute_daemon_swap, extract_system_security, is_incoming_combat_hit,
+    default_daemon_dir, execute_daemon_swap, extract_system_security, hand_back_requested,
+    is_incoming_combat_hit,
     load_auto_update, park_requested, parse_combat_game_message, read_daemon_status,
     record_skipped_update, run_shadow_session, save_auto_update, spawn_detached_command,
     stop_requested, summarize_scan_signatures, swap_request_details, swap_request_full,
-    swap_requested, verify_staged_binary, write_park_request, write_stop_request,
-    write_swap_request, write_swap_request_full, write_swap_request_with,
+    swap_requested, verify_staged_binary, write_hand_back_request, write_park_request,
+    write_stop_request, write_swap_request, write_swap_request_full, write_swap_request_with,
 };
 pub use duel::{
     CuttingLens, DEFAULT_LENS_RATIO_SPREAD, DEFAULT_RETREAT_HP_FRAC, DUEL_POLICY_SCHEMA,
@@ -159,9 +160,10 @@ pub use script::{
     ScriptTransport, check_script_syntax, load_script_or_json, run_script, validate_step_call,
 };
 pub use script_ipc::{
-    CLAIM_LAPSE_MS, ClaimMode, IpcEnvelope, MAX_STORED_OUTCOMES, OrderOutcome, OrderState,
-    REASON_CODES, SCRIPT_IPC_DIR, ScriptClaim, ScriptIpcPaths, ScriptRequest, ScriptResponse,
-    classify_reason, record_outcome, remember_evicted,
+    CLAIM_LAPSE_MS, ClaimMode, IpcEnvelope, MAX_PRUNED_ORDER_IDS, MAX_STORED_OUTCOMES,
+    OrderOutcome, OrderState, REASON_CODES, SCRIPT_IPC_DIR, ScriptClaim, ScriptIpcPaths,
+    ScriptRequest, ScriptResponse, classify_reason, record_outcome, record_outcome_tracked,
+    remember_evicted,
 };
 pub use session::run_arbiter_daemon_session;
 pub use shields::{

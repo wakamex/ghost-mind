@@ -90,6 +90,9 @@ fn reason_codes_classification_covers_every_canonical_code() {
         ("another script holds the ship", "ship_claimed"),
         ("script claim has lapsed", "claim_lost"),
         ("stopped by owner", "owner_stopped"),
+        ("order cancelled by script", "cancelled"),
+        ("order_unknown: daemon has never seen this order_id", "order_unknown"),
+        ("order_pruned: outcome was pruned", "order_pruned"),
         ("outcome_unknown: daemon restarted while non-idempotent step was in flight", "outcome_unknown"),
         ("game_error (-32000): invalid target", "game_refused"),
         ("unexpected internal glitch", "execution_error"),
@@ -1060,4 +1063,582 @@ async fn repeating_wreck_round_returns_immediately_and_yields_to_claimed_script(
         "launching repeating wreck_round must not hold an exclusive script claim"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn opportunistic_attack_over_five_minutes_interrupts_script_trip_keeps_claim_and_runs_machine_mission() {
+    let (dir, mut config) = in_folder("script_opportunistic_layered");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+
+    // DuelPolicy approving a solo "Raider" target for at least 1 hour.
+    let policy_path = dir.join("duel_policy.json");
+    let until_s = (now_ms() / 1_000).saturating_add(3_600);
+    let policy = json!({
+        "schema": "ghost.duel_policy.v1",
+        "valid_until_utc": format!("unix:{until_s}"),
+        "pilots": {"Raider": {"range_policy": [{"max_range_m": 50_000.0, "action": "hold_fire", "lose_p90": 0.01, "leave_lose_p90": 0.30}]}},
+        "strategies": {"stand": ["otherwise: hold"]},
+        "openings": {"Raider": {"pilot": "Raider", "opens": [{"max_range_m": 50_000.0, "ways": [{"way": "stand", "retreat_hp_frac": 0.8, "kills": [1.0], "dies": [0.0]}]}]}}
+    });
+    std::fs::write(&policy_path, policy.to_string()).unwrap();
+    config.duel_policy_path = Some(policy_path.clone());
+
+    let overlay = LocalOverlay {
+        opportunistic_attack: true,
+        duel_policy_path: Some(policy_path.display().to_string()),
+        ..Default::default()
+    };
+
+    // Put a background machine mission on stack.toml beside the script's trip.
+    let craft_path = dir.join("bg_craft.json");
+    std::fs::write(
+        &craft_path,
+        r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 300, "runs": 1}]"#,
+    )
+    .unwrap();
+    crate::stack::save_stack_file(
+        &config.stack_file,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "bg-print".into(),
+                priority: 2,
+                path: "bg_craft.json".into(),
+                params: std::collections::BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    // Ship with online Railgun + plenty of slugs + Emergency Printer; a qualifying solo player
+    // appears mid-trip and survives for > 5 minutes (> CLAIM_LAPSE_MS) before being killed.
+    config.max_ticks = 1_200;
+    let ship_start = [500_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(ship_start, [0.0, 0.0, 0.0], 0.0);
+    game.rock = Some(([410_000.0, 0.0, 0.0], 60_000.0));
+    let stats = json!({"sections": [{"stats": [{"label": "Mass", "value": game.mass_kg}, {"label": "Inertia Modifier", "value": 2.1}]}]});
+    game.flyer = crate::exec::combat::helm::flyer(&stats, game.leap_mps);
+    game.gun = Some(Gun {
+        id: RAILGUN_ID,
+        online_s: 0.0,
+        cycle_s: 15.0,
+        loaded: 4,
+        spare: 200,
+        damage: 200.0,
+        ..Gun::default()
+    });
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(2.0);
+        p.is_for_emergencies = true;
+    }
+    // Appear on grid after step 0 finishes (~8 s): hull = 4,600 with 200 dmg per 15 s shot
+    // (~23 shots + reloads ~= 400 s > 300 s CLAIM_LAPSE_MS) before dying and dropping a wreck.
+    game.later.push((8.0, |g| {
+        let pos = add(g.position, [0.0, 14_000.0, 0.0]);
+        let mut raider = Npc::player("raider-1", "Raider", 4_242, pos);
+        raider.hull = 4_600.0;
+        g.npcs.push(raider);
+    }));
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let log_path = dir.join("watch.ndjson");
+    let mut options = RunOptions::by(overlay.clone());
+    options.log = Some(crate::telemetry::LogSink::spawn(&log_path, "test").unwrap());
+    let signals = Arc::clone(&game.signals);
+    let (state, rep) = game
+        .share(async |mut link| {
+            let daemon = async {
+                let stack = StackWatch::new(config.stack_file.clone());
+                let mut session = Session::begin(
+                    &mut link,
+                    Some(&config),
+                    stack,
+                    &options,
+                    0,
+                    signals,
+                    LeaseHeartbeat::new(),
+                )
+                .await;
+                tokio::select! {
+                    _ = session.run() => {}
+                    _ = stop_rx => {}
+                }
+                session.state.save().unwrap();
+                session.state
+            };
+            let script = async {
+                let mut t = fast_transport(ipc.clone(), "layered-script", ClaimMode::Normal, routine_rights());
+                t.poll_interval = Duration::from_millis(500);
+                let cfg = ScriptRunConfig { script_id: "layered-script".into(), ..Default::default() };
+                let src = r#"
+r1 = fly([
+    travel(point=[500200.0, 0.0, 0.0]),
+    wait(seconds=10),
+    travel(point=[500400.0, 0.0, 0.0]),
+])
+assert r1.done, f"order 1 failed: {r1.state}:{r1.reason}:{r1.text}"
+r2 = fly(travel(point=[500550.0, 0.0, 0.0]))
+assert r2.done, f"order 2 after >5m fight failed: {r2.state}:{r2.reason}:{r2.text}"
+"#;
+                let rep = tokio::time::timeout(Duration::from_secs(1_100), run_script(src, &cfg, &mut t)).await;
+                let _ = stop_tx.send(());
+                rep
+            };
+            tokio::join!(daemon, script)
+        })
+        .await;
+    let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let rep = rep
+        .unwrap_or_else(|_| {
+            let tail: Vec<_> = raw_log.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect();
+            panic!(
+                "script timed out: time_s={:.1}, shots={}, npcs={:?}, goals={:?}, outcomes={:?}, claim={:?}\ntail:\n{}",
+                game.time_s,
+                game.gun.as_ref().map_or(0, |g| g.shots.len()),
+                game.npcs.iter().map(|n| (n.id, n.hull)).collect::<Vec<_>>(),
+                state.goals.iter().map(|g| (&g.id, g.steps_done())).collect::<Vec<_>>(),
+                state.order_outcomes,
+                state.script_claim,
+                tail.join("\n"),
+            )
+        })
+        .unwrap();
+
+    assert!(rep.completed, "layered script must complete cleanly: {rep:?}");
+    assert_eq!(rep.outcomes.len(), 2, "expected 2 orders: {:?}", rep.outcomes);
+    assert_eq!(rep.outcomes[0].state, OrderState::Done, "interrupted order must resume and finish under same order_id");
+    assert_eq!(rep.outcomes[1].state, OrderState::Done, "follow-up order must keep claim after >5m fight");
+    assert!(
+        game.time_s > (CLAIM_LAPSE_MS as f64 / 1000.0),
+        "fight must actually exceed 5-minute CLAIM_LAPSE_MS (elapsed {:.1} s)",
+        game.time_s
+    );
+    assert!(
+        game.npcs.iter().any(|n| n.id == "raider-1" && n.hull <= 0.0),
+        "P0:opportunistic_attack drill must have engaged and killed the target: {:?}",
+        game.npcs.iter().map(|n| (n.id, n.hull)).collect::<Vec<_>>()
+    );
+    assert!(
+        state.completed_missions.iter().any(|k| k.starts_with("bg-print:")),
+        "background machine mission must complete alongside script + opportunistic fight: {:?}",
+        state.completed_missions
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_unknown_from_pruned() {
+    let (dir, config) = in_folder("script_cancel_and_unknown");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 40.0);
+    {
+        let mut p = game.printer.borrow_mut();
+        p.job_s = Some(60.0);
+        p.is_for_emergencies = true;
+    }
+    // Pre-seed a pruned tombstone in daemon_state.json so Poll can distinguish order_pruned vs order_unknown.
+    let state_path = config.status_file.with_file_name("daemon_state.json");
+    let mut init_state = ArbiterState { file: Some(state_path), ..Default::default() };
+    init_state.pruned_order_ids.insert("old-pruned-order".to_owned());
+    init_state.save().unwrap();
+
+    // Put an owner background mission on stack.toml that CancelOrder must never touch.
+    let owner_mission = dir.join("owner_wait.json");
+    std::fs::write(&owner_mission, r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 300, "runs": 1}]"#).unwrap();
+    crate::stack::save_stack_file(
+        &config.stack_file,
+        &crate::stack::StackFile {
+            format: 1,
+            missions: vec![crate::stack::StackFileEntry {
+                assignment_id: None,
+                id: "owner-craft".into(),
+                priority: 3,
+                path: "owner_wait.json".into(),
+                params: std::collections::BTreeMap::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let client_side = async {
+        // 1. Poll unknown order_id -> reason == "order_unknown" (never "target_gone").
+        let r_unk = ipc
+            .round_trip(
+                "poll-unk",
+                ScriptRequest::Poll {
+                    script_id: "coord".into(),
+                    claim_seq: None,
+                    order_id: "never-sent-99".into(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        match r_unk {
+            ScriptResponse::Outcome { outcome, .. } => {
+                assert_eq!(outcome.reason, "order_unknown", "{outcome:?}");
+                assert_eq!(outcome.step, -1);
+            }
+            other => panic!("expected order_unknown outcome, got {other:?}"),
+        }
+
+        // 2. Poll pruned order_id -> reason == "order_pruned" (distinct from order_unknown).
+        let r_pruned = ipc
+            .round_trip(
+                "poll-pruned",
+                ScriptRequest::Poll {
+                    script_id: "coord".into(),
+                    claim_seq: None,
+                    order_id: "old-pruned-order".into(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        match r_pruned {
+            ScriptResponse::Outcome { outcome, .. } => {
+                assert_eq!(outcome.reason, "order_pruned", "{outcome:?}");
+            }
+            other => panic!("expected order_pruned outcome, got {other:?}"),
+        }
+
+        // 3. Start a long foreground flight order, then cancel it while in progress:
+        //    ends promptly with reason "cancelled" (not "owner_stopped"), preserves claim_seq,
+        //    and another script cannot cancel it.
+        let step_long = crate::step::parse_mission_str(r#"[{"do": "travel", "point": [400000.0, 0.0, 0.0]}]"#).unwrap();
+        let fly_resp = ipc
+            .round_trip(
+                "fly-1",
+                ScriptRequest::Fly {
+                    script_id: "coord".into(),
+                    claim_seq: None,
+                    order_id: "ord-fg-1".into(),
+                    steps: step_long,
+                    requires: Default::default(),
+                    when_attacked: None,
+                    max_death_chance: None,
+                    avoid_zones: Vec::new(),
+                    allow_rights: routine_rights(),
+                    mode: ClaimMode::Normal,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        let ScriptResponse::Accepted { claim_seq: Some(seq), .. } = fly_resp else {
+            panic!("expected Accepted with claim_seq, got {fly_resp:?}");
+        };
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Another script trying to cancel coord's order gets order_unknown and leaves ord-fg-1 alive.
+        let other_cancel = ipc
+            .round_trip(
+                "other-cancel",
+                ScriptRequest::CancelOrder {
+                    script_id: "intruder".into(),
+                    claim_seq: None,
+                    order_id: "ord-fg-1".into(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(other_cancel, ScriptResponse::Outcome { ref outcome, .. } if outcome.reason == "order_unknown"),
+            "{other_cancel:?}"
+        );
+
+        // Owning script cancels ord-fg-1 while in flight -> ends promptly with "cancelled" and keeps claim_seq.
+        let cancel_started = Instant::now();
+        let cancelled = ipc
+            .round_trip(
+                "cancel-1",
+                ScriptRequest::CancelOrder {
+                    script_id: "coord".into(),
+                    claim_seq: Some(seq),
+                    order_id: "ord-fg-1".into(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(cancel_started.elapsed() < Duration::from_secs(10));
+        match cancelled {
+            ScriptResponse::Outcome { outcome, claim_seq } => {
+                assert_eq!(outcome.reason, "cancelled", "{outcome:?}");
+                assert_eq!(claim_seq, Some(seq), "CancelOrder must keep script claim alive");
+            }
+            other => panic!("expected cancelled outcome, got {other:?}"),
+        }
+
+        // Subsequent Poll returns the stored "cancelled" outcome (never owner_stopped or order_unknown).
+        let polled = ipc
+            .round_trip(
+                "poll-cancelled",
+                ScriptRequest::Poll {
+                    script_id: "coord".into(),
+                    claim_seq: Some(seq),
+                    order_id: "ord-fg-1".into(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(polled, ScriptResponse::Outcome { ref outcome, .. } if outcome.reason == "cancelled"),
+            "{polled:?}"
+        );
+
+        // Script still holds its claim and can immediately fly a new order under the same claim_seq.
+        let short_step = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+        let fly2 = ipc
+            .round_trip(
+                "fly-2",
+                ScriptRequest::Fly {
+                    script_id: "coord".into(),
+                    claim_seq: Some(seq),
+                    order_id: "ord-fg-2".into(),
+                    steps: short_step,
+                    requires: Default::default(),
+                    when_attacked: None,
+                    max_death_chance: None,
+                    avoid_zones: Vec::new(),
+                    allow_rights: routine_rights(),
+                    mode: ClaimMode::Normal,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(fly2, ScriptResponse::Accepted { claim_seq: Some(s), .. } if s == seq),
+            "script must keep claim after CancelOrder: {fly2:?}"
+        );
+
+        // Owner's stacked mission cannot be cancelled by script CancelOrder.
+        let owner_cancel = ipc
+            .round_trip(
+                "cancel-owner",
+                ScriptRequest::CancelOrder {
+                    script_id: "coord".into(),
+                    claim_seq: Some(seq),
+                    order_id: "owner-craft".into(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(owner_cancel, ScriptResponse::Outcome { ref outcome, .. } if outcome.reason == "order_unknown"),
+            "{owner_cancel:?}"
+        );
+
+        let _ = stop_tx.send(());
+    };
+    let (state, ()) = tokio::join!(daemon, client_side);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        state.goals.iter().any(|g| g.id == "owner-craft")
+            || state.completed_missions.iter().any(|k| k.starts_with("owner-craft:")),
+        "owner mission must remain untouched by script CancelOrder"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_back() {
+    let (dir, config) = in_folder("script_owner_held");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 40.0);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let client_side = async {
+        // 1. Initially owner_held == false in see("ship").
+        let seen0 = ipc
+            .round_trip("see-0", ScriptRequest::See { what: "ship".into() }, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let ScriptResponse::Seen { data: d0 } = seen0 else { panic!("{seen0:?}") };
+        assert_eq!(d0["owner_held"], false);
+        assert!(d0["owner_held_reason"].is_null());
+
+        // 2. Owner stacks a foreground mission -> sets owner_held == true, visible in see("ship"),
+        //    and refuses script foreground Fly with owner_stopped even after the owner mission
+        //    finishes and time passes (no timeout clear!).
+        put_on_stack(&dir, r#"[{"do": "travel", "point": [100.0, 0.0, 0.0]}]"#);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let seen1 = ipc
+            .round_trip("see-1", ScriptRequest::See { what: "ship".into() }, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let ScriptResponse::Seen { data: d1 } = seen1 else { panic!("{seen1:?}") };
+        assert_eq!(d1["owner_held"], true, "owner foreground stack mission must set owner_held: {d1}");
+        assert!(d1["owner_held_reason"].as_str().is_some());
+
+        // Waiting 10 minutes at rest must NOT clear owner_held.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let refused = ipc
+            .round_trip(
+                "fly-while-held",
+                ScriptRequest::Fly {
+                    script_id: "coord".into(),
+                    claim_seq: None,
+                    order_id: "ord-held-1".into(),
+                    steps: crate::step::parse_mission_str(r#"[{"do": "travel", "point": [200.0, 0.0, 0.0]}]"#).unwrap(),
+                    requires: Default::default(),
+                    when_attacked: None,
+                    max_death_chance: None,
+                    avoid_zones: Vec::new(),
+                    allow_rights: routine_rights(),
+                    mode: ClaimMode::Normal,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, ScriptResponse::Outcome { ref outcome, .. } if outcome.reason == "owner_stopped"),
+            "must refuse foreground script order with owner_stopped while owner_held: {refused:?}"
+        );
+
+        // Repeating wreck_round is also a ship-moving order and must be refused while owner_held.
+        let refused_round = ipc
+            .round_trip(
+                "fly-round-while-held",
+                ScriptRequest::Fly {
+                    script_id: "coord".into(),
+                    claim_seq: None,
+                    order_id: "ord-held-round".into(),
+                    steps: crate::step::parse_mission_str(r#"[{"do": "wreck_round", "repeat": true}]"#).unwrap(),
+                    requires: Default::default(),
+                    when_attacked: None,
+                    max_death_chance: None,
+                    avoid_zones: Vec::new(),
+                    allow_rights: routine_rights(),
+                    mode: ClaimMode::Normal,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused_round, ScriptResponse::Outcome { ref outcome, .. } if outcome.reason == "owner_stopped"),
+            "must refuse repeating wreck_round with owner_stopped while owner_held: {refused_round:?}"
+        );
+
+        // 3. Explicit owner hand-back clears owner_held -> see("ship") reports false and scripts
+        //    can fly again.
+        crate::daemon::write_hand_back_request(&config.control_file, "owner done flying").unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let seen2 = ipc
+            .round_trip("see-2", ScriptRequest::See { what: "ship".into() }, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let ScriptResponse::Seen { data: d2 } = seen2 else { panic!("{seen2:?}") };
+        assert_eq!(d2["owner_held"], false, "explicit hand-back must clear owner_held: {d2}");
+        assert!(d2["owner_held_reason"].is_null());
+
+        let accepted = ipc
+            .round_trip(
+                "fly-after-handback",
+                ScriptRequest::Fly {
+                    script_id: "coord".into(),
+                    claim_seq: None,
+                    order_id: "ord-after-hb".into(),
+                    steps: crate::step::parse_mission_str(r#"[{"do": "travel", "point": [5000.0, 0.0, 0.0]}]"#).unwrap(),
+                    requires: Default::default(),
+                    when_attacked: None,
+                    max_death_chance: None,
+                    avoid_zones: Vec::new(),
+                    allow_rights: routine_rights(),
+                    mode: ClaimMode::Normal,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(accepted, ScriptResponse::Accepted { .. }),
+            "script must fly cleanly after explicit owner hand-back: {accepted:?}"
+        );
+
+        // 4. Stopping the daemon explicitly marks owner_held and ends the active script order
+        //    with owner_stopped (persisted across restarts until hand-back).
+        write_stop_request(&config.control_file, "owner manual stop").unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let _ = stop_tx.send(());
+    };
+    let (state, ()) = tokio::join!(daemon, client_side);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(state.owner_held, "daemon stop must persist owner_held=true");
+    assert!(
+        state
+            .owner_held_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("daemon_stopped")),
+        "owner_held_reason should mention daemon_stopped: {:?}",
+        state.owner_held_reason
+    );
+    assert_eq!(
+        state.order_outcomes.get("ord-after-hb").map(|o| o.reason.as_str()),
+        Some("owner_stopped"),
+        "active script order must end with owner_stopped on daemon stop: {:?}",
+        state.order_outcomes
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn focused_window_during_leap_or_guided_flight_does_not_latch_owner_held() {
+    let overlay = LocalOverlay::default();
+
+    // 1. Focused window during an active guided flight must NOT latch owner_held.
+    let (dir1, mut cfg1) = in_folder("script_focus_guided");
+    cfg1.max_ticks = 3;
+    let mut game1 = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game1.in_front = Some(true);
+    let _ = game1
+        .call("fly_to", json!({"ball_id": 0, "x": 50_000.0, "y": 0.0, "z": 0.0, "distance": 50.0, "go_around": false}))
+        .await;
+    let mut session1 = begin(&mut game1, &cfg1, &overlay).await;
+    let _ = session1.run().await;
+    assert!(
+        !session1.state.owner_held,
+        "focused window during active guided flight must not latch owner_held: {:?}",
+        session1.state.owner_held_reason
+    );
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // 2. Focused window while leaping (max_speed > LEAPING_MPS) must NOT latch owner_held.
+    let (dir2, mut cfg2) = in_folder("script_focus_leap");
+    cfg2.max_ticks = 3;
+    let mut game2 = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game2.in_front = Some(true);
+    game2.cruise_mps = 3_000.0;
+    game2.throttle = 1.0;
+    let mut session2 = begin(&mut game2, &cfg2, &overlay).await;
+    let _ = session2.run().await;
+    assert!(
+        !session2.state.owner_held,
+        "focused window during a Leap must not latch owner_held: {:?}",
+        session2.state.owner_held_reason
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+
+    // 3. Focused window with manual open throttle (no guided flight, sublight) DOES latch owner_held.
+    let (dir3, mut cfg3) = in_folder("script_focus_manual");
+    cfg3.max_ticks = 3;
+    let mut game3 = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game3.in_front = Some(true);
+    game3.throttle = 0.5;
+    let mut session3 = begin(&mut game3, &cfg3, &overlay).await;
+    let _ = session3.run().await;
+    assert!(session3.state.owner_held, "manual open throttle in focused window must latch owner_held");
+    assert_eq!(session3.state.owner_held_reason.as_deref(), Some("flown_by_hand"));
+    let _ = std::fs::remove_dir_all(&dir3);
 }

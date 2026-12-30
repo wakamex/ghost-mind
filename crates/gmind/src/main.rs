@@ -25,7 +25,7 @@ use gmind_mission::sightings::Sightings;
 use gmind_mission::{LocalOverlay, printable};
 use gmind_mission::when::{Condition, When, follow_log};
 use gmind_mission::{
-    AutoUpdateFetcher, AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_AUTO_UPDATE_INTERVAL_S,
+    ArbiterState, AutoUpdateFetcher, AvoidZone, DAEMON_CONTROLLER_ID, DEFAULT_AUTO_UPDATE_INTERVAL_S,
     DEFAULT_CLIENT_EXIT_AFTER_S, DEFAULT_CLIENT_EXIT_COOLDOWN_S, DEFAULT_DEADMAN_TIMEOUT_S,
     DaemonConfig, EventSignals, ExecutionPlan, LintOptions, LintReport, LogSink, LoggingClient,
     MIN_AUTO_UPDATE_INTERVAL_S, Mission, NearbyShipSummary, NewMission, OfficerKeypair, PeerEntry,
@@ -44,8 +44,8 @@ use gmind_mission::{
     resolve_mission_path, run_arbiter_daemon_session, run_missions, run_shadow_session,
     save_auto_update, save_roster_to, spawn_detached_command,
     split_signed_mission_text, starter_overlay_toml, stop_requested, take_off_stack,
-    verify_signed_mission_text, vet, WireReplayConfig, wreck_table_beside, write_park_request,
-    write_stop_request,
+    verify_signed_mission_text, vet, WireReplayConfig, wreck_table_beside, write_hand_back_request,
+    write_park_request, write_stop_request,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1582,6 +1582,23 @@ enum DaemonCommand {
         json: bool,
     },
 
+    /// Explicitly hand ship control back to scripts and co-pilots after a manual takeover,
+    /// ghub lease takeover, daemon stop, or owner foreground stack mission.
+    HandBack {
+        /// Control file path (defaults to GMIND_DAEMON_DIR/daemon.control.json).
+        #[arg(long)]
+        control: Option<PathBuf>,
+        /// Status file path (defaults to GMIND_DAEMON_DIR/daemon.status.json).
+        #[arg(long)]
+        status: Option<PathBuf>,
+        /// Optional reason recorded with the hand-back.
+        #[arg(long, default_value = "owner handed ship back")]
+        reason: String,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Emergency park-now command: preempts all missions on a running `gmind daemon run`,
     /// flies to the nearest certified shade, and holds stationary there until cleared or stopped.
     Park {
@@ -1745,6 +1762,15 @@ fn run() -> Result<()> {
             cleanup_dir,
             json,
         ),
+        Command::Daemon {
+            action:
+                DaemonCommand::HandBack {
+                    control,
+                    status,
+                    reason,
+                    json: as_json,
+                },
+        } => cmd_daemon_hand_back(control.as_deref(), status.as_deref(), &reason, as_json),
         Command::Daemon {
             action:
                 DaemonCommand::Park {

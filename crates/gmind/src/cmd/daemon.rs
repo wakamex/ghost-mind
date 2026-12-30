@@ -126,6 +126,63 @@ pub(crate) fn cmd_daemon_park(control: Option<&Path>, reason: &str, clear: bool)
     Ok(())
 }
 
+pub(crate) fn cmd_daemon_hand_back(
+    control: Option<&Path>,
+    status: Option<&Path>,
+    reason: &str,
+    as_json: bool,
+) -> Result<()> {
+    let status_path = match status {
+        Some(p) => p.to_path_buf(),
+        None => match control {
+            Some(c) => c.with_file_name("daemon.status.json"),
+            None => daemon_status_file(None)?,
+        },
+    };
+    let control_path = match control {
+        Some(p) => p.to_path_buf(),
+        None => status_path.with_file_name("daemon.control.json"),
+    };
+    let state_path = status_path.with_file_name("daemon_state.json");
+    let daemon_live = gmind_mission::daemon_status_lock_held(&status_path) == Some(true);
+    let mut cleared_offline = false;
+    if daemon_live {
+        write_hand_back_request(&control_path, reason)?;
+    } else {
+        clear_control_file(&control_path);
+        if state_path.exists() {
+            let mut state = ArbiterState::load(&state_path)?;
+            state.file = Some(state_path.clone());
+            cleared_offline = state.clear_owner_held();
+            if cleared_offline {
+                state.save()?;
+            }
+        }
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "hand_back",
+                "daemon_live": daemon_live,
+                "control_file": control_path.display().to_string(),
+                "state_file": state_path.display().to_string(),
+                "cleared_offline": cleared_offline,
+                "reason": reason,
+            }))?
+        );
+        return Ok(());
+    }
+    if daemon_live {
+        println!("Wrote owner hand-back request to {}", control_path.display());
+    } else if cleared_offline {
+        println!("Cleared owner_held directly in {}", state_path.display());
+    } else {
+        println!("Ship was not owner-held (no live daemon at {})", status_path.display());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_update(
     program: &str,

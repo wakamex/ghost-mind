@@ -30,7 +30,8 @@ use crate::daemon::{
     DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S, DaemonConfig, DaemonReport, DaemonStatus, EventSignals,
     LeaseHeartbeat, MIN_AUTO_UPDATE_INTERVAL_S, SWAP_RELAUNCH_EXIT_CODE, StagedAutoUpdate,
     clear_control_file, dispatch_hooks, is_incoming_combat_hit,
-    load_auto_update, now_ms, park_requested, passive_cast, spawn_detached_process, stop_requested,
+    hand_back_requested, load_auto_update, now_ms, park_requested, passive_cast,
+    spawn_detached_process, stop_requested,
     swap_request_full, swap_requested, write_daemon_status,
 };
 use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
@@ -1567,6 +1568,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if let Some(report) = self.stop_if_asked().await {
             return Ok(Some(report));
         }
+        if let Some(reason) = self.is_asked(hand_back_requested) {
+            let was_held = self.state.clear_owner_held();
+            if was_held {
+                self.save();
+            }
+            self.has_done_as_asked();
+            self.options.log_decision(
+                "owner_hand_back",
+                json!({"reason": reason, "was_held": was_held}),
+            );
+            self.status.last_event = Some(format!("hand_back: {reason}"));
+        }
         self.ticks += 1;
         self.reload_files();
         let Some(mut tick) = self.observe().await? else { return Ok(None) };
@@ -1897,7 +1910,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     ) -> (crate::script_ipc::ScriptResponse, bool) {
         use crate::script_ipc::{
             CLAIM_LAPSE_MS, ClaimMode, OrderOutcome, ScriptClaim, ScriptRequest, ScriptResponse,
-            record_outcome, remember_evicted,
+            record_outcome_tracked, remember_evicted,
         };
         let current_ms = now_ms();
         match request {
@@ -1939,7 +1952,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     }
                     if let Some(oid) = g.order_id.as_deref() {
                         let outcome = OrderOutcome::refused(oid, &reason, text.clone(), g.steps_done() as i64);
-                        record_outcome(&mut self.state.order_outcomes, outcome);
+                        record_outcome_tracked(
+                            &mut self.state.order_outcomes,
+                            &mut self.state.pruned_order_ids,
+                            outcome,
+                        );
                     }
                 }
                 (ScriptResponse::Released, changed)
@@ -2003,6 +2020,35 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 (ScriptResponse::Released, changed)
             }
+            ScriptRequest::CancelOrder { script_id, claim_seq, order_id } => {
+                let was_in_flight = self
+                    .under_way
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|u| u.order.win.goal_id == order_id);
+                let (outcome, was_fg, changed) =
+                    self.state.cancel_script_order(&script_id, &order_id);
+                if changed {
+                    self.failures
+                        .retain(|id, _| self.state.goals.iter().any(|g| g.id == *id));
+                    self.cancel_removed_under_way();
+                    if was_fg && (was_in_flight || !self.state.goals.iter().any(|g| !g.background)) {
+                        self.stop_own_flight().await;
+                    }
+                    self.options.log_decision(
+                        "script_order_cancelled",
+                        json!({"script_id": script_id, "order_id": order_id}),
+                    );
+                }
+                let seq = self
+                    .state
+                    .script_claim
+                    .as_ref()
+                    .filter(|c| c.script_id == script_id)
+                    .map(|c| c.claim_seq)
+                    .or(claim_seq);
+                (ScriptResponse::Outcome { outcome, claim_seq: seq }, changed)
+            }
             ScriptRequest::Poll { script_id, claim_seq, order_id } => {
                 if let Some(outcome) = self.state.order_outcomes.get(&order_id).cloned() {
                     let seq = self
@@ -2032,6 +2078,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     }
                     return (ScriptResponse::Pending { order_id, step, claim_seq: seq }, changed);
                 }
+                if self.state.pruned_order_ids.contains(&order_id) {
+                    return (
+                        ScriptResponse::Outcome {
+                            outcome: OrderOutcome::refused(
+                                order_id,
+                                "order_pruned",
+                                "order was previously recorded and its outcome was pruned past retention cap",
+                                -1,
+                            ),
+                            claim_seq: None,
+                        },
+                        false,
+                    );
+                }
                 if self.state.evicted_scripts.contains(&script_id) {
                     return (
                         ScriptResponse::Evicted {
@@ -2042,9 +2102,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 (
                     ScriptResponse::Outcome {
-                        outcome: OrderOutcome::failed(
+                        outcome: OrderOutcome::refused(
                             order_id,
-                            "order is no longer active and has no stored outcome",
+                            "order_unknown",
+                            "daemon has never seen this order_id",
                             -1,
                         ),
                         claim_seq: None,
@@ -2072,6 +2133,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         .filter(|c| c.script_id == script_id)
                         .map(|c| c.claim_seq)
                         .or(claim_seq);
+                    return (ScriptResponse::Outcome { outcome, claim_seq: seq }, false);
+                }
+                if self.state.pruned_order_ids.contains(&order_id) {
+                    let seq = self
+                        .state
+                        .script_claim
+                        .as_ref()
+                        .filter(|c| c.script_id == script_id)
+                        .map(|c| c.claim_seq)
+                        .or(claim_seq);
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "order_pruned",
+                        "order was previously recorded and its outcome was pruned past retention cap",
+                        -1,
+                    );
                     return (ScriptResponse::Outcome { outcome, claim_seq: seq }, false);
                 }
                 if self
@@ -2108,7 +2185,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let lint = crate::lint::lint_steps(steps.clone(), crate::lint::LintOptions::default());
                 if let Err(err) = lint.refuse_errors() {
                     let outcome = OrderOutcome::refused(&order_id, "invalid_step", format!("{err:#}"), 0);
-                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    record_outcome_tracked(&mut self.state.order_outcomes, &mut self.state.pruned_order_ids, outcome.clone());
                     return (ScriptResponse::Outcome { outcome, claim_seq }, true);
                 }
                 let mut needed_rights = crate::step::Right::needed_by(&steps);
@@ -2126,7 +2203,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "attacking a player requires --allow attack-player (or an owner grant)",
                         0,
                     );
-                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    record_outcome_tracked(&mut self.state.order_outcomes, &mut self.state.pruned_order_ids, outcome.clone());
                     return (ScriptResponse::Outcome { outcome, claim_seq }, true);
                 }
                 let sys_id = world.snap.solar_system_id;
@@ -2148,7 +2225,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 format!("{err:#}"),
                                 idx as i64,
                             );
-                            record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                            record_outcome_tracked(&mut self.state.order_outcomes, &mut self.state.pruned_order_ids, outcome.clone());
                             return (ScriptResponse::Outcome { outcome, claim_seq }, true);
                         }
                     }
@@ -2162,7 +2239,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         format!("{err:#}"),
                         0,
                     );
-                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    record_outcome_tracked(&mut self.state.order_outcomes, &mut self.state.pruned_order_ids, outcome.clone());
                     return (ScriptResponse::Outcome { outcome, claim_seq }, true);
                 }
 
@@ -2182,6 +2259,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     && max_death_chance.is_none();
 
                 let mut granted_seq = claim_seq;
+                if !background && self.state.owner_held {
+                    let why = self
+                        .state
+                        .owner_held_reason
+                        .as_deref()
+                        .unwrap_or("owner holds the ship");
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "owner_stopped",
+                        format!(
+                            "owner holds the ship ({why}); owner must run `gmind daemon hand-back` to return control"
+                        ),
+                        -1,
+                    );
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
+                    return (ScriptResponse::Outcome { outcome, claim_seq: None }, true);
+                }
                 if !background && !is_repeating_wreck_round {
                     let existing_holder: Option<(String, bool)> = self
                         .state
@@ -2217,7 +2315,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         format!("another script or flight ({holder}) holds the ship"),
                                         -1,
                                     );
-                                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
                                     return (
                                         ScriptResponse::Outcome { outcome, claim_seq: None },
                                         true,
@@ -2286,12 +2388,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let priority = if is_repeating_wreck_round { 5 } else { 2 };
                 let Some(mut goal) = mission_to_active_goal(&order_id, priority, &sha, &steps) else {
                     let outcome = OrderOutcome::refused(&order_id, "invalid_step", "empty step list", 0);
-                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
                     return (ScriptResponse::Outcome { outcome, claim_seq: granted_seq }, true);
                 };
                 if let Some(why) = goal_missing_go_home_destination(&goal.goal, &self.options.overlay.fuel) {
                     let outcome = OrderOutcome::refused(&order_id, "missing_requirement", why, 0);
-                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
                     if !background {
                         self.state.refresh_script_claim_after_order(&script_id);
                     }
@@ -2317,7 +2427,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         0,
                         None,
                     );
-                    record_outcome(&mut self.state.order_outcomes, outcome.clone());
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
                     return (ScriptResponse::Outcome { outcome, claim_seq: None }, true);
                 }
 
@@ -2365,6 +2479,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "fuel_kg": snap.fuel,
                         "shield_up": shield_up,
                         "at_home": at_home,
+                        "owner_held": self.state.owner_held,
+                        "owner_held_reason": self.state.owner_held_reason,
                     }),
                 }
             }
@@ -2447,7 +2563,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn stop_if_asked(&mut self) -> Option<DaemonReport> {
         if let Some(reason) = self.is_asked(stop_requested) {
             self.stop_own_flight().await;
-            if self.state.evict_script_claim("owner_stopped", &reason).is_some() {
+            if self.state.set_owner_held(&format!("daemon_stopped: {reason}")) {
                 self.save();
             }
             self.has_done_as_asked();
@@ -4520,9 +4636,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         // Windows names none for a moment while another comes to the front, and the next look tells more.
         let is_in_front = self.client.is_in_front();
-        ship.flown_by_hand |= is_in_front == Some(true);
         let is_leaping = snap.max_speed.is_some_and(|mps| mps > LEAPING_MPS);
-        if ship.flown_by_hand || is_leaping || is_in_front.is_none() {
+        if is_leaping || is_in_front.is_none() || ship.flown_by_hand {
             ship.rested_in_shade = false;
             return;
         }
@@ -4530,8 +4645,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if input["guided"]["flight"].is_string() {
             ship.rested_in_shade = false;
         } else if input["throttle"].as_f64().is_some_and(|throttle| throttle != 0.0) {
-            let why = format!("stop: another window is in front, and the throttle is open ({throttle:.4}) without an order");
-            tick.orders.push(own_order(HOLDING, ResourceSlot::HullMotion, ShipCommand::Stop, why));
+            if is_in_front == Some(true) {
+                self.ship.flown_by_hand = true;
+                self.ship.rested_in_shade = false;
+                if self.state.set_owner_held("flown_by_hand") {
+                    self.cancel_removed_under_way();
+                    self.save();
+                    self.options.log_decision(
+                        "owner_takeover",
+                        json!({"reason": "flown_by_hand"}),
+                    );
+                }
+            } else {
+                let why = format!("stop: another window is in front, and the throttle is open ({throttle:.4}) without an order");
+                tick.orders.push(own_order(HOLDING, ResourceSlot::HullMotion, ShipCommand::Stop, why));
+            }
         }
     }
 
@@ -5358,7 +5486,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ship: None,
             frail_only: None,
             target_ball_id: None,
-            max_shots: None,
+            max_shots: Some(200),
             max_kills: Some(1),
             kills_wanted: std::collections::BTreeMap::new(),
             loot_kills: Some(true),
@@ -5958,6 +6086,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.lease_draining_since = None;
             self.lease_draining_last_alert = None;
             self.lease_draining_last_probe = None;
+            let low = why.to_ascii_lowercase();
+            if (low.contains("lease") || low.contains("controller") || low.contains("claimed") || low.contains("held"))
+                && self.state.set_owner_held(&format!("lease_taken: {why}"))
+            {
+                self.cancel_removed_under_way();
+                self.save();
+                self.options.log_decision(
+                    "owner_takeover",
+                    json!({"reason": "lease_taken", "error": why}),
+                );
+            }
         }
         self.status.last_event = Some(format!("waiting to act: {why}"));
         self.escape.forget_orders();
@@ -6180,6 +6319,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             options: &self.options,
             signals: &self.signals,
             stacks: self.polls.stacks(),
+            script_ipc: self.script_ipc.as_ref(),
         };
         let flown = Box::pin(work.beside(step, other.as_ref())).await;
         if !self.state.drop_after_refine.is_empty() {
@@ -6194,7 +6334,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
             Some(res) => res,
             None => {
                 let _ = self.client.call("stop", json!({})).await;
-                Err(anyhow::anyhow!("owner_stopped: evicted during step"))
+                let was_cancelled = self
+                    .state
+                    .order_outcomes
+                    .get(&win.goal_id)
+                    .is_some_and(|o| o.reason == "cancelled");
+                if was_cancelled {
+                    Err(anyhow::anyhow!("cancelled: order cancelled by script during step"))
+                } else {
+                    Err(anyhow::anyhow!("owner_stopped: evicted during step"))
+                }
             }
         }
     }

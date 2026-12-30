@@ -22,6 +22,9 @@ use std::time::Duration;
 pub const CLAIM_LAPSE_MS: u64 = 5 * 60 * 1_000;
 /// Maximum stored terminal outcomes retained in `daemon_state.json` (oldest evicted beyond cap).
 pub const MAX_STORED_OUTCOMES: usize = 2_000;
+/// Maximum pruned `order_id` tombstones retained so polls can distinguish "daemon never had it"
+/// (`order_unknown`, safe to resend) from "daemon had it and later pruned its outcome" (`order_pruned`).
+pub const MAX_PRUNED_ORDER_IDS: usize = 20_000;
 /// Subdirectory under the daemon directory holding script IPC request and response files.
 pub const SCRIPT_IPC_DIR: &str = "script_ipc";
 
@@ -71,6 +74,9 @@ pub const REASON_CODES: &[&str] = &[
     "ship_claimed",
     "claim_lost",
     "owner_stopped",
+    "cancelled",
+    "order_unknown",
+    "order_pruned",
     "outcome_unknown",
     "game_refused",
     "execution_error",
@@ -88,6 +94,15 @@ pub fn classify_reason(error: &str) -> &'static str {
     }
     if lower.contains("outcome_unknown") {
         return "outcome_unknown";
+    }
+    if lower.contains("order_pruned") {
+        return "order_pruned";
+    }
+    if lower.contains("order_unknown") {
+        return "order_unknown";
+    }
+    if lower.contains("cancelled") || lower.contains("canceled") {
+        return "cancelled";
     }
     if lower.contains("owner_stopped") || lower.contains("stopped by owner") || lower.contains("removed from stack manifest") {
         return "owner_stopped";
@@ -361,6 +376,15 @@ pub enum ScriptRequest {
         claim_seq: Option<u64>,
         order_id: String,
     },
+    /// Cancels one active order owned by `script_id` (queued, in-flight, or background) without
+    /// releasing the script's claim or touching any other holder's orders. Records a terminal
+    /// `"cancelled"` outcome (distinct from `"owner_stopped"`).
+    CancelOrder {
+        script_id: String,
+        #[serde(default)]
+        claim_seq: Option<u64>,
+        order_id: String,
+    },
     Heartbeat {
         script_id: String,
         #[serde(default)]
@@ -544,7 +568,43 @@ impl ScriptIpcPaths {
                 claim_seq,
             });
         }
+        if state.pruned_order_ids.contains(order_id) {
+            return Some(ScriptResponse::Outcome {
+                outcome: OrderOutcome::refused(
+                    order_id,
+                    "order_pruned",
+                    "order was previously recorded and its outcome was pruned past retention cap",
+                    -1,
+                ),
+                claim_seq,
+            });
+        }
         None
+    }
+
+    /// Reads and drains only pending `CancelOrder` request envelopes so an active step inside
+    /// `MachineWork::beside` can cancel an in-flight or background script order promptly without
+    /// consuming other pending requests (`Fly`, `Poll`, `Heartbeat`, `See`).
+    pub fn drain_cancel_requests(&self) -> Vec<IpcEnvelope> {
+        let Ok(entries) = std::fs::read_dir(&self.requests) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(env) = serde_json::from_str::<IpcEnvelope>(&raw)
+                && matches!(env.request, ScriptRequest::CancelOrder { .. })
+            {
+                let _ = std::fs::remove_file(&path);
+                out.push(env);
+            }
+        }
+        out.sort_by_key(|e| (e.sent_ms, e.req_id.clone()));
+        out
     }
 
     /// Reads and drains all pending request envelopes in FIFO order (by filename/sent_ms).
@@ -581,6 +641,19 @@ impl ScriptIpcPaths {
 /// Inserts an outcome into `outcomes`, evicting the oldest entries if the map exceeds
 /// [`MAX_STORED_OUTCOMES`].
 pub fn record_outcome(outcomes: &mut BTreeMap<String, OrderOutcome>, outcome: OrderOutcome) {
+    let mut ignored = BTreeSet::new();
+    record_outcome_tracked(outcomes, &mut ignored, outcome);
+}
+
+/// Inserts an outcome into `outcomes` and records any pruned `order_id`s in `pruned` (bounded to
+/// [`MAX_PRUNED_ORDER_IDS`]) so subsequent polls can distinguish `"order_pruned"` (daemon had it,
+/// do not resend) from `"order_unknown"` (daemon never saw it, safe to send).
+pub fn record_outcome_tracked(
+    outcomes: &mut BTreeMap<String, OrderOutcome>,
+    pruned: &mut BTreeSet<String>,
+    outcome: OrderOutcome,
+) {
+    pruned.remove(&outcome.order_id);
     outcomes.insert(outcome.order_id.clone(), outcome);
     while outcomes.len() > MAX_STORED_OUTCOMES {
         let Some(oldest_key) = outcomes
@@ -591,6 +664,11 @@ pub fn record_outcome(outcomes: &mut BTreeMap<String, OrderOutcome>, outcome: Or
             break;
         };
         outcomes.remove(&oldest_key);
+        pruned.insert(oldest_key);
+        while pruned.len() > MAX_PRUNED_ORDER_IDS {
+            let Some(first) = pruned.iter().next().cloned() else { break };
+            pruned.remove(&first);
+        }
     }
 }
 

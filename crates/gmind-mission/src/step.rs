@@ -740,12 +740,17 @@ pub enum Step {
         drop: DropGoods,
     },
     /// Put exact quantities of goods (or `"all"`) from cargo into one jettison can at rest,
-    /// refusing if any non-friend player ship is in view or if no friendly ship is within 2.5 km
-    /// (unless `require_friend` is false). Logs decision `can_put` with the new container `ball_id`.
+    /// refusing if any non-friend player ship is within `clear_m` (default 100 km) or if no
+    /// friendly ship is within 2.5 km (unless `require_friend` is false). Logs decision `can_put`
+    /// with the new container `ball_id`.
     CanPut {
         items: BTreeMap<String, CanAmount>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         require_friend: Option<bool>,
+        /// Minimum clearance (m) required from non-friend piloted ships before jettisoning
+        /// (default 100,000 m; set `0` to allow jettisoning with strangers on grid).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_m: Option<f64>,
     },
     /// Loot all goods from a jettisoned Cargo Container identified by `ball_id` and wait for them
     /// to appear in cargo. Logs decision `can_take` with what came aboard.
@@ -1548,9 +1553,14 @@ impl Step {
     /// Validates `can_put` and `can_take` parameters at parse time.
     pub(crate) fn validate_can(&self) -> Result<()> {
         match self {
-            Step::CanPut { items, .. } => {
+            Step::CanPut { items, clear_m, .. } => {
                 if items.is_empty() {
                     bail!("can_put requires at least one item");
+                }
+                if let Some(m) = clear_m
+                    && (!m.is_finite() || *m < 0.0)
+                {
+                    bail!("can_put clear_m must be finite and >= 0");
                 }
                 for (name, amount) in items {
                     if name.trim().is_empty() {
@@ -1832,8 +1842,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "can_put",
         executable: true,
-        fields: "items, require_friend?",
-        summary: "Put exact item quantities (or \"all\") into one jettison can at rest with no non-friend ships in view and a friendly ship within 2.5 km (unless require_friend is false)",
+        fields: "items, require_friend?, clear_m?",
+        summary: "Put exact item quantities (or \"all\") into one jettison can at rest with no non-friend ships within clear_m (100 km default; 0 disables) and a friendly ship within 2.5 km (unless require_friend is false)",
     },
     StepDoc {
         kind: "can_take",

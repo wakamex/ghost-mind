@@ -688,12 +688,19 @@ pub(crate) fn describe_step(step: &Step) -> String {
                 None => format!("Loot nearby containers{dropping}"),
             }
         }
-        Step::CanPut { items, require_friend } => {
+        Step::CanPut { items, require_friend, clear_m } => {
             let list = format_can_amounts(items);
+            let clear_note = match clear_m {
+                Some(m) if *m <= 0.0 => "; stranger check disabled".into(),
+                Some(m) => format!("; clear >= {m:.0} m"),
+                None => String::new(),
+            };
             if *require_friend == Some(false) {
-                format!("Put {list} into a jettison can at rest (stranger-free; friend not required)")
-            } else {
+                format!("Put {list} into a jettison can at rest (friend not required{clear_note})")
+            } else if clear_note.is_empty() {
                 format!("Put {list} into a jettison can at rest beside a friendly ship")
+            } else {
+                format!("Put {list} into a jettison can at rest beside a friendly ship ({})", clear_note.trim_start_matches("; "))
             }
         }
         Step::CanTake { ball_id: Some(ball_id) } => {

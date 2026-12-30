@@ -70,6 +70,9 @@ pub(crate) struct MachineWork<'a> {
     pub signals: &'a EventSignals,
     /// How many stacks were in the hold before the step.
     pub stacks: usize,
+    /// Optional script IPC spool so `CancelOrder` requests cancel an active in-flight or
+    /// background script order promptly while a step runs.
+    pub script_ipc: Option<&'a crate::script_ipc::ScriptIpcPaths>,
 }
 
 /// How a step ended, and what the machines did meanwhile.
@@ -94,7 +97,7 @@ impl MachineWork<'_> {
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
             operations, state, failures, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
-            options, signals, stacks,
+            options, signals, stacks, script_ipc,
         } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
@@ -208,6 +211,42 @@ impl MachineWork<'_> {
                 () = is_due, if is_wanted => {}
                 () = follow_stack_tick() => {
                     let changes = stack.follow(state, failures, status, Some(flying), options);
+                    if let Some(ipc) = script_ipc {
+                        for env in ipc.drain_cancel_requests() {
+                            if let crate::script_ipc::ScriptRequest::CancelOrder {
+                                script_id,
+                                claim_seq,
+                                order_id,
+                            } = env.request
+                            {
+                                let (cancel_outcome, _was_fg, changed) =
+                                    state.cancel_script_order(&script_id, &order_id);
+                                if changed {
+                                    failures.retain(|id, _| state.goals.iter().any(|g| g.id == *id));
+                                    if under_way.as_ref().is_some_and(|u| {
+                                        u.order.options.is_script_order
+                                            && !state.goals.iter().any(|g| g.id == u.order.win.goal_id)
+                                    }) {
+                                        under_way = None;
+                                    }
+                                    let _ = state.save();
+                                }
+                                let seq = state
+                                    .script_claim
+                                    .as_ref()
+                                    .filter(|c| c.script_id == script_id)
+                                    .map(|c| c.claim_seq)
+                                    .or(claim_seq);
+                                let _ = ipc.write_response(
+                                    &env.req_id,
+                                    &crate::script_ipc::ScriptResponse::Outcome {
+                                        outcome: cancel_outcome,
+                                        claim_seq: seq,
+                                    },
+                                );
+                            }
+                        }
+                    }
                     operations.sync(&mut state.goals, options.log.as_ref(), false);
                     if !changes.is_empty() {
                         look_at = Instant::now();
@@ -216,7 +255,7 @@ impl MachineWork<'_> {
                         outcome.reloads.extend(changes);
                     }
                     if flying_is_script && !state.goals.iter().any(|g| g.id == flying) {
-                        // Evicted by an owner foreground stack mission; cancel the in-flight script step promptly.
+                        // Evicted by owner stack takeover or cancelled by CancelOrder; cancel promptly.
                         if under_way.as_ref().is_some_and(|u| u.order.win.goal_id == flying) {
                             under_way = None;
                         }

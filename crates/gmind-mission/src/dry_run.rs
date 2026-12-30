@@ -169,10 +169,11 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             let found: Vec<String> = found.into_iter().map(|(ball_id, _)| ball_id).collect();
             json!({"action": "loot_nearby", "type": object_type, "matched": found.len(), "targets": found})
         }
-        Step::CanPut { items, require_friend } => json!({
+        Step::CanPut { items, require_friend, clear_m } => json!({
             "action": "can_put",
             "items": items,
             "require_friend": require_friend.unwrap_or(true),
+            "clear_m": clear_m.unwrap_or(crate::exec::can::CAN_THREAT_RANGE_M),
         }),
         Step::CanTake { ball_id } => json!({
             "action": "can_take",
