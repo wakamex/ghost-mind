@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// How long the shield takes to drop at most. Nothing gets the ship away until then.
-const DROPS_S: f64 = 11.1;
+pub(crate) const DROPS_S: f64 = 11.1;
 /// How long a step waits at most until the ship shows that the shield is up, which takes 8 to 21 s, or has dropped.
 const MOVES_WITHIN: Duration = Duration::from_secs(45);
 /// How long it waits at most until a shield that was lowered can go up again, which takes some 66 s.

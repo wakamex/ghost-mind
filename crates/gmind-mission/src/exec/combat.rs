@@ -176,7 +176,7 @@ const UNMET: usize = 2;
 /// behind the same thing: five ferals that stood within 1 km of each other took no hit from 66 slugs.
 const BESIDE_M: f64 = 15_000.0;
 /// A target slower than this stands still, which a drill checks the line to with a cast quote before its first slug.
-const STILL_MPS: f64 = 5.0;
+const STILL_MPS: f64 = ghost_world::ship_log::MOVING_MPS;
 /// How far short of the target's hull that quote ends, so that the target itself is not what is in the way, and the
 /// shortest hop that the game quotes.
 const QUOTE_SHORT_M: f64 = 1_000.0;

@@ -28,7 +28,7 @@ pub(crate) const LOOK: Duration = Duration::from_millis(250);
 /// The helm's orders count so long after the look that they answer.
 const COUNTS_AFTER_S: f64 = 0.2;
 /// The charge that a Leap draws each second, and how often the helm asks how much the capacitor holds and the hull has left.
-const LEAP_MW: f64 = 2.0;
+const LEAP_MW: f64 = ghost_world::leap::DEFAULT_LEAP_CAP_DRAIN_MW;
 const CHARGE_EVERY: Duration = Duration::from_secs(1);
 /// How often it checks the strategy's lines.
 const RULES_EVERY: Duration = Duration::from_secs(1);

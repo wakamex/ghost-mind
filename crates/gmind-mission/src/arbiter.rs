@@ -2153,7 +2153,7 @@ impl EscapeMode {
                 )
             });
             let above_cast_limit =
-                world.snap.internal_k >= ghost_world::thermal::CAST_HEAT_LIMIT_K - 5.0;
+                world.snap.internal_k >= ghost_world::thermal::CAST_SAFE_START_K;
             let salves_only_heat_escape = self.from_heat
                 && above_cast_limit
                 && !self.from_someone

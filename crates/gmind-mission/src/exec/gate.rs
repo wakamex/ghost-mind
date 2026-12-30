@@ -30,6 +30,10 @@ use std::time::{Duration, SystemTime};
 /// before frostline calibration.
 pub(crate) const STAR_CENTRE_REFUSAL_M: f64 = 1_000.0;
 
+/// Distance tolerance (m) below which a post-jump position matching the pre-jump system position
+/// is treated as stale telemetry from the previous solar system.
+pub(crate) const STALE_SYS_POS_TOLERANCE_M: f64 = 1_000.0;
+
 /// Per-system star geometry, star IDs, and radiative frostline used to reject star targets and
 /// predict worst-case arrival temperature for casts and flights.
 #[derive(Debug, Clone, Default)]
@@ -48,7 +52,10 @@ impl SystemStarThermal {
             for lm in &sys.landmarks {
                 let kind = lm.kind.trim().to_ascii_lowercase();
                 if matches!(kind.as_str(), "sun" | "star" | "stellar_object")
-                    && !out.stars.iter().any(|&s| norm(sub(s, lm.position)) <= 1_000.0)
+                    && !out
+                        .stars
+                        .iter()
+                        .any(|&s| norm(sub(s, lm.position)) <= STAR_CENTRE_REFUSAL_M)
                 {
                     out.stars.push(lm.position);
                 }
@@ -78,7 +85,10 @@ impl SystemStarThermal {
                 self.star_ids.insert(iid);
             }
             if let Some(pos) = parse_vec3(&entry["position"])
-                && !self.stars.iter().any(|&s| norm(sub(s, pos)) <= 1_000.0)
+                && !self
+                    .stars
+                    .iter()
+                    .any(|&s| norm(sub(s, pos)) <= STAR_CENTRE_REFUSAL_M)
             {
                 self.stars.push(pos);
             }
@@ -292,7 +302,7 @@ pub(crate) async fn resolve_system_star_thermal(
                     .iter()
                     .map(|&s| norm(sub(pos, s)))
                     .fold(f64::INFINITY, f64::min);
-                if min_d.is_finite() && min_d > 1_000.0 {
+                if min_d.is_finite() && min_d > STAR_CENTRE_REFUSAL_M {
                     let guess_m = 1.0e12;
                     let light: Vec<(f64, f64, f64)> = suns
                         .iter()
@@ -503,7 +513,8 @@ impl GatePolicy {
                 }
                 if let Some(pos) = parse_vec3(&reply["position"]) {
                     let is_stale = mv.stale_sys_pos.is_some_and(|(stale_sys, stale_pos)| {
-                        stale_sys == mv.solar_system_id && norm(sub(pos, stale_pos)) < 1_000.0
+                        stale_sys == mv.solar_system_id
+                            && norm(sub(pos, stale_pos)) < STALE_SYS_POS_TOLERANCE_M
                     });
                     if is_stale {
                         return;

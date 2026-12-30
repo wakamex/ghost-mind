@@ -67,7 +67,7 @@ const HUNT_CRECHE_NEARBY_M: f64 = 300_000.0;
 /// Time window (s) over which a candidate ship must move in 3D to count as really flying.
 const HUNT_MOTION_SAMPLE: Duration = Duration::from_secs(3);
 /// Minimum average 3D speed (m/s) across `HUNT_MOTION_SAMPLE` to count as really flying.
-const HUNT_MIN_SPEED_MPS: f64 = 5.0;
+const HUNT_MIN_SPEED_MPS: f64 = ghost_world::ship_log::MOVING_MPS;
 /// Minimum 3D displacement (m) across `HUNT_MOTION_SAMPLE` to count as really flying.
 const HUNT_MIN_MOVED_M: f64 = 15.0;
 /// Minimum seconds between self-scans when a drill or hunt watches an empty grid.

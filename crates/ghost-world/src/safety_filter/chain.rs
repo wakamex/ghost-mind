@@ -262,14 +262,15 @@ pub fn chain(
         crate::thermal::seconds_to_temp(
             world.internal_k,
             eq_k,
-            crate::thermal::CAST_HEAT_LIMIT_K - 5.0,
+            crate::thermal::CAST_SAFE_START_K,
             tau,
         )
     } else {
         f64::INFINITY
     };
     if world.external_k > EXTREME_HEAT_EXTERNAL_K
-        && (world.internal_k > EXTREME_HEAT_CAST_INTERNAL_K || cast_limit_s <= 35.0)
+        && (world.internal_k > EXTREME_HEAT_CAST_INTERNAL_K
+            || cast_limit_s <= super::EXTREME_HEAT_CAST_HORIZON_S)
     {
         let mut hot_world = world.clone();
         hot_world.heat_grace = hot_world.heat_grace.max(0.8);

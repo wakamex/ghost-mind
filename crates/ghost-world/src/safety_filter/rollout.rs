@@ -638,7 +638,7 @@ const SALVE_COVERS_S: f64 = 60.0;
 /// Salves that must remain after a sunlit recharge.
 const SALVES_SPARE: u8 = 2;
 /// How fast the StarterStation ship's capacitor fills at rest (MJ/s), measured on 2026-12-19.
-const RECHARGE_MW: f64 = 0.36;
+const RECHARGE_MW: f64 = crate::leap::STARTER_CAP_RECHARGE_MW;
 /// Charge (MJ) kept beyond what the Leap home uses.
 const RECHARGE_MARGIN_MJ: f64 = 10.0;
 

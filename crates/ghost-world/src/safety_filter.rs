@@ -115,7 +115,7 @@ pub const COLD_SPACE_ESCAPE_FAR_M: f64 = 250_000.0;
 /// Minimum standoff from every Rift / Crude Rift deposit and centre when escaping Strain (m).
 pub const RIFT_STRAIN_CLEAR_M: f64 = 100_000.0;
 /// External temperature (K) above which the ship faces rapid cast lockout (> 800 K internal).
-pub const EXTREME_HEAT_EXTERNAL_K: f64 = 800.0;
+pub const EXTREME_HEAT_EXTERNAL_K: f64 = crate::thermal::CAST_HEAT_LIMIT_K;
 /// External temperature (K) at or above which the ship is in star-level heat and must cast away
 /// immediately regardless of current internal temperature before internal heat climbs past the
 /// 800 K cast limit during align and charge.
@@ -123,6 +123,11 @@ pub const STAR_HEAT_EXTERNAL_K: f64 = 1_000.0;
 /// Internal temperature (K) at which extreme external heat (> 800 K) opens Contact 1 (`Heat`)
 /// immediately without waiting for `heat_grace` so the ship casts away before the 800 K cast limit.
 pub const EXTREME_HEAT_CAST_INTERNAL_K: f64 = 500.0;
+/// Time-to-cast-lockout horizon (s) under extreme external heat (> 800 K) below which Contact 1
+/// (`Heat`) opens immediately even before `EXTREME_HEAT_CAST_INTERNAL_K`.
+pub const EXTREME_HEAT_CAST_HORIZON_S: f64 = 35.0;
+/// Default analytic anti-sun standoff margin beyond `occluder.radius_m + ship_radius_m` (m).
+pub const DEFAULT_ANTI_SUN_STANDOFF_M: f64 = 60.0;
 
 /// NPC raider proximity radius for Contact 3 (`Company`) (m).
 pub const RAIDER_COMPANY_RANGE_M: f64 = 40_000.0;
@@ -137,8 +142,12 @@ pub const WEAK_RAIDER_COMPANY_RANGE_M: f64 = 15_000.0;
 pub const WEAK_RAIDER_HULL_FLOOR: f64 = 1_900.0;
 /// Player proximity radius for `RiskEnvelope::parked_ok` checks (m).
 pub const PLAYER_COMPANY_RANGE_M: f64 = 25_000.0;
+/// Default shell injury ceiling (points) above which sunlit exploration without shade is
+/// refused (and `SafetyLimits::default().max_shell_injuries` stops new sorties).
+pub const DEFAULT_MAX_SHELL_INJURIES: f64 = 30.0;
+
 /// Speed above which a nearby player counts as moving for Contact 3 (`Company`) (m/s).
-pub const PLAYER_MOVING_SPEED_MPS: f64 = 5.0;
+pub const PLAYER_MOVING_SPEED_MPS: f64 = crate::ship_log::MOVING_MPS;
 
 /// Returns true for weak, non-calling, non-transforming NPC raiders that do not warrant breaking
 /// off a mission at 40 km while hull is above `WEAK_RAIDER_HULL_FLOOR`. Dowsers and Scriveners
@@ -274,15 +283,15 @@ impl Default for SafetyCalibration {
             min_injury_s_per_pt: 3.5,
             grace_margin: 0.10,
             critical_temp_ceiling_k: SHIP_CRITICAL_TEMP_K - 100.0, // 1,400 K
-            tau_heat_default_s: 45.0,
+            tau_heat_default_s: crate::thermal::DEFAULT_TAU_HEAT_S,
             tau_cool_default_s: 60.0,
             leap_heat_offset_k: 50.0,
-            sublight_heat_offset_k: 20.0,
-            idle_heat_offset_k: 7.0,
+            sublight_heat_offset_k: crate::thermal::DEFAULT_FLIGHT_HEAT_OFFSET_K,
+            idle_heat_offset_k: crate::thermal::DEFAULT_IDLE_HEAT_OFFSET_K,
             min_occluder_clearance_m: 5.0,
-            anti_sun_standoff_m: 60.0,
+            anti_sun_standoff_m: DEFAULT_ANTI_SUN_STANDOFF_M,
             commit_jitter_s: 4.0,
-            rest_speed_mps: 5.0,
+            rest_speed_mps: crate::ship_log::MOVING_MPS,
             fallback_observed_dps: 160.0,
             away_escape_distance_m: DEFAULT_ESCAPE_LEAP_DISTANCE_M,
             undock_clear_s: 8.0,

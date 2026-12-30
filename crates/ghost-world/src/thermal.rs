@@ -16,6 +16,25 @@ use crate::safety_filter::SafetyCalibration;
 /// Cast temperature ceiling for casting (K).
 pub const CAST_HEAT_LIMIT_K: f64 = 800.0;
 
+/// Safe internal temperature threshold below `CAST_HEAT_LIMIT_K` where a cast can still start
+/// cleanly (5 K margin below the 800 K lockout ceiling).
+pub const CAST_SAFE_START_K: f64 = CAST_HEAT_LIMIT_K - 5.0;
+
+/// Default heating thermal time constant (s) calibrated on an unquenched starter hull.
+pub const DEFAULT_TAU_HEAT_S: f64 = 45.0;
+
+/// Default steady-state internal temperature rise above external during active flight/modules (K).
+pub const DEFAULT_FLIGHT_HEAT_OFFSET_K: f64 = 20.0;
+
+/// Default steady-state internal temperature rise above external at rest (K).
+pub const DEFAULT_IDLE_HEAT_OFFSET_K: f64 = 7.0;
+
+/// Default external temperature threshold above which a ship is treated as sunlit (K).
+pub const DEFAULT_SUNLIT_THRESHOLD_K: f64 = 50.0;
+
+/// Default temperature buffer below `overheat_at` where return-to-shade begins (K).
+pub const DEFAULT_THERMAL_SAFETY_MARGIN_K: f64 = 50.0;
+
 /// Maximum safe internal ship temperature for engaging Leap travel (K).
 /// Above this ceiling, Leap's added heat plus sunlight can push the ship into the 1,500 K
 /// critical band where hull integrity drops rapidly; seek nearby shade at cruise first.
@@ -168,13 +187,13 @@ pub struct ThermalModel {
 impl Default for ThermalModel {
     fn default() -> Self {
         Self {
-            tau_heat_s: 45.0,
+            tau_heat_s: DEFAULT_TAU_HEAT_S,
             tau_cool_s: 45.0,
-            flight_offset_k: 20.0,
-            idle_offset_k: 7.0,
+            flight_offset_k: DEFAULT_FLIGHT_HEAT_OFFSET_K,
+            idle_offset_k: DEFAULT_IDLE_HEAT_OFFSET_K,
             sunlit_external_k: 666.4,
-            sunlit_threshold_k: 50.0,
-            safety_margin_k: 50.0,
+            sunlit_threshold_k: DEFAULT_SUNLIT_THRESHOLD_K,
+            safety_margin_k: DEFAULT_THERMAL_SAFETY_MARGIN_K,
         }
     }
 }
@@ -382,8 +401,8 @@ pub fn forecast_heat_loss(
 
     let drop_s = shield_drop_s.max(0.0);
     let settle_s = cast_settle_s.max(0.0);
-    let (left_s, cast_possible) = if has_cast_gear && eq_k >= CAST_HEAT_LIMIT_K - 5.0 {
-        let t_cast = seconds_to_temp(internal_k, eq_k, CAST_HEAT_LIMIT_K - 5.0, tau);
+    let (left_s, cast_possible) = if has_cast_gear && eq_k >= CAST_SAFE_START_K {
+        let t_cast = seconds_to_temp(internal_k, eq_k, CAST_SAFE_START_K, tau);
         let earliest_s = drop_s.max(settle_s);
         if !t_cast.is_finite() || t_cast < earliest_s {
             (0.0, false)
@@ -393,7 +412,7 @@ pub fn forecast_heat_loss(
     } else {
         (
             (t_inj_start - drop_s).max(0.0),
-            has_cast_gear && internal_k < CAST_HEAT_LIMIT_K - 5.0,
+            has_cast_gear && internal_k < CAST_SAFE_START_K,
         )
     };
 

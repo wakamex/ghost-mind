@@ -51,7 +51,7 @@ pub(crate) const CLEAR_MAX_DPS: f64 = 20.0;
 
 /// Calibrated thresholds for autonomous feral fight-or-leave decisions.
 pub const AUTO_FIGHT_MAX_CLEAR_HULL_FRAC: f64 = 0.30;
-pub const AUTO_FIGHT_MAX_CLEAR_DPS: f64 = 20.0;
+pub const AUTO_FIGHT_MAX_CLEAR_DPS: f64 = CLEAR_MAX_DPS;
 pub const AUTO_FIGHT_LEAVE_HULL_FRAC: f64 = 0.55;
 pub const AUTO_FIGHT_HULL_PACE_MARGIN: f64 = 0.60;
 pub const AUTO_FIGHT_MIN_SLUG_RESERVE: usize = 8;

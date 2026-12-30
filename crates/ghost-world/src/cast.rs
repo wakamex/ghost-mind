@@ -11,7 +11,7 @@ use crate::safety_filter::{
     triggering_company_raider,
 };
 use crate::shapes::{Vec3, norm, sub};
-use crate::thermal::CAST_HEAT_LIMIT_K;
+use crate::thermal::{CAST_HEAT_LIMIT_K, CAST_SAFE_START_K};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -866,7 +866,7 @@ pub fn shade_within_a_leap(plan: &BackupPlan, state: &WorldState) -> bool {
 /// True when the ship is in >= overheat heat, cool enough inside to cast (< 795 K), and has no
 /// proven shade within a reasonable Leap so casting 300 Gm outward to cold open space is safer.
 pub fn should_cast_out_of_heat(state: &WorldState, plan: &BackupPlan) -> bool {
-    if state.external_k < state.overheat_at_k || state.internal_k >= CAST_HEAT_LIMIT_K - 5.0 {
+    if state.external_k < state.overheat_at_k || state.internal_k >= CAST_SAFE_START_K {
         return false;
     }
     if state.external_k > crate::safety_filter::EXTREME_HEAT_EXTERNAL_K
@@ -909,6 +909,9 @@ pub const FCU_LEAP_CLEAR_RANGE_M: f64 = 15_000.0;
 /// Charge (MJ) an escape Leap starts with at least, enough for 20 km even at a starter ship's speed.
 pub const ESCAPE_LEAP_MIN_CAP_MJ: f64 = 40.0;
 
+/// Minimum fuel (kg) required in bays to open a short in-system escape cast.
+pub const MIN_CAST_FUEL_KG: f64 = 55.0;
+
 /// Whether an online Leap has the charge to start and take the ship out of reach.
 fn can_leap_away(ws: &WorldState) -> bool {
     ws.ship_params.has_online_leap && ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ
@@ -931,8 +934,8 @@ pub fn leaps_from_a_player(ws: &WorldState, has_aggressors: bool) -> bool {
 
 /// Whether a cast could take the ship away: it has the gear and the fuel, and is not too hot.
 pub fn can_cast_away(ws: &WorldState, has_cast_gear: bool) -> bool {
-    let lacks_fuel = ws.fuel_kg > 0.0 && ws.fuel_kg < 55.0;
-    has_cast_gear && ws.internal_k < CAST_HEAT_LIMIT_K - 5.0 && !lacks_fuel
+    let lacks_fuel = ws.fuel_kg > 0.0 && ws.fuel_kg < MIN_CAST_FUEL_KG;
+    has_cast_gear && ws.internal_k < CAST_SAFE_START_K && !lacks_fuel
 }
 
 /// Returns `true` when an armed non-NPC attacker, known hostile, or threatening unknown player is

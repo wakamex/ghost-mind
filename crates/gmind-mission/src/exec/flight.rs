@@ -303,7 +303,7 @@ const RENDEZVOUS_SAFETY_EVERY: Duration = Duration::from_secs(2);
 /// Capacitor reserve (MJ) kept untouched by rendezvous Leaps.
 const RENDEZVOUS_CAP_RESERVE_MJ: f64 = 20.0;
 /// Leap capacitor drain estimate (MW) between `get_vitals` snapshots.
-const RENDEZVOUS_LEAP_MW: f64 = 2.0;
+const RENDEZVOUS_LEAP_MW: f64 = ghost_world::leap::DEFAULT_LEAP_CAP_DRAIN_MW;
 /// Minimum radial closing speed (m/s) of the partner toward us that counts as the partner closing.
 const PARTNER_CLOSING_MPS: f64 = 15.0;
 /// Maximum plausible target ship speed (m/s) before treating a jump as a cast/teleport.

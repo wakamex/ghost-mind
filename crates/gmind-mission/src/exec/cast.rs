@@ -86,7 +86,7 @@ const MAX_HOME_POINT_HOP_SPLIT_DEPTH: u8 = 2;
 const MAX_SPLIT_TOTAL_FUEL_KG: f64 = 500.0;
 
 /// Minimum fuel (kg) that must remain in the fuel bays after a 2-leg split hop for emergency escape.
-const SPLIT_FUEL_RESERVE_KG: f64 = 200.0;
+const SPLIT_FUEL_RESERVE_KG: f64 = crate::fuel::DEFAULT_ESCAPE_CAST_RESERVE_KG;
 
 /// How far ahead to look for something in the way of a cast. Inside any system.
 const NEARER_POINT_M: f64 = 15.0e9;

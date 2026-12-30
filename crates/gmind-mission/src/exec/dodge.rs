@@ -34,11 +34,11 @@ const ROCK_CHECK_LOOKAHEAD_M: f64 = 1_500.0;
 /// Extra safety clearance (m) around occluder radius when checking dodge headings.
 const ROCK_CLEARANCE_M: f64 = 350.0;
 /// Minimum capacitor (MJ) required before the overlay requests a reactive Leap pulse.
-const DODGE_LEAP_MIN_CAP_MJ: f64 = 40.0;
+const DODGE_LEAP_MIN_CAP_MJ: f64 = ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 /// Distance (m) ahead of the ship to place the `fly_to` evade/weave target point.
 const DODGE_WAYPOINT_M: f64 = 4_000.0;
 /// Minimum ship speed (m/s) for the passive beyond-cutoff drunk-walk weave to engage.
-const WEAVE_MIN_SPEED_MPS: f64 = 5.0;
+const WEAVE_MIN_SPEED_MPS: f64 = ghost_world::ship_log::MOVING_MPS;
 
 /// Flight order produced by [`DodgeOverlay::evaluate`].
 #[derive(Debug, Clone, PartialEq)]

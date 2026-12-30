@@ -559,7 +559,7 @@ const PASS_GATE_M: f64 = 2_000.0;
 /// From how far on the ship takes such a Leap. From nearer, even the shortest one can run past the body.
 pub(crate) const PASS_FROM_M: f64 = 4_000.0;
 /// What a Leap takes of the ship's charge.
-const LEAP_MJ_PER_S: f64 = 2.0;
+const LEAP_MJ_PER_S: f64 = ghost_world::leap::DEFAULT_LEAP_CAP_DRAIN_MW;
 /// What braking takes at most: the first Leap goes on for up to 0.7 s longer, and the one back takes as long.
 const BRAKE_MJ: f64 = 6.0;
 

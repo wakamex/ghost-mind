@@ -4828,13 +4828,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 prev_sys != 0
                     && snap.solar_system_id != 0
                     && prev_sys != snap.solar_system_id
-                    && self
-                        .ship
-                        .place
-                        .is_some_and(|prev_pos| norm(sub(pos, prev_pos)) < 1_000.0)
+                    && self.ship.place.is_some_and(|prev_pos| {
+                        norm(sub(pos, prev_pos)) < crate::exec::gate::STALE_SYS_POS_TOLERANCE_M
+                    })
             });
             let latched_stale = self.stale_sys_pos.is_some_and(|(stale_sys, stale_pos)| {
-                stale_sys == snap.solar_system_id && norm(sub(pos, stale_pos)) < 1_000.0
+                stale_sys == snap.solar_system_id
+                    && norm(sub(pos, stale_pos)) < crate::exec::gate::STALE_SYS_POS_TOLERANCE_M
             });
             switched_same_pos || latched_stale
         });
@@ -4940,7 +4940,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && let Some(pos) = snap.position
         {
             if let Some((stale_sys, stale_pos)) = self.stale_sys_pos {
-                if stale_sys == system && norm(sub(pos, stale_pos)) < 1_000.0 {
+                if stale_sys == system
+                    && norm(sub(pos, stale_pos)) < crate::exec::gate::STALE_SYS_POS_TOLERANCE_M
+                {
                     pos_stale_for_system = true;
                 } else {
                     self.stale_sys_pos = None;
@@ -4950,7 +4952,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 && let Some((prev_sys, prev_pos)) = self.last_space_pos
                 && prev_sys != 0
                 && prev_sys != system
-                && norm(sub(pos, prev_pos)) < 1_000.0
+                && norm(sub(pos, prev_pos)) < crate::exec::gate::STALE_SYS_POS_TOLERANCE_M
             {
                 self.stale_sys_pos = Some((system, prev_pos));
                 pos_stale_for_system = true;
@@ -7006,7 +7008,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     fn watch_shield(&mut self, tick: &mut Tick) {
         if self.escape.active {
             let below_cast_limit =
-                tick.world.snap.internal_k < ghost_world::thermal::CAST_HEAT_LIMIT_K - 5.0;
+                tick.world.snap.internal_k < ghost_world::thermal::CAST_SAFE_START_K;
             let heat_only_escape = self.options.auto_escape
                 && self.escape.from_heat
                 && !self.escape.from_someone
@@ -7415,7 +7417,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
         let shielded = snap.cannot_move() || self.polls.cached_abilities().is_some_and(shield::is_up);
-        let shield_drop_s = if shielded { 11.1 } else { 0.0 };
+        let shield_drop_s = if shielded { shield::DROPS_S } else { 0.0 };
         let escape = self.active_escape_label(tick);
         let cal = SafetyCalibration::default();
         let mut best: Option<LossForecastSnapshot> = None;
@@ -7519,7 +7521,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && away_from_home
             && let Some(bay_kg) = snap.fuel
             && let Some(cargo_fuel_kg) = self.polls.cached_cargo_fuel_kg()
-            && bay_kg + cargo_fuel_kg < 55.0
+            && bay_kg + cargo_fuel_kg < ghost_world::cast::MIN_CAST_FUEL_KG
         {
             best = Some(LossForecastSnapshot {
                 cause: "fuel",
@@ -7613,7 +7615,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // that has waited for the answer to one goes before another.
         let step_waits = std::mem::take(&mut self.step_waits);
         let escape_cast_first = self.escape.active
-            && tick.world.snap.internal_k < ghost_world::thermal::CAST_HEAT_LIMIT_K - 5.0
+            && tick.world.snap.internal_k < ghost_world::thermal::CAST_SAFE_START_K
             && tick.world.snap.heat_grace < 0.7
             && winners.iter().any(|w| matches!(w.command, ShipCommand::EscapeCast));
         winners.sort_by_key(|win| {

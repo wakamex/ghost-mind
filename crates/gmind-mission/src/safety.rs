@@ -155,16 +155,16 @@ impl SafetyLimits {
 impl Default for SafetyLimits {
     fn default() -> Self {
         Self {
-            player_clearance_m: 25_000.0,
+            player_clearance_m: ghost_world::safety_filter::PLAYER_COMPANY_RANGE_M,
             keep_distance: false,
             cast_clearance_m: 2_500.0,
             weapon_reach_m: 100_000.0,
             flee_raiders: false,
             stands_raiders: false,
             flees_locks: false,
-            max_shell_injuries: 30.0,
+            max_shell_injuries: ghost_world::safety_filter::DEFAULT_MAX_SHELL_INJURIES,
             sunlit_k: 300.0,
-            overheat_margin_k: 50.0,
+            overheat_margin_k: ghost_world::thermal::DEFAULT_THERMAL_SAFETY_MARGIN_K,
             self_character_id: None,
             parked_ok: false,
             parked_ok_limit: None,
@@ -388,9 +388,9 @@ pub const CRAFT_CLEAR_M: f64 = 100_000.0;
 /// Tighter clearance radius (m) for parked non-hostiles when already in verified shade (`< 50 K`).
 pub const CRAFT_PARKED_SHADE_CLEAR_M: f64 = 25_000.0;
 /// Speed ceiling (m/s) below which a nearby ship counts as parked.
-pub const CRAFT_PARKED_SPEED_MPS: f64 = 5.0;
+pub const CRAFT_PARKED_SPEED_MPS: f64 = ghost_world::ship_log::MOVING_MPS;
 /// External temperature ceiling (K) treated as verified shade for craft holds.
-pub const CRAFT_VERIFIED_SHADE_K: f64 = 50.0;
+pub const CRAFT_VERIFIED_SHADE_K: f64 = ghost_world::thermal::DEFAULT_SUNLIT_THRESHOLD_K;
 
 /// Returns `Some((distance_m, reason))` when a nearby player contact should hold crafting.
 ///
@@ -469,7 +469,7 @@ enum Outline {
 }
 
 /// How far behind a cover the ship is sent.
-pub(crate) const SHADE_STANDOFF_M: f64 = 60.0;
+pub(crate) const SHADE_STANDOFF_M: f64 = ghost_world::safety_filter::DEFAULT_ANTI_SUN_STANDOFF_M;
 /// Speed below which a ship is still where it was when the game answered the read before.
 const PLACE_STANDS_MPS: f64 = 2.0;
 /// Speed up to which a ship moves by no more than a few metres from one reply to the next.
