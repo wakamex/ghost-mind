@@ -1760,6 +1760,34 @@ fn upcoming_unprepared_harvest_kind<'a>(goals: &'a [ActiveGoal], goal_id: &str) 
     None
 }
 
+/// Returns `true` when `goal_id` is about to start the first batch of a multi-batch `CraftOrder`
+/// chain (`completed_batches == 0 && runs_made == 0 && !batch_started && !leave`). Used to merge
+/// a badly split cargo hold once before the chain starts, never between batches.
+fn goal_starts_multi_batch_craft_chain(goals: &[ActiveGoal], goal_id: &str) -> bool {
+    let Some(goal) = goals.iter().find(|g| g.id == goal_id) else {
+        return false;
+    };
+    let Some(GoalKind::CraftOrder {
+        recipe_id,
+        runs,
+        requested_runs,
+        target_batches,
+        completed_batches: 0,
+        runs_made: 0,
+        batch_started: false,
+        leave: false,
+        ..
+    }) = current_step(&goal.goal)
+    else {
+        return false;
+    };
+    let total_runs = if *requested_runs > 0 { *requested_runs } else { *runs };
+    let single_batch_cap = crate::lint::known_recipe_max_runs(*recipe_id)
+        .unwrap_or(25)
+        .min(25) as u32;
+    *target_batches > 1 || total_runs > single_batch_cap
+}
+
 /// Whether a mission step needs the post-gate-jump cloak ended before it can run.
 fn step_needs_uncloaked(step: &Step) -> bool {
     matches!(
@@ -7785,6 +7813,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
             // uncloak cleanly without requiring `nav` scope on the mission.
             let mut ctx = crate::exec::ExecContext::new(tick.base_hull, &self.options);
             let _ = crate::exec::flight::ensure_uncloaked(self.client, &mut ctx, step.kind()).await?;
+        }
+        if let ShipCommand::StartCraft { keep, .. } = &win.command
+            && goal_starts_multi_batch_craft_chain(&self.state.goals, &win.goal_id)
+            && let Some(cargo) = self.polls.cached_cargo().cloned()
+            && crate::exec::craft::merge_split_hold_before_craft(
+                self.client,
+                &cargo,
+                !keep.is_empty(),
+                options,
+            )
+            .await
+            .is_some()
+        {
+            self.polls.forget_hold();
         }
         let is_of_goal = matches!(win.command, ShipCommand::ExecuteStep { .. }) && options.active_goal_id.is_some();
         let see_ship_snap = Some(self.build_script_see_ship(&tick.world));

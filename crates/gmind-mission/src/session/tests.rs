@@ -771,3 +771,35 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         fw_cast.cast_busy_until_ms.saturating_sub(now_ms)
     );
 }
+
+#[test]
+fn goal_starts_multi_batch_craft_chain_matches_only_batch_one_of_chains() {
+    let make = |id: &str, json_step: &str| {
+        let steps = parse_mission_str(&format!("[{json_step}]")).unwrap();
+        mission_to_active_goal(id, 2, "sha", &steps).unwrap()
+    };
+
+    // 1. Multi-batch refine (60 runs > 25 cap) on batch 1 -> true.
+    let mut chain = make("chain", r#"{"do": "craft", "module": "Emergency Processor", "recipe_id": 12, "runs": 60}"#);
+    assert!(goal_starts_multi_batch_craft_chain(&[chain.clone()], "chain"));
+
+    // 2. Once batch 1 has started or made runs (batches 2..N) -> false (never between batches).
+    match &mut chain.goal {
+        GoalKind::CraftOrder { runs_made, .. } => *runs_made = 25,
+        GoalKind::Sequence { steps, .. } => {
+            if let GoalKind::CraftOrder { runs_made, .. } = &mut steps[0] {
+                *runs_made = 25;
+            }
+        }
+        other => panic!("unexpected goal kind: {other:?}"),
+    }
+    assert!(!goal_starts_multi_batch_craft_chain(&[chain], "chain"));
+
+    // 3. Single-batch craft (5 runs <= 25 cap) -> false.
+    let small = make("small", r#"{"do": "craft", "module": "Emergency Printer", "recipe_id": 69, "runs": 5}"#);
+    assert!(!goal_starts_multi_batch_craft_chain(&[small], "small"));
+
+    // 4. Fire-and-leave craft (single job left running) -> false.
+    let leave = make("leave", r#"{"do": "craft", "module": "Small Assembler", "recipe_id": 12, "runs": 60, "leave": true}"#);
+    assert!(!goal_starts_multi_batch_craft_chain(&[leave], "leave"));
+}

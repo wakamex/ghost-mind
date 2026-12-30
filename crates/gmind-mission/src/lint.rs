@@ -109,7 +109,7 @@ const KNOWN_RECIPE_MAX_RUNS: &[(u64, u64)] = &[
     (356, 5),
 ];
 
-fn known_recipe_max_runs(recipe_id: u64) -> Option<u64> {
+pub(crate) fn known_recipe_max_runs(recipe_id: u64) -> Option<u64> {
     KNOWN_RECIPE_MAX_RUNS
         .binary_search_by_key(&recipe_id, |&(id, _)| id)
         .ok()

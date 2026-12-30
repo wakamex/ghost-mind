@@ -295,6 +295,76 @@ pub(crate) async fn collect_output(
     Err(err)
 }
 
+/// Minimum total cargo stacks and mergeable same-container duplicate stacks before `stack_all`
+/// runs once at the start of a multi-batch craft chain. Live logs (n=581) show `collect_output`
+/// scales by ~8-11 ms/stack (median 1.21 s at <50 stacks vs 3.79 s at 350-399 stacks).
+const CRAFT_STACK_ALL_MIN_STACKS: usize = 100;
+const CRAFT_STACK_ALL_MIN_SPLIT: usize = 40;
+
+/// Returns `Some((total_stacks, mergeable_split_stacks))` when a hold is badly split enough that
+/// one upfront `stack_all` before a multi-batch craft chain pays for itself on `collect_output`.
+/// Counts duplicates per `(container_id, type_name)` because `stack_all` only merges within a
+/// container.
+pub(crate) fn badly_split_cargo(cargo: &Value) -> Option<(usize, usize)> {
+    let items = cargo["items"].as_array()?;
+    let total = items.len();
+    if total < CRAFT_STACK_ALL_MIN_STACKS {
+        return None;
+    }
+    let mut unique = std::collections::HashSet::with_capacity(total);
+    for item in items {
+        let Some(name) = item["type_name"].as_str() else {
+            continue;
+        };
+        let container_id = item["container_id"].to_string();
+        unique.insert((container_id, name));
+    }
+    let split = total.saturating_sub(unique.len());
+    (split >= CRAFT_STACK_ALL_MIN_SPLIT).then_some((total, split))
+}
+
+/// Merges a badly split hold via `stack_all` once before a multi-batch craft chain begins. When
+/// `wait_for_settle` is true (crafts with `keep` that select explicit `item_ids`), waits briefly
+/// for stack counts to stop dropping so `start_job` does not pick stack IDs mid-merge.
+pub(crate) async fn merge_split_hold_before_craft(
+    client: &mut impl GhostClient,
+    cargo: &Value,
+    wait_for_settle: bool,
+    options: &RunOptions,
+) -> Option<(usize, usize)> {
+    let (total, split) = badly_split_cargo(cargo)?;
+    client.call("stack_all", json!({})).await.ok()?;
+    if wait_for_settle {
+        let step = if options.poll_interval.is_zero() {
+            Duration::ZERO
+        } else {
+            options
+                .poll_interval
+                .clamp(Duration::from_millis(100), Duration::from_millis(500))
+        };
+        let mut prev = total;
+        for _ in 0..4 {
+            if !step.is_zero() {
+                #[allow(clippy::disallowed_methods)]
+                tokio::time::sleep(step).await;
+            }
+            let Ok(next_cargo) = client.call("list_cargo", json!({})).await else {
+                break;
+            };
+            let next_count = next_cargo["items"].as_array().map_or(prev, Vec::len);
+            if next_count >= prev {
+                break;
+            }
+            prev = next_count;
+        }
+    }
+    options.log_decision(
+        "craft_stacked_hold",
+        json!({"stacks_before": total, "split_before": split}),
+    );
+    Some((total, split))
+}
+
 /// Starts a job, which takes nothing of the materials that `keep` names. When an input fits nothing else aboard, no
 /// job starts. Of more runs than the game takes in one job it starts as many as that, which the answer tells.
 ///
@@ -3960,5 +4030,55 @@ pub(crate) mod tests {
         assert_eq!(out["runs"], json!(25));
         assert_eq!(out["facility_cap"], json!(25));
         assert!(out.get("clipped_to_stock").is_none());
+    }
+
+    #[tokio::test]
+    async fn badly_split_cargo_and_merge_before_craft_only_trigger_on_fragmented_holds() {
+        // 1. Small hold (50 duplicate stacks) stays below the 100-stack threshold.
+        let small = json!({
+            "items": (0..50).map(|i| json!({"item_id": i, "container_id": 1, "type_name": "Silicate"})).collect::<Vec<_>>()
+        });
+        assert_eq!(badly_split_cargo(&small), None);
+
+        // 2. 100 stacks of 80 distinct types (only 20 split) stays below the 40-split threshold.
+        let diverse = json!({
+            "items": (0..100).map(|i| json!({"item_id": i, "container_id": 1, "type_name": format!("Item{}", i % 80)})).collect::<Vec<_>>()
+        });
+        assert_eq!(badly_split_cargo(&diverse), None);
+
+        // 3. 120 stacks across 2 containers of 10 types each -> 100 mergeable duplicates -> triggers.
+        let split_cargo = json!({
+            "items": (0..120).map(|i| json!({
+                "item_id": i,
+                "container_id": if i < 60 { 1 } else { 2 },
+                "type_name": format!("Ore{}", i % 10),
+            })).collect::<Vec<_>>()
+        });
+        assert_eq!(badly_split_cargo(&split_cargo), Some((120, 100)));
+
+        // Without wait_for_settle (keep empty): calls stack_all once and does not poll list_cargo.
+        let mut fast_client = MockClient::new();
+        fast_client.set_default("stack_all", json!({"ok": true}));
+        let res = merge_split_hold_before_craft(&mut fast_client, &split_cargo, false, &RunOptions::default()).await;
+        assert_eq!(res, Some((120, 100)));
+        assert_eq!(fast_client.history().iter().filter(|c| c.command == "stack_all").count(), 1);
+        assert_eq!(fast_client.history().iter().filter(|c| c.command == "list_cargo").count(), 0);
+
+        // With wait_for_settle (keep non-empty): polls list_cargo until stack count stabilizes.
+        let mut settle_client = MockClient::new();
+        settle_client.set_default("stack_all", json!({"ok": true}));
+        settle_client.push_reply(
+            "list_cargo",
+            json!({"items": (0..40).map(|i| json!({"item_id": i})).collect::<Vec<_>>()}),
+        );
+        settle_client.set_default(
+            "list_cargo",
+            json!({"items": (0..20).map(|i| json!({"item_id": i})).collect::<Vec<_>>()}),
+        );
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let res2 = merge_split_hold_before_craft(&mut settle_client, &split_cargo, true, &opts).await;
+        assert_eq!(res2, Some((120, 100)));
+        assert_eq!(settle_client.history().iter().filter(|c| c.command == "stack_all").count(), 1);
+        assert_eq!(settle_client.history().iter().filter(|c| c.command == "list_cargo").count(), 3);
     }
 }
