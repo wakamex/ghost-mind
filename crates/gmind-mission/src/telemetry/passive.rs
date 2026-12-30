@@ -1,8 +1,20 @@
 //! Legacy overview, skill and map enrichment used to run inline, even in an escape.
 //! Keep it on an independent connection with bounded, best-effort requests.
 use super::*;
-use crate::daemon::{CharacterSheetTracker, extract_system_security, summarize_scan_signatures};
+use crate::daemon::{CharacterSheetTracker, EventSignals, extract_system_security, summarize_scan_signatures};
 use gmind_client::Client;
+
+pub(crate) fn observe_skills_sheet(
+    tracker: &mut CharacterSheetTracker,
+    signals: &EventSignals,
+    sheet: &Value,
+    log: &LogSink,
+) {
+    signals.set_ascend_offered(sheet["ascend_offered"] == true);
+    for event in tracker.observe(sheet) {
+        log.write("decision", "skills_event", event);
+    }
+}
 
 pub(crate) enum Look {
     Overview,
@@ -33,7 +45,11 @@ impl LogSink {
     }
 
     /// The caller aborts the task before giving up this game session.
-    pub fn observe_beside(&self, client: &Client) -> tokio::task::JoinHandle<()> {
+    pub fn observe_beside(
+        &self,
+        client: &Client,
+        signals: Arc<EventSignals>,
+    ) -> tokio::task::JoinHandle<()> {
         let (send, mut requests) = mpsc::channel(16);
         if let Ok(mut slot) = self.source.passive.try_lock() {
             *slot = Some(send);
@@ -59,9 +75,7 @@ impl LogSink {
                     Look::Overview | Look::Nest(_) | Look::Respawn => {}
                     Look::Skills => {
                         if let Ok(sheet) = reply {
-                            for event in tracker.observe(&sheet) {
-                                log.write("decision", "skills_event", event);
-                            }
+                            observe_skills_sheet(&mut tracker, &signals, &sheet, &log);
                         }
                     }
                     Look::Scan => {

@@ -68,7 +68,9 @@ impl Connections {
                 None
             }
         };
-        let observer = log.as_ref().map(|log| log.observe_beside(&client));
+        let observer = log
+            .as_ref()
+            .map(|log| log.observe_beside(&client, Arc::clone(&signals)));
         let (ends, ended) = oneshot::channel();
         let keeper = keep_lease(keeper, controller_id, Arc::clone(&heartbeat), log.clone(), dead_man, ended);
         Ok(Self {

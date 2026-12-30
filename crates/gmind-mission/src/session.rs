@@ -1551,6 +1551,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let reason = if ended.is_err() { Wait::Disconnection } else { Wait::ManualOperatorHold };
             self.operations.pause(&self.state.goals, reason);
         }
+        self.signals.flush_pending_loss(self.options.log.as_ref());
         ended
     }
 
@@ -3213,6 +3214,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.signals.take_industry_job_ready() {
             self.ship.machines_tick = 0;
         }
+        if self.signals.has_pending_loss() {
+            let respawn = self.client.call("get_respawn_state", json!({})).await.ok();
+            self.signals.resolve_pending_loss(
+                respawn.as_ref(),
+                (now_ms() / 1_000) as i64,
+                self.ship.system,
+                self.options.log.as_ref(),
+            );
+        }
         if self.daemon.is_some()
             && self.signals.take_respawn_event()
             && self
@@ -3786,6 +3796,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Reads the character sheet, and logs what has changed on it.
     async fn read_character_sheet(&mut self) -> Option<Value> {
         let sheet = self.client.call("get_character_sheet", json!({})).await.ok()?;
+        self.signals.set_ascend_offered(sheet["ascend_offered"] == true);
         for event in self.sheet_tracker.observe(&sheet) {
             self.options.log_decision("skills_event", event);
         }

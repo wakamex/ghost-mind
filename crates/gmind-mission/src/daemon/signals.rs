@@ -4,6 +4,23 @@ use tokio::time::Instant;
 
 /// How long a post-gate-jump cloak lasts (60 s server timer plus a small margin).
 const GATE_CLOAK_DURATION: Duration = Duration::from_secs(65);
+/// Minimum age (seconds) of `get_respawn_state.death.died_at` required to prove that a
+/// `ship_lost` / `death_screen` burst while `ascend_offered == true` came from an Ascend rather
+/// than a fresh ship destruction.
+const ASCEND_STALE_DEATH_MIN_AGE_S: i64 = 600;
+/// Maximum time to hold a deferred `ship_lost` / `death_screen` waiting for `get_respawn_state`
+/// to confirm an Ascend before failing safe and logging it as a real ship loss.
+const PENDING_SHIP_LOSS_TIMEOUT: Duration = Duration::from_secs(8);
+/// Window after confirming an Ascend during which a trailing Pipe 1 `death_screen` (or duplicate
+/// `ship_lost`) from the same Ascend burst is suppressed instead of leaking as a fresh loss.
+/// Cleared immediately on any combat hit, `attacked_by`, or `hull_low` signal.
+const ASCEND_SUPPRESS_TRAILING_WINDOW: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+struct PendingShipLoss {
+    started_at: Instant,
+    events: Vec<(u64, String, Value, Option<f64>)>,
+}
 
 /// A jump through a gate, by the ids of the two systems and the name of the second.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +45,14 @@ pub struct EventSignals {
     pub scan_finished: AtomicBool,
     /// Whether a `death_screen` or `respawn_map` event arrived on Pipe 1.
     pub respawn_event: AtomicBool,
+    /// Whether the character sheet recently reported `ascend_offered: true`.
+    ascend_offered: AtomicBool,
+    /// Deferred `ship_lost` / `death_screen` Pipe 1 events held briefly when `ascend_offered` is
+    /// true and no combat/hull warning was active, until `get_respawn_state` confirms Ascend vs loss.
+    pending_loss: Mutex<Option<PendingShipLoss>>,
+    /// Short suppression deadline after confirming an Ascend so a trailing Pipe 1 `death_screen`
+    /// arriving milliseconds after `resolve_pending_loss` does not leak as a real death.
+    ascend_suppressed_until: Mutex<Option<Instant>>,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
     /// How many [`NeedsAnswers`] there are.
@@ -228,6 +253,9 @@ impl EventSignals {
                 self.respawn_event.store(true, Ordering::Release);
                 urgent_wake = true;
             }
+            "ship_lost" if self.ascend_offered.load(Ordering::Acquire) => {
+                urgent_wake = true;
+            }
             _ => {}
         }
         if let Ok(mut wrecks) = self.wrecks.lock() {
@@ -245,6 +273,27 @@ impl EventSignals {
             self.wake.notify_one();
         }
         if let Some(s) = sink {
+            if self.tells_of_hit() {
+                self.clear_ascend_suppression();
+                self.flush_pending_loss(Some(s));
+            }
+            if matches!(event_name, "ship_lost" | "death_screen") && !self.tells_of_hit() {
+                if self.is_ascend_suppressed() {
+                    return;
+                }
+                if self.ascend_offered.load(Ordering::Acquire)
+                    && let Ok(mut pending) = self.pending_loss.lock()
+                {
+                    let entry = pending.get_or_insert_with(|| PendingShipLoss {
+                        started_at: Instant::now(),
+                        events: Vec::new(),
+                    });
+                    entry
+                        .events
+                        .push((observed_us, event_name.to_owned(), payload, game_time));
+                    return;
+                }
+            }
             s.event_at(observed_us, event_name, payload.clone(), game_time);
             if let Some(skills_ev) = classify_skills_pipe_event(event_name, &payload) {
                 s.write("decision", "skills_event", skills_ev);
@@ -266,6 +315,128 @@ impl EventSignals {
                     }),
                 );
             }
+        }
+    }
+
+    /// Updates whether the character sheet currently offers Ascension.
+    pub fn set_ascend_offered(&self, offered: bool) {
+        self.ascend_offered.store(offered, Ordering::Release);
+    }
+
+    fn is_ascend_suppressed(&self) -> bool {
+        self.ascend_suppressed_until
+            .lock()
+            .ok()
+            .and_then(|until| *until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn clear_ascend_suppression(&self) {
+        if let Ok(mut until) = self.ascend_suppressed_until.lock() {
+            *until = None;
+        }
+    }
+
+    /// True while a `ship_lost` / `death_screen` burst is awaiting Ascend-vs-loss confirmation.
+    pub fn has_pending_loss(&self) -> bool {
+        self.pending_loss
+            .lock()
+            .is_ok_and(|pending| pending.is_some())
+    }
+
+    /// Resolves a deferred `ship_lost` / `death_screen` burst using `get_respawn_state`.
+    ///
+    /// Positive proof of Ascend requires `phase == "death_screen"` AND a parseable `death.died_at`
+    /// strictly older than `ASCEND_STALE_DEATH_MIN_AGE_S` (the game replays the previous real death
+    /// on Ascend). Any fresh death, missing/unparseable timestamp on `death_screen`, active combat,
+    /// or timeout fails safe and emits the original `ship_lost` and `death_screen` events.
+    pub fn resolve_pending_loss(
+        &self,
+        respawn: Option<&Value>,
+        now_s: i64,
+        solar_system_id: Option<u64>,
+        sink: Option<&LogSink>,
+    ) -> bool {
+        if self.tells_of_hit() {
+            self.clear_ascend_suppression();
+            self.flush_pending_loss(sink);
+            return false;
+        }
+        let Ok(mut guard) = self.pending_loss.lock() else {
+            return false;
+        };
+        let Some(pending) = guard.as_ref() else {
+            return false;
+        };
+        let phase = respawn.and_then(|r| r["phase"].as_str());
+        if phase == Some("death_screen") {
+            let died_at_str = respawn.and_then(|r| r["death"]["died_at"].as_str());
+            let died_at_s = died_at_str.and_then(parse_death_timestamp_utc_s);
+            if let Some(died_s) = died_at_s {
+                let age_s = now_s.saturating_sub(died_s);
+                if age_s > ASCEND_STALE_DEATH_MIN_AGE_S {
+                    let held = guard.take().expect("checked Some");
+                    drop(guard);
+                    self.ascend_offered.store(false, Ordering::Release);
+                    if let Ok(mut until) = self.ascend_suppressed_until.lock() {
+                        *until = Some(Instant::now() + ASCEND_SUPPRESS_TRAILING_WINDOW);
+                    }
+                    let ship_item_id = held
+                        .events
+                        .iter()
+                        .find(|(_, name, _, _)| name == "ship_lost")
+                        .and_then(|(_, _, payload, _)| payload.get("ship_item_id").cloned())
+                        .filter(|v| !v.is_null());
+                    if let Some(s) = sink {
+                        s.write(
+                            "decision",
+                            "pilot_ascended",
+                            json!({
+                                "ship_item_id": ship_item_id,
+                                "solar_system_id": solar_system_id,
+                                "stale_died_at": died_at_str,
+                                "stale_death_age_s": age_s,
+                            }),
+                        );
+                        s.write(
+                            "decision",
+                            "skills_event",
+                            json!({
+                                "event_type": "ascend",
+                                "source": "pipe1",
+                            }),
+                        );
+                    }
+                    return true;
+                }
+            }
+            // Fresh death timestamp or missing/unparseable died_at on death_screen -> real loss.
+            let held = guard.take().expect("checked Some");
+            drop(guard);
+            self.ascend_offered.store(false, Ordering::Release);
+            emit_deferred_loss_events(held.events, sink);
+            return false;
+        }
+
+        // Stay pending while phase is "none" / "dying" / absent until "death_screen" or timeout.
+        if pending.started_at.elapsed() >= PENDING_SHIP_LOSS_TIMEOUT {
+            let held = guard.take().expect("checked Some");
+            drop(guard);
+            self.ascend_offered.store(false, Ordering::Release);
+            emit_deferred_loss_events(held.events, sink);
+        }
+        false
+    }
+
+    /// Fail-safe flush of any unresolved deferred `ship_lost` / `death_screen` events on shutdown
+    /// or disconnect so a real loss is never silently dropped.
+    pub fn flush_pending_loss(&self, sink: Option<&LogSink>) {
+        if let Ok(mut guard) = self.pending_loss.lock()
+            && let Some(held) = guard.take()
+        {
+            drop(guard);
+            self.ascend_offered.store(false, Ordering::Release);
+            emit_deferred_loss_events(held.events, sink);
         }
     }
 
@@ -854,5 +1025,263 @@ pub fn extract_system_security(map_info: &Value) -> (Option<String>, Option<Valu
         }
     }
     (name, security, status)
+}
+
+fn emit_deferred_loss_events(events: Vec<(u64, String, Value, Option<f64>)>, sink: Option<&LogSink>) {
+    let Some(s) = sink else { return };
+    for (observed_us, event_name, payload, game_time) in events {
+        s.event_at(observed_us, &event_name, payload.clone(), game_time);
+        if let Some(skills_ev) = classify_skills_pipe_event(&event_name, &payload) {
+            s.write("decision", "skills_event", skills_ev);
+        }
+    }
+}
+
+/// Parses a `get_respawn_state.death.died_at` UTC timestamp in `DD-MM-YYYY HH:MM:SS` or
+/// `YYYY-MM-DD[T ]HH:MM:SS[Z]` format into Unix seconds.
+pub fn parse_death_timestamp_utc_s(raw: &str) -> Option<i64> {
+    let s = raw.trim().strip_suffix('Z').unwrap_or(raw.trim());
+    let (date_part, time_part) = s.split_once(' ').or_else(|| s.split_once('T'))?;
+    let mut d = date_part.split('-');
+    let p0 = d.next()?;
+    let p1 = d.next()?;
+    let p2 = d.next()?;
+    if d.next().is_some() {
+        return None;
+    }
+    let (year, month, day): (i64, u32, u32) = if p0.len() == 4 {
+        (p0.parse().ok()?, p1.parse().ok()?, p2.parse().ok()?)
+    } else if p2.len() == 4 {
+        (p2.parse().ok()?, p1.parse().ok()?, p0.parse().ok()?)
+    } else {
+        return None;
+    };
+    if !(2020..=2100).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let mut t = time_part.split(':');
+    let hour: u32 = t.next()?.parse().ok()?;
+    let min: u32 = t.next()?.parse().ok()?;
+    let sec_part = t.next()?.split('.').next()?;
+    let sec: u32 = sec_part.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Civil date to days since 1970-01-01 (Howard Hinnant algorithm).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))
+}
+
+#[cfg(test)]
+mod ascend_tests {
+    use super::*;
+
+    fn sink_in(tag: &str) -> (PathBuf, LogSink) {
+        let dir = std::env::temp_dir().join(format!("gmind-ascend-{tag}-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("watch.ndjson");
+        let sink = LogSink::spawn(&path, "test").unwrap();
+        (dir, sink)
+    }
+
+    fn read_records(dir: &Path) -> Vec<Value> {
+        let raw = std::fs::read_to_string(dir.join("watch.ndjson")).unwrap_or_default();
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn parse_death_timestamp_handles_game_and_iso_formats() {
+        assert_eq!(parse_death_timestamp_utc_s("24-12-2026 19:57:10"), Some(1_798_142_230));
+        assert_eq!(parse_death_timestamp_utc_s("2026-12-24 19:57:10"), Some(1_798_142_230));
+        assert_eq!(parse_death_timestamp_utc_s("2026-12-24T19:57:10Z"), Some(1_798_142_230));
+        assert!(parse_death_timestamp_utc_s("29-02-2028 00:00:00").is_some());
+        assert_eq!(parse_death_timestamp_utc_s("29-02-2026 00:00:00"), None);
+        assert_eq!(parse_death_timestamp_utc_s("not-a-date"), None);
+    }
+
+    #[test]
+    fn ascend_with_stale_death_emits_pilot_ascended_instead_of_ship_lost_and_death_screen() {
+        let (dir, sink) = sink_in("stale");
+        let signals = EventSignals::new();
+        signals.set_ascend_offered(true);
+
+        signals.ingest(
+            &json!({"event": "ship_lost", "payload": {"ship_item_id": 42_000_001}}),
+            Some(&sink),
+        );
+        signals.ingest(
+            &json!({"event": "death_screen", "payload": {"cause": "NPC Guard", "title": "Shell Expired"}}),
+            Some(&sink),
+        );
+        assert!(signals.has_pending_loss());
+        // Still dying (even if a previous death's died_at is still present on the response)
+        // must wait for phase == "death_screen" instead of confirming Ascend early.
+        assert!(!signals.resolve_pending_loss(
+            Some(&json!({
+                "phase": "dying",
+                "death": {"cause": "NPC Guard", "died_at": "24-12-2026 19:57:10"}
+            })),
+            1_798_603_850,
+            Some(30_000_001),
+            Some(&sink),
+        ));
+        assert!(signals.has_pending_loss());
+        // Death screen shows 5-day-old previous death -> confirmed Ascend.
+        assert!(signals.resolve_pending_loss(
+            Some(&json!({
+                "phase": "death_screen",
+                "death": {"cause": "NPC Guard", "died_at": "24-12-2026 19:57:10"}
+            })),
+            1_798_603_850,
+            Some(30_000_001),
+            Some(&sink),
+        ));
+        assert!(!signals.has_pending_loss());
+        // Trailing Pipe 1 death_screen arriving right after pilot_ascended is suppressed.
+        signals.ingest(
+            &json!({"event": "death_screen", "payload": {"cause": "NPC Guard", "title": "Shell Expired"}}),
+            Some(&sink),
+        );
+        sink.flush();
+        drop(sink);
+
+        let recs = read_records(&dir);
+        assert!(recs.iter().all(|r| r["name"] != "ship_lost"), "must not emit ship_lost on Ascend: {recs:?}");
+        assert!(recs.iter().all(|r| r["name"] != "death_screen"), "must not emit death_screen on Ascend: {recs:?}");
+        assert!(
+            recs.iter().all(|r| !(r["name"] == "skills_event" && r["payload"]["event_type"] == "death_screen")),
+            "must not leak death_screen skills_event on Ascend: {recs:?}"
+        );
+        let ascended = recs.iter().find(|r| r["name"] == "pilot_ascended").expect("pilot_ascended missing");
+        assert_eq!(ascended["payload"]["ship_item_id"], json!(42_000_001));
+        assert_eq!(ascended["payload"]["stale_died_at"], json!("24-12-2026 19:57:10"));
+        assert!(recs.iter().any(|r| r["name"] == "skills_event" && r["payload"]["event_type"] == "ascend"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_ship_loss_without_ascend_or_with_fresh_death_or_combat_or_uncertainty_is_reported() {
+        // 1. ascend_offered=false -> logged immediately.
+        let (dir1, sink1) = sink_in("no_offer");
+        let s1 = EventSignals::new();
+        s1.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 1}}), Some(&sink1));
+        assert!(!s1.has_pending_loss());
+        sink1.flush();
+        drop(sink1);
+        assert!(read_records(&dir1).iter().any(|r| r["name"] == "ship_lost"));
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. ascend_offered=true + fresh died_at (30 s old) -> flushes real ship_lost + death_screen.
+        let (dir2, sink2) = sink_in("fresh");
+        let s2 = EventSignals::new();
+        s2.set_ascend_offered(true);
+        s2.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 2}}), Some(&sink2));
+        s2.ingest(&json!({"event": "death_screen", "payload": {"cause": "Raider"}}), Some(&sink2));
+        assert!(!s2.resolve_pending_loss(
+            Some(&json!({"phase": "death_screen", "death": {"died_at": "24-12-2026 19:57:10"}})),
+            1_798_142_260,
+            Some(30_000_002),
+            Some(&sink2),
+        ));
+        assert!(!s2.has_pending_loss());
+        sink2.flush();
+        drop(sink2);
+        let recs2 = read_records(&dir2);
+        assert!(recs2.iter().any(|r| r["name"] == "ship_lost"));
+        assert!(recs2.iter().any(|r| r["name"] == "death_screen"));
+        assert!(recs2.iter().all(|r| r["name"] != "pilot_ascended"));
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. ascend_offered=true + active hull_low -> logged immediately without deferring.
+        let (dir3, sink3) = sink_in("combat");
+        let s3 = EventSignals::new();
+        s3.set_ascend_offered(true);
+        s3.ingest(&json!({"event": "hull_low", "payload": {}}), Some(&sink3));
+        s3.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 3}}), Some(&sink3));
+        assert!(!s3.has_pending_loss());
+        sink3.flush();
+        drop(sink3);
+        assert!(read_records(&dir3).iter().any(|r| r["name"] == "ship_lost"));
+        let _ = std::fs::remove_dir_all(&dir3);
+
+        // 4. Uncertain death_screen (missing died_at) -> fails safe and flushes ship_lost.
+        let (dir4, sink4) = sink_in("uncertain");
+        let s4 = EventSignals::new();
+        s4.set_ascend_offered(true);
+        s4.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 4}}), Some(&sink4));
+        assert!(!s4.resolve_pending_loss(
+            Some(&json!({"phase": "death_screen", "death": {}})),
+            1_798_603_850,
+            Some(30_000_004),
+            Some(&sink4),
+        ));
+        sink4.flush();
+        drop(sink4);
+        let recs4 = read_records(&dir4);
+        assert!(recs4.iter().any(|r| r["name"] == "ship_lost"));
+        assert!(recs4.iter().all(|r| r["name"] != "pilot_ascended"));
+        let _ = std::fs::remove_dir_all(&dir4);
+
+        // 5. Disconnect / shutdown flush -> emits pending ship_lost.
+        let (dir5, sink5) = sink_in("flush");
+        let s5 = EventSignals::new();
+        s5.set_ascend_offered(true);
+        s5.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 5}}), Some(&sink5));
+        s5.flush_pending_loss(Some(&sink5));
+        assert!(!s5.has_pending_loss());
+        sink5.flush();
+        drop(sink5);
+        assert!(read_records(&dir5).iter().any(|r| r["name"] == "ship_lost"));
+        let _ = std::fs::remove_dir_all(&dir5);
+
+        // 6. attacked_by arriving while ship_lost is pending flushes ship_lost immediately, and
+        //    attacked_by before ship_lost prevents deferring at all.
+        let (dir6, sink6) = sink_in("attacked_mid_pending");
+        let s6 = EventSignals::new();
+        s6.set_ascend_offered(true);
+        s6.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 6}}), Some(&sink6));
+        assert!(s6.has_pending_loss());
+        s6.ingest(&json!({"event": "attacked_by", "payload": {"ball_id": "99"}}), Some(&sink6));
+        assert!(!s6.has_pending_loss(), "combat arriving mid-pending must flush immediately");
+        sink6.flush();
+        drop(sink6);
+        assert!(read_records(&dir6).iter().any(|r| r["name"] == "ship_lost"));
+        let _ = std::fs::remove_dir_all(&dir6);
+
+        // 7. Passive Look::Skills handler populates ascend_offered on EventSignals.
+        let (dir7, sink7) = sink_in("passive_skills");
+        let s7 = EventSignals::new();
+        let mut tracker = CharacterSheetTracker::default();
+        crate::telemetry::observe_skills_sheet(
+            &mut tracker,
+            &s7,
+            &json!({"ascend_offered": true, "character_id": 7}),
+            &sink7,
+        );
+        s7.ingest(&json!({"event": "ship_lost", "payload": {"ship_item_id": 7}}), Some(&sink7));
+        assert!(s7.has_pending_loss(), "passive Look::Skills must wire ascend_offered");
+        let _ = std::fs::remove_dir_all(&dir7);
+    }
 }
 

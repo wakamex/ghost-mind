@@ -925,6 +925,15 @@ pub async fn run_shadow_session(
             let _ = client.call("list_overview", json!({})).await;
         }
 
+        if signals.has_pending_loss() {
+            let respawn = client.call("get_respawn_state", json!({})).await.ok();
+            signals.resolve_pending_loss(
+                respawn.as_ref(),
+                (now_ms() / 1_000) as i64,
+                Some(snap.solar_system_id),
+                Some(sink),
+            );
+        }
         // Passive 60 s `get_character_sheet`, `get_respawn_state`, and `list_nest` (when fitted) polls
         // for full-precision skills/memories/respawn telemetry.
         if last_character_sheet_at
@@ -932,6 +941,7 @@ pub async fn run_shadow_session(
         {
             last_character_sheet_at = Some(Instant::now());
             if let Ok(sheet) = client.call("get_character_sheet", json!({})).await {
+                signals.set_ascend_offered(sheet["ascend_offered"] == true);
                 for ev in character_sheet_tracker.observe(&sheet) {
                     sink.write("decision", "skills_event", ev);
                 }
@@ -990,6 +1000,7 @@ pub async fn run_shadow_session(
         }
     }
 
+    signals.flush_pending_loss(Some(sink));
     Ok(ShadowReport {
         ticks,
         events_received: signals.events_received.load(Ordering::Relaxed),

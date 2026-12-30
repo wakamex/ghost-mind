@@ -22,6 +22,8 @@ mod operations;
 mod passive;
 pub(crate) use passive::Look;
 #[cfg(test)]
+pub(crate) use passive::observe_skills_sheet;
+#[cfg(test)]
 mod reliability;
 pub(crate) use operations::{Action, Interval, Operations, Wait};
 use std::sync::atomic::{AtomicU64, Ordering};
