@@ -1,0 +1,53 @@
+name: Set up Rust toolchain and cache
+description: Configure optional Windows CI runner Defender exclusions and lld-link, install pinned Rust toolchain, and restore scoped cargo cache.
+
+inputs:
+  components:
+    description: Optional rustup components (for example, clippy)
+    required: false
+    default: ""
+  cache-key:
+    description: Shared rust-cache key separating dev/test, lint, and release profiles
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Exclude CI build paths from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $paths = @(
+          $env:GITHUB_WORKSPACE,
+          $env:CARGO_HOME,
+          $env:RUSTUP_HOME,
+          $env:TEMP,
+          "$env:USERPROFILE\.cargo",
+          "$env:USERPROFILE\.rustup"
+        ) | Where-Object { $_ } | Select-Object -Unique
+        foreach ($p in $paths) {
+          try {
+            Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+          } catch {
+            Write-Host "Skipping Defender exclusion for ${p}: $($_.Exception.Message)"
+          }
+        }
+    - name: Use lld-link on Windows when available
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $llvmBin = "C:\Program Files\LLVM\bin"
+        if ((Test-Path "$llvmBin\lld-link.exe") -and ($env:PATH -notlike "*$llvmBin*")) {
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          $env:PATH = "$llvmBin;$env:PATH"
+        }
+        if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link"
+          Write-Host "Configured CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link"
+        }
+    - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      with:
+        components: ${{ inputs.components }}
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache-key }}

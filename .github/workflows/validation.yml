@@ -7,38 +7,90 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  lint:
+    name: lint (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+          cache-key: lint-x86_64-unknown-linux-gnu
+      - name: Check gmind feature isolation
+        run: |
+          set -euo pipefail
+          cargo check -p gmind --no-default-features --locked
+          cargo check -p gmind --all-features --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            ext: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test-${{ matrix.target }}
+      - name: Test workspace
+        shell: bash
+        run: cargo test --workspace --locked
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
             bin: gmind
           - os: macos-15
             target: aarch64-apple-darwin
-            ext: tar.gz
             bin: gmind
           - os: windows-2025
             target: x86_64-pc-windows-msvc
-            ext: zip
             bin: gmind.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/check-platform
+      - uses: ./.github/actions/setup-rust
         with:
-          target: ${{ matrix.target }}
-          ext: ${{ matrix.ext }}
-          bin: ${{ matrix.bin }}
+          cache-key: release-${{ matrix.target }}
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --bin gmind
+      - name: Lint bundled missions
+        shell: bash
+        env:
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          missions=(missions/*.py missions/*.json)
+          test "${#missions[@]}" -gt 0
+          for m in "${missions[@]}"; do
+            "./target/release/${BIN}" lint --strict "$m"
+          done
 
   validate:
     name: validate
     if: always()
-    needs: [check]
+    needs: [lint, test, build]
     runs-on: ubuntu-24.04
     steps:
       - uses: wakamex/release-actions/validate-gate@stable

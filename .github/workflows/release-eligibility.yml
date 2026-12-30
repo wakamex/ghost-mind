@@ -10,52 +10,206 @@ permissions:
   contents: read
 
 jobs:
-  check-linux:
-    name: release-eligible / check (ubuntu-24.04)
+  lint:
+    name: release-eligible / lint (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/check-platform
+      - uses: ./.github/actions/setup-rust
         with:
-          target: x86_64-unknown-linux-gnu
-          ext: tar.gz
-          bin: gmind
+          components: clippy
+          cache-key: lint-x86_64-unknown-linux-gnu
+      - name: Check gmind feature isolation
+        run: |
+          set -euo pipefail
+          cargo check -p gmind --no-default-features --locked
+          cargo check -p gmind --all-features --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  check-windows:
-    name: release-eligible / check (windows-2025)
+  test-linux:
+    name: release-eligible / test (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test-x86_64-unknown-linux-gnu
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+  test-windows:
+    name: release-eligible / test (windows-2025)
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/check-platform
+      - uses: ./.github/actions/setup-rust
         with:
-          target: x86_64-pc-windows-msvc
-          ext: zip
-          bin: gmind.exe
+          cache-key: test-x86_64-pc-windows-msvc
+      - name: Test workspace
+        shell: bash
+        run: cargo test --workspace --locked
 
-  check-macos:
-    name: release-eligible / check (macos-15)
+  test-macos:
+    name: release-eligible / test (macos-15)
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/check-platform
+      - uses: ./.github/actions/setup-rust
         with:
-          target: aarch64-apple-darwin
-          ext: tar.gz
-          bin: gmind
+          cache-key: test-aarch64-apple-darwin
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+  build-linux:
+    name: release-eligible / build (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-x86_64-unknown-linux-gnu
+      - name: Build release binary
+        run: cargo build --release --locked --bin gmind
+      - name: Lint bundled missions
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          missions=(missions/*.py missions/*.json)
+          test "${#missions[@]}" -gt 0
+          for m in "${missions[@]}"; do
+            ./target/release/gmind lint --strict "$m"
+          done
+      - name: Package edge archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          stage="gmind-edge-${short_sha}-x86_64-unknown-linux-gnu"
+          mkdir -p "$stage" edge-out
+          cp target/release/gmind "$stage/gmind"
+          cp LICENSE THIRD_PARTY_LICENSES.txt "$stage/"
+          chmod 0755 "$stage/gmind"
+          tar -czf "edge-out/${stage}.tar.gz" "$stage"
+          (cd edge-out && sha256sum "${stage}.tar.gz" > SHA256SUMS)
+      - name: Upload edge build artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gmind-edge-x86_64-unknown-linux-gnu
+          path: edge-out/
+          retention-days: 14
+          if-no-files-found: error
+
+  build-windows:
+    name: release-eligible / build (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-x86_64-pc-windows-msvc
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --bin gmind
+      - name: Lint bundled missions
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          missions=(missions/*.py missions/*.json)
+          test "${#missions[@]}" -gt 0
+          for m in "${missions[@]}"; do
+            ./target/release/gmind.exe lint --strict "$m"
+          done
+      - name: Package edge archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = (git rev-parse --short=7 HEAD).Trim()
+          $stage = "gmind-edge-$shortSha-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path $stage, edge-out | Out-Null
+          Copy-Item "target/release/gmind.exe" "$stage/gmind.exe"
+          Copy-Item LICENSE, THIRD_PARTY_LICENSES.txt "$stage/"
+          $zipPath = "edge-out/$stage.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $stage.zip" | Set-Content -NoNewline -Encoding ascii -Path "edge-out/SHA256SUMS"
+      - name: Upload edge build artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gmind-edge-x86_64-pc-windows-msvc
+          path: edge-out/
+          retention-days: 14
+          if-no-files-found: error
+
+  build-macos:
+    name: release-eligible / build (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-aarch64-apple-darwin
+      - name: Build release binary
+        run: cargo build --release --locked --bin gmind
+      - name: Lint bundled missions
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          missions=(missions/*.py missions/*.json)
+          test "${#missions[@]}" -gt 0
+          for m in "${missions[@]}"; do
+            ./target/release/gmind lint --strict "$m"
+          done
+      - name: Package edge archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          stage="gmind-edge-${short_sha}-aarch64-apple-darwin"
+          mkdir -p "$stage" edge-out
+          cp target/release/gmind "$stage/gmind"
+          cp LICENSE THIRD_PARTY_LICENSES.txt "$stage/"
+          chmod 0755 "$stage/gmind"
+          tar -czf "edge-out/${stage}.tar.gz" "$stage"
+          (cd edge-out && shasum -a 256 "${stage}.tar.gz" > SHA256SUMS)
+      - name: Upload edge build artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gmind-edge-aarch64-apple-darwin
+          path: edge-out/
+          retention-days: 14
+          if-no-files-found: error
 
   edge:
     name: Publish edge build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-windows]
+    needs: [lint, test-windows, build-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -99,7 +253,7 @@ jobs:
             echo "$tag is already published"
             exit 0
           fi
-          printf '%s\n\nTest build of commit %s for `gmind update --edge`. Published as soon as the Windows check passed; remaining platform checks complete under `release-eligible / validate`.\n' "${MESSAGE%%$'\n'*}" "$GITHUB_SHA" > notes.md
+          printf '%s\n\nTest build of commit %s for `gmind update --edge`. Published as soon as the Windows build, Windows tests, and lint passed; remaining platform checks complete under `release-eligible / validate`.\n' "${MESSAGE%%$'\n'*}" "$GITHUB_SHA" > notes.md
           gh release create "$tag" assets/* --prerelease --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md
       - name: Keep the ten newest edge builds
         continue-on-error: true
@@ -112,7 +266,7 @@ jobs:
   validate:
     name: release-eligible / validate
     if: always()
-    needs: [check-linux, check-windows, check-macos]
+    needs: [lint, test-linux, test-windows, test-macos, build-linux, build-windows, build-macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: wakamex/release-actions/validate-gate@stable
