@@ -42,8 +42,11 @@ pub const VALID_SCOPES: &[&str] = &[
 /// An open, handshaken connection to one running EVE Frontier client.
 pub struct Client {
     endpoint: Endpoint,
-    /// None once an answer has not come in time.
+    /// None once an answer has not come in time or the connection failed.
     transport: Option<Transport>,
+    /// Why `transport` was closed, preserved so subsequent calls report the real cause instead of
+    /// assuming a timeout.
+    close_reason: Option<String>,
     auth: Option<Value>,
     control: Arc<Mutex<Option<Value>>>,
     /// Where it lends its lease, and borrows that of another program.
@@ -71,6 +74,7 @@ impl Client {
     async fn open(endpoint: Endpoint) -> Result<Self> {
         let mut client = Self {
             transport: Some(Transport::connect(&endpoint).await?),
+            close_reason: None,
             endpoint,
             auth: None,
             control: Arc::default(),
@@ -215,7 +219,16 @@ impl Client {
         take: impl Fn(Value) -> Option<T>,
     ) -> Result<T> {
         let encoded = Transport::encode_json(message)?;
-        let mut transport = self.transport.take().context(NO_CONNECTION)?;
+        let mut transport = self.transport.take().with_context(|| {
+            self.close_reason
+                .clone()
+                .unwrap_or_else(|| NO_CONNECTION.to_owned())
+        })?;
+        // If this future is dropped before completing (for example on step cancel), preserve the
+        // true cause so follow-up calls do not blame an unanswered game timeout.
+        self.close_reason = Some(format!(
+            "the connection was closed after an interrupted call to {asked}"
+        ));
         let answer = async {
             transport.write_encoded(&encoded).await?;
             loop {
@@ -225,11 +238,20 @@ impl Client {
             }
         };
         if let Ok(result) = tokio::time::timeout(limit, answer).await {
-            if result.is_ok() {
-                self.transport = Some(transport);
+            match &result {
+                Ok(_) => {
+                    self.transport = Some(transport);
+                    self.close_reason = None;
+                }
+                Err(err) => {
+                    self.close_reason = Some(format!(
+                        "the connection was closed after {asked} failed: {err}"
+                    ));
+                }
             }
             return result;
         }
+        self.close_reason = Some(NO_CONNECTION.to_owned());
         bail!("the game gave no answer to {asked} within {} s", limit.as_secs_f64())
     }
 
@@ -1184,7 +1206,38 @@ mod unix_tests {
         assert!(cancelled.is_err(), "silent server should cause caller timeout/drop");
         assert!(client.transport.is_none(), "dropping exchange mid-read must close the transport");
         let follow_up = client.call("get_temperature", json!({})).await.unwrap_err();
-        assert!(follow_up.to_string().contains(NO_CONNECTION), "{follow_up:#}");
+        assert!(
+            follow_up.to_string().contains("interrupted call to loot"),
+            "{follow_up:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_close_preserves_real_cause_on_follow_up_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("close.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_frame(&mut stream).await.unwrap();
+            write_frame(
+                &mut stream,
+                &json!({"jsonrpc": "2.0", "id": req["id"], "result": {"protocol": 1}}),
+            )
+            .await;
+            // Read the next call and immediately close the socket without replying.
+            let _ = read_frame(&mut stream).await;
+            drop(stream);
+        });
+        let mut client = Client::connect_unix(&sock).await.unwrap();
+        let first = client.call("get_ship_state", json!({})).await.unwrap_err();
+        assert!(first.to_string().contains("closed the Ghost Protocol"), "{first:#}");
+        let second = client.call("stop", json!({})).await.unwrap_err();
+        assert!(
+            second.to_string().contains("closed the Ghost Protocol"),
+            "follow-up call must preserve close reason instead of blaming timeout: {second:#}"
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

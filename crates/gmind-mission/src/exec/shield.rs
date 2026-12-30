@@ -156,7 +156,7 @@ async fn see(client: &mut impl GhostClient) -> Result<Seen> {
         module_id: shield["module_id"].clone(),
         is_up: shield["active"] == true,
         cools: shield["cooldown"] == true,
-        can_move: ship["max_speed"] != 0.0,
+        can_move: ship["max_speed"].as_f64().is_some_and(|v| v > 0.0),
     })
 }
 
@@ -252,6 +252,11 @@ pub(crate) async fn execute_shield(
     let (goes, command) = if up { ("up", "activate_module") } else { ("down", "deactivate_module") };
     let mut seen = see(client).await?;
     let is_ordered = seen.is_up != up;
+    // The game client can leave `get_ship_state.max_speed` stale nonzero while a Displacement
+    // Shield is raised. When lowering from that state, do not exit after 1 s on the stale value:
+    // wait until `max_speed` drops to 0 and returns > 0, or until the ~11-12 s drop cycle settles
+    // and a fresh post-drop read reports `max_speed > 0`.
+    let stale_max_speed_while_up = is_ordered && !up && seen.can_move;
     let step_started = Instant::now();
     let (start_sys, start_pos) = if is_ordered && up {
         let initial = ctx.read(client).await?;
@@ -326,7 +331,17 @@ pub(crate) async fn execute_shield(
     let ends = wait_started + MOVES_WITHIN;
     let mut nudged_stop = false;
     let mut confirmed_by_active = false;
-    while seen.can_move == up {
+    let mut saw_zero_after_deactivate = !stale_max_speed_while_up;
+    const SHIELD_DROP_SETTLE: Duration = Duration::from_secs(12);
+    loop {
+        if !up && !seen.can_move {
+            saw_zero_after_deactivate = true;
+        }
+        let drop_still_settling =
+            !up && !saw_zero_after_deactivate && wait_started.elapsed() < SHIELD_DROP_SETTLE;
+        if seen.can_move != up && !drop_still_settling {
+            break;
+        }
         if up {
             let cur = ctx.read(client).await?;
             if moved_by_cast(start_sys, start_pos, &cur, client, step_started)
@@ -713,5 +728,69 @@ mod tests {
             .expect_err("shield down with max_speed stuck at 0 must still fail")
             .to_string();
         assert!(err.contains("does not show it"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_max_speed_while_up_waits_for_drop_and_order_flight_retries_max_speed_zero() {
+        let opts = RunOptions::default();
+        // 1. Stale nonzero max_speed while shield is active must not let `shield down` finish in 1 s.
+        let mut stale_down = AdvancingMock(gmind_client::MockClient::new());
+        crate::runner::tests::seed_safe_space(&mut stale_down.0);
+        stale_down.0.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.9}),
+        );
+        stale_down.0.push_reply(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": true, "cooldown": false}
+            ]}),
+        );
+        stale_down.0.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": true}
+            ]}),
+        );
+        stale_down.0.set_default("deactivate_module", json!({"ok": true}));
+
+        let began = Instant::now();
+        let out = execute_shield(&mut stale_down, false, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect("shield down after stale max_speed must settle cleanly");
+        assert_eq!(out["shield"], "down");
+        assert!(
+            began.elapsed() >= Duration::from_secs(12),
+            "must wait out the shield drop settle window instead of finishing after {:?}",
+            began.elapsed()
+        );
+
+        // 2. If `fly_to` hits `Max speed is 0` while a fitted shield is inactive (spinning down),
+        //    `order_flight` waits and retries until movement unlocks.
+        let mut retry_mock = AdvancingMock(gmind_client::MockClient::new());
+        retry_mock.0.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": true}
+            ]}),
+        );
+        retry_mock.0.push_error(
+            "fly_to",
+            gmind_client::GameError::new(-32000, "max_speed_zero", "Max speed is 0: shield dropping"),
+        );
+        retry_mock.0.push_error(
+            "fly_to",
+            gmind_client::GameError::new(-32000, "max_speed_zero", "Max speed is 0: shield dropping"),
+        );
+        retry_mock.0.push_reply("fly_to", json!({"ok": true}));
+        let res = crate::exec::nav::order_flight(
+            &mut retry_mock,
+            json!({"ball_id": 0, "x": 100.0, "y": 0.0, "z": 0.0, "distance": 10.0}),
+        )
+        .await
+        .expect("order_flight must retry Max speed is 0 while shield spins down");
+        assert_eq!(res["ok"], true);
+        let fly_calls = retry_mock.0.history().iter().filter(|c| c.command == "fly_to").count();
+        assert_eq!(fly_calls, 3);
     }
 }

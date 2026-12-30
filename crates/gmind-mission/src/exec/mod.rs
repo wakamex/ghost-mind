@@ -151,6 +151,10 @@ pub struct ExecContext<'a> {
     /// Cached static collision surroundings within a structure so consecutive legs do not repeat
     /// rate-limited `get_collision_shapes` sweeps or redundant `come_to_rest` stops.
     pub(crate) cached_surroundings: Option<crate::exec::route::CachedSurroundings>,
+    /// Planned arrival `(verified_shade_target, planned_speed_mps, hard_deadline)` while actively
+    /// Leaping (or completing a short post-Leap glide) to a verified atlas shade, used to suppress
+    /// false mortal `loss_forecast` alarms when predicted peak temperature stays well below overheat.
+    pub(crate) shaded_leap_plan: Option<(ghost_world::shapes::Vec3, f64, Instant)>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -175,6 +179,7 @@ impl<'a> ExecContext<'a> {
             drills: false,
             dodge: crate::exec::dodge::DodgeOverlay::new(crate::daemon::now_ms()),
             cached_surroundings: None,
+            shaded_leap_plan: None,
         }
     }
 
@@ -258,7 +263,23 @@ impl<'a> ExecContext<'a> {
                 .note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
         }
         if let Ok(mut lf) = self.options.loss_forecast.lock() {
-            lf.update_step_heat(&snap, self.options);
+            let shaded_leap_rem_s = self.shaded_leap_plan.and_then(|(target, planned_mps, deadline)| {
+                let now = Instant::now();
+                let deadline_left = deadline.checked_duration_since(now)?.as_secs_f64();
+                let rem_s = match snap.position {
+                    Some(here) => {
+                        let rem_m = ghost_world::shapes::norm(ghost_world::shapes::sub(target, here));
+                        let live_mps = snap
+                            .speed
+                            .max(snap.max_speed.unwrap_or(0.0))
+                            .max(planned_mps);
+                        rem_m / live_mps.max(25.0) + 4.0
+                    }
+                    None => deadline_left,
+                };
+                Some(rem_s)
+            });
+            lf.update_step_heat_with_plan(&snap, self.options, shaded_leap_rem_s);
         }
         (self.looked, self.seen) = (Instant::now(), Some(snap.clone()));
         if let Some(sightings) = &self.limits.sightings {

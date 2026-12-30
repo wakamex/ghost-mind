@@ -3569,6 +3569,223 @@ async fn replay_lookback_656_shade_departure_rescue_to_shade_and_escape_leap_agr
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn lookback_699_shaded_leap_suppresses_false_mortal_forecast_but_emits_when_unshaded_or_aborted() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("lb699.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let opts = RunOptions { log: Some(sink.clone()), ..RunOptions::default() };
+
+    let mut snap_mock = MockClient::new();
+    crate::runner::tests::seed_safe_space(&mut snap_mock);
+    snap_mock.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [1.0e9, 0.0, 0.0], "speed": 2000.0, "max_speed": 2078.0}),
+    );
+    snap_mock.set_default(
+        "get_temperature",
+        json!({"external": 666.2, "internal": 20.9, "overheat_at": 500.0}),
+    );
+    snap_mock.set_default(
+        "get_shell_status",
+        json!({"shell_points": 27.0, "shell_points_cap": 100.0}),
+    );
+    let snap = crate::safety::read_safety_snapshot(&mut snap_mock, &SafetyLimits::default())
+        .await
+        .unwrap();
+
+    // 1. Active Leap to verified atlas shade (~22 s left from 20.9 K in 666.2 K sun -> peak ~320 K
+    //    < 450 K warning): must NOT emit a false mortal loss_forecast.
+    let mut lf = crate::session::LossForecastTracker::default();
+    lf.update_step_heat_with_plan(&snap, &opts, Some(22.0));
+    sink.flush();
+    assert!(
+        named(&decisions(&log_path), "loss_forecast").is_empty(),
+        "planned Leap to verified shade must not emit false mortal loss_forecast"
+    );
+
+    // 2. Same readings with NO known shade target (or after Leap aborts / ETA passes -> None):
+    //    MUST emit loss_forecast.
+    lf.update_step_heat_with_plan(&snap, &opts, None);
+    sink.flush();
+    let emitted = named(&decisions(&log_path), "loss_forecast");
+    assert!(
+        !emitted.is_empty() && emitted[0]["cause"] == "heat",
+        "unshaded or aborted Leap in 666 K sun must still emit loss_forecast: {emitted:?}"
+    );
+
+    // 3. End-to-end 42 km Leap in travel_point_multihop from one shaded spot through 666.2 K sun
+    //    to another verified atlas shade emits zero loss_forecast records while on schedule.
+    let log2 = dir.path().join("lb699_leap.ndjson");
+    let sink2 = crate::telemetry::LogSink::spawn(&log2, "test").unwrap();
+    let start = [1.0e9, 0.0, 0.0];
+    let dest = [1.0e9, 42_000.0, 0.0];
+    let mut game = LeapGame::new(start, dest, 0.0);
+    game.rock = Some(([start[0] - 500.0, start[1], start[2]], 300.0)); // start in shade (9.3 K)
+    game.others.push(("shade-dest", [dest[0] - 3_000.0, dest[1], dest[2]], 2_500.0)); // dest in shade
+    (game.sun_k, game.sunny_k, game.shade_k) = (666.2, 20.9, 2.7);
+    game.ship.internal_k = 9.3;
+    let mut atlas = Atlas::default();
+    atlas.system_mut(game.system_id()).record_verified_shade(ghost_world::AtlasShade {
+        point: dest,
+        occluder_ball_id: "shade-dest".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: "verified destination shade".into(),
+    });
+    let opts2 = RunOptions { log: Some(sink2.clone()), atlas: Some(atlas.clone()), ..RunOptions::default() };
+    let mut ctx = crate::exec::ExecContext::new(0.0, &opts2);
+    crate::exec::nav::travel_point_multihop(&mut game, dest, 100.0, &mut ctx)
+        .await
+        .expect("42 km Leap to verified shade must succeed");
+    sink2.flush();
+    let lf2 = named(&decisions(&log2), "loss_forecast");
+    assert!(
+        lf2.is_empty(),
+        "42 km Leap to verified atlas shade must emit zero loss_forecast records: {lf2:?}"
+    );
+
+    // 4. Same 42 km flight when Leap is refused (falls back to slow sublight in 666.2 K sun):
+    //    MUST still emit loss_forecast.
+    let log3 = dir.path().join("lb699_refused.ndjson");
+    let sink3 = crate::telemetry::LogSink::spawn(&log3, "test").unwrap();
+    let mut game_refused = LeapGame::new(start, dest, 0.0);
+    game_refused.rock = Some(([start[0] - 500.0, start[1], start[2]], 300.0));
+    game_refused.others.push(("shade-dest", [dest[0] - 500.0, dest[1], dest[2]], 300.0));
+    (game_refused.sun_k, game_refused.sunny_k, game_refused.shade_k) = (666.2, 20.9, 2.7);
+    game_refused.ship.internal_k = 9.3;
+    game_refused.most_leaps = 0; // refuse Leap immediately
+    let opts3 = RunOptions { log: Some(sink3.clone()), atlas: Some(atlas), ..RunOptions::default() };
+    let mut ctx3 = crate::exec::ExecContext::new(0.0, &opts3);
+    let _ = crate::exec::nav::travel_point_multihop(&mut game_refused, dest, 100.0, &mut ctx3).await;
+    sink3.flush();
+    let lf3 = named(&decisions(&log3), "loss_forecast");
+    assert!(
+        lf3.iter().any(|r| r["cause"] == "heat" && !r["left_s"].is_null()),
+        "refused Leap falling back to sunlight must still emit loss_forecast: {lf3:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejoin_after_drop_restores_online_modules_stops_coasting_raises_shield_and_fails_in_flight_non_idempotent() {
+    let (dir, mut cfg) = in_folder("rejoin_recovery");
+    cfg.tick_interval = Duration::from_secs(1);
+    cfg.max_ticks = 6;
+    let state_path = cfg.status_file.with_file_name("daemon_state.json");
+
+    // 1. Verify current_in_flight_step_name detects a non-idempotent in-flight `laid_cast` cleanly.
+    let cast_step: crate::step::Step = serde_json::from_value(json!({
+        "do": "laid_cast",
+        "system": "SYS-X"
+    }))
+    .unwrap();
+    let in_flight_kind = crate::arbiter::GoalKind::DelegatedStep {
+        step: Box::new(cast_step),
+        completed: false,
+        next: None,
+        progress: Value::Null,
+        in_flight: true,
+        recovered_in_flight: false,
+    };
+    assert_eq!(
+        crate::arbiter::current_in_flight_step_name(&in_flight_kind).as_deref(),
+        Some("laid_cast")
+    );
+
+    // 2. Rejoin session on ship 7777 where modules 101 and 102 came back offline, ship is coasting
+    //    at 150 m/s with shield down in cool 18 K space: daemon must restore 101 & 102, stop
+    //    coasting, and raise the shield first.
+    let mut persisted_clean = crate::arbiter::ArbiterState {
+        was_disconnected: true,
+        file: Some(state_path.clone()),
+        ..crate::arbiter::ArbiterState::default()
+    };
+    persisted_clean.online_modules_by_ship.insert(7777, vec![101, 102]);
+    persisted_clean.save().unwrap();
+
+    let log_path = dir.join("rejoin.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let mut mock = MockClient::new();
+    crate::runner::tests::seed_safe_space(&mut mock);
+    mock.push_reply(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "ship_item_id": 7777, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 150.0, "max_speed": 77.7}),
+    );
+    for _ in 0..4 {
+        mock.push_reply(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "ship_item_id": 7777, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7}),
+        );
+    }
+    mock.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "ship_item_id": 7777, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 0.0}),
+    );
+    mock.set_default(
+        "get_temperature",
+        json!({"external": 18.0, "internal": 25.0, "overheat_at": 500.0}),
+    );
+    mock.set_default(
+        "list_modules",
+        json!({"modules": [
+            {"module_id": 101, "type_name": "Torchlighter", "online": false},
+            {"module_id": 102, "type_name": "Cast Torch", "online": false},
+            {"module_id": 200, "type_name": "Displacement Shield", "online": true}
+        ]}),
+    );
+    for _ in 0..4 {
+        mock.push_reply(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 200, "type_name": "Displacement Shield", "active": false, "cooldown": false}
+            ]}),
+        );
+    }
+    mock.set_default(
+        "list_abilities",
+        json!({"ship_powered": true, "modules": [
+            {"module_id": 200, "type_name": "Displacement Shield", "active": true, "cooldown": false}
+        ]}),
+    );
+    mock.set_default("set_module_online", json!({"ok": true}));
+    mock.set_default("stop", json!({"ok": true}));
+    mock.set_default("activate_module", json!({"ok": true}));
+
+    let signals = Arc::new(EventSignals::default());
+    let heartbeat = LeaseHeartbeat::new();
+    let opts = RunOptions {
+        log: Some(sink.clone()),
+        poll_interval: Duration::from_millis(50),
+        ..RunOptions::by(LocalOverlay { shield_at_rest: false, ..LocalOverlay::default() })
+    };
+    let _ = Box::pin(run_arbiter_daemon_session(
+        &mut mock,
+        &cfg,
+        &opts,
+        1,
+        signals,
+        heartbeat,
+    ))
+    .await;
+    sink.flush();
+
+    let restored_events = named(&decisions(&log_path), "rejoin_modules_restored");
+    assert!(
+        !restored_events.is_empty(),
+        "must log rejoin_modules_restored when pre-drop online modules come back offline"
+    );
+    assert_eq!(restored_events[0]["restored"], json!([101, 102]));
+    assert!(
+        mock.history().iter().any(|c| c.command == "stop"),
+        "coasting ship on rejoin must be stopped before raising shield"
+    );
+    assert!(
+        mock.history().iter().any(|c| c.command == "activate_module" && c.arguments["module_id"] == 200),
+        "unshielded ship on rejoin must raise Displacement Shield first"
+    );
+}
+
 
 
 

@@ -909,6 +909,19 @@ impl LossForecastTracker {
     /// Emits `decision/loss_forecast` while a blocking mission step runs whenever the ship is
     /// exposed to overheating sunlight or rising heat grace/trigger, clearing once back in shade.
     pub(crate) fn update_step_heat(&mut self, snap: &SafetySnapshot, options: &RunOptions) {
+        self.update_step_heat_with_plan(snap, options, None);
+    }
+
+    /// Like [`Self::update_step_heat`], suppressing false mortal heat forecasts while an active
+    /// Leap to a verified atlas shade is on schedule (`shaded_leap_rem_s = Some(rem_s)`), heat
+    /// grace is 0 and untriggered, and predicted temperature at planned arrival plus 5 s margin
+    /// stays below `overheat_at_k - 50 K`.
+    pub(crate) fn update_step_heat_with_plan(
+        &mut self,
+        snap: &SafetySnapshot,
+        options: &RunOptions,
+        shaded_leap_rem_s: Option<f64>,
+    ) {
         if !snap.in_space {
             if let Some(payload) = self.update(None, Instant::now()) {
                 options.log_decision("loss_forecast", payload);
@@ -916,8 +929,22 @@ impl LossForecastTracker {
             return;
         }
         let cal = SafetyCalibration::default();
-        let thermal = ghost_world::thermal::ThermalModel::default();
-        let threatening = snap.overheat_at_k > 0.0
+        let thermal = snap.thermal_model_for(snap.external_k);
+        let safe_shaded_leap = shaded_leap_rem_s.is_some_and(|rem_s| {
+            snap.heat_grace <= 0.0
+                && !snap.heat_triggered
+                && snap.overheat_at_k > 0.0
+                && rem_s.is_finite()
+                && rem_s >= 0.0
+                && ghost_world::thermal::predict_temp_after(
+                    snap.internal_k,
+                    snap.external_k + thermal.leap_offset_k,
+                    rem_s + 5.0,
+                    thermal.tau_heat_s,
+                ) < (snap.overheat_at_k - 50.0).max(100.0)
+        });
+        let threatening = !safe_shaded_leap
+            && snap.overheat_at_k > 0.0
             && (snap.external_k + cal.idle_heat_offset_k >= snap.overheat_at_k
                 || snap.heat_grace > 0.0
                 || snap.heat_triggered
@@ -1150,6 +1177,12 @@ struct Session<'a, G: GhostClient> {
     /// Active script `sleep(seconds, reason=..., until=...)` currently logged via `wait_entered`
     /// so repeated keepalive heartbeats do not duplicate `wait_entered` and end cleanly with `wait_exited`.
     active_script_sleep: Option<(String, Option<String>, Option<String>)>,
+    /// True after a disconnect/reconnect until the first live in-space `list_modules` poll checks
+    /// and restores any pre-drop online modules that came back offline.
+    rejoin_modules_pending: bool,
+    /// True after a disconnect/reconnect until the ship stops coasting and raises its Displacement
+    /// Shield (or confirms no shield raise is needed/safe) ahead of resuming missions.
+    rejoin_shield_pending: bool,
 }
 
 /// Non-blocking waypoint route followed across daemon ticks during a sublight shade escape inside
@@ -2168,6 +2201,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let has_stopped_drawing = options.instance_id.is_some() && state.stopped_drawing == options.instance_id;
         let character_name = options.character_name.clone();
         let orphan_from_persisted_cast = state.own_cast_active;
+        let rejoin_after_drop = daemon.is_some() && (reconnects > 0 || state.was_disconnected);
         let mut session = Self {
             operations: Operations::default(),
             client,
@@ -2257,6 +2291,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             step_mismatch: StepMismatchTracker::default(),
             last_see_ship: None,
             active_script_sleep: None,
+            rejoin_modules_pending: rejoin_after_drop,
+            rejoin_shield_pending: rejoin_after_drop,
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -2325,6 +2361,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.book(&last.order, &last.world, answer).await;
         }
         if self.daemon.is_some() {
+            if ended.is_err() {
+                self.state.was_disconnected = true;
+                self.fail_non_idempotent_in_flight_on_disconnect();
+                self.save();
+            }
             let reason = if ended.is_err() { Wait::Disconnection } else { Wait::ManualOperatorHold };
             self.operations.pause(&self.state.goals, reason);
         }
@@ -2454,7 +2495,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
         }
         let orphan_cast_active = self.clear_orphan_cast(&mut tick).await;
-        if !is_parking && !feral_fighting && !orphan_cast_active {
+        let rejoin_holding = self.watch_rejoin_recovery(&mut tick).await;
+        if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding {
             self.check_requirements(&tick.world).await;
             self.ask_goals(&mut tick);
         }
@@ -7917,6 +7959,215 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.fail_goal(&goal_id, &why, tick.world.now_ms, &tick.world);
             self.ship.machines_tick = 0;
         }
+    }
+
+    /// Fails any non-idempotent mission goal whose active step had its write-ahead `in_flight`
+    /// flag set when the connection dropped, so callers receive an immediate disconnect failure
+    /// instead of waiting indefinitely until the player relaunches. Safe-to-repeat steps remain
+    /// queued and resume cleanly after post-rejoin recovery.
+    fn fail_non_idempotent_in_flight_on_disconnect(&mut self) {
+        let mut to_fail: Vec<(String, String)> = Vec::new();
+        for goal in &self.state.goals {
+            if let Some(step_name) = crate::arbiter::current_in_flight_step_name(&goal.goal) {
+                to_fail.push((
+                    goal.id.clone(),
+                    format!(
+                        "outcome_unknown: disconnected while non-idempotent step `{step_name}` was in flight"
+                    ),
+                ));
+            }
+        }
+        for (goal_id, err) in to_fail {
+            if let Some(pos) = self.state.goals.iter().position(|g| g.id == goal_id) {
+                self.operations.fail(&goal_id, &err);
+                let dropped = self.state.goals.remove(pos);
+                if let Some(outcome) = &mut self.outcome {
+                    outcome.give_up(&dropped, &err);
+                }
+                self.state.remember_failed(dropped, &err);
+                self.options.log_decision(
+                    "goal_failed",
+                    json!({
+                        "goal_id": goal_id,
+                        "attempts": 1,
+                        "error": err,
+                        "disconnected": true,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Runs post-disconnect rejoin recovery and maintains the ship's persisted online module set:
+    /// 1. On rejoin after a drop, restores any previously-online modules on the same hull that came
+    ///    back offline via `set_module_online(online=true)` and logs `rejoin_modules_restored`.
+    /// 2. Keeps `state.online_modules_by_ship` updated from live in-space `list_modules` polls.
+    /// 3. On rejoin after a drop, stops any coasting ship and raises the Displacement Shield before
+    ///    resuming lower-priority mission goals when safe (outside overheating sunlight).
+    ///
+    /// Returns `true` while holding off lower-priority mission goals to finish stopping or raising
+    /// the shield on rejoin.
+    async fn watch_rejoin_recovery(&mut self, tick: &mut Tick) -> bool {
+        let snap = &tick.world.snap;
+        if !snap.in_space || tick.world.ws.docked {
+            return false;
+        }
+        if self.state.was_disconnected {
+            self.state.was_disconnected = false;
+            self.save();
+        }
+
+        // 1. Restore pre-drop online modules on rejoin, then record live online modules per hull.
+        if let Some(ship_id) = self.polls.ship_item_id().filter(|&id| id != 0)
+            && let Some(modules) = self.polls.cached_modules().cloned()
+        {
+            let mod_list = modules["modules"].as_array().cloned().unwrap_or_default();
+            let mut online_now: Vec<u64> = Vec::new();
+            let mut offline_now: HashSet<u64> = HashSet::new();
+            for m in &mod_list {
+                let Some(mid) = m["module_id"]
+                    .as_u64()
+                    .or_else(|| m["module_id"].as_str().and_then(|s| s.parse().ok()))
+                else {
+                    continue;
+                };
+                if m["online"] == true {
+                    online_now.push(mid);
+                } else {
+                    offline_now.insert(mid);
+                }
+            }
+            online_now.sort_unstable();
+            online_now.dedup();
+
+            if self.rejoin_modules_pending
+                && !self.escape.active
+                && !self.ship.flown_by_hand
+                && tick.world.ws.ship_powered
+            {
+                self.rejoin_modules_pending = false;
+                let saved = self
+                    .state
+                    .online_modules_by_ship
+                    .get(&ship_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let to_restore: Vec<u64> = saved
+                    .into_iter()
+                    .filter(|id| offline_now.contains(id))
+                    .collect();
+                if !to_restore.is_empty() && !self.signals.is_cloaked() {
+                    let mut restored: Vec<u64> = Vec::new();
+                    let mut failed: Vec<Value> = Vec::new();
+                    for mid in to_restore {
+                        match self
+                            .client
+                            .call(
+                                "set_module_online",
+                                json!({"module_id": mid, "online": true}),
+                            )
+                            .await
+                        {
+                            Ok(_) => restored.push(mid),
+                            Err(err) => {
+                                failed.push(json!({"module_id": mid, "error": format!("{err:#}")}));
+                            }
+                        }
+                    }
+                    self.options.log_decision(
+                        "rejoin_modules_restored",
+                        json!({
+                            "ship_item_id": ship_id,
+                            "restored": restored,
+                            "failed": failed,
+                        }),
+                    );
+                    if !restored.is_empty()
+                        && let Ok(fresh) = self.client.call("list_modules", json!({})).await
+                    {
+                        self.polls.store_modules(fresh, self.ticks);
+                        if let Some(fresh_mods) =
+                            self.polls.cached_modules().and_then(|v| v["modules"].as_array())
+                        {
+                            online_now = fresh_mods
+                                .iter()
+                                .filter(|m| m["online"] == true)
+                                .filter_map(|m| {
+                                    m["module_id"].as_u64().or_else(|| {
+                                        m["module_id"].as_str().and_then(|s| s.parse().ok())
+                                    })
+                                })
+                                .collect();
+                            online_now.sort_unstable();
+                            online_now.dedup();
+                        }
+                    }
+                }
+            }
+            if !self.rejoin_modules_pending
+                && !online_now.is_empty()
+                && self.state.online_modules_by_ship.get(&ship_id) != Some(&online_now)
+            {
+                self.state.online_modules_by_ship.insert(ship_id, online_now);
+                self.save();
+            }
+        }
+
+        // 2. On rejoin after a drop, stop coasting and raise the Displacement Shield first.
+        if !self.rejoin_shield_pending {
+            return false;
+        }
+        if self.escape.active
+            || self.ship.flown_by_hand
+            || !tick.world.ws.ship_powered
+            || self.signals.needs_answers()
+            || self.signals.is_cloaked()
+            || tick.world.ws.cast_plotted
+            || self.cast_plotted
+        {
+            self.rejoin_shield_pending = false;
+            return false;
+        }
+        let Some(abilities) = self.polls.cached_abilities().cloned() else {
+            return true;
+        };
+        if !shield::has_shield(&abilities)
+            || shield::is_up(&abilities)
+            || snap.cannot_move()
+            || snap.external_k >= snap.overheat_at_k
+        {
+            self.rejoin_shield_pending = false;
+            return false;
+        }
+        if snap.speed >= CRAFT_PARKED_SPEED_MPS {
+            let _ = self.client.call("stop", json!({})).await;
+            return true;
+        }
+        let reason = "raise Displacement Shield after disconnect/rejoin".to_owned();
+        if shield::can_raise(&abilities) && !self.is_order_out() {
+            self.rejoin_shield_pending = false;
+            self.set_raise_shield(reason.clone());
+            let cmd = ShipCommand::ExecuteStep {
+                step: Box::new(Step::Shield { up: true, beside_parked: None }),
+                known_wrecks: Vec::new(),
+                drill_reach_m: None,
+                drill_standoff_m: None,
+                has_following_drill: false,
+                next_drill_pilot: None,
+            };
+            tick.orders.push(own_order(
+                SHIELDING,
+                ResourceSlot::ShipSystem,
+                cmd,
+                reason,
+            ));
+            return true;
+        }
+        if shield::is_cooling(&abilities) {
+            self.set_raise_shield(reason);
+            self.rejoin_shield_pending = false;
+        }
+        false
     }
 
     fn set_raise_shield(&mut self, why: String) {

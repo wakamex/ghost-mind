@@ -2419,6 +2419,20 @@ pub fn arbitrate(
     winners
 }
 
+/// Returns the step name when `goal`'s active delegated step has its write-ahead `in_flight` flag
+/// set (meaning a non-idempotent action was already sent when a disconnect hit). `CraftOrder` is
+/// intentionally excluded because the daemon adopts in-flight printer jobs from live machine state
+/// on rejoin.
+pub(crate) fn current_in_flight_step_name(goal: &GoalKind) -> Option<String> {
+    match goal {
+        GoalKind::DelegatedStep { in_flight: true, step, .. } => Some(step.kind().to_owned()),
+        GoalKind::Sequence { steps, cursor } => {
+            steps.get(*cursor).and_then(current_in_flight_step_name)
+        }
+        _ => None,
+    }
+}
+
 /// Level-triggered durable daemon state (`daemon_state.json`).
 /// Persists ONLY what cannot be observed from live space: active goals, completed mission keys, and active printer
 /// bindings.
@@ -2490,6 +2504,14 @@ pub struct ArbiterState {
     /// persisted in `daemon_state.json` so it survives daemon restarts and auto-update swaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raise_shield: Option<String>,
+    /// True after a session disconnects unexpectedly (`Session::run` ended with an error) until
+    /// post-rejoin recovery (module restoration and shield raise) completes on the next session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_disconnected: bool,
+    /// Last observed online module IDs per `ship_item_id`, persisted so a game drop that returns
+    /// fitted modules offline can restore the ship's pre-drop online set automatically on rejoin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub online_modules_by_ship: BTreeMap<u64, Vec<u64>>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2525,6 +2547,8 @@ impl Default for ArbiterState {
             owner_held_reason: None,
             own_cast_active: false,
             raise_shield: None,
+            was_disconnected: false,
+            online_modules_by_ship: BTreeMap::new(),
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),

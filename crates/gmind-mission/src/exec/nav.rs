@@ -504,12 +504,30 @@ pub fn leap_resume_cap_mj(
 /// after a freeze of the game.
 pub(crate) async fn order_flight(client: &mut impl GhostClient, args: Value) -> Result<Value> {
     let mut tries = 0;
+    let mut shield_waits = 0usize;
     loop {
         let err = match client.call("fly_to", args.clone()).await {
             Ok(reply) => return Ok(reply),
             Err(err) => err,
         };
         let why = err.to_string();
+        if why.contains("Max speed is 0") && shield_waits < 15 {
+            // Right after a Displacement Shield deactivation (~11 s drop cycle), the game can
+            // still refuse `fly_to` with `Max speed is 0` even after `list_abilities` shows
+            // `active: false`. Wait out the drop cycle when a fitted shield is inactive and retry.
+            let shield_spinning_down = client
+                .call("list_abilities", json!({}))
+                .await
+                .ok()
+                .is_some_and(|ab| {
+                    crate::exec::shield::has_shield(&ab) && !crate::exec::shield::is_up(&ab)
+                });
+            if shield_spinning_down {
+                shield_waits += 1;
+                let _ = client.wait_event(&[], Duration::from_secs(1)).await;
+                continue;
+            }
+        }
         let held = why.contains("FlightKeysHeld");
         let most = if why.contains("control_required") {
             50
@@ -1330,6 +1348,20 @@ async fn travel_styled(
     style: TravelStyle,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let out = Box::pin(travel_styled_inner(client, to, gap_m, pass, around, style, ctx)).await;
+    ctx.shaded_leap_plan = None;
+    out
+}
+
+async fn travel_styled_inner(
+    client: &mut impl GhostClient,
+    to: &Sphere,
+    gap_m: f64,
+    pass: Option<Pass<'_>>,
+    around: Option<&Sphere>,
+    style: TravelStyle,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
     let sunlit_k = ctx.limits.sunlit_k;
     let report = |snap: &SafetySnapshot, hops: usize, leaps_used: usize, left_m: f64| {
         json!({
@@ -1362,6 +1394,7 @@ async fn travel_styled(
         let dist = norm(sub(to.center, here)) - to.radius;
         let stops_short = ctx.sees_others(&snap);
         if dist <= gap_m + 50.0 || stops_short {
+            ctx.shaded_leap_plan = None;
             let _ = client.call("stop", json!({})).await;
             if let (true, Some(sink)) = (stops_short, &ctx.options.log) {
                 sink.write("decision", "travel_stopped_short", json!({"left_m": dist.round(), "hops": hops}));
@@ -1786,6 +1819,42 @@ async fn travel_styled(
             recharging_for_mps,
             tau_s,
         };
+        // Look-back 699 Fix 1: while actively Leaping to a verified atlas shade (or finishing the
+        // short post-Leap glide into it), tell ExecContext::read the planned arrival ETA so
+        // LossForecastTracker suppresses false mortal heat alarms when predicted peak at arrival
+        // stays well below overheat. Refused Leaps, mid-flight stops, unshaded targets, or past-ETA
+        // delays clear this immediately so real heat alarms still fire.
+        let target_is_verified_shade = crate::exec::route::is_known_atlas_shade(
+            ctx.options.atlas.as_ref(),
+            snap.solar_system_id,
+            leg_target,
+        );
+        ctx.shaded_leap_plan = if target_is_verified_shade && leg.leap.is_some() {
+            let v_est = leap_speed_mps.filter(|&v| v.is_finite() && v > 500.0).unwrap_or(2_000.0);
+            let v_floor = v_est.min(2_000.0);
+            let leg_dist = norm(sub(leg_target, here));
+            let deadline_s = (leg_dist / v_floor + 30.0).clamp(25.0, 180.0);
+            Some((
+                leg_target,
+                v_est,
+                tokio::time::Instant::now() + Duration::from_secs_f64(deadline_s),
+            ))
+        } else if target_is_verified_shade
+            && leaps_used > 0
+            && met.is_none()
+            && dist < style.min_leap_m
+        {
+            let cruise = snap.max_speed.unwrap_or(50.0).max(snap.speed).max(25.0);
+            let leg_dist = norm(sub(leg_target, here));
+            let deadline_s = (leg_dist / cruise + 15.0).clamp(10.0, 60.0);
+            Some((
+                leg_target,
+                cruise,
+                tokio::time::Instant::now() + Duration::from_secs_f64(deadline_s),
+            ))
+        } else {
+            None
+        };
         let flown = leg.fly(client, snap, ctx).await;
         if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
@@ -1796,8 +1865,12 @@ async fn travel_styled(
                 aside.get_or_insert((leg_since, leg_from_m));
             }
         }
+        if flown.is_err() || met.is_some() || leg.leap.is_none() {
+            ctx.shaded_leap_plan = None;
+        }
         flown?;
         if style.leap_only && (met.is_some() || leg.leap.is_none()) {
+            ctx.shaded_leap_plan = None;
             let snap = ctx.read(client).await?;
             let here = snap.position.unwrap_or(to.center);
             let dist = norm(sub(to.center, here)) - to.radius;
@@ -1901,6 +1974,7 @@ impl TravelLeg {
                 match leap.look(client).await? {
                     LegState::Refused(err) => {
                         self.leap = None;
+                        ctx.shaded_leap_plan = None;
                         wait = poll;
                         log_sublight_leg(options, &snap, self.target, &format!("Leap refused: {err:#}"));
                         if self.leap_only {
@@ -1915,7 +1989,9 @@ impl TravelLeg {
                         leap.is_held = false;
                         wait = Duration::ZERO;
                     }
-                    LegState::Over => return Ok(()),
+                    LegState::Over => {
+                        return Ok(());
+                    }
                 }
                 continue;
             }
