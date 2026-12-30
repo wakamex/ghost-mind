@@ -12,22 +12,33 @@
 //! `tau = 45.0 s`, `flight_offset = +20.0 K`, and `idle_offset = +7.0 K`.
 
 use crate::safety_filter::SafetyCalibration;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Cast temperature ceiling for casting (K).
 pub const CAST_HEAT_LIMIT_K: f64 = 800.0;
 
+/// Extra internal temperature margin reserved below `CAST_HEAT_LIMIT_K` for the cast's own heat (K).
+pub const CAST_OWN_HEAT_MARGIN_K: f64 = 5.0;
+
 /// Safe internal temperature threshold below `CAST_HEAT_LIMIT_K` where a cast can still start
 /// cleanly (5 K margin below the 800 K lockout ceiling).
-pub const CAST_SAFE_START_K: f64 = CAST_HEAT_LIMIT_K - 5.0;
+pub const CAST_SAFE_START_K: f64 = CAST_HEAT_LIMIT_K - CAST_OWN_HEAT_MARGIN_K;
 
 /// Default heating thermal time constant (s) calibrated on an unquenched starter hull.
 pub const DEFAULT_TAU_HEAT_S: f64 = 45.0;
 
-/// Default steady-state internal temperature rise above external during active flight/modules (K).
+/// Default steady-state internal temperature rise above external during active sublight flight (K).
 pub const DEFAULT_FLIGHT_HEAT_OFFSET_K: f64 = 20.0;
 
 /// Default steady-state internal temperature rise above external at rest (K).
 pub const DEFAULT_IDLE_HEAT_OFFSET_K: f64 = 7.0;
+
+/// Default steady-state internal temperature rise above external during Leap thrust (K).
+pub const DEFAULT_LEAP_HEAT_OFFSET_K: f64 = 50.0;
+
+/// Default steady-state internal temperature rise above external while charging a cast (K).
+pub const DEFAULT_CAST_HEAT_OFFSET_K: f64 = 50.0;
 
 /// Default external temperature threshold above which a ship is treated as sunlit (K).
 pub const DEFAULT_SUNLIT_THRESHOLD_K: f64 = 50.0;
@@ -165,23 +176,127 @@ impl DogmaThermalParams {
     }
 }
 
+/// Per-ship thermal parameters parsed from live `get_ship_stats` JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShipThermalProfile {
+    pub mass_kg: f64,
+    pub specific_heat_mj_per_k_t: f64,
+    /// Total thermal conductance already reported by `get_ship_stats` ("Heat conductance").
+    pub heat_conductance: f64,
+    /// Percentage fuel thermal inefficiency reported by `get_ship_stats` ("Fuel Thermal Inefficiency").
+    pub fuel_thermal_inefficiency_pct: Option<f64>,
+}
+
+impl ShipThermalProfile {
+    /// Parses thermal parameters from a `get_ship_stats` JSON response.
+    /// Returns `None` when mass, specific heat, or heat conductance are missing or non-positive.
+    pub fn from_ship_stats_json(stats: &Value) -> Option<Self> {
+        let mut mass_kg = None;
+        let mut specific_heat = None;
+        let mut conductance = None;
+        let mut inefficiency_pct = None;
+
+        for sec in stats.get("sections")?.as_array()? {
+            for item in sec.get("stats").and_then(Value::as_array).into_iter().flatten() {
+                let label = item.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                let val = item.get("value").and_then(Value::as_f64).filter(|v| v.is_finite());
+                let unit = item.get("unit").and_then(Value::as_str).unwrap_or("").trim();
+                if label.eq_ignore_ascii_case("Mass") {
+                    mass_kg = val;
+                } else if label.eq_ignore_ascii_case("Specific Heat") {
+                    specific_heat = val;
+                } else if label.eq_ignore_ascii_case("Heat conductance") {
+                    conductance = val;
+                } else if label.eq_ignore_ascii_case("Fuel Thermal Inefficiency")
+                    && let Some(v) = val
+                    && v >= 0.0
+                {
+                    let pct = if unit == "%" || v > 1.0 { v } else { v * 100.0 };
+                    inefficiency_pct = Some(pct);
+                }
+            }
+        }
+
+        let mass_kg = mass_kg.filter(|v| *v > 0.0)?;
+        let specific_heat_mj_per_k_t = specific_heat.filter(|v| *v > 0.0)?;
+        let heat_conductance = conductance.filter(|v| *v > 0.0)?;
+        Some(Self {
+            mass_kg,
+            specific_heat_mj_per_k_t,
+            heat_conductance,
+            fuel_thermal_inefficiency_pct: inefficiency_pct,
+        })
+    }
+
+    /// Exponential thermal time constant `tau = specific_heat * tonnes / conductance` (s).
+    pub fn tau_s(&self) -> f64 {
+        let tonnes = (self.mass_kg * 0.001).max(0.0);
+        let tau = (self.specific_heat_mj_per_k_t * tonnes) / self.heat_conductance.max(1e-9);
+        tau.clamp(5.0, 600.0)
+    }
+
+    /// Steady-state internal temperature rise above `external_k` caused by burning fuel at
+    /// `fuel_burn_per_min` kg/min (K).
+    pub fn engine_offset_k(&self, fuel_burn_per_min: f64) -> Option<f64> {
+        let pct = self.fuel_thermal_inefficiency_pct?;
+        if !fuel_burn_per_min.is_finite() || fuel_burn_per_min < 0.0 || self.heat_conductance <= 0.0 {
+            return None;
+        }
+        Some((2_500.0 * (fuel_burn_per_min / 60.0) * pct / self.heat_conductance).max(0.0))
+    }
+}
+
+/// Observed or estimated per-mode fuel burn rates (kg/min) for computing engine heat offsets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShipFuelBurns {
+    pub idle_per_min: Option<f64>,
+    pub cruise_per_min: Option<f64>,
+    pub leap_per_min: Option<f64>,
+    pub cast_per_min: Option<f64>,
+    pub warp_burn_per_s: Option<f64>,
+}
+
+/// Engine heat mode for a thermal segment or trip leg.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum HeatOffsetMode {
+    Idle,
+    Sublight,
+    Leap,
+    Cast,
+    Custom(f64),
+}
+
 /// First-order Newton thermal parameters for a ship in a given solar environment.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ThermalModel {
     /// Heating time constant in seconds (empirically 45.0 s on a starter hull).
     pub tau_heat_s: f64,
     /// Cooling time constant in seconds (empirically 45.0 s on a starter hull).
     pub tau_cool_s: f64,
-    /// Steady-state internal temperature offset above external during active flight/modules (K).
+    /// Steady-state internal temperature offset above external during active sublight flight (K).
     pub flight_offset_k: f64,
-    /// Steady-state internal temperature offset above external while idle in shade (K).
+    /// Steady-state internal temperature offset above external while idle (K).
     pub idle_offset_k: f64,
+    /// Steady-state internal temperature offset above external during Leap thrust (K).
+    #[serde(default = "default_leap_offset_k")]
+    pub leap_offset_k: f64,
+    /// Steady-state internal temperature offset above external while charging a cast (K).
+    #[serde(default = "default_cast_offset_k")]
+    pub cast_offset_k: f64,
     /// Reference sunlit external temperature used to project excursions while parked in shade (K).
     pub sunlit_external_k: f64,
     /// External temperature threshold above which the ship is treated as sunlit (K).
     pub sunlit_threshold_k: f64,
     /// Temperature buffer below `overheat_at` where return-to-shade should begin (K).
     pub safety_margin_k: f64,
+}
+
+fn default_leap_offset_k() -> f64 {
+    DEFAULT_LEAP_HEAT_OFFSET_K
+}
+
+fn default_cast_offset_k() -> f64 {
+    DEFAULT_CAST_HEAT_OFFSET_K
 }
 
 impl Default for ThermalModel {
@@ -191,11 +306,107 @@ impl Default for ThermalModel {
             tau_cool_s: 45.0,
             flight_offset_k: DEFAULT_FLIGHT_HEAT_OFFSET_K,
             idle_offset_k: DEFAULT_IDLE_HEAT_OFFSET_K,
+            leap_offset_k: DEFAULT_LEAP_HEAT_OFFSET_K,
+            cast_offset_k: DEFAULT_CAST_HEAT_OFFSET_K,
             sunlit_external_k: 666.4,
             sunlit_threshold_k: DEFAULT_SUNLIT_THRESHOLD_K,
             safety_margin_k: DEFAULT_THERMAL_SAFETY_MARGIN_K,
         }
     }
+}
+
+impl ThermalModel {
+    /// Builds a ship-specific `ThermalModel` from `get_ship_stats` thermal attributes and
+    /// observed `get_vitals` fuel burn rates, falling back cleanly to starter-hull defaults when
+    /// any attribute is absent.
+    pub fn for_ship(
+        profile: Option<&ShipThermalProfile>,
+        burns: &ShipFuelBurns,
+        sunlit_external_k: f64,
+    ) -> Self {
+        let mut model = Self {
+            sunlit_external_k,
+            ..Self::default()
+        };
+        let Some(prof) = profile else {
+            return model;
+        };
+        let tau = prof.tau_s();
+        model.tau_heat_s = tau;
+        model.tau_cool_s = tau;
+
+        if let Some(idle_burn) = burns.idle_per_min.filter(|b| b.is_finite() && *b >= 0.0)
+            && let Some(off) = prof.engine_offset_k(idle_burn)
+        {
+            model.idle_offset_k = off;
+        }
+        let est_cruise_burn = burns
+            .cruise_per_min
+            .filter(|b| b.is_finite() && *b >= 0.0)
+            .or_else(|| {
+                burns
+                    .idle_per_min
+                    .filter(|b| b.is_finite() && *b > 0.0)
+                    .map(|b| (b * 6.0).clamp(2.5, 18.0))
+            });
+        if let Some(cruise_burn) = est_cruise_burn
+            && let Some(off) = prof.engine_offset_k(cruise_burn)
+        {
+            model.flight_offset_k = off;
+        }
+        let est_high_burn = burns
+            .warp_burn_per_s
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| (w * 30.0).clamp(8.0, 45.0));
+        if let Some(leap_burn) = burns
+            .leap_per_min
+            .filter(|b| b.is_finite() && *b >= 0.0)
+            .or(est_high_burn)
+            && let Some(off) = prof.engine_offset_k(leap_burn)
+        {
+            model.leap_offset_k = off;
+        }
+        if let Some(cast_burn) = burns
+            .cast_per_min
+            .filter(|b| b.is_finite() && *b >= 0.0)
+            .or(burns.leap_per_min.filter(|b| b.is_finite() && *b >= 0.0))
+            .or(est_high_burn)
+            && let Some(off) = prof.engine_offset_k(cast_burn)
+        {
+            model.cast_offset_k = off;
+        }
+        model
+    }
+
+    /// Returns the engine heat offset above `external_k` (K) for `mode`.
+    pub fn offset_for_mode(&self, mode: HeatOffsetMode) -> f64 {
+        match mode {
+            HeatOffsetMode::Idle => self.idle_offset_k.max(0.0),
+            HeatOffsetMode::Sublight => self.flight_offset_k.max(0.0),
+            HeatOffsetMode::Leap => self.leap_offset_k.max(0.0),
+            HeatOffsetMode::Cast => self.cast_offset_k.max(0.0),
+            HeatOffsetMode::Custom(k) => k.max(0.0),
+        }
+    }
+}
+
+/// Temperature-dependent heat grace fill rate (`1/s`) when `internal_k >= overheat_at_k`.
+///
+/// Near `overheat_at_k` (500 to 700 K) this stays close to `1 / base_grace_fill_s` (~0.011 to
+/// 0.012 /s), accelerating steeply at star-side internal temperatures (~0.015 /s near 785 K,
+/// ~0.020 /s near 870 K, ~0.024 /s near 936 K, and ~0.070 /s near 1,253 K).
+pub fn grace_fill_rate_per_s(internal_k: f64, overheat_at_k: f64, base_grace_fill_s: f64) -> f64 {
+    if !internal_k.is_finite()
+        || !overheat_at_k.is_finite()
+        || !base_grace_fill_s.is_finite()
+        || base_grace_fill_s <= 0.0
+        || internal_k < overheat_at_k
+    {
+        return 0.0;
+    }
+    let excess = (internal_k - overheat_at_k).max(0.0);
+    let high_excess = (excess - 160.0).max(0.0);
+    (1.0 / base_grace_fill_s) * (1.0 + (high_excess / 258.0).powi(2))
 }
 
 /// Whether the temperature outside a ship is that of sunlight, however weak, and not that of shade.
@@ -368,7 +579,33 @@ pub fn forecast_heat_loss(
     let t_grace = if heat_triggered {
         0.0
     } else {
-        salve_immune_s.max(0.0) + (1.0 - heat_grace.clamp(0.0, 1.0)) * HEAT_GRACE_FILL_S
+        let imm = salve_immune_s.max(0.0);
+        let mut g = heat_grace.clamp(0.0, 1.0);
+        let mut dt_acc = 0.0;
+        let t_cool_end = if eq_k <= overheat_at_k {
+            seconds_to_temp(internal_k, eq_k, overheat_at_k, tau)
+        } else {
+            f64::INFINITY
+        };
+        while g < 1.0 && dt_acc < 3_600.0 {
+            let t_mid = t_overheat + imm + dt_acc + 0.5;
+            if t_mid >= t_cool_end {
+                return None;
+            }
+            let temp = predict_temp_after(internal_k, eq_k, t_mid, tau);
+            let rate = grace_fill_rate_per_s(temp, overheat_at_k, HEAT_GRACE_FILL_S);
+            if rate <= 0.0 {
+                return None;
+            }
+            let rem = 1.0 - g;
+            if rate >= rem {
+                dt_acc += rem / rate;
+                break;
+            }
+            g += rate;
+            dt_acc += 1.0;
+        }
+        imm + dt_acc
     };
     let t_inj_start = t_overheat + t_grace;
     if eq_k <= overheat_at_k {
@@ -631,30 +868,69 @@ pub fn predict_shell_heat_exposure(
     let cool_rate = cal.injury_rate_pts_per_s(overheat_at_k, overheat_at_k);
     heat.cool(hot_in_sun.start, cool_rate);
 
-    // Salves pause the effect at first. Then the grace fills, and once it is full, or if the ship was triggered
-    // before, there are injuries.
-    let free_grace_s = if heat.triggered { 0.0 } else { (SAFE_PEAK_GRACE - heat.grace).max(0.0) * HEAT_GRACE_FILL_S };
-    let fills_s = if heat.triggered { 0.0 } else { (1.0 - heat.grace) * HEAT_GRACE_FILL_S };
-    let unshielded_s = (hot_s - f64::from(salves_used) * salve_duration_s.max(0.0)).max(0.0);
-    heat.grace = (heat.grace + unshielded_s / HEAT_GRACE_FILL_S).min(1.0);
-    let peak_grace = heat.grace;
-    let injured_s = unshielded_s - fills_s;
-    if unshielded_s > 0.0 && injured_s >= 0.0 {
-        let internal_k_at = |at_s: f64| {
-            if at_s <= dur {
-                return predict_temp_after(initial_internal_k, sunlit_eq, at_s, thermal.tau_heat_s);
-            }
-            predict_temp_after(peak_internal_k, shade_eq, at_s - dur, thermal.tau_cool_s)
-        };
-        let parts = injured_s.ceil().clamp(1.0, 600.0);
-        let part_s = injured_s / parts;
-        for part in 0..parts as usize {
-            let internal_k = internal_k_at(hot_in_sun.end + hot_in_shade_s - part_s * (part as f64 + 0.5));
-            heat.injuries += part_s * cal.injury_rate_pts_per_s(internal_k, overheat_at_k);
+    // Salves pause the effect at first. Then the grace fills (faster at higher internal temperature),
+    // and once it is full, or if the ship was triggered before, there are injuries.
+    let internal_k_at = |at_s: f64| {
+        if at_s <= dur {
+            return predict_temp_after(initial_internal_k, sunlit_eq, at_s, thermal.tau_heat_s);
         }
-        heat.triggered = true;
-        heat.triggered_s += injured_s;
+        predict_temp_after(peak_internal_k, shade_eq, at_s - dur, thermal.tau_cool_s)
+    };
+    let salve_total_s = f64::from(salves_used) * salve_duration_s.max(0.0);
+    let unshielded_s = (hot_s - salve_total_s).max(0.0);
+    let mut excess_hot_s = 0.0;
+    if hot_s > 0.0 {
+        let parts = hot_s.ceil().clamp(1.0, 1_200.0);
+        let part_s = hot_s / parts;
+        // Track zero-salve grace integral for `salves_needed_zero_injury`.
+        let mut g_no_salve = heat.grace;
+        let mut rem_salve = salve_total_s;
+        for part in 0..parts as usize {
+            let at_s = hot_in_sun.start + part_s * (part as f64 + 0.5);
+            let temp = internal_k_at(at_s);
+            let g_rate = grace_fill_rate_per_s(temp, overheat_at_k, HEAT_GRACE_FILL_S);
+            if g_no_salve < SAFE_PEAK_GRACE && !heat.triggered {
+                let dg = g_rate * part_s;
+                if g_no_salve + dg <= SAFE_PEAK_GRACE {
+                    g_no_salve += dg;
+                } else {
+                    let frac_free = (SAFE_PEAK_GRACE - g_no_salve) / dg.max(1e-9);
+                    g_no_salve = SAFE_PEAK_GRACE;
+                    excess_hot_s += part_s * (1.0 - frac_free).max(0.0);
+                }
+            } else {
+                excess_hot_s += part_s;
+            }
+            if rem_salve >= part_s {
+                rem_salve -= part_s;
+                continue;
+            }
+            let active_s = part_s - rem_salve;
+            rem_salve = 0.0;
+            if !heat.triggered {
+                let dg = g_rate * active_s;
+                if heat.grace + dg < 1.0 {
+                    heat.grace += dg;
+                } else {
+                    let fill_part = if dg > 0.0 {
+                        ((1.0 - heat.grace) / g_rate).min(active_s)
+                    } else {
+                        0.0
+                    };
+                    heat.grace = 1.0;
+                    heat.triggered = true;
+                    let inj_s = (active_s - fill_part).max(0.0);
+                    heat.triggered_s += inj_s;
+                    heat.injuries += inj_s * cal.injury_rate_pts_per_s(temp, overheat_at_k);
+                }
+            } else {
+                heat.triggered_s += active_s;
+                heat.injuries += active_s * cal.injury_rate_pts_per_s(temp, overheat_at_k);
+            }
+        }
     }
+    let _ = unshielded_s;
+    let peak_grace = heat.grace;
     heat.cool(dur - hot_in_sun.end, cool_rate);
     let mut post_shade_drain_s = 0.0;
     if arrives_in_shade {
@@ -662,7 +938,6 @@ pub fn predict_shell_heat_exposure(
         heat.cool(f64::INFINITY, cool_rate);
     }
 
-    let excess_hot_s = (hot_s - free_grace_s).max(0.0);
     let salves_needed_zero_injury = if excess_hot_s > 0.0 && salve_duration_s > 0.0 {
         (excess_hot_s / salve_duration_s).ceil() as u32
     } else {
@@ -704,6 +979,435 @@ impl HeatEffect {
             (self.grace, self.triggered) = (0.0, false);
         }
     }
+}
+
+/// Ship thermal and shell parameters for shared whole-trip heat simulation (`trip_heat`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TripHeatShip {
+    pub internal_k: f64,
+    pub overheat_at_k: f64,
+    pub heat_grace: f64,
+    pub heat_triggered: bool,
+    pub heat_immune: bool,
+    pub salve_immune_s: f64,
+    pub thermal: ThermalModel,
+    pub salves: u32,
+    pub salve_duration_s: f64,
+    pub shell_points: f64,
+    pub shell_points_cap: f64,
+    pub shield_drop_s: f64,
+    pub cast_settle_s: f64,
+    pub cast_charge_s: f64,
+    pub has_cast_gear: bool,
+    /// Extra internal temperature margin reserved below `CAST_HEAT_LIMIT_K` for the cast's own heat.
+    /// Defaults to `CAST_OWN_HEAT_MARGIN_K` (5.0 K) when `None`.
+    pub cast_heat_margin_k: Option<f64>,
+}
+
+impl Default for TripHeatShip {
+    fn default() -> Self {
+        Self {
+            internal_k: 45.0,
+            overheat_at_k: 500.0,
+            heat_grace: 0.0,
+            heat_triggered: false,
+            heat_immune: false,
+            salve_immune_s: 0.0,
+            thermal: ThermalModel::default(),
+            salves: 0,
+            salve_duration_s: 30.0,
+            shell_points: 0.0,
+            shell_points_cap: 100.0,
+            shield_drop_s: 0.0,
+            cast_settle_s: 20.0,
+            cast_charge_s: 18.6,
+            has_cast_gear: false,
+            cast_heat_margin_k: None,
+        }
+    }
+}
+
+/// One ordered leg of a planned trip evaluated by `trip_heat`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TripHeatLeg {
+    /// External temperature (K) along this leg. `None` marks unknown heat and causes `trip_heat`
+    /// to return `Err(...)`.
+    pub external_k: Option<f64>,
+    /// Duration of this leg in seconds (transit, wait, or stay).
+    pub seconds: f64,
+    /// Engine heat offset mode active during this leg.
+    pub offset: HeatOffsetMode,
+    /// True when a cast charges and departs at the end of this leg (adds `cast_charge_s` at
+    /// `HeatOffsetMode::Cast` under this leg's `external_k` and checks the 800 K cast ceiling).
+    pub starts_cast: bool,
+    /// True when this leg begins right after a cast landing (adds `cast_settle_s` before a next
+    /// cast can start and records a `LandingHeatReport`).
+    pub is_landing: bool,
+    /// Optional human-readable label for refusal diagnostics.
+    pub label: Option<String>,
+}
+
+/// Post-landing cast readiness and failed-escape-cast survivability report for one cast landing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LandingHeatReport {
+    pub leg_index: usize,
+    pub label: Option<String>,
+    pub external_k: f64,
+    /// Internal temperature (K) once the cast drive is ready again after `cast_settle_s` (and
+    /// any active `shield_drop_s` overlap).
+    pub ready_internal_k: f64,
+    /// Peak internal temperature (K) reached while the next cast charges (`cast_charge_s`).
+    pub cast_charge_peak_k: f64,
+    /// Effective cast lockout ceiling (`CAST_HEAT_LIMIT_K - cast_heat_margin_k`).
+    pub cast_limit_k: f64,
+    /// True when the ship can still start a cast when ready and throughout its charge without
+    /// hitting `cast_limit_k`.
+    pub can_start_cast: bool,
+    /// True when the ship survives if the first escape cast from this landing fails and a second
+    /// escape cast has to charge (below `cast_limit_k` at second start, below critical hull temp,
+    /// and without fatal shell loss).
+    pub survives_failed_escape_cast: bool,
+}
+
+/// Whole-trip thermal forecast produced by `trip_heat`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TripHeat {
+    pub peak_k: f64,
+    pub peak_at_s: f64,
+    pub end_internal_k: f64,
+    pub total_s: f64,
+    pub seconds_above_overheat: f64,
+    pub peak_grace: f64,
+    pub end_grace: f64,
+    pub triggers_injury: bool,
+    pub predicted_shell_injuries: u32,
+    pub salves_used: u32,
+    pub salves_needed_zero_injury: u32,
+    pub landings: Vec<LandingHeatReport>,
+    /// First blocking refusal reason, or `None` when the planned trip passes both cast-readiness
+    /// and shell-injury checks.
+    pub refused: Option<String>,
+    /// True when every landing survives a failed first escape cast followed by a second charge.
+    pub survives_failed_escape_cast: bool,
+}
+
+/// Pure whole-trip thermal forecast shared by `gmind` and the fleet coordinator.
+///
+/// Checks two invariants across every leg in order:
+/// 1. At every cast landing and cast departure, internal temperature when the drive is ready again
+///    and while the next cast charges stays below `CAST_HEAT_LIMIT_K` (minus cast own-heat margin).
+/// 2. Across the whole trip (including stops and cast charging), internal temperature stays below
+///    critical hull damage and causes zero shell injury (accounting for available Thermal Salves).
+///
+/// Returns `Err(...)` when any required input (such as a leg's `external_k` or ship temperature)
+/// is missing or non-finite. Callers must fail closed on `Err` unless already escaping deadly heat
+/// to a cooler place.
+pub fn trip_heat(ship: &TripHeatShip, legs: &[TripHeatLeg]) -> Result<TripHeat, String> {
+    if !ship.internal_k.is_finite() {
+        return Err("missing ship internal_k".to_owned());
+    }
+    if !ship.overheat_at_k.is_finite() || ship.overheat_at_k <= 0.0 {
+        return Err("missing ship overheat_at_k".to_owned());
+    }
+    if !ship.thermal.tau_heat_s.is_finite()
+        || ship.thermal.tau_heat_s <= 0.0
+        || !ship.thermal.tau_cool_s.is_finite()
+        || ship.thermal.tau_cool_s <= 0.0
+    {
+        return Err("invalid ship thermal time constant".to_owned());
+    }
+    if !ship.shell_points.is_finite() || !ship.shell_points_cap.is_finite() || ship.shell_points_cap <= 0.0 {
+        return Err("invalid ship shell_points".to_owned());
+    }
+    for (idx, leg) in legs.iter().enumerate() {
+        let Some(ext) = leg.external_k else {
+            let tag = leg.label.as_deref().unwrap_or("leg");
+            return Err(format!("unknown external_k for {tag} (index {idx})"));
+        };
+        if !ext.is_finite() {
+            let tag = leg.label.as_deref().unwrap_or("leg");
+            return Err(format!("non-finite external_k for {tag} (index {idx})"));
+        }
+        if !leg.seconds.is_finite() || leg.seconds < 0.0 {
+            let tag = leg.label.as_deref().unwrap_or("leg");
+            return Err(format!("invalid duration for {tag} (index {idx})"));
+        }
+    }
+
+    let cal = SafetyCalibration::default();
+    let cast_margin = ship
+        .cast_heat_margin_k
+        .filter(|m| m.is_finite() && *m >= 0.0)
+        .unwrap_or(CAST_OWN_HEAT_MARGIN_K);
+    let cast_limit_k = (CAST_HEAT_LIMIT_K - cast_margin).max(100.0);
+    let salve_dur = ship.salve_duration_s.max(0.0);
+    let crit_limit_k = cal.critical_temp_ceiling_k;
+
+    #[derive(Clone)]
+    struct State {
+        internal_k: f64,
+        grace: f64,
+        triggered: bool,
+        immune_s: f64,
+        salves_left: u32,
+        salves_used: u32,
+        shell_points: f64,
+        injuries: f64,
+        elapsed_s: f64,
+        peak_k: f64,
+        peak_at_s: f64,
+        peak_grace: f64,
+        hot_s: f64,
+        excess_hot_s: f64,
+        g_no_salve: f64,
+    }
+
+    let mut st = State {
+        internal_k: ship.internal_k,
+        grace: ship.heat_grace.clamp(0.0, 1.0),
+        triggered: ship.heat_triggered || ship.heat_grace >= 1.0,
+        immune_s: if ship.heat_immune {
+            ship.salve_immune_s.max(3_600.0)
+        } else {
+            ship.salve_immune_s.max(0.0)
+        },
+        salves_left: ship.salves,
+        salves_used: 0,
+        shell_points: ship.shell_points.max(0.0),
+        injuries: 0.0,
+        elapsed_s: 0.0,
+        peak_k: ship.internal_k,
+        peak_at_s: 0.0,
+        peak_grace: ship.heat_grace.clamp(0.0, 1.0),
+        hot_s: 0.0,
+        excess_hot_s: 0.0,
+        g_no_salve: ship.heat_grace.clamp(0.0, 1.0),
+    };
+
+    let step_span = |st: &mut State,
+                     duration_s: f64,
+                     external_k: f64,
+                     offset_k: f64,
+                     auto_salve: bool| {
+        if duration_s <= 0.0 {
+            return;
+        }
+        let n = duration_s.ceil().clamp(1.0, 3_600.0) as usize;
+        let dt = duration_s / (n as f64);
+        let eq_k = external_k + offset_k.max(0.0);
+        let decay_heat = (-dt / ship.thermal.tau_heat_s).exp();
+        let decay_cool = (-dt / ship.thermal.tau_cool_s).exp();
+        let drain_step = dt / HEAT_GRACE_DRAIN_S;
+        for _ in 0..n {
+            let decay = if eq_k >= st.internal_k { decay_heat } else { decay_cool };
+            st.internal_k = eq_k + (st.internal_k - eq_k) * decay;
+            st.elapsed_s += dt;
+            if st.internal_k > st.peak_k {
+                st.peak_k = st.internal_k;
+                st.peak_at_s = st.elapsed_s;
+            }
+            if st.internal_k >= ship.overheat_at_k {
+                st.hot_s += dt;
+                let g_rate = grace_fill_rate_per_s(st.internal_k, ship.overheat_at_k, HEAT_GRACE_FILL_S);
+                if st.g_no_salve < SAFE_PEAK_GRACE && !ship.heat_triggered {
+                    let dg = g_rate * dt;
+                    if st.g_no_salve + dg <= SAFE_PEAK_GRACE {
+                        st.g_no_salve += dg;
+                    } else {
+                        let frac_free = (SAFE_PEAK_GRACE - st.g_no_salve) / dg.max(1e-9);
+                        st.g_no_salve = SAFE_PEAK_GRACE;
+                        st.excess_hot_s += dt * (1.0 - frac_free).max(0.0);
+                    }
+                } else {
+                    st.excess_hot_s += dt;
+                }
+                if auto_salve
+                    && st.immune_s <= 0.0
+                    && salve_dur > 0.0
+                    && st.salves_left > 0
+                    && (st.triggered || st.grace + g_rate * dt >= SAFE_PEAK_GRACE)
+                {
+                    st.salves_left -= 1;
+                    st.salves_used += 1;
+                    st.immune_s = salve_dur;
+                }
+                if st.immune_s > 0.0 {
+                    st.immune_s = (st.immune_s - dt).max(0.0);
+                } else if !st.triggered {
+                    let dg = g_rate * dt;
+                    if st.grace + dg < 1.0 {
+                        st.grace += dg;
+                    } else {
+                        let fill_s = if g_rate > 0.0 {
+                            ((1.0 - st.grace) / g_rate).min(dt)
+                        } else {
+                            0.0
+                        };
+                        st.grace = 1.0;
+                        st.triggered = true;
+                        let inj_s = (dt - fill_s).max(0.0);
+                        let pts = inj_s * cal.injury_rate_pts_per_s(st.internal_k, ship.overheat_at_k);
+                        st.injuries += pts;
+                        st.shell_points += pts;
+                    }
+                } else {
+                    let pts = dt * cal.injury_rate_pts_per_s(st.internal_k, ship.overheat_at_k);
+                    st.injuries += pts;
+                    st.shell_points += pts;
+                }
+                st.peak_grace = st.peak_grace.max(st.grace);
+            } else {
+                if st.immune_s > 0.0 {
+                    st.immune_s = (st.immune_s - dt).max(0.0);
+                }
+                let drains = st.grace.min(drain_step);
+                if st.triggered && drains > 0.0 && st.immune_s <= 0.0 {
+                    let drain_s = drains * HEAT_GRACE_DRAIN_S;
+                    let pts = drain_s * cal.injury_rate_pts_per_s(ship.overheat_at_k, ship.overheat_at_k);
+                    st.injuries += pts;
+                    st.shell_points += pts;
+                }
+                st.grace = (st.grace - drain_step).max(0.0);
+                if st.grace <= 1e-9 {
+                    st.grace = 0.0;
+                    st.triggered = false;
+                }
+                st.g_no_salve = (st.g_no_salve - drain_step).max(0.0);
+            }
+        }
+    };
+
+    let mut landings = Vec::new();
+    let mut refused: Option<String> = None;
+    let mut all_survive_failed_escape = true;
+    let mut all_legs_cool = !legs.is_empty();
+    let mut shield_drop_pending = ship.shield_drop_s.max(0.0);
+
+    for (idx, leg) in legs.iter().enumerate() {
+        let ext_k = leg.external_k.expect("validated above");
+        let leg_eq_k = ext_k + ship.thermal.offset_for_mode(leg.offset);
+        if leg_eq_k >= ship.overheat_at_k
+            || (leg.is_landing && ext_k + ship.thermal.idle_offset_k >= ship.overheat_at_k)
+            || (leg.starts_cast && ext_k + ship.thermal.cast_offset_k >= ship.overheat_at_k)
+        {
+            all_legs_cool = false;
+        }
+        let label = leg
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("leg {}", idx + 1));
+
+        if leg.is_landing {
+            // Post-landing settle overlaps any shield drop in parallel.
+            let settle_s = ship.cast_settle_s.max(0.0).max(shield_drop_pending);
+            shield_drop_pending = 0.0;
+            let mut probe = st.clone();
+            step_span(&mut probe, settle_s, ext_k, ship.thermal.idle_offset_k, true);
+            let ready_internal_k = probe.internal_k;
+            let mut charge_probe = probe.clone();
+            let charge_s = ship.cast_charge_s.max(0.0);
+            step_span(&mut charge_probe, charge_s, ext_k, ship.thermal.cast_offset_k, true);
+            let cast_charge_peak_k = charge_probe.peak_k.max(ready_internal_k);
+            let can_start_cast = ready_internal_k < cast_limit_k && cast_charge_peak_k < cast_limit_k;
+
+            // Second question: does the ship survive if the first escape cast fails and a second
+            // escape cast has to charge?
+            let mut retry_probe = charge_probe.clone();
+            let second_can_start = retry_probe.internal_k < cast_limit_k;
+            step_span(&mut retry_probe, charge_s, ext_k, ship.thermal.cast_offset_k, true);
+            let survives_failed_escape_cast = ship.has_cast_gear
+                && can_start_cast
+                && second_can_start
+                && retry_probe.peak_k < crit_limit_k
+                && retry_probe.shell_points < ship.shell_points_cap;
+            if !survives_failed_escape_cast {
+                all_survive_failed_escape = false;
+            }
+            if refused.is_none() && ship.has_cast_gear && !can_start_cast {
+                refused = Some(format!(
+                    "{label}: internal heat reaches {ready_internal_k:.0} K when cast drive is ready and {cast_charge_peak_k:.0} K while charging (limit {cast_limit_k:.0} K at {ext_k:.0} K external)"
+                ));
+            }
+            landings.push(LandingHeatReport {
+                leg_index: idx,
+                label: leg.label.clone(),
+                external_k: ext_k,
+                ready_internal_k,
+                cast_charge_peak_k,
+                cast_limit_k,
+                can_start_cast,
+                survives_failed_escape_cast,
+            });
+            // Advance actual state through post-landing settle if the leg is shorter than settle.
+            let actual_leg_s = leg.seconds.max(settle_s);
+            let settle_part = settle_s.min(actual_leg_s);
+            step_span(&mut st, settle_part, ext_k, ship.thermal.idle_offset_k, true);
+            let rest_s = (actual_leg_s - settle_part).max(0.0);
+            step_span(&mut st, rest_s, ext_k, ship.thermal.offset_for_mode(leg.offset), true);
+        } else {
+            if shield_drop_pending > 0.0 {
+                step_span(&mut st, shield_drop_pending, ext_k, ship.thermal.idle_offset_k, true);
+                shield_drop_pending = 0.0;
+            }
+            step_span(&mut st, leg.seconds, ext_k, ship.thermal.offset_for_mode(leg.offset), true);
+        }
+
+        if leg.starts_cast {
+            let start_k = st.internal_k;
+            let charge_s = ship.cast_charge_s.max(0.0);
+            step_span(&mut st, charge_s, ext_k, ship.thermal.cast_offset_k, true);
+            if refused.is_none() && (start_k >= cast_limit_k || st.internal_k >= cast_limit_k) {
+                refused = Some(format!(
+                    "{label}: cast cannot start/charge at {start_k:.0}..{:.0} K internal (limit {cast_limit_k:.0} K at {ext_k:.0} K external)",
+                    st.internal_k
+                ));
+            }
+        }
+    }
+
+    let predicted_shell_injuries = st.injuries.floor() as u32;
+    let triggers_injury = st.triggered || st.injuries >= 1.0 || predicted_shell_injuries > 0;
+    let salves_needed_zero_injury = if st.excess_hot_s > 0.0 && salve_dur > 0.0 {
+        (st.excess_hot_s / salve_dur).ceil() as u32
+    } else {
+        0
+    };
+
+    if refused.is_none() && st.peak_k >= crit_limit_k {
+        refused = Some(format!(
+            "trip reaches critical internal temperature {:.0} K at {:.0} s (ceiling {crit_limit_k:.0} K)",
+            st.peak_k, st.peak_at_s
+        ));
+    }
+    if refused.is_none() && triggers_injury && !all_legs_cool {
+        refused = Some(format!(
+            "trip causes shell heat injury (peak {:.0} K, {:.0} s above {:.0} K, peak grace {:.2}, projected {} injury point(s), need {} Thermal Salve(s), have {})",
+            st.peak_k,
+            st.hot_s,
+            ship.overheat_at_k,
+            st.peak_grace,
+            predicted_shell_injuries,
+            salves_needed_zero_injury,
+            ship.salves
+        ));
+    }
+
+    Ok(TripHeat {
+        peak_k: st.peak_k,
+        peak_at_s: st.peak_at_s,
+        end_internal_k: st.internal_k,
+        total_s: st.elapsed_s,
+        seconds_above_overheat: st.hot_s,
+        peak_grace: st.peak_grace,
+        end_grace: st.grace,
+        triggers_injury,
+        predicted_shell_injuries,
+        salves_used: st.salves_used,
+        salves_needed_zero_injury,
+        landings,
+        refused,
+        survives_failed_escape_cast: all_survive_failed_escape,
+    })
 }
 
 #[cfg(test)]
@@ -965,5 +1669,262 @@ mod tests {
         )
         .expect("nearly dead triggered ship failing before cooling below 500 K must report loss");
         assert!(dying_in_shade.death_s < 5.0, "{dying_in_shade:?}");
+    }
+
+    #[test]
+    fn ship_thermal_profile_computes_tau_and_engine_offsets_from_stats() {
+        let stats = serde_json::json!({
+            "sections": [{
+                "name": "Ship",
+                "stats": [
+                    {"label": "Mass", "value": 8_000_000.0},
+                    {"label": "Specific Heat", "value": 2.5},
+                    {"label": "Heat conductance", "value": 250.0},
+                    {"label": "Fuel Thermal Inefficiency", "value": 25.0, "unit": "%"}
+                ]
+            }]
+        });
+        let prof = ShipThermalProfile::from_ship_stats_json(&stats).expect("parsed thermal profile");
+        // tau = 2.5 * 8000 / 250 = 80.0 s.
+        assert!((prof.tau_s() - 80.0).abs() < 1e-6);
+        // engine_offset(12/min) = 2500 * (12/60) * 25 / 250 = 50.0 K.
+        assert!((prof.engine_offset_k(12.0).unwrap() - 50.0).abs() < 1e-6);
+        // engine_offset(30/min) = 2500 * (30/60) * 25 / 250 = 125.0 K.
+        assert!((prof.engine_offset_k(30.0).unwrap() - 125.0).abs() < 1e-6);
+
+        let burns = ShipFuelBurns {
+            idle_per_min: Some(1.2),
+            cruise_per_min: Some(12.0),
+            leap_per_min: Some(30.0),
+            cast_per_min: Some(30.0),
+            warp_burn_per_s: Some(1.0),
+        };
+        let model = ThermalModel::for_ship(Some(&prof), &burns, 650.0);
+        assert!((model.tau_heat_s - 80.0).abs() < 1e-6);
+        assert!((model.tau_cool_s - 80.0).abs() < 1e-6);
+        assert!((model.idle_offset_k - 5.0).abs() < 1e-6);
+        assert!((model.flight_offset_k - 50.0).abs() < 1e-6);
+        assert!((model.leap_offset_k - 125.0).abs() < 1e-6);
+        assert!((model.cast_offset_k - 125.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn high_temperature_grace_and_injury_rate_match_1253k_survival_window() {
+        let cal = SafetyCalibration::default();
+        // At 1,253 K with grace 0, no salve, full 100 shell points: grace fills in ~14 s and
+        // injuries run at ~1.26 s/pt -> ~140 s to live instead of ~440 s.
+        let hot = forecast_heat_loss(
+            1_253.0, 1_246.0, 500.0, 0.0, false, 0.0, 0.0, 100.0, 45.0, 7.0, 0.0, 0.0, false, &cal,
+        )
+        .expect("1,253 K must forecast fatal heat loss");
+        assert!(
+            (130.0..=155.0).contains(&hot.death_s),
+            "expected ~140 s to live at 1,253 K, got {hot:?}"
+        );
+        assert!(
+            (12.0..=17.0).contains(&hot.left_s),
+            "expected ~14 s grace fill at 1,253 K, got {hot:?}"
+        );
+        // Monotonic increase across temperature bands while staying flat near 500-660 K.
+        let r_600 = grace_fill_rate_per_s(600.0, 500.0, HEAT_GRACE_FILL_S);
+        let r_785 = grace_fill_rate_per_s(785.0, 500.0, HEAT_GRACE_FILL_S);
+        let r_870 = grace_fill_rate_per_s(870.0, 500.0, HEAT_GRACE_FILL_S);
+        let r_1253 = grace_fill_rate_per_s(1_253.0, 500.0, HEAT_GRACE_FILL_S);
+        assert!(r_600 < r_785 && r_785 < r_870 && r_870 < r_1253);
+        assert!((r_1253 - 0.070).abs() < 0.006, "r_1253={r_1253}");
+    }
+
+    #[test]
+    fn trip_heat_refuses_star_landings_and_hot_no_cast_landings_and_allows_safe_trips() {
+        // 1. Star-adjacent landing (~1,250 K external, starting 150 K internal): cast charge
+        //    pushes internal temperature past 800 K ceiling -> refused purely by trip_heat.
+        let ship_cast = TripHeatShip {
+            internal_k: 150.0,
+            has_cast_gear: true,
+            ..TripHeatShip::default()
+        };
+        let star_1250 = trip_heat(
+            &ship_cast,
+            &[TripHeatLeg {
+                external_k: Some(1_250.0),
+                seconds: 20.0,
+                offset: HeatOffsetMode::Idle,
+                starts_cast: false,
+                is_landing: true,
+                label: Some("near-star landing 1".into()),
+            }],
+        )
+        .unwrap();
+        assert!(star_1250.refused.is_some(), "1,250 K landing must be refused: {star_1250:?}");
+        assert!(!star_1250.landings[0].can_start_cast);
+        assert!(!star_1250.survives_failed_escape_cast);
+
+        // 2. Hotter star-adjacent landing (~1,440 K external): refused.
+        let star_1440 = trip_heat(
+            &ship_cast,
+            &[TripHeatLeg {
+                external_k: Some(1_440.0),
+                seconds: 20.0,
+                offset: HeatOffsetMode::Idle,
+                starts_cast: false,
+                is_landing: true,
+                label: Some("near-star landing 2".into()),
+            }],
+        )
+        .unwrap();
+        assert!(star_1440.refused.is_some(), "1,440 K landing must be refused: {star_1440:?}");
+
+        // 3. Moderate-hot star landing that starts charging and peaks ~990 K: refused.
+        let star_1100_warm = trip_heat(
+            &TripHeatShip {
+                internal_k: 350.0,
+                has_cast_gear: true,
+                ..TripHeatShip::default()
+            },
+            &[TripHeatLeg {
+                external_k: Some(1_100.0),
+                seconds: 20.0,
+                offset: HeatOffsetMode::Idle,
+                starts_cast: true,
+                is_landing: true,
+                label: Some("near-star landing 3".into()),
+            }],
+        )
+        .unwrap();
+        assert!(
+            star_1100_warm.refused.is_some(),
+            "warm near-star landing peaking past 800 K must be refused: {star_1100_warm:?}"
+        );
+
+        // 4. 680 K sunlit stay without cast gear (and 0 salves) long enough to injure Shell -> refused.
+        let no_cast_hot = trip_heat(
+            &TripHeatShip {
+                internal_k: 120.0,
+                has_cast_gear: false,
+                salves: 0,
+                ..TripHeatShip::default()
+            },
+            &[TripHeatLeg {
+                external_k: Some(680.0),
+                seconds: 160.0,
+                offset: HeatOffsetMode::Sublight,
+                starts_cast: false,
+                is_landing: false,
+                label: Some("sunlit sublight".into()),
+            }],
+        )
+        .unwrap();
+        assert!(
+            no_cast_hot.refused.is_some() && no_cast_hot.triggers_injury,
+            "160 s sunlit flight at 680 K without salves must be refused: {no_cast_hot:?}"
+        );
+
+        // 5. Normal 666 K landing with cast gear from cool internal (20 K): ready + charge stay
+        //    well below 800 K and zero shell injury -> allowed.
+        let normal_666 = trip_heat(
+            &TripHeatShip {
+                internal_k: 20.0,
+                has_cast_gear: true,
+                ..TripHeatShip::default()
+            },
+            &[TripHeatLeg {
+                external_k: Some(666.0),
+                seconds: 20.0,
+                offset: HeatOffsetMode::Idle,
+                starts_cast: false,
+                is_landing: true,
+                label: Some("normal sunlit landing".into()),
+            }],
+        )
+        .unwrap();
+        assert!(normal_666.refused.is_none(), "normal 666 K landing must pass: {normal_666:?}");
+        assert!(normal_666.landings[0].can_start_cast);
+        assert!(normal_666.survives_failed_escape_cast);
+
+        // 6. Unknown external_k fails closed with Err.
+        let err = trip_heat(
+            &ship_cast,
+            &[TripHeatLeg {
+                external_k: None,
+                seconds: 30.0,
+                offset: HeatOffsetMode::Sublight,
+                starts_cast: false,
+                is_landing: false,
+                label: Some("unknown".into()),
+            }],
+        )
+        .expect_err("missing external_k must return Err");
+        assert!(err.contains("unknown external_k"), "{err}");
+
+        // 7. Already overheating/triggered ship casting or flying into 2.7 K shade or 300 K gate
+        //    must NOT be refused on sunk pre-existing drain-tail injury (would trap ship in sun).
+        let triggered_ship = TripHeatShip {
+            internal_k: 540.0,
+            heat_grace: 1.0,
+            heat_triggered: true,
+            salves: 0,
+            has_cast_gear: true,
+            ..TripHeatShip::default()
+        };
+        for (ext_k, lbl) in [(SHADOW_TEMP_K, "2.7 K shade"), (300.0, "300 K gate")] {
+            let cool_escape = trip_heat(
+                &triggered_ship,
+                &[TripHeatLeg {
+                    external_k: Some(ext_k),
+                    seconds: 20.0,
+                    offset: HeatOffsetMode::Idle,
+                    starts_cast: false,
+                    is_landing: true,
+                    label: Some(lbl.into()),
+                }],
+            )
+            .unwrap();
+            assert!(
+                cool_escape.refused.is_none(),
+                "triggered ship casting to {lbl} must be allowed: {cool_escape:?}"
+            );
+        }
+
+        // 8. High-grace untriggered ship (580 K, grace 0.96, 0 salves) casting to 2.7 K shade
+        //    crosses grace 1.0 while cooling from 580 -> 500 K, yet must still be allowed.
+        let near_trigger = TripHeatShip {
+            internal_k: 580.0,
+            heat_grace: 0.96,
+            heat_triggered: false,
+            salves: 0,
+            has_cast_gear: true,
+            ..TripHeatShip::default()
+        };
+        let shade_rescue = trip_heat(
+            &near_trigger,
+            &[TripHeatLeg {
+                external_k: Some(SHADOW_TEMP_K),
+                seconds: 20.0,
+                offset: HeatOffsetMode::Idle,
+                starts_cast: false,
+                is_landing: true,
+                label: Some("shade rescue".into()),
+            }],
+        )
+        .unwrap();
+        assert!(
+            shade_rescue.refused.is_none(),
+            "580 K grace=0.96 ship casting to 2.7 K shade must be allowed: {shade_rescue:?}"
+        );
+
+        // 9. Same triggered ship casting into 1,250 K star trap is STILL refused (!can_start_cast).
+        let star_trap = trip_heat(
+            &triggered_ship,
+            &[TripHeatLeg {
+                external_k: Some(1_250.0),
+                seconds: 20.0,
+                offset: HeatOffsetMode::Idle,
+                starts_cast: false,
+                is_landing: true,
+                label: Some("star trap".into()),
+            }],
+        )
+        .unwrap();
+        assert!(star_trap.refused.is_some(), "triggered ship into 1,250 K star must stay refused");
     }
 }

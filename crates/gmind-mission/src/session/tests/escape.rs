@@ -3057,6 +3057,182 @@ async fn shaded_creche_corridor_is_allowed_in_hot_system_with_known_sunlit_and_f
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(start_paused = true)]
+async fn pending_raise_shield_persists_across_daemon_restart_and_raises_after_cooldown() {
+    let (dir, config) = in_folder("persisted_raise_shield");
+    let persisted = ArbiterState {
+        raise_shield: Some("pending shield raise from prior-mission".to_owned()),
+        ..Default::default()
+    };
+    std::fs::write(
+        dir.join("daemon_state.json"),
+        serde_json::to_string(&persisted).unwrap(),
+    )
+    .unwrap();
+
+    let mut game = LeapGame::new([50_000.0, 0.0, 0.0], [100_000.0, 0.0, 0.0], 0.0);
+    (game.sun_k, game.sunny_k, game.shade_k) = (200.0, 2.7, 2.7);
+    game.shield = Some(crate::exec::leap_game::Shield::down());
+
+    let overlay = LocalOverlay { shield_at_rest: false, ..LocalOverlay::default() };
+    let mut session = begin(&mut game, &config, &overlay).await;
+    assert_eq!(
+        session.state.raise_shield.as_deref(),
+        Some("pending shield raise from prior-mission"),
+        "restart must reload persisted raise_shield from daemon_state.json"
+    );
+    let mut tick = session.observe().await.unwrap().expect("tick");
+    session.watch_shield(&mut tick);
+    let ordered_up = tick.orders.iter().any(|o| {
+        matches!(
+            &o.command,
+            crate::arbiter::ShipCommand::ExecuteStep { step, .. }
+                if matches!(**step, Step::Shield { up: true, .. })
+        )
+    });
+    assert!(
+        ordered_up,
+        "restarted daemon must propose Step::Shield up: true from persisted raise_shield even with shield_at_rest=false"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_leg_pilot_order_leaving_shaded_creche_into_hot_sunlight_is_refused_pre_flight_by_trip_heat() {
+    // Replays the two-leg pilot order leaving a shaded Creche into 666 K sunlight without a Leap
+    // or Thermal Salves (1.2 km to mouth + 8.5 km exterior = 9.7 km total at 61 m/s -> ~159 s).
+    let (dir, config) = in_folder("two_leg_pilot_creche_exit");
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(1);
+    sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    sys.frostline_m = Some(1.971e10);
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let here = [1.0e9, 0.0, 0.0];
+    let mouth = [1.0e9 + 1_200.0, 0.0, 0.0];
+    let exterior = [1.0e9 + 9_700.0, 0.0, 0.0];
+    let mission = json!([
+        {"do": "route", "point": mouth},
+        {"do": "travel", "point": exterior}
+    ]);
+    put_all_on_stack(&dir, &[("pilot-exit", serde_json::to_string(&mission).unwrap())]);
+
+    let mut game = LeapGame::new(here, [1.0e9, 0.0, 9e4], 0.0);
+    (game.sun_k, game.sunny_k, game.shade_k) = (666.0, 2.7, 2.7);
+    game.ship.internal_k = 118.0;
+    game.cruise_mps = 61.0;
+    game.leap_mps = 0.0;
+    game.mock.set_default("list_modules", json!({"modules": []}));
+    game.mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+    game.mock.set_default("list_cargo", json!({"items": []}));
+    let sys_id = game.system_id();
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    session.options.note_sunlit_temp(sys_id, Some(here), 666.0);
+    let tick = session.observe().await.unwrap().expect("tick");
+    session.check_requirements(&tick.world).await;
+    assert!(
+        !session.state.goals.iter().any(|g| g.id == "pilot-exit"),
+        "two-leg sunlit exit order must be refused pre-flight by trip_heat before moving"
+    );
+    let err = session
+        .state
+        .failed_missions
+        .iter()
+        .find(|(k, _)| k.starts_with("pilot-exit:"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    assert!(err.contains("too_hot"), "expected too_hot refusal, got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_ship_thermal_tau_from_get_ship_stats_allows_sunlit_route_that_45s_refused() {
+    // 53 s sunlit leg at 666 K from 75 K internal:
+    // - Starter 45 s tau model exceeds 450 K warning (refused without salves).
+    // - Large ship (~82.7 s tau from get_ship_stats) reaches ~360 K (< 450 K warning -> allowed).
+    let dist_m = 53.0 * 60.0;
+    let starter_refusal = crate::exec::route::evaluate_sublight_heat_exposure(
+        dist_m, 75.0, 666.0, 500.0, 0.0, false, false, 60.0, 50.0, 0,
+    );
+    assert!(starter_refusal.is_some(), "45 s starter model should refuse 53 s at 666 K");
+
+    let stats = json!({
+        "sections": [{
+            "name": "Ship",
+            "stats": [
+                {"label": "Mass", "value": 8_800_000.0},
+                {"label": "Specific Heat", "value": 2.5},
+                {"label": "Heat conductance", "value": 266.0}
+            ]
+        }]
+    });
+    let prof = ghost_world::thermal::ShipThermalProfile::from_ship_stats_json(&stats).unwrap();
+    let large_tm = ghost_world::thermal::ThermalModel::for_ship(
+        Some(&prof),
+        &ghost_world::thermal::ShipFuelBurns::default(),
+        666.0,
+    );
+    assert!(large_tm.tau_heat_s > 80.0);
+    let large_refusal = crate::exec::route::evaluate_sublight_heat_exposure_with_model(
+        dist_m, 75.0, &large_tm, 500.0, 0.0, false, false, 60.0, 50.0, 0,
+    );
+    assert!(
+        large_refusal.is_none(),
+        "large ship with ~83 s tau from get_ship_stats must allow 53 s leg at 666 K, got {large_refusal:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn overheating_ship_casting_to_saved_home_shade_bookmark_is_allowed_by_check_requirements() {
+    // Ship is already overheating/triggered in 666 K sunlight with 0 salves and casts to a saved
+    // atlas shade bookmark in the same 666 K system (runs with options.is_fleeing == false, e.g.
+    // coordinator escape or go_home). Must NOT be refused by trip_heat on sunk drain-tail injury.
+    let (dir, config) = in_folder("overheated_cast_home_shade");
+    let here = [1.0e9, 0.0, 0.0];
+    let home_shade = [1.0e9, 0.0, 500_000.0];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(1);
+    sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    sys.frostline_m = Some(1.971e10);
+    sys.record_verified_shade(ghost_world::AtlasShade {
+        point: home_shade,
+        occluder_ball_id: "home-rock".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: "home".into(),
+    });
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    let mission = json!([{"do": "cast", "point": home_shade}]);
+    put_all_on_stack(&dir, &[("go-home-shade", serde_json::to_string(&mission).unwrap())]);
+
+    let mut game = LeapGame::new(here, [1.0e9, 0.0, 9e4], 0.0);
+    game.fit_cast_gear();
+    (game.sun_k, game.sunny_k, game.shade_k) = (666.0, 666.0, 2.7);
+    game.ship.internal_k = 540.0;
+    game.mock.set_default("list_cargo", json!({"items": []}));
+    game.mock.set_default(
+        "get_shell_status",
+        json!({
+            "shell_points": 5.0,
+            "shell_points_cap": 100.0,
+            "effects": [{"key": "heat", "armed": true, "grace": 1.0, "triggered": true, "immune": false}]
+        }),
+    );
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    let tick = session.observe().await.unwrap().expect("tick");
+    session.check_requirements(&tick.world).await;
+    assert!(
+        session.state.goals.iter().any(|g| g.id == "go-home-shade"),
+        "overheated/triggered ship casting to saved home shade bookmark must not be refused: {:?}",
+        session.state.failed_missions
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

@@ -1302,10 +1302,11 @@ async fn leave(
             } else {
                 snap.internal_k.max(2.7)
             };
-            if let Some(refusal) = crate::exec::route::evaluate_sublight_heat_exposure(
+            let thermal = crate::safety::read_ship_thermal_model(client, &snap, sunlit_k_env).await;
+            if let Some(refusal) = crate::exec::route::evaluate_sublight_heat_exposure_with_model(
                 exit_leg_m,
                 start_k,
-                sunlit_k_env,
+                &thermal,
                 snap.overheat_at_k,
                 snap.heat_grace,
                 snap.heat_triggered,

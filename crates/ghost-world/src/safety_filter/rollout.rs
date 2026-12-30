@@ -94,7 +94,6 @@ impl SimState {
         // Hoist exponentials out of the inner integration loop (~20x speedup on long rollouts).
         let decay_heat = (-dt / self.tau_heat_s).exp();
         let decay_cool = (-dt / self.tau_cool_s).exp();
-        let inv_fill = dt / cal.grace_fill_s;
         let inv_drain = dt / cal.grace_drain_s;
         let base_dps = dps.max(0.0);
         for _ in 0..n {
@@ -135,7 +134,8 @@ impl SimState {
 
             if self.internal_k >= self.overheat_at_k {
                 if !immune_now {
-                    self.heat_grace = (self.heat_grace + inv_fill).min(1.0);
+                    let fill_step = cal.grace_fill_rate_per_s(self.internal_k, self.overheat_at_k) * dt;
+                    self.heat_grace = (self.heat_grace + fill_step).min(1.0);
                     if self.heat_grace >= 1.0 {
                         self.heat_triggered = true;
                     }
@@ -355,13 +355,16 @@ pub(super) fn simulate_backup(
                 && state.ship_params.has_online_leap
                 && state.ship_params.leap_speed_mps > state.ship_params.cruise_speed_mps * 2.0;
 
+            let sub_off = state.effective_sublight_offset_k(cal);
+            let idle_off = state.effective_idle_offset_k(cal);
+            let leap_off = state.effective_leap_offset_k(cal);
             if can_leap && d >= BACKUP_LEAP_MIN_DISTANCE_M {
                 let leg = simulate_leap_leg(&state.ship_params, d, 1_500.0, 0.8, false);
                 let align_s = estimate_align_seconds(state, *point);
                 sim.step_segment(
                     align_s,
                     state.sunlit_external_k,
-                    cal.sublight_heat_offset_k,
+                    sub_off,
                     0.0,
                     dps,
                     0.0,
@@ -375,7 +378,7 @@ pub(super) fn simulate_backup(
                 sim.step_segment(
                     leap_dps_s,
                     state.sunlit_external_k,
-                    cal.leap_heat_offset_k,
+                    leap_off,
                     cap_net,
                     dps,
                     fuel_rate,
@@ -384,7 +387,7 @@ pub(super) fn simulate_backup(
                 sim.step_segment(
                     rest_leap_s,
                     state.sunlit_external_k,
-                    cal.leap_heat_offset_k,
+                    leap_off,
                     cap_net,
                     0.0,
                     fuel_rate,
@@ -403,7 +406,7 @@ pub(super) fn simulate_backup(
                     sim.step_segment(
                         crawl_s,
                         state.sunlit_external_k,
-                        cal.sublight_heat_offset_k,
+                        sub_off,
                         0.0,
                         0.0,
                         0.0,
@@ -416,7 +419,7 @@ pub(super) fn simulate_backup(
                     sim.step_segment(
                         leg.decel_s + crawl_s,
                         state.sunlit_external_k,
-                        cal.sublight_heat_offset_k,
+                        sub_off,
                         0.0,
                         0.0,
                         0.0,
@@ -442,7 +445,7 @@ pub(super) fn simulate_backup(
                 sim.step_segment(
                     transit_s,
                     state.sunlit_external_k,
-                    cal.sublight_heat_offset_k,
+                    sub_off,
                     0.0,
                     crawl_dps,
                     0.0,
@@ -465,7 +468,7 @@ pub(super) fn simulate_backup(
             sim.finish_cooling_in_shade(SHADOW_TEMP_K, shade_dps, cal);
             if still_under_fire && sim.alive {
                 // Sitting in shade while still being shot: simulate continued damage.
-                sim.step_segment(60.0, SHADOW_TEMP_K, cal.idle_heat_offset_k, 0.0, dps, 0.0, cal);
+                sim.step_segment(60.0, SHADOW_TEMP_K, idle_off, 0.0, dps, 0.0, cal);
             }
             let clears_strain = !state.strain_active() || point_clears_rift_strain(*point, state);
             reached_safe = sim.alive
@@ -483,11 +486,14 @@ pub(super) fn simulate_backup(
             undock_first,
         } => {
             in_kill_zone = *kz;
+            let sub_off = state.effective_sublight_offset_k(cal);
+            let idle_off = state.effective_idle_offset_k(cal);
+            let leap_off = state.effective_leap_offset_k(cal);
             if *undock_first {
                 sim.step_segment(
                     cal.undock_clear_s,
                     state.external_k,
-                    cal.idle_heat_offset_k,
+                    idle_off,
                     0.0,
                     dps,
                     0.0,
@@ -505,7 +511,7 @@ pub(super) fn simulate_backup(
                 sim.step_segment(
                     align_s,
                     state.sunlit_external_k,
-                    cal.sublight_heat_offset_k,
+                    sub_off,
                     0.0,
                     dps,
                     0.0,
@@ -517,7 +523,7 @@ pub(super) fn simulate_backup(
                 sim.step_segment(
                     fire_s,
                     state.sunlit_external_k,
-                    cal.leap_heat_offset_k,
+                    leap_off,
                     cap_net,
                     dps,
                     fuel_rate,
@@ -526,7 +532,7 @@ pub(super) fn simulate_backup(
                 sim.step_segment(
                     (leg.hold_s - fire_s).max(0.0),
                     state.sunlit_external_k,
-                    cal.leap_heat_offset_k,
+                    leap_off,
                     cap_net,
                     0.0,
                     fuel_rate,
@@ -542,7 +548,7 @@ pub(super) fn simulate_backup(
                 sim.step_segment(
                     leg.decel_s + crawl_s,
                     state.sunlit_external_k,
-                    cal.sublight_heat_offset_k,
+                    sub_off,
                     0.0,
                     0.0,
                     0.0,
@@ -552,10 +558,10 @@ pub(super) fn simulate_backup(
                 // about as long.
                 let settle_ext_k = if shade_occluder_id.is_some() {
                     SHADOW_TEMP_K
-                } else if state.sunlit_external_k + cal.idle_heat_offset_k < state.overheat_at_k {
+                } else if state.sunlit_external_k + idle_off < state.overheat_at_k {
                     state.sunlit_external_k
                 } else {
-                    let (sun_k, at_rest_k) = (state.sunlit_external_k, cal.idle_heat_offset_k);
+                    let (sun_k, at_rest_k) = (state.sunlit_external_k, idle_off);
                     sim.step_segment(CAST_IN_THE_SUN_S, sun_k, at_rest_k, 0.0, 0.0, 0.0, cal);
                     SHADOW_TEMP_K
                 };

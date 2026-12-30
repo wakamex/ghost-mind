@@ -958,6 +958,45 @@ impl Atlas {
         Some(star_external_temp_k(&light))
     }
 
+    /// Predicts worst-case sunlit external temperature (K) at a landing `point` in `solar_system_id`
+    /// (accounting for optional `spread_m`). Returns `Err` when the system has no known stars or
+    /// calibrated frostline (fail closed for `trip_heat`).
+    pub fn landing_external_k(
+        &self,
+        solar_system_id: u64,
+        point: Vec3,
+        spread_m: f64,
+    ) -> Result<f64, String> {
+        let Some(sys) = self.system(solar_system_id) else {
+            return Err(format!("system {solar_system_id} has no atlas entry"));
+        };
+        if sys.stars.is_empty() {
+            return Err(format!("system {solar_system_id} has no known stars in atlas"));
+        }
+        if sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0).is_none() {
+            return Err(format!("system {solar_system_id} has no calibrated frostline in atlas"));
+        }
+        self.worst_case_sunlit_k(solar_system_id, point, spread_m)
+            .ok_or_else(|| format!("could not predict landing external_k in system {solar_system_id}"))
+    }
+
+    /// Predicts worst-case sunlit external temperature (K) at the Stargate matching `gate_query`
+    /// (destination system name or gate label) in `solar_system_id`. Returns `Err` when the gate
+    /// position, stars, or frostline are missing in the atlas.
+    pub fn gate_landing_external_k(
+        &self,
+        solar_system_id: u64,
+        gate_query: &str,
+        spread_m: f64,
+    ) -> Result<f64, String> {
+        let Some(lm) = self.find_landmark(solar_system_id, gate_query, Some("gate")) else {
+            return Err(format!(
+                "gate '{gate_query}' in system {solar_system_id} has no known position in atlas"
+            ));
+        };
+        self.landing_external_k(solar_system_id, lm.position, spread_m)
+    }
+
     /// Populates a live `WorldState` with remembered stars (when live suns were absent), safe
     /// remembered shade points (`atlas_shades`), kill zones, and hazard zones for `solar_system_id`.
     pub fn populate_world_state(&self, solar_system_id: u64, ws: &mut WorldState) {
@@ -1356,5 +1395,35 @@ mod tests {
         let sys = atlas.system(301).unwrap();
         assert_eq!(sys.shades.len(), 1, "only non-invalidated shade should merge: {:?}", sys.shades);
         assert_eq!(sys.shades[0].point, [100_000.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn landing_and_gate_external_k_fail_closed_without_stars_or_frostline() {
+        let mut atlas = Atlas::default();
+        assert!(atlas.landing_external_k(401, [1.0e10, 0.0, 0.0], 0.0).is_err());
+
+        let sys = atlas.system_mut(401);
+        sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        assert!(
+            atlas.landing_external_k(401, [1.0e10, 0.0, 0.0], 0.0).is_err(),
+            "missing frostline must return Err"
+        );
+
+        let sys = atlas.system_mut(401);
+        sys.frostline_m = Some(1.0e10);
+        sys.record_landmark(AtlasLandmark {
+            kind: "gate".into(),
+            name: "Stargate (DEST-1)".into(),
+            position: [1.0e10, 0.0, 0.0],
+            radius_m: None,
+            to_system_id: Some(402),
+            to_system_name: Some("DEST-1".into()),
+            frostline_m: None,
+        });
+        let at_frost = atlas.landing_external_k(401, [1.0e10, 0.0, 0.0], 0.0).unwrap();
+        assert!((at_frost - 150.0).abs() < 0.5, "at_frost={at_frost}");
+        let gate_k = atlas.gate_landing_external_k(401, "DEST-1", 0.0).unwrap();
+        assert!((gate_k - 150.0).abs() < 0.5, "gate_k={gate_k}");
+        assert!(atlas.gate_landing_external_k(401, "NO-SUCH-GATE", 0.0).is_err());
     }
 }

@@ -20,6 +20,9 @@ use tokio::time::Instant;
 pub(crate) const DROPS_S: f64 = 11.1;
 /// How long a step waits at most until the ship shows that the shield is up, which takes 8 to 21 s, or has dropped.
 const MOVES_WITHIN: Duration = Duration::from_secs(45);
+/// If raising the shield keeps `active == true` past the normal 8 to 21 s spinup window while
+/// `get_ship_state.max_speed` still lags non-zero, issue one `stop` nudge to refresh ship state.
+const RAISE_STOP_NUDGE_AFTER: Duration = Duration::from_secs(22);
 /// How long it waits at most until a shield that was lowered can go up again, which takes some 66 s.
 const COOLS_WITHIN: Duration = Duration::from_secs(90);
 /// How long it repeats an order of which nothing comes, as in the first seconds after a landing.
@@ -319,7 +322,10 @@ pub(crate) async fn execute_shield(
         }
         seen = see_again(client, options).await?;
     }
-    let ends = Instant::now() + MOVES_WITHIN;
+    let wait_started = Instant::now();
+    let ends = wait_started + MOVES_WITHIN;
+    let mut nudged_stop = false;
+    let mut confirmed_by_active = false;
     while seen.can_move == up {
         if up {
             let cur = ctx.read(client).await?;
@@ -335,10 +341,24 @@ pub(crate) async fn execute_shield(
             }
         }
         ensure!(seen.is_up == up, "somebody has ordered the shield back while it went {goes}");
-        ensure!(Instant::now() < ends, "the shield goes {goes}, but the ship does not show it");
+        if up && !nudged_stop && wait_started.elapsed() >= RAISE_STOP_NUDGE_AFTER {
+            nudged_stop = true;
+            let _ = client.call("stop", json!({})).await;
+        }
+        if Instant::now() >= ends {
+            if up && seen.is_up {
+                confirmed_by_active = true;
+                break;
+            }
+            bail!("the shield goes {goes}, but the ship does not show it");
+        }
         seen = see_again(client, options).await?;
     }
-    Ok(json!({"shield": goes, "ordered": is_ordered}))
+    let mut out = json!({"shield": goes, "ordered": is_ordered});
+    if confirmed_by_active {
+        out["confirmed_by_active"] = json!(true);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -579,5 +599,119 @@ mod tests {
             moved.history().iter().all(|c| c.command != "activate_module"),
             "must not activate shield after ship was moved by a cast"
         );
+    }
+
+    /// `MockClient` wrapper whose `wait_event` advances tokio's paused clock by `timeout` so
+    /// time-bounded polling loops complete deterministically under `start_paused = true`.
+    struct AdvancingMock(gmind_client::MockClient);
+
+    impl GhostClient for AdvancingMock {
+        type Beside = <gmind_client::MockClient as GhostClient>::Beside;
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.0.beside().await
+        }
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            self.0.call(command, arguments).await
+        }
+        async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+            self.0.call_batch(calls).await
+        }
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            tokio::time::sleep(timeout).await;
+            self.0.wait_event(names, timeout).await
+        }
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.0.recent_events(name, within)
+        }
+        fn holds_lease(&self) -> bool {
+            self.0.holds_lease()
+        }
+        async fn try_claim(&mut self, name: &str, lease_s: u32) -> Result<Value> {
+            self.0.try_claim(name, lease_s).await
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.0.release().await
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.0.kept()
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            self.0.since_landing()
+        }
+        fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+            self.0.set_harmless(ids);
+        }
+        fn is_in_front(&self) -> Option<bool> {
+            self.0.is_in_front()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shield_up_confirms_by_active_state_when_max_speed_lags_while_down_still_requires_motion() {
+        let opts = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() };
+
+        // 1. Shield up: module reports active: true while get_ship_state keeps max_speed = 77.7
+        //    past MOVES_WITHIN. Step sends a stop nudge and confirms raised via active state.
+        let mut lagging_up = AdvancingMock(gmind_client::MockClient::new());
+        crate::runner::tests::seed_safe_space(&mut lagging_up.0);
+        lagging_up.0.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        lagging_up.0.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.7}),
+        );
+        lagging_up.0.push_reply(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": false}
+            ]}),
+        );
+        lagging_up.0.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": true, "cooldown": false}
+            ]}),
+        );
+        lagging_up.0.set_default("activate_module", json!({"ok": true}));
+        lagging_up.0.set_default("stop", json!({"ok": true}));
+
+        let out = execute_shield(&mut lagging_up, true, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect("active shield with lagging max_speed must confirm raised instead of failing");
+        assert_eq!(out["shield"], "up");
+        assert_eq!(out["confirmed_by_active"], true);
+        assert!(
+            lagging_up.0.history().iter().any(|c| c.command == "stop"),
+            "expected stop nudge while max_speed lagged non-zero"
+        );
+
+        // 2. Shield down: module reports active: false while max_speed remains 0.0 -> still fails
+        //    so callers never attempt movement or cast while pinned.
+        let mut pinned_down = AdvancingMock(gmind_client::MockClient::new());
+        crate::runner::tests::seed_safe_space(&mut pinned_down.0);
+        pinned_down.0.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 0.0}),
+        );
+        pinned_down.0.push_reply(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": true, "cooldown": false}
+            ]}),
+        );
+        pinned_down.0.set_default(
+            "list_abilities",
+            json!({"ship_powered": true, "modules": [
+                {"module_id": 42, "type_name": "Displacement Shield", "active": false, "cooldown": true}
+            ]}),
+        );
+        pinned_down.0.set_default("deactivate_module", json!({"ok": true}));
+        let err = execute_shield(&mut pinned_down, false, &mut ExecContext::new(0.0, &opts))
+            .await
+            .expect_err("shield down with max_speed stuck at 0 must still fail")
+            .to_string();
+        assert!(err.contains("does not show it"), "{err}");
     }
 }

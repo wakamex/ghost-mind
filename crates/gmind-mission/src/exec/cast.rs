@@ -793,6 +793,65 @@ async fn execute_cast_depth(
         .await
         .unwrap_or(0.0)
         .max(0.0) as u32;
+    if let Some(landing_k) = predicted_dest_k
+        && (!options.is_fleeing || landing_k >= snap.external_k)
+    {
+        let dest_is_known_shade = arrival_pos.is_some_and(|p| {
+            options
+                .atlas
+                .as_ref()
+                .and_then(|a| a.system(snap.solar_system_id))
+                .is_some_and(|sys| sys.shades.iter().any(|s| norm(sub(s.point, p)) <= 250.0))
+        });
+        let overheating_now = (snap.overheat_at_k > 0.0 && snap.external_k >= snap.overheat_at_k)
+            || snap.heat_triggered
+            || snap.heat_grace > 0.0;
+        let cooler_or_shade = landing_k < snap.external_k || dest_is_known_shade;
+        let ship_thermal = snap.thermal_model_for(landing_k);
+        let th_ship = ghost_world::thermal::TripHeatShip {
+            internal_k: snap.internal_k,
+            overheat_at_k: snap.overheat_at_k.max(100.0),
+            heat_grace: snap.heat_grace,
+            heat_triggered: snap.heat_triggered,
+            heat_immune: snap.heat_immune,
+            salve_immune_s: 0.0,
+            thermal: ship_thermal,
+            salves,
+            salve_duration_s: 30.0,
+            shell_points: snap.shell_points,
+            shell_points_cap: snap.shell_points_cap.max(1.0),
+            shield_drop_s: 0.0,
+            cast_settle_s: 20.0,
+            cast_charge_s: 18.6,
+            has_cast_gear: true,
+            cast_heat_margin_k: None,
+        };
+        let leg = ghost_world::thermal::TripHeatLeg {
+            external_k: Some(landing_k),
+            seconds: 20.0,
+            offset: ghost_world::thermal::HeatOffsetMode::Idle,
+            starts_cast: false,
+            is_landing: true,
+            label: Some(format!("cast ({label})")),
+        };
+        match ghost_world::thermal::trip_heat(&th_ship, &[leg]) {
+            Ok(th) if th.refused.is_some() => {
+                let crit_ceiling =
+                    ghost_world::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
+                let safe_escape_to_cooler = overheating_now
+                    && cooler_or_shade
+                    && th.landings.iter().all(|l| l.can_start_cast)
+                    && th.peak_k < crit_ceiling;
+                if !safe_escape_to_cooler {
+                    bail!("cast refused for {label} by trip heat: {}", th.refused.unwrap());
+                }
+            }
+            Err(err) if !options.is_fleeing => {
+                bail!("cast refused for {label} by trip heat: {err}");
+            }
+            _ => {}
+        }
+    }
     ensure_certified(
         "cast",
         snap.certify_cast(arrival_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
@@ -1145,6 +1204,174 @@ fn is_cast_emitter_module(module: &Value) -> bool {
         || kind.eq_ignore_ascii_case("Torchlighter")
 }
 
+fn is_torchlighter_module(module: &Value) -> bool {
+    let group = module["group_name"].as_str().unwrap_or("");
+    let kind = module["type_name"].as_str().unwrap_or("");
+    group.eq_ignore_ascii_case("Cast Controller")
+        || kind.eq_ignore_ascii_case("Torchlighter")
+        || kind.to_ascii_lowercase().contains("torchlighter")
+        || kind.to_ascii_lowercase().contains("cast vector controller")
+}
+
+fn is_cast_torch_module(module: &Value) -> bool {
+    let group = module["group_name"].as_str().unwrap_or("");
+    let kind = module["type_name"].as_str().unwrap_or("");
+    group.eq_ignore_ascii_case("Cast Torch")
+        || kind.eq_ignore_ascii_case("Cast Torch")
+        || kind.to_ascii_lowercase().contains("cast torch")
+}
+
+/// Checks `list_module_links` when all cast emitters are online and `get_cast_quote` still
+/// refuses with ship-outside-field. When a Torchlighter has explicit links to only a subset of
+/// online Cast Torches, the game silently ignores all unlinked online Cast Torches. Unlinks the
+/// partial links when `can_switch` allows ship changes (letting all online Cast Torches form the
+/// field), or reports the exact partial-link mismatch.
+async fn diagnose_or_fix_partial_torch_links(
+    client: &mut impl GhostClient,
+    emitters: &[&Value],
+    label: &str,
+    can_switch: bool,
+    options: &RunOptions,
+) -> Option<(bool, String)> {
+    let controllers: Vec<u64> = emitters
+        .iter()
+        .filter(|m| m["online"].as_bool() == Some(true) && is_torchlighter_module(m))
+        .filter_map(|m| m["module_id"].as_u64())
+        .collect();
+    let online_torches: Vec<u64> = emitters
+        .iter()
+        .filter(|m| m["online"].as_bool() == Some(true) && is_cast_torch_module(m))
+        .filter_map(|m| m["module_id"].as_u64())
+        .collect();
+    if controllers.is_empty() || online_torches.len() < 2 {
+        return None;
+    }
+
+    let torch_set: std::collections::HashSet<u64> = online_torches.iter().copied().collect();
+    for tl_id in controllers {
+        let Ok(links_val) = client
+            .call("list_module_links", json!({"source_id": tl_id}))
+            .await
+        else {
+            continue;
+        };
+        let mut linked_torches: Vec<u64> = Vec::new();
+        let entries = links_val["modules"]
+            .as_array()
+            .or_else(|| links_val["links"].as_array())
+            .or_else(|| links_val.as_array());
+        if let Some(entries) = entries {
+            for entry in entries {
+                let role_linked = ["role", "link_mode", "state", "status"]
+                    .into_iter()
+                    .any(|k| entry[k].as_str().is_some_and(|v| v.eq_ignore_ascii_case("linked")));
+                if let Some(mid) = entry["module_id"].as_u64()
+                    && role_linked
+                    && torch_set.contains(&mid)
+                    && !linked_torches.contains(&mid)
+                {
+                    linked_torches.push(mid);
+                }
+                if entry["module_id"].as_u64() == Some(tl_id)
+                    && let Some(ports) = entry["ports"].as_array()
+                {
+                    for port in ports {
+                        for key in ["linked", "modules", "targets"] {
+                            for item in port[key].as_array().into_iter().flatten() {
+                                let mid = item
+                                    .as_u64()
+                                    .or_else(|| item["module_id"].as_u64())
+                                    .or_else(|| item["target_id"].as_u64());
+                                if let Some(mid) = mid
+                                    && torch_set.contains(&mid)
+                                    && !linked_torches.contains(&mid)
+                                {
+                                    linked_torches.push(mid);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(src), Some(dst)) =
+                    (entry["source_id"].as_u64(), entry["target_id"].as_u64())
+                {
+                    let other = if src == tl_id {
+                        Some(dst)
+                    } else if dst == tl_id {
+                        Some(src)
+                    } else {
+                        None
+                    };
+                    if let Some(mid) = other
+                        && torch_set.contains(&mid)
+                        && !linked_torches.contains(&mid)
+                    {
+                        linked_torches.push(mid);
+                    }
+                }
+            }
+        }
+        if linked_torches.is_empty() {
+            continue;
+        }
+        let unlinked_torches: Vec<u64> = online_torches
+            .iter()
+            .copied()
+            .filter(|id| !linked_torches.contains(id))
+            .collect();
+        if unlinked_torches.is_empty() {
+            continue;
+        }
+        if can_switch {
+            let mut unlinked_ok = Vec::new();
+            let mut unlink_errs = Vec::new();
+            for tid in &linked_torches {
+                let res = client
+                    .call("unlink_modules", json!({"source_id": tl_id, "target_id": tid}))
+                    .await;
+                let res = match res {
+                    Ok(v) => Ok(v),
+                    Err(_) => {
+                        client
+                            .call("unlink_modules", json!({"source_id": tid, "target_id": tl_id}))
+                            .await
+                    }
+                };
+                match res {
+                    Ok(_) => unlinked_ok.push(*tid),
+                    Err(err) => unlink_errs.push(format!("{tid}: {err:#}")),
+                }
+            }
+            if !unlinked_ok.is_empty() && unlink_errs.is_empty() {
+                options.log_decision(
+                    "cast_emitters_unlinked",
+                    json!({
+                        "label": label,
+                        "controller_id": tl_id,
+                        "unlinked_torches": unlinked_ok,
+                        "previously_excluded_torches": unlinked_torches,
+                    }),
+                );
+                return Some((true, String::new()));
+            }
+            return Some((
+                false,
+                format!(
+                    " (Torchlighter {tl_id} has explicit link(s) to Cast Torch {linked_torches:?}, causing the game to ignore unlinked online Cast Torch {unlinked_torches:?}; automatic unlink failed: {})",
+                    unlink_errs.join("; ")
+                ),
+            ));
+        }
+        return Some((
+            false,
+            format!(
+                " (Torchlighter {tl_id} has explicit link(s) to Cast Torch {linked_torches:?}, causing the game to ignore unlinked online Cast Torch {unlinked_torches:?}; unlink the partial link or link every online Cast Torch)"
+            ),
+        ));
+    }
+    None
+}
+
 /// Diagnoses `"Your ship does not fit inside its own field"` cast refusals and, when permitted by
 /// `allowed_scopes` and spare ship power, brings offline Cast Torch / Cast Controller modules
 /// online so the quote can be retried cleanly. Never touches unrelated modules.
@@ -1180,6 +1407,14 @@ async fn try_online_cast_emitters(
         .filter(|m| m["online"].as_bool() != Some(true))
         .collect();
     if offline.is_empty() {
+        let can_switch = allow_online
+            && (options.allowed_scopes.is_empty()
+                || options.allowed_scopes.iter().any(|s| s == "ship"));
+        if let Some(res) =
+            diagnose_or_fix_partial_torch_links(client, &emitters, label, can_switch, options).await
+        {
+            return res;
+        }
         return (
             false,
             format!(
@@ -4439,5 +4674,51 @@ mod tests {
         .expect_err("ordinary cast with unknown arrival heat must be refused")
         .to_string();
         assert!(err_unknown.contains("arrival external temperature is unknown"), "got: {err_unknown}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ship_outside_field_unlinks_partial_cast_torch_link_or_reports_mismatch() {
+        let emitters = json!({"modules": [
+            {"module_id": 100, "type_name": "Torchlighter", "group_name": "Cast Controller", "online": true},
+            {"module_id": 201, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true},
+            {"module_id": 202, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true},
+            {"module_id": 203, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true}
+        ]});
+        let partial_links = json!({"modules": [
+            {"module_id": 100, "role": "source"},
+            {"module_id": 201, "role": "linked"},
+            {"module_id": 202, "role": "free"},
+            {"module_id": 203, "role": "free"}
+        ]});
+
+        // 1. With "ship" scope permitted: unlinks the single partial Cast Torch link so all 3
+        //    online Cast Torches participate and cast quote can be retried.
+        let mut fixable = MockClient::new();
+        fixable.set_default("list_modules", emitters.clone());
+        fixable.set_default("list_module_links", partial_links.clone());
+        fixable.set_default("unlink_modules", json!({"unlinked": true}));
+        let opts_ship = RunOptions { allowed_scopes: vec!["observe".into(), "ship".into()], ..RunOptions::default() };
+        let (retry, detail) = try_online_cast_emitters(&mut fixable, "test-cast", true, &opts_ship).await;
+        assert!(retry, "expected retry=true after unlinking partial Cast Torch link, detail={detail}");
+        let unlink = fixable
+            .history()
+            .iter()
+            .find(|c| c.command == "unlink_modules")
+            .expect("expected unlink_modules call");
+        assert_eq!(unlink.arguments["source_id"], 100);
+        assert_eq!(unlink.arguments["target_id"], 201);
+
+        // 2. Without "ship" scope: does not mutate links and reports exact linked vs unlinked mismatch.
+        let mut readonly = MockClient::new();
+        readonly.set_default("list_modules", emitters);
+        readonly.set_default("list_module_links", partial_links);
+        let opts_ro = RunOptions { allowed_scopes: vec!["observe".into(), "fly".into()], ..RunOptions::default() };
+        let (retry2, detail2) = try_online_cast_emitters(&mut readonly, "test-cast", true, &opts_ro).await;
+        assert!(!retry2);
+        assert!(
+            detail2.contains("Torchlighter 100") && detail2.contains("201") && detail2.contains("202"),
+            "expected explicit partial-link mismatch diagnostic, got: {detail2}"
+        );
+        assert!(readonly.history().iter().all(|c| c.command != "unlink_modules"));
     }
 }

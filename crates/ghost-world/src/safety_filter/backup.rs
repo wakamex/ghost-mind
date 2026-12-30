@@ -574,14 +574,14 @@ pub(super) fn project_after_commit(
             }
             let (heat_off, cap_net_mw, fuel_rate) = if state.leaping {
                 (
-                    cal.leap_heat_offset_k,
+                    state.effective_leap_offset_k(cal),
                     -state.ship_params.leap_cap_drain_mw,
                     state.ship_params.leap_fuel_rate_per_s,
                 )
             } else if state.speed_mps > cal.rest_speed_mps {
-                (cal.sublight_heat_offset_k, 0.0, 0.0)
+                (state.effective_sublight_offset_k(cal), 0.0, 0.0)
             } else {
-                (cal.idle_heat_offset_k, 0.0, 0.0)
+                (state.effective_idle_offset_k(cal), 0.0, 0.0)
             };
             sim.step_segment(
                 cal.commit_jitter_s,
@@ -760,7 +760,7 @@ pub(super) fn project_after_commit(
                 &mut sim,
                 &mut salves_left,
                 leg.hold_s,
-                cal.leap_heat_offset_k,
+                state.effective_leap_offset_k(cal),
                 -state.ship_params.leap_cap_drain_mw,
                 dps,
                 state.ship_params.leap_fuel_rate_per_s,
@@ -769,7 +769,7 @@ pub(super) fn project_after_commit(
                 &mut sim,
                 &mut salves_left,
                 leg.decel_s + crawl_s,
-                cal.sublight_heat_offset_k,
+                state.effective_sublight_offset_k(cal),
                 0.0,
                 0.0,
                 0.0,
@@ -854,7 +854,7 @@ pub(super) fn project_after_commit(
                 arrival_sim.step_segment(
                     dt,
                     projected_dest_k,
-                    cal.leap_heat_offset_k,
+                    state.effective_leap_offset_k(cal),
                     -state.ship_params.leap_cap_drain_mw,
                     0.0,
                     state.ship_params.leap_fuel_rate_per_s,

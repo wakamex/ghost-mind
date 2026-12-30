@@ -943,10 +943,19 @@ pub(crate) async fn execute_can_take(
         });
         if remaining.is_empty() {
             let detail = if partial_taken {
+                let left_behind: BTreeMap<String, f64> = total_in_can
+                    .iter()
+                    .filter_map(|(ty, &want)| {
+                        let got = taken.get(ty).copied().unwrap_or(0.0);
+                        let rem = (want - got).max(0.0);
+                        (rem > ROUNDING).then(|| (ty.clone(), rem))
+                    })
+                    .collect();
                 json!({
                     "ball_id": can_id.to_string(),
                     "partial": true,
                     "taken": taken,
+                    "left_behind": left_behind,
                     "in_can": total_in_can,
                     "free_m3": partial_free_m3,
                 })
@@ -1448,6 +1457,7 @@ mod tests {
         assert_eq!(res["ball_id"], "777001");
         assert_eq!(res["partial"], true);
         assert_eq!(res["taken"]["Girder"], 10.0);
+        assert_eq!(res["left_behind"]["Girder"], 10.0);
         assert!(
             partial.history().iter().all(|c| c.command != "jettison" && c.command != "loot"),
             "can_take partial pickup must never jettison cargo"

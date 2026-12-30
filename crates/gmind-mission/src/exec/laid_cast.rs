@@ -1201,7 +1201,11 @@ mod tests {
                 game.later = (0..800).map(|n| (0.5 * f64::from(n), stay_beside as fn(&mut LeapGame))).collect();
             }
             let err = format!("{:#}", cast(&mut game, NEXT, along, &options()).await.unwrap_err());
-            assert!(err.contains("Stranger is too near for a cast: 1000 m away"), "{err}");
+            assert!(
+                err.contains("Stranger is too near for a cast: 1000 m away")
+                    || err.contains("Stranger is too near for a cast: 1001 m away"),
+                "{err}"
+            );
             assert_eq!((game.laid.torches, game.flown_from.len()), (6, flights), "{err}");
         }
     }

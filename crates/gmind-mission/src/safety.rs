@@ -510,6 +510,7 @@ pub struct StaggeredPollCache {
     cached_suns: Option<Vec<[f64; 3]>>,
     cached_modules: Option<Value>,
     cached_stats: Option<Value>,
+    observed_burns: ghost_world::thermal::ShipFuelBurns,
     cached_beam_module_id: Option<Value>,
     cached_dock_status: Option<Value>,
     cached_flight_input: Option<Value>,
@@ -542,6 +543,47 @@ impl StaggeredPollCache {
         let stats = self.cached_stats.as_ref()?;
         let params = LeapShipParams::from_ship_stats_json(stats, 100.0, false, 0)?;
         Some(params.tau_s())
+    }
+
+    /// Updates observed per-mode fuel burn rates from a live `get_vitals` reading so engine heat
+    /// offsets match the ship's real idle, sublight cruise, Leap, and cast burn rates.
+    pub(crate) fn record_vitals_burn(
+        &mut self,
+        speed_mps: f64,
+        leaping: bool,
+        cast_charging: bool,
+        burn_per_min: Option<f64>,
+        warp_burn_per_s: Option<f64>,
+    ) {
+        if let Some(w) = warp_burn_per_s.filter(|v| v.is_finite() && *v > 0.0) {
+            self.observed_burns.warp_burn_per_s = Some(w);
+        }
+        let Some(b) = burn_per_min.filter(|v| v.is_finite() && *v >= 0.0) else {
+            return;
+        };
+        if cast_charging {
+            self.observed_burns.cast_per_min = Some(b);
+        } else if leaping {
+            self.observed_burns.leap_per_min = Some(b);
+        } else if speed_mps >= CRAFT_PARKED_SPEED_MPS {
+            self.observed_burns.cruise_per_min = Some(b);
+        } else {
+            self.observed_burns.idle_per_min = Some(b);
+        }
+    }
+
+    /// Returns a ship-specific `ThermalModel` derived from cached `get_ship_stats` and observed
+    /// fuel burn rates, falling back cleanly to starter-hull defaults when stats are absent.
+    pub(crate) fn cached_thermal_model(&self, sunlit_external_k: f64) -> ghost_world::thermal::ThermalModel {
+        let prof = self
+            .cached_stats
+            .as_ref()
+            .and_then(ghost_world::thermal::ShipThermalProfile::from_ship_stats_json);
+        ghost_world::thermal::ThermalModel::for_ship(
+            prof.as_ref(),
+            &self.observed_burns,
+            sunlit_external_k,
+        )
     }
 
     /// Returns the last observed persistent `ship_item_id` from `get_ship_state`, if known.
@@ -672,9 +714,11 @@ impl StaggeredPollCache {
         another
     }
 
-    /// Invalidates cached module/dock/ability state (for example after `dock_changed` or fitting changes).
+    /// Invalidates cached module/dock/ability/stats state (for example after `dock_changed` or fitting changes).
     pub fn invalidate_modules(&mut self) {
         self.cached_modules = None;
+        self.cached_stats = None;
+        self.observed_burns = ghost_world::thermal::ShipFuelBurns::default();
         self.cached_beam_module_id = None;
         self.cached_beam_state = None;
         self.cached_dock_status = None;
@@ -845,6 +889,15 @@ pub struct SafetySnapshot {
     /// Current ship power load (MW) reported by `get_vitals`, when known.
     #[serde(skip)]
     pub power_load: Option<f64>,
+    /// Live fuel burn rate (kg/min) from `get_vitals`, when known.
+    #[serde(skip)]
+    pub fuel_burn_per_minute: Option<f64>,
+    /// Warp/Leap fuel burn rate (kg/s) from `get_vitals`, when known.
+    #[serde(skip)]
+    pub warp_burn_per_second: Option<f64>,
+    /// Ship-specific `ThermalModel` derived from `get_ship_stats` and observed fuel burns.
+    #[serde(skip)]
+    pub thermal_model: Option<ghost_world::thermal::ThermalModel>,
     /// Fuel in the bays, in kg. `None` for a moment after the pilot has boarded the ship, until the game
     /// tells it.
     pub fuel: Option<f64>,
@@ -950,12 +1003,22 @@ impl SafetySnapshot {
         if self.internal_k < heat_limit {
             return false;
         }
-        let flight_offset_k = ghost_world::thermal::ThermalModel::default().flight_offset_k;
+        let flight_offset_k = self
+            .thermal_model
+            .map_or(ghost_world::thermal::DEFAULT_FLIGHT_HEAT_OFFSET_K, |m| m.flight_offset_k);
         let sun_can_overheat = self.external_k + flight_offset_k >= self.overheat_at_k;
         sun_can_overheat
             || self.internal_k >= self.overheat_at_k - 5.0
             || self.heat_grace > 0.0
             || self.heat_triggered
+    }
+
+    /// Returns this ship's `ThermalModel` at `sunlit_external_k`, falling back to starter-hull
+    /// defaults when ship thermal stats have not been polled yet.
+    pub fn thermal_model_for(&self, sunlit_external_k: f64) -> ghost_world::thermal::ThermalModel {
+        let mut model = self.thermal_model.unwrap_or_default();
+        model.sunlit_external_k = sunlit_external_k;
+        model
     }
 
     /// What the pilot has to know of the ships of the game around.
@@ -2060,7 +2123,7 @@ async fn build_live_world_state_inner(
             kept.turn_radius_m = Some(told);
         }
     }
-    if let Some(c) = cache {
+    if let Some(c) = cache.as_deref_mut() {
         if let Some(mods) = mods {
             c.record_modules(mods);
         }
@@ -2089,7 +2152,74 @@ async fn build_live_world_state_inner(
     count_with(&mut ws.ship_params, stats.as_ref(), of_this_ship(last_leap));
     ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or(ws.turn_radius_m);
 
+    // Populate ship-specific thermal time constant and per-mode engine heat offsets from live
+    // `get_ship_stats` and observed `get_vitals` fuel burn rates.
+    let thermal_model = if let Some(c) = cache {
+        c.record_vitals_burn(
+            snapshot.speed,
+            ws.leaping,
+            ws.cast_plotted,
+            snapshot.fuel_burn_per_minute,
+            snapshot.warp_burn_per_second,
+        );
+        c.cached_thermal_model(ws.sunlit_external_k)
+    } else {
+        let prof = stats
+            .as_ref()
+            .and_then(ghost_world::thermal::ShipThermalProfile::from_ship_stats_json);
+        let mut burns = ghost_world::thermal::ShipFuelBurns {
+            warp_burn_per_s: snapshot.warp_burn_per_second,
+            ..Default::default()
+        };
+        if let Some(b) = snapshot.fuel_burn_per_minute.filter(|v| v.is_finite() && *v >= 0.0) {
+            if ws.leaping {
+                burns.leap_per_min = Some(b);
+            } else if snapshot.speed >= CRAFT_PARKED_SPEED_MPS {
+                burns.cruise_per_min = Some(b);
+            } else {
+                burns.idle_per_min = Some(b);
+            }
+        }
+        ghost_world::thermal::ThermalModel::for_ship(prof.as_ref(), &burns, ws.sunlit_external_k)
+    };
+    ws.tau_heat_s = thermal_model.tau_heat_s;
+    ws.tau_cool_s = thermal_model.tau_cool_s;
+    ws.flight_offset_k = thermal_model.flight_offset_k;
+    ws.idle_offset_k = thermal_model.idle_offset_k;
+    ws.leap_offset_k = thermal_model.leap_offset_k;
+    ws.cast_offset_k = thermal_model.cast_offset_k;
+
     ws
+}
+
+/// Reads or reuses the ship's live [`ghost_world::thermal::ThermalModel`] at `sunlit_external_k`.
+/// Reuses `snapshot.thermal_model` when already populated (zero RPCs); otherwise parses
+/// `get_ship_stats` and `snapshot` fuel burns once and falls back cleanly to starter defaults.
+pub(crate) async fn read_ship_thermal_model(
+    client: &mut impl GhostClient,
+    snapshot: &SafetySnapshot,
+    sunlit_external_k: f64,
+) -> ghost_world::thermal::ThermalModel {
+    if let Some(mut tm) = snapshot.thermal_model {
+        tm.sunlit_external_k = sunlit_external_k;
+        return tm;
+    }
+    let stats = client.call("get_ship_stats", json!({})).await.ok();
+    let prof = stats
+        .as_ref()
+        .and_then(ghost_world::thermal::ShipThermalProfile::from_ship_stats_json);
+    let mut burns = ghost_world::thermal::ShipFuelBurns {
+        warp_burn_per_s: snapshot.warp_burn_per_second,
+        ..Default::default()
+    };
+    if let Some(b) = snapshot.fuel_burn_per_minute.filter(|v| v.is_finite() && *v >= 0.0) {
+        if snapshot.speed >= CRAFT_PARKED_SPEED_MPS {
+            burns.cruise_per_min = Some(b);
+        } else {
+            burns.idle_per_min = Some(b);
+        }
+    }
+    ghost_world::thermal::ThermalModel::for_ship(prof.as_ref(), &burns, sunlit_external_k)
 }
 
 /// Has plans count with the mass and inertia of the ship's `stats`, and with how fast its last Leap was.
@@ -3163,6 +3293,13 @@ pub fn snapshot_from_values(
         capacitor_capacity: vitals["capacitor_capacity"].as_f64().unwrap_or(0.0),
         power_output: vitals["power_output"].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
         power_load: vitals["power_load"].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+        fuel_burn_per_minute: vitals["fuel_burn_per_minute"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0),
+        warp_burn_per_second: vitals["warp_burn_per_second"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0),
+        thermal_model: None,
         fuel: tank_fuel_kg(vitals),
         fuel_capacity: tank_fuel_capacity_kg(vitals),
         fuel_missing_tank: missing_whole_tank(vitals),

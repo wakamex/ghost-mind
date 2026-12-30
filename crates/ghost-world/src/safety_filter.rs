@@ -280,7 +280,7 @@ impl Default for SafetyCalibration {
             salve_immune_s: 25.0,
             base_injury_s_per_pt: 10.0,
             injury_excess_scale_k: 180.0,
-            min_injury_s_per_pt: 3.5,
+            min_injury_s_per_pt: 1.25,
             grace_margin: 0.10,
             critical_temp_ceiling_k: SHIP_CRITICAL_TEMP_K - 100.0, // 1,400 K
             tau_heat_default_s: crate::thermal::DEFAULT_TAU_HEAT_S,
@@ -303,11 +303,19 @@ impl Default for SafetyCalibration {
 
 impl SafetyCalibration {
     /// Calibrated shell injury accumulation rate (points/s) at `internal_k` above `overheat_at_k`.
+    /// Near 500 to 750 K matches 10.0 to ~4.0 s/pt; accelerates down to ~1.26 s/pt near 1,250 K.
     pub fn injury_rate_pts_per_s(&self, internal_k: f64, overheat_at_k: f64) -> f64 {
         let excess = (internal_k - overheat_at_k).max(0.0);
-        let s_per_pt = (self.base_injury_s_per_pt / (1.0 + excess / self.injury_excess_scale_k))
+        let high_excess = (excess - 250.0).max(0.0);
+        let denom = 1.0 + excess / self.injury_excess_scale_k + (high_excess / 305.0).powi(2);
+        let s_per_pt = (self.base_injury_s_per_pt / denom)
             .clamp(self.min_injury_s_per_pt, self.base_injury_s_per_pt);
         1.0 / s_per_pt
+    }
+
+    /// Temperature-dependent heat grace fill rate (`1/s`) at `internal_k` above `overheat_at_k`.
+    pub fn grace_fill_rate_per_s(&self, internal_k: f64, overheat_at_k: f64) -> f64 {
+        crate::thermal::grace_fill_rate_per_s(internal_k, overheat_at_k, self.grace_fill_s)
     }
 }
 
@@ -438,6 +446,18 @@ pub struct WorldState {
     pub overheat_at_k: f64,
     pub tau_heat_s: f64,
     pub tau_cool_s: f64,
+    /// Ship-specific steady-state engine heat offset above external during sublight flight (K).
+    #[serde(default = "default_world_flight_offset_k")]
+    pub flight_offset_k: f64,
+    /// Ship-specific steady-state engine heat offset above external while idle (K).
+    #[serde(default = "default_world_idle_offset_k")]
+    pub idle_offset_k: f64,
+    /// Ship-specific steady-state engine heat offset above external during Leap thrust (K).
+    #[serde(default = "default_world_leap_offset_k")]
+    pub leap_offset_k: f64,
+    /// Ship-specific steady-state engine heat offset above external while charging a cast (K).
+    #[serde(default = "default_world_cast_offset_k")]
+    pub cast_offset_k: f64,
     /// Low-passed thermal residual absorbing beam heat or thermal weapon hits (K).
     pub thermal_residual_k: f64,
     /// Shell effects and trauma.
@@ -638,6 +658,69 @@ impl WorldState {
             .min_by(|a, b| dist(point, *a).total_cmp(&dist(point, *b)))
             .unwrap_or(self.sun_pos)
     }
+
+    /// Builds a `ThermalModel` carrying this ship's live `tau_heat_s`, `tau_cool_s`, and per-mode
+    /// engine heat offsets.
+    pub fn thermal_model(&self) -> crate::thermal::ThermalModel {
+        crate::thermal::ThermalModel {
+            tau_heat_s: if self.tau_heat_s > 1.0 {
+                self.tau_heat_s
+            } else {
+                crate::thermal::DEFAULT_TAU_HEAT_S
+            },
+            tau_cool_s: if self.tau_cool_s > 1.0 {
+                self.tau_cool_s
+            } else {
+                crate::thermal::DEFAULT_TAU_HEAT_S
+            },
+            flight_offset_k: self.flight_offset_k.max(0.0),
+            idle_offset_k: self.idle_offset_k.max(0.0),
+            leap_offset_k: self.leap_offset_k.max(0.0),
+            cast_offset_k: self.cast_offset_k.max(0.0),
+            sunlit_external_k: self.sunlit_external_k,
+            ..crate::thermal::ThermalModel::default()
+        }
+    }
+
+    pub(crate) fn effective_sublight_offset_k(&self, cal: &SafetyCalibration) -> f64 {
+        if (self.flight_offset_k - crate::thermal::DEFAULT_FLIGHT_HEAT_OFFSET_K).abs() > 1e-6 {
+            self.flight_offset_k.max(0.0)
+        } else {
+            cal.sublight_heat_offset_k
+        }
+    }
+
+    pub(crate) fn effective_idle_offset_k(&self, cal: &SafetyCalibration) -> f64 {
+        if (self.idle_offset_k - crate::thermal::DEFAULT_IDLE_HEAT_OFFSET_K).abs() > 1e-6 {
+            self.idle_offset_k.max(0.0)
+        } else {
+            cal.idle_heat_offset_k
+        }
+    }
+
+    pub(crate) fn effective_leap_offset_k(&self, cal: &SafetyCalibration) -> f64 {
+        if (self.leap_offset_k - crate::thermal::DEFAULT_LEAP_HEAT_OFFSET_K).abs() > 1e-6 {
+            self.leap_offset_k.max(0.0)
+        } else {
+            cal.leap_heat_offset_k
+        }
+    }
+}
+
+fn default_world_flight_offset_k() -> f64 {
+    crate::thermal::DEFAULT_FLIGHT_HEAT_OFFSET_K
+}
+
+fn default_world_idle_offset_k() -> f64 {
+    crate::thermal::DEFAULT_IDLE_HEAT_OFFSET_K
+}
+
+fn default_world_leap_offset_k() -> f64 {
+    crate::thermal::DEFAULT_LEAP_HEAT_OFFSET_K
+}
+
+fn default_world_cast_offset_k() -> f64 {
+    crate::thermal::DEFAULT_CAST_HEAT_OFFSET_K
 }
 
 fn ship_powered_default() -> bool {
@@ -689,6 +772,10 @@ impl Default for WorldState {
             overheat_at_k: 500.0,
             tau_heat_s: 45.0,
             tau_cool_s: 60.0,
+            flight_offset_k: crate::thermal::DEFAULT_FLIGHT_HEAT_OFFSET_K,
+            idle_offset_k: crate::thermal::DEFAULT_IDLE_HEAT_OFFSET_K,
+            leap_offset_k: crate::thermal::DEFAULT_LEAP_HEAT_OFFSET_K,
+            cast_offset_k: crate::thermal::DEFAULT_CAST_HEAT_OFFSET_K,
             thermal_residual_k: 0.0,
             heat_grace: 0.0,
             heat_triggered: false,

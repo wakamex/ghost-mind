@@ -2489,6 +2489,10 @@ pub struct ArbiterState {
     /// orphaned cast without touching an un-noted player cast.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_cast_active: bool,
+    /// Pending post-mission, post-escape, or post-failure Displacement Shield raise reason,
+    /// persisted in `daemon_state.json` so it survives daemon restarts and auto-update swaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raise_shield: Option<String>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2523,6 +2527,7 @@ impl Default for ArbiterState {
             owner_held: false,
             owner_held_reason: None,
             own_cast_active: false,
+            raise_shield: None,
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),
@@ -5736,6 +5741,9 @@ pub(crate) mod tests {
             capacitor_capacity: 250.0,
             power_output: None,
             power_load: None,
+            fuel_burn_per_minute: None,
+            warp_burn_per_second: None,
+            thermal_model: None,
             fuel: Some(400.0),
             fuel_capacity: Some(1500.0),
             fuel_missing_tank: false,
@@ -6027,6 +6035,9 @@ pub(crate) mod tests {
             capacitor_capacity: 257.0,
             power_output: None,
             power_load: None,
+            fuel_burn_per_minute: None,
+            warp_burn_per_second: None,
+            thermal_model: None,
             fuel: Some(400.0),
             fuel_capacity: Some(1500.0),
             fuel_missing_tank: false,

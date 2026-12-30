@@ -773,6 +773,7 @@ pub(crate) fn estimate_sunlit_external_k(
 /// Pure sublight sunlit heat feasibility check shared across pre-departure mission checks,
 /// `< 12 km` flight guards, and `creche_exit`. Returns `Some(refusal)` when `distance_m` at
 /// `cruise_mps` in `sunlit_k_env` reaches `warning_k` without enough Thermal Salves aboard.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_sublight_heat_exposure(
     distance_m: f64,
@@ -786,17 +787,43 @@ pub(crate) fn evaluate_sublight_heat_exposure(
     overheat_margin_k: f64,
     salves_aboard: u32,
 ) -> Option<SublightHeatRefusal> {
-    use ghost_world::thermal::{
-        ThermalModel, predict_shell_heat_exposure, predict_temp_after, seconds_to_temp,
+    let thermal = ghost_world::thermal::ThermalModel {
+        sunlit_external_k: sunlit_k_env,
+        ..ghost_world::thermal::ThermalModel::default()
     };
+    evaluate_sublight_heat_exposure_with_model(
+        distance_m,
+        internal_k,
+        &thermal,
+        overheat_at_k,
+        heat_grace,
+        heat_triggered,
+        heat_immune,
+        cruise_mps,
+        overheat_margin_k,
+        salves_aboard,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_sublight_heat_exposure_with_model(
+    distance_m: f64,
+    internal_k: f64,
+    thermal: &ghost_world::thermal::ThermalModel,
+    overheat_at_k: f64,
+    heat_grace: f64,
+    heat_triggered: bool,
+    heat_immune: bool,
+    cruise_mps: f64,
+    overheat_margin_k: f64,
+    salves_aboard: u32,
+) -> Option<SublightHeatRefusal> {
+    use ghost_world::thermal::{predict_shell_heat_exposure, predict_temp_after, seconds_to_temp};
+
+    let sunlit_k_env = thermal.sunlit_external_k;
     if heat_immune || overheat_at_k <= 0.0 || distance_m <= END_M {
         return None;
     }
-    let thermal = ThermalModel {
-        sunlit_external_k: sunlit_k_env,
-        ..ThermalModel::default()
-    };
     let sunlit_eq = sunlit_k_env + thermal.flight_offset_k;
     if sunlit_eq < overheat_at_k {
         return None;
@@ -814,7 +841,7 @@ pub(crate) fn evaluate_sublight_heat_exposure(
         seconds_to_temp(internal_k, sunlit_eq, warning_k, thermal.tau_heat_s).min(travel_s)
     };
     let proj = predict_shell_heat_exposure(
-        &thermal,
+        thermal,
         internal_k,
         heat_grace,
         heat_triggered,
@@ -897,10 +924,23 @@ pub(crate) async fn check_short_sunlit_flight_heat(
         return Ok(());
     }
     let sunlit_k_env = external_k;
-    if evaluate_sublight_heat_exposure(
+    let thermal = if let Some(s) = ctx.seen.as_ref() {
+        crate::safety::read_ship_thermal_model(client, s, sunlit_k_env).await
+    } else {
+        let stats = client.call("get_ship_stats", json!({})).await.ok();
+        let prof = stats
+            .as_ref()
+            .and_then(ghost_world::thermal::ShipThermalProfile::from_ship_stats_json);
+        ghost_world::thermal::ThermalModel::for_ship(
+            prof.as_ref(),
+            &ghost_world::thermal::ShipFuelBurns::default(),
+            sunlit_k_env,
+        )
+    };
+    if evaluate_sublight_heat_exposure_with_model(
         dist_m,
         internal_k,
-        sunlit_k_env,
+        &thermal,
         overheat_at_k,
         heat_grace,
         heat_triggered,
@@ -914,10 +954,10 @@ pub(crate) async fn check_short_sunlit_flight_heat(
         return Ok(());
     }
     let salves = crate::safety::count_salves_quick(client).await;
-    let Some(refusal) = evaluate_sublight_heat_exposure(
+    let Some(refusal) = evaluate_sublight_heat_exposure_with_model(
         dist_m,
         internal_k,
-        sunlit_k_env,
+        &thermal,
         overheat_at_k,
         heat_grace,
         heat_triggered,
@@ -960,18 +1000,13 @@ async fn check_sun_edge_infeasible(
     remaining_m: f64,
     ctx: &ExecContext<'_>,
 ) -> Option<SunEdgeRefusal> {
-    use ghost_world::thermal::{
-        ThermalModel, predict_shell_heat_exposure, predict_temp_after, seconds_to_temp,
-    };
+    use ghost_world::thermal::{predict_shell_heat_exposure, predict_temp_after, seconds_to_temp};
 
     if snap.heat_immune || snap.overheat_at_k <= 0.0 || remaining_m <= END_M {
         return None;
     }
     let sunlit_k_env = snap.external_k;
-    let thermal = ThermalModel {
-        sunlit_external_k: sunlit_k_env,
-        ..ThermalModel::default()
-    };
+    let thermal = crate::safety::read_ship_thermal_model(client, snap, sunlit_k_env).await;
     let sunlit_eq = sunlit_k_env + thermal.flight_offset_k;
     if sunlit_eq < snap.overheat_at_k {
         return None;

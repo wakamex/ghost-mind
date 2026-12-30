@@ -239,6 +239,66 @@ async fn plan_cast(
             "cast refused for {label}: arrival external temperature is unknown (no star frostline in atlas/landmarks or map info)"
         );
     }
+    if let Some(landing_k) = inferred_dest_k
+        && (!options.is_fleeing || landing_k >= snap.external_k)
+    {
+        let dest_is_known_shade = resolved_pos.is_some_and(|p| {
+            options
+                .atlas
+                .as_ref()
+                .and_then(|a| a.system(snap.solar_system_id))
+                .is_some_and(|sys| sys.shades.iter().any(|s| norm(sub(s.point, p)) <= 250.0))
+        });
+        let overheating_now = (snap.overheat_at_k > 0.0 && snap.external_k >= snap.overheat_at_k)
+            || snap.heat_triggered
+            || snap.heat_grace > 0.0;
+        let cooler_or_shade = landing_k < snap.external_k || dest_is_known_shade;
+        let ship_thermal = snap.thermal_model_for(landing_k);
+        let salves = crate::safety::count_salves_quick(client).await;
+        let th_ship = ghost_world::thermal::TripHeatShip {
+            internal_k: snap.internal_k,
+            overheat_at_k: snap.overheat_at_k.max(100.0),
+            heat_grace: snap.heat_grace,
+            heat_triggered: snap.heat_triggered,
+            heat_immune: snap.heat_immune,
+            salve_immune_s: 0.0,
+            thermal: ship_thermal,
+            salves,
+            salve_duration_s: 30.0,
+            shell_points: snap.shell_points,
+            shell_points_cap: snap.shell_points_cap.max(1.0),
+            shield_drop_s: 0.0,
+            cast_settle_s: 20.0,
+            cast_charge_s: 18.6,
+            has_cast_gear: true,
+            cast_heat_margin_k: None,
+        };
+        let leg = ghost_world::thermal::TripHeatLeg {
+            external_k: Some(landing_k),
+            seconds: 20.0,
+            offset: ghost_world::thermal::HeatOffsetMode::Idle,
+            starts_cast: false,
+            is_landing: true,
+            label: Some(format!("plan cast ({label})")),
+        };
+        match ghost_world::thermal::trip_heat(&th_ship, &[leg]) {
+            Ok(th) if th.refused.is_some() => {
+                let crit_ceiling =
+                    ghost_world::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
+                let safe_escape_to_cooler = overheating_now
+                    && cooler_or_shade
+                    && th.landings.iter().all(|l| l.can_start_cast)
+                    && th.peak_k < crit_ceiling;
+                if !safe_escape_to_cooler {
+                    bail!("cast refused for {label} by trip heat: {}", th.refused.unwrap());
+                }
+            }
+            Err(err) if !options.is_fleeing => {
+                bail!("cast refused for {label} by trip heat: {err}");
+            }
+            _ => {}
+        }
+    }
     let dest_k = inferred_dest_k.unwrap_or(snap.external_k);
     let dest_k_known = inferred_dest_k.is_some();
     if quote["castable"] == false || arrival < 0.95 {
@@ -317,10 +377,7 @@ pub(crate) async fn check_pre_apply_safety(
     } else {
         ghost_world::thermal::ThermalModel::default().sunlit_external_k
     };
-    let thermal = ghost_world::thermal::ThermalModel {
-        sunlit_external_k: sunlit_k_env,
-        ..ghost_world::thermal::ThermalModel::default()
-    };
+    let thermal = crate::safety::read_ship_thermal_model(client, snap, sunlit_k_env).await;
     let shade_eq_k = ghost_world::thermal::SHADOW_TEMP_K + thermal.idle_offset_k;
     let mut ship_params: Option<ghost_world::leap::LeapShipParams> = None;
 

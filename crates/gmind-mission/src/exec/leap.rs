@@ -130,15 +130,59 @@ pub(crate) struct Around {
     pub blocked: Vec<(Vec3, Value)>,
 }
 
-/// Looks for what stands within this distance of the ship.
+/// Looks for what stands within `distance_m` of the ship at the default `LANE_M` width.
 pub(crate) async fn look_around(client: &mut impl GhostClient, distance_m: f64) -> Result<Around> {
-    let reach = distance_m.clamp(100.0, LONGEST_LOOK_M);
-    let args = json!({"directions": "all", "reach": reach, "width": LANE_M});
-    let around = client.call("look_around", args).await?;
+    look_around_width(client, distance_m, LANE_M).await
+}
+
+/// Extracts `Around` from a `look_around` reply JSON.
+fn parse_around(around: &Value) -> Around {
     let looks = around["looks"].as_array().into_iter().flatten();
     let looks = looks.filter_map(|look| Some((parse_vec3(&look["direction"])?, look.clone())));
     let (free, blocked): (Vec<_>, Vec<_>) = looks.partition(|(_, look)| look["distance"].is_null());
-    Ok(Around { free: free.into_iter().map(|(way, _)| way).collect(), blocked })
+    Around { free: free.into_iter().map(|(way, _)| way).collect(), blocked }
+}
+
+/// Looks for what stands within `distance_m` of the ship using corridor half-width `width_m`.
+pub(crate) async fn look_around_width(
+    client: &mut impl GhostClient,
+    distance_m: f64,
+    width_m: f64,
+) -> Result<Around> {
+    let reach = distance_m.clamp(100.0, LONGEST_LOOK_M);
+    let args = json!({"directions": "all", "reach": reach, "width": width_m});
+    let around = client.call("look_around", args).await?;
+    Ok(parse_around(&around))
+}
+
+/// Extracts the label of a collision object within `max_gap_m` of the ship (including `gap <= 0`,
+/// touching or inside a structure) from a `list_collision_objects` reply.
+fn parse_nearby_collision_object(listed: &Value, max_gap_m: f64) -> Option<String> {
+    for obj in listed["objects"].as_array().into_iter().flatten() {
+        let gap = obj["gap"].as_f64();
+        if gap.is_some_and(|g| g.is_finite() && g <= max_gap_m) {
+            let name = obj["type_name"]
+                .as_str()
+                .or_else(|| obj["name"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("structure");
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+/// Queries `list_collision_objects` within 500 m when `look_around` returns 0 hits so blank looks
+/// while touching or beside a structure are detected without adding RPCs when obstacles are seen.
+async fn nearby_collision_object_within(
+    client: &mut impl GhostClient,
+    max_gap_m: f64,
+) -> Option<String> {
+    let listed = client
+        .call("list_collision_objects", json!({"max_distance": 500.0}))
+        .await
+        .ok()?;
+    parse_nearby_collision_object(&listed, max_gap_m)
 }
 
 /// The most looks that go into one batch.
@@ -480,39 +524,58 @@ impl LeapLeg {
                 // the ship down, so what stands on its line is not in the way.
                 if (is_ready || (self.swings_in && last_look.is_none()))
                     && self.brake.is_none()
-                    && let Ok(around) = look_around(client, way_m - self.stop_short_m).await
-                    && let Some((_, met)) = around.blocked.iter().find(|(way, _)| off_line(*way) <= near_rad)
+                    && let Ok(mut around) = look_around(client, way_m - self.stop_short_m).await
                 {
-                    let gain_m = |way: &Vec3| dot(to_target, *way);
-                    let goal_m = norm(to_target);
-                    let met_m = met["distance"].as_f64().unwrap_or(goal_m);
-                    if let Some(target) = self.other_line(from, met_m) {
-                        self.target = target;
-                        self.lines_tried += 1;
-                    } else {
-                        let aside = around.free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
-                        let Some(aside) = aside else {
-                            self.order_turn(client, true).await?;
-                            return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
-                        };
-                        let aside_m = if self.is_away {
-                            goal_m
-                        } else {
-                            // Until what it met stands square to its way, and at least as far as a Leap pays. When no
-                            // free way leads nearer, it goes that far along the one that loses least, to come out from
-                            // beside what shuts the others.
-                            let gain_m = gain_m(&aside);
-                            let abeam_m = if gain_m > self.stop_short_m { met_m * goal_m / gain_m } else { 0.0 };
-                            (abeam_m.max(MULTIHOP_LEAP_MIN_M) + self.stop_short_m).min(goal_m)
-                        };
-                        self.target = add(from, scale(aside, aside_m));
-                        let left_m = norm(sub(to_target, scale(aside, aside_m)));
-                        self.ends_elsewhere("flies aside of what is in the way", left_m, met);
-                        (self.flies_aside, self.swings_in) = (true, false);
+                    // A wide look that touches geometry from the start can return 0/26 hits (a
+                    // blank look). When a collision object is within `LANE_M` (including `gap <= 0`),
+                    // re-probe with a thin ray (`width: 0.0`). If still blank, never treat the way
+                    // as free; if thin rays reveal walls, only straight-ahead hits block the Leap.
+                    if around.blocked.is_empty()
+                        && let Some(near_obj) = nearby_collision_object_within(client, LANE_M).await
+                    {
+                        match look_around_width(client, way_m - self.stop_short_m, 0.0).await {
+                            Ok(thin) if !thin.blocked.is_empty() => around = thin,
+                            _ => {
+                                self.order_turn(client, true).await?;
+                                return Ok(LegState::Refused(anyhow!(
+                                    "blank look_around while beside or touching {near_obj}; Leap way is not clear"
+                                )));
+                            }
+                        }
                     }
-                    self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
-                    self.order_turn(client, false).await?;
-                    return Ok(if self.patience.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
+                    if let Some((_, met)) = around.blocked.iter().find(|(way, _)| off_line(*way) <= near_rad)
+                    {
+                        let gain_m = |way: &Vec3| dot(to_target, *way);
+                        let goal_m = norm(to_target);
+                        let met_m = met["distance"].as_f64().unwrap_or(goal_m);
+                        if let Some(target) = self.other_line(from, met_m) {
+                            self.target = target;
+                            self.lines_tried += 1;
+                        } else {
+                            let aside = around.free.into_iter().max_by(|a, b| gain_m(a).total_cmp(&gain_m(b)));
+                            let Some(aside) = aside else {
+                                self.order_turn(client, true).await?;
+                                return Ok(LegState::Refused(anyhow!("something is in the way of the Leap")));
+                            };
+                            let aside_m = if self.is_away {
+                                goal_m
+                            } else {
+                                // Until what it met stands square to its way, and at least as far as a Leap pays. When no
+                                // free way leads nearer, it goes that far along the one that loses least, to come out from
+                                // beside what shuts the others.
+                                let gain_m = gain_m(&aside);
+                                let abeam_m = if gain_m > self.stop_short_m { met_m * goal_m / gain_m } else { 0.0 };
+                                (abeam_m.max(MULTIHOP_LEAP_MIN_M) + self.stop_short_m).min(goal_m)
+                            };
+                            self.target = add(from, scale(aside, aside_m));
+                            let left_m = norm(sub(to_target, scale(aside, aside_m)));
+                            self.ends_elsewhere("flies aside of what is in the way", left_m, met);
+                            (self.flies_aside, self.swings_in) = (true, false);
+                        }
+                        self.patience = Patience::new(TURN_LOOKS, TURN_LOOK);
+                        self.order_turn(client, false).await?;
+                        return Ok(if self.patience.lasts(SOON) { LegState::Flying(SOON) } else { LegState::Over });
+                    }
                 }
                 if !is_ready {
                     // The game ended a flight that was ordered while it held the ship.
@@ -1425,5 +1488,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_look_around_while_touching_structure_refuses_leap_while_side_walls_clear_ahead_leaps() {
+        let start = [100_000.0, 0.0, 0.0];
+        let target = [130_000.0, 0.0, 0.0];
+        let options = RunOptions::default();
+
+        // 1. Blank 26/26 look_around while list_collision_objects reports gap 0 (touching/inside
+        //    structure): thin probe also returns blank -> must refuse Leap without activate_module.
+        let mut blank = gmind_client::MockClient::new();
+        blank.set_default("get_ship_stats", json!({"sections": []}));
+        blank.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true, "ball_id": "self-1", "position": start,
+                "velocity": [0.0, 0.0, 0.0], "forward": [1.0, 0.0, 0.0],
+                "speed": 0.0, "max_speed": 60.0
+            }),
+        );
+        blank.set_default(
+            "get_flight_input",
+            json!({"forward": [1.0, 0.0, 0.0], "guided": {"flight": "fly_to"}}),
+        );
+        blank.set_default("fly_to", json!({"ok": true}));
+        blank.set_default("activate_module", json!({"ok": true}));
+        blank.set_default(
+            "list_collision_objects",
+            json!({"objects": [{"ball_id": "9001", "type_name": "Structure Hull", "gap": 0.0}]}),
+        );
+        blank.set_default(
+            "look_around",
+            json!({"looks": [
+                {"name": "ahead", "direction": [1.0, 0.0, 0.0], "distance": null},
+                {"name": "left", "direction": [0.0, 0.0, 1.0], "distance": null},
+                {"name": "up", "direction": [0.0, 1.0, 0.0], "distance": null}
+            ]}),
+        );
+        let mut leg1 = LeapLeg::toward(&mut blank, json!(LEAP_ID), target, 50.0, &options).await;
+        // First look initializes nose; second look is ready and checks look_around.
+        let _ = leg1.look(&mut blank).await.unwrap();
+        let state = leg1.look(&mut blank).await.unwrap();
+        assert!(
+            matches!(state, LegState::Refused(ref e) if e.to_string().contains("blank look_around")),
+            "blank look_around while touching structure must refuse Leap, got {state:?}"
+        );
+        assert!(
+            blank.history().iter().all(|c| c.command != "activate_module"),
+            "must not activate Leap on blank look_around while touching structure"
+        );
+
+        // 2. Side walls close by (12 m left, 24 m ahead-left, 61 m ahead-left-up), straight ahead
+        //    free -> straight ahead decides, so Leap engages cleanly.
+        let mut clear_ahead = gmind_client::MockClient::new();
+        clear_ahead.set_default("get_ship_stats", json!({"sections": []}));
+        clear_ahead.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true, "ball_id": "self-1", "position": start,
+                "velocity": [0.0, 0.0, 0.0], "forward": [1.0, 0.0, 0.0],
+                "speed": 0.0, "max_speed": 60.0
+            }),
+        );
+        clear_ahead.set_default(
+            "get_flight_input",
+            json!({"forward": [1.0, 0.0, 0.0], "guided": {"flight": "fly_to"}}),
+        );
+        clear_ahead.set_default("fly_to", json!({"ok": true}));
+        clear_ahead.set_default("activate_module", json!({"ok": true}));
+        clear_ahead.set_default(
+            "look_around",
+            json!({"looks": [
+                {"name": "ahead", "direction": [1.0, 0.0, 0.0], "distance": null},
+                {"name": "left", "direction": [0.0, 0.0, 1.0], "distance": 12.0},
+                {"name": "ahead-left", "direction": [0.707, 0.0, 0.707], "distance": 24.0},
+                {"name": "ahead-left-up", "direction": [0.577, 0.577, 0.577], "distance": 61.0}
+            ]}),
+        );
+        let mut leg2 = LeapLeg::toward(&mut clear_ahead, json!(LEAP_ID), target, 50.0, &options).await;
+        let _ = leg2.look(&mut clear_ahead).await.unwrap();
+        let state2 = leg2.look(&mut clear_ahead).await.unwrap();
+        assert!(
+            matches!(state2, LegState::Flying(_)),
+            "clear straight-ahead ray with close side walls must engage Leap, got {state2:?}"
+        );
+        assert!(
+            clear_ahead.history().iter().any(|c| c.command == "activate_module"),
+            "expected activate_module when straight ahead is free"
+        );
     }
 }

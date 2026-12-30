@@ -31,7 +31,6 @@ use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::leap::plan_shaded_transit;
 use ghost_world::safety_filter::ChainState;
 use ghost_world::shapes::{Sphere, Vec3, add, cross, dot, norm, normalize, scale, sub};
-use ghost_world::thermal::ThermalModel;
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1462,10 +1461,8 @@ async fn travel_styled(
                     } else {
                         known_sunlit.unwrap_or(ws.sunlit_external_k)
                     };
-                    let thermal = ThermalModel {
-                        sunlit_external_k: sunlit_k_env,
-                        ..ThermalModel::default()
-                    };
+                    let mut thermal = ws.thermal_model();
+                    thermal.sunlit_external_k = sunlit_k_env;
                     if sunlit_k_env + thermal.flight_offset_k >= snap.overheat_at_k {
                         let cool_target_k = if snap.is_shaded(sunlit_k) {
                             (snap.external_k + 25.0).max(80.0)

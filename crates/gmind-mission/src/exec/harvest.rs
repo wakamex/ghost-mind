@@ -317,15 +317,47 @@ fn hold_label(hold: &Value) -> String {
     }
 }
 
+/// Minimum free hold volume (m3) kept after a harvest cut so follow-up prints such as Thermal
+/// Salves are never blocked by an overfilled hold.
+const HARVEST_HOLD_RESERVE_M3: f64 = 1.0;
+
+/// Returns total free volume (m3) across all holds that accept `kind`'s harvest yield, or `None`
+/// when `list_cargo` omits container free volumes.
+fn total_accepting_free_m3(cargo: &Value, kind: &str) -> Option<f64> {
+    let holds = cargo["containers"].as_array()?;
+    let mut sum = 0.0;
+    let mut saw_any = false;
+    for hold in holds {
+        if hold_accepts_harvest(hold, kind)
+            && let Some(f) = hold["free"].as_f64().filter(|v| v.is_finite())
+        {
+            sum += f.max(0.0);
+            saw_any = true;
+        }
+    }
+    saw_any.then_some(sum)
+}
+
 /// Returns `None` when at least one hold that accepts `kind`'s harvest yield has room for
 /// one unit (`>= 1.0 m3` free), or when `list_cargo` reports no `containers` array.
 /// Otherwise returns a diagnostic naming every full accepting bay and any non-accepting
 /// dedicated bay whose free space cannot take the yield.
 pub(crate) fn harvest_hold_room_error(cargo: &Value, kind: &str) -> Option<String> {
+    harvest_hold_room_error_with_reserve(cargo, kind, HARVEST_HOLD_RESERVE_M3)
+}
+
+/// Same as [`harvest_hold_room_error`], requiring at least `min_free_m3` free in an accepting
+/// hold (used inside the cutting loop so the next cut never overfills past the ~1 m3 reserve).
+pub(crate) fn harvest_hold_room_error_with_reserve(
+    cargo: &Value,
+    kind: &str,
+    min_free_m3: f64,
+) -> Option<String> {
     let holds = cargo["containers"].as_array()?;
     if holds.is_empty() {
         return None;
     }
+    let required_m3 = min_free_m3.max(HARVEST_HOLD_RESERVE_M3);
     let debris = is_debris_harvest_kind(kind);
     let yield_label = if debris { "Debris" } else { "ore" };
     let mut full_accepting = Vec::new();
@@ -333,17 +365,22 @@ pub(crate) fn harvest_hold_room_error(cargo: &Value, kind: &str) -> Option<Strin
     for hold in holds {
         let free = hold["free"].as_f64();
         if hold_accepts_harvest(hold, kind) {
-            if free.is_none_or(|f| f >= 1.0) {
+            if free.is_none_or(|f| f >= required_m3) {
                 return None;
             }
             full_accepting.push(format!("{} {:.1} m3 free", hold_label(hold), free.unwrap_or(0.0)));
         } else if let Some(f) = free
-            && f >= 1.0
+            && f >= HARVEST_HOLD_RESERVE_M3
         {
             unusable_free.push(format!("{} {:.1} m3 free", hold_label(hold), f));
         }
     }
     let mut parts = Vec::new();
+    if required_m3 > HARVEST_HOLD_RESERVE_M3 + 1e-6 {
+        parts.push(format!(
+            "need {required_m3:.1} m3 free to keep {HARVEST_HOLD_RESERVE_M3:.1} m3 reserve"
+        ));
+    }
     if !full_accepting.is_empty() {
         let bay_kind = if debris { "general" } else { "ore-accepting" };
         parts.push(format!("full {bay_kind} holds: {}", full_accepting.join(", ")));
@@ -1147,6 +1184,7 @@ pub async fn execute_harvest(
 
     let poll = ctx.options.poll_interval;
     let mut empty_nearby_retries = 0u32;
+    let mut max_cut_vol_m3 = 0.0_f64;
     let want_stock = params.stock.filter(|&s| s.is_finite() && s > 0.0);
     while want_stock.is_none_or(|target| gained <= 0.0 || gained < target)
         && ((want_stock.is_none() && params.max_cuts.is_none())
@@ -1158,7 +1196,10 @@ pub async fn execute_harvest(
             break;
         }
         let before_cut = client.call("list_cargo", json!({})).await?;
-        if let Some(why) = harvest_hold_room_error(&before_cut, params.kind) {
+        let required_free_m3 = HARVEST_HOLD_RESERVE_M3 + max_cut_vol_m3;
+        if let Some(why) =
+            harvest_hold_room_error_with_reserve(&before_cut, params.kind, required_free_m3)
+        {
             hold_full = Some(why);
             break;
         }
@@ -1399,6 +1440,30 @@ pub async fn execute_harvest(
         haul.pieces_taken += picked.pieces;
         hold_full = picked.hold_full;
         let after_cut = client.call("list_cargo", json!({})).await.ok();
+        if let Some(cargo) = &after_cut {
+            let mut cut_vol_m3 = 0.0_f64;
+            if let (Some(free_before), Some(free_after)) = (
+                total_accepting_free_m3(&before_cut, params.kind),
+                total_accepting_free_m3(cargo, params.kind),
+            ) {
+                cut_vol_m3 = cut_vol_m3.max((free_before - free_after).max(0.0));
+            }
+            if cut_vol_m3 <= 1e-6 {
+                let before_map = cargo_item_totals(&before_cut);
+                let after_map = cargo_item_totals(cargo);
+                let item_vol: f64 = after_map
+                    .iter()
+                    .map(|(name, (_, after_vol, _))| {
+                        let before_vol = before_map.get(name).map(|(_, v, _)| *v).unwrap_or(0.0);
+                        (after_vol - before_vol).max(0.0)
+                    })
+                    .sum();
+                cut_vol_m3 = cut_vol_m3.max(item_vol);
+            }
+            if cut_vol_m3 > 1e-6 {
+                max_cut_vol_m3 = max_cut_vol_m3.max(cut_vol_m3);
+            }
+        }
         if let (Some(sink), Some(before_map), Some(cargo)) = (&ctx.options.log, cargo_before_cut, &after_cut) {
             let after_map = cargo_item_totals(cargo);
             let mut ore_extracted: Vec<Value> = Vec::new();
@@ -2900,5 +2965,31 @@ mod tests {
         assert!(spar_err.contains("Cargo Hold #A -4.4 m3 free"), "{spar_err}");
         assert!(spar_err.contains("Ore Hold #C 0.9 m3 free"), "{spar_err}");
         assert!(spar_err.contains("free space cannot take ore: Crude Matter Hold #D 177.9 m3 free"), "{spar_err}");
+    }
+
+    #[test]
+    fn harvest_hold_room_with_reserve_stops_before_overfilling_14_88_m3_hold() {
+        // Replay of a hold starting with 14.88 m3 free and cuts yielding 2.25 m3 each:
+        // after 6 cuts, 1.38 m3 remains free; a 7th cut needs 1.0 + 2.25 = 3.25 m3, so the loop
+        // stops cleanly with 1.38 m3 free (>= 1.0 m3) instead of overfilling to -3.12 m3.
+        let mut free_m3 = 14.88_f64;
+        let cut_vol_m3 = 2.25_f64;
+        let mut max_cut_vol_m3 = 0.0_f64;
+        let mut cuts = 0usize;
+        for _ in 0..10 {
+            let cargo = json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold", "dedicated": false, "free": free_m3}
+                ]
+            });
+            if harvest_hold_room_error_with_reserve(&cargo, "Bone", HARVEST_HOLD_RESERVE_M3 + max_cut_vol_m3).is_some() {
+                break;
+            }
+            free_m3 -= cut_vol_m3;
+            max_cut_vol_m3 = max_cut_vol_m3.max(cut_vol_m3);
+            cuts += 1;
+        }
+        assert_eq!(cuts, 6, "expected stop after 6 cuts, got {cuts} with {free_m3:.2} m3 free");
+        assert!(free_m3 >= 1.0, "hold must keep >= 1.0 m3 free, got {free_m3:.2}");
     }
 }
