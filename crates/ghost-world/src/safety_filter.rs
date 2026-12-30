@@ -98,6 +98,86 @@ pub const BEAM_STATIC_CLEARANCE_FRAC: f64 = 0.35;
 /// Minimum distance from target to prefer Leap over sublight in backup execution (m). The shortest push of a Leap at
 /// 7 km/s carries a ship 2.2 km.
 pub const BACKUP_LEAP_MIN_DISTANCE_M: f64 = 2_500.0;
+/// Minimum distance (m) at which a cool/mild pure-shade escape uses Leap instead of sublight.
+/// Hot escapes where sublight would overheat drop down to `BACKUP_LEAP_MIN_DISTANCE_M`.
+pub const PURE_SHADE_COOL_LEAP_MIN_M: f64 = 6_000.0;
+
+/// Single source of truth deciding whether an escape leg of `dist_m` to shade uses Leap.
+/// Shared by `WorldState::way_into_shade` (aim), `backup.rs` / `rollout.rs` (simulation),
+/// and `arbiter.rs` (execution) so aim, forecast, and flight never disagree.
+pub fn escape_shade_uses_leap(
+    ws: &WorldState,
+    dist_m: f64,
+    is_pure_shade: bool,
+    indoors: bool,
+    check_cap_mj: Option<f64>,
+) -> bool {
+    if indoors
+        || !ws.ship_params.has_online_leap
+        || check_cap_mj.is_some_and(|c| c < ESCAPE_LEAP_MIN_CAP_MJ)
+        || dist_m < BACKUP_LEAP_MIN_DISTANCE_M
+    {
+        return false;
+    }
+    if !is_pure_shade || dist_m >= PURE_SHADE_COOL_LEAP_MIN_M {
+        return true;
+    }
+    // Between 2.5 km and 6 km on a pure non-combat shade hop, Leap whenever sublight flight
+    // would actually injure the Shell or reach the critical temperature ceiling (leaving mild
+    // or short rock-dodging hops sublight so they do not Leap straight into the rock).
+    let cal = SafetyCalibration::default();
+    let sunlit_k = if crate::thermal::is_sunlight(ws.external_k) {
+        ws.external_k
+    } else {
+        ws.sunlit_external_k
+    };
+    let flight_off = ws.effective_sublight_offset_k(&cal);
+    let sunlit_eq = sunlit_k + flight_off;
+    if ws.overheat_at_k <= 0.0 || sunlit_eq < ws.overheat_at_k {
+        return false;
+    }
+    let cruise = ws.ship_params.cruise_speed_mps.max(20.0);
+    let sublight_s = dist_m / cruise;
+    let tau_heat_s = if ws.tau_heat_s > 0.0 {
+        ws.tau_heat_s
+    } else {
+        cal.tau_heat_default_s
+    };
+    let tau_cool_s = if ws.tau_cool_s > 0.0 {
+        ws.tau_cool_s
+    } else {
+        cal.tau_cool_default_s
+    };
+    let thermal = crate::thermal::ThermalModel {
+        tau_heat_s: tau_heat_s.max(1.0),
+        tau_cool_s: tau_cool_s.max(1.0),
+        sunlit_external_k: sunlit_k,
+        flight_offset_k: flight_off,
+        idle_offset_k: ws.effective_idle_offset_k(&cal),
+        leap_offset_k: ws.effective_leap_offset_k(&cal),
+        cast_offset_k: if ws.cast_offset_k > 0.0 {
+            ws.cast_offset_k
+        } else {
+            cal.leap_heat_offset_k
+        },
+        ..crate::thermal::ThermalModel::default()
+    };
+    let proj = crate::thermal::predict_shell_heat_exposure(
+        &thermal,
+        ws.internal_k,
+        ws.heat_grace,
+        ws.heat_triggered,
+        ws.overheat_at_k,
+        sublight_s,
+        0,
+        30.0,
+        true,
+    );
+    proj.triggers_injury
+        || proj.peak_grace >= 0.4
+        || proj.peak_internal_k >= ws.overheat_at_k + 40.0
+        || proj.peak_internal_k >= cal.critical_temp_ceiling_k
+}
 
 /// Default maximum `get_direction` lookups per tick during normal operation vs arrival emergency.
 pub const NORMAL_DIRECTION_LOOKUPS_PER_TICK: usize = 2;
@@ -625,14 +705,33 @@ impl WorldState {
         let (level_m, beside_m) = (self.level_in_shade(point, from), self.off_axis_m(point, from));
         let nearest = self.farther_behind(point, level_m.clamp(0.0, SHADE_LENGTH_M));
         let ship = &self.ship_params;
-        let leaps =
-            ship.has_online_leap && self.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ && dist(from, nearest) >= LEAP_BESIDE_M;
-        let (least_m, on_m) = if leaps {
+        let is_pure_shade = !self.threats.under_active_fire
+            && !self.threats.known_hostile_evade
+            && !self.strain_active()
+            && !self.corruption_active();
+        let mut diag_opt: Option<(f64, Vec3)> = None;
+        let nearest_d = dist(from, nearest);
+        if ship.has_online_leap
+            && self.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ
+            && nearest_d >= LEAP_BESIDE_M
+        {
             // For a way of this length the time it takes and the time to fly back after a miss are the least together.
             let square = LEAP_MISSES_M * beside_m * ship.leap_speed_mps / ship.cruise_speed_mps.max(20.0);
-            (LEAP_STANDOFF_M, (square - beside_m * beside_m).max(0.0).sqrt())
-        } else {
-            (0.0, 0.0)
+            let on_m = (square - beside_m * beside_m).max(0.0).sqrt();
+            let cand = self.farther_behind(point, (level_m + on_m).clamp(LEAP_STANDOFF_M, SHADE_LENGTH_M));
+            let diag_d = dist(from, cand);
+            let check_d = if diag_d >= PURE_SHADE_COOL_LEAP_MIN_M {
+                diag_d
+            } else {
+                nearest_d
+            };
+            if escape_shade_uses_leap(self, check_d, is_pure_shade, self.indoors, Some(self.cap_mj)) {
+                diag_opt = Some((on_m, cand));
+            }
+        }
+        let (least_m, on_m) = match diag_opt {
+            Some((on_m, _)) => (LEAP_STANDOFF_M, on_m),
+            None => (0.0, 0.0),
         };
         let behind = |by_m: f64| self.farther_behind(point, by_m.clamp(least_m, SHADE_LENGTH_M));
         // What is dark for two stars comes to an end.

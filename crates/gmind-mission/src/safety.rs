@@ -1230,6 +1230,20 @@ impl SafetySnapshot {
             cap_max_mj: self.capacitor_capacity.max(1.0),
             // A level the game has not told yet is no reason to give up a way out.
             fuel_kg: self.fuel.unwrap_or(WorldState::default().fuel_kg),
+            ship_params: {
+                let mut sp = WorldState::default().ship_params;
+                if let Some(sublight) = self
+                    .sublight_max_mps
+                    .or(self.max_speed.filter(|&v| v > 0.0 && v < 400.0))
+                    .filter(|&v| v > 0.0)
+                {
+                    sp.cruise_speed_mps = sublight;
+                }
+                sp.cap_mj = self.capacitor;
+                sp.cap_max_mj = self.capacitor_capacity.max(1.0);
+                sp.fuel_units = self.fuel.unwrap_or(sp.fuel_units);
+                sp
+            },
             kill_zones,
             nearby_players,
             nearby_raiders,

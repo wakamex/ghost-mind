@@ -608,7 +608,11 @@ pub fn plan_shaded_transit(
     let cruise_mps = ship.cruise_speed_mps.max(25.0);
 
     let leg_flight_and_cap = |d: f64| -> (f64, f64) {
-        if can_leap && d >= MIN_LEAP_DISTANCE_M {
+        let hot_short_leap = d >= crate::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M
+            && sunlit_eq >= warning_k
+            && predict_temp_after(cool_k, sunlit_eq, d / cruise_mps, thermal.tau_heat_s)
+                >= warning_k;
+        if can_leap && (d >= MIN_LEAP_DISTANCE_M || hot_short_leap) {
             let kin = simulate_leap_leg(ship, d, gap_m, 0.8, false);
             (kin.total_flight_s + 2.0, kin.cap_used_mj)
         } else {

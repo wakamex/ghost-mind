@@ -2267,12 +2267,13 @@ mod tests {
             ([440_000.0, 0.0, 0.0], 1),
             ([500_000.0, 0.0, 60_000.0], 1),
             ([492_000.0, 0.0, 0.0], 0),
-            // In the shadow of something else, where the ship cannot tell how hot the sun is.
-            ([495_000.0, 6_024.0, 0.0], 0),
+            // In the shadow of something else within a safe sublight sunlit leg, where the ship
+            // cannot tell how hot the sun is before stepping out.
+            ([498_000.0, 3_024.0, 0.0], 0),
         ] {
             for sun_k in [560.0, 22.7] {
                 let mut game = LeapGame::new(here, rock, 60.0);
-                game.others.push(("hulk", [493_000.0, 6_000.0, 0.0], 500.0));
+                game.others.push(("hulk", [496_000.0, 3_000.0, 0.0], 500.0));
                 (game.rock, game.sunny_k, game.sun_k) = (Some((rock, 500.0)), 200.0, sun_k);
                 cut_one(&mut game).await.unwrap();
                 let from = format!("from {here:?} in the sun of {sun_k} K");

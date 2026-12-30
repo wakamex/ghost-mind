@@ -98,6 +98,9 @@ pub struct Answer {
     /// Structured response to an [`Order::Script`] request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_response: Option<ScriptResponse>,
+    /// Non-blocking lint or preflight warnings surfaced for the order (for example `unshaded_end`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl fmt::Display for Answer {
@@ -118,30 +121,50 @@ impl fmt::Display for Answer {
             ScriptResponse::Evicted { reason } => format!("script evicted: {reason}"),
             ScriptResponse::Error { reason, text } => format!("script error ({reason}): {text}"),
         });
-        let parts: Vec<String> = flies.chain(off).chain(refused).chain(script).collect();
+        let warnings = (!self.warnings.is_empty())
+            .then(|| format!("warnings: {}", self.warnings.join("; ")));
+        let parts: Vec<String> = flies.chain(off).chain(refused).chain(script).chain(warnings).collect();
         // Either side reads what the other has written.
         f.write_str(&if parts.is_empty() { "the stack was empty".into() } else { printable(&parts.join("; ")) })
     }
 }
 
-/// What the mission in this text needs of the ship's owner besides leave to fly. One that no co-pilot can fly is an
-/// error.
-fn rights_for(text: &str) -> Result<Vec<Right>> {
-    let mission = parse_mission_doc_str(text)?;
-    lint_mission(&mission, LintOptions { strict: true }).refuse_errors()?;
-    Ok(mission.needed_rights())
+fn format_lint_warnings(report: &gmind_mission::LintReport) -> Vec<String> {
+    report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == gmind_mission::Severity::Warning)
+        .map(|d| format!("[{}] {}", d.code, d.message))
+        .collect()
 }
 
-/// Validates one single-step order and returns its canonical mission JSON, required rights, and whether it passes
-/// full strict mission lint (allowing backwards-compatible `Order::Fly` delivery).
-fn prepare_step_order(step_input: &str, at_ms: u64) -> Result<(String, Vec<Right>, bool)> {
+#[cfg(test)]
+fn rights_for(text: &str) -> Result<Vec<Right>> {
+    Ok(rights_and_warnings_for(text)?.0)
+}
+
+/// What the mission in this text needs of the ship's owner besides leave to fly, plus any lint
+/// warnings (such as `unshaded_end`). One that no co-pilot can fly is an error.
+fn rights_and_warnings_for(text: &str) -> Result<(Vec<Right>, Vec<String>)> {
+    let mission = parse_mission_doc_str(text)?;
+    let report = lint_mission(&mission, LintOptions { strict: true });
+    let warnings = format_lint_warnings(&report);
+    report.refuse_errors()?;
+    Ok((mission.needed_rights(), warnings))
+}
+
+/// Validates one single-step order and returns its canonical mission JSON, required rights,
+/// whether it passes full strict mission lint, and any non-blocking lint warnings.
+fn prepare_step_order(step_input: &str, at_ms: u64) -> Result<(String, Vec<Right>, bool, Vec<String>)> {
     let (preview_json, _) = single_step_mission_json(step_input, None)?;
     let preview = parse_mission_doc_str(&preview_json)?;
     let action = preview.steps[0].step.action().to_owned();
     let unique_name = format!("step-{action}-{at_ms}");
     let (mission_json, passes_strict) = single_step_mission_json(step_input, Some(&unique_name))?;
     let mission = parse_mission_doc_str(&mission_json)?;
-    Ok((mission_json, mission.needed_rights(), passes_strict))
+    let report = lint_mission(&mission, LintOptions { strict: true });
+    let warnings = format_lint_warnings(&report);
+    Ok((mission_json, mission.needed_rights(), passes_strict, warnings))
 }
 
 /// Gives an order to the ship of somebody who lets us fly it, and returns what came of it.
@@ -159,17 +182,17 @@ pub async fn order_ship_waiting(
     wait: Option<Duration>,
 ) -> Result<(Answer, Option<StepResult>)> {
     let at_ms = now_unix_ms();
-    match &order {
-        Order::Fly(text) | Order::FlyNext(text) => {
-            rights_for(text)?;
-        }
-        Order::Step(step_input) => {
-            prepare_step_order(step_input, at_ms)?;
-        }
-        Order::Stop(_) => {}
+    let pre_warnings = match &order {
+        Order::Fly(text) | Order::FlyNext(text) => rights_and_warnings_for(text)?.1,
+        Order::Step(step_input) => prepare_step_order(step_input, at_ms)?.3,
+        Order::Stop(_) => Vec::new(),
         Order::Script(req) => {
             validate_remote_script_request(req)?;
+            Vec::new()
         }
+    };
+    for warn in &pre_warnings {
+        eprintln!("warning: {}", printable(warn));
     }
     send_order_waiting(config, roster, name, Given { at_ms, order }, wait).await
 }
@@ -185,7 +208,10 @@ pub async fn order_step(
     wait: Option<Duration>,
 ) -> Result<(Answer, Option<StepResult>)> {
     let at_ms = now_unix_ms();
-    let (mission_json, _rights, passes_strict) = prepare_step_order(step_input, at_ms)?;
+    let (mission_json, _rights, passes_strict, pre_warnings) = prepare_step_order(step_input, at_ms)?;
+    for warn in &pre_warnings {
+        eprintln!("warning: {}", printable(warn));
+    }
     let order = if passes_strict {
         Order::Fly(mission_json)
     } else {
@@ -695,7 +721,11 @@ impl Cockpit {
                     Err(why) => answer.refused = Some(format!("{why:#}")),
                 },
                 other => match self.carry_out(&pilot, &npub, Given { at_ms: given.at_ms, order: other }) {
-                    Ok((flies, took_off)) => (answer.flies, answer.took_off) = (flies, took_off),
+                    Ok((flies, took_off, warnings)) => {
+                        answer.flies = flies;
+                        answer.took_off = took_off;
+                        answer.warnings = warnings;
+                    }
                     Err(why) => answer.refused = Some(format!("{why:#}")),
                 },
             },
@@ -771,24 +801,30 @@ impl Cockpit {
     }
 
     /// Returns the id of the mission that is on the stack for it, and the ids that are off the stack.
-    fn carry_out(&self, pilot: &Viewer, npub: &str, given: Given) -> Result<(Option<String>, Vec<String>)> {
-        let (text, needed, queue_next) = match given.order {
+    fn carry_out(
+        &self,
+        pilot: &Viewer,
+        npub: &str,
+        given: Given,
+    ) -> Result<(Option<String>, Vec<String>, Vec<String>)> {
+        let (text, needed, queue_next, warnings) = match given.order {
             Order::Fly(text) => {
-                let needed = rights_for(&text)?;
-                (text, needed, false)
+                let (needed, warnings) = rights_and_warnings_for(&text)?;
+                (text, needed, false, warnings)
             }
             Order::FlyNext(text) => {
-                let needed = rights_for(&text)?;
-                (text, needed, true)
+                let (needed, warnings) = rights_and_warnings_for(&text)?;
+                (text, needed, true, warnings)
             }
             Order::Step(step_input) => {
-                let (mission_json, needed, _strict) = prepare_step_order(&step_input, given.at_ms)?;
-                (mission_json, needed, false)
+                let (mission_json, needed, _strict, warnings) =
+                    prepare_step_order(&step_input, given.at_ms)?;
+                (mission_json, needed, false, warnings)
             }
             Order::Stop(id) => {
                 let gone = take_off_stack(&self.stack, |entry| id.as_ref().is_none_or(|id| *id == entry.id))?;
                 ensure!(id.is_none() || !gone.is_empty(), "no mission on the stack has this id");
-                return Ok((None, gone));
+                return Ok((None, gone, Vec::new()));
             }
             Order::Script(_) => bail!("script orders are handled asynchronously"),
         };
@@ -808,7 +844,7 @@ impl Cockpit {
             &saved,
             NewMission { path, queue_next, ..NewMission::default() },
         )?;
-        Ok((Some(id), gone))
+        Ok((Some(id), gone, warnings))
     }
 }
 
@@ -1720,7 +1756,12 @@ mod tests {
         let every = Duration::from_millis(1_200);
         let shows = tokio::spawn(show_ship(config, roster, log, every, |_: &str, _: Option<&str>| {}));
 
-        assert_eq!(gives(fly("heard")).await.unwrap().to_string(), "\"heard\" is on the stack");
+        let heard = gives(fly("heard")).await.unwrap();
+        assert_eq!(heard.flies.as_deref(), Some("heard"));
+        assert!(
+            heard.to_string().starts_with("\"heard\" is on the stack"),
+            "{heard}"
+        );
         // The relay had kept the order from before, and the daemon took it up as well, because it still held.
         let mut stack = crew.stack();
         stack.sort();
@@ -1864,23 +1905,23 @@ mod tests {
 
         // 1. Live numeric module_id on set_module_online is accepted via Order::Step with no extra rights.
         let step_id = r#"{"do": "set_module_online", "module": 700001, "online": false}"#;
-        let (_, _, strict) = prepare_step_order(step_id, 100).unwrap();
+        let (_, _, strict, _) = prepare_step_order(step_id, 100).unwrap();
         assert!(!strict, "numeric module_id should route via Order::Step");
-        let (flies, _) = cockpit
+        let (flies, _, _) = cockpit
             .carry_out(&pilot(vec![]), &npub, Given { at_ms: 100, order: Order::Step(step_id.into()) })
             .unwrap();
         assert_eq!(flies.as_deref(), Some("step-set_module_online-100"));
 
         // 2. can_put requires Right::Jettison: refused without it, accepted with it (and passes strict lint).
         let can_put = r#"{"do": "can_put", "items": {"Water": 500}}"#;
-        let (_, _, strict) = prepare_step_order(can_put, 200).unwrap();
+        let (_, _, strict, _) = prepare_step_order(can_put, 200).unwrap();
         assert!(strict, "portable can_put should route via Order::Fly for backwards compatibility");
         let denied = cockpit
             .carry_out(&pilot(vec![]), &npub, Given { at_ms: 200, order: Order::Step(can_put.into()) })
             .unwrap_err()
             .to_string();
         assert!(denied.contains("jettison"), "{denied}");
-        let (flies, _) = cockpit
+        let (flies, _, _) = cockpit
             .carry_out(&pilot(vec![Right::Jettison]), &npub, Given { at_ms: 201, order: Order::Step(can_put.into()) })
             .unwrap();
         assert_eq!(flies.as_deref(), Some("step-can_put-201"));
@@ -2269,5 +2310,25 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = daemon_loop.await;
+    }
+
+    #[test]
+    fn step_order_surfaces_unshaded_end_warning_in_prepare_and_answer_display() {
+        let (_json, _rights, _strict, warnings) =
+            prepare_step_order(r#"{"do":"travel","point":[1000.0,0.0,0.0]}"#, 1_800_000_000_000)
+                .unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("unshaded_end")),
+            "expected unshaded_end warning, got {warnings:?}"
+        );
+        let ans = Answer {
+            from: "co".into(),
+            at_ms: 1_800_000_000_000,
+            flies: Some("step-travel-1".into()),
+            warnings,
+            ..Answer::default()
+        };
+        let rendered = ans.to_string();
+        assert!(rendered.contains("warnings:") && rendered.contains("unshaded_end"), "{rendered}");
     }
 }

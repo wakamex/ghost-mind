@@ -1401,6 +1401,10 @@ async fn monitor_guided_flight_outcome(
     let mut immobile_polls: u32 = 0;
     let mut immobile_origin: Option<Vec3> = None;
     let mut align_stall: Option<(Instant, Vec3, Vec3)> = None;
+    let mut last_shaded_pos: Option<Vec3> = None;
+    let mut deeper_shaded_pos: Option<Vec3> = None;
+    let mut sun_entered_at: Option<Instant> = None;
+    let mut sun_exposure_checked = false;
     loop {
         check_signals(client, options, &options.limits, "guided flight", true).await?;
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
@@ -1410,6 +1414,9 @@ async fn monitor_guided_flight_outcome(
         let snap = read_safety_snapshot(client, &options.limits).await?;
         verify_snapshot(client, &snap, baseline_hull_damage, &options.limits, options, "aborted flight for safety").await?;
         look_after(client, &snap, options).await;
+        if !snap.is_shaded(options.limits.sunlit_k) && snap.external_k.is_finite() {
+            options.note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
+        }
         let flight = client.call("get_flight_input", json!({})).await?;
         if flight["guided"]["flight"].is_null() {
             return Ok(GuidedOutcome::Finished(snap));
@@ -1422,6 +1429,126 @@ async fn monitor_guided_flight_outcome(
                 .ok()
                 .and_then(|direction| direction["distance"].as_f64()),
         };
+        // Look-back 656 Fix 1: in-flight SunEdgeGuard for guided flights (points, objects, docks).
+        // Remembers the last shaded position; after 5 s in overheating sun checks whether the
+        // remaining leg is feasible via check_sun_edge_infeasible_opts, emits loss_forecast ONLY
+        // when infeasible, retreats back to shade at once, and fails with too_hot.
+        if !options.override_escape
+            && !options.is_fleeing
+            && !options.limits.allow_hot_salved_step
+            && !snap.heat_immune
+        {
+            if snap.is_shaded(options.limits.sunlit_k) {
+                if let Some(pos) = snap.position {
+                    if let Some(prev_shaded) = last_shaded_pos
+                        && norm(sub(pos, prev_shaded)) >= 40.0
+                    {
+                        deeper_shaded_pos = Some(prev_shaded);
+                    }
+                    last_shaded_pos = Some(pos);
+                }
+                sun_entered_at = None;
+                sun_exposure_checked = false;
+            } else if let Some(shade_pt) = deeper_shaded_pos.or(last_shaded_pos)
+                && !sun_exposure_checked
+                && let Some(rem_m) = distance_m
+            {
+                let entered = *sun_entered_at.get_or_insert_with(Instant::now);
+                let warning_k = (snap.overheat_at_k - options.limits.overheat_margin_k).max(100.0);
+                let confirmed = entered.elapsed() >= Duration::from_secs(5)
+                    || snap.internal_k >= (warning_k - 150.0).max(100.0);
+                if confirmed {
+                    if let Some(refusal) = crate::exec::route::check_sun_edge_infeasible_opts(
+                        client,
+                        &snap,
+                        shade_pt,
+                        rem_m,
+                        options,
+                        &options.limits,
+                    )
+                    .await
+                    {
+                        if let Ok(mut tracker) = options.loss_forecast.lock() {
+                            tracker.update_step_heat(&snap, options);
+                        }
+                        let _ = client.call("stop", json!({})).await;
+                        let retreat_started = Instant::now();
+                        let [rx, ry, rz] = refusal.shade_pt;
+                        let _ = order_flight(
+                            client,
+                            json!({"ball_id": 0, "x": rx, "y": ry, "z": rz, "distance": 10.0, "go_around": true}),
+                        )
+                        .await;
+                        let mut r_patience = Patience::new(options.max_flight_polls.min(180), poll);
+                        loop {
+                            check_signals(client, options, &options.limits, "sun-edge retreat", true).await?;
+                            if !r_patience.wait(client, &["came_to_rest", "collision"], SOON.min(poll)).await {
+                                break;
+                            }
+                            let Ok(rsnap) = read_safety_snapshot(client, &options.limits).await else {
+                                break;
+                            };
+                            if rsnap.is_shaded(options.limits.sunlit_k)
+                                && rsnap.position.is_some_and(|p| norm(sub(p, refusal.shade_pt)) <= 120.0)
+                            {
+                                break;
+                            }
+                            let rf = client.call("get_flight_input", json!({})).await.unwrap_or_default();
+                            if rf["guided"]["flight"].is_null() {
+                                break;
+                            }
+                        }
+                        let _ = client.call("stop", json!({})).await;
+                        let retreat_hits = client
+                            .recent_events("collision", retreat_started.elapsed() + Duration::from_secs(1))
+                            .map_or(0, |evs| evs.len());
+                        let end_snap = read_safety_snapshot(client, &options.limits).await.ok();
+                        let retreat_in_shade = end_snap
+                            .as_ref()
+                            .is_some_and(|s| s.is_shaded(options.limits.sunlit_k));
+                        let retreat_note = if retreat_in_shade && retreat_hits == 0 {
+                            "returned to shade".to_owned()
+                        } else if retreat_in_shade {
+                            format!("returned to shade after {retreat_hits} collision(s)")
+                        } else {
+                            let ext = end_snap.as_ref().map_or(snap.external_k, |s| s.external_k);
+                            format!("retreat ended sunlit at {ext:.0} K ({retreat_hits} collision(s))")
+                        };
+                        options.log_decision(
+                            "flight_too_hot",
+                            json!({
+                                "phase": "in_flight_sun_edge",
+                                "remaining_m": refusal.remaining_m.round(),
+                                "cruise_mps": refusal.cruise_mps.round(),
+                                "remaining_s": refusal.remaining_s.round(),
+                                "sunlit_k": refusal.sunlit_k_env.round(),
+                                "internal_k": refusal.internal_k.round(),
+                                "peak_k": refusal.peak_k.round(),
+                                "warning_k": refusal.warning_k.round(),
+                                "overheat_at_k": refusal.overheat_at_k.round(),
+                                "retreat_in_shade": retreat_in_shade,
+                                "retreat_hits": retreat_hits,
+                            }),
+                        );
+                        return Err(NoWay(format!(
+                            "too_hot: remaining sunlit guided flight ({:.0} m at {:.0} m/s, ~{:.0} s) in {:.0} K sunlight would reach {:.0} K (warning {:.0} K, overheat {:.0} K) from {:.0} K; {retreat_note} (max safe sunlit leg from cold is {:.0} m; carry at least {} Thermal Salve(s))",
+                            refusal.remaining_m,
+                            refusal.cruise_mps,
+                            refusal.remaining_s,
+                            refusal.sunlit_k_env,
+                            refusal.peak_k,
+                            refusal.warning_k,
+                            refusal.overheat_at_k,
+                            refusal.internal_k,
+                            refusal.max_safe_cold_m,
+                            refusal.needed_salves,
+                        ))
+                        .into());
+                    }
+                    sun_exposure_checked = true;
+                }
+            }
+        }
         let detours = flight["guided"]["detours"].as_u64().unwrap_or(0);
         let throttle = flight["throttle"].as_f64().unwrap_or(1.0);
         let suppressed = flight["suppressed"].as_bool() == Some(true);

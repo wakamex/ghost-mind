@@ -2354,3 +2354,52 @@ fn star_heat_1000k_opens_heat_immediately_and_cast_commit_rejects_extreme_star_h
         "ship in star heat must be allowed to cast out when quote omits dest_external_k"
     );
 }
+
+#[test]
+fn inter_system_laid_cast_with_galactic_spread_terminates_fast() {
+    let cal = SafetyCalibration::default();
+    let mut ws = WorldState::default();
+    ws.external_k = 295.0;
+    ws.internal_k = 300.0;
+    ws.overheat_at_k = 500.0;
+    ws.cap_mj = 250.0;
+    ws.cap_max_mj = 250.0;
+    ws.ship_params.has_online_leap = true;
+    ws.ship_params.leap_speed_mps = 6_500.0;
+    ws.ship_params.cruise_speed_mps = 77.7;
+
+    let started = std::time::Instant::now();
+    // Cool inter-system laid_cast with 5.2e15 m galactic spread must return Allow in milliseconds
+    // instead of spinning billions of rollout steps.
+    let cool_cast = ProposedAction::CastCommit {
+        target_pos: None,
+        landing_spread_m: 5.2e15,
+        nearest_atlas_cover_m: None,
+        second_atlas_cover_m: None,
+        dest_external_k: 145.0,
+        dest_external_k_known: true,
+    };
+    assert!(
+        matches!(evaluate_safety_filter(&ws, &cool_cast, &cal), SafetyDecision::Allow { .. }),
+        "cool inter-system laid_cast must be allowed without hanging"
+    );
+
+    // Hot inter-system laid_cast with 5.2e15 m spread must also terminate fast and refuse cleanly.
+    let hot_cast = ProposedAction::CastCommit {
+        target_pos: None,
+        landing_spread_m: 5.2e15,
+        nearest_atlas_cover_m: None,
+        second_atlas_cover_m: None,
+        dest_external_k: 666.0,
+        dest_external_k_known: true,
+    };
+    assert!(
+        !matches!(evaluate_safety_filter(&ws, &hot_cast, &cal), SafetyDecision::Allow { .. }),
+        "hot inter-system laid_cast with huge spread must refuse cleanly"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "inter-system cast safety filter took {:?}, must finish in milliseconds",
+        started.elapsed()
+    );
+}

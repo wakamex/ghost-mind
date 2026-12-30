@@ -609,6 +609,7 @@ async fn execute_step_inner(
                         flown
                     } else {
                         on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
+                        let mut leapt_hot_object = false;
                         if !options.override_escape
                             && !options.is_fleeing
                             && !ctx.limits.allow_hot_salved_step
@@ -618,22 +619,46 @@ async fn execute_step_inner(
                             && let Ok(ship) = client.call("get_ship_state", json!({})).await
                             && let Some(here) = crate::resolve::parse_vec3(&ship["position"])
                         {
-                            let has_leap = resolved.distance_m >= 4_000.0
-                                && client
-                                    .call("list_modules", json!({}))
-                                    .await
-                                    .ok()
-                                    .is_some_and(|m| ghost_world::wire::parse_fitted_modules(&m).has_online_leap);
-                            if !has_leap {
-                                let dest_est = [here[0] + resolved.distance_m, here[1], here[2]];
-                                crate::exec::route::check_short_sunlit_flight_heat(
+                            let real_dest = client
+                                .call("get_direction", json!({"ball_id": &resolved.ball_id}))
+                                .await
+                                .ok()
+                                .and_then(|w| crate::resolve::place_told(&w, here))
+                                .map(|b| b.center);
+                            let dest_est = real_dest
+                                .unwrap_or([here[0] + resolved.distance_m, here[1], here[2]]);
+                            if let Err(heat_err) =
+                                crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
                                     client,
                                     here,
                                     dest_est,
                                     "sunlit object travel",
+                                    false,
                                     &mut ctx,
                                 )
-                                .await?;
+                                .await
+                            {
+                                let has_leap = resolved.distance_m >= crate::exec::nav::DRILL_LEAP_MIN_M
+                                    && client
+                                        .call("list_modules", json!({}))
+                                        .await
+                                        .ok()
+                                        .is_some_and(|m| {
+                                            ghost_world::wire::parse_fitted_modules(&m).has_online_leap
+                                        });
+                                if let Some(dest_pos) = real_dest.filter(|_| has_leap) {
+                                    let _ = crate::exec::nav::travel_point_hot_leap(
+                                        client,
+                                        dest_pos,
+                                        gap.unwrap_or(OBJECT_GAP_M).max(500.0),
+                                        crate::exec::nav::DRILL_LEAP_MIN_M,
+                                        &mut ctx,
+                                    )
+                                    .await?;
+                                    leapt_hot_object = true;
+                                } else {
+                                    return Err(heat_err);
+                                }
                             }
                         }
                         let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
@@ -662,6 +687,7 @@ async fn execute_step_inner(
                             "target_ball_id": resolved.ball_id,
                             "target_type": resolved.type_name,
                             "external_k": arrival.external_k,
+                            "leapt_hot_approach": leapt_hot_object,
                         })
                     }
                 }
@@ -2025,7 +2051,7 @@ pub(crate) mod tests {
             (5_000.0, r#""do": "shade""#.into(), 1),
         ] {
             let mut game = beside_a_rock([0.0, 0.0, 1.0], distance_m);
-            (game.blocked, game.sunny_k) = (usize::MAX, 300.0);
+            (game.blocked, game.sun_k, game.sunny_k) = (usize::MAX, 300.0, 300.0);
             let fly = parse_mission_str(&format!("[{{{step}}}]")).unwrap();
             let failed = run_steps(&mut game, &fly, &RunOptions::default()).await.unwrap_err();
             assert!(format!("{failed:#}").contains("blocked: something is in the way"), "{step}: {failed:#}");

@@ -893,6 +893,7 @@ pub(crate) struct LossForecastSnapshot {
     death_s: Option<f64>,
     basis: &'static str,
     escape: Option<&'static str>,
+    escape_eta_s: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -946,6 +947,7 @@ impl LossForecastTracker {
                 death_s: Some(Self::round1(hf.death_s)),
                 basis: "temperature",
                 escape: None,
+                escape_eta_s: None,
             })
         } else {
             None
@@ -970,13 +972,16 @@ impl LossForecastTracker {
                 Some(clear)
             }
             (None, Some(cur)) => {
-                let payload = json!({
+                let mut payload = json!({
                     "cause": cur.cause,
                     "left_s": cur.left_s,
                     "death_s": cur.death_s,
                     "basis": cur.basis,
                     "escape": cur.escape,
                 });
+                if let Some(eta_s) = cur.escape_eta_s {
+                    payload["escape_eta_s"] = json!(eta_s);
+                }
                 self.active = Some((cur, now));
                 Some(payload)
             }
@@ -986,17 +991,21 @@ impl LossForecastTracker {
                     || prev.escape != cur.escape
                     || (prev.left_s - cur.left_s).abs() >= 10.0
                     || (prev.left_s > 0.0 && cur.left_s == 0.0)
+                    || prev.escape_eta_s.is_some() != cur.escape_eta_s.is_some()
                     || now.saturating_duration_since(*last_at) >= Duration::from_secs(15);
                 if !changed {
                     return None;
                 }
-                let payload = json!({
+                let mut payload = json!({
                     "cause": cur.cause,
                     "left_s": cur.left_s,
                     "death_s": cur.death_s,
                     "basis": cur.basis,
                     "escape": cur.escape,
                 });
+                if let Some(eta_s) = cur.escape_eta_s {
+                    payload["escape_eta_s"] = json!(eta_s);
+                }
                 self.active = Some((cur, now));
                 Some(payload)
             }
@@ -7558,6 +7567,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     let mut pos = here;
                     let mut total_sublight_m = 0.0_f64;
                     let mut sublight_legs = 0usize;
+                    let mut has_travel_leg = false;
                     let mut first_dest: Option<Vec3> = None;
                     let mut last_dest: Option<Vec3> = None;
                     let mut trip_legs: Vec<ghost_world::thermal::TripHeatLeg> = Vec::new();
@@ -7572,9 +7582,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             Step::Travel { point: Some(dest), .. }
                             | Step::Route { point: Some(dest), .. } => {
                                 let leg_m = norm(sub(*dest, pos));
+                                let is_travel = matches!(step.as_ref(), Step::Travel { .. });
+                                if is_travel {
+                                    has_travel_leg = true;
+                                }
                                 let use_leap = has_online_leap
-                                    && matches!(step.as_ref(), Step::Travel { .. })
-                                    && leg_m >= 4_000.0;
+                                    && world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ
+                                    && !world.ws.indoors
+                                    && is_travel
+                                    && leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M;
                                 let env_k = if !is_shaded_here {
                                     Some(world.snap.external_k)
                                 } else {
@@ -7689,7 +7705,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             })
                     });
                     let check_non_cast_legs = !is_shaded_here
-                        || (sublight_legs >= 2 && total_sublight_m > 7_500.0 && !ends_at_known_shade);
+                        || (!world.ws.indoors
+                            && !ends_at_known_shade
+                            && (has_travel_leg
+                                || (sublight_legs >= 2 && total_sublight_m > 7_500.0)));
 
                     let overheating_now = (world.snap.overheat_at_k > 0.0
                         && world.snap.external_k >= world.snap.overheat_at_k)
@@ -8035,12 +8054,49 @@ impl<'a, G: GhostClient> Session<'a, G> {
             } else {
                 escape
             };
+            let escape_eta_s = if !world.has_cast_gear || heat_escape == Some("escape_shade") {
+                let target_pt = self
+                    .escape
+                    .last_escape_fly
+                    .map(|(p, _)| p)
+                    .or_else(|| world.place_to_rest(&self.options.limits));
+                target_pt.map(|pt| {
+                    let dist = norm(sub(pt, ws.rests()));
+                    let pure_shade =
+                        !self.escape.from_a_player && world.snap.aggressors.is_empty();
+                    let leaps = world.fitted_leap_id.is_some()
+                        && ghost_world::safety_filter::escape_shade_uses_leap(
+                            ws,
+                            dist,
+                            pure_shade,
+                            self.escape.indoors,
+                            Some(ws.cap_mj),
+                        );
+                    let turn_s = ws.ship_params.tau_s().clamp(3.0, 12.0);
+                    let leg_s = if leaps {
+                        ghost_world::leap::simulate_leap_leg(
+                            &ws.ship_params,
+                            dist,
+                            1_500.0,
+                            0.8,
+                            false,
+                        )
+                        .total_flight_s
+                    } else {
+                        dist / ws.ship_params.cruise_speed_mps.max(20.0)
+                    };
+                    LossForecastTracker::round1(shield_drop_s + turn_s + leg_s)
+                })
+            } else {
+                None
+            };
             consider(LossForecastSnapshot {
                 cause: "heat",
                 left_s: LossForecastTracker::round1(hf.left_s),
                 death_s: Some(LossForecastTracker::round1(hf.death_s)),
                 basis: if self.position_forecast_active { "position" } else { "temperature" },
                 escape: heat_escape,
+                escape_eta_s,
             });
         }
 
@@ -8065,6 +8121,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 death_s: Some(LossForecastTracker::round1(death_s)),
                 basis: "rate",
                 escape,
+                escape_eta_s: None,
             });
         }
 
@@ -8079,6 +8136,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 death_s: Some(LossForecastTracker::round1(death_s)),
                 basis: "rate",
                 escape,
+                escape_eta_s: None,
             });
         }
 
@@ -8104,6 +8162,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 death_s: None,
                 basis: "position",
                 escape,
+                escape_eta_s: None,
             });
         }
 

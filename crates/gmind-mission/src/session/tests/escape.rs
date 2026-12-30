@@ -2356,10 +2356,11 @@ async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_b
     }
     atlas.save(&dir.join("atlas.json")).unwrap();
 
-    // (a ship with a Leap aims for the shade behind shade_shut, 5,000 m from where it starts)
-    // Hook script returns Shut for the shade of shade_shut and a 2-waypoint RockPath for shade_open.
+    // Indoors, escape_shade_uses_leap is false so way_into_shade aims straight at shade_shut
+    // (503,000) rather than adding a 2 km Leap standoff. Hook returns Shut for shade_shut and a
+    // 2-waypoint RockPath for shade_open.
     let hook_script = format!(
-        r#"line=$(cat); case "$line" in *'"to":[505000.0,'*) echo '{{"kind":"shut","reason":"interior wall"}}';; *) echo '{{"kind":"rock_path","waypoints":[[{},{},{}],[{},{},{}]],"turn_radii_m":[5.0,0.0]}}';; esac"#,
+        r#"line=$(cat); case "$line" in *'"to":[503000.0,'*|*'"to":[505000.0,'*) echo '{{"kind":"shut","reason":"interior wall"}}';; *) echo '{{"kind":"rock_path","waypoints":[[{},{},{}],[{},{},{}]],"turn_radii_m":[5.0,0.0]}}';; esac"#,
         bend[0], bend[1], bend[2], shade_open[0], shade_open[1], shade_open[2]
     );
     let hook = WaypointDetourHook {
@@ -3019,7 +3020,7 @@ async fn shaded_creche_corridor_is_allowed_in_hot_system_with_known_sunlit_and_f
     let here = [1.0e9, 0.0, 0.0];
     let dest = [1.0e9 + 6_000.0, 0.0, 0.0];
 
-    // 1. nav::fly_point allows a 6 km shaded corridor flight when external_k == 2.7 K.
+    // 1. nav::fly_point allows a 6 km shaded corridor flight inside an enclosing Creche structure.
     let mut client = MockClient::new();
     client.set_default(
         "get_ship_state",
@@ -3029,6 +3030,10 @@ async fn shaded_creche_corridor_is_allowed_in_hot_system_with_known_sunlit_and_f
         "get_temperature",
         json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
     );
+    client.set_default(
+        "list_collision_objects",
+        json!({"objects": [{"ball_id": "creche-1", "type_name": "Creche 01", "boxes": 120, "pieces": 800, "radius": 20000.0, "gap": 0.0}]}),
+    );
     let opts = RunOptions { atlas: Some(atlas.clone()), ..RunOptions::default() };
     opts.note_sunlit_temp(1, Some(here), 666.0);
     let mut ctx = crate::exec::ExecContext::new(0.0, &opts);
@@ -3036,7 +3041,7 @@ async fn shaded_creche_corridor_is_allowed_in_hot_system_with_known_sunlit_and_f
         .await
         .expect("6 km shaded Creche corridor must not be refused as too_hot");
 
-    // 2. Session::check_requirements allows a 6 km shaded Route/Travel mission in the same 666 K system.
+    // 2. Session::check_requirements allows a 6 km shaded Route inside an enclosing Creche.
     let (dir, config) = in_folder("shaded_creche_corridor");
     atlas.save(&dir.join("atlas.json")).unwrap();
     let mission = json!([{"do": "route", "point": dest}]);
@@ -3048,7 +3053,8 @@ async fn shaded_creche_corridor_is_allowed_in_hot_system_with_known_sunlit_and_f
     let overlay = LocalOverlay::default();
     let mut session = begin(&mut game, &config, &overlay).await;
     session.options.note_sunlit_temp(sys_id, Some(here), 666.0);
-    let tick = session.observe().await.unwrap().expect("tick");
+    let mut tick = session.observe().await.unwrap().expect("tick");
+    tick.world.ws.indoors = true;
     session.check_requirements(&tick.world).await;
     assert!(
         session.state.goals.iter().any(|g| g.id == "corridor"),
@@ -3349,6 +3355,218 @@ async fn session_logs_and_serves_trip_heat_ship_and_leap_ship_params_consistentl
     assert_eq!(rec["payload"]["solar_system_id"], tick.world.snap.solar_system_id);
     assert_eq!(rec["payload"]["shaded"], tick.world.snap.is_shaded(session.options.limits.sunlit_k));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_lookback_656_shade_departure_rescue_to_shade_and_escape_leap_agreement() {
+    // Replays the 2:26-2:28 PM EST 666 K sunlit travel incident (Look-back 656 Fixes 1-4 & 6):
+    // 1. Open-space 11.1 km travel from 20 K shade in a 666 K system without Leap is refused
+    //    before departing (never crawls 11 km into sun).
+    let here = [1.0e9, 0.0, 0.0];
+    let far_sun = [1.0e9, 0.0, 11_100.0];
+    let home_shade = [1.0e9, 0.0, -2_805.0];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(1);
+    sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    sys.frostline_m = Some(1.971e10); // ~666 K at 1e9 m
+    sys.record_verified_shade(ghost_world::AtlasShade {
+        point: home_shade,
+        occluder_ball_id: "shade-rock".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: "prev shade".into(),
+    });
+
+    let opts = RunOptions { atlas: Some(atlas.clone()), ..RunOptions::default() };
+    let mut no_leap = MockClient::new();
+    no_leap.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": here, "speed": 0.0, "max_speed": 61.35}),
+    );
+    no_leap.set_default(
+        "get_temperature",
+        json!({"external": 2.7, "internal": 20.2, "overheat_at": 500.0}),
+    );
+    no_leap.set_default("list_collision_objects", json!({"objects": []}));
+    no_leap.set_default("list_cargo", json!({"items": []}));
+    let mut ctx = crate::exec::ExecContext::new(0.0, &opts);
+    let err = crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
+        &mut no_leap,
+        here,
+        far_sun,
+        "sunlit point flight",
+        false,
+        &mut ctx,
+    )
+    .await
+    .expect_err("11.1 km open-space flight leaving shade into 666 K sun must be refused");
+    assert!(err.to_string().contains("too_hot:"), "{err:#}");
+
+    // 2. With an online Leap fitted, `fly_point` on a hot 5 km sunlit leg REALLY Leaps instead of
+    //    falling through to slow sublight engines (when shade cover exists for backup), and NEVER
+    //    falls back to slow sublight when cover is absent (refuses cleanly before moving).
+    let mut leap_game = LeapGame::new(here, [1.0e9, 0.0, 60_000.0], 0.0);
+    let lg_sys = leap_game.system_id();
+    let mut lg_atlas = ghost_world::Atlas::default();
+    let lsys = lg_atlas.system_mut(lg_sys);
+    lsys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    lsys.frostline_m = Some(1.971e10);
+    lsys.record_verified_shade(ghost_world::AtlasShade {
+        point: [1.0e9, 400.0, 5_000.0],
+        occluder_ball_id: "cover-rock-1".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: "cover near target".into(),
+    });
+    lsys.record_verified_shade(ghost_world::AtlasShade {
+        point: [1.0e9, 0.0, 11_200.0],
+        occluder_ball_id: "cover-rock-2".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: "cover near 11km target".into(),
+    });
+    let lg_opts = RunOptions { atlas: Some(lg_atlas), ..RunOptions::default() };
+    leap_game.rock = Some(([0.0, 1.0e9, 0.0], 10.0)); // live 666 K sunlight
+    (leap_game.sun_k, leap_game.sunny_k, leap_game.shade_k) = (666.0, 300.0, 2.7);
+    leap_game.ship.internal_k = 300.0;
+    let target_5km = [1.0e9, 0.0, 5_000.0];
+    let mut ctx_leap = crate::exec::ExecContext::new(0.0, &lg_opts);
+    let out = crate::exec::nav::fly_point(&mut leap_game, target_5km, 100.0, &mut ctx_leap)
+        .await
+        .expect("5 km hot sunlit hop with online Leap and nearby shade must succeed by Leaping");
+    assert!(
+        !leap_game.engaged.is_empty(),
+        "hot 5 km hop must actually engage Leap instead of flying sublight: {out}"
+    );
+
+    // 2b. Same 11.1 km departure from 2.7 K shade in a 666 K atlas system with online Leap ALSO Leaps.
+    let mut shade_leap = LeapGame::new(here, [1.0e9, 0.0, 60_000.0], 0.0);
+    shade_leap.rock = Some(([here[0] - 500.0, here[1], here[2]], 300.0)); // starts in 2.7 K shade
+    (shade_leap.sun_k, shade_leap.sunny_k, shade_leap.shade_k) = (666.0, 200.0, 2.7);
+    shade_leap.ship.internal_k = 20.2;
+    let mut ctx_shade_leap = crate::exec::ExecContext::new(0.0, &lg_opts);
+    let out_shade = crate::exec::nav::fly_point(&mut shade_leap, far_sun, 100.0, &mut ctx_shade_leap)
+        .await
+        .expect("11.1 km hot hop from shade with online Leap must succeed by Leaping");
+    assert!(
+        !shade_leap.engaged.is_empty(),
+        "11.1 km hop leaving shade into 666 K sun must actually engage Leap: {out_shade}"
+    );
+
+    // 2c. Fix 1: in-flight SunEdgeGuard inside `fly_point_guarded` turns back after 5 s in 666 K
+    //     sunlight when leaving shade without a Leap, returns to shade, logs loss_forecast +
+    //     flight_too_hot, and fails `too_hot` well below 450 K.
+    let guard_dir = tempfile::tempdir().unwrap();
+    let guard_log = guard_dir.path().join("guard.ndjson");
+    let guard_sink = crate::telemetry::LogSink::spawn(&guard_log, "test").unwrap();
+    let guard_opts = RunOptions { log: Some(guard_sink.clone()), ..RunOptions::default() };
+    let mut guided_game = LeapGame::new(here, [1.0e9, 0.0, 60_000.0], 0.0);
+    guided_game.rock = Some(([here[0] - 500.0, here[1], here[2]], 300.0));
+    (guided_game.sun_k, guided_game.sunny_k, guided_game.shade_k) = (666.0, 120.0, 2.7);
+    guided_game.ship.internal_k = 25.0;
+    let err_guided = crate::exec::flight::fly_point_guarded(
+        &mut guided_game,
+        far_sun,
+        100.0,
+        0.0,
+        &guard_opts,
+    )
+    .await
+    .expect_err("in-flight guided SunEdgeGuard must turn back into shade on infeasible 11.1 km sunlit leg");
+    assert!(err_guided.to_string().contains("too_hot:"), "{err_guided:#}");
+    guard_sink.flush();
+    let guard_lines: Vec<Value> = std::fs::read_to_string(&guard_log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(
+        guard_lines.iter().any(|v| v["kind"] == "decision" && v["name"] == "loss_forecast"),
+        "in-flight SunEdgeGuard must emit loss_forecast when remaining leg is too hot: {guard_lines:?}"
+    );
+    assert!(
+        guard_lines.iter().any(|v| v["kind"] == "decision" && v["name"] == "flight_too_hot"),
+        "in-flight SunEdgeGuard must emit flight_too_hot: {guard_lines:?}"
+    );
+
+    // 3. Rescue 2,805 m flight BACK TO KNOWN SHADE from 427 K in 666 K sun is ALLOWED, while the
+    //    same 2,805 m flight toward a sunlit non-shade point is REFUSED (and omits 'fit an online Leap'
+    //    when has_online_leap is true).
+    let mut hot_client = MockClient::new();
+    hot_client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": here, "speed": 0.0, "max_speed": 61.35}),
+    );
+    hot_client.set_default(
+        "get_temperature",
+        json!({"external": 666.2, "internal": 427.0, "overheat_at": 500.0}),
+    );
+    hot_client.set_default("list_cargo", json!({"items": []}));
+    let mut ctx_rescue = crate::exec::ExecContext::new(0.0, &opts);
+    crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
+        &mut hot_client,
+        here,
+        home_shade,
+        "sunlit point flight",
+        true,
+        &mut ctx_rescue,
+    )
+    .await
+    .expect("2,805 m rescue back to known atlas shade from 427 K in 666 K sun must be allowed");
+
+    let hot_non_shade = [1.0e9, 0.0, 2_805.0];
+    let err_sun = crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
+        &mut hot_client,
+        here,
+        hot_non_shade,
+        "sunlit point flight",
+        true,
+        &mut ctx_rescue,
+    )
+    .await
+    .expect_err("2,805 m flight toward non-shade in 666 K sun must still be refused");
+    let msg = err_sun.to_string();
+    assert!(msg.contains("too_hot:"), "{msg}");
+    assert!(
+        !msg.contains("fit an online Leap"),
+        "must not tell a Leap-fitted ship to fit an online Leap: {msg}"
+    );
+
+    // 4. Shared `escape_shade_uses_leap` agrees across `way_into_shade`, `backup.rs`, and `arbiter.rs`
+    //    for the 5,343 m hot escape at 430 K in 666 K sun (uses Leap instead of crawling 69 s).
+    let mut ws = WorldState {
+        pos: [1.0e9 + 200.0, 2_156.0, 0.0],
+        sun_pos: [0.0, 0.0, 0.0],
+        external_k: 666.2,
+        sunlit_external_k: 666.2,
+        internal_k: 430.1,
+        overheat_at_k: 500.0,
+        cap_mj: 257.0,
+        cap_max_mj: 257.0,
+        ..WorldState::default()
+    };
+    ws.ship_params.has_online_leap = true;
+    ws.ship_params.cruise_speed_mps = 61.35;
+    ws.ship_params.leap_speed_mps = 2_061.0;
+    let occ = ghost_world::safety_filter::LiveOccluder {
+        ball_id: "rock-shade".into(),
+        name: "Rock".into(),
+        pos: [1.0e9, 0.0, 0.0],
+        radius_m: 150.0,
+        despawnable: false,
+        is_decor: false,
+        exact_shade_point: None,
+    };
+    let shade_pt = [1.0e9 + 300.0, 0.0, 0.0];
+    let aimed = ws.way_into_shade(shade_pt, Some(&occ));
+    let aimed_dist = norm(sub(aimed, ws.rests()));
+    assert!(
+        ghost_world::safety_filter::escape_shade_uses_leap(&ws, aimed_dist, true, false, Some(ws.cap_mj)),
+        "hot 5.3 km escape must agree on Leap across aim, planner, and arbiter (aimed_dist={aimed_dist:.0})"
+    );
 }
 
 

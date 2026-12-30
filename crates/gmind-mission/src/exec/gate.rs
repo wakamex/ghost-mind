@@ -41,10 +41,12 @@ pub(crate) struct SystemStarThermal {
     pub stars: Vec<Vec3>,
     pub star_ids: HashSet<String>,
     pub frostline_m: Option<f64>,
+    /// Per-star `(star_pos, frostline_m)` pairs for arbitrary 1..N sun systems from `Atlas::calibrated_suns`.
+    pub star_frostlines_m: Vec<(Vec3, f64)>,
 }
 
 impl SystemStarThermal {
-    /// Seeds stars and frostline from the loaded local `Atlas` for `solar_system_id`.
+    /// Seeds stars and frostline(s) from the loaded local `Atlas` for `solar_system_id`.
     pub(crate) fn from_atlas(atlas: Option<&Atlas>, solar_system_id: u64) -> Self {
         let mut out = Self::default();
         if let Some(sys) = atlas.and_then(|a| a.system(solar_system_id)) {
@@ -60,7 +62,12 @@ impl SystemStarThermal {
                     out.stars.push(lm.position);
                 }
             }
-            out.frostline_m = sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0);
+            if let Some(calibrated) = sys.calibrated_suns() {
+                out.star_frostlines_m = calibrated;
+            }
+            if out.stars.len() <= 1 {
+                out.frostline_m = sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0);
+            }
         }
         out
     }
@@ -95,9 +102,15 @@ impl SystemStarThermal {
         }
     }
 
-    /// Infers `frostline_m` from a single sunlit observation `(pos, external_k)` when uncalibrated.
+    /// Infers `frostline_m` from a single sunlit observation `(pos, external_k)` when uncalibrated
+    /// in a single-sun system. Skips multi-sun systems (2+ suns require per-sun `sun_frostline_m`).
     pub(crate) fn infer_frostline_from_reading(&mut self, pos: Vec3, external_k: f64) {
-        if self.frostline_m.is_some() || !is_sunlight(external_k) || !external_k.is_finite() {
+        if !self.star_frostlines_m.is_empty()
+            || self.frostline_m.is_some()
+            || self.stars.len() > 1
+            || !is_sunlight(external_k)
+            || !external_k.is_finite()
+        {
             return;
         }
         let suns: &[Vec3] = if self.stars.is_empty() {
@@ -141,15 +154,30 @@ impl SystemStarThermal {
     }
 
     /// Worst-case sunlit external temperature (K) within `spread_m` of `pos` (moving `spread_m`
-    /// closer to each star, clamped to 1 m). Returns `None` when `frostline_m` is unknown.
+    /// closer to each star, clamped to 1 m). Uses per-sun `star_frostlines_m` for arbitrary 1..N
+    /// sun systems, falling back to scalar `frostline_m` only for single-sun systems.
     pub(crate) fn worst_case_sunlit_k(&self, pos: Vec3, spread_m: f64) -> Option<f64> {
+        let s = spread_m.max(0.0);
+        if !self.star_frostlines_m.is_empty() {
+            let light: Vec<(f64, f64, f64)> = self
+                .star_frostlines_m
+                .iter()
+                .map(|&(star, fl)| {
+                    let d = (norm(sub(pos, star)) - s).max(1.0);
+                    (fl, d, f64::INFINITY)
+                })
+                .collect();
+            return Some(star_external_temp_k(&light));
+        }
+        if self.stars.len() > 1 {
+            return None;
+        }
         let frostline_m = self.frostline_m.filter(|f| f.is_finite() && *f > 0.0)?;
         let suns: &[Vec3] = if self.stars.is_empty() {
             &[[0.0, 0.0, 0.0]]
         } else {
             &self.stars
         };
-        let s = spread_m.max(0.0);
         let light: Vec<(f64, f64, f64)> = suns
             .iter()
             .map(|&star| {
@@ -245,7 +273,9 @@ pub(crate) async fn resolve_system_star_thermal(
     if let Some(pos) = here {
         thermal.infer_frostline_from_reading(pos, current_external_k);
     }
-    if thermal.frostline_m.is_none()
+    if thermal.star_frostlines_m.is_empty()
+        && thermal.frostline_m.is_none()
+        && thermal.stars.len() <= 1
         && probe_map_temp
         && !landmark_entries.is_empty()
         && let Ok(sys_map) = client.call("get_map_info", json!({"system": ""})).await

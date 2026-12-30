@@ -84,12 +84,15 @@ impl SimState {
         fuel_rate_per_s: f64,
         cal: &SafetyCalibration,
     ) {
-        if duration_s <= 0.0 || !self.alive {
+        if duration_s <= 0.0 || !duration_s.is_finite() || !self.alive {
             return;
         }
+        // Cap any single rollout segment to 2 hours of simulated time so galactic-scale quotes
+        // (such as inter-system laid_cast spreads of 1e15+ m) can never spin billions of steps.
+        let clamped_s = duration_s.min(7_200.0);
         let step_target = cal.dt_s.max(1.0);
-        let n = (duration_s / step_target).ceil().max(1.0) as usize;
-        let dt = duration_s / (n as f64);
+        let n = (clamped_s / step_target).ceil().max(1.0) as usize;
+        let dt = clamped_s / (n as f64);
         let eq_k = external_k + heat_offset_k + self.thermal_residual_k;
         // Hoist exponentials out of the inner integration loop (~20x speedup on long rollouts).
         let decay_heat = (-dt / self.tau_heat_s).exp();
@@ -349,10 +352,19 @@ pub(super) fn simulate_backup(
                 );
             }
             let d = dist(state.rests(), *point);
-            // Never model a Leap while indoors inside an enclosing structure.
+            let is_pure_shade = !state.threats.under_active_fire
+                && !state.threats.known_hostile_evade
+                && !state.strain_active()
+                && !state.corruption_active();
+            // Never model a Leap while indoors inside an enclosing structure; match `escape_shade_uses_leap`.
             let can_leap = *use_leap
-                && !state.indoors
-                && state.ship_params.has_online_leap
+                && super::escape_shade_uses_leap(
+                    state,
+                    d,
+                    is_pure_shade,
+                    state.indoors,
+                    None,
+                )
                 && state.ship_params.leap_speed_mps > state.ship_params.cruise_speed_mps * 2.0;
 
             let sub_off = state.effective_sublight_offset_k(cal);

@@ -83,6 +83,10 @@ pub struct AtlasLandmark {
     pub radius_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frostline_m: Option<f64>,
+    /// Per-sun frostline (m) on `"sun"` landmarks in multi-sun systems (distance where this sun
+    /// alone warms a ship to 150 K). Kept separate from `frostline_m` so older builds ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_frostline_m: Option<f64>,
 }
 
 /// Per-system entry inside a shared `landmarks.json` file.
@@ -127,6 +131,10 @@ pub struct TopLevelLandmarkEntry {
     pub radius_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frostline_m: Option<f64>,
+    /// Per-sun frostline (m) on `"sun"` landmarks in multi-sun systems (distance where this sun
+    /// alone warms a ship to 150 K). Kept separate from `frostline_m` so older builds ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_frostline_m: Option<f64>,
 }
 
 /// Shared static landmark table (`landmarks.json`) placed beside `overlay.toml` or `atlas.json`.
@@ -246,6 +254,15 @@ pub struct WreckVisit {
 /// How far apart two looks have to be that tell how strong the sunlight is.
 const LIT_LOOKS_APART_M: f64 = 1_000.0;
 
+/// The temperature at `pos` in the light of `suns` (`(star_pos, frostline_m)` pairs).
+fn sunlight_k_for_suns(pos: Vec3, suns: &[(Vec3, f64)]) -> f64 {
+    let light: Vec<(f64, f64, f64)> = suns
+        .iter()
+        .map(|&(sun, fl)| (fl, norm(sub(pos, sun)), f64::INFINITY))
+        .collect();
+    star_external_temp_k(&light)
+}
+
 /// The temperature at `pos` in the light of `suns`, each of which warms a ship to 150 K at `frostline_m`.
 fn sunlight_k(frostline_m: f64, pos: Vec3, suns: &[Vec3]) -> f64 {
     let light = suns.iter().map(|&sun| (frostline_m, norm(sub(pos, sun)), f64::INFINITY));
@@ -309,14 +326,66 @@ impl SystemAtlas {
             .collect()
     }
 
-    /// Predicts sunlit external temperature (K) at `pos` from this system's calibrated
-    /// `frostline_m` and recorded stars via `star_external_temp_k`.
-    pub fn predicted_sunlit_k(&self, pos: Vec3) -> Option<f64> {
-        let frostline_m = self.frostline_m.filter(|f| f.is_finite() && *f > 0.0)?;
-        if self.stars.is_empty() {
+    /// Returns `(star_pos, frostline_m)` for every star in this system when sunlight is fully
+    /// calibrated:
+    /// - Single-sun systems use that sun's `sun_frostline_m` if present, else `self.frostline_m`.
+    /// - Multi-sun systems (2+ suns) require every sun to have its own positive finite
+    ///   `sun_frostline_m` landmark value (failing closed with `None` if any sun is missing one).
+    pub fn calibrated_suns(&self) -> Option<Vec<(Vec3, f64)>> {
+        let mut unique_stars: Vec<Vec3> = Vec::new();
+        for &s in &self.stars {
+            if s.iter().all(|c| c.is_finite())
+                && !unique_stars.iter().any(|&u| norm(sub(u, s)) <= 1_000.0)
+            {
+                unique_stars.push(s);
+            }
+        }
+        for lm in &self.landmarks {
+            if canonical_landmark_kind(&lm.kind) == "sun"
+                && lm.position.iter().all(|c| c.is_finite())
+                && !unique_stars
+                    .iter()
+                    .any(|&u| norm(sub(u, lm.position)) <= 1_000.0)
+            {
+                unique_stars.push(lm.position);
+            }
+        }
+        if unique_stars.is_empty() {
             return None;
         }
-        Some(sunlight_k(frostline_m, pos, &self.stars))
+        let find_sun_fl = |pos: Vec3| -> Option<f64> {
+            self.landmarks
+                .iter()
+                .filter(|lm| canonical_landmark_kind(&lm.kind) == "sun")
+                .find(|lm| norm(sub(lm.position, pos)) <= 1_000.0)
+                .and_then(|lm| lm.sun_frostline_m)
+                .filter(|f| f.is_finite() && *f > 0.0)
+        };
+        if unique_stars.len() == 1 {
+            let pos = unique_stars[0];
+            let fl = find_sun_fl(pos)
+                .or_else(|| self.frostline_m.filter(|f| f.is_finite() && *f > 0.0))?;
+            return Some(vec![(pos, fl)]);
+        }
+        let mut pairs = Vec::with_capacity(unique_stars.len());
+        for pos in unique_stars {
+            let fl = find_sun_fl(pos)?;
+            pairs.push((pos, fl));
+        }
+        Some(pairs)
+    }
+
+    /// True when every sun in this system has a calibrated frostline (1 sun with `frostline_m` or
+    /// `sun_frostline_m`, or N >= 2 suns each with `sun_frostline_m`).
+    pub fn has_calibrated_sunlight(&self) -> bool {
+        self.calibrated_suns().is_some()
+    }
+
+    /// Predicts sunlit external temperature (K) at `pos` from this system's calibrated
+    /// star frostline(s) via `star_external_temp_k`.
+    pub fn predicted_sunlit_k(&self, pos: Vec3) -> Option<f64> {
+        let suns = self.calibrated_suns()?;
+        Some(sunlight_k_for_suns(pos, &suns))
     }
 
     /// Merges observed star positions for this system.
@@ -328,15 +397,19 @@ impl SystemAtlas {
         self.updated_ms = self.updated_ms.max(now_ms);
     }
 
-    /// Learns from the temperature outside the ship how strong the sunlight is. It takes two looks some way
-    /// apart that tell the same, because the light is weaker at the edge of a shadow, and a station has a
-    /// temperature of its own.
+    /// Learns from the temperature outside the ship how strong the sunlight is in a single-sun
+    /// system. Skips multi-sun systems because one scalar frostline cannot represent multiple
+    /// distinct suns or partial shading of one sun.
     pub fn record_sunlight(&mut self, ws: &WorldState) {
         if !is_sunlight(ws.external_k) {
             return;
         }
+        let suns = ws.effective_suns();
+        if suns.len() != 1 || self.stars.len() > 1 {
+            return;
+        }
         let guess_m = 1e12;
-        let guess_k = sunlight_k(guess_m, ws.pos, &ws.effective_suns());
+        let guess_k = sunlight_k(guess_m, ws.pos, &suns);
         let frostline_m = guess_m * (ws.external_k / guess_k).powi(2);
         match self.lit_look {
             Some((there, told_m)) if (frostline_m / told_m - 1.0).abs() < 0.05 => {
@@ -486,7 +559,15 @@ impl SystemAtlas {
             near || same_name
         };
         if let Some(existing) = self.landmarks.iter_mut().find(|e| matches(e)) {
+            let prev_frostline = existing.frostline_m;
+            let prev_sun_frostline = existing.sun_frostline_m;
             *existing = landmark;
+            if existing.frostline_m.is_none() {
+                existing.frostline_m = prev_frostline;
+            }
+            if existing.sun_frostline_m.is_none() {
+                existing.sun_frostline_m = prev_sun_frostline;
+            }
             return;
         }
         self.landmarks.push(landmark);
@@ -682,7 +763,8 @@ impl Atlas {
                         {
                             sys.stars.push(lm.position);
                         }
-                        if sys.frostline_m.is_none()
+                        if sys.stars.len() <= 1
+                            && sys.frostline_m.is_none()
                             && let Some(f) = lm.frostline_m.filter(|f| f.is_finite() && *f > 0.0)
                         {
                             sys.frostline_m = Some(f);
@@ -739,7 +821,14 @@ impl Atlas {
                 {
                     sys.system_name = name.trim().to_owned();
                 }
-                if sys.frostline_m.is_none()
+                let entry_sun_count = entry
+                    .landmarks
+                    .iter()
+                    .filter(|lm| canonical_landmark_kind(&lm.kind) == "sun")
+                    .count();
+                if entry_sun_count <= 1
+                    && sys.stars.len() <= 1
+                    && sys.frostline_m.is_none()
                     && let Some(f) = entry.frostline_m.filter(|f| f.is_finite() && *f > 0.0)
                 {
                     sys.frostline_m = Some(f);
@@ -772,6 +861,7 @@ impl Atlas {
                 to_system_name: top.to_system_name.clone(),
                 radius_m: top.radius_m,
                 frostline_m: top.frostline_m,
+                sun_frostline_m: top.sun_frostline_m,
             };
             apply_landmark(self, top.solar_system_id, top.system_name.as_deref(), &lm);
         }
@@ -942,15 +1032,11 @@ impl Atlas {
         spread_m: f64,
     ) -> Option<f64> {
         let sys = self.system(solar_system_id)?;
-        let frostline_m = sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0)?;
-        if sys.stars.is_empty() {
-            return None;
-        }
+        let suns = sys.calibrated_suns()?;
         let s = spread_m.max(0.0);
-        let light: Vec<(f64, f64, f64)> = sys
-            .stars
+        let light: Vec<(f64, f64, f64)> = suns
             .iter()
-            .map(|&star| {
+            .map(|&(star, frostline_m)| {
                 let d = (norm(sub(pos, star)) - s).max(1.0);
                 (frostline_m, d, f64::INFINITY)
             })
@@ -970,11 +1056,18 @@ impl Atlas {
         let Some(sys) = self.system(solar_system_id) else {
             return Err(format!("system {solar_system_id} has no atlas entry"));
         };
-        if sys.stars.is_empty() {
+        if sys.stars.is_empty()
+            && !sys
+                .landmarks
+                .iter()
+                .any(|lm| canonical_landmark_kind(&lm.kind) == "sun")
+        {
             return Err(format!("system {solar_system_id} has no known stars in atlas"));
         }
-        if sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0).is_none() {
-            return Err(format!("system {solar_system_id} has no calibrated frostline in atlas"));
+        if sys.calibrated_suns().is_none() {
+            return Err(format!(
+                "system {solar_system_id} has no calibrated frostline for every sun in atlas"
+            ));
         }
         self.worst_case_sunlit_k(solar_system_id, point, spread_m)
             .ok_or_else(|| format!("could not predict landing external_k in system {solar_system_id}"))
@@ -1026,8 +1119,17 @@ impl Atlas {
                 ws.atlas_shades.push(pt);
             }
         }
-        if let Some(frostline_m) = sys.frostline_m.filter(|_| !is_sunlight(ws.external_k)) {
-            ws.sunlit_external_k = sunlight_k(frostline_m, ws.pos, &ws.effective_suns());
+        if !is_sunlight(ws.external_k) {
+            if let Some(suns) = sys.calibrated_suns() {
+                ws.sunlit_external_k = sunlight_k_for_suns(ws.pos, &suns);
+            } else {
+                let effective = ws.effective_suns();
+                if effective.len() == 1
+                    && let Some(frostline_m) = sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0)
+                {
+                    ws.sunlit_external_k = sunlight_k(frostline_m, ws.pos, &effective);
+                }
+            }
         }
     }
 }
@@ -1098,11 +1200,10 @@ mod tests {
     fn in_shade_the_atlas_tells_how_hot_the_sun_is_outside() {
         const GM: f64 = 1e9;
         const KM: f64 = 1e-6;
-        // Measured in the light of one star, and between two that shine alike.
-        for (suns, at_gm, external_k, shade_gm, sunlit_k) in [
-            (vec![[0.0; 3]], 16.0, 681.7, 64.0, 340.9),
-            (vec![[0.0; 3], [100.0 * GM, 0.0, 0.0]], 50.0, 300.0, 50.0, 300.0),
-        ] {
+        // Measured in the light of one star; multi-star systems must NOT fit one shared frostline.
+        let (suns, at_gm, external_k, shade_gm, sunlit_k) =
+            (vec![[0.0; 3]], 16.0, 681.7, 64.0, 340.9);
+        {
             let mut atlas = Atlas::default();
             // The sunlight that a ship in shade counts with after looks from these places.
             let mut after = |looks: &[(f64, f64)]| {
@@ -1127,6 +1228,21 @@ mod tests {
             assert!((after(&[(shade_gm + 5.0 * KM, 2.7)]) - known_k).abs() < 0.1, "shade tells nothing");
             let brighter_k = after(&[(at_gm, 1.2 * external_k), (at_gm + 5.0 * KM, 1.2 * external_k)]);
             assert!((brighter_k - 1.2 * sunlit_k).abs() < 0.1, "{brighter_k}");
+        }
+        // Multi-star system: live record_sunlight must leave frostline_m unset (per-sun landmarks calibrate it).
+        {
+            let mut atlas = Atlas::default();
+            let two_suns = vec![[0.0; 3], [100.0 * GM, 0.0, 0.0]];
+            for x_gm in [50.0, 50.0 + 5.0 * KM] {
+                let ws = WorldState {
+                    pos: [x_gm * GM, 0.0, 0.0],
+                    suns: two_suns.clone(),
+                    external_k: 300.0,
+                    ..Default::default()
+                };
+                atlas.system_mut(2).record_sunlight(&ws);
+            }
+            assert!(atlas.system(2).unwrap().frostline_m.is_none());
         }
         // In the sun the ship itself tells.
         let mut atlas = Atlas::default();
@@ -1419,11 +1535,110 @@ mod tests {
             to_system_id: Some(402),
             to_system_name: Some("DEST-1".into()),
             frostline_m: None,
+            sun_frostline_m: None,
         });
         let at_frost = atlas.landing_external_k(401, [1.0e10, 0.0, 0.0], 0.0).unwrap();
         assert!((at_frost - 150.0).abs() < 0.5, "at_frost={at_frost}");
         let gate_k = atlas.gate_landing_external_k(401, "DEST-1", 0.0).unwrap();
         assert!((gate_k - 150.0).abs() < 0.5, "gate_k={gate_k}");
         assert!(atlas.gate_landing_external_k(401, "NO-SUCH-GATE", 0.0).is_err());
+    }
+
+    #[test]
+    fn multi_sun_sun_frostline_m_handles_one_two_and_three_plus_suns_and_fails_closed() {
+        let json = r#"{
+            "schema_version": 1,
+            "updated_ms": 999999,
+            "systems": {
+                "101": {
+                    "name": "ONE-SUN",
+                    "frostline_m": 1.0e11,
+                    "landmarks": [
+                        {"kind": "sun", "name": "Star A", "position": [0.0, 0.0, 0.0]}
+                    ]
+                },
+                "102": {
+                    "name": "TWO-SUN",
+                    "landmarks": [
+                        {"kind": "sun", "name": "Star A", "position": [0.0, 0.0, 0.0], "sun_frostline_m": 1.0e11},
+                        {"kind": "sun", "name": "Star B", "position": [2.0e11, 0.0, 0.0], "sun_frostline_m": 4.0e11}
+                    ]
+                },
+                "103": {
+                    "name": "THREE-SUN",
+                    "landmarks": [
+                        {"kind": "sun", "name": "Star A", "position": [0.0, 0.0, 0.0], "sun_frostline_m": 1.0e11},
+                        {"kind": "sun", "name": "Star B", "position": [2.0e11, 0.0, 0.0], "sun_frostline_m": 4.0e11},
+                        {"kind": "sun", "name": "Star C", "position": [0.0, 2.0e11, 0.0], "sun_frostline_m": 9.0e11}
+                    ]
+                },
+                "104": {
+                    "name": "PARTIAL-TWO-SUN",
+                    "frostline_m": 1.0e11,
+                    "landmarks": [
+                        {"kind": "sun", "name": "Star A", "position": [0.0, 0.0, 0.0], "sun_frostline_m": 1.0e11},
+                        {"kind": "sun", "name": "Star B", "position": [2.0e11, 0.0, 0.0]}
+                    ]
+                }
+            }
+        }"#;
+        let table: LandmarksTable = serde_json::from_str(json).unwrap();
+        let mut atlas = Atlas::default();
+        atlas.merge_landmarks(&table);
+
+        // 1 sun: at 1e11 m -> 150 K.
+        let t1 = atlas.landing_external_k(101, [1.0e11, 0.0, 0.0], 0.0).unwrap();
+        assert!((t1 - 150.0).abs() < 1e-6, "1-sun got {t1}");
+
+        // 2 suns at midpoint [1e11, 0, 0]: d_A = 1e11 (T_A = 150 K), d_B = 1e11 (T_B = 300 K) -> (150^4 + 300^4)^(1/4).
+        let expected_2 = (150.0_f64.powi(4) + 300.0_f64.powi(4)).powf(0.25);
+        let t2 = atlas.landing_external_k(102, [1.0e11, 0.0, 0.0], 0.0).unwrap();
+        assert!((t2 - expected_2).abs() < 1e-6, "2-sun got {t2}, expected {expected_2}");
+        assert!(atlas.system(102).unwrap().frostline_m.is_none(), "2-sun system must not set scalar frostline_m");
+
+        // 3 suns at [0, 0, 1e11]: d_A = 1e11, d_B = sqrt(5)*1e11, d_C = sqrt(5)*1e11.
+        let ta = 150.0_f64;
+        let tb = 150.0_f64 * (4.0 / 5.0_f64.sqrt()).sqrt();
+        let tc = 150.0_f64 * (9.0 / 5.0_f64.sqrt()).sqrt();
+        let expected_3 = (ta.powi(4) + tb.powi(4) + tc.powi(4)).powf(0.25);
+        let t3 = atlas.landing_external_k(103, [0.0, 0.0, 1.0e11], 0.0).unwrap();
+        assert!((t3 - expected_3).abs() < 1e-6, "3-sun got {t3}, expected {expected_3}");
+
+        // Partial 2-sun system must fail closed (even though top-level frostline_m was present in JSON).
+        assert!(
+            atlas.landing_external_k(104, [1.0e11, 0.0, 0.0], 0.0).is_err(),
+            "multi-sun system missing one sun_frostline_m must fail closed"
+        );
+
+        // Live record_sunlight must NOT write a scalar frostline_m on a multi-sun system.
+        let mut ws = WorldState {
+            pos: [1.0e11, 0.0, 0.0],
+            external_k: 310.0,
+            suns: vec![[0.0, 0.0, 0.0], [2.0e11, 0.0, 0.0]],
+            ..WorldState::default()
+        };
+        atlas.system_mut(104).record_sunlight(&ws);
+        ws.pos = [1.0e11 + 5_000.0, 0.0, 0.0];
+        atlas.system_mut(104).record_sunlight(&ws);
+        assert!(
+            atlas.system(104).unwrap().frostline_m.is_none(),
+            "record_sunlight must not calibrate a single frostline_m for multi-sun systems"
+        );
+
+        // Live list_landmarks update without sun_frostline_m must NOT erase loaded sun_frostline_m.
+        atlas.system_mut(102).record_landmark(AtlasLandmark {
+            kind: "Sun".into(),
+            name: "Star A".into(),
+            position: [0.0, 0.0, 0.0],
+            to_system_id: None,
+            to_system_name: None,
+            radius_m: None,
+            frostline_m: None,
+            sun_frostline_m: None,
+        });
+        assert!(
+            (atlas.landing_external_k(102, [1.0e11, 0.0, 0.0], 0.0).unwrap() - expected_2).abs() < 1e-6,
+            "refreshing sun landmark without sun_frostline_m must preserve loaded sun_frostline_m"
+        );
     }
 }

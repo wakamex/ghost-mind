@@ -322,12 +322,22 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
             && !state.gives_no_shade(target.1)
             && (!state.strain_active() || point_clears_rift_strain(target.1, state))
     });
+    let is_pure_shade = !state.threats.under_active_fire
+        && !state.threats.known_hostile_evade
+        && !state.strain_active()
+        && !state.corruption_active();
     for (id, pt, from_atlas, in_kz, despawnable) in &shade_targets {
         let d = dist(state.rests(), *pt);
         primitives.push(BackupPrimitive::Shade {
             occluder_ball_id: id.clone(),
             point: *pt,
-            use_leap: d >= BACKUP_LEAP_MIN_DISTANCE_M,
+            use_leap: super::escape_shade_uses_leap(
+                state,
+                d,
+                is_pure_shade,
+                state.indoors,
+                None,
+            ),
             from_atlas_fallback: *from_atlas,
             in_kill_zone: *in_kz,
             despawnable: *despawnable,
@@ -505,7 +515,31 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
                 .then_with(|| f64_cmp_desc(ob.time_to_safe_s, oa.time_to_safe_s))
         });
     } else {
-        plans.sort_by(|a, b| b.outcome.cmp_better(&a.outcome));
+        // In pure non-combat heat escape, prefer a clean certified close rock shade over a
+        // synthetic `:deep30km` standoff Leap target so a ship right in front of a rock flies
+        // sublight into its close shade instead of Leaping 30 km through the rock (while
+        // keeping `:deep30km` in `plans` for N-1 cover certification).
+        let is_deep = |p: &BackupPlan| {
+            matches!(
+                &p.primitive,
+                BackupPrimitive::Shade { occluder_ball_id, .. } if occluder_ball_id.contains(":deep")
+            )
+        };
+        let clean_direct_shade = |p: &BackupPlan| {
+            !is_deep(p)
+                && !p.outcome.is_hold
+                && p.outcome.survived_to_safe
+                && p.outcome.certified
+                && p.outcome.new_shell_injuries <= 0.01
+                && !p.outcome.in_kill_zone
+                && p.outcome.salves_used == 0
+        };
+        plans.sort_by(|a, b| {
+            let direct_over_deep = (clean_direct_shade(a) && is_deep(b))
+                .then_some(Ordering::Less)
+                .or_else(|| (clean_direct_shade(b) && is_deep(a)).then_some(Ordering::Greater));
+            direct_over_deep.unwrap_or_else(|| b.outcome.cmp_better(&a.outcome))
+        });
     }
     plans
 }
@@ -735,12 +769,16 @@ pub(super) fn project_after_commit(
                                cap_net: f64,
                                seg_dps: f64,
                                fuel_rate: f64| {
-                if dur_s <= 0.0 {
+                if dur_s <= 0.0 || !dur_s.is_finite() {
                     return;
                 }
-                let chunks = (dur_s / 10.0).ceil().max(1.0) as usize;
-                let dt = dur_s / (chunks as f64);
+                let capped_s = dur_s.min(3_600.0);
+                let chunks = (capped_s / 10.0).ceil().max(1.0) as usize;
+                let dt = capped_s / (chunks as f64);
                 for _ in 0..chunks {
+                    if !sim.alive {
+                        break;
+                    }
                     if sim.heat_grace > 0.70 && sim.salve_immune_s < 5.0 && *salves_left > 0 {
                         *salves_left -= 1;
                         sim.salve_immune_s = cal.salve_immune_s;
@@ -839,13 +877,31 @@ pub(super) fn project_after_commit(
                 ));
             }
             // Also verify thermal exposure across that blind-arrival escape leg using onboard salves.
+            // Cap the thermal rollout horizon to 1 hour (3,600 s) so galactic-scale inter-system
+            // laid_cast landing spreads (e.g. 5e15 m) never spin billions of simulation chunks,
+            // and skip the long escape rollout when the landing ambient plus Leap heat stays safely
+            // below overheat from a cool ship.
             let mut arrival_sim = SimState::from_world(state, cal, false);
             let mut salves_left = state.thermal_salves;
+            let leap_off = state.effective_leap_offset_k(cal);
+            let cool_landing = projected_dest_k + leap_off < state.overheat_at_k
+                && state.internal_k < state.overheat_at_k
+                && !state.heat_triggered
+                && state.heat_grace <= 0.0;
             let crawl_s = 1_500.0 / state.ship_params.cruise_speed_mps.max(20.0);
-            let total_s = leg.total_flight_s + crawl_s;
+            let total_s = if cool_landing {
+                (leg.total_flight_s + crawl_s).min(60.0)
+            } else {
+                (leg.total_flight_s + crawl_s).min(3_600.0)
+            };
             let chunks = (total_s / 10.0).ceil().max(1.0) as usize;
             let dt = total_s / (chunks as f64);
             for _ in 0..chunks {
+                if !arrival_sim.alive
+                    || arrival_sim.peak_internal_k >= cal.critical_temp_ceiling_k
+                {
+                    break;
+                }
                 if arrival_sim.heat_grace > 0.70 && arrival_sim.salve_immune_s < 5.0 && salves_left > 0
                 {
                     salves_left -= 1;
@@ -854,7 +910,7 @@ pub(super) fn project_after_commit(
                 arrival_sim.step_segment(
                     dt,
                     projected_dest_k,
-                    state.effective_leap_offset_k(cal),
+                    leap_off,
                     -state.ship_params.leap_cap_drain_mw,
                     0.0,
                     state.ship_params.leap_fuel_rate_per_s,

@@ -2106,30 +2106,27 @@ impl EscapeMode {
                         }
                     };
                     let dist = norm(sub(point, world.ws.rests()));
-                    // Under P0 emergency escape, engage Leap for long flights or combat breakaway;
-                    // for short pure non-combat shade hops (< 6 km, no aggressors), fly sublight
-                    // with go_around=true so a 2.5 km Leap never ping-pongs off obstacles, and
-                    // honor `shade_leap_backoff_until_ms` after a blocked shade Leap.
-                    const SHADE_ESCAPE_LEAP_MIN_M: f64 = 6_000.0;
+                    // Use the shared `ghost_world::safety_filter::escape_shade_uses_leap` decision
+                    // so `way_into_shade` (aim), `backup.rs`/`rollout.rs` (simulation), and
+                    // `arbiter.rs` (execution) always agree on Leap vs sublight.
                     let pure_shade = !is_away_leg
                         && !to_open_space
                         && !self.leaps_on
                         && !self.from_a_player
                         && world.snap.aggressors.is_empty();
-                    let leap_min_m = if pure_shade {
-                        SHADE_ESCAPE_LEAP_MIN_M
-                    } else {
-                        BACKUP_LEAP_MIN_DISTANCE_M
-                    };
                     let leap_backed_off = self.indoors
                         || self.leap_permanently_refused
                         || world.now_ms < self.leap_backoff_until_ms
                         || (pure_shade && world.now_ms < self.shade_leap_backoff_until_ms);
                     let emergency_leap = !leap_backed_off
-                        && dist >= leap_min_m
                         && world.fitted_leap_id.is_some()
-                        && (should_use_leap(world, dist)
-                            || world.ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ);
+                        && ghost_world::safety_filter::escape_shade_uses_leap(
+                            &world.ws,
+                            dist,
+                            pure_shade,
+                            self.indoors,
+                            Some(world.ws.cap_mj),
+                        );
                     // Wait 5 s for Leap spool-up (0 -> >500 m/s) before re-issuing fly_to +
                     // activate_module so we never spam fly_to every tick while accelerating.
                     let need_reissue = freshly_latched
