@@ -147,11 +147,13 @@ pub(crate) async fn fly_planned(
         // A ship that missed the way looks round again, which also renews what the hook keeps.
         let saved = if plans == 1 { plan_saved(client, hook, point, ctx).await? } else { None };
         let planned = match saved {
-            Some(waypoints) => Ok(DetourReply::RockPath { waypoints }),
+            Some(reply) => Ok(reply),
             None => plan(client, hook, point, ctx).await?,
         };
-        let waypoints = match planned {
-            Ok(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => waypoints,
+        let (waypoints, radii_m) = match planned {
+            Ok(DetourReply::RockPath { waypoints, turn_radii_m }) if !waypoints.is_empty() => {
+                (waypoints, turn_radii_m)
+            }
             Ok(DetourReply::Shut { reason }) => {
                 let why = match reason.as_deref().filter(|r| !r.is_empty()) {
                     Some(r) => format!("no way through the structure to {point:?}: {r}"),
@@ -162,7 +164,7 @@ pub(crate) async fn fly_planned(
             Ok(_) => return Ok(Flight::Unplanned),
             Err(why) => return Ok(Flight::NoWay(why)),
         };
-        if fly_way(client, &waypoints, gap_m, ctx).await? {
+        if fly_way(client, &waypoints, radii_m.as_deref(), gap_m, ctx).await? {
             let flown = json!({"point": point, "plans": plans, "waypoints": waypoints.len()});
             return Ok(Flight::Flown(flown));
         }
@@ -179,21 +181,23 @@ async fn plan_saved(
     hook: &WaypointDetourHook,
     point: Vec3,
     ctx: &mut ExecContext<'_>,
-) -> Result<Option<Vec<Vec3>>> {
+) -> Result<Option<DetourReply>> {
     let mut has_stopped = false;
     loop {
         let ship = client.call("get_ship_state", json!({})).await?;
         let Some(from) = parse_vec3(&ship["position"]) else { return Ok(None) };
         let query = DetourQuery { saved_site: true, ..query_from(&ship, from, point) };
-        let waypoints = match ask(client, hook, &query, ctx).await? {
-            Ok(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => waypoints,
-            _ => return Ok(None),
+        let reply = ask(client, hook, &query, ctx).await?;
+        let first = match &reply {
+            Ok(DetourReply::RockPath { waypoints, .. }) => waypoints.first().copied(),
+            _ => None,
         };
+        let Some(first) = first else { return Ok(None) };
         // A ship that is fast in another direction drifts off the way, and into a wall.
         if !has_stopped
             && let Some(velocity) = parse_vec3(&ship["velocity"])
             && norm(velocity) > AT_REST_MPS
-            && !is_gentle_turn(velocity, sub(waypoints[0], from))
+            && !is_gentle_turn(velocity, sub(first, from))
         {
             come_to_rest(client, ctx).await?;
             has_stopped = true;
@@ -202,7 +206,7 @@ async fn plan_saved(
         if let Some(seen) = ctx.seen.as_mut() {
             seen.position = Some(from);
         }
-        return Ok(Some(waypoints));
+        return Ok(reply.ok());
     }
 }
 
@@ -588,7 +592,7 @@ async fn read_geometry(
 
 /// Drops strictly collinear intermediate waypoints (< 5 deg deflection and <= 8 m off the chord)
 /// so straight corridors fly as one continuous leg without extra turn-in decelerations.
-pub(crate) fn simplify_waypoints(from: Vec3, waypoints: &[Vec3]) -> Vec<Vec3> {
+fn simplify_waypoints(from: Vec3, waypoints: &[Vec3]) -> Vec<Vec3> {
     if waypoints.len() <= 1 {
         return waypoints.to_vec();
     }
@@ -611,10 +615,48 @@ pub(crate) fn simplify_waypoints(from: Vec3, waypoints: &[Vec3]) -> Vec<Vec3> {
     kept
 }
 
+/// A point of a planned way, and from how near it the ship turns to the next one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Turn {
+    pub point: Vec3,
+    pub near_m: f64,
+}
+
+/// The points to fly by on a planned way. With the hook's own radii every point counts, because leaving one
+/// out moves the ship off the way that they were worked out for.
+pub(crate) fn turns(from: Option<Vec3>, waypoints: &[Vec3], radii_m: Option<&[f64]>) -> Vec<Turn> {
+    let radii_m = radii_m.filter(|radii| radii.len() == waypoints.len());
+    let chain = match from {
+        Some(from) if radii_m.is_none() => simplify_waypoints(from, waypoints),
+        _ => waypoints.to_vec(),
+    };
+    let mut prev = from;
+    let mut turns = Vec::with_capacity(chain.len());
+    for (i, &point) in chain.iter().enumerate() {
+        let near_m = match (chain.get(i + 1), prev) {
+            (None, _) => END_M,
+            (Some(&next), Some(from)) if is_gentle_turn(sub(point, from), sub(next, point)) => {
+                (norm(sub(point, from)) * 0.35).clamp(TURN_M, TURN_GENTLE_M)
+            }
+            _ => TURN_M,
+        };
+        let safe_m = radii_m.filter(|_| i + 1 < chain.len()).map_or(f64::INFINITY, |radii| radii[i]);
+        turns.push(Turn { point, near_m: near_m.min(safe_m) });
+        prev = Some(point);
+    }
+    turns
+}
+
+/// Farther than this from a point where the ship turns at `near_m`, a wall may stand in front of the next.
+pub(crate) fn missed_m(near_m: f64) -> f64 {
+    if near_m < TURN_M { TURN_M } else { near_m.max(MISSED_M) }
+}
+
 /// Flies straight from point to point. False when the ship ended too far from one to go on.
 async fn fly_way(
     client: &mut impl GhostClient,
     waypoints: &[Vec3],
+    radii_m: Option<&[f64]>,
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<bool> {
@@ -626,32 +668,13 @@ async fn fly_way(
             .ok()
             .and_then(|s| parse_vec3(&s["position"])),
     };
-    let simplified;
-    let chain: &[Vec3] = match start_pos {
-        Some(from) => {
-            simplified = simplify_waypoints(from, waypoints);
-            &simplified
-        }
-        None => waypoints,
-    };
+    let chain = turns(start_pos, waypoints, radii_m);
     let mut prev = start_pos;
-    for (i, &point) in chain.iter().enumerate() {
+    for (i, &Turn { point, near_m }) in chain.iter().enumerate() {
         let last = i + 1 == chain.len();
-        let near_m = if last {
-            gap_m.max(END_M)
-        } else if let Some(from) = prev {
-            let next = chain[i + 1];
-            let leg_m = norm(sub(point, from));
-            if is_gentle_turn(sub(point, from), sub(next, point)) {
-                (leg_m * 0.35).clamp(TURN_M, TURN_GENTLE_M)
-            } else {
-                TURN_M
-            }
-        } else {
-            TURN_M
-        };
+        let near_m = if last { gap_m.max(near_m) } else { near_m };
         let left_m = fly_straight_leg(client, point, near_m, !last, ctx).await?;
-        if left_m > near_m.max(MISSED_M) {
+        if left_m > missed_m(near_m) {
             log_route_leg_hit(client, i, chain.len(), prev, point, left_m, ctx).await;
             return Ok(false);
         }
@@ -780,10 +803,10 @@ async fn fly_straight_leg(
         if left_m <= near_m {
             return Ok(left_m);
         }
-        // If an intermediate waypoint slipped slightly astern as we flew past it within MISSED_M,
+        // If an intermediate waypoint slipped slightly astern as we flew past it within `missed_m`,
         // advance smoothly to the next waypoint instead of braking and turning 180 degrees.
         if advance_if_passed
-            && left_m <= near_m.max(MISSED_M)
+            && left_m <= missed_m(near_m)
             && snap.speed > AT_REST_MPS
             && let (Some(prev), Some(here)) = (prev_pos, snap.position)
         {
@@ -919,13 +942,7 @@ pub(crate) async fn plan_escape_waypoints(
         surroundings: Some(surroundings),
         saved_site: false,
     };
-    let reply = hook.clone().with_timeout(PLAN_TIME).query(&query).await?;
-    Ok(match reply {
-        DetourReply::RockPath { waypoints } => DetourReply::RockPath {
-            waypoints: simplify_waypoints(ship_pos, &waypoints),
-        },
-        other => other,
-    })
+    hook.clone().with_timeout(PLAN_TIME).query(&query).await
 }
 
 #[cfg(all(test, unix))]
@@ -962,7 +979,7 @@ mod tests {
     }
 
     fn way(waypoints: &[Vec3]) -> DetourReply {
-        DetourReply::RockPath { waypoints: waypoints.to_vec() }
+        DetourReply::RockPath { waypoints: waypoints.to_vec(), turn_radii_m: None }
     }
 
     fn ship_in_the_hull() -> CrecheGame {
@@ -994,6 +1011,38 @@ mod tests {
         assert!(!queries[1].saved_site);
         let around = queries[1].surroundings.as_ref().unwrap();
         assert_eq!((around.objects.len(), around.samples.len()), (3, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_turns_as_late_as_the_hook_says_and_leaves_out_none_of_its_points() {
+        let halfway = [500_350.0, 0.0, 900.0];
+        let tight = DetourReply::RockPath {
+            waypoints: vec![HALL, halfway, DOOR, END],
+            turn_radii_m: Some(vec![6.0, 9.0, 4.0, 0.0]),
+        };
+        let (opts, _queries) = hook_that_says(vec![tight]);
+        let mut game = ship_in_the_hull();
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let legs: Vec<Vec3> = game.ship.flown_from.iter().map(|leg| leg.1).collect();
+        assert_eq!(legs.len(), 4);
+        for (turned_at, (corner, near_m)) in legs[1..].iter().zip([(HALL, 6.0), (halfway, 9.0), (DOOR, 4.0)]) {
+            assert!(norm(sub(*turned_at, corner)) <= near_m, "{turned_at:?} for {corner:?}");
+        }
+        assert!(norm(sub(game.ship.position, END)) <= 100.0);
+    }
+
+    #[test]
+    fn the_hooks_radii_only_ever_make_a_turn_later() {
+        let points = [[1_000.0, 0.0, 0.0], [2_000.0, 200.0, 0.0], [2_000.0, 900.0, 0.0]];
+        let near = |radii: Option<&[f64]>| -> Vec<f64> {
+            turns(Some([0.0; 3]), &points, radii).iter().map(|turn| turn.near_m).collect()
+        };
+        assert_eq!(near(None), [TURN_GENTLE_M, TURN_M, END_M]);
+        assert_eq!(near(Some(&[60.0, 5.0, 0.0])), [60.0, 5.0, END_M]);
+        assert_eq!(near(Some(&[500.0, 500.0, 0.0])), [TURN_GENTLE_M, TURN_M, END_M]);
+        // A list that does not fit the points says nothing about them.
+        assert_eq!(near(Some(&[5.0])), near(None));
+        assert_eq!((missed_m(5.0), missed_m(TURN_M), missed_m(90.0)), (TURN_M, MISSED_M, 90.0));
     }
 
     fn times(game: &CrecheGame, command: &str) -> usize {

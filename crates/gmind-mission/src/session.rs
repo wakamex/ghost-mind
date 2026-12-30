@@ -50,6 +50,7 @@ use crate::exec::pace::{Refusals, SOON};
 use crate::exec::repair::{
     fitted_idle_repair_unit, has_repair_unit, idle_repair_unit, is_damaged, running_repair_unit, wants_repair,
 };
+use crate::exec::route::{Turn, missed_m, turns};
 use crate::exec::shell::{INOCULATION, wants_inoculation};
 use crate::exec::shield;
 use crate::exec::wreck::visits_by_then;
@@ -984,8 +985,8 @@ struct Session<'a, G: GhostClient> {
 /// an enclosing structure.
 struct EscapeRoute {
     target: Vec3,
-    waypoints: std::collections::VecDeque<Vec3>,
-    current: Option<Vec3>,
+    waypoints: std::collections::VecDeque<Turn>,
+    current: Option<Turn>,
     replans: u8,
 }
 
@@ -5276,7 +5277,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         let (point, go_around) = match detour {
             Some(DetourReply::LeapVia { point }) => (point, false),
-            Some(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => (waypoints[0], false),
+            Some(DetourReply::RockPath { waypoints, .. }) if !waypoints.is_empty() => (waypoints[0], false),
             _ => (shade, true),
         };
         let activate_leap = should_use_leap(world, dist);
@@ -7264,7 +7265,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         )
         .await
         {
-            Ok(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => {
+            Ok(DetourReply::RockPath { waypoints, turn_radii_m }) if !waypoints.is_empty() => {
+                let waypoints = turns(Some(here), &waypoints, turn_radii_m.as_deref());
                 self.options.log_decision(
                     "escape_route",
                     json!({"target": point, "waypoints": waypoints.len()}),
@@ -7315,25 +7317,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if world.snap.is_shaded(self.options.limits.sunlit_k) {
             return;
         }
-        if let Some(wp) = route.current {
-            let rem = norm(sub(wp, here));
-            let switch_m = if route.waypoints.is_empty() {
-                40.0
-            } else if let Some(&next) = route.waypoints.front() {
-                match (
-                    ghost_world::shapes::normalize(sub(wp, here)),
-                    ghost_world::shapes::normalize(sub(next, wp)),
-                ) {
-                    (Some(d1), Some(d2)) if ghost_world::shapes::dot(d1, d2) >= 0.90 => 100.0,
-                    _ => 25.0,
-                }
-            } else {
-                25.0
-            };
-            if rem <= switch_m {
+        if let Some(Turn { point, near_m }) = route.current {
+            let rem = norm(sub(point, here));
+            if rem <= near_m {
                 route.current = None;
             } else if let Some(end) = flight_end(self.client).await {
-                if rem > crate::exec::route::MISSED_M {
+                if rem > missed_m(near_m) {
                     if route.replans >= 1 {
                         self.options.no_shade.add(
                             self.client,
@@ -7347,7 +7336,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         return;
                     }
                     if let Some(hook) = self.options.detour_hook.clone()
-                        && let Ok(DetourReply::RockPath { waypoints }) =
+                        && let Ok(DetourReply::RockPath { waypoints, turn_radii_m }) =
                             crate::exec::route::plan_escape_waypoints(
                                 self.client,
                                 &hook,
@@ -7359,7 +7348,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             .await
                         && !waypoints.is_empty()
                     {
-                        route.waypoints = waypoints.into();
+                        route.waypoints = turns(Some(here), &waypoints, turn_radii_m.as_deref()).into();
                         route.current = None;
                         route.replans += 1;
                     } else {
@@ -7383,7 +7372,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
         }
         if route.current.is_none() {
-            if let Some(next_wp) = route.waypoints.pop_front() {
+            if let Some(next) = route.waypoints.pop_front() {
+                let next_wp = next.point;
                 let is_last = route.waypoints.is_empty();
                 let dist = if is_last { SHADE_GAP_M } else { 1.0 };
                 let flight = json!({
@@ -7395,7 +7385,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "go_around": false,
                 });
                 if crate::exec::nav::order_flight(self.client, flight).await.is_ok() {
-                    route.current = Some(next_wp);
+                    route.current = Some(next);
                     self.ordered_flight = Some((next_wp, false));
                 }
                 self.escape_route = Some(route);

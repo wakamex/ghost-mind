@@ -74,7 +74,12 @@ pub struct Surroundings {
 pub enum DetourReply {
     Clear,
     LeapVia { point: Vec3 },
-    RockPath { waypoints: Vec<Vec3> },
+    RockPath {
+        waypoints: Vec<Vec3>,
+        /// From how near each waypoint the ship can turn to the next and stay clear of the walls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_radii_m: Option<Vec<f64>>,
+    },
     Shut {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -1335,7 +1340,7 @@ async fn travel_styled(
                     leg_target = point;
                     aim = Some(point);
                 }
-                DetourReply::RockPath { waypoints } if !waypoints.is_empty() => {
+                DetourReply::RockPath { waypoints, .. } if !waypoints.is_empty() => {
                     if fly_rock_waypoints(client, &waypoints, gap_m, ctx).await?
                         == RockFlyOutcome::Done
                     {
@@ -2971,9 +2976,13 @@ mod tests {
         assert_eq!(
             path,
             DetourReply::RockPath {
-                waypoints: vec![[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]]
+                waypoints: vec![[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+                turn_radii_m: None,
             }
         );
+        let tight = r#"{"kind":"rock_path","waypoints":[[1.0,0.0,0.0],[2.0,0.0,0.0]],"turn_radii_m":[12.5,0.0]}"#;
+        let DetourReply::RockPath { turn_radii_m, .. } = serde_json::from_str(tight).unwrap() else { panic!() };
+        assert_eq!(turn_radii_m, Some(vec![12.5, 0.0]));
     }
 
     #[test]

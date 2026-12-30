@@ -1905,6 +1905,7 @@ mod tests {
         let asked = dir.path().join("asked");
         let reply = serde_json::to_string(&crate::DetourReply::RockPath {
             waypoints: vec![detour_wp, first_way_in],
+            turn_radii_m: None,
         })
         .unwrap();
         // Echo the first reply on query 1, then Clear on subsequent queries.
@@ -2047,6 +2048,7 @@ mod tests {
         let asked = dir.path().join("asked");
         let reply = serde_json::to_string(&crate::DetourReply::RockPath {
             waypoints: vec![mid, final_out],
+            turn_radii_m: None,
         })
         .unwrap();
         let script = format!(
