@@ -823,55 +823,57 @@ pub(crate) async fn execute_can_take(
         crate::exec::dock::max_free_hold_m3(&before_cargo),
     ) && need_m3 > free_m3
     {
-        let res = crate::exec::dock::loot_with_room(client, &can_id.to_string(), need_m3, ctx)
-            .await??;
-        if res["partial"] == true {
-            partial_taken = true;
-            partial_free_m3 = res.get("free_m3").cloned();
-            let taken_arr = res["taken"].as_array().cloned().unwrap_or_default();
-            if taken_arr.is_empty() {
-                bail!(
-                    "the hold is full; nothing fit from can {can_id} (free_m3={}): {}",
-                    partial_free_m3.as_ref().and_then(Value::as_f64).unwrap_or(0.0),
-                    format_goods(&total_in_can)
-                );
-            }
-            // Wait for the partially requested `take_from_container` stacks to arrive in cargo.
-            let mut expected: BTreeMap<String, f64> = BTreeMap::new();
-            let mut expected_ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-            let mut split_types: BTreeSet<String> = BTreeSet::new();
-            for entry in &taken_arr {
-                let want_id = entry["item_id"].as_u64();
-                let qty = entry["quantity"].as_f64().unwrap_or(0.0);
-                if qty <= 0.0 {
-                    continue;
-                }
-                if let Some(orig) = container_stacks.iter().find(|s| Some(s.id) == want_id) {
-                    *expected.entry(orig.type_name.clone()).or_default() += qty;
-                    if qty + ROUNDING >= orig.quantity {
-                        expected_ids
-                            .entry(orig.type_name.clone())
-                            .or_default()
-                            .insert(orig.id);
-                    } else {
-                        // Partial-stack take creates a new item_id in cargo, so fall back to totals.
-                        split_types.insert(orig.type_name.clone());
-                    }
-                }
-            }
-            for split_ty in split_types {
-                expected_ids.remove(&split_ty);
-            }
-            if !expected.is_empty() {
-                remaining = expected;
-                can_ids_by_type = expected_ids;
-            }
-            false
-        } else {
-            // `loot_with_room` made room and issued a normal `loot`; fall through to wait until
-            // all items from the can arrive in `list_cargo`.
-            res["cargo_full"] == true
+        crate::exec::flight::ensure_uncloaked(client, ctx, "can_take").await?;
+        let res = crate::exec::dock::take_what_fits_from_container(
+            client,
+            &can_id.to_string(),
+            &container,
+            need_m3,
+            free_m3,
+            ctx,
+        )
+        .await?;
+        partial_taken = true;
+        partial_free_m3 = res.get("free_m3").cloned();
+        let taken_arr = res["taken"].as_array().cloned().unwrap_or_default();
+        if taken_arr.is_empty() {
+            bail!(
+                "the hold is full; nothing fit from can {can_id} (free_m3={}): {}",
+                partial_free_m3.as_ref().and_then(Value::as_f64).unwrap_or(0.0),
+                format_goods(&total_in_can)
+            );
         }
+        // Wait for the partially requested `take_from_container` stacks to arrive in cargo.
+        let mut expected: BTreeMap<String, f64> = BTreeMap::new();
+        let mut expected_ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut split_types: BTreeSet<String> = BTreeSet::new();
+        for entry in &taken_arr {
+            let want_id = entry["item_id"].as_u64();
+            let qty = entry["quantity"].as_f64().unwrap_or(0.0);
+            if qty <= 0.0 {
+                continue;
+            }
+            if let Some(orig) = container_stacks.iter().find(|s| Some(s.id) == want_id) {
+                *expected.entry(orig.type_name.clone()).or_default() += qty;
+                if qty + ROUNDING >= orig.quantity {
+                    expected_ids
+                        .entry(orig.type_name.clone())
+                        .or_default()
+                        .insert(orig.id);
+                } else {
+                    // Partial-stack take creates a new item_id in cargo, so fall back to totals.
+                    split_types.insert(orig.type_name.clone());
+                }
+            }
+        }
+        for split_ty in split_types {
+            expected_ids.remove(&split_ty);
+        }
+        if !expected.is_empty() {
+            remaining = expected;
+            can_ids_by_type = expected_ids;
+        }
+        false
     } else {
         let loot_started = tokio::time::Instant::now();
         let loot_reply = client.call("loot", json!({"ball_id": can_id})).await?;
@@ -1353,51 +1355,93 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn can_take_waits_for_cargo_arrival_after_loot_with_room_frees_space_and_loots() {
-        let mut client = gmind_client::MockClient::new();
-        client.set_default("list_abilities", json!({"modules": []}));
-        client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
-        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
-        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
-        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
-        client.set_default("list_ships", json!({"ships": []}));
-        client.set_default(
+    async fn can_take_takes_what_fits_or_fails_without_ever_jettisoning_cargo() {
+        let seed_base = |client: &mut gmind_client::MockClient| {
+            client.set_default("list_abilities", json!({"modules": []}));
+            client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+            client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+            client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+            client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+            client.set_default("list_ships", json!({"ships": []}));
+        };
+
+        // 1. Single-unit item larger than free space with Organics in hold: must fail cleanly and
+        //    never call jettison to make room.
+        let mut too_big = gmind_client::MockClient::new();
+        seed_base(&mut too_big);
+        too_big.set_default(
             "list_container",
             json!({"items": [{"item_id": 501, "type_name": "Torch Ejector", "quantity": 1.0, "volume": 20.0}]}),
         );
-        // Before `loot_with_room`: free=10 < need=20 -> routes into `loot_with_room`.
-        // Inside `loot_with_room`: hold now has free=50 >= 20 -> issues `loot` returning `{"issued": true, "taken": []}`.
-        // First arrival poll still has no Torch Ejector; second poll has Torch Ejector aboard.
-        client.push_reply(
-            "list_cargo",
-            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 10.0, "dedicated": false}], "items": []}),
-        );
-        client.push_reply(
-            "list_cargo",
-            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}], "items": []}),
-        );
-        client.push_reply(
-            "list_cargo",
-            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}], "items": []}),
-        );
-        client.push_reply(
-            "list_cargo",
-            json!({"containers": [{"container_id": 1, "capacity": 100.0, "free": 50.0, "dedicated": false}], "items": []}),
-        );
-        client.set_default(
+        too_big.set_default(
             "list_cargo",
             json!({
-                "containers": [{"container_id": 1, "capacity": 100.0, "free": 30.0, "dedicated": false}],
-                "items": [{"item_id": 501, "type_name": "Torch Ejector", "quantity": 1.0, "volume": 20.0}]
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 10.0, "dedicated": false}],
+                "items": [{"item_id": 701, "container_id": 1, "type_name": "Organics", "quantity": 54222.0, "volume": 50.0}]
             }),
         );
-        client.set_default("loot", json!({"issued": true, "taken": []}));
-
         let opts = test_options(None);
         let mut ctx = ExecContext::new(0.0, &opts);
-        let res = execute_can_take(&mut client, Some("777001"), &mut ctx).await.unwrap();
+        let err = execute_can_take(&mut too_big, Some("777001"), &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nothing fit"), "expected hold full error, got: {err}");
+        assert!(
+            too_big.history().iter().all(|c| c.command != "jettison" && c.command != "loot"),
+            "can_take must never jettison cargo or call full loot when container exceeds free space"
+        );
+
+        // 2. Divisible stack larger than free space with Organics in hold: must take only what
+        //    fits via take_from_container, wait for arrival, and never jettison.
+        let mut partial = gmind_client::MockClient::new();
+        seed_base(&mut partial);
+        partial.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 502, "type_name": "Girder", "quantity": 20.0, "volume": 20.0}]}),
+        );
+        partial.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 10.0, "dedicated": false}],
+                "items": [{"item_id": 701, "container_id": 1, "type_name": "Organics", "quantity": 54222.0, "volume": 50.0}]
+            }),
+        );
+        partial.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 10.0, "dedicated": false}],
+                "items": [{"item_id": 701, "container_id": 1, "type_name": "Organics", "quantity": 54222.0, "volume": 50.0}]
+            }),
+        );
+        partial.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 0.0, "dedicated": false}],
+                "items": [
+                    {"item_id": 701, "container_id": 1, "type_name": "Organics", "quantity": 54222.0, "volume": 50.0},
+                    {"item_id": 902, "container_id": 1, "type_name": "Girder", "quantity": 10.0, "volume": 10.0}
+                ]
+            }),
+        );
+        partial.set_default("take_from_container", json!({"ok": true}));
+
+        let opts2 = test_options(None);
+        let mut ctx2 = ExecContext::new(0.0, &opts2);
+        let res = execute_can_take(&mut partial, Some("777001"), &mut ctx2).await.unwrap();
         assert_eq!(res["ball_id"], "777001");
-        assert_eq!(res["taken"]["Torch Ejector"], 1.0);
+        assert_eq!(res["partial"], true);
+        assert_eq!(res["taken"]["Girder"], 10.0);
+        assert!(
+            partial.history().iter().all(|c| c.command != "jettison" && c.command != "loot"),
+            "can_take partial pickup must never jettison cargo"
+        );
+        let take_call = partial
+            .history()
+            .iter()
+            .find(|c| c.command == "take_from_container")
+            .expect("expected take_from_container");
+        assert_eq!(take_call.arguments["quantity"], 10.0);
     }
 
     #[tokio::test(start_paused = true)]

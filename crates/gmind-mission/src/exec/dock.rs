@@ -539,6 +539,69 @@ pub(crate) fn container_total_m3(container: &Value) -> Option<f64> {
     saw_vol.then_some(sum)
 }
 
+/// Takes only what fits from `container` into `free_m3` via `take_from_container`, without
+/// jettisoning any cargo or opening the game's quantity prompt. Logs `loot_skipped_oversize` when
+/// nothing fits.
+pub(crate) async fn take_what_fits_from_container(
+    client: &mut impl GhostClient,
+    target: &str,
+    container: &Value,
+    need_m3: f64,
+    mut free_m3: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    let mut taken: Vec<Value> = Vec::new();
+    for item in container["items"].as_array().into_iter().flatten() {
+        let Some(item_id) = item["item_id"].as_u64() else {
+            continue;
+        };
+        let qty = item["quantity"].as_f64().unwrap_or(0.0);
+        let vol = item["volume"]
+            .as_f64()
+            .or_else(|| item["volume_m3"].as_f64())
+            .unwrap_or(0.0);
+        if qty <= 0.0 || vol <= 0.0 || free_m3 <= 0.0 {
+            continue;
+        }
+        let take_qty = if vol <= free_m3 {
+            qty
+        } else {
+            let unit_vol = vol / qty;
+            let fit = (free_m3 / unit_vol).floor();
+            if fit < 1.0 {
+                continue;
+            }
+            fit.min(qty)
+        };
+        let args = json!({
+            "ball_id": ball_id_json_value(target),
+            "item_id": item_id,
+            "quantity": take_qty,
+        });
+        if let Ok(Ok(_)) = ctx.order(client, "take_from_container", args, "looting").await {
+            let used = vol * (take_qty / qty);
+            free_m3 = (free_m3 - used).max(0.0);
+            taken.push(json!({"item_id": item_id, "quantity": take_qty}));
+        }
+    }
+    if taken.is_empty() {
+        ctx.options.log_decision(
+            "loot_skipped_oversize",
+            json!({
+                "ball_id": target,
+                "container_m3": need_m3,
+                "free_m3": free_m3,
+            }),
+        );
+    }
+    Ok(json!({
+        "ball_id": target,
+        "partial": true,
+        "taken": taken,
+        "free_m3": free_m3,
+    }))
+}
+
 /// Loots `target`, for which `min_room_m3` have to be free. Ends any post-gate-jump cloak first
 /// (and retries once if the server refuses due to cloaking). Before calling `loot`, checks
 /// whether the container fits in free cargo space so the game never opens a quantity prompt; when
@@ -569,56 +632,10 @@ pub async fn loot_with_room(
             free_m3 = f2;
         }
         if need_m3 > free_m3 {
-            let mut taken: Vec<Value> = Vec::new();
-            for item in container["items"].as_array().into_iter().flatten() {
-                let Some(item_id) = item["item_id"].as_u64() else {
-                    continue;
-                };
-                let qty = item["quantity"].as_f64().unwrap_or(0.0);
-                let vol = item["volume"]
-                    .as_f64()
-                    .or_else(|| item["volume_m3"].as_f64())
-                    .unwrap_or(0.0);
-                if qty <= 0.0 || vol <= 0.0 || free_m3 <= 0.0 {
-                    continue;
-                }
-                let take_qty = if vol <= free_m3 {
-                    qty
-                } else {
-                    let unit_vol = vol / qty;
-                    let fit = (free_m3 / unit_vol).floor();
-                    if fit < 1.0 {
-                        continue;
-                    }
-                    fit.min(qty)
-                };
-                let args = json!({
-                    "ball_id": ball_id_json_value(target),
-                    "item_id": item_id,
-                    "quantity": take_qty,
-                });
-                if let Ok(Ok(_)) = ctx.order(client, "take_from_container", args, "looting").await {
-                    let used = vol * (take_qty / qty);
-                    free_m3 = (free_m3 - used).max(0.0);
-                    taken.push(json!({"item_id": item_id, "quantity": take_qty}));
-                }
-            }
-            if taken.is_empty() {
-                ctx.options.log_decision(
-                    "loot_skipped_oversize",
-                    json!({
-                        "ball_id": target,
-                        "container_m3": need_m3,
-                        "free_m3": free_m3,
-                    }),
-                );
-            }
-            return Ok(Ok(json!({
-                "ball_id": target,
-                "partial": true,
-                "taken": taken,
-                "free_m3": free_m3,
-            })));
+            return Ok(Ok(take_what_fits_from_container(
+                client, target, &container, need_m3, free_m3, ctx,
+            )
+            .await?));
         }
     }
 
