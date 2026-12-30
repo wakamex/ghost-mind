@@ -253,6 +253,10 @@ impl<'a> ExecContext<'a> {
             .await;
             crate::safety::rejudge_company(&mut snap, &self.limits);
         }
+        if !snap.is_shaded(self.limits.sunlit_k) {
+            self.options
+                .note_sunlit_temp(snap.solar_system_id, snap.position, snap.external_k);
+        }
         (self.looked, self.seen) = (Instant::now(), Some(snap.clone()));
         if let Some(sightings) = &self.limits.sightings {
             let shielded = snap.cannot_move();

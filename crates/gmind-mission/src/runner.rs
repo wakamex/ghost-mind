@@ -96,6 +96,10 @@ pub struct RunOptions {
     /// Recent jettison timestamps shared across steps and missions in this session to pace `can_put`
     /// and jettison helpers under the game's 5-in-5-minutes rate limit.
     pub jettison_times: Arc<std::sync::Mutex<std::collections::VecDeque<tokio::time::Instant>>>,
+    /// Latest observed sunlit `(solar_system_id, position, external_k)` in this session so shaded
+    /// pre-departure thermal checks know the local sunlight temperature even before atlas frostline
+    /// calibration (scoped within 1,000 km of the observed position).
+    pub last_sunlit_k: Arc<std::sync::Mutex<Option<(u64, ghost_world::shapes::Vec3, f64)>>>,
     /// Poll interval while waiting for guided flight or wait steps.
     pub poll_interval: Duration,
     /// Maximum poll iterations for one guided flight leg before timing out.
@@ -196,6 +200,7 @@ impl Default for RunOptions {
             character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            last_sunlit_k: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_secs(2),
             max_flight_polls: 180,
             log: None,
@@ -252,6 +257,43 @@ impl RunOptions {
     /// Effective `when_attacked` rule: active mission override when present, else `overlay.when_attacked`.
     pub fn when_attacked(&self) -> crate::duel::WhenAttacked {
         self.when_attacked_override.unwrap_or(self.overlay.when_attacked)
+    }
+
+    /// Records the latest observed sunlit external temperature at `position` in `solar_system_id`.
+    pub fn note_sunlit_temp(
+        &self,
+        solar_system_id: u64,
+        position: Option<ghost_world::shapes::Vec3>,
+        external_k: f64,
+    ) {
+        let Some(pos) = position else {
+            return;
+        };
+        if solar_system_id == 0 || !external_k.is_finite() || external_k <= 0.0 {
+            return;
+        }
+        if let Ok(mut guard) = self.last_sunlit_k.lock() {
+            *guard = Some((solar_system_id, pos, external_k));
+        }
+    }
+
+    /// Returns the latest observed sunlit external temperature for `solar_system_id` when `here` is
+    /// within local range (`<= 1,000 km`) of where it was measured so a stale inner-system reading
+    /// never overrides a distant outer-belt location in the same solar system.
+    pub fn known_sunlit_k(
+        &self,
+        solar_system_id: u64,
+        here: ghost_world::shapes::Vec3,
+    ) -> Option<f64> {
+        const LOCAL_SUNLIT_RANGE_M: f64 = 1_000_000.0;
+        self.last_sunlit_k.lock().ok().and_then(|g| {
+            (*g).filter(|(sys, pos, _)| {
+                *sys == solar_system_id
+                    && ghost_world::shapes::norm(ghost_world::shapes::sub(here, *pos))
+                        <= LOCAL_SUNLIT_RANGE_M
+            })
+            .map(|(_, _, k)| k)
+        })
     }
 
     /// Writes a decision into the log, if there is one.
@@ -1733,6 +1775,7 @@ pub(crate) mod tests {
             character_name: None,
             last_can_ball_id: Arc::new(std::sync::Mutex::new(None)),
             jettison_times: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            last_sunlit_k: Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_millis(500),
                 ..RunOptions::default()
             },

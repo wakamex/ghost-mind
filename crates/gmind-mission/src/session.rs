@@ -5053,6 +5053,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
         (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
+        if !world.snap.is_shaded(self.options.limits.sunlit_k) {
+            self.options.note_sunlit_temp(
+                world.snap.solar_system_id,
+                world.snap.position,
+                world.snap.external_k,
+            );
+        }
         self.escape.route_left_m =
             self.escape_route.as_ref().zip(world.snap.position).map(|(route, here)| route.left_m(here));
         match self.escape.tick(world, tick.base_hull, &options) {
@@ -7790,6 +7797,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 crate::exec::craft::CRAFT_LEAVE_SHORT_PREFIX,
                 "CreationCargoNoContainer",
                 "can_put failed:",
+                "too_hot:",
                 "no cargo container aboard accepts",
                 "has no cargo container that accepts",
                 "changed ship",

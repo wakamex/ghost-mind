@@ -1225,6 +1225,11 @@ pub struct EscapeMode {
     /// Set when an `off_target` cast or failed order left the ship in overheating sunlight so it
     /// seeks shade or casts away immediately instead of waiting to overheat.
     pub leave_sunlight: bool,
+    /// Set when this escape involved overheating or hot sunlight, so shade cooldown waits until
+    /// the hull cools near shade ambient equilibrium (or cooling flattens out) before resuming.
+    pub from_heat: bool,
+    /// Previous `(internal_k, now_ms)` sample used to detect when shade cooling has plateaued.
+    pub cool_sample: Option<(f64, u64)>,
 }
 
 /// The goal id of an escape's order to give the ship its power back.
@@ -1459,6 +1464,8 @@ impl EscapeMode {
             self.stepped_aside |= steps_aside;
             self.from_someone |= steps_aside || is_attacked || is_weaker;
             self.from_someone |= raiders_only && world.ws.threats.known_hostile_evade;
+            self.from_heat |= is_hot(&world.snap, &options.limits) || self.leave_sunlight;
+            self.cool_sample = None;
             let is_recov = options.auto_resume && (!drops_mission || steps_aside || world.is_held_still());
             if !self.active {
                 self.active = true;
@@ -2062,6 +2069,8 @@ impl EscapeMode {
                 self.leap_refusal_streak = 0;
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
+                self.from_heat = false;
+                self.cool_sample = None;
                 self.fleeing_balls.clear();
                 (self.gun_out, self.stepped_aside) = (false, false);
                 let contact_label = self
@@ -2103,10 +2112,47 @@ impl EscapeMode {
                     reason: "waiting for the end of the Leap".into(),
                 };
             }
-            let cool = world.snap.internal_k <= world.snap.overheat_at_k - 50.0;
+            let margin_k = options.limits.overheat_margin_k.max(50.0);
+            if world.snap.internal_k > world.snap.overheat_at_k - margin_k {
+                self.from_heat = true;
+            }
+            let shaded = world.snap.is_shaded(options.limits.sunlit_k);
+            let deep_cool = self.from_heat && self.recoverable && shaded;
+            let cool_target_k = if deep_cool {
+                // Cool in shade near ambient equilibrium ("as far as it pays") before resuming a
+                // step that may fly back into sunlight, rather than resolving at overheat_at_k - 50 K.
+                (world.snap.external_k + 25.0)
+                    .max(50.0)
+                    .min((world.snap.overheat_at_k - 100.0).max(50.0))
+            } else {
+                world.snap.overheat_at_k - 50.0
+            };
+            let mut plateaued = false;
+            if deep_cool && world.snap.internal_k <= world.snap.overheat_at_k - 100.0 {
+                match self.cool_sample {
+                    None => {
+                        self.cool_sample = Some((world.snap.internal_k, world.now_ms));
+                    }
+                    Some((prev_k, prev_ms)) => {
+                        let dt_ms = world.now_ms.saturating_sub(prev_ms);
+                        if dt_ms >= 5_000 {
+                            let drop_per_s =
+                                (prev_k - world.snap.internal_k) / (dt_ms as f64 / 1000.0);
+                            if drop_per_s < 0.5 {
+                                plateaued = true;
+                            } else {
+                                self.cool_sample = Some((world.snap.internal_k, world.now_ms));
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.cool_sample = None;
+            }
+            let cool = world.snap.internal_k <= cool_target_k || plateaued;
             // A ship that still coasts may only be passing through a shade.
             let stays = world.snap.speed < AT_REST_MPS || ends_anywhere;
-            let not_cooling_in_shade = !world.snap.is_shaded(options.limits.sunlit_k)
+            let not_cooling_in_shade = !shaded
                 && world.snap.speed < AT_REST_MPS
                 && world.snap.aggressors.is_empty();
             if (cool && stays) || !world.chain_state.is_closed() || not_cooling_in_shade {
@@ -2116,6 +2162,8 @@ impl EscapeMode {
                 self.leap_refusal_streak = 0;
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
+                self.from_heat = false;
+                self.cool_sample = None;
                 self.fleeing_balls.clear();
                 (self.gun_out, self.stepped_aside) = (false, false);
                 let drop_fg = !self.recoverable;
@@ -2132,8 +2180,8 @@ impl EscapeMode {
                 resource: ResourceSlot::HullMotion,
                 command: ShipCommand::Stop,
                 reason: format!(
-                    "cooling in shade ({:.0} K / {:.0} K)",
-                    world.snap.internal_k, world.snap.overheat_at_k
+                    "cooling in shade ({:.0} K -> {:.0} K)",
+                    world.snap.internal_k, cool_target_k
                 ),
             };
             return EscapeTick::Active {
@@ -5917,6 +5965,66 @@ pub(crate) mod tests {
         assert_eq!(d["requested_runs"], json!(30));
         assert_eq!(d["runs"], json!(30));
         assert_eq!(d["left_running"], json!(true));
+    }
+
+    #[test]
+    fn heat_escape_cools_to_shade_floor_or_plateau_instead_of_resolving_at_400k() {
+        let opts = RunOptions::default();
+        let mut esc = EscapeMode::default();
+        let mut snap = ship_at_rest();
+        snap.overheat_at_k = 500.0;
+        snap.external_k = 666.0;
+        snap.internal_k = 460.0;
+        let mut world = world_of(snap);
+        world.ws.atlas_shades.push([5_000.0, 0.0, 0.0]);
+        let shade_chain = chain(&world.ws, &RiskEnvelope::default(), &SafetyCalibration::default());
+        world.chain_state = shade_chain.clone();
+        world.now_ms = 1_000;
+
+        // 1. Trigger recoverable heat escape in 666 K sunlight at 460 K.
+        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { .. }));
+        assert!(esc.from_heat && esc.recoverable, "heat escape must latch from_heat and recoverable");
+
+        // 2. Ship enters 2.7 K shade and cools to 400 K, then 200 K: must STAY in cooldown!
+        world.snap.external_k = 2.7;
+        world.ws.external_k = 2.7;
+        world.snap.internal_k = 400.0;
+        world.ws.internal_k = 400.0;
+        let hold_chain = chain(&world.ws, &RiskEnvelope::default(), &SafetyCalibration::default());
+        world.chain_state = hold_chain.clone();
+        world.now_ms = 10_000;
+        assert!(
+            matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { ref contact_label, .. } if contact_label == "Cooldown"),
+            "heat escape must not resolve at 400 K"
+        );
+        world.snap.internal_k = 200.0;
+        world.now_ms = 20_000;
+        assert!(
+            matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { ref contact_label, .. } if contact_label == "Cooldown"),
+            "heat escape must keep cooling at 200 K while dropping quickly"
+        );
+
+        // 3. Reaches shade cool floor (50 K): resolves cleanly and resets from_heat.
+        world.snap.internal_k = 50.0;
+        world.now_ms = 35_000;
+        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Resolved { .. }));
+        assert!(!esc.from_heat);
+
+        // 4. Warm hull whose idle equilibrium plateaus at 120 K resolves once cooling slows
+        //    below 0.5 K/s over 5 s instead of hanging forever.
+        world.chain_state = shade_chain;
+        world.snap.external_k = 666.0;
+        world.snap.internal_k = 460.0;
+        world.now_ms = 100_000;
+        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { .. }));
+        world.chain_state = hold_chain;
+        world.snap.external_k = 2.7;
+        world.snap.internal_k = 120.0;
+        world.now_ms = 120_000;
+        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Active { .. }));
+        world.snap.internal_k = 119.0; // 0.2 K/s < 0.5 K/s over 5 s
+        world.now_ms = 125_000;
+        assert!(matches!(esc.tick(&world, 0.0, &opts), EscapeTick::Resolved { .. }));
     }
 
     /// Print steps for the ship's printer, each for a job of its own.

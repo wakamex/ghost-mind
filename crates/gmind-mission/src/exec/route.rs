@@ -180,6 +180,9 @@ pub(crate) async fn fly_planned(
             Ok(_) => return Ok(Flight::Unplanned),
             Err(why) => return Ok(Flight::NoWay(why)),
         };
+        if let Some(why) = check_route_thermal(client, &waypoints, ctx).await? {
+            return Err(crate::exec::nav::NoWay(why).into());
+        }
         if fly_way(client, &waypoints, radii_m.as_deref(), gap_m, ctx).await? {
             let flown = json!({"point": point, "plans": plans, "waypoints": waypoints.len()});
             return Ok(Flight::Flown(flown));
@@ -187,6 +190,170 @@ pub(crate) async fn fly_planned(
         back_off(client, ctx).await?;
     }
     Ok(Flight::NoWay(format!("missed the way to the point {ROUTE_TRIES} times")))
+}
+
+/// Checks whether a shaded ship can survive a planned sublight route in known overheating sunlight.
+///
+/// If the ship is still warm in shade and cooling to the shade floor makes the route safe, waits in
+/// shade until cooled before departing. If the planned sunlit route would still reach the thermal
+/// warning margin even from the cooled temperature (and salves aboard do not cover it), returns
+/// `Ok(Some("too_hot: ..."))` so the step fails cleanly before leaving shade.
+async fn check_route_thermal(
+    client: &mut impl GhostClient,
+    waypoints: &[Vec3],
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<String>> {
+    use ghost_world::thermal::{ThermalModel, predict_shell_heat_exposure, predict_temp_after, seconds_to_temp};
+
+    let has_sunlit_hint = ctx
+        .options
+        .last_sunlit_k
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some()
+        || ctx.options.atlas.is_some();
+    if !has_sunlit_hint {
+        return Ok(None);
+    }
+    let initial_snap = match ctx.seen.clone() {
+        Some(snap) => snap,
+        None => ctx.read(client).await?,
+    };
+    let sunlit_k = ctx.limits.sunlit_k;
+    if !initial_snap.is_shaded(sunlit_k)
+        || initial_snap.heat_immune
+        || initial_snap.overheat_at_k <= 0.0
+    {
+        return Ok(None);
+    }
+    let Some(here) = initial_snap.position else {
+        return Ok(None);
+    };
+    let atlas_sunlit_k = ctx
+        .options
+        .atlas
+        .as_ref()
+        .and_then(|at| {
+            let sys = at.system(initial_snap.solar_system_id)?;
+            sys.frostline_m?;
+            let mut ws = ghost_world::safety_filter::WorldState {
+                pos: here,
+                external_k: initial_snap.external_k,
+                ..Default::default()
+            };
+            at.populate_world_state(initial_snap.solar_system_id, &mut ws);
+            Some(ws.sunlit_external_k)
+        });
+    let sunlit_k_env = match atlas_sunlit_k {
+        Some(k) => k,
+        None => ctx
+            .options
+            .known_sunlit_k(initial_snap.solar_system_id, here)
+            .unwrap_or(0.0),
+    };
+    let thermal = ThermalModel {
+        sunlit_external_k: sunlit_k_env,
+        ..ThermalModel::default()
+    };
+    if sunlit_k_env <= 0.0 || sunlit_k_env + thermal.flight_offset_k < initial_snap.overheat_at_k {
+        return Ok(None);
+    }
+
+    let mut path_m = 0.0;
+    let mut prev = here;
+    for &wp in waypoints {
+        path_m += norm(sub(wp, prev));
+        prev = wp;
+    }
+    if path_m <= END_M {
+        return Ok(None);
+    }
+
+    let mut snap = initial_snap;
+    let warning_k = (snap.overheat_at_k - ctx.limits.overheat_margin_k).max(100.0);
+    let sunlit_eq = sunlit_k_env + thermal.flight_offset_k;
+    let cruise_mps = snap.max_speed.unwrap_or(50.0).max(25.0);
+    let flight_s = path_m / cruise_mps;
+    let cool_floor_k = (snap.external_k + 25.0)
+        .max(50.0)
+        .min((snap.overheat_at_k - 100.0).max(50.0));
+
+    let mut peak_k = predict_temp_after(snap.internal_k, sunlit_eq, flight_s, thermal.tau_heat_s);
+    if peak_k < warning_k {
+        return Ok(None);
+    }
+
+    let peak_from_cool_k =
+        predict_temp_after(cool_floor_k, sunlit_eq, flight_s, thermal.tau_heat_s);
+    if snap.internal_k > cool_floor_k && peak_from_cool_k < warning_k {
+        // Cool only down to the highest start temperature that keeps the planned route safely
+        // below `warning_k - 15 K` (clamped at `cool_floor_k`), avoiding unnecessary extra cooling.
+        let safe_end_k = (warning_k - 15.0).max(cool_floor_k);
+        let needed_start_k =
+            sunlit_eq - (sunlit_eq - safe_end_k) * (flight_s / thermal.tau_heat_s).exp();
+        let target_cool_k = needed_start_k
+            .max(cool_floor_k)
+            .min((warning_k - 30.0).max(cool_floor_k));
+        crate::exec::nav::cool_at_transit_stop(client, here, target_cool_k, warning_k, 0.0, ctx)
+            .await?;
+        snap = ctx.read(client).await?;
+        peak_k = predict_temp_after(snap.internal_k, sunlit_eq, flight_s, thermal.tau_heat_s);
+        if peak_k < warning_k {
+            return Ok(None);
+        }
+    }
+
+    let salves_aboard = crate::safety::count_salves_quick(client).await;
+    let time_to_warn_s = if snap.internal_k >= warning_k {
+        0.0
+    } else {
+        seconds_to_temp(snap.internal_k, sunlit_eq, warning_k, thermal.tau_heat_s).min(flight_s)
+    };
+    let proj = predict_shell_heat_exposure(
+        &thermal,
+        snap.internal_k,
+        snap.heat_grace,
+        snap.heat_triggered,
+        snap.overheat_at_k,
+        flight_s,
+        0,
+        30.0,
+        true,
+    );
+    let margin_salves = ((flight_s - time_to_warn_s).max(0.0) / 30.0).ceil() as u32;
+    let needed_salves = proj.salves_needed_zero_injury.max(margin_salves).max(1);
+    if salves_aboard >= needed_salves {
+        ctx.options.log_decision(
+            "route_salve_carry",
+            json!({
+                "path_m": path_m.round(),
+                "flight_s": flight_s.round(),
+                "peak_k": peak_k.round(),
+                "salves_aboard": salves_aboard,
+                "needed_salves": needed_salves,
+            }),
+        );
+        return Ok(None);
+    }
+
+    ctx.options.log_decision(
+        "route_too_hot",
+        json!({
+            "path_m": path_m.round(),
+            "cruise_mps": cruise_mps.round(),
+            "flight_s": flight_s.round(),
+            "sunlit_k": sunlit_k_env.round(),
+            "internal_k": snap.internal_k.round(),
+            "peak_k": peak_k.round(),
+            "warning_k": warning_k.round(),
+            "overheat_at_k": snap.overheat_at_k.round(),
+        }),
+    );
+    Ok(Some(format!(
+        "too_hot: planned route ({path_m:.0} m at {cruise_mps:.0} m/s, ~{flight_s:.0} s) in {sunlit_k_env:.0} K sunlight would reach {peak_k:.0} K (warning {warning_k:.0} K, overheat {:.0} K) from {:.0} K; fit a Leap or take a shorter shade hop",
+        snap.overheat_at_k, snap.internal_k
+    )))
 }
 
 /// The way to `point` through a structure that the hook has kept, without stopping the ship or looking
@@ -1364,5 +1531,72 @@ mod tests {
             .filter(|o| o["type_name"] == "kb_int_exr_pipes_02v01" && parse_vec3(&o["position"]).is_some())
             .count();
         assert_eq!(pipes_with_pos, 24, "all 24 pipes (> MAX_BATCH_CALLS) must receive world positions");
+    }
+
+    #[tokio::test]
+    async fn check_route_thermal_refuses_long_sunlit_route_before_leaving_shade_and_allows_short_hop() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 9.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_cargo", json!({"items": [], "containers": []}));
+
+        let opts = crate::runner::RunOptions::default();
+        // Record observed 666 K sunlight from earlier at this local site (before shade escape).
+        opts.note_sunlit_temp(1, Some([500.0, 0.0, 0.0]), 666.0);
+        // A distant location (10,000 km away in the same system) must NOT inherit the 666 K reading.
+        assert!(
+            opts.known_sunlit_k(1, [10_000_000.0, 0.0, 0.0]).is_none(),
+            "distant position in same solar system must not inherit inner-system sunlit temperature"
+        );
+        let mut ctx = ExecContext::new(0.0, &opts);
+
+        // 1. Long 15 km sunlit route at 77 m/s (~195 s) in 666 K sun from 9 K cannot survive
+        //    without a Leap -> fails with too_hot before issuing any fly_to.
+        let long_way = vec![[5_000.0, 0.0, 0.0], [15_000.0, 0.0, 0.0]];
+        let refused = check_route_thermal(&mut client, &long_way, &mut ctx)
+            .await
+            .unwrap()
+            .expect("15 km sublight route in 666 K sun must fail before leaving shade");
+        assert!(refused.starts_with("too_hot:"), "{refused}");
+        assert_eq!(crate::script_ipc::classify_reason(&refused), "too_hot");
+        assert!(
+            client.history().iter().all(|c| c.command != "fly_to"),
+            "must not leave shade when route is too hot"
+        );
+
+        // 2. Short 1.5 km hop at 77 m/s (~19.5 s) from 9 K stays well below 450 K -> allowed.
+        let short_way = vec![[1_500.0, 0.0, 0.0]];
+        assert!(
+            check_route_thermal(&mut client, &short_way, &mut ctx).await.unwrap().is_none(),
+            "short 1.5 km hop from 9 K must be allowed"
+        );
+
+        // 3. When the ship is at a distant cold outer-belt site (10,000 km away) in the same
+        //    system, the stale inner-system 666 K reading must NOT block a 15 km route.
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [10_000_000.0, 0.0, 0.0], "speed": 0.0, "max_speed": 77.0}),
+        );
+        ctx.seen = None;
+        let far_way = vec![[10_005_000.0, 0.0, 0.0], [10_015_000.0, 0.0, 0.0]];
+        assert!(
+            check_route_thermal(&mut client, &far_way, &mut ctx).await.unwrap().is_none(),
+            "distant outer-belt site must not be blocked by stale inner-system sunlit temperature"
+        );
     }
 }

@@ -1032,7 +1032,7 @@ pub async fn travel_point_multihop(
 /// Waits at an intermediate shade cooling stop until internal temperature falls to the stop's
 /// equilibrium/target floor (respecting binary-star shade ambient temperature) and capacitor
 /// recovers enough charge for the next leg.
-async fn cool_at_transit_stop(
+pub(crate) async fn cool_at_transit_stop(
     client: &mut impl GhostClient,
     stop_point: Vec3,
     cool_target_k: f64,
@@ -1050,6 +1050,7 @@ async fn cool_at_transit_stop(
     let poll = options.poll_interval.max(Duration::from_millis(200));
     let max_polls = 240usize;
     let mut settled_in_sun = 0usize;
+    let mut cool_sample: Option<(f64, tokio::time::Instant)> = None;
     for _ in 0..max_polls {
         if let Some((is_stop, reason)) = pending_signal(options, &ctx.limits) {
             if is_stop {
@@ -1070,6 +1071,7 @@ async fn cool_at_transit_stop(
         )
         .await?;
         if !snap.is_shaded(sunlit_k) {
+            cool_sample = None;
             if snap.speed < 1.0 {
                 settled_in_sun += 1;
                 if settled_in_sun >= 2 {
@@ -1095,6 +1097,26 @@ async fn cool_at_transit_stop(
             let cap_ready = cap_goal_mj <= 0.0 || snap.capacitor >= cap_goal_mj;
             if snap.internal_k <= cool_floor_k && cap_ready {
                 return Ok(());
+            }
+            // Stop waiting if a warm hull's shade equilibrium plateaus above `cool_floor_k`
+            // (< 0.5 K/s drop over 5 s once safely below overheat_at_k - 100 K).
+            if cap_ready && snap.internal_k <= (snap.overheat_at_k - 100.0).max(cool_floor_k) {
+                let now = tokio::time::Instant::now();
+                match cool_sample {
+                    None => cool_sample = Some((snap.internal_k, now)),
+                    Some((prev_k, prev_at)) => {
+                        let dt = now.saturating_duration_since(prev_at);
+                        if dt >= Duration::from_secs(5) {
+                            let drop_per_s = (prev_k - snap.internal_k) / dt.as_secs_f64();
+                            if drop_per_s < 0.5 {
+                                return Ok(());
+                            }
+                            cool_sample = Some((snap.internal_k, now));
+                        }
+                    }
+                }
+            } else {
+                cool_sample = None;
             }
         }
         let _ = client.wait_event(&["came_to_rest"], poll).await;
@@ -1371,13 +1393,16 @@ async fn travel_styled(
                     .as_ref()
                     .and_then(|at| at.system(snap.solar_system_id))
                     .is_some_and(|sys| sys.frostline_m.is_some());
-                if !snap.is_shaded(sunlit_k) || atlas_has_sunlight {
+                let known_sunlit = ctx.options.known_sunlit_k(snap.solar_system_id, here);
+                if !snap.is_shaded(sunlit_k) || atlas_has_sunlight || known_sunlit.is_some() {
                     let warning_k =
                         (snap.overheat_at_k - ctx.limits.overheat_margin_k).max(100.0);
                     let sunlit_k_env = if !snap.is_shaded(sunlit_k) {
                         snap.external_k
-                    } else {
+                    } else if atlas_has_sunlight {
                         ws.sunlit_external_k
+                    } else {
+                        known_sunlit.unwrap_or(ws.sunlit_external_k)
                     };
                     let thermal = ThermalModel {
                         sunlit_external_k: sunlit_k_env,

@@ -241,6 +241,7 @@ pub fn classify_reason(error: &str) -> &'static str {
     }
     let unquoted = strip_quoted_spans(&lower);
     if unquoted.contains("overheat")
+        || unquoted.contains("too_hot")
         || unquoted.contains("too hot")
         || unquoted.contains("toohot")
         || unquoted.contains("no shade")
