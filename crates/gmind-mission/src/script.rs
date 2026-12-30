@@ -149,7 +149,9 @@ impl ScriptTransport for LocalDaemonTransport {
                     tokio::time::sleep(self.poll_interval).await;
                 }
                 ScriptResponse::Outcome { mut outcome, claim_seq } => {
-                    if claim_seq.is_some() {
+                    if outcome.reason == "ship_lost" {
+                        self.claim_seq = None;
+                    } else if claim_seq.is_some() {
                         self.claim_seq = claim_seq;
                     }
                     append_advisory(&mut outcome, advisory.as_deref());
@@ -191,7 +193,9 @@ impl ScriptTransport for LocalDaemonTransport {
                     }
                 }
                 ScriptResponse::Outcome { mut outcome, claim_seq } => {
-                    if claim_seq.is_some() {
+                    if outcome.reason == "ship_lost" {
+                        self.claim_seq = None;
+                    } else if claim_seq.is_some() {
                         self.claim_seq = claim_seq;
                     }
                     append_advisory(&mut outcome, advisory.as_deref());
@@ -596,6 +600,16 @@ pub async fn run_script<T: ScriptTransport>(
                     Ok((steps, opts)) => {
                         let outcome = transport.fly(&order_id, steps, opts).await?;
                         if outcome.reason == "claim_lost" || outcome.reason == "owner_stopped" {
+                            report.evicted_reason = Some(outcome.text.clone());
+                            report.outcomes.push(outcome);
+                            break;
+                        }
+                        if outcome.reason == "ship_lost"
+                            && report
+                                .outcomes
+                                .last()
+                                .is_some_and(|prev| prev.reason == "ship_lost")
+                        {
                             report.evicted_reason = Some(outcome.text.clone());
                             report.outcomes.push(outcome);
                             break;

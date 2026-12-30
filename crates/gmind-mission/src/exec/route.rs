@@ -828,6 +828,105 @@ async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> R
     fly_straight(client, open, END_M, ctx).await.map(drop)
 }
 
+/// Lightweight escape-only waypoint planner for sublight shade escapes inside enclosing large
+/// structures (such as a Creche). Returns `Ok(DetourReply::Clear)` immediately without sampling
+/// geometry when the ship is not inside an enclosing large structure, and reuses `cached` across
+/// shade candidates in the same structure so subsequent queries pay zero collision-shape sweeps.
+pub(crate) async fn plan_escape_waypoints(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    point: Vec3,
+    cached: &mut Option<CachedSurroundings>,
+    ship_pos: Vec3,
+    solar_system_id: u64,
+) -> Result<DetourReply> {
+    let surroundings = if let Some(c) = cached.as_ref()
+        && c.solar_system_id == solar_system_id
+        && c.sampled_time.elapsed() <= SURROUNDINGS_CACHE_AGE
+        && norm(sub(ship_pos, c.sampled_at)) <= SURROUNDINGS_CACHE_MOVE_M
+    {
+        translate_surroundings(&c.surroundings, sub(c.sampled_at, ship_pos))
+    } else {
+        let listed = client.call("list_collision_objects", json!({})).await?;
+        let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
+        let parts = |object: &Value| {
+            ["boxes", "pieces"]
+                .iter()
+                .filter_map(|part| object[part].as_u64())
+                .sum::<u64>()
+        };
+        let enclosing: Vec<Value> = objects
+            .iter()
+            .filter(|o| {
+                parts(o) > LARGE_PARTS
+                    && o["type_name"] != "Dungeon Decor"
+                    && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+            })
+            .cloned()
+            .collect();
+        if enclosing.is_empty() {
+            return Ok(DetourReply::Clear);
+        }
+        let mut samples = Vec::new();
+        for large in &enclosing {
+            let args = json!({"ball_id": large["ball_id"], "max_triangles": 100});
+            if let Ok(sample) = client.call("get_collision_shapes", args).await {
+                samples.push(sample);
+            }
+        }
+        if samples.is_empty() {
+            return Ok(DetourReply::Clear);
+        }
+        for decor in objects.iter().filter(|o| {
+            o["type_name"] == "Dungeon Decor"
+                && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+                && o["triangles"].as_u64().is_some_and(|t| t > 100)
+        }) {
+            let args = json!({"ball_id": decor["ball_id"], "max_triangles": 100});
+            if let Ok(sample) = client.call("get_collision_shapes", args).await {
+                samples.push(sample);
+            }
+        }
+        let sampled_at = client
+            .call("get_ship_state", json!({}))
+            .await
+            .ok()
+            .and_then(|s| parse_vec3(&s["position"]))
+            .unwrap_or(ship_pos);
+        attach_nearby_obstacle_positions(client, &mut objects, sampled_at).await;
+        let around = Surroundings { objects, samples };
+        *cached = Some(CachedSurroundings {
+            solar_system_id,
+            sampled_at,
+            sampled_time: Instant::now(),
+            surroundings: around.clone(),
+            enclosing_only: true,
+        });
+        translate_surroundings(&around, sub(sampled_at, ship_pos))
+    };
+
+    let ship_radius_m = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| s["radius"].as_f64())
+        .unwrap_or(30.0);
+    let query = DetourQuery {
+        solar_system_id,
+        from: ship_pos,
+        to: point,
+        ship_radius_m,
+        surroundings: Some(surroundings),
+    };
+    let reply = hook.clone().with_timeout(PLAN_TIME).query(&query).await?;
+    Ok(match reply {
+        DetourReply::RockPath { waypoints } => DetourReply::RockPath {
+            waypoints: simplify_waypoints(ship_pos, &waypoints),
+        },
+        other => other,
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

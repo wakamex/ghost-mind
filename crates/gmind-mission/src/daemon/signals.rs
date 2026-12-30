@@ -53,6 +53,9 @@ pub struct EventSignals {
     /// Short suppression deadline after confirming an Ascend so a trailing Pipe 1 `death_screen`
     /// arriving milliseconds after `resolve_pending_loss` does not leak as a real death.
     ascend_suppressed_until: Mutex<Option<Instant>>,
+    /// One-shot cause string recorded whenever a real `ship_lost` (not a confirmed Ascend) is
+    /// observed or flushed from `pending_loss`.
+    confirmed_ship_lost: Mutex<Option<String>>,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
     /// How many [`NeedsAnswers`] there are.
@@ -253,7 +256,10 @@ impl EventSignals {
                 self.respawn_event.store(true, Ordering::Release);
                 urgent_wake = true;
             }
-            "ship_lost" if self.ascend_offered.load(Ordering::Acquire) => {
+            "ship_lost" => {
+                if !self.ascend_offered.load(Ordering::Acquire) {
+                    self.respawn_event.store(true, Ordering::Release);
+                }
                 urgent_wake = true;
             }
             _ => {}
@@ -295,6 +301,17 @@ impl EventSignals {
                 }
             }
             s.event_at(observed_us, event_name, payload.clone(), game_time);
+            if event_name == "ship_lost" {
+                let cause = payload["cause"]
+                    .as_str()
+                    .or_else(|| payload["reason"].as_str())
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or("ship lost event")
+                    .to_owned();
+                if let Ok(mut slot) = self.confirmed_ship_lost.lock() {
+                    *slot = Some(cause);
+                }
+            }
             if let Some(skills_ev) = classify_skills_pipe_event(event_name, &payload) {
                 s.write("decision", "skills_event", skills_ev);
             }
@@ -323,12 +340,17 @@ impl EventSignals {
         self.ascend_offered.store(offered, Ordering::Release);
     }
 
-    fn is_ascend_suppressed(&self) -> bool {
+    pub fn is_ascend_suppressed(&self) -> bool {
         self.ascend_suppressed_until
             .lock()
             .ok()
             .and_then(|until| *until)
             .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Consumes a confirmed real `ship_lost` signal (never set on a confirmed Ascend).
+    pub fn take_confirmed_ship_lost(&self) -> Option<String> {
+        self.confirmed_ship_lost.lock().ok().and_then(|mut s| s.take())
     }
 
     fn clear_ascend_suppression(&self) {
@@ -414,6 +436,14 @@ impl EventSignals {
             let held = guard.take().expect("checked Some");
             drop(guard);
             self.ascend_offered.store(false, Ordering::Release);
+            let cause = respawn
+                .and_then(|r| r["death"]["cause"].as_str())
+                .filter(|c| !c.is_empty())
+                .unwrap_or("death_screen")
+                .to_owned();
+            if let Ok(mut slot) = self.confirmed_ship_lost.lock() {
+                *slot = Some(cause);
+            }
             emit_deferred_loss_events(held.events, sink);
             return false;
         }
@@ -423,6 +453,9 @@ impl EventSignals {
             let held = guard.take().expect("checked Some");
             drop(guard);
             self.ascend_offered.store(false, Ordering::Release);
+            if let Ok(mut slot) = self.confirmed_ship_lost.lock() {
+                *slot = Some("ship_lost timeout".to_owned());
+            }
             emit_deferred_loss_events(held.events, sink);
         }
         false

@@ -2296,4 +2296,125 @@ async fn a_hot_ship_near_shade_with_rock_in_the_way_flies_sublight_and_settles_w
     assert_eq!(far_modes.last(), Some(&json!("Rest")), "far escape must resolve in shade: {far_modes:?}");
 }
 
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_blacklists_shut() {
+    use crate::exec::nav::WaypointDetourHook;
+
+    // Hot sublight-only ship inside an enclosing structure (gap=0, parts>20) with two verified
+    // atlas shade points: shade_shut (blocked by interior wall -> hook returns Shut) and
+    // shade_open (reachable around a girder via 2-waypoint RockPath -> ship reaches shade).
+    let start = [500_000.0, 0.0, 0.0];
+    let shade_shut = [503_000.0, 0.0, 0.0];
+    let bend = [500_000.0, 1_500.0, 0.0];
+    let shade_open = [500_000.0, 3_500.0, 0.0];
+
+    let mut game = LeapGame::new(start, [500_000.0, 0.0, 9e4], 0.0);
+    // Tiny distant rock keeps LeapGame::shaded() active without offering a visible shade candidate.
+    (game.rock, game.rock_hull) = (Some(([500_000.0, 0.0, 90_000.0], 1.0)), None);
+    game.most_leaps = 0;
+    (game.sun_k, game.sunny_k, game.shade_k) = (660.0, 660.0, 2.7);
+    game.ship.internal_k = 460.0;
+    // "hidden" occluder casts real shade at shade_open without appearing in list_objects,
+    // matching Creche II where shade comes from verified atlas_shades.
+    game.others = vec![("hidden", [499_850.0, 3_500.0, 0.0], 200.0)];
+    game.mock.set_default(
+        "list_collision_objects",
+        json!({
+            "objects": [{
+                "ball_id": "struct-enclosing-1",
+                "type_name": "Test Enclosing Hull",
+                "gap": 0.0,
+                "boxes": 30,
+                "pieces": 30,
+                "triangles": 400,
+            }]
+        }),
+    );
+    game.mock.set_default(
+        "get_collision_shapes",
+        json!({
+            "objects": [{
+                "ball_id": "struct-enclosing-1",
+                "boxes": [[[0.0, 0.0, 0.0], [10.0, 10.0, 10.0]]],
+                "spheres": [],
+                "faces": [],
+            }]
+        }),
+    );
+
+    let (dir, mut cfg) = in_folder("enclosing_shade_detour");
+    let mut atlas = Atlas::default();
+    for pt in [shade_shut, shade_open] {
+        let shade = serde_json::from_value(json!({
+            "point": pt,
+            "external_k": 2.7,
+            "verified_ms": 1,
+        }))
+        .unwrap();
+        atlas.system_mut(game.system_id()).record_verified_shade(shade);
+    }
+    atlas.save(&dir.join("atlas.json")).unwrap();
+
+    // Hook script returns Shut for shade_shut (x > 501000) and a 2-waypoint RockPath for shade_open.
+    let hook_script = format!(
+        r#"line=$(cat); case "$line" in *503000*) echo '{{"kind":"shut","reason":"interior wall"}}';; *) echo '{{"kind":"rock_path","waypoints":[[{},{},{}],[{},{},{}]]}}';; esac"#,
+        bend[0], bend[1], bend[2], shade_open[0], shade_open[1], shade_open[2]
+    );
+    let hook = WaypointDetourHook {
+        command: vec!["sh".into(), "-c".into(), hook_script],
+        timeout: Duration::from_secs(5),
+    };
+
+    cfg.tick_interval = Duration::from_secs(1);
+    cfg.max_ticks = 220;
+    cfg.atlas_path = Some(dir.join("atlas.json"));
+    cfg.detour_hook = Some(hook.clone());
+
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let signals = Arc::clone(&game.signals);
+    game.mock.set_holds_lease(false);
+    let heartbeat = LeaseHeartbeat::new();
+    let options = RunOptions {
+        allow_raw_call: true,
+        log: Some(sink.clone()),
+        detour_hook: Some(hook),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    let _ = game
+        .share(async |link| {
+            let mut client = LoggingClient::new(link, sink.clone());
+            Box::pin(run_arbiter_daemon_session(
+                &mut client,
+                &cfg,
+                &options,
+                0,
+                signals,
+                heartbeat,
+            ))
+            .await
+        })
+        .await;
+    sink.flush();
+    let log = decisions(&log_path);
+
+    let no_shades = named(&log, "no_shade");
+    assert!(
+        !no_shades.is_empty(),
+        "blocked shade_shut must be blacklisted via no_shade on DetourReply::Shut; log={log:?}"
+    );
+    let routes = named(&log, "escape_route");
+    assert!(
+        !routes.is_empty(),
+        "reachable shade_open inside enclosing structure must plan an escape_route via detour_hook; log={log:?}"
+    );
+    assert!(
+        game.shaded(),
+        "ship must reach shade_open via detour_hook waypoints, ended at {:?}",
+        game.position
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

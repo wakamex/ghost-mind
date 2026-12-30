@@ -441,6 +441,7 @@ fn is_respawn_transition_err(err: &anyhow::Error, code: &str) -> bool {
 pub(crate) struct AutoRespawn {
     last_action: Option<(&'static str, Instant)>,
     active_phase: bool,
+    current_phase: Option<String>,
     last_probe: Option<Instant>,
     scope_denied: bool,
     reported_no_emergency: Option<String>,
@@ -454,6 +455,7 @@ impl AutoRespawn {
     /// Clears per-incident deduplication flags once a normal in-space/docked tick succeeds.
     pub(crate) fn note_healthy_tick(&mut self) {
         self.active_phase = false;
+        self.current_phase = None;
         self.reported_no_emergency = None;
         self.reported_ambiguous_chars = false;
         self.last_error_key = None;
@@ -466,6 +468,21 @@ impl AutoRespawn {
     /// and has not yet resolved back to a live ship.
     pub(crate) fn is_active(&self) -> bool {
         self.active_phase
+    }
+
+    /// Latest active death/respawn or character-select phase (`"dying"`, `"death_screen"`,
+    /// `"choosing_location"`, `"character_select"`), or `None` on a live ship.
+    pub(crate) fn current_phase(&self) -> Option<&str> {
+        self.current_phase.as_deref()
+    }
+
+    /// True when the ship is in a confirmed death/respawn phase (`dying`, `death_screen`, or
+    /// `choosing_location`), distinct from being docked or at character select.
+    pub(crate) fn is_ship_lost(&self) -> bool {
+        matches!(
+            self.current_phase.as_deref(),
+            Some("dying" | "death_screen" | "choosing_location")
+        )
     }
 
     /// True when the periodic safety probe for silent death screens (for example after
@@ -528,10 +545,12 @@ impl AutoRespawn {
         match state["phase"].as_str().unwrap_or("") {
             "dying" => {
                 self.active_phase = true;
+                self.current_phase = Some("dying".to_owned());
                 true
             }
             "death_screen" => {
                 self.active_phase = true;
+                self.current_phase = Some("death_screen".to_owned());
                 if self.scope_denied || self.cooling_down("sever_connection") {
                     return true;
                 }
@@ -561,6 +580,7 @@ impl AutoRespawn {
             }
             _ => {
                 self.active_phase = false;
+                self.current_phase = None;
                 false
             }
         }
@@ -609,10 +629,12 @@ impl AutoRespawn {
             match state["phase"].as_str().unwrap_or("") {
                 "dying" => {
                     self.active_phase = true;
+                    self.current_phase = Some("dying".to_owned());
                     return true;
                 }
                 "death_screen" => {
                     self.active_phase = true;
+                    self.current_phase = Some("death_screen".to_owned());
                     if self.scope_denied || self.cooling_down("sever_connection") {
                         return true;
                     }
@@ -641,6 +663,7 @@ impl AutoRespawn {
                     return true;
                 }
                 "choosing_location" => {
+                    self.current_phase = Some("choosing_location".to_owned());
                     if let Some(choice) = pick_emergency_shell_location(&state) {
                         if self.scope_denied || self.cooling_down("respawn_at") {
                             return true;
@@ -718,6 +741,7 @@ impl AutoRespawn {
                 }
                 _ => {
                     self.active_phase = false;
+                    self.current_phase = None;
                 }
             }
         }
@@ -731,6 +755,7 @@ impl AutoRespawn {
         if !chars["in_game"].is_null() {
             return false;
         }
+        self.current_phase = Some("character_select".to_owned());
         if let Some(choice) = pick_character_to_enter(&chars, preferred_name, preferred_id) {
             if self.scope_denied || self.cooling_down("enter_game") {
                 return true;

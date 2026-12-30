@@ -212,6 +212,170 @@ pub(crate) fn service_beside_script_ipc(
     dirty
 }
 
+/// Answers all script IPC requests while the ship is in a confirmed death/respawn phase
+/// (`dying`, `death_screen`, `choosing_location`):
+/// - `See("ship")` returns the cached dead-ship snapshot (`ship_lost: true`, `respawn_phase`).
+/// - `Poll` returns the recorded `ship_lost` outcome (or `order_unknown`).
+/// - `Fly` is immediately refused with `ship_lost` instead of hanging until IPC timeout.
+/// - `Heartbeat` evicts any sleeping script that still thinks it holds the dead ship's claim.
+/// - `Release` / `CancelOrder` succeed immediately.
+pub(crate) fn service_dead_ship_script_ipc(
+    ipc: &crate::script_ipc::ScriptIpcPaths,
+    state: &mut ArbiterState,
+    failures: &mut HashMap<String, GoalFailure>,
+    see_ship: Option<&Value>,
+    phase: &str,
+) -> bool {
+    use crate::script_ipc::{OrderOutcome, ScriptRequest, ScriptResponse, record_outcome_tracked};
+    let envelopes = ipc.drain_requests();
+    if envelopes.is_empty() {
+        return false;
+    }
+    let mut dirty = false;
+    for env in envelopes {
+        let resp = match env.request {
+            ScriptRequest::See { what } if what == "ship" => match see_ship {
+                Some(data) => ScriptResponse::Seen { data: data.clone() },
+                None => ScriptResponse::Seen {
+                    data: json!({
+                        "in_space": false,
+                        "docked": false,
+                        "ship_lost": true,
+                        "respawn_phase": phase,
+                        "mode": "Respawn",
+                        "escaping": false,
+                    }),
+                },
+            },
+            ScriptRequest::See { what } => ScriptResponse::Error {
+                reason: "ship_lost".to_owned(),
+                text: format!("ship_lost: cannot see({what}) while ship is lost (respawn phase: {phase})"),
+            },
+            ScriptRequest::Heartbeat { claim_seq, .. } => {
+                if claim_seq.is_some() {
+                    ScriptResponse::Evicted {
+                        reason: format!("ship_lost: ship lost (respawn phase: {phase})"),
+                    }
+                } else {
+                    ScriptResponse::HeartbeatOk { claim_seq: None }
+                }
+            }
+            ScriptRequest::Release { script_id, .. } => {
+                if state
+                    .script_claim
+                    .as_ref()
+                    .is_some_and(|c| c.script_id == script_id)
+                {
+                    state.script_claim = None;
+                    dirty = true;
+                }
+                ScriptResponse::Released
+            }
+            ScriptRequest::Poll { order_id, .. } => {
+                if let Some(outcome) = state.order_outcomes.get(&order_id).cloned() {
+                    ScriptResponse::Outcome { outcome, claim_seq: None }
+                } else if state.pruned_order_ids.contains(&order_id) {
+                    ScriptResponse::Outcome {
+                        outcome: OrderOutcome::refused(
+                            order_id,
+                            "order_pruned",
+                            "order was previously recorded and its outcome was pruned past retention cap",
+                            -1,
+                        ),
+                        claim_seq: None,
+                    }
+                } else {
+                    ScriptResponse::Outcome {
+                        outcome: OrderOutcome::refused(
+                            order_id,
+                            "ship_lost",
+                            format!("ship lost (respawn phase: {phase})"),
+                            -1,
+                        ),
+                        claim_seq: None,
+                    }
+                }
+            }
+            ScriptRequest::CancelOrder { script_id, order_id, .. } => {
+                let (cancel_outcome, _was_fg, changed) =
+                    state.cancel_script_order(&script_id, &order_id);
+                if changed {
+                    dirty = true;
+                    failures.retain(|id, _| state.goals.iter().any(|g| g.id == *id));
+                }
+                ScriptResponse::Outcome {
+                    outcome: cancel_outcome,
+                    claim_seq: None,
+                }
+            }
+            ScriptRequest::Fly { order_id, .. } => {
+                if let Some(outcome) = state.order_outcomes.get(&order_id).cloned() {
+                    ScriptResponse::Outcome { outcome, claim_seq: None }
+                } else {
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "ship_lost",
+                        format!("ship lost (respawn phase: {phase})"),
+                        -1,
+                    );
+                    record_outcome_tracked(
+                        &mut state.order_outcomes,
+                        &mut state.pruned_order_ids,
+                        outcome.clone(),
+                    );
+                    dirty = true;
+                    ScriptResponse::Outcome { outcome, claim_seq: None }
+                }
+            }
+            ScriptRequest::EvictPrefix { prefix, reason, text } => {
+                if state
+                    .script_claim
+                    .as_ref()
+                    .is_some_and(|c| c.script_id.starts_with(&prefix))
+                {
+                    let _ = state.evict_script_claim(&reason, &text);
+                    dirty = true;
+                }
+                let mut evicted_goals = Vec::new();
+                state.goals.retain(|g| {
+                    let matches = g
+                        .script_id
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with(&prefix))
+                        || g.order_id
+                            .as_deref()
+                            .is_some_and(|o| o.starts_with(&prefix));
+                    if matches {
+                        evicted_goals.push(g.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for g in evicted_goals {
+                    dirty = true;
+                    if let Some(sid) = g.script_id.clone() {
+                        crate::script_ipc::remember_evicted(&mut state.evicted_scripts, sid);
+                    }
+                    if let Some(oid) = g.order_id.as_deref() {
+                        record_outcome_tracked(
+                            &mut state.order_outcomes,
+                            &mut state.pruned_order_ids,
+                            OrderOutcome::refused(oid, &reason, text.clone(), g.steps_done() as i64),
+                        );
+                    }
+                }
+                ScriptResponse::Released
+            }
+        };
+        let _ = ipc.write_response(&env.req_id, &resp);
+    }
+    if dirty {
+        let _ = state.save();
+    }
+    dirty
+}
+
 /// How a step ended, and what the machines did meanwhile.
 pub(crate) struct Flown<T> {
     /// `None` when a script step was evicted by an owner stack takeover while running.

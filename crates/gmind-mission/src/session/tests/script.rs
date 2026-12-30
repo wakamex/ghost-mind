@@ -78,7 +78,14 @@ fn reason_codes_classification_covers_every_canonical_code() {
         ("external temperature too hot", "too_hot"),
         ("NotEnoughEnergy in capacitor", "low_capacitor"),
         ("ship is docked; undock first", "docked"),
+        ("no interior fit spot available for \"Displacement Shield\"", "no_fit_spot"),
+        ("no exterior fit spot available for \"Cast Torch\"", "no_fit_spot"),
+        ("no \"Displacement Shield\" found in cargo", "target_gone"),
+        ("no \"Capacitor Bank\" found in cargo", "target_gone"),
         ("the shield stays up", "shield_up"),
+        ("cannot move while shielded", "shield_up"),
+        ("ship_lost: respawn phase choosing_location", "ship_lost"),
+        ("ship destroyed in sunlight", "ship_lost"),
         ("action on cooldown", "cooldown"),
         ("request timed out waiting for reply", "timeout"),
         ("cast would stay inside the current system", "stayed_in_system"),
@@ -1761,4 +1768,194 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
         "goal stuck at the exact same spot for MAX_GOAL_CONSECUTIVE_FAILURES thermal pauses must fail"
     );
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull() {
+    use crate::script_ipc::{OrderState, ScriptClaim, ScriptRequest, ScriptResponse};
+
+    let (dir, mut cfg) = in_folder("script_ship_lost");
+    cfg.max_ticks = 1;
+    let ipc = ScriptIpcPaths::from_status_file(&cfg.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game.mock.set_default(
+        "get_ship_state",
+        json!({
+            "in_space": true,
+            "ball_id": "ship-hull-1001",
+            "ship_item_id": 1001,
+            "solar_system_id": 42001,
+            "position": [0.0, 0.0, 0.0],
+            "velocity": [0.0, 0.0, 0.0],
+            "speed": 0.0,
+            "max_speed": 45.0,
+            "fuel": 100.0,
+            "fuel_capacity": 200.0,
+        }),
+    );
+
+    let mut session = begin(&mut game, &cfg, &overlay).await;
+    // Active script holds the claim and has a foreground order queued.
+    let steps = crate::step::parse_mission_str(r#"[{"do": "travel", "point": [4000.0, 0.0, 0.0]}]"#).unwrap();
+    let mut goal = crate::arbiter::mission_to_active_goal("scr-1:1", 2, "sha-dead", &steps).unwrap();
+    goal.order_id = Some("scr-1:1".to_owned());
+    goal.script_id = Some("scr-1".to_owned());
+    session.state.goals.push(goal);
+    session.state.script_claim = Some(ScriptClaim {
+        script_id: "scr-1".to_owned(),
+        claim_seq: 1,
+        last_seen_ms: now_ms(),
+        has_active_order: true,
+    });
+    session.last_live_ship_item_id = Some(1001);
+    let _ = session.client.try_claim(DAEMON_CONTROLLER_ID, DAEMON_LEASE_TTL_S).await;
+    assert!(session.client.holds_lease());
+
+    // Queue Poll, See("ship"), Heartbeat (from sleeping script), and a new Fly while the ship dies.
+    ipc.ensure_dirs().unwrap();
+    let write_req = |id: &str, req: ScriptRequest| {
+        let env = crate::script_ipc::IpcEnvelope {
+            req_id: id.into(),
+            sent_ms: 100,
+            request: req,
+        };
+        std::fs::write(ipc.request_path(id), serde_json::to_vec(&env).unwrap()).unwrap();
+    };
+    write_req(
+        "r-poll",
+        ScriptRequest::Poll {
+            script_id: "scr-1".to_owned(),
+            claim_seq: Some(1),
+            order_id: "scr-1:1".to_owned(),
+        },
+    );
+    write_req("r-see", ScriptRequest::See { what: "ship".to_owned() });
+    write_req(
+        "r-hb",
+        ScriptRequest::Heartbeat {
+            script_id: "scr-1".to_owned(),
+            claim_seq: Some(1),
+        },
+    );
+    write_req(
+        "r-fly2",
+        ScriptRequest::Fly {
+            script_id: "scr-1".to_owned(),
+            claim_seq: Some(1),
+            order_id: "scr-1:2".to_owned(),
+            steps: steps.clone(),
+            requires: Default::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: vec![],
+            allow_rights: vec![],
+            mode: crate::script_ipc::ClaimMode::Normal,
+        },
+    );
+
+    // Game transitions to choosing_location (no Emergency Shell so daemon enters auto_respawn_wait).
+    session.client.mock.set_default(
+        "get_respawn_state",
+        json!({
+            "phase": "choosing_location",
+            "locations": [{
+                "title": "Test Creche",
+                "method": "new_hull",
+                "solar_system_id": 42001,
+                "solar_system_name": "TestSys",
+                "spawn_index": 0,
+                "method_index": 0,
+                "available": true,
+            }]
+        }),
+    );
+    assert!(
+        session
+            .auto_respawn
+            .handle_respawn_or_char_select(
+                session.client,
+                None,
+                None,
+                false,
+                &session.options,
+            )
+            .await
+    );
+    session.enter_auto_respawn_wait().await;
+
+    // 1. Lease and claim released so external respawn_at is never blocked.
+    assert!(!session.client.holds_lease(), "lease must be released during auto_respawn_wait");
+    assert!(session.state.script_claim.is_none(), "dead ship claim must be cleared");
+    assert!(session.state.goals.is_empty(), "dead ship goals must be cancelled");
+
+    // 2. Poll returns terminal failed outcome with reason == "ship_lost".
+    let poll_resp: ScriptResponse =
+        serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-poll")).unwrap()).unwrap();
+    match poll_resp {
+        ScriptResponse::Outcome { outcome, claim_seq } => {
+            assert_eq!(outcome.state, OrderState::Failed);
+            assert_eq!(outcome.reason, "ship_lost");
+            assert_eq!(claim_seq, None);
+        }
+        other => panic!("expected ship_lost Outcome for Poll, got {other:?}"),
+    }
+
+    // 3. see("ship") exposes ship_lost: true and respawn_phase: "choosing_location" (distinct from docked).
+    let see_resp: ScriptResponse =
+        serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-see")).unwrap()).unwrap();
+    match see_resp {
+        ScriptResponse::Seen { data } => {
+            assert_eq!(data["in_space"], json!(false));
+            assert_eq!(data["docked"], json!(false));
+            assert_eq!(data["ship_lost"], json!(true));
+            assert_eq!(data["respawn_phase"], json!("choosing_location"));
+        }
+        other => panic!("expected Seen response, got {other:?}"),
+    }
+
+    // 4. Sleeping script heartbeat gets evicted cleanly with ship_lost, and new Fly is refused immediately.
+    let hb_resp: ScriptResponse =
+        serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-hb")).unwrap()).unwrap();
+    match hb_resp {
+        ScriptResponse::Evicted { reason } => {
+            assert!(reason.contains("ship_lost"), "expected ship_lost eviction, got {reason}");
+        }
+        other => panic!("expected Evicted for dead-ship heartbeat, got {other:?}"),
+    }
+    let fly2_resp: ScriptResponse =
+        serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-fly2")).unwrap()).unwrap();
+    match fly2_resp {
+        ScriptResponse::Outcome { outcome, .. } => {
+            assert_eq!(outcome.state, OrderState::Refused);
+            assert_eq!(outcome.reason, "ship_lost");
+        }
+        other => panic!("expected refused ship_lost Outcome for Fly while dead, got {other:?}"),
+    }
+
+    // 5. After external respawn into a new hull (ship_item_id: 2002), the dead ship's order is NOT
+    //    carried on, and see("ship") flips back to ship_lost: false, respawn_phase: null.
+    session.client.mock.set_default("get_respawn_state", json!({"phase": "none"}));
+    session.client.mock.set_default(
+        "get_ship_state",
+        json!({
+            "in_space": true,
+            "ball_id": "ship-hull-2002",
+            "ship_item_id": 2002,
+            "solar_system_id": 42001,
+            "position": [10.0, 0.0, 0.0],
+            "velocity": [0.0, 0.0, 0.0],
+            "speed": 0.0,
+            "max_speed": 45.0,
+            "fuel": 100.0,
+            "fuel_capacity": 200.0,
+        }),
+    );
+    let live_tick = session.observe().await.unwrap().expect("live tick after respawn");
+    assert!(session.state.goals.is_empty(), "respawned hull must never inherit dead ship's order");
+    let live_ship = session.build_script_see_ship(&live_tick.world);
+    assert_eq!(live_ship["in_space"], json!(true));
+    assert_eq!(live_ship["ship_lost"], json!(false));
+    assert_eq!(live_ship["respawn_phase"], Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
 }

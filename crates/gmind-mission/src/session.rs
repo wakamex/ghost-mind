@@ -944,6 +944,15 @@ struct Session<'a, G: GhostClient> {
     was_powered: bool,
     /// Where the last guided flight goes, and whether it goes around things.
     ordered_flight: Option<(Vec3, bool)>,
+    /// Active waypoint polyline planned through `detour_hook` for a sublight shade escape inside
+    /// an enclosing structure.
+    escape_route: Option<EscapeRoute>,
+    /// Cached enclosing-structure collision surroundings reused across shade candidates in an
+    /// escape so subsequent queries do not repeat rate-limited geometry sweeps.
+    escape_surroundings: Option<crate::exec::route::CachedSurroundings>,
+    /// Last live `ship_item_id` seen on an in-space or docked tick, used to detect unexpected hull
+    /// replacement across a death/respawn so dead-ship orders never run on a new hull.
+    last_live_ship_item_id: Option<u64>,
     /// Whether the ship was flown under the lease held now. The game ends such a flight with the lease.
     flown: bool,
 
@@ -965,6 +974,15 @@ struct Session<'a, G: GhostClient> {
     /// Cached `see("ship")` payload from the latest observe tick, served during active steps,
     /// escape casts, and respawn/loading waits so read-only `see("ship")` calls never time out.
     last_see_ship: Option<Value>,
+}
+
+/// Non-blocking waypoint route followed across daemon ticks during a sublight shade escape inside
+/// an enclosing structure.
+struct EscapeRoute {
+    target: Vec3,
+    waypoints: std::collections::VecDeque<Vec3>,
+    current: Option<Vec3>,
+    replans: u8,
 }
 
 /// Seconds a movement step may remain parked (< 1.0 m/s) with no valid wait before emitting
@@ -1875,6 +1893,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             left_missing: 0,
             was_powered: true,
             ordered_flight: None,
+            escape_route: None,
+            escape_surroundings: None,
+            last_live_ship_item_id: None,
             flown: false,
             escape: EscapeMode::default(),
             cast_plotted: false,
@@ -2025,13 +2046,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.maybe_clear_lease_taken_hold().await;
         let Some(mut tick) = self.observe().await? else {
             if let Some(ipc) = self.script_ipc.clone() {
-                crate::machines::service_beside_script_ipc(
-                    &ipc,
-                    &mut self.state,
-                    &mut self.failures,
-                    self.last_see_ship.as_ref(),
-                    None,
-                );
+                if let Some(phase) = self.auto_respawn.current_phase().filter(|_| self.auto_respawn.is_ship_lost()) {
+                    crate::machines::service_dead_ship_script_ipc(
+                        &ipc,
+                        &mut self.state,
+                        &mut self.failures,
+                        self.last_see_ship.as_ref(),
+                        phase,
+                    );
+                } else {
+                    crate::machines::service_beside_script_ipc(
+                        &ipc,
+                        &mut self.state,
+                        &mut self.failures,
+                        self.last_see_ship.as_ref(),
+                        None,
+                    );
+                }
             }
             return Ok(None);
         };
@@ -2965,6 +2996,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "leap_max_speed_mps": leap_max_speed_mps,
             "in_space": snap.in_space,
             "docked": world.ws.docked,
+            "ship_lost": self.auto_respawn.is_ship_lost(),
+            "respawn_phase": self.auto_respawn.current_phase(),
             "external_k": snap.external_k,
             "internal_k": snap.internal_k,
             "overheat_at_k": snap.overheat_at_k,
@@ -3685,6 +3718,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.options.log.as_ref(),
             );
         }
+        if let Some(cause) = self.signals.take_confirmed_ship_lost() {
+            self.handle_ship_lost(&cause);
+        }
         if self.daemon.is_some()
             && self.signals.take_respawn_event()
             && self
@@ -3824,6 +3860,25 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         if let (Some(log), Some(id)) = (&self.options.log, self.polls.ship_item_id()) {
             log.ship(id);
+        }
+        if let Some(cur_id) = self.polls.ship_item_id() {
+            if let Some(prev_id) = self.last_live_ship_item_id
+                && prev_id != cur_id
+            {
+                let intentional_board = self.state.goals.iter().any(|g| {
+                    matches!(
+                        g.steps().get(g.steps_done()),
+                        Some(GoalKind::DelegatedStep { step, .. })
+                            if matches!(step.as_ref(), Step::BoardShip { .. })
+                    )
+                });
+                if !intentional_board {
+                    self.handle_ship_lost(&format!(
+                        "ship hull changed from {prev_id} to {cur_id}"
+                    ));
+                }
+            }
+            self.last_live_ship_item_id = Some(cur_id);
         }
         self.reconcile_duel_policy();
         if limits.spars_with.is_none()
@@ -4906,6 +4961,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         match self.escape.tick(world, tick.base_hull, &options) {
             EscapeTick::Nominal => {}
             EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
+                if let Some(stalled_pt) = self.escape.take_stalled_shade_point() {
+                    self.options.no_shade.add(
+                        self.client,
+                        Some("P0:safety"),
+                        &tick.world.snap,
+                        stalled_pt,
+                        "stalled: no closing progress",
+                    );
+                    self.escape_route = None;
+                    self.ordered_flight = None;
+                }
                 if !was_escaping {
                     self.begin_escape(&contact_label, &reason).await;
                 }
@@ -4981,6 +5047,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Goes back to the goals once the ship is safe. After an attack those that fly are dropped, but a wreck round goes on
     /// with its next lookout.
     fn end_escape(&mut self, world: &ArbiterWorld, drop_foreground: bool, contact: &str) {
+        self.escape_route = None;
         self.ship.feral_fight.broken_off = false;
         // A ship that dropped out of the last look or two may be back in the next.
         if !(1..LEFT_MISSING_LOOKS).contains(&self.left_missing) {
@@ -6174,7 +6241,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 keep
             });
             if tick.orders.len() < orders {
-                (stays, self.escape.last_escape_fly) = ("the ship cannot move and stays where it is", None);
+                stays = "the ship cannot move and stays where it is";
+                self.escape.clear_escape_fly();
+                self.escape_route = None;
             }
         }
         self.client.log_change("held_still", stays, json!({"reason": stays}));
@@ -6530,7 +6599,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let what: String = held.join("; ").chars().filter(|c| !c.is_ascii_digit()).collect();
         self.client.log_change("held", &what, json!({"goals": held}));
         // One mission alone keeps it to its end.
-        let mut under_way = self.daemon.is_none() || !winners.is_empty();
+        let mut under_way = self.daemon.is_none()
+            || !winners.is_empty()
+            || (self.escape.active && self.escape_route.is_some());
         if under_way && !self.claim_lease(&tick.world).await {
             for win in &winners {
                 self.operations.block(&win.goal_id, Wait::WriterLease, json!({"requires":"writer_lease"}));
@@ -6560,6 +6631,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let mining = self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true);
             let repair = self.polls.cached_abilities().and_then(running_repair_unit).is_some();
             self.operations.sample(log, self.logged.mode, &tick.world, self.logged.park, mining, repair);
+        }
+        if self.escape.active && self.escape_route.is_some() && !tick.world.ws.leaping && self.client.holds_lease() {
+            self.advance_escape_route(&tick.world).await;
         }
         for win in winners {
             self.execute(win, &mut tick).await;
@@ -6616,15 +6690,120 @@ impl<'a, G: GhostClient> Session<'a, G> {
         )
     }
 
+    /// Cancels all active orders for a lost ship, records terminal `ship_lost` outcomes for any
+    /// script orders so `fly()` returns immediately, releases the dead ship's script claim, and
+    /// clears in-flight/escape state so a respawned hull never carries on the lost ship's order.
+    fn handle_ship_lost(&mut self, cause: &str) {
+        let had_work = !self.state.goals.is_empty()
+            || self.state.script_claim.is_some()
+            || self.is_order_out()
+            || self.escape.active
+            || self.escape_route.is_some();
+        if !had_work {
+            self.last_live_ship_item_id = None;
+            return;
+        }
+        self.under_way.replace(None);
+        let mut cancelled_orders = Vec::new();
+        let mut cancelled_goals = Vec::new();
+        let reason_text = format!("ship_lost: {cause}");
+        for goal in self.state.goals.drain(..) {
+            cancelled_goals.push(goal.id.clone());
+            if let Some(order_id) = goal.order_id.clone() {
+                cancelled_orders.push(order_id.clone());
+                crate::script_ipc::record_outcome_tracked(
+                    &mut self.state.order_outcomes,
+                    &mut self.state.pruned_order_ids,
+                    crate::script_ipc::OrderOutcome::failed(
+                        order_id,
+                        &reason_text,
+                        goal.steps_done() as i64,
+                    ),
+                );
+            }
+        }
+        self.failures.clear();
+        self.state.breaks_off_from = None;
+        let released_script = self.state.script_claim.take().map(|c| c.script_id);
+        self.escape.active = false;
+        self.escape.forget_orders();
+        self.escape_route = None;
+        self.ordered_flight = None;
+        self.last_live_ship_item_id = None;
+        self.save();
+        self.options.log_decision(
+            "script_ship_lost",
+            json!({
+                "cause": cause,
+                "script_id": released_script,
+                "cancelled_orders": cancelled_orders,
+                "cancelled_goals": cancelled_goals,
+            }),
+        );
+    }
+
     /// Releases any daemon-held writer lease before sleeping in `auto_respawn_wait` so external
     /// callers or pilots can run `respawn_at` / `enter_game` without hitting `control_busy`.
     async fn enter_auto_respawn_wait(&mut self) {
+        let phase = self.auto_respawn.current_phase().map(str::to_owned);
+        let ship_lost = self.auto_respawn.is_ship_lost();
+        if ship_lost && !self.signals.is_ascend_suppressed() && !self.signals.has_pending_loss() {
+            self.handle_ship_lost(&format!(
+                "respawn phase {}",
+                phase.as_deref().unwrap_or("unknown")
+            ));
+        }
+        let prev_sys = self
+            .last_see_ship
+            .as_ref()
+            .and_then(|v| v["solar_system_id"].as_u64())
+            .or(self.ship.system)
+            .unwrap_or(0);
+        self.last_see_ship = Some(json!({
+            "solar_system_id": prev_sys,
+            "position": Value::Null,
+            "speed": 0.0,
+            "max_speed_mps": 0.0,
+            "has_online_leap": false,
+            "leap_max_speed_mps": 0.0,
+            "in_space": false,
+            "docked": false,
+            "ship_lost": ship_lost,
+            "respawn_phase": phase,
+            "owner_held": self.state.owner_held,
+            "owner_held_reason": self.state.owner_held_reason,
+            "mode": "Respawn",
+            "escaping": false,
+        }));
         if self.client.holds_lease() {
             let _ = self.client.release().await;
         }
         self.flown = false;
         self.status.last_event = Some("auto_respawn_wait".into());
         self.write_status();
+        if let Some(ipc) = self.script_ipc.clone() {
+            if let Some(phase_str) = self
+                .auto_respawn
+                .current_phase()
+                .filter(|_| self.auto_respawn.is_ship_lost())
+            {
+                crate::machines::service_dead_ship_script_ipc(
+                    &ipc,
+                    &mut self.state,
+                    &mut self.failures,
+                    self.last_see_ship.as_ref(),
+                    phase_str,
+                );
+            } else {
+                crate::machines::service_beside_script_ipc(
+                    &ipc,
+                    &mut self.state,
+                    &mut self.failures,
+                    self.last_see_ship.as_ref(),
+                    None,
+                );
+            }
+        }
         self.signals.wait_or_timeout(self.tick_interval).await;
     }
 
@@ -6782,6 +6961,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.operations.block(&win.goal_id, Wait::NavigationProgress, json!({"until":"flight_end"}));
             return;
         }
+        if self.try_execute_shade_escape_route(&win, &tick.world).await {
+            return;
+        }
         let moves_ship = !takes_long && (is_step || matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
         if moves_ship {
             self.ship.rested_in_shade &= matches!(win.command, ShipCommand::Stop);
@@ -6902,6 +7084,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return true;
         }
         let gap_m = distance.max(SAME_FLIGHT_M);
+        if into_shade
+            && self
+                .escape_route
+                .as_ref()
+                .is_some_and(|r| norm(sub(r.target, point)) <= gap_m)
+        {
+            return true;
+        }
         // A ship that drifts along a shade on its way there keeps to where it was sent.
         let apart_m = |to: Vec3| if into_shade { world.ws.beside_shade_m(point, to) } else { norm(sub(point, to)) };
         let is_same = |(to, around): (Vec3, bool)| around == go_around && apart_m(to) <= gap_m;
@@ -6911,14 +7101,215 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let Some(end) = flight_end(self.client).await else { return true };
         // The ship stands where it was to find shade, or gets no nearer, and is in the sun all the
         // same. So the next look has to find it another place.
-        let is_over = end.starts_with("blocked") || end.starts_with("arrived");
+        let end_lower = end.to_ascii_lowercase();
+        let is_over = end_lower.starts_with("blocked")
+            || end_lower.starts_with("arrived")
+            || end_lower.contains("stall")
+            || end_lower.contains("timed out")
+            || end_lower.contains("timeout");
         let finds_none = into_shade && is_over && !world.snap.is_shaded(self.options.limits.sunlit_k);
         // (the game calls a flight over while the ship still does up to 27 m/s)
         if finds_none && world.snap.speed < 1.0 {
             self.options.no_shade.add(self.client, Some(&win.goal_id), &world.snap, point, &end);
-            self.escape.last_escape_fly = None;
+            self.escape.clear_escape_fly();
+            self.escape_route = None;
         }
         finds_none
+    }
+
+    /// Plans a waypoint polyline through `detour_hook` when a pure sublight shade escape runs
+    /// inside an enclosing structure (such as a Creche). Returns `true` when handled via a
+    /// planned route or an immediate `Shut` blacklist, `false` to fall through to direct `fly_to`.
+    async fn try_execute_shade_escape_route(
+        &mut self,
+        win: &CommandProposal,
+        world: &ArbiterWorld,
+    ) -> bool {
+        let ShipCommand::FlyToPoint {
+            point,
+            distance,
+            activate_leap: false,
+            into_shade: true,
+            ..
+        } = win.command
+        else {
+            return false;
+        };
+        if win.goal_id != "P0:safety" {
+            return false;
+        }
+        let Some(hook) = self.options.detour_hook.clone() else {
+            return false;
+        };
+        let Some(here) = world.snap.position else {
+            return false;
+        };
+        if self
+            .escape_route
+            .as_ref()
+            .is_some_and(|r| norm(sub(r.target, point)) <= distance.max(SAME_FLIGHT_M))
+        {
+            return true;
+        }
+        match crate::exec::route::plan_escape_waypoints(
+            self.client,
+            &hook,
+            point,
+            &mut self.escape_surroundings,
+            here,
+            world.snap.solar_system_id,
+        )
+        .await
+        {
+            Ok(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => {
+                self.options.log_decision(
+                    "escape_route",
+                    json!({"target": point, "waypoints": waypoints.len()}),
+                );
+                self.escape_route = Some(EscapeRoute {
+                    target: point,
+                    waypoints: waypoints.into(),
+                    current: None,
+                    replans: 0,
+                });
+                self.advance_escape_route(world).await;
+                true
+            }
+            Ok(DetourReply::Shut { reason }) => {
+                let why = match reason.as_deref().filter(|r| !r.is_empty()) {
+                    Some(r) => format!("blocked: {r}"),
+                    None => "blocked: no path through structure".to_owned(),
+                };
+                self.options.no_shade.add(
+                    self.client,
+                    Some(&win.goal_id),
+                    &world.snap,
+                    point,
+                    &why,
+                );
+                self.escape.clear_escape_fly();
+                self.escape_route = None;
+                self.ordered_flight = None;
+                true
+            }
+            Ok(_) | Err(_) => {
+                self.escape_route = None;
+                false
+            }
+        }
+    }
+
+    /// Advances an active enclosing-structure shade escape polyline across daemon ticks without
+    /// blocking the tick loop. Switches waypoints smoothly with `go_around: false`, replans once
+    /// if a leg hits an obstacle, and blacklists the shade point if the route cannot reach shade.
+    async fn advance_escape_route(&mut self, world: &ArbiterWorld) {
+        let Some(here) = world.snap.position else {
+            return;
+        };
+        let Some(mut route) = self.escape_route.take() else {
+            return;
+        };
+        if world.snap.is_shaded(self.options.limits.sunlit_k) {
+            return;
+        }
+        if let Some(wp) = route.current {
+            let rem = norm(sub(wp, here));
+            let switch_m = if route.waypoints.is_empty() {
+                40.0
+            } else if let Some(&next) = route.waypoints.front() {
+                match (
+                    ghost_world::shapes::normalize(sub(wp, here)),
+                    ghost_world::shapes::normalize(sub(next, wp)),
+                ) {
+                    (Some(d1), Some(d2)) if ghost_world::shapes::dot(d1, d2) >= 0.90 => 100.0,
+                    _ => 25.0,
+                }
+            } else {
+                25.0
+            };
+            if rem <= switch_m {
+                route.current = None;
+            } else if let Some(end) = flight_end(self.client).await {
+                if rem > crate::exec::route::MISSED_M {
+                    if route.replans >= 1 {
+                        self.options.no_shade.add(
+                            self.client,
+                            Some("P0:safety"),
+                            &world.snap,
+                            route.target,
+                            &format!("blocked: {end}"),
+                        );
+                        self.escape.clear_escape_fly();
+                        self.ordered_flight = None;
+                        return;
+                    }
+                    if let Some(hook) = self.options.detour_hook.clone()
+                        && let Ok(DetourReply::RockPath { waypoints }) =
+                            crate::exec::route::plan_escape_waypoints(
+                                self.client,
+                                &hook,
+                                route.target,
+                                &mut self.escape_surroundings,
+                                here,
+                                world.snap.solar_system_id,
+                            )
+                            .await
+                        && !waypoints.is_empty()
+                    {
+                        route.waypoints = waypoints.into();
+                        route.current = None;
+                        route.replans += 1;
+                    } else {
+                        self.options.no_shade.add(
+                            self.client,
+                            Some("P0:safety"),
+                            &world.snap,
+                            route.target,
+                            &format!("blocked: {end}"),
+                        );
+                        self.escape.clear_escape_fly();
+                        self.ordered_flight = None;
+                        return;
+                    }
+                } else {
+                    route.current = None;
+                }
+            } else {
+                self.escape_route = Some(route);
+                return;
+            }
+        }
+        if route.current.is_none() {
+            if let Some(next_wp) = route.waypoints.pop_front() {
+                let is_last = route.waypoints.is_empty();
+                let dist = if is_last { SHADE_GAP_M } else { 1.0 };
+                let flight = json!({
+                    "ball_id": 0,
+                    "x": next_wp[0],
+                    "y": next_wp[1],
+                    "z": next_wp[2],
+                    "distance": dist,
+                    "go_around": false,
+                });
+                if crate::exec::nav::order_flight(self.client, flight).await.is_ok() {
+                    route.current = Some(next_wp);
+                    self.ordered_flight = Some((next_wp, false));
+                }
+                self.escape_route = Some(route);
+            } else if world.snap.speed < 1.0 {
+                self.options.no_shade.add(
+                    self.client,
+                    Some("P0:safety"),
+                    &world.snap,
+                    route.target,
+                    "arrived: sunlit",
+                );
+                self.escape.clear_escape_fly();
+                self.ordered_flight = None;
+            } else {
+                self.escape_route = Some(route);
+            }
+        }
     }
 
     /// Sees an order through. A step of a goal can keep this loop for minutes, and the machines go on meanwhile.
@@ -7104,7 +7495,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::ExecuteStep { .. } if found["stop_mission"] == true => {
                 mark_mission_completed(&mut self.state.goals, &win.goal_id);
             }
-            ShipCommand::ExecuteStep { .. } => {
+            ShipCommand::ExecuteStep { step, .. } => {
+                if matches!(step.as_ref(), Step::BoardShip { .. }) {
+                    self.last_live_ship_item_id = None;
+                }
                 if win.goal_id == "P1:fuel_guard" {
                     if found["loads"].as_u64().unwrap_or(0) > 0 {
                         self.ship.fuel_guard_stalled = None;

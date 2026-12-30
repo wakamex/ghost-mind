@@ -56,6 +56,7 @@ pub const REASON_CODES: &[&str] = &[
     "missing_materials",
     "low_fuel",
     "no_lens",
+    "no_fit_spot",
     "way_blocked",
     "target_gone",
     "in_danger",
@@ -73,6 +74,7 @@ pub const REASON_CODES: &[&str] = &[
     "missing_right",
     "avoid_zone",
     "invalid_step",
+    "ship_lost",
     "ship_claimed",
     "claim_lost",
     "owner_stopped",
@@ -84,10 +86,33 @@ pub const REASON_CODES: &[&str] = &[
     "execution_error",
 ];
 
+/// Strips double-quoted spans (such as module or item names like `"Displacement Shield"`) so
+/// generic state-keyword checks do not misclassify fit or lookup errors by the item's name.
+fn strip_quoted_spans(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_quote = false;
+    for ch in s.chars() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            out.push(' ');
+        } else if !in_quote {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Classifies an execution or preflight error message into a stable, comparable reason code from
 /// [`REASON_CODES`].
 pub fn classify_reason(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
+    if lower.contains("ship_lost")
+        || lower.contains("ship lost")
+        || lower.contains("ship destroyed")
+        || lower.contains("hull destroyed")
+    {
+        return "ship_lost";
+    }
     if lower.contains("ship_claimed") || lower.contains("another script holds the ship") {
         return "ship_claimed";
     }
@@ -124,6 +149,17 @@ pub fn classify_reason(error: &str) -> &'static str {
     }
     if lower.contains("no loaded lens") || lower.contains("no spare lens") {
         return "no_lens";
+    }
+    if lower.contains("no_fit_spot")
+        || lower.contains("no interior fit spot")
+        || lower.contains("no exterior fit spot")
+        || lower.contains("no fit spot")
+        || lower.contains("no matching exterior spot")
+        || lower.contains("no matching interior spot")
+        || lower.contains("exterior ceiling")
+        || lower.contains("mergeexteriorceiling")
+    {
+        return "no_fit_spot";
     }
     if lower.contains("notenoughcargospace")
         || lower.contains("destinationfull")
@@ -203,19 +239,40 @@ pub fn classify_reason(error: &str) -> &'static str {
     {
         return "in_danger";
     }
-    if lower.contains("overheat") || lower.contains("too hot") || lower.contains("toohot") || lower.contains("no shade") || lower.contains("sunlit") {
+    let unquoted = strip_quoted_spans(&lower);
+    if unquoted.contains("overheat")
+        || unquoted.contains("too hot")
+        || unquoted.contains("toohot")
+        || unquoted.contains("no shade")
+        || unquoted.contains("sunlit")
+    {
         return "too_hot";
     }
-    if lower.contains("shield") || lower.contains("held_still") {
+    if unquoted.contains("shield_up")
+        || unquoted.contains("held_still")
+        || unquoted.contains("shield stays up")
+        || unquoted.contains("shield is up")
+        || unquoted.contains("shield up")
+        || unquoted.contains("shield raised")
+        || unquoted.contains("shield is active")
+        || unquoted.contains("lower the shield")
+        || unquoted.contains("lower shield")
+        || unquoted.contains("while shielded")
+        || unquoted.contains("behind its shield")
+        || unquoted.contains("shield blocks")
+    {
         return "shield_up";
     }
-    if lower.contains("docked") || lower.contains("undock first") {
+    if unquoted.contains("docked") || unquoted.contains("undock first") {
         return "docked";
     }
-    if lower.contains("capacitor") || lower.contains("notenoughenergy") || lower.contains("no power") {
+    if unquoted.contains("capacitor")
+        || unquoted.contains("notenoughenergy")
+        || unquoted.contains("no power")
+    {
         return "low_capacitor";
     }
-    if lower.contains("cooldown") || lower.contains("rate limit") || lower.contains("busy") {
+    if unquoted.contains("cooldown") || unquoted.contains("rate limit") || unquoted.contains("busy") {
         return "cooldown";
     }
     if lower.contains("gave no answer")
@@ -241,6 +298,7 @@ pub fn classify_reason(error: &str) -> &'static str {
     }
     if lower.contains("target is gone")
         || lower.contains("not found")
+        || (unquoted.contains("no ") && unquoted.contains("found in cargo"))
         || lower.contains("unknown_item")
         || lower.contains("no matching")
         || lower.contains("no assembly ")

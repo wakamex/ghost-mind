@@ -1127,6 +1127,16 @@ pub(crate) fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
     world.ws.cap_mj + 0.5 >= resume_mj
 }
 
+/// Progress tracker for an active `EscapeMode::last_escape_fly` latch so long sublight shade
+/// legs stay committed while closing distance instead of expiring at 15 s and oscillating between
+/// clustered shades, and stall out cleanly after 30 s with no closing progress.
+#[derive(Debug, Clone, Copy)]
+pub struct EscapeFlyProgress {
+    pub best_dist_m: f64,
+    pub best_dist_ms: u64,
+    pub is_away: bool,
+}
+
 /// Non-blocking P0 Safety Shield mode machine (re-evaluated every tick against live `WorldState`).
 #[derive(Debug, Default, Clone)]
 pub struct EscapeMode {
@@ -1157,6 +1167,11 @@ pub struct EscapeMode {
     /// Debounces redundant `fly_to` calls to the same escape point while the ship is already
     /// accelerating away so EVE Frontier guidance does not reset thrust to 4-11 m/s.
     pub last_escape_fly: Option<(Vec3, u64)>,
+    /// Closing-distance progress for `last_escape_fly`.
+    pub escape_fly_progress: Option<EscapeFlyProgress>,
+    /// One-shot shade destination that made < 50 m closing progress over 30 s while sunlit so the
+    /// session blacklists it in `options.no_shade` and tries the next candidate.
+    pub stalled_shade_point: Option<Vec3>,
     /// Whether this escape is, or was at any time, from players who did nothing.
     pub stepped_aside: bool,
     /// Whether it is, or was, from anyone, and not from heat or Strain alone.
@@ -1235,9 +1250,21 @@ impl EscapeMode {
         })
     }
 
+    /// Clears the active escape flight latch and its progress tracker.
+    pub(crate) fn clear_escape_fly(&mut self) {
+        self.last_escape_fly = None;
+        self.escape_fly_progress = None;
+    }
+
+    /// Consumes a shade point that stalled without closing progress so the session blacklists it.
+    pub(crate) fn take_stalled_shade_point(&mut self) -> Option<Vec3> {
+        self.stalled_shade_point.take()
+    }
+
     /// Lets the next look give its orders again, because the last ones were not carried out.
     pub(crate) fn forget_orders(&mut self) {
-        (self.last_escape_fly, self.salve_used_ms) = (None, 0);
+        self.clear_escape_fly();
+        self.salve_used_ms = 0;
     }
 }
 
@@ -1520,7 +1547,7 @@ impl EscapeMode {
                 && leaps_from_a_player(&world.ws, has_aggressors)
                 && world.is_reached_before_a_cast(&options.limits);
             if self.leaps_on && !leapt_on {
-                self.last_escape_fly = None;
+                self.clear_escape_fly();
             }
             // The estimate for raiders counts on the whole Leap. The cast can charge as soon as the ship only coasts.
             let want_cast = !stand_and_fight
@@ -1583,7 +1610,7 @@ impl EscapeMode {
                         .is_none_or(|mx| duel.range_m <= mx);
                 if fight_moves(world).is_some() {
                     // The pilot's strategy moves the ship between the ticks, and each tick fires the guns that can.
-                    self.last_escape_fly = None;
+                    self.clear_escape_fly();
                     proposals.push(CommandProposal {
                         priority: 0,
                         goal_id: "P0:safety".into(),
@@ -1623,7 +1650,7 @@ impl EscapeMode {
                 } else if in_weapon_range && (world.ws.leaping || self.is_leaping) {
                     // The gun fires once the Leap is over, which can have begun before the gun was online. A ship
                     // that the Leap has just taken up is not fast yet, and one that coasts may be.
-                    self.last_escape_fly = None;
+                    self.clear_escape_fly();
                     if world.ws.leaping && world.fitted_leap_id.is_some() {
                         proposals.push(CommandProposal {
                             priority: 0,
@@ -1637,7 +1664,7 @@ impl EscapeMode {
                         });
                     }
                 } else if in_weapon_range {
-                    self.last_escape_fly = None;
+                    self.clear_escape_fly();
                     proposals.push(CommandProposal {
                         priority: 0,
                         goal_id: "P0:safety".into(),
@@ -1652,7 +1679,7 @@ impl EscapeMode {
                         ),
                     });
                 } else {
-                    self.last_escape_fly = None;
+                    self.clear_escape_fly();
                     proposals.push(CommandProposal {
                         priority: 0,
                         goal_id: "P0:safety".into(),
@@ -1665,7 +1692,7 @@ impl EscapeMode {
                     });
                 }
             } else if let Some((feral, target_ball_id, weapon_id)) = feral_fight {
-                self.last_escape_fly = None;
+                self.clear_escape_fly();
                 let target_dist_m = world
                     .snap
                     .npcs
@@ -1721,7 +1748,7 @@ impl EscapeMode {
                     });
                 }
             } else if want_cast {
-                self.last_escape_fly = None;
+                self.clear_escape_fly();
                 if world.ws.leaping && world.fitted_leap_id.is_some() {
                     proposals.push(CommandProposal {
                         priority: 0,
@@ -1741,7 +1768,7 @@ impl EscapeMode {
                 });
             } else if self.is_leaping && (self.is_driven || !self.leaps_on) {
                 // Where the ship goes next shows from where the Leap has brought it.
-                self.last_escape_fly = None;
+                self.clear_escape_fly();
             } else if (self.rests_here && !self.leaps_on && !is_hot(&world.snap, &options.limits)) || stays_in_shade {
                 // Nothing to do until the fight counts as over, or the ship has cooled down.
             } else if backup.is_some() || opens_range {
@@ -1786,21 +1813,64 @@ impl EscapeMode {
                         Some(BackupPrimitive::Hold) | None => (world.nearest_shade_point(), false),
                     }
                 };
-                let fallback_latched = self.last_escape_fly.and_then(|(pt, ts)| {
-                    (world.now_ms.saturating_sub(ts) < 15_000 && norm(sub(pt, here)) > 150.0)
-                        .then_some(pt)
+                // Keep a sublight shade latch alive past 15 s as long as the ship keeps closing
+                // distance (>= 50 m within the last 30 s), so multi-minute sublight flights inside
+                // a structure never oscillate between clustered atlas shades. If a shade leg stalls
+                // for 30 s without closing while still sunlit, record it for `no_shade` blacklisting
+                // and drop the latch so the next tick tries the next candidate.
+                const SHADE_PROGRESS_STEP_M: f64 = 50.0;
+                const SHADE_STALL_TIMEOUT_MS: u64 = 30_000;
+                let mut just_stalled_pt: Option<Vec3> = None;
+                let latch_alive = if let Some((latched_pt, ts)) = self.last_escape_fly {
+                    let dist_now = norm(sub(latched_pt, here));
+                    let since_issue = world.now_ms.saturating_sub(ts);
+                    let prog = self.escape_fly_progress.get_or_insert(EscapeFlyProgress {
+                        best_dist_m: dist_now,
+                        best_dist_ms: ts,
+                        is_away: is_away_leg,
+                    });
+                    if dist_now + SHADE_PROGRESS_STEP_M <= prog.best_dist_m {
+                        prog.best_dist_m = dist_now;
+                        prog.best_dist_ms = world.now_ms;
+                    }
+                    let closing = !prog.is_away
+                        && world.now_ms.saturating_sub(prog.best_dist_ms) < SHADE_STALL_TIMEOUT_MS;
+                    if dist_now > 150.0 && (since_issue < 15_000 || closing) {
+                        true
+                    } else {
+                        if !prog.is_away
+                            && dist_now > 150.0
+                            && since_issue >= 15_000
+                            && !closing
+                            && !world.ws.leaping
+                            && !world.snap.is_shaded(options.limits.sunlit_k)
+                        {
+                            self.stalled_shade_point = Some(latched_pt);
+                            just_stalled_pt = Some(latched_pt);
+                            self.clear_escape_fly();
+                        }
+                        false
+                    }
+                } else {
+                    false
+                };
+                let fallback_latched = self
+                    .last_escape_fly
+                    .filter(|_| latch_alive)
+                    .map(|(pt, _)| pt);
+                // Do not immediately re-latch a shade point that just stalled on this tick before
+                // the session blacklists it in `options.no_shade`.
+                let dest = dest.filter(|pt| {
+                    just_stalled_pt.is_none_or(|stalled| norm(sub(*pt, stalled)) > 150.0)
                 });
                 if let Some(candidate_point) = dest.or(fallback_latched) {
-                    // Latch the active escape destination for up to 15 s (until within 150 m) so
-                    // oscillating backup candidates cannot flip the ship or spam fly_to during the
-                    // final 1.5 km approach into shade. When latching a fresh `AwayThenShade` leg,
-                    // vary its bearing/distance within the certified safe band so repeated escapes
-                    // do not fly to a predictable point.
+                    // Latch the active escape destination (15 s for away legs, or until arrival /
+                    // 30 s stall for shade legs) so oscillating backup candidates cannot flip the
+                    // ship or spam fly_to during a long sublight approach into shade. When latching
+                    // a fresh `AwayThenShade` leg, vary its bearing/distance within the certified
+                    // safe band so repeated escapes do not fly to a predictable point.
                     let (point, freshly_latched, since_issue_ms) = match self.last_escape_fly {
-                        Some((latched_pt, ts))
-                            if world.now_ms.saturating_sub(ts) < 15_000
-                                && norm(sub(latched_pt, here)) > 150.0 =>
-                        {
+                        Some((latched_pt, ts)) if latch_alive => {
                             (latched_pt, false, world.now_ms.saturating_sub(ts))
                         }
                         Some((_, ts)) if world.now_ms.saturating_sub(ts) < 3_000 => {
@@ -1828,6 +1898,11 @@ impl EscapeMode {
                                 candidate_point
                             };
                             self.last_escape_fly = Some((chosen, world.now_ms));
+                            self.escape_fly_progress = Some(EscapeFlyProgress {
+                                best_dist_m: norm(sub(chosen, here)),
+                                best_dist_ms: world.now_ms,
+                                is_away: is_away_leg,
+                            });
                             (chosen, true, 0)
                         }
                     };
@@ -1880,7 +1955,7 @@ impl EscapeMode {
                         });
                     }
                 } else {
-                    self.last_escape_fly = None;
+                    self.clear_escape_fly();
                     if world.snap.speed >= 1.0 {
                         proposals.push(CommandProposal {
                             priority: 0,
@@ -1912,7 +1987,8 @@ impl EscapeMode {
             if hot_in_sun_stuck {
                 self.active = false;
                 self.rests_here = false;
-                self.last_escape_fly = None;
+                self.clear_escape_fly();
+                self.stalled_shade_point = None;
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.fleeing_balls.clear();
@@ -1964,7 +2040,8 @@ impl EscapeMode {
                 && world.snap.aggressors.is_empty();
             if (cool && stays) || !world.chain_state.is_closed() || not_cooling_in_shade {
                 self.active = false;
-                self.last_escape_fly = None;
+                self.clear_escape_fly();
+                self.stalled_shade_point = None;
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.fleeing_balls.clear();
@@ -6416,5 +6493,103 @@ pub(crate) mod tests {
             tick_goal_kind("collect-all", 2, &mut state.goals[0].goal, &two_world),
             GoalTick::Done
         );
+    }
+
+    #[test]
+    fn sublight_shade_escape_stays_latched_past_15s_while_closing_and_stalls_into_blacklist() {
+        let shade_a = [5_500.0, 0.0, 0.0];
+        let shade_b = [5_700.0, 400.0, 0.0];
+        let make_world = |pos: Vec3, speed: f64, now_ms: u64, dest: Vec3| {
+            let mut world = hot_world();
+            world.tick = (now_ms / 1_000).max(1);
+            world.now_ms = now_ms;
+            world.has_cast_gear = false;
+            world.fitted_leap_id = None;
+            world.snap.position = Some(pos);
+            world.snap.speed = speed;
+            world.snap.external_k = 666.0;
+            world.snap.internal_k = 462.0;
+            world.snap.overheat_at_k = 500.0;
+            world.ws.pos = pos;
+            world.ws.atlas_shades = vec![shade_a, shade_b];
+            world.chain_state = ChainState::Closed {
+                best_backup: BackupPlan {
+                    primitive: BackupPrimitive::Shade {
+                        occluder_ball_id: "atlas-shade".into(),
+                        point: dest,
+                        use_leap: false,
+                        from_atlas_fallback: true,
+                        in_kill_zone: false,
+                        despawnable: false,
+                        undock_first: false,
+                    },
+                    use_thermal_salve: false,
+                    recharge_to_mj: None,
+                    outcome: ghost_world::safety_filter::RolloutOutcome {
+                        survived_to_safe: true,
+                        survival_time_s: 300.0,
+                        is_hold: false,
+                        new_shell_injuries: 0.0,
+                        hull_lost_frac: 0.0,
+                        salves_used: 0,
+                        time_to_safe_s: 120.0,
+                        peak_heat_grace: 0.0,
+                        peak_internal_k: 490.0,
+                        end_cap_mj: 80.0,
+                        certified: true,
+                        in_kill_zone: false,
+                        from_atlas_fallback: true,
+                    },
+                },
+                reason: "atlas shade".into(),
+            };
+            world
+        };
+
+        let mut esc = EscapeMode::default();
+        let opts = RunOptions::default();
+
+        // Tick at t=0: latches shade_a (5,500 m away) and emits one FlyToPoint.
+        let w0 = make_world([0.0, 0.0, 0.0], 0.0, 1_000, shade_a);
+        match esc.tick(&w0, 0.0, &opts) {
+            EscapeTick::Active { proposals, .. } => {
+                assert!(
+                    proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { point, activate_leap: false, into_shade: true, .. } if point == shade_a)),
+                    "expected initial sublight FlyToPoint to shade_a, got {proposals:?}"
+                );
+            }
+            other => panic!("expected Active, got {other:?}"),
+        }
+
+        // At t=20 s and t=40 s, ship is cruising at 45 m/s closing on shade_a even though backup
+        // proposes shade_b: latch MUST hold shade_a and NOT flip or spam fly_to.
+        for (now_ms, x) in [(21_000, 900.0), (41_000, 1_800.0), (61_000, 2_700.0)] {
+            let w = make_world([x, 0.0, 0.0], 45.0, now_ms, shade_b);
+            match esc.tick(&w, 0.0, &opts) {
+                EscapeTick::Active { proposals, .. } => {
+                    assert!(
+                        !proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { .. })),
+                        "at {now_ms} ms while closing on shade_a, must not re-issue or flip: {proposals:?}"
+                    );
+                    assert_eq!(esc.last_escape_fly.map(|(p, _)| p), Some(shade_a));
+                    assert!(esc.stalled_shade_point.is_none());
+                }
+                other => panic!("expected Active, got {other:?}"),
+            }
+        }
+
+        // Ship hits a wall at x=2,700 m and fails to close >= 50 m for 30 s (61 s -> 92 s):
+        // EscapeMode records stalled_shade_point = Some(shade_a) and switches to shade_b.
+        let w_stuck = make_world([2_700.0, 0.0, 0.0], 0.0, 92_000, shade_b);
+        match esc.tick(&w_stuck, 0.0, &opts) {
+            EscapeTick::Active { proposals, .. } => {
+                assert_eq!(esc.take_stalled_shade_point(), Some(shade_a));
+                assert!(
+                    proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { point, .. } if point == shade_b)),
+                    "after shade_a stalls for 30 s, must move on to shade_b, got {proposals:?}"
+                );
+            }
+            other => panic!("expected Active, got {other:?}"),
+        }
     }
 }
