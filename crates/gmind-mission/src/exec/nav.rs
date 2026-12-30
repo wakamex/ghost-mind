@@ -38,8 +38,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 /// JSON request sent over stdin to an optional private local collision/octree detour hook.
 /// Keeps client-extracted collision meshes and octree caches strictly outside public `gmind`.
@@ -83,10 +84,80 @@ pub const DEFAULT_DETOUR_HOOK_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// External local command implementing `DetourQuery` (stdin JSON) -> `DetourReply` (stdout JSON),
 /// enforced with a strict execution timeout (`DEFAULT_DETOUR_HOOK_TIMEOUT` = 1,500 ms).
+///
+/// With the argument [`SERVE`] the process stays for the next query and answers one a line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaypointDetourHook {
     pub command: Vec<String>,
     pub timeout: Duration,
+}
+
+/// The argument by which a hook is asked to stay.
+const SERVE: &str = "--serve";
+
+/// The hooks that wait for their next query, by command. One that answers is not among them, so that
+/// a query given up on ends its process and never leaves its reply to the next one.
+static WAITING_HOOKS: LazyLock<Mutex<HashMap<Vec<String>, ServingHook>>> = LazyLock::new(Mutex::default);
+
+struct ServingHook {
+    _process: tokio::process::Child,
+    queries: tokio::process::ChildStdin,
+    replies: tokio::io::BufReader<tokio::process::ChildStdout>,
+    /// Of its file, which may be replaced by a newer one.
+    version: Option<std::time::SystemTime>,
+}
+
+impl ServingHook {
+    fn start(command: &[String]) -> Result<Self> {
+        let mut process = spawn_hook(command)?;
+        Ok(Self {
+            queries: process.stdin.take().context("detour hook without stdin")?,
+            replies: tokio::io::BufReader::new(process.stdout.take().context("detour hook without stdout")?),
+            _process: process,
+            version: Self::version_on_disk(command),
+        })
+    }
+
+    fn version_on_disk(command: &[String]) -> Option<std::time::SystemTime> {
+        std::fs::metadata(&command[0]).and_then(|file| file.modified()).ok()
+    }
+
+    /// The line it answers with. `None` when it has ended.
+    async fn ask(&mut self, body: &[u8]) -> Option<String> {
+        self.queries.write_all(&[body, b"\n"].concat()).await.ok()?;
+        self.queries.flush().await.ok()?;
+        let mut reply = String::new();
+        self.replies.read_line(&mut reply).await.ok().filter(|&read| read > 0).map(|_| reply)
+    }
+}
+
+fn spawn_hook(command: &[String]) -> Result<tokio::process::Child> {
+    let mut cmd = tokio::process::Command::new(&command[0]);
+    cmd.args(&command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(ghost_world::WINDOWS_CREATE_NO_WINDOW);
+    }
+    cmd.spawn().with_context(|| format!("spawning detour hook {}", command[0]))
+}
+
+/// Asks the hook that waits, else a new one, which then waits for the next query. `None` when neither
+/// answers, as a hook that does not know [`SERVE`].
+async fn ask_serving_hook(command: &[String], body: &[u8]) -> Result<Option<DetourReply>> {
+    let waiting = WAITING_HOOKS.lock().expect("no holder panics").remove(command);
+    let waiting = waiting.filter(|hook| hook.version == ServingHook::version_on_disk(command));
+    for hook in [waiting, None] {
+        let mut hook = hook.map_or_else(|| ServingHook::start(command), Ok)?;
+        if let Some(reply) = hook.ask(body).await {
+            WAITING_HOOKS.lock().expect("no holder panics").insert(command.to_vec(), hook);
+            return serde_json::from_str(&reply).with_context(|| format!("detour hook: {}", reply.trim())).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// Splits a hook command line into argv tokens, honoring single and double quotes at token
@@ -160,19 +231,14 @@ impl WaypointDetourHook {
         let timeout = self.timeout;
         Box::pin(async move {
             let run = async {
-                let mut cmd = tokio::process::Command::new(&command[0]);
-                cmd.args(&command[1..])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                #[cfg(windows)]
+                let mut once = command.clone();
+                once.retain(|arg| arg != SERVE);
+                if once.len() < command.len()
+                    && let Some(reply) = ask_serving_hook(&command, &body).await?
                 {
-                    cmd.creation_flags(ghost_world::WINDOWS_CREATE_NO_WINDOW);
+                    return Ok(reply);
                 }
-                let mut child = cmd
-                    .spawn()
-                    .with_context(|| format!("spawning detour hook {}", command[0]))?;
+                let mut child = spawn_hook(&once)?;
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(&body).await;
                 }
@@ -2939,6 +3005,36 @@ mod tests {
             "detour hook took {:?} instead of timing out quickly",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_serving_hook_stays_for_the_next_query_until_it_fails_or_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hook.sh");
+        // It counts its queries, and hangs on the one to 13.
+        let script = r#"[ "$1" = --serve ] || { echo '{"kind":"shut","reason":"once"}'; exit; }
+n=0
+while read -r query; do
+  n=$((n+1))
+  case "$query" in *'"to":[13.0'*) sleep 5;; *'"to":[7.0'*) exit;; *'"to":[8.0'*) echo '{"error":"no shapes"}';; *) echo "{\"kind\":\"shut\",\"reason\":\"$n\"}";; esac
+done"#;
+        std::fs::write(&file, script).unwrap();
+        let hook = WaypointDetourHook { command: vec!["/bin/sh".into(), file.display().to_string(), SERVE.into()], timeout: Duration::from_millis(500) };
+        let ask = async |to: f64| {
+            let query = DetourQuery { solar_system_id: 1, from: [0.0; 3], to: [to, 0.0, 0.0], ship_radius_m: 30.0, surroundings: None };
+            match hook.query(&query).await {
+                Ok(DetourReply::Shut { reason: Some(reason) }) => reason,
+                other => format!("{:#}", other.unwrap_err()),
+            }
+        };
+        assert_eq!([ask(1.0).await, ask(1.0).await], ["1", "2"]);
+        assert!(ask(8.0).await.contains("no shapes"));
+        assert_eq!(ask(1.0).await, "4");
+        assert!(ask(13.0).await.contains("timed out"));
+        assert_eq!([ask(1.0).await, ask(7.0).await, ask(1.0).await], ["1", "once", "1"]);
+        WAITING_HOOKS.lock().unwrap().get_mut(&hook.command).unwrap().version = None;
+        assert_eq!([ask(1.0).await, ask(1.0).await], ["1", "2"]);
     }
 
     #[tokio::test(start_paused = true)]
