@@ -5394,6 +5394,7 @@ async fn scan_ranking_finds_likely_target_in_round_one_leaves_poles_last_and_log
             to_system_id: None,
             to_system_name: None,
             radius_m: None,
+            frostline_m: None,
         });
 
         let mut overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };
@@ -5560,6 +5561,7 @@ async fn scan_ranking_finds_likely_target_in_round_one_leaves_poles_last_and_log
                 to_system_id: None,
                 to_system_name: None,
                 radius_m: None,
+                frostline_m: None,
             });
         let mk_opts = |name: &str, atlas: Option<ghost_world::atlas::Atlas>| {
             let overlay = LocalOverlay { never_attack: Some(vec![]), ..LocalOverlay::default() };

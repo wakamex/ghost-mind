@@ -166,43 +166,86 @@ async fn plan_cast(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     overlay: &LocalOverlay,
+    options: &RunOptions,
     quote_args: Value,
     dest_pos: Option<[f64; 3]>,
     label: &str,
 ) -> Result<Value> {
-    let quote = client.call("get_cast_quote", quote_args).await?;
+    let quote = client.call("get_cast_quote", quote_args.clone()).await?;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
     let arrival = quote["arrival"].as_f64().unwrap_or(0.0);
     let quoted_dest_k = quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
         .filter(|k| k.is_finite());
+    let thermal = crate::exec::gate::resolve_system_star_thermal(
+        client,
+        snap.solar_system_id,
+        options.atlas.as_ref(),
+        snap.position,
+        snap.external_k,
+        quoted_dest_k.is_none() && !options.is_fleeing,
+    )
+    .await;
+    if let Some(tid) = quote_args["target_id"]
+        .as_u64()
+        .filter(|&id| id != 0)
+    {
+        if snap.solar_system_id != 0 && tid == snap.solar_system_id {
+            bail!("cast target_id {tid} is the current solar system");
+        }
+        if thermal.is_star_id(&tid.to_string()) {
+            bail!("cast refused for {label}: target_id {tid} is a star");
+        }
+    }
+    let resolved_pos = if dest_pos.is_some() {
+        dest_pos
+    } else if let Some(tid) = quote_args["target_id"].as_u64().filter(|&id| id != 0) {
+        client
+            .call("list_landmarks", json!({}))
+            .await
+            .ok()
+            .and_then(|lm| {
+                lm["landmarks"].as_array()?.iter().find_map(|entry| {
+                    let hit = entry["item_id"]
+                        .as_u64()
+                        .or_else(|| entry["item_id"].as_str().and_then(|s| s.parse().ok()))
+                        == Some(tid)
+                        || entry["ball_id"]
+                            .as_u64()
+                            .or_else(|| entry["ball_id"].as_str().and_then(|s| s.parse().ok()))
+                            == Some(tid);
+                    hit.then(|| crate::resolve::parse_vec3(&entry["position"])).flatten()
+                })
+            })
+    } else {
+        None
+    };
+    if let Some(p) = resolved_pos {
+        crate::exec::gate::check_destination_star_and_heat(
+            &thermal,
+            snap.position,
+            p,
+            spread,
+            options.is_fleeing,
+            &format!("plan cast ({label})"),
+        )?;
+    }
     let inferred_dest_k = quoted_dest_k.or_else(|| {
-        let dest = dest_pos?;
-        let here = snap.position?;
-        if !ghost_world::thermal::is_sunlight(snap.external_k) {
-            return None;
-        }
-        let here_d = ghost_world::shapes::norm(here);
-        if here_d <= 1.0 {
-            return None;
-        }
-        let frostline_m =
-            here_d * (snap.external_k / ghost_world::thermal::FROSTLINE_TEMP_K).powi(2);
-        let dest_d = (ghost_world::shapes::norm(dest) - spread.max(0.0)).max(1.0);
-        Some(ghost_world::thermal::star_external_temp_k(&[(
-            frostline_m,
-            dest_d,
-            f64::INFINITY,
-        )]))
+        resolved_pos.and_then(|p| thermal.worst_case_sunlit_k(p, spread))
     });
+    if inferred_dest_k.is_none() && !options.is_fleeing {
+        bail!(
+            "cast refused for {label}: arrival external temperature is unknown (no star frostline in atlas/landmarks or map info)"
+        );
+    }
     let dest_k = inferred_dest_k.unwrap_or(snap.external_k);
     let dest_k_known = inferred_dest_k.is_some();
     if quote["castable"] == false || arrival < 0.95 {
         bail!("cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}", quote["castable"]);
     }
     let salves = count_salves_in_cargo(client).await.unwrap_or(0);
-    ensure_certified("cast", snap.certify_cast(dest_pos, spread, dest_k, dest_k_known, salves, &overlay.avoid_zones))?;
+    ensure_certified("cast", snap.certify_cast(resolved_pos, spread, dest_k, dest_k_known, salves, &overlay.avoid_zones))?;
     Ok(json!({
         "action": "cast",
         "destination": label,
@@ -1045,7 +1088,14 @@ async fn resolve_step(
                 let tid = gate
                     .target_id
                     .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
-                (json!({"target_id": tid}), None, format!("gate_to:{g}"))
+                let gpos = gate.position.or_else(|| {
+                    options
+                        .atlas
+                        .as_ref()
+                        .and_then(|at| at.find_landmark(snap.solar_system_id, g, Some("gate")))
+                        .map(|lm| lm.position)
+                });
+                (json!({"target_id": tid}), gpos, format!("gate_to:{g}"))
             } else if let Some(p) = point {
                 if let Some(reason) = overlay.check_destination(snap.solar_system_id, *p) {
                     bail!("cast destination blocked by local overlay: {reason}");
@@ -1062,7 +1112,7 @@ async fn resolve_step(
             } else {
                 bail!("cast requires gate_to, point, or target_id");
             };
-            let mut detail = plan_cast(client, snap, overlay, quote_args, dest_pos, &label).await?;
+            let mut detail = plan_cast(client, snap, overlay, options, quote_args, dest_pos, &label).await?;
             detail["refuel"] = json!(refuel);
             (step.clone(), dest_pos, detail)
         }
@@ -1075,7 +1125,7 @@ async fn resolve_step(
             let mut detail = json!({"action": "jump", "gate_ball_id": gate.ball_id, "label": gate.label});
             if let Some(target_id) = gate.target_id.filter(|_| gate.is_far()) {
                 let to_gate = json!({"target_id": target_id});
-                detail["cast"] = plan_cast(client, snap, overlay, to_gate, None, &gate.label).await?;
+                detail["cast"] = plan_cast(client, snap, overlay, options, to_gate, None, &gate.label).await?;
             }
             (step.clone(), None, detail)
         }

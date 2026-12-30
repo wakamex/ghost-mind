@@ -1330,6 +1330,7 @@ mod tests {
             to_system_id: None,
             to_system_name: None,
             radius_m: None,
+            frostline_m: None,
         });
         sys.landmarks.push(ghost_world::atlas::AtlasLandmark {
             kind: "planet".into(),
@@ -1338,6 +1339,7 @@ mod tests {
             to_system_id: None,
             to_system_name: None,
             radius_m: None,
+            frostline_m: None,
         });
 
         let opts = RunOptions {

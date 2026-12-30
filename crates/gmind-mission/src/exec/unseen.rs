@@ -1107,6 +1107,7 @@ mod tests {
             to_system_id: Some(30000002),
             to_system_name: Some("SYS-B".into()),
             radius_m: None,
+            frostline_m: None,
         });
         let mut opts_atlas = opts.clone();
         opts_atlas.atlas = Some(atlas);

@@ -856,7 +856,40 @@ pub async fn cast_away(
         }
     }
 
-    // 3. Fallback: list_cast_targets, non-sites before sites.
+    // 3. Fallback: list_cast_targets, non-sites before sites, skipping known stars and
+    //    destinations predicted to be in extreme star heat (> 800 K) unless strictly cooler.
+    let cur_sys_id = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| s["solar_system_id"].as_u64())
+        .unwrap_or(0);
+    let thermal = crate::exec::gate::resolve_system_star_thermal(
+        client,
+        cur_sys_id,
+        options.atlas.as_ref(),
+        Some(state.pos),
+        state.external_k,
+        false,
+    )
+    .await;
+    let lm_positions: std::collections::HashMap<u64, Vec3> = client
+        .call("list_landmarks", json!({}))
+        .await
+        .ok()
+        .and_then(|lm| lm["landmarks"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let pos = crate::resolve::parse_vec3(&entry["position"])?;
+            let id = entry["item_id"]
+                .as_u64()
+                .or_else(|| entry["item_id"].as_str()?.parse().ok())
+                .or_else(|| entry["ball_id"].as_u64())
+                .or_else(|| entry["ball_id"].as_str()?.parse().ok())?;
+            Some((id, pos))
+        })
+        .collect();
     let listed = client.call("list_cast_targets", json!({})).await?;
     let mut candidates: Vec<(u8, f64, u64, String)> = listed["targets"]
         .as_array()
@@ -874,6 +907,24 @@ pub async fn cast_away(
             let id = t["target_id"]
                 .as_u64()
                 .or_else(|| t["target_id"].as_str()?.parse().ok())?;
+            if thermal.is_star_id(&id.to_string())
+                || (cur_sys_id != 0 && id == cur_sys_id)
+            {
+                return None;
+            }
+            if let Some(&pos) = lm_positions.get(&id)
+                && crate::exec::gate::check_destination_star_and_heat(
+                    &thermal,
+                    Some(state.pos),
+                    pos,
+                    0.0,
+                    true,
+                    "cast_away",
+                )
+                .is_err()
+            {
+                return None;
+            }
             let name = t["name"].as_str().unwrap_or("target").to_owned();
             let is_site = kind == "site";
             let tier = match (is_site, d > FAR_M) {
@@ -904,13 +955,24 @@ pub async fn cast_away(
             quote = client.call("get_cast_quote", req.clone()).await.unwrap_or_default();
         }
         if quote_is_clean(&quote, false) {
-            let dest_temp = quote_dest_temp(&quote);
-            if dest_temp.is_some_and(|t| t >= ghost_world::SHADOW_TEMP_K) {
-                let t = dest_temp.unwrap_or(f64::INFINITY);
-                if sunlit_fallback.as_ref().is_none_or(|(best_t, _, _)| t < *best_t) {
-                    sunlit_fallback = Some((t, id, name));
+            let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
+            let pred_temp = quote_dest_temp(&quote).or_else(|| {
+                lm_positions
+                    .get(&id)
+                    .and_then(|&pos| thermal.worst_case_sunlit_k(pos, spread))
+            });
+            if let Some(t) = pred_temp {
+                if t > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+                    && state.external_k <= t + 1.0
+                {
+                    continue;
                 }
-                continue;
+                if t >= ghost_world::SHADOW_TEMP_K {
+                    if sunlit_fallback.as_ref().is_none_or(|(best_t, _, _)| t < *best_t) {
+                        sunlit_fallback = Some((t, id, name));
+                    }
+                    continue;
+                }
             }
             execute_escape_cast(client, req, options).await?;
             return Ok(format!("CastAway to \"{name}\" (target_id {id})"));

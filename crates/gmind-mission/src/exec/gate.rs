@@ -9,19 +9,342 @@
 
 use crate::exec::escape::{Interrupted, break_off, combat_signal, stop_asked};
 use crate::overlay::LocalOverlay;
+use crate::resolve::{add, is_star_object, norm, object_ball_id, parse_vec3, scale, sub};
 use crate::runner::RunOptions;
 use crate::safety::{SafetyLimits, SafetySnapshot, SafetyVerdict, evaluate_preflight};
 use anyhow::{Result, anyhow, bail};
 use ghost_world::Atlas;
 use ghost_world::safety_filter::{
-    ChainState, RiskEnvelope, SafetyCalibration, SafetyContact, chain,
+    ChainState, EXTREME_HEAT_EXTERNAL_K, RiskEnvelope, SafetyCalibration, SafetyContact, chain,
 };
+use ghost_world::shapes::{Vec3, normalize};
+use ghost_world::thermal::{is_sunlight, star_external_temp_k};
 use gmind_client::{GhostClient, KeptGuard, WALLET_COMMANDS, scope_of};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
+
+/// Distance (m) around a star's centre refused unconditionally as a direct star destination even
+/// before frostline calibration.
+pub(crate) const STAR_CENTRE_REFUSAL_M: f64 = 1_000.0;
+
+/// Per-system star geometry, star IDs, and radiative frostline used to reject star targets and
+/// predict worst-case arrival temperature for casts and flights.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SystemStarThermal {
+    pub stars: Vec<Vec3>,
+    pub star_ids: HashSet<String>,
+    pub frostline_m: Option<f64>,
+}
+
+impl SystemStarThermal {
+    /// Seeds stars and frostline from the loaded local `Atlas` for `solar_system_id`.
+    pub(crate) fn from_atlas(atlas: Option<&Atlas>, solar_system_id: u64) -> Self {
+        let mut out = Self::default();
+        if let Some(sys) = atlas.and_then(|a| a.system(solar_system_id)) {
+            out.stars.extend(sys.stars.iter().copied());
+            for lm in &sys.landmarks {
+                let kind = lm.kind.trim().to_ascii_lowercase();
+                if matches!(kind.as_str(), "sun" | "star" | "stellar_object")
+                    && !out.stars.iter().any(|&s| norm(sub(s, lm.position)) <= 1_000.0)
+                {
+                    out.stars.push(lm.position);
+                }
+            }
+            out.frostline_m = sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0);
+        }
+        out
+    }
+
+    /// Merges star positions and star IDs (`ball_id` and `item_id`) from a `list_landmarks` reply.
+    pub(crate) fn ingest_landmarks(&mut self, lm: &Value) {
+        for entry in lm["landmarks"].as_array().into_iter().flatten() {
+            if !is_star_object(entry) {
+                continue;
+            }
+            if let Some(bid) = object_ball_id(entry)
+                && !bid.is_empty()
+            {
+                self.star_ids.insert(bid);
+            }
+            if let Some(iid) = entry["item_id"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| entry["item_id"].as_str().map(str::to_owned))
+                && !iid.is_empty()
+            {
+                self.star_ids.insert(iid);
+            }
+            if let Some(pos) = parse_vec3(&entry["position"])
+                && !self.stars.iter().any(|&s| norm(sub(s, pos)) <= 1_000.0)
+            {
+                self.stars.push(pos);
+            }
+        }
+    }
+
+    /// Infers `frostline_m` from a single sunlit observation `(pos, external_k)` when uncalibrated.
+    pub(crate) fn infer_frostline_from_reading(&mut self, pos: Vec3, external_k: f64) {
+        if self.frostline_m.is_some() || !is_sunlight(external_k) || !external_k.is_finite() {
+            return;
+        }
+        let suns: &[Vec3] = if self.stars.is_empty() {
+            &[[0.0, 0.0, 0.0]]
+        } else {
+            &self.stars
+        };
+        let min_d = suns
+            .iter()
+            .map(|&s| norm(sub(pos, s)))
+            .fold(f64::INFINITY, f64::min);
+        if !min_d.is_finite() || min_d <= 1.0 {
+            return;
+        }
+        let guess_m = 1.0e12;
+        let light: Vec<(f64, f64, f64)> = suns
+            .iter()
+            .map(|&s| (guess_m, norm(sub(pos, s)).max(1.0), f64::INFINITY))
+            .collect();
+        let guess_k = star_external_temp_k(&light);
+        if guess_k > 0.0 && guess_k.is_finite() {
+            let fl = guess_m * (external_k / guess_k).powi(2);
+            if fl.is_finite() && fl > 0.0 {
+                self.frostline_m = Some(fl);
+            }
+        }
+    }
+
+    /// Returns `true` when `id` matches a known star `ball_id` or `item_id` in this system.
+    pub(crate) fn is_star_id(&self, id: &str) -> bool {
+        let trimmed = id.trim();
+        !trimmed.is_empty() && self.star_ids.contains(trimmed)
+    }
+
+    /// Returns `true` when `pos` sits directly on a known star's centre (within
+    /// `STAR_CENTRE_REFUSAL_M`).
+    pub(crate) fn is_star_centre(&self, pos: Vec3) -> bool {
+        self.stars
+            .iter()
+            .any(|&s| norm(sub(pos, s)) <= STAR_CENTRE_REFUSAL_M)
+    }
+
+    /// Worst-case sunlit external temperature (K) within `spread_m` of `pos` (moving `spread_m`
+    /// closer to each star, clamped to 1 m). Returns `None` when `frostline_m` is unknown.
+    pub(crate) fn worst_case_sunlit_k(&self, pos: Vec3, spread_m: f64) -> Option<f64> {
+        let frostline_m = self.frostline_m.filter(|f| f.is_finite() && *f > 0.0)?;
+        let suns: &[Vec3] = if self.stars.is_empty() {
+            &[[0.0, 0.0, 0.0]]
+        } else {
+            &self.stars
+        };
+        let s = spread_m.max(0.0);
+        let light: Vec<(f64, f64, f64)> = suns
+            .iter()
+            .map(|&star| {
+                let d = (norm(sub(pos, star)) - s).max(1.0);
+                (frostline_m, d, f64::INFINITY)
+            })
+            .collect();
+        Some(star_external_temp_k(&light))
+    }
+}
+
+/// Parses a Kelvin temperature (such as `"73 K"` or `"1,246.6 K"`) from a `get_map_info` reply for
+/// a celestial (`item_id != 0`), checking `header`, `chips`, and `properties`.
+pub(crate) fn parse_map_info_local_temp_k(info: &Value) -> Option<f64> {
+    fn parse_k_str(raw: &str) -> Option<f64> {
+        let trimmed = raw.trim();
+        let num_part = trimmed
+            .strip_suffix(" K")
+            .or_else(|| trimmed.strip_suffix("K"))?
+            .trim()
+            .replace(',', "");
+        let k = num_part.parse::<f64>().ok()?;
+        (k.is_finite() && k > 3.5 && k < 50_000.0).then_some(k)
+    }
+
+    // Prefer an explicitly labeled "Local Temperature" / "Temperature" chip first.
+    for arr_key in ["header", "chips", "properties"] {
+        if let Some(arr) = info[arr_key].as_array() {
+            for chip in arr {
+                let label = chip["label"]
+                    .as_str()
+                    .or_else(|| chip["caption"].as_str())
+                    .or_else(|| chip["name"].as_str())
+                    .or_else(|| chip["key"].as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if label.contains("temp")
+                    && let Some(val) = chip["text"]
+                        .as_str()
+                        .or_else(|| chip["value"].as_str())
+                        .and_then(parse_k_str)
+                        .or_else(|| {
+                            chip["value"]
+                                .as_f64()
+                                .filter(|k| k.is_finite() && *k > 3.5 && *k < 50_000.0)
+                        })
+                {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    // Fallback: any chip text ending in " K" (e.g. header chips with empty caption).
+    for arr_key in ["header", "chips"] {
+        if let Some(arr) = info[arr_key].as_array() {
+            for chip in arr {
+                if let Some(val) = chip["text"]
+                    .as_str()
+                    .or_else(|| chip.as_str())
+                    .and_then(parse_k_str)
+                {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves star positions, star IDs, and `frostline_m` for `solar_system_id`:
+/// 1. Loaded local `Atlas` / `landmarks.json` (`frostline_m` + `stars`).
+/// 2. Live `list_landmarks({})` for star positions & IDs.
+/// 3. Single-reading sunlit inference from `(here, current_external_k)` when currently sunlit.
+/// 4. When still uncalibrated and `probe_map_temp` is true (e.g. first visit while in shade),
+///    queries `get_map_info` for one non-star celestial with a known landmark position and
+///    calibrates `frostline_m` from its `Local Temperature` chip.
+pub(crate) async fn resolve_system_star_thermal(
+    client: &mut impl GhostClient,
+    solar_system_id: u64,
+    atlas: Option<&Atlas>,
+    here: Option<Vec3>,
+    current_external_k: f64,
+    probe_map_temp: bool,
+) -> SystemStarThermal {
+    let mut thermal = SystemStarThermal::from_atlas(atlas, solar_system_id);
+    let mut landmark_entries: Vec<Value> = Vec::new();
+    if let Ok(lm) = client.call("list_landmarks", json!({})).await {
+        thermal.ingest_landmarks(&lm);
+        if let Some(arr) = lm["landmarks"].as_array() {
+            landmark_entries = arr.clone();
+        }
+    }
+    if let Some(pos) = here {
+        thermal.infer_frostline_from_reading(pos, current_external_k);
+    }
+    if thermal.frostline_m.is_none()
+        && probe_map_temp
+        && !landmark_entries.is_empty()
+        && let Ok(sys_map) = client.call("get_map_info", json!({"system": ""})).await
+        && let Some(cels) = sys_map["celestials"].as_array()
+    {
+        for cel in cels {
+            if is_star_object(cel) {
+                continue;
+            }
+            let cel_kind = cel["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+            if matches!(cel_kind.as_str(), "asteroid_belt" | "asteroid_belt_cluster" | "trojan") {
+                continue;
+            }
+            let Some(cel_id) = cel["item_id"]
+                .as_u64()
+                .or_else(|| cel["item_id"].as_str().and_then(|s| s.parse().ok()))
+                .filter(|&id| id != 0)
+            else {
+                continue;
+            };
+            let cel_name = cel["name"].as_str().unwrap_or("").trim();
+            let lm_pos = landmark_entries.iter().find_map(|lm| {
+                if is_star_object(lm) {
+                    return None;
+                }
+                let id_hit = lm["item_id"]
+                    .as_u64()
+                    .or_else(|| lm["item_id"].as_str().and_then(|s| s.parse().ok()))
+                    == Some(cel_id)
+                    || object_ball_id(lm).and_then(|b| b.parse::<u64>().ok()) == Some(cel_id);
+                let name_hit = !cel_name.is_empty()
+                    && lm["name"]
+                        .as_str()
+                        .is_some_and(|n| n.trim().eq_ignore_ascii_case(cel_name));
+                (id_hit || name_hit).then(|| parse_vec3(&lm["position"])).flatten()
+            });
+            let Some(pos) = lm_pos else {
+                continue;
+            };
+            let Ok(cel_info) = client
+                .call("get_map_info", json!({"system": "", "item_id": cel_id}))
+                .await
+            else {
+                continue;
+            };
+            if let Some(local_k) = parse_map_info_local_temp_k(&cel_info) {
+                // Local Temperature is the radiative space temperature at this celestial's orbit.
+                let suns: &[Vec3] = if thermal.stars.is_empty() {
+                    &[[0.0, 0.0, 0.0]]
+                } else {
+                    &thermal.stars
+                };
+                let min_d = suns
+                    .iter()
+                    .map(|&s| norm(sub(pos, s)))
+                    .fold(f64::INFINITY, f64::min);
+                if min_d.is_finite() && min_d > 1_000.0 {
+                    let guess_m = 1.0e12;
+                    let light: Vec<(f64, f64, f64)> = suns
+                        .iter()
+                        .map(|&s| (guess_m, norm(sub(pos, s)).max(1.0), f64::INFINITY))
+                        .collect();
+                    let guess_k = star_external_temp_k(&light);
+                    if guess_k > 0.0 && guess_k.is_finite() {
+                        let fl = guess_m * (local_k / guess_k).powi(2);
+                        if fl.is_finite() && fl > 0.0 {
+                            thermal.frostline_m = Some(fl);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    thermal
+}
+
+/// Checks whether a movement endpoint `dest` (with optional `spread_m` for casts) is forbidden
+/// because it lands on a star or in extreme star heat (`> EXTREME_HEAT_EXTERNAL_K`).
+///
+/// Escapes (`is_fleeing == true`) from a ship already in extreme star heat are allowed when `dest`
+/// is strictly cooler than `here` (moving away from the star toward survivable space).
+pub(crate) fn check_destination_star_and_heat(
+    thermal: &SystemStarThermal,
+    here: Option<Vec3>,
+    dest: Vec3,
+    spread_m: f64,
+    is_fleeing: bool,
+    context: &str,
+) -> Result<Option<f64>> {
+    if thermal.is_star_centre(dest) {
+        bail!("{context} refused: destination is a star");
+    }
+    let Some(pred_k) = thermal.worst_case_sunlit_k(dest, spread_m) else {
+        return Ok(None);
+    };
+    if pred_k > EXTREME_HEAT_EXTERNAL_K {
+        let escaping_cooler = is_fleeing
+            && here
+                .and_then(|h| thermal.worst_case_sunlit_k(h, 0.0))
+                .is_some_and(|here_k| here_k > EXTREME_HEAT_EXTERNAL_K && pred_k < here_k - 1.0);
+        if !escaping_cooler {
+            bail!(
+                "{context} refused: destination is in extreme star heat ({pred_k:.0} K > {EXTREME_HEAT_EXTERNAL_K:.0} K)"
+            );
+        }
+    }
+    Ok(Some(pred_k))
+}
 
 /// Commands that only halt or disarm an active actuator and can never widen mission authority.
 /// Intentionally excludes `deactivate_module` because lowering the Displacement Shield uses
@@ -90,6 +413,19 @@ impl CutReason {
     }
 }
 
+/// Passively observed spatial/star state inside `GuardedClient` so every outgoing movement RPC
+/// enforces star-target and extreme-star-heat safety without disturbing mock call queues.
+#[derive(Debug, Default)]
+struct MovementGateState {
+    solar_system_id: u64,
+    position: Option<Vec3>,
+    stale_sys_pos: Option<(u64, Vec3)>,
+    external_k: Option<f64>,
+    thermal: SystemStarThermal,
+    suns_queried: bool,
+    plotted_dest: Option<(Vec3, f64)>,
+}
+
 /// Shared runtime policy enforced on a `GuardedClient` and every `beside()` connection it opens.
 #[derive(Clone)]
 struct GatePolicy {
@@ -98,6 +434,7 @@ struct GatePolicy {
     options: RunOptions,
     cast_committed: Arc<Mutex<bool>>,
     defer_combat_signal: bool,
+    movement: Arc<Mutex<MovementGateState>>,
 }
 
 impl GatePolicy {
@@ -144,6 +481,174 @@ impl GatePolicy {
         *self.cast_committed.lock().unwrap_or_else(PoisonError::into_inner) = committed;
     }
 
+    fn observe_reply(&self, command: &str, arguments: &Value, reply: &Value) {
+        let mut mv = self.movement.lock().unwrap_or_else(PoisonError::into_inner);
+        match command {
+            "get_ship_state" => {
+                let mut switched = false;
+                if let Some(sys) = reply["solar_system_id"].as_u64()
+                    && sys != 0
+                    && sys != mv.solar_system_id
+                {
+                    let prev_sys = mv.solar_system_id;
+                    let prev_pos = mv.position;
+                    mv.solar_system_id = sys;
+                    mv.thermal = SystemStarThermal::from_atlas(self.options.atlas.as_ref(), sys);
+                    mv.suns_queried = false;
+                    mv.plotted_dest = None;
+                    mv.external_k = None;
+                    mv.position = None;
+                    mv.stale_sys_pos = prev_pos.filter(|_| prev_sys != 0).map(|p| (sys, p));
+                    switched = true;
+                }
+                if let Some(pos) = parse_vec3(&reply["position"]) {
+                    let is_stale = mv.stale_sys_pos.is_some_and(|(stale_sys, stale_pos)| {
+                        stale_sys == mv.solar_system_id && norm(sub(pos, stale_pos)) < 1_000.0
+                    });
+                    if is_stale {
+                        return;
+                    }
+                    if !switched {
+                        mv.stale_sys_pos = None;
+                    }
+                    mv.position = Some(pos);
+                    if let Some(ext) = mv.external_k {
+                        mv.thermal.infer_frostline_from_reading(pos, ext);
+                    }
+                }
+            }
+            "get_temperature" => {
+                if let Some(ext) = reply["external"].as_f64().filter(|k| k.is_finite()) {
+                    mv.external_k = Some(ext);
+                    if let Some(pos) = mv.position {
+                        mv.thermal.infer_frostline_from_reading(pos, ext);
+                    }
+                }
+            }
+            "list_landmarks" => {
+                mv.thermal.ingest_landmarks(reply);
+                let queried_suns = match arguments["kind"].as_str().map(str::trim) {
+                    None | Some("") => true,
+                    Some(k) => matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "sun" | "star" | "stellar_object"
+                    ),
+                };
+                if queried_suns && reply["landmarks"].as_array().is_some() {
+                    mv.suns_queried = true;
+                }
+            }
+            "cast_plot" => {
+                if let (Some(here), Some(dir), Some(dist)) = (
+                    mv.position,
+                    parse_vec3(&reply["plot"]["direction"]).and_then(normalize),
+                    reply["plot"]["quote"]["distance"]
+                        .as_f64()
+                        .filter(|d| d.is_finite() && *d > 0.0),
+                ) {
+                    let spread = reply["plot"]["quote"]["landing_spread"]
+                        .as_f64()
+                        .unwrap_or(0.0);
+                    mv.plotted_dest = Some((add(here, scale(dir, dist)), spread));
+                }
+            }
+            "cast_abort" => {
+                mv.plotted_dest = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn needs_star_lookup(&self, command: &str, arguments: &Value) -> bool {
+        if !matches!(
+            command,
+            "fly_to"
+                | "approach"
+                | "orbit"
+                | "keep_at_range"
+                | "warp_to"
+                | "dock"
+                | "jump"
+                | "cast_plot"
+                | "deploy_cast"
+                | "cast_commit"
+        ) {
+            return false;
+        }
+        let mv = self.movement.lock().unwrap_or_else(PoisonError::into_inner);
+        if mv.suns_queried {
+            return false;
+        }
+        let has_obj_id = extract_nonzero_id(arguments, "ball_id").is_some()
+            || extract_nonzero_id(arguments, "target_id").is_some();
+        let has_coords = extract_xyz(arguments).is_some() || mv.plotted_dest.is_some();
+        has_obj_id || has_coords
+    }
+
+    fn check_movement(&self, command: &str, arguments: &Value) -> Result<()> {
+        if !matches!(
+            command,
+            "fly_to"
+                | "approach"
+                | "orbit"
+                | "keep_at_range"
+                | "warp_to"
+                | "dock"
+                | "jump"
+                | "cast_plot"
+                | "deploy_cast"
+                | "cast_commit"
+        ) {
+            return Ok(());
+        }
+        let mv = self.movement.lock().unwrap_or_else(PoisonError::into_inner);
+        // 1. Refuse any object target ID known to be a star.
+        for key in ["ball_id", "target_id"] {
+            if let Some(id) = extract_nonzero_id(arguments, key) {
+                if mv.thermal.is_star_id(&id) {
+                    bail!("movement gate refused {command}: {key} {id} is a star");
+                }
+                if matches!(command, "cast_plot" | "deploy_cast")
+                    && mv.solar_system_id != 0
+                    && id.parse::<u64>().ok() == Some(mv.solar_system_id)
+                {
+                    bail!(
+                        "movement gate refused {command}: target_id {id} is the current solar system"
+                    );
+                }
+            }
+        }
+        // 2. Refuse any coordinate endpoint (or plotted cast destination on cast_commit) that sits
+        //    on a star or in extreme star heat (> 800 K), keeping escapes toward cooler space open.
+        if let Some(dest) = extract_xyz(arguments) {
+            let allow_star_here = command == "fly_to"
+                && mv.position
+                    .is_some_and(|h| mv.thermal.is_star_centre(h));
+            if !allow_star_here {
+                check_destination_star_and_heat(
+                    &mv.thermal,
+                    mv.position,
+                    dest,
+                    0.0,
+                    self.options.is_fleeing,
+                    &format!("movement gate ({command})"),
+                )?;
+            }
+        } else if command == "cast_commit"
+            && let Some((dest, spread)) = mv.plotted_dest
+        {
+            check_destination_star_and_heat(
+                &mv.thermal,
+                mv.position,
+                dest,
+                spread,
+                self.options.is_fleeing,
+                "movement gate (cast_commit)",
+            )?;
+        }
+        Ok(())
+    }
+
     /// Checks whether control-file/stack stop or an urgent Pipe 1 combat event requires cutting
     /// this step before issuing a non-observe command.
     fn pending_cut(&self, command: &str, arguments: &Value) -> Option<CutReason> {
@@ -188,6 +693,7 @@ impl<'a, G: GhostClient> GuardedClient<'a, G> {
                 options: options.clone(),
                 cast_committed: Arc::default(),
                 defer_combat_signal,
+                movement: Arc::default(),
             },
         }
     }
@@ -196,6 +702,24 @@ impl<'a, G: GhostClient> GuardedClient<'a, G> {
     pub(crate) fn cut_reason(&self) -> Option<CutReason> {
         self.policy.latched()
     }
+}
+
+fn extract_nonzero_id(arguments: &Value, key: &str) -> Option<String> {
+    let val = arguments.get(key)?;
+    if let Some(n) = val.as_u64() {
+        return (n != 0).then(|| n.to_string());
+    }
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(str::to_owned)
+}
+
+fn extract_xyz(arguments: &Value) -> Option<Vec3> {
+    let x = arguments.get("x")?.as_f64()?;
+    let y = arguments.get("y")?.as_f64()?;
+    let z = arguments.get("z")?.as_f64()?;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
 }
 
 async fn guarded_call<G: GhostClient>(
@@ -214,8 +738,22 @@ async fn guarded_call<G: GhostClient>(
         policy.latch(cut.clone());
         return Err(cut.into_error());
     }
-    let res = inner.call(command, arguments).await;
-    if res.is_ok() {
+    if policy.needs_star_lookup(command, &arguments) {
+        let sun_query = json!({"kind": "sun"});
+        if let Ok(lm) = inner.call("list_landmarks", sun_query.clone()).await {
+            policy.observe_reply("list_landmarks", &sun_query, &lm);
+        }
+    }
+    if let Err(err) = policy.check_movement(command, &arguments) {
+        if command == "cast_commit" {
+            let _ = inner.call("cast_abort", json!({})).await;
+            policy.observe_reply("cast_abort", &Value::Null, &Value::Null);
+        }
+        return Err(err);
+    }
+    let res = inner.call(command, arguments.clone()).await;
+    if let Ok(ref val) = res {
+        policy.observe_reply(command, &arguments, val);
         if command == "cast_commit" {
             policy.set_cast_committed(true);
         } else if command == "cast_abort" {
@@ -235,8 +773,21 @@ async fn guarded_call_batch<G: GhostClient>(
     }
     for (command, arguments) in calls {
         policy.check_scope(command, arguments)?;
+        if policy.needs_star_lookup(command, arguments) {
+            let sun_query = json!({"kind": "sun"});
+            if let Ok(lm) = inner.call("list_landmarks", sun_query.clone()).await {
+                policy.observe_reply("list_landmarks", &sun_query, &lm);
+            }
+        }
+        policy.check_movement(command, arguments)?;
     }
-    inner.call_batch(calls).await
+    let results = inner.call_batch(calls).await?;
+    for ((command, arguments), res) in calls.iter().zip(&results) {
+        if let Ok(val) = res {
+            policy.observe_reply(command, arguments, val);
+        }
+    }
+    Ok(results)
 }
 
 async fn guarded_wait_event<G: GhostClient>(
@@ -1047,5 +1598,212 @@ mod tests {
         let err = check_step_snapshot(&mut client, &snap, 0.0, &limits, &options).unwrap_err();
         assert!(!err.is_empty(), "non-tribe shooter in combat game_message must fail closed");
         assert!(signals.tells_of_hit(), "non-tribe hit flag must stay set after fail-closed refusal");
+    }
+
+    #[tokio::test]
+    async fn movement_gate_refuses_star_by_id_name_and_coordinates_across_movement_kinds() {
+        use gmind_client::MockClient;
+
+        let mut atlas = Atlas::default();
+        let sys = atlas.system_mut(30000001);
+        sys.system_name = "SYS-STAR".into();
+        sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        sys.frostline_m = Some(2.92e10);
+
+        let make_mock = || {
+            let mut m = MockClient::new();
+            m.set_default(
+                "get_ship_state",
+                json!({
+                    "in_space": true,
+                    "ball_id": "self-1",
+                    "solar_system_id": 30000001,
+                    "position": [1.478e11, 0.0, 0.0],
+                    "speed": 0.0
+                }),
+            );
+            m.set_default(
+                "get_temperature",
+                json!({"external": 66.7, "internal": 60.0, "overheat_at": 500.0}),
+            );
+            m.set_default(
+                "list_landmarks",
+                json!({
+                    "solar_system_id": 30000001,
+                    "solar_system_name": "SYS-STAR",
+                    "landmarks": [
+                        {"kind": "sun", "ball_id": "40000100", "item_id": 40000100, "name": "SYS-STAR", "position": [0.0, 0.0, 0.0]}
+                    ]
+                }),
+            );
+            m.set_default("fly_to", json!({"ok": true}));
+            m.set_default("dock", json!({"ok": true}));
+            m.set_default("jump", json!({"ok": true}));
+            m.set_default("approach", json!({"ok": true}));
+            m.set_default("cast_plot", json!({"ok": true}));
+            m.set_default("deploy_cast", json!({"ok": true}));
+            m
+        };
+
+        let opts = RunOptions {
+            atlas: Some(atlas.clone()),
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+
+        // 1. Star by ID refused across fly_to, approach, dock, jump, cast_plot, deploy_cast.
+        for (cmd, args) in [
+            ("fly_to", json!({"ball_id": "40000100", "distance": 200.0})),
+            ("approach", json!({"ball_id": "40000100"})),
+            ("dock", json!({"ball_id": 40000100})),
+            ("jump", json!({"ball_id": "40000100"})),
+            ("cast_plot", json!({"target_id": 40000100})),
+            ("deploy_cast", json!({"target_id": 40000100})),
+        ] {
+            let mut m = make_mock();
+            let mut gate = GuardedClient::new(&mut m, &opts, false);
+            let _ = gate.call("get_ship_state", json!({})).await.unwrap();
+            let err = gate
+                .call(cmd, args)
+                .await
+                .expect_err(&format!("{cmd} targeting star ID must be refused"))
+                .to_string();
+            assert!(err.contains("star"), "{cmd}: {err}");
+            assert!(
+                m.history().iter().all(|c| c.command != cmd),
+                "{cmd} must never reach inner client"
+            );
+        }
+
+        // 2. Current solar system ID on cast_plot / deploy_cast refused.
+        for cmd in ["cast_plot", "deploy_cast"] {
+            let mut m = make_mock();
+            let mut gate = GuardedClient::new(&mut m, &opts, false);
+            let _ = gate.call("get_ship_state", json!({})).await.unwrap();
+            let err = gate
+                .call(cmd, json!({"target_id": 30000001}))
+                .await
+                .expect_err(&format!("{cmd} targeting current system ID must be refused"))
+                .to_string();
+            assert!(err.contains("current solar system"), "{cmd}: {err}");
+        }
+
+        // 3. Star coordinates ([0,0,0]) and extreme-heat coordinates ([4.23e8,0,0] = 1,246 K) refused
+        //    for fly_to, cast_plot, and deploy_cast.
+        for point in [[0.0, 0.0, 0.0], [4.23e8, 0.0, 0.0]] {
+            for cmd in ["fly_to", "cast_plot", "deploy_cast"] {
+                let mut m = make_mock();
+                let mut gate = GuardedClient::new(&mut m, &opts, false);
+                let _ = gate.call("get_ship_state", json!({})).await.unwrap();
+                let err = gate
+                    .call(
+                        cmd,
+                        json!({"target_id": 0, "x": point[0], "y": point[1], "z": point[2], "distance": 50.0}),
+                    )
+                    .await
+                    .expect_err(&format!("{cmd} to {point:?} must be refused"))
+                    .to_string();
+                assert!(
+                    err.contains("star") || err.contains("extreme star heat"),
+                    "{cmd} {point:?}: {err}"
+                );
+            }
+        }
+
+        // 4. Escape exception: a ship ALREADY in 1,246 K star heat fleeing to a cooler point
+        //    ([8.0e8, 0, 0] = 906 K < 1,246 K) is allowed, while moving closer to the star is refused.
+        let mut flee_mock = make_mock();
+        flee_mock.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "ball_id": "self-1",
+                "solar_system_id": 30000001,
+                "position": [4.23e8, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        let flee_opts = RunOptions {
+            atlas: Some(atlas),
+            is_fleeing: true,
+            ..RunOptions::default()
+        };
+        let mut flee_gate = GuardedClient::new(&mut flee_mock, &flee_opts, false);
+        let _ = flee_gate.call("get_ship_state", json!({})).await.unwrap();
+        assert!(
+            flee_gate
+                .call(
+                    "fly_to",
+                    json!({"ball_id": 0, "x": 8.0e8, "y": 0.0, "z": 0.0, "distance": 50.0})
+                )
+                .await
+                .is_ok(),
+            "escape moving strictly farther/cooler from star must be allowed"
+        );
+        assert!(
+            flee_gate
+                .call(
+                    "fly_to",
+                    json!({"ball_id": 0, "x": 2.0e8, "y": 0.0, "z": 0.0, "distance": 50.0})
+                )
+                .await
+                .is_err(),
+            "even during escape, moving closer/hotter toward the star must be refused"
+        );
+
+        // 5. Filtered list_landmarks({"kind": "stargate"}) must NOT suppress the sun lookup, and
+        //    switching solar_system_id must clear external_k / ignore stale pre-jump position so
+        //    the previous system's heat never poisons the new system's frostline.
+        let mut seq_mock = MockClient::new();
+        seq_mock.set_default("fly_to", json!({"ok": true}));
+        seq_mock.push_reply(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30000001, "position": [1.0e11, 0.0, 0.0], "speed": 0.0}),
+        );
+        // Second get_ship_state switches to system 30000002 while still carrying the old position.
+        seq_mock.push_reply(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 30000002, "position": [1.0e11, 0.0, 0.0], "speed": 0.0}),
+        );
+        seq_mock.push_reply(
+            "get_temperature",
+            json!({"external": 600.0, "internal": 100.0, "overheat_at": 500.0}),
+        );
+        // First list_landmarks is stargate-only (no suns).
+        seq_mock.push_reply(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "stargate", "ball_id": "60000100", "name": "SYS-B", "position": [1.0e12, 0.0, 0.0]}]}),
+        );
+        // Next list_landmarks (triggered by GuardedClient's sun lookup) returns the star.
+        seq_mock.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "sun", "ball_id": "40000100", "item_id": 40000100, "name": "SYS-A", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        let plain_opts = RunOptions::default();
+        let mut seq_gate = GuardedClient::new(&mut seq_mock, &plain_opts, false);
+        let _ = seq_gate.call("get_ship_state", json!({})).await.unwrap();
+        let _ = seq_gate.call("get_temperature", json!({})).await.unwrap();
+        let _ = seq_gate
+            .call("list_landmarks", json!({"kind": "stargate"}))
+            .await
+            .unwrap();
+        let star_err = seq_gate
+            .call("fly_to", json!({"ball_id": "40000100", "distance": 200.0}))
+            .await
+            .expect_err("stargate-only list_landmarks must not suppress star lookup")
+            .to_string();
+        assert!(star_err.contains("star"), "{star_err}");
+
+        // Now jump to system 30000002 while get_ship_state still carries the old position [1e11,0,0]
+        // and external_k from system 30000001 was 600 K (which would imply frostline 1.6e12 m!).
+        // A safe fly_to at [5e10, 0, 0] in cold system 30000002 must NOT be poisoned by system 1's 600 K.
+        let _ = seq_gate.call("get_ship_state", json!({})).await.unwrap();
+        assert!(
+            seq_gate
+                .call("fly_to", json!({"ball_id": 0, "x": 5.0e10, "y": 0.0, "z": 0.0, "distance": 50.0}))
+                .await
+                .is_ok(),
+            "old system external_k and stale pre-jump pos must not poison new system frostline"
+        );
     }
 }

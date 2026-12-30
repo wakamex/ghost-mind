@@ -1279,6 +1279,25 @@ async fn travel_styled(
         ensure_within_travel(dist)?;
         let destination = near_side(to, here);
         ctx.options.check_destination(snap.solar_system_id, destination)?;
+        if hops == 0 {
+            let thermal = crate::exec::gate::resolve_system_star_thermal(
+                client,
+                snap.solar_system_id,
+                ctx.options.atlas.as_ref(),
+                snap.position,
+                snap.external_k,
+                false,
+            )
+            .await;
+            crate::exec::gate::check_destination_star_and_heat(
+                &thermal,
+                snap.position,
+                destination,
+                0.0,
+                ctx.options.is_fleeing,
+                "travel",
+            )?;
+        }
         let company = Box::pin(see_company(client, &snap, &ctx.limits)).await;
         let danger_at = |place: Vec3| company.as_ref().map(|c| c.danger_at(place)).filter(Exposure::must_leave);
         if let Some(danger) = danger_at(destination) {

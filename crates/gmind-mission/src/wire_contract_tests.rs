@@ -872,11 +872,11 @@ async fn sigils_point_cast_splits_on_miss_risk_and_refuses_caustics_or_system_ed
     );
     client.push_reply(
         "get_cast_quote",
-        json!({"castable": true, "arrival": 0.99, "miss_chance": 0.18, "landing_spread": 500.0}),
+        json!({"castable": true, "arrival": 0.99, "miss_chance": 0.18, "landing_spread": 500.0, "external_k": 3.0}),
     );
     client.set_default(
         "get_cast_quote",
-        json!({"castable": true, "arrival": 1.0, "miss_chance": 0.0, "landing_spread": 50.0}),
+        json!({"castable": true, "arrival": 1.0, "miss_chance": 0.0, "landing_spread": 50.0, "external_k": 3.0}),
     );
     // Two legs: each aligns then lands.
     for _ in 0..2 {
@@ -1219,7 +1219,8 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
             "miss_chance": 0.15,
             "break_chance": null,
             "break_warning": null,
-            "landing_spread": 200.0
+            "landing_spread": 200.0,
+            "external_k": 3.0
         }),
     );
     split_client.set_default(
@@ -1229,7 +1230,8 @@ async fn build_3871971_break_chance_break_warning_held_still_locus_and_other_fue
             "arrival": 1.0,
             "break_chance": 0.0,
             "break_warning": false,
-            "landing_spread": 40.0
+            "landing_spread": 40.0,
+            "external_k": 3.0
         }),
     );
     // Leg 1: self-turning emitter reports aligning=false while off_rad drops 0.8 -> 0.3 -> aligned=true.

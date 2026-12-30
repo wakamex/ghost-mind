@@ -2808,6 +2808,50 @@ async fn position_based_star_heat_forecast_starts_escape_before_temperature_upda
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn stale_position_after_system_change_does_not_trigger_false_star_heat_escape() {
+    // Replays a mixed post-jump report where solar_system_id changes from SYS_A to SYS_B while
+    // get_ship_state still carries SYS_A's position ([1.45e9, 0, 0]) for 3 s before reporting the
+    // real SYS_B position ([1.0e12, 0, 0], cold outer space). SYS_B has frostline_m = 1e11 m so
+    // [1.45e9, 0, 0] would read 1,246 K if not ignored until position updates in the new system.
+    let (mut game, _) = game_at_rest();
+    game.position = [1.45e9, 0.0, 0.0];
+    game.fit_cast_gear();
+    game.later = vec![
+        (2.0, |g| {
+            g.ship.solar_system_id = crate::exec::leap_game::SYS_B;
+            // Position stays identical to SYS_A for 3 s (mixed report).
+        }),
+        (5.0, |g| {
+            // Real SYS_B position arrives in cold outer space.
+            g.position = [1.0e12, 0.0, 0.0];
+        }),
+    ];
+    let dir = temp_dir("stale_pos_after_system_change");
+    let mut atlas = ghost_world::Atlas::default();
+    let sys_b = atlas.system_mut(crate::exec::leap_game::SYS_B);
+    sys_b.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    sys_b.frostline_m = Some(1.0e11);
+    atlas.save(&dir.join("atlas.json")).unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 15, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        escapes(&log).is_empty(),
+        "stale position from prior system must not trigger a false star-heat escape: {:?}",
+        escapes(&log)
+    );
+    assert!(
+        named(&log, "loss_forecast").is_empty(),
+        "stale position from prior system must not emit a false loss_forecast: {:?}",
+        named(&log, "loss_forecast")
+    );
+    assert!(
+        game.casts.is_empty(),
+        "stale position from prior system must not trigger an escape cast"
+    );
+}
+
 
 
 

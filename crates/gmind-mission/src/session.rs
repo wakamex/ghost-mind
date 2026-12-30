@@ -1014,6 +1014,11 @@ struct Session<'a, G: GhostClient> {
     sheet_tracker: CharacterSheetTracker,
     loss_forecast: LossForecastTracker,
     last_space_pos: Option<(u64, [f64; 3])>,
+    /// Set when `solar_system_id` switches while `get_ship_state` still carries the previous
+    /// system's position vector (observed for ~3 s after inter-system casts); clears once the
+    /// position moves at least 1 km in the new system so stale coordinates never trigger a false
+    /// star-heat escape or `loss_forecast`.
+    stale_sys_pos: Option<(u64, [f64; 3])>,
     position_forecast_active: bool,
     sheet_seen: Option<Instant>,
     nest_seen: Option<Instant>,
@@ -2031,6 +2036,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             sheet_tracker: CharacterSheetTracker::default(),
             loss_forecast: LossForecastTracker::default(),
             last_space_pos: None,
+            stale_sys_pos: None,
             position_forecast_active: false,
             sheet_seen: None,
             nest_seen: None,
@@ -4615,12 +4621,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
             options.log_decision("cast_completed", passive_cast(from, landed_in, now));
             self.ship.rested_in_shade = false;
         }
+        let stale_pos_here = snap.position.is_some_and(|pos| {
+            let switched_same_pos = was_in.is_some_and(|prev_sys| {
+                prev_sys != 0
+                    && snap.solar_system_id != 0
+                    && prev_sys != snap.solar_system_id
+                    && self
+                        .ship
+                        .place
+                        .is_some_and(|prev_pos| norm(sub(pos, prev_pos)) < 1_000.0)
+            });
+            let latched_stale = self.stale_sys_pos.is_some_and(|(stale_sys, stale_pos)| {
+                stale_sys == snap.solar_system_id && norm(sub(pos, stale_pos)) < 1_000.0
+            });
+            switched_same_pos || latched_stale
+        });
         let off_target_hot = snap.external_k >= snap.overheat_at_k
-            || snap.position.and_then(|pos| {
-                self.atlas
-                    .predicted_sunlit_k(snap.solar_system_id, pos)
-            })
-            .is_some_and(|k| k >= snap.overheat_at_k);
+            || (!stale_pos_here
+                && snap
+                    .position
+                    .and_then(|pos| self.atlas.predicted_sunlit_k(snap.solar_system_id, pos))
+                    .is_some_and(|k| k >= snap.overheat_at_k));
         if self.signals.take_cast_off_target()
             && snap.in_space
             && !snap.is_shaded(self.options.limits.sunlit_k)
@@ -4711,23 +4732,48 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws) {
             self.save_atlas();
         }
-        let just_arrived = snap.since_landing_s.is_some_and(|s| s < 5.0)
-            || snap.position.zip(self.last_space_pos).is_some_and(|(pos, (prev_sys, prev_pos))| {
-                (prev_sys != 0 && system != 0 && prev_sys != system)
-                    || norm(sub(pos, prev_pos)) >= 50_000.0
-            });
+        let mut pos_stale_for_system = false;
         if snap.in_space
+            && system != 0
+            && let Some(pos) = snap.position
+        {
+            if let Some((stale_sys, stale_pos)) = self.stale_sys_pos {
+                if stale_sys == system && norm(sub(pos, stale_pos)) < 1_000.0 {
+                    pos_stale_for_system = true;
+                } else {
+                    self.stale_sys_pos = None;
+                }
+            }
+            if !pos_stale_for_system
+                && let Some((prev_sys, prev_pos)) = self.last_space_pos
+                && prev_sys != 0
+                && prev_sys != system
+                && norm(sub(pos, prev_pos)) < 1_000.0
+            {
+                self.stale_sys_pos = Some((system, prev_pos));
+                pos_stale_for_system = true;
+            }
+        }
+        let just_arrived = !pos_stale_for_system
+            && (snap.since_landing_s.is_some_and(|s| s < 5.0)
+                || snap.position.zip(self.last_space_pos).is_some_and(|(pos, (prev_sys, prev_pos))| {
+                    (prev_sys != 0 && system != 0 && prev_sys != system)
+                        || norm(sub(pos, prev_pos)) >= 50_000.0
+                }));
+        if !pos_stale_for_system
+            && snap.in_space
             && system != 0
             && let Some(pos) = snap.position
         {
             self.last_space_pos = Some((system, pos));
         }
-        if system != 0 {
+        if system != 0 && !pos_stale_for_system {
             self.atlas.system_mut(system).record_sunlight(&ws);
         }
         self.atlas.populate_world_state(system, &mut ws);
         self.position_forecast_active = false;
-        if snap.in_space
+        if !pos_stale_for_system
+            && snap.in_space
             && !ws.docked
             && system != 0
             && let Some(pos) = snap.position

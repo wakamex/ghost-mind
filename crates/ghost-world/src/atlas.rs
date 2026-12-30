@@ -81,6 +81,8 @@ pub struct AtlasLandmark {
     pub to_system_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frostline_m: Option<f64>,
 }
 
 /// Per-system entry inside a shared `landmarks.json` file.
@@ -88,6 +90,8 @@ pub struct AtlasLandmark {
 pub struct SystemLandmarksEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frostline_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landmarks: Vec<AtlasLandmark>,
 }
@@ -119,6 +123,8 @@ pub struct TopLevelLandmarkEntry {
     pub to_system_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frostline_m: Option<f64>,
 }
 
 /// Shared static landmark table (`landmarks.json`) placed beside `overlay.toml` or `atlas.json`.
@@ -674,6 +680,11 @@ impl Atlas {
                         {
                             sys.stars.push(lm.position);
                         }
+                        if sys.frostline_m.is_none()
+                            && let Some(f) = lm.frostline_m.filter(|f| f.is_finite() && *f > 0.0)
+                        {
+                            sys.frostline_m = Some(f);
+                        }
                     }
                     "gate" => {
                         let inferred_name = lm
@@ -726,6 +737,11 @@ impl Atlas {
                 {
                     sys.system_name = name.trim().to_owned();
                 }
+                if sys.frostline_m.is_none()
+                    && let Some(f) = entry.frostline_m.filter(|f| f.is_finite() && *f > 0.0)
+                {
+                    sys.frostline_m = Some(f);
+                }
             }
             for lm in &entry.landmarks {
                 apply_landmark(self, sys_id, sys_name, lm);
@@ -740,6 +756,7 @@ impl Atlas {
                 to_system_id: top.to_system_id,
                 to_system_name: top.to_system_name.clone(),
                 radius_m: top.radius_m,
+                frostline_m: top.frostline_m,
             };
             apply_landmark(self, top.solar_system_id, top.system_name.as_deref(), &lm);
         }
@@ -878,6 +895,21 @@ impl Atlas {
                 })
                 .collect(),
         )
+    }
+
+    /// Returns true when `pos` lies within `radius_m` of a recorded star in `solar_system_id`.
+    pub fn is_star_position(&self, solar_system_id: u64, pos: Vec3, radius_m: f64) -> bool {
+        let Some(sys) = self.system(solar_system_id) else {
+            return false;
+        };
+        let r = radius_m.max(0.0);
+        if sys.stars.iter().any(|&s| norm(sub(pos, s)) <= r) {
+            return true;
+        }
+        sys.landmarks.iter().any(|lm| {
+            canonical_landmark_kind(&lm.kind) == "sun"
+                && norm(sub(pos, lm.position)) <= r.max(lm.radius_m.unwrap_or(0.0))
+        })
     }
 
     /// Predicts sunlit external temperature (K) at `pos` in `solar_system_id` from calibrated
@@ -1227,5 +1259,38 @@ mod tests {
         let worst = atlas.worst_case_sunlit_k(100, [5.0e9, 0.0, 0.0], 4.0e9).unwrap();
         assert!((nominal - 670.82).abs() < 0.5, "{nominal}");
         assert!((worst - 1500.0).abs() < 1.0, "{worst}");
+    }
+
+    #[test]
+    fn merge_landmarks_imports_frostline_for_unvisited_shaded_systems() {
+        let table: LandmarksTable = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "systems": {
+                    "201": {
+                        "name": "SYS-HOT",
+                        "frostline_m": 2.92e10,
+                        "landmarks": [
+                            {"kind": "sun", "name": "SYS-HOT", "position": [0.0, 0.0, 0.0]}
+                        ]
+                    },
+                    "202": {
+                        "name": "SYS-SUN-LM",
+                        "landmarks": [
+                            {"kind": "sun", "name": "SYS-SUN-LM", "position": [0.0, 0.0, 0.0], "frostline_m": 1.0e11}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut atlas = Atlas::default();
+        atlas.merge_landmarks(&table);
+        let k201 = atlas.predicted_sunlit_k(201, [4.23e8, 0.0, 0.0]).unwrap();
+        assert!((k201 - 1246.0).abs() < 2.0, "expected ~1246 K, got {k201}");
+        let k202 = atlas.predicted_sunlit_k(202, [1.0e11, 0.0, 0.0]).unwrap();
+        assert!((k202 - 150.0).abs() < 1e-6, "expected 150 K, got {k202}");
+        assert!(atlas.is_star_position(201, [10_000.0, 0.0, 0.0], 50_000.0));
+        assert!(!atlas.is_star_position(201, [1.0e11, 0.0, 0.0], 50_000.0));
     }
 }

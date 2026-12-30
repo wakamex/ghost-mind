@@ -114,6 +114,9 @@ pub async fn resolve_assembly(
             .or_else(|| entry["item_id"].as_str().and_then(|s| s.parse().ok()))
     };
     let matches_entry = |entry: &Value| -> Option<ResolvedAssembly> {
+        if is_star_object(entry) {
+            return None;
+        }
         let ball_id = object_ball_id(entry)?;
         if ball_id.is_empty() || Some(ball_id.as_str()) == self_ball.as_deref() {
             return None;
@@ -206,6 +209,12 @@ pub(crate) fn resolve_landmark_fallback(
     match target {
         Target::ByType(spec) => atlas
             .find_landmark(solar_system_id, &spec.type_name, None)
+            .filter(|lm| {
+                !matches!(
+                    lm.kind.trim().to_ascii_lowercase().as_str(),
+                    "sun" | "star" | "stellar_object"
+                )
+            })
             .cloned(),
         _ => None,
     }
@@ -305,21 +314,7 @@ pub async fn resolve_target(client: &mut impl GhostClient, target: &Target) -> R
         }
         Target::ByType(spec) => {
             let max_dist = spec.max_distance.unwrap_or(DEFAULT_TARGET_SEARCH_M);
-            resolve_by_predicate(
-                client,
-                max_dist,
-                Some(&spec.type_name),
-                |obj| {
-                    obj["type_name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&spec.type_name))
-                        || obj["name"]
-                            .as_str()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&spec.type_name))
-                },
-                &format!("type \"{}\"", spec.type_name),
-            )
-            .await
+            resolve_by_type_or_unique_name(client, max_dist, &spec.type_name).await
         }
         Target::ByCategory(spec) => {
             let max_dist = spec.max_distance.unwrap_or(DEFAULT_TARGET_SEARCH_M);
@@ -465,13 +460,14 @@ pub async fn resolve_ability(
     bail!("no ship ability or fitted module matching \"{name}\"")
 }
 
-/// A resolved Stargate from live `list_overview` and/or `list_cast_targets`.
+/// A resolved Stargate from live `list_landmarks`, `list_overview`, and/or `list_cast_targets`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedGate {
     pub ball_id: Option<String>,
     pub target_id: Option<u64>,
     pub name: String,
     pub distance_m: f64,
+    pub position: Option<[f64; 3]>,
 }
 
 /// Returns `true` when `dest_system` names the solar system the ship is currently in.
@@ -495,10 +491,20 @@ pub(crate) async fn is_current_solar_system(
         return true;
     }
     if let Ok(info) = client.call("get_map_info", json!({"system": ""})).await {
-        let cur_name = info["name"]
+        let cur_name = info["title"]
             .as_str()
+            .or_else(|| info["name"].as_str())
             .or_else(|| info["system"]["name"].as_str())
             .or_else(|| info["solar_system_name"].as_str())
+            .unwrap_or("");
+        if !cur_name.is_empty() && normalize_gate_name(cur_name) == want {
+            return true;
+        }
+    }
+    if let Ok(lm) = client.call("list_landmarks", json!({"kind": "sun"})).await {
+        let cur_name = lm["solar_system_name"]
+            .as_str()
+            .or_else(|| lm["system_name"].as_str())
             .unwrap_or("");
         if !cur_name.is_empty() && normalize_gate_name(cur_name) == want {
             return true;
@@ -507,15 +513,17 @@ pub(crate) async fn is_current_solar_system(
     false
 }
 
-/// Returns `true` when an overview object is explicitly a celestial body (star/planet/moon)
-/// rather than a Stargate.
-fn is_non_gate_celestial(obj: &Value) -> bool {
-    for field in ["kind", "type_name", "group_name"] {
+/// Returns `true` when an object payload represents a star/sun celestial that must never be
+/// selected as a movement destination.
+pub(crate) fn is_star_object(obj: &Value) -> bool {
+    for field in ["kind", "type_name", "group_name", "category_name"] {
         if let Some(raw) = obj[field].as_str() {
             let low = raw.trim().to_ascii_lowercase();
-            if matches!(low.as_str(), "system" | "star" | "sun" | "celestial" | "planet" | "moon")
+            if matches!(low.as_str(), "star" | "sun" | "stellar_object")
                 || low.starts_with("star ")
+                || low.starts_with("sun ")
                 || low.ends_with(" star")
+                || low.ends_with(" sun")
             {
                 return true;
             }
@@ -524,8 +532,46 @@ fn is_non_gate_celestial(obj: &Value) -> bool {
     false
 }
 
+/// Returns `true` when an overview or cast-target object is explicitly a celestial body
+/// (star/planet/moon) or system route entry rather than a Stargate.
+fn is_non_gate_celestial(obj: &Value) -> bool {
+    if is_star_object(obj) {
+        return true;
+    }
+    for field in ["kind", "type_name", "group_name"] {
+        if let Some(raw) = obj[field].as_str() {
+            let low = raw.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "system" | "celestial" | "planet" | "moon") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when an object carries positive Stargate identification (group/kind/type or
+/// `"Stargate (...)"` name prefix) rather than merely escaping a negative exclusion list.
+fn is_positive_stargate(obj: &Value) -> bool {
+    if is_non_gate_celestial(obj) {
+        return false;
+    }
+    for field in ["kind", "group_name", "type_name"] {
+        if let Some(raw) = obj[field].as_str() {
+            let low = raw.trim().to_ascii_lowercase();
+            if low == "gate" || low.contains("stargate") || low.contains("jump gate") {
+                return true;
+            }
+        }
+    }
+    obj["name"]
+        .as_str()
+        .is_some_and(|n| n.trim().to_ascii_lowercase().starts_with("stargate ("))
+}
+
 /// Resolves a Stargate leading to `dest_system` (case-insensitive, matching either `"SYS"` or
-/// `"Stargate (SYS)"`) from `list_overview` and `list_cast_targets`.
+/// `"Stargate (SYS)"`). Prefers `list_landmarks({"kind": "stargate"})` (positive game-group
+/// identification with 3D position), falling back to positively identified Stargates in
+/// `list_overview` and `list_cast_targets`. Never returns a star or non-gate celestial.
 pub async fn resolve_stargate(
     client: &mut impl GhostClient,
     dest_system: &str,
@@ -538,7 +584,51 @@ pub async fn resolve_stargate(
     let mut target_id: Option<u64> = None;
     let mut name = String::new();
     let mut distance_m = f64::INFINITY;
+    let mut position: Option<[f64; 3]> = None;
 
+    // 1. Primary: positive Stargate lookup via list_landmarks({"kind": "stargate"}).
+    if let Ok(lm) = client
+        .call("list_landmarks", json!({"kind": "stargate"}))
+        .await
+    {
+        let stargates: Vec<&Value> = lm["landmarks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                !is_non_gate_celestial(entry)
+                    && entry["kind"]
+                        .as_str()
+                        .is_some_and(|k| {
+                            let low = k.trim().to_ascii_lowercase();
+                            low == "stargate" || low == "gate"
+                        })
+            })
+            .collect();
+        if !stargates.is_empty() {
+            if let Some(hit) = stargates.into_iter().find(|entry| {
+                entry["name"]
+                    .as_str()
+                    .is_some_and(|n| normalize_gate_name(n) == want)
+            }) {
+                let bid = object_ball_id(hit);
+                let tid = hit["item_id"]
+                    .as_u64()
+                    .or_else(|| hit["item_id"].as_str().and_then(|s| s.parse().ok()))
+                    .or_else(|| bid.as_deref().and_then(|s| s.parse().ok()));
+                return Ok(ResolvedGate {
+                    ball_id: bid,
+                    target_id: tid,
+                    name: hit["name"].as_str().unwrap_or(dest_system).to_owned(),
+                    distance_m: hit["distance"].as_f64().unwrap_or(f64::INFINITY),
+                    position: parse_vec3(&hit["position"]),
+                });
+            }
+            bail!("no Stargate found for destination \"{dest_system}\"");
+        }
+    }
+
+    // 2. Fallback: positively identified Stargates in list_overview.
     for query in ["Stargate", dest_system] {
         if ball_id.is_some() {
             break;
@@ -548,7 +638,7 @@ pub async fn resolve_stargate(
             .await
         {
             for obj in overview["objects"].as_array().into_iter().flatten() {
-                if is_non_gate_celestial(obj) {
+                if !is_positive_stargate(obj) {
                     continue;
                 }
                 let obj_name = obj["name"].as_str().unwrap_or("");
@@ -559,13 +649,17 @@ pub async fn resolve_stargate(
                         .or_else(|| obj["item_id"].as_str().and_then(|s| s.parse().ok()));
                     name = obj_name.to_owned();
                     distance_m = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
+                    position = parse_vec3(&obj["position"]);
                     break;
                 }
             }
         }
     }
 
+    // 3. Fallback: list_cast_targets, accepting only entries positively identified as Stargates
+    //    (explicit Stargate metadata/prefix, or matching a gate already confirmed by list_overview).
     if target_id.is_none() {
+        let confirmed_gate = ball_id.is_some();
         let mut offset = 0usize;
         for _page in 0..10 {
             let Ok(targets) = client
@@ -578,11 +672,10 @@ pub async fn resolve_stargate(
                 break;
             };
             for t in arr {
-                // Build 3871971 lists bare-named Stargates (`kind: "site"`, `name: "SYS"`) after
-                // the active route destination (`kind: "system"`, `name: "SYS"`), and also lists
-                // stars/celestials sharing a system's name (`kind: "star"` / `"celestial"`). Skip
-                // non-gate kinds so `gate_to` always resolves an in-system Stargate site.
                 if is_non_gate_celestial(t) {
+                    continue;
+                }
+                if !confirmed_gate && !is_positive_stargate(t) {
                     continue;
                 }
                 let t_name = t["name"].as_str().unwrap_or("");
@@ -615,6 +708,7 @@ pub async fn resolve_stargate(
         target_id,
         name,
         distance_m,
+        position,
     })
 }
 
@@ -830,6 +924,23 @@ async fn resolve_by_ball_id(
     client: &mut impl GhostClient,
     ball_id: &str,
 ) -> Result<ResolvedTarget> {
+    if let Ok(lm) = client.call("list_landmarks", json!({"kind": "sun"})).await {
+        for entry in lm["landmarks"].as_array().into_iter().flatten() {
+            if !is_star_object(entry) {
+                continue;
+            }
+            let bid_match = object_ball_id(entry).as_deref() == Some(ball_id);
+            let iid_match = entry["item_id"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| entry["item_id"].as_str().map(str::to_owned))
+                .as_deref()
+                == Some(ball_id);
+            if bid_match || iid_match {
+                bail!("refused star target: ball_id \"{ball_id}\" is a star");
+            }
+        }
+    }
     let nearby = client
         .call(
             "list_nearby",
@@ -843,6 +954,9 @@ async fn resolve_by_ball_id(
         .flatten()
         .find(|o| object_ball_id(o).as_deref() == Some(ball_id))
     {
+        if is_star_object(obj) {
+            bail!("refused star target: ball_id \"{ball_id}\" is a star");
+        }
         return Ok(target_from_value(obj));
     }
 
@@ -857,6 +971,105 @@ async fn resolve_by_ball_id(
         category_name: String::new(),
         distance_m: dir["distance"].as_f64().unwrap_or(0.0),
     })
+}
+
+async fn resolve_by_type_or_unique_name(
+    client: &mut impl GhostClient,
+    max_distance_m: f64,
+    want: &str,
+) -> Result<ResolvedTarget> {
+    let self_ball = client
+        .call("get_ship_state", json!({}))
+        .await
+        .ok()
+        .and_then(|s| object_ball_id(&s));
+
+    let nearby = client
+        .call(
+            "list_nearby",
+            json!({"distance": max_distance_m, "skip_category_ids": [2]}),
+        )
+        .await?;
+
+    let split_matches = |objects: &[Value]| -> (Vec<ResolvedTarget>, Vec<ResolvedTarget>) {
+        let mut by_type = Vec::new();
+        let mut by_name = Vec::new();
+        for o in objects {
+            if object_ball_id(o) == self_ball || is_star_object(o) {
+                continue;
+            }
+            if o["distance"].as_f64().unwrap_or(0.0) > max_distance_m {
+                continue;
+            }
+            let type_hit = o["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(want));
+            let name_hit = o["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(want));
+            if !type_hit && !name_hit {
+                continue;
+            }
+            let resolved = target_from_value(o);
+            if resolved.ball_id.is_empty() {
+                continue;
+            }
+            if type_hit {
+                by_type.push(resolved);
+            } else {
+                by_name.push(resolved);
+            }
+        }
+        (by_type, by_name)
+    };
+
+    let (mut by_type, mut by_name) =
+        split_matches(nearby["objects"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+
+    if by_type.is_empty()
+        && by_name.is_empty()
+        && let Ok(overview) = client
+            .call("list_overview", json!({"query": want, "limit": 100}))
+            .await
+    {
+        (by_type, by_name) =
+            split_matches(overview["objects"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+    }
+
+    if !by_type.is_empty() {
+        by_type.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        return Ok(by_type.remove(0));
+    }
+
+    by_name.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    by_name.dedup_by(|a, b| a.ball_id == b.ball_id);
+    match by_name.len() {
+        0 => bail!(
+            "no object matching type \"{want}\" within {:.0} km",
+            max_distance_m / 1000.0
+        ),
+        1 => Ok(by_name.remove(0)),
+        _ => {
+            let listed: Vec<String> = by_name
+                .iter()
+                .map(|m| {
+                    let kind = if !m.type_name.is_empty() {
+                        m.type_name.as_str()
+                    } else if !m.category_name.is_empty() {
+                        m.category_name.as_str()
+                    } else {
+                        "unknown"
+                    };
+                    format!("{} (ball_id {}, {}, {:.0} m)", m.name, m.ball_id, kind, m.distance_m)
+                })
+                .collect();
+            bail!(
+                "ambiguous target \"{want}\": matched {} objects by name without matching type_name: {}; specify ball_id or exact type_name",
+                by_name.len(),
+                listed.join(", ")
+            )
+        }
+    }
 }
 
 async fn resolve_by_predicate<F>(
@@ -886,7 +1099,7 @@ where
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|o| object_ball_id(o) != self_ball)
+        .filter(|o| object_ball_id(o) != self_ball && !is_star_object(o))
         .filter(|o| matches(o))
         .filter(|o| o["distance"].as_f64().unwrap_or(0.0) <= max_distance_m)
         .map(target_from_value)
@@ -903,7 +1116,7 @@ where
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|o| object_ball_id(o) != self_ball)
+            .filter(|o| object_ball_id(o) != self_ball && !is_star_object(o))
             .filter(|o| matches(o))
             .filter(|o| o["distance"].as_f64().unwrap_or(0.0) <= max_distance_m)
             .map(target_from_value)
@@ -1073,11 +1286,12 @@ mod tests {
     #[tokio::test]
     async fn resolve_stargate_matches_bare_gate_name_skips_system_kind_and_parses_string_ids() {
         let mut client = MockClient::new();
-        // First list_overview("Stargate") misses bare-named gate; second list_overview("SYS-NEXT") finds it.
+        // First list_overview("Stargate") misses bare-named gate; second list_overview("SYS-NEXT") finds it
+        // with positive Stargate group metadata.
         client.push_reply("list_overview", json!({"objects": []}));
         client.push_reply(
             "list_overview",
-            json!({"objects": [{"ball_id": "9000000000000000501", "name": "SYS-NEXT", "distance": 420_000.0}]}),
+            json!({"objects": [{"ball_id": "9000000000000000501", "name": "SYS-NEXT", "group_name": "Stargate", "distance": 420_000.0}]}),
         );
         client.push_reply(
             "list_cast_targets",
@@ -1093,6 +1307,308 @@ mod tests {
         let gate = resolve_stargate(&mut client, "SYS-NEXT").await.unwrap();
         assert_eq!(gate.ball_id.as_deref(), Some("9000000000000000501"));
         assert_eq!(gate.target_id, Some(9_000_000_000_000_000_502u64));
+    }
+
+    #[tokio::test]
+    async fn resolve_stargate_uses_positive_landmarks_and_rejects_untyped_site_stars() {
+        // 1. list_landmarks({"kind": "stargate"}) positively identifies the gate and supplies its position.
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_landmarks",
+            json!({
+                "landmarks": [
+                    {"kind": "stargate", "ball_id": "700010", "item_id": 600010, "name": "SYS-FAR", "distance": 5.0e11, "position": [5.0e11, 0.0, 0.0]}
+                ]
+            }),
+        );
+        let gate = resolve_stargate(&mut client, "SYS-FAR").await.unwrap();
+        assert_eq!(gate.ball_id.as_deref(), Some("700010"));
+        assert_eq!(gate.target_id, Some(600010));
+        assert_eq!(gate.position, Some([5.0e11, 0.0, 0.0]));
+
+        // 2. When list_landmarks returns stargates that do NOT include the requested system,
+        //    a Star listed as kind "site" in list_cast_targets with the same name must be refused.
+        let mut star_site = MockClient::new();
+        star_site.set_default(
+            "list_landmarks",
+            json!({
+                "landmarks": [
+                    {"kind": "stargate", "ball_id": "700011", "item_id": 600011, "name": "SYS-OTHER", "distance": 5.0e11, "position": [5.0e11, 0.0, 0.0]}
+                ]
+            }),
+        );
+        star_site.set_default(
+            "list_cast_targets",
+            json!({
+                "truncated": false,
+                "targets": [
+                    {"kind": "site", "target_id": 40000999, "name": "SYS-STAR"}
+                ]
+            }),
+        );
+        let err = resolve_stargate(&mut star_site, "SYS-STAR")
+            .await
+            .expect_err("unconfirmed site matching a star name must not resolve as a Stargate")
+            .to_string();
+        assert!(err.contains("no Stargate found"), "{err}");
+
+        // 3. Even if list_landmarks is empty, a bare kind:"site" in list_cast_targets without
+        //    positive Stargate metadata or prefix must be refused.
+        let mut bare_site = MockClient::new();
+        bare_site.set_default("list_landmarks", json!({"landmarks": []}));
+        bare_site.set_default("list_overview", json!({"objects": []}));
+        bare_site.set_default(
+            "list_cast_targets",
+            json!({
+                "truncated": false,
+                "targets": [
+                    {"kind": "site", "target_id": 40000999, "name": "SYS-STAR"}
+                ]
+            }),
+        );
+        let err2 = resolve_stargate(&mut bare_site, "SYS-STAR")
+            .await
+            .expect_err("bare kind:site without positive gate identity must be refused")
+            .to_string();
+        assert!(err2.contains("no Stargate found"), "{err2}");
+
+        // 4. Real wire shape of get_map_info uses "title" + "system_id" (no "name"), and
+        //    list_landmarks({"kind":"sun"}) carries "solar_system_name". Both must recognize the
+        //    current solar system with or without an Atlas entry.
+        let mut title_only = MockClient::new();
+        title_only.set_default("get_map_info", json!({"system_id": 30000001, "title": "SYS-HOME"}));
+        title_only.set_default("list_landmarks", json!({"landmarks": []}));
+        assert!(
+            is_current_solar_system(&mut title_only, "SYS-HOME", Some(30000001), None).await,
+            "get_map_info title must match current solar system without atlas"
+        );
+        let mut lm_only = MockClient::new();
+        lm_only.set_default("get_map_info", json!({}));
+        lm_only.set_default(
+            "list_landmarks",
+            json!({
+                "solar_system_id": 30000001,
+                "solar_system_name": "SYS-HOME",
+                "landmarks": [{"kind": "sun", "ball_id": "40000100", "name": "SYS-HOME", "position": [0.0, 0.0, 0.0]}]
+            }),
+        );
+        assert!(
+            is_current_solar_system(&mut lm_only, "SYS-HOME", Some(30000001), None).await,
+            "list_landmarks solar_system_name must match current solar system without atlas"
+        );
+        let mut with_atlas = ghost_world::Atlas::default();
+        with_atlas.system_mut(30000001).system_name = "SYS-HOME".into();
+        let mut empty_client = MockClient::new();
+        assert!(
+            is_current_solar_system(&mut empty_client, "SYS-HOME", Some(30000001), Some(&with_atlas)).await,
+            "atlas system_name must match current solar system"
+        );
+    }
+
+    /// The replies as the game gives them (build 3862672 and later): the star is a `site` with
+    /// the bare name of its system, just like a gate, and `get_map_info` has the system's name
+    /// as `title`.
+    fn beside_a_star(client: &mut MockClient) {
+        client.set_default(
+            "get_map_info",
+            json!({"system_id": 30000100, "title": "TEST-ALPHA", "type_name": "", "item_id": null}),
+        );
+        client.set_default("list_overview", json!({"objects": [], "total": 0, "truncated": false}));
+        client.set_default(
+            "list_cast_targets",
+            json!({"truncated": false, "targets": [
+                {"kind": "site", "target_id": 40000100, "name": "TEST-ALPHA", "distance": 1.6e10},
+                {"kind": "site", "target_id": 60000100, "name": "TEST-BETA", "distance": 1.4e12}
+            ]}),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_star_as_the_game_lists_it_is_no_gate() {
+        let mut client = MockClient::new();
+        beside_a_star(&mut client);
+        let found = resolve_stargate(&mut client, "TEST-ALPHA").await;
+        assert!(found.is_err(), "took the star for a gate: {:?}", found.map(|g| g.target_id));
+    }
+
+    async fn sent_beside_a_star(
+        atlas: Option<ghost_world::Atlas>,
+    ) -> Vec<(&'static str, Vec<String>, String)> {
+        let mut out = Vec::new();
+        for how in ["cast", "jump"] {
+            let mut client = MockClient::new();
+            crate::runner::tests::seed_safe_space(&mut client);
+            beside_a_star(&mut client);
+            client.set_default(
+                "get_ship_state",
+                json!({"in_space": true, "solar_system_id": 100, "ball_id": "self", "position": [1.0e12, 0.0, 0.0], "velocity": [0.0, 0.0, 0.0], "speed": 0.0}),
+            );
+            client.set_default(
+                "get_temperature",
+                json!({"external": 2.7, "internal": 60.0, "overheat_at": 500.0}),
+            );
+            client.set_default("list_cargo", json!({"items": []}));
+            client.set_default(
+                "get_cast_quote",
+                json!({"castable": true, "arrival": 1.0, "landing_spread": 2.0e3, "temperature_k": 60.0, "heat_k": 40.0, "heat_limit_k": 800.0, "fuel_kg": 150.0}),
+            );
+            let opts = crate::runner::RunOptions {
+                atlas: atlas.clone(),
+                ..Default::default()
+            };
+            let ended = if how == "cast" {
+                crate::exec::cast::execute_cast(
+                    &mut client,
+                    Some("TEST-ALPHA"),
+                    None,
+                    None,
+                    false,
+                    0.0,
+                    &opts,
+                )
+                .await
+            } else {
+                crate::exec::jump::execute_jump(
+                    &mut client,
+                    Some("TEST-ALPHA"),
+                    None,
+                    0.0,
+                    &opts,
+                )
+                .await
+            };
+            let sent = client
+                .history()
+                .iter()
+                .filter(|c| c.command.starts_with("cast_"))
+                .map(|c| format!("{} {:?}", c.command, c.arguments))
+                .collect();
+            out.push((how, sent, ended.map_or_else(|e| e.to_string(), |v| v.to_string())));
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_cast_goes_to_the_star_of_the_system_the_ship_is_in_without_atlas() {
+        for (how, sent, ended) in sent_beside_a_star(None).await {
+            assert!(sent.is_empty(), "{how} sent {sent:?} and ended with: {ended}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_cast_goes_to_the_star_of_the_system_the_ship_is_in_with_atlas() {
+        let mut atlas = ghost_world::Atlas::default();
+        let system = atlas.system_mut(100);
+        system.system_name = "TEST-ALPHA".to_owned();
+        system.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        system.frostline_m = Some(1.0e11);
+        for (how, sent, ended) in sent_beside_a_star(Some(atlas)).await {
+            assert!(sent.is_empty(), "{how} sent {sent:?} and ended with: {ended}");
+        }
+    }
+
+    /// The heat where the cast arrives has to stop it also when nothing knows the name of the system.
+    #[tokio::test(start_paused = true)]
+    async fn the_heat_beside_the_star_stops_the_cast_by_itself() {
+        let mut atlas = ghost_world::Atlas::default();
+        let system = atlas.system_mut(100);
+        system.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        system.frostline_m = Some(1.0e11);
+        for (how, sent, ended) in sent_beside_a_star(Some(atlas)).await {
+            assert!(sent.is_empty(), "{how} sent {sent:?} and ended with: {ended}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_target_skips_stars_and_refuses_ambiguous_name_only_matches() {
+        // 1. Star and Structure sharing one name: star is skipped, structure is chosen.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", json!({"ball_id": "self-1"}));
+        client.set_default(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "star-1", "name": "SHARED-X", "type_name": "Star G2", "category_name": "Celestial", "distance": 500.0},
+                    {"ball_id": "gate-1", "name": "SHARED-X", "type_name": "Stargate", "category_name": "Celestial", "distance": 5_000.0}
+                ]
+            }),
+        );
+        let hit = resolve_target(
+            &mut client,
+            &Target::ByType(crate::step::TypeTarget {
+                type_name: "SHARED-X".into(),
+                max_distance: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit.ball_id, "gate-1", "must skip closer star and choose the non-star match");
+
+        // 2. Two non-star objects sharing the same name (neither matching type_name): refused with list.
+        let mut amb = MockClient::new();
+        amb.set_default("get_ship_state", json!({"ball_id": "self-1"}));
+        amb.set_default(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "st-1", "name": "OUTPOST", "type_name": "Supply Station", "distance": 2_000.0},
+                    {"ball_id": "st-2", "name": "OUTPOST", "type_name": "Access Dock", "distance": 4_000.0}
+                ]
+            }),
+        );
+        let err = resolve_target(
+            &mut amb,
+            &Target::ByType(crate::step::TypeTarget {
+                type_name: "OUTPOST".into(),
+                max_distance: None,
+            }),
+        )
+        .await
+        .expect_err("two objects matching only by name must be refused")
+        .to_string();
+        assert!(
+            err.contains("ambiguous target") && err.contains("st-1") && err.contains("st-2"),
+            "{err}"
+        );
+
+        // 3. Multiple objects matching type_name (e.g. mining rocks): still picks nearest.
+        let mut rocks = MockClient::new();
+        rocks.set_default("get_ship_state", json!({"ball_id": "self-1"}));
+        rocks.set_default(
+            "list_nearby",
+            json!({
+                "objects": [
+                    {"ball_id": "rock-far", "name": "Ingot", "type_name": "Ingot", "distance": 9_000.0},
+                    {"ball_id": "rock-near", "name": "Ingot", "type_name": "Ingot", "distance": 1_200.0}
+                ]
+            }),
+        );
+        let nearest = resolve_target(
+            &mut rocks,
+            &Target::ByType(crate::step::TypeTarget {
+                type_name: "Ingot".into(),
+                max_distance: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(nearest.ball_id, "rock-near");
+
+        // 4. Direct ByBallId pointing at a star landmark is refused.
+        let mut star_id = MockClient::new();
+        star_id.set_default(
+            "list_landmarks",
+            json!({
+                "landmarks": [
+                    {"kind": "Sun", "ball_id": "40000100", "item_id": 40000100, "name": "SYS-A", "position": [0.0, 0.0, 0.0]}
+                ]
+            }),
+        );
+        let err3 = resolve_target(&mut star_id, &Target::ByBallId("40000100".into()))
+            .await
+            .expect_err("direct ball_id of a star must be refused")
+            .to_string();
+        assert!(err3.contains("star"), "{err3}");
     }
 
     #[tokio::test(start_paused = true)]

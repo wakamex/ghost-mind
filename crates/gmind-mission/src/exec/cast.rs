@@ -4,7 +4,10 @@ use crate::daemon::{LIGHT_SECOND_M, LIGHT_YEAR_M, OnlyWaits};
 use crate::exec::ExecContext;
 use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::{Interrupted, break_off};
-use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, verify_snapshot};
+use crate::exec::gate::{
+    check_destination_star_and_heat, check_signals, check_step_snapshot, pending_signal,
+    resolve_system_star_thermal, verify_snapshot,
+};
 use crate::exec::laid_cast::{
     BESIDE_M, TOO_NEAR, distance_m, has_come_along, keeps_away, missing, name_of, ships_near, too_near, unnamed,
 };
@@ -379,7 +382,7 @@ async fn execute_cast_depth(
 ) -> Result<Value> {
     let snap = read_safety_snapshot(client, &options.limits).await?;
     let here = snap.position.unwrap_or([0.0; 3]);
-    let (args, dest_pos, resolved_tid, hop_dist, label) = if let Some(g) = gate_to {
+    let (args, dest_pos, mut resolved_pos, resolved_tid, hop_dist, label) = if let Some(g) = gate_to {
         if crate::resolve::is_current_solar_system(
             client,
             g,
@@ -395,7 +398,14 @@ async fn execute_cast_depth(
                 let tid = gate
                     .target_id
                     .with_context(|| format!("Stargate to \"{g}\" has no cast target_id"))?;
-                (json!({"target_id": tid}), None, Some(tid), 0.0, format!("gate_to:{g}"))
+                (
+                    json!({"target_id": tid}),
+                    None,
+                    gate.position,
+                    Some(tid),
+                    0.0,
+                    format!("gate_to:{g}"),
+                )
             }
             Err(live_err) => {
                 if let Some(lm) = options
@@ -415,7 +425,7 @@ async fn execute_cast_depth(
                         })
                         .await;
                     }
-                    (hop(here, p), Some(p), None, dist, format!("gate_to:{g}"))
+                    (hop(here, p), Some(p), Some(p), None, dist, format!("gate_to:{g}"))
                 } else {
                     return Err(live_err);
                 }
@@ -430,9 +440,12 @@ async fn execute_cast_depth(
         if dist < MULTIHOP_LEAP_MIN_M && options.along.is_empty() {
             return on_heap(|| fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)).await;
         }
-        (hop(here, p), Some(p), None, dist, "point".to_owned())
+        (hop(here, p), Some(p), Some(p), None, dist, "point".to_owned())
     } else if let Some(tid) = target_id {
-        (json!({"target_id": tid}), None, Some(tid), 0.0, format!("target_id:{tid}"))
+        if snap.solar_system_id != 0 && tid == snap.solar_system_id {
+            bail!("cast target_id {tid} is the current solar system");
+        }
+        (json!({"target_id": tid}), None, None, Some(tid), 0.0, format!("target_id:{tid}"))
     } else {
         bail!("cast requires gate_to, point, or target_id");
     };
@@ -520,6 +533,7 @@ async fn execute_cast_depth(
                         resolved_tid,
                         &args,
                         quoted_m,
+                        true,
                     )
                     .await
                 }
@@ -640,6 +654,7 @@ async fn execute_cast_depth(
                             resolved_tid,
                             &args,
                             quoted_m,
+                            true,
                         )
                         .await
                     }
@@ -695,58 +710,64 @@ async fn execute_cast_depth(
         );
     }
     let arrival = parsed_arrival;
-    let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
+    let mut spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
     // Note: live get_cast_quote `temperature_k` is the ship's own current internal temperature,
     // not the destination external temperature. Read explicit destination external_k when present,
-    // otherwise predict arrival external_k from the calibrated atlas star formula (using worst-case
-    // distance minus landing_spread toward the star).
+    // otherwise resolve the target's 3D position and predict worst-case arrival external_k from
+    // the system star thermal model (atlas / landmarks.json / sunlit reading / get_map_info).
     let quoted_dest_k = quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
         .filter(|k| k.is_finite());
-    let arrival_pos = dest_pos.or_else(|| {
-        let atlas = options.atlas.as_ref()?;
-        if let Some(gate) = gate_to {
-            atlas
-                .find_landmark(snap.solar_system_id, gate, Some("gate"))
-                .map(|lm| lm.position)
-        } else {
-            None
-        }
+    let thermal = resolve_system_star_thermal(
+        client,
+        snap.solar_system_id,
+        options.atlas.as_ref(),
+        snap.position,
+        snap.external_k,
+        quoted_dest_k.is_none() && !options.is_fleeing,
+    )
+    .await;
+    if let Some(tid) = resolved_tid
+        && thermal.is_star_id(&tid.to_string())
+    {
+        bail!("cast refused for {label}: target_id {tid} is a star");
+    }
+    if resolved_pos.is_none() {
+        resolved_pos = resolve_target_position(
+            client,
+            snap.solar_system_id,
+            options.atlas.as_ref(),
+            here,
+            gate_to,
+            resolved_tid,
+            &args,
+            quote["distance"].as_f64(),
+            false,
+        )
+        .await;
+    }
+    let mut arrival_pos = dest_pos.or(resolved_pos);
+    if let Some(p) = arrival_pos {
+        check_destination_star_and_heat(
+            &thermal,
+            snap.position,
+            p,
+            spread,
+            options.is_fleeing,
+            &format!("cast ({label})"),
+        )?;
+    }
+    let mut predicted_dest_k = quoted_dest_k.or_else(|| {
+        arrival_pos.and_then(|p| thermal.worst_case_sunlit_k(p, spread))
     });
-    let atlas_dest_k = arrival_pos.and_then(|p| {
-        options
-            .atlas
-            .as_ref()
-            .and_then(|at| at.worst_case_sunlit_k(snap.solar_system_id, p, spread))
-            .or_else(|| {
-                // Single-reading frostline fallback in an uncalibrated system when currently sunlit.
-                if !ghost_world::thermal::is_sunlight(snap.external_k) {
-                    return None;
-                }
-                let star = options
-                    .atlas
-                    .as_ref()
-                    .and_then(|at| at.system(snap.solar_system_id))
-                    .and_then(|sys| sys.stars.first().copied())
-                    .unwrap_or([0.0, 0.0, 0.0]);
-                let here_d = norm(sub(here, star));
-                if here_d <= 1.0 {
-                    return None;
-                }
-                let frostline_m =
-                    here_d * (snap.external_k / ghost_world::thermal::FROSTLINE_TEMP_K).powi(2);
-                let dest_d = (norm(sub(p, star)) - spread.max(0.0)).max(1.0);
-                Some(ghost_world::thermal::star_external_temp_k(&[(
-                    frostline_m,
-                    dest_d,
-                    f64::INFINITY,
-                )]))
-            })
-    });
-    let predicted_dest_k = quoted_dest_k.or(atlas_dest_k);
-    let dest_k = predicted_dest_k.unwrap_or(snap.external_k);
-    let dest_k_known = predicted_dest_k.is_some();
+    if predicted_dest_k.is_none() && arrival_pos.is_some() && !options.is_fleeing {
+        bail!(
+            "cast refused for {label}: arrival external temperature is unknown (no star frostline in atlas/landmarks or map info)"
+        );
+    }
+    let mut dest_k = predicted_dest_k.unwrap_or(snap.external_k);
+    let mut dest_k_known = predicted_dest_k.is_some();
 
     // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
     // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
@@ -759,7 +780,7 @@ async fn execute_cast_depth(
         let this_cast_kg = parsed_fuel_kg.unwrap_or(live_per_cast);
         let return_casts = options.overlay.fuel.estimate_return_casts(
             snap.solar_system_id,
-            dest_pos.or(snap.position),
+            arrival_pos.or(snap.position),
             gate_to.is_some(),
         );
         let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
@@ -774,7 +795,7 @@ async fn execute_cast_depth(
         .max(0.0) as u32;
     ensure_certified(
         "cast",
-        snap.certify_cast(dest_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
+        snap.certify_cast(arrival_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
     )?;
 
     let plot = match align_cast_plot(
@@ -802,7 +823,7 @@ async fn execute_cast_depth(
                 .as_deref()
                 .map(|q| q.distance_m)
                 .filter(|d| d.is_finite() && *d > 0.0);
-            let split_target = match dest_pos {
+            let split_target = match dest_pos.or(arrival_pos) {
                 Some(p) => Some(p),
                 None if split_depth < max_split_depth => {
                     resolve_target_position(
@@ -814,6 +835,7 @@ async fn execute_cast_depth(
                         resolved_tid,
                         &args,
                         quoted_m,
+                        true,
                     )
                     .await
                 }
@@ -870,10 +892,53 @@ async fn execute_cast_depth(
     };
 
     let pre_commit = read_safety_snapshot(client, &options.limits).await?;
-    ensure_certified(
+    let pre_here = pre_commit.position.unwrap_or(here);
+    if let Some(plot_spread) = plot
+        .landing_spread_m
+        .filter(|s| s.is_finite() && *s >= 0.0)
+    {
+        spread = spread.max(plot_spread);
+    }
+    if arrival_pos.is_none()
+        && let Some(dir) = plot.way.and_then(normalize)
+        && let Some(dist) = plot
+            .distance_m
+            .or_else(|| quote["distance"].as_f64())
+            .filter(|d| d.is_finite() && *d > 0.0)
+    {
+        arrival_pos = Some(add(pre_here, scale(dir, dist)));
+    }
+    if let Some(p) = arrival_pos {
+        if let Err(err) = check_destination_star_and_heat(
+            &thermal,
+            pre_commit.position,
+            p,
+            spread,
+            options.is_fleeing,
+            &format!("cast_commit ({label})"),
+        ) {
+            let _ = client.call("cast_abort", json!({})).await;
+            return Err(err);
+        }
+        if predicted_dest_k.is_none() {
+            predicted_dest_k = thermal.worst_case_sunlit_k(p, spread);
+        }
+    }
+    if predicted_dest_k.is_none() && !options.is_fleeing {
+        let _ = client.call("cast_abort", json!({})).await;
+        bail!(
+            "cast_commit refused for {label}: arrival external temperature is unknown (could not resolve landing position or star frostline)"
+        );
+    }
+    dest_k = predicted_dest_k.unwrap_or(pre_commit.external_k);
+    dest_k_known = predicted_dest_k.is_some();
+    if let Err(err) = ensure_certified(
         "cast_commit",
-        pre_commit.certify_cast(dest_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
-    )?;
+        pre_commit.certify_cast(arrival_pos, spread, dest_k, dest_k_known, salves, &options.overlay.avoid_zones),
+    ) {
+        let _ = client.call("cast_abort", json!({})).await;
+        return Err(err);
+    }
 
     let short_m = on_heap(|| commit_and_land_cast(client, &args, &label, &plot, options)).await?;
     if do_refuel && options.reserved_cargo_fuel_kg <= 0.0 {
@@ -1023,19 +1088,24 @@ async fn resolve_target_position(
     target_id: Option<u64>,
     args: &Value,
     quoted_distance_m: Option<f64>,
+    allow_plot_probe: bool,
 ) -> Option<Vec3> {
     let want_gate = gate_to.map(normalize_gate_name);
     if let Ok(lm) = client.call("list_landmarks", json!({})).await {
         for entry in lm["landmarks"].as_array().into_iter().flatten() {
             let id_match = target_id.is_some()
-                && entry["item_id"]
+                && (entry["item_id"]
                     .as_u64()
                     .or_else(|| entry["item_id"].as_str().and_then(|s| s.parse().ok()))
-                    == target_id;
+                    == target_id
+                    || entry["ball_id"]
+                        .as_u64()
+                        .or_else(|| entry["ball_id"].as_str().and_then(|s| s.parse().ok()))
+                        == target_id);
             let name_match = want_gate.as_deref().is_some_and(|want| {
                 entry["kind"]
                     .as_str()
-                    .is_none_or(|k| k.eq_ignore_ascii_case("stargate") || k.is_empty())
+                    .is_some_and(|k| k.eq_ignore_ascii_case("stargate") || k.eq_ignore_ascii_case("gate"))
                     && entry["name"]
                         .as_str()
                         .is_some_and(|n| normalize_gate_name(n) == want)
@@ -1052,7 +1122,7 @@ async fn resolve_target_position(
     {
         return Some(lm.position);
     }
-    if let Ok(plot) = client.call("cast_plot", args.clone()).await {
+    if allow_plot_probe && let Ok(plot) = client.call("cast_plot", args.clone()).await {
         let _ = client.call("cast_abort", json!({})).await;
         if let Some(dir) = parse_vec3(&plot["plot"]["direction"]).and_then(normalize)
             && let Some(dist) = plot["plot"]["quote"]["distance"]
@@ -1726,6 +1796,7 @@ struct LinedUp {
     /// How the last cast before it went.
     prior_arrival: Option<Value>,
     distance_m: Option<f64>,
+    landing_spread_m: Option<f64>,
     /// Which way it goes, from wherever the ship is by then.
     way: Option<Vec3>,
 }
@@ -1837,7 +1908,13 @@ async fn align_cast_plot(
                     None => {
                         let prior_arrival = st.get("arrival").filter(|a| !a.is_null()).cloned();
                         let distance_m = st["plot"]["quote"]["distance"].as_f64();
-                        return Ok(CastAlignOutcome::Aligned(LinedUp { prior_arrival, distance_m, way }));
+                        let landing_spread_m = st["plot"]["quote"]["landing_spread"].as_f64();
+                        return Ok(CastAlignOutcome::Aligned(LinedUp {
+                            prior_arrival,
+                            distance_m,
+                            landing_spread_m,
+                            way,
+                        }));
                     }
                 }
             }
@@ -2211,8 +2288,69 @@ pub(crate) async fn execute_cast_escape_sequence(
     label: &str,
     options: &RunOptions,
 ) -> Result<()> {
+    let snap = read_safety_snapshot(client, &options.limits).await.ok();
+    let sys_id = snap.as_ref().map_or(0, |s| s.solar_system_id);
+    let here = snap.as_ref().and_then(|s| s.position);
+    let ext_k = snap.as_ref().map_or(0.0, |s| s.external_k);
+    let thermal = resolve_system_star_thermal(
+        client,
+        sys_id,
+        options.atlas.as_ref(),
+        here,
+        ext_k,
+        false,
+    )
+    .await;
+    if let Some(tid) = args["target_id"]
+        .as_u64()
+        .filter(|&id| id != 0)
+        .map(|id| id.to_string())
+        .or_else(|| args["target_id"].as_str().filter(|s| !s.is_empty() && *s != "0").map(str::to_owned))
+    {
+        if thermal.is_star_id(&tid) {
+            bail!("cast refused for {label}: target_id {tid} is a star");
+        }
+        if sys_id != 0 && tid.parse::<u64>().ok() == Some(sys_id) {
+            bail!("cast refused for {label}: target_id {tid} is the current solar system");
+        }
+    }
+    if let (Some(x), Some(y), Some(z)) = (args["x"].as_f64(), args["y"].as_f64(), args["z"].as_f64())
+        && x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+    {
+        check_destination_star_and_heat(
+            &thermal,
+            here,
+            [x, y, z],
+            0.0,
+            options.is_fleeing,
+            &format!("cast ({label})"),
+        )?;
+    }
     match align_cast_plot(client, &args, label, false, 0.0, options).await? {
-        CastAlignOutcome::Aligned(plot) => commit_and_land_cast(client, &args, label, &plot, options).await.map(drop),
+        CastAlignOutcome::Aligned(plot) => {
+            if let (Some(h), Some(dir), Some(dist)) = (
+                here,
+                plot.way.and_then(normalize),
+                plot.distance_m.filter(|d| d.is_finite() && *d > 0.0),
+            ) {
+                let spread = plot.landing_spread_m.unwrap_or(0.0);
+                let dest = add(h, scale(dir, dist));
+                if let Err(err) = check_destination_star_and_heat(
+                    &thermal,
+                    here,
+                    dest,
+                    spread,
+                    options.is_fleeing,
+                    &format!("cast_commit ({label})"),
+                ) {
+                    let _ = client.call("cast_abort", json!({})).await;
+                    return Err(err);
+                }
+            }
+            commit_and_land_cast(client, &args, label, &plot, options).await.map(drop)
+        }
         CastAlignOutcome::Refused(why, _) => Err(why),
         CastAlignOutcome::Stopped(reason) => bail!("escape cast stopped: {reason}"),
         CastAlignOutcome::Preempted { context, .. } => bail!("{context}"),
@@ -4099,5 +4237,207 @@ mod tests {
             client.history().iter().all(|c| c.command != "cast_plot" && c.command != "cast_commit"),
             "must refuse hot cast before cast_plot"
         );
+    }
+
+    #[tokio::test]
+    async fn star_target_id_cast_refused_by_arrival_heat_even_without_gate_or_same_system_checks() {
+        // Replays the 4:57:34 scenario at [1.478e11, 0, 0] in 66.7 K sunlight (frostline 2.92e10 m),
+        // invoking execute_cast with a raw target_id (bypassing BOTH resolve_stargate and the
+        // same-system check) and NO star label in list_landmarks (bypassing the star-ID filter!).
+        // cast_plot reports direction [-1, 0, 0] and distance 1.47377e11 m (landing 4.23e8 m from
+        // the star at 1,246 K). Arrival heat ALONE must abort the plot and refuse before cast_commit.
+        let mut client = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": 30000099,
+                "ball_id": "self",
+                "position": [1.478e11, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 66.7, "internal": 60.0, "overheat_at": 500.0}),
+        );
+        // Intentionally omit the target from list_landmarks so only cast_plot direction+distance
+        // reveals the 4.23e8 m star-adjacent landing point.
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default(
+            "get_cast_quote",
+            json!({
+                "castable": true,
+                "arrival": 1.0,
+                "distance": 1.47377e11,
+                "landing_spread": 207_450_000.0,
+                "temperature_k": 60.0,
+                "heat_k": 40.0,
+                "heat_limit_k": 800.0,
+                "fuel_kg": 160.0
+            }),
+        );
+        client.set_default(
+            "cast_plot",
+            json!({
+                "plot": {
+                    "aligned": true,
+                    "direction": [-1.0, 0.0, 0.0],
+                    "quote": {
+                        "castable": true,
+                        "arrival": 1.0,
+                        "distance": 1.47377e11,
+                        "landing_spread": 207_450_000.0
+                    }
+                }
+            }),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({
+                "arrival": null,
+                "charging": false,
+                "phase": null,
+                "plot": {
+                    "aligned": true,
+                    "aligning": true,
+                    "off_rad": 0.0001,
+                    "direction": [-1.0, 0.0, 0.0],
+                    "quote": {
+                        "castable": true,
+                        "arrival": 1.0,
+                        "distance": 1.47377e11,
+                        "landing_spread": 207_450_000.0
+                    }
+                }
+            }),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+
+        let opts = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let err = execute_cast(&mut client, None, None, Some(40000999), false, 0.0, &opts)
+            .await
+            .expect_err("star-adjacent raw target_id must be refused by arrival heat before cast_commit")
+            .to_string();
+        assert!(err.contains("extreme star heat"), "got: {err}");
+        assert!(
+            client.history().iter().all(|c| c.command != "cast_commit"),
+            "must never call cast_commit on extreme star heat"
+        );
+        assert!(
+            client.history().iter().any(|c| c.command == "cast_abort"),
+            "must call cast_abort after plotted arrival heat refusal"
+        );
+
+        // 2. From shade on visit 1 (no atlas frostline, external = 3 K), get_map_info celestial
+        //    Local Temperature (73 K at 1.383e12 m -> frostline 3.28e11 m) calibrates frostline_m
+        //    so a hot inner cast is refused while a cool outer-belt cast is allowed.
+        let mut shaded = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut shaded);
+        shaded.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": 30000100,
+                "ball_id": "self",
+                "position": [1.5e12, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        shaded.set_default(
+            "get_temperature",
+            json!({"external": 3.0, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        shaded.set_default(
+            "list_landmarks",
+            json!({
+                "landmarks": [
+                    {"kind": "Sun", "ball_id": "40000100", "item_id": 40000100, "name": "SYS-SHADE", "position": [0.0, 0.0, 0.0]},
+                    {"kind": "planet", "ball_id": "40000200", "item_id": 40000200, "name": "Planet I", "position": [1.383e12, 0.0, 0.0]}
+                ]
+            }),
+        );
+        shaded.push_reply(
+            "get_map_info",
+            json!({
+                "system_id": 30000100,
+                "title": "SYS-SHADE",
+                "celestials": [{"item_id": 40000200, "kind": "planet", "name": "Planet I"}]
+            }),
+        );
+        shaded.push_reply(
+            "get_map_info",
+            json!({
+                "title": "Planet I",
+                "header": [{"label": "Local Temperature", "text": "73 K"}]
+            }),
+        );
+        shaded.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50_000.0, "temperature_k": 40.0}),
+        );
+        shaded.set_default("list_cargo", json!({"items": []}));
+        let err_shaded = execute_cast(
+            &mut shaded,
+            None,
+            Some([1.0e9, 0.0, 0.0]),
+            None,
+            false,
+            0.0,
+            &opts,
+        )
+        .await
+        .expect_err("visit-1 shaded cast near star must be refused via get_map_info frostline")
+        .to_string();
+        assert!(err_shaded.contains("extreme star heat"), "got: {err_shaded}");
+
+        // 3. When frostline cannot be determined at all (shade, no atlas, no get_map_info temp),
+        //    an ordinary cast is refused as unknown arrival heat while an escape cast keeps its
+        //    exception.
+        let mut unknown = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut unknown);
+        unknown.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": 30000101,
+                "ball_id": "self",
+                "position": [1.0e11, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        unknown.set_default(
+            "get_temperature",
+            json!({"external": 3.0, "internal": 40.0, "overheat_at": 500.0}),
+        );
+        unknown.set_default("get_map_info", json!({}));
+        unknown.set_default(
+            "get_cast_quote",
+            json!({"castable": true, "arrival": 1.0, "landing_spread": 50.0, "temperature_k": 40.0}),
+        );
+        unknown.set_default("list_cargo", json!({"items": []}));
+        let err_unknown = execute_cast(
+            &mut unknown,
+            None,
+            Some([2.0e11, 0.0, 0.0]),
+            None,
+            false,
+            0.0,
+            &opts,
+        )
+        .await
+        .expect_err("ordinary cast with unknown arrival heat must be refused")
+        .to_string();
+        assert!(err_unknown.contains("arrival external temperature is unknown"), "got: {err_unknown}");
     }
 }

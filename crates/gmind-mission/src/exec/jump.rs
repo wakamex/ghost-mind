@@ -644,7 +644,10 @@ mod tests {
     async fn a_gate_that_only_the_cast_targets_name_is_far() {
         let mut client = MockClient::new();
         client.set_default("list_overview", json!({"objects": []}));
-        client.set_default("list_cast_targets", json!({"targets": [{"kind": "site", "target_id": 9, "name": "SYS-B"}]}));
+        client.set_default(
+            "list_cast_targets",
+            json!({"targets": [{"kind": "site", "target_id": 9, "name": "Stargate (SYS-B)"}]}),
+        );
         let gate = Gate::find(&mut client, Some("SYS-B"), None).await.unwrap();
         assert_eq!((gate.ball_id.clone(), gate.takes_cast().unwrap()), (None, true));
     }

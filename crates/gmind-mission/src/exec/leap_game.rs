@@ -1591,6 +1591,7 @@ impl LeapGame {
             "no_generator": false, "over_capacity": false, "overcharge": 0.0, "temperature_k": 74.5,
             "reaches": {"charge": 1.3e18, "cistern": 2.6e18, "fathom": 1.2e19}, "transit_s": 15.9,
             "settle_left_s": (self.laid.settled_s - self.time_s).max(0.0), "walled": false,
+            "external_k": self.landing_k.or_else(|| self.shaded().then_some(3.0)),
             "what_if_lanterns": 3, "why_not": null
         })
     }
@@ -1637,7 +1638,8 @@ impl LeapGame {
             "arrival": 1.0 - breaks,
             "break_chance": (breaks > 0.0).then_some(breaks),
             "break_warning": breaks > 0.1,
-            "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2, "external_k": self.landing_k,
+            "castable": true, "cooldown_s": 0.0, "landing_spread": 8.2,
+            "external_k": self.landing_k.or_else(|| self.shaded().then_some(3.0)),
             "distance": distance_m, "charge_s": charge_s(distance_m),
             "fuel_kg": CAST_FUEL_KG, "fuel_held_kg": self.fuel_kg, "fuel_short": false,
             "payload_kg": self.weighed_kg.unwrap_or(self.mass_kg),

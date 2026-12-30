@@ -413,14 +413,35 @@ async fn ready_to_lay(
         ),
     };
     let (quote, quoted_m, is_clear, quoted_dest_k) = quoted_scatter(client, &order, label, ctx).await?;
-    let predicted_dest_k = quoted_dest_k.or_else(|| match goal.to {
-        Place::Point { at, .. } => ctx
-            .options
-            .atlas
-            .as_ref()
-            .and_then(|atlas| atlas.worst_case_sunlit_k(from.solar_system_id, at, quoted_m)),
-        Place::System { .. } => None,
-    });
+    let predicted_dest_k = match goal.to {
+        Place::Point { at, .. } => {
+            let thermal = crate::exec::gate::resolve_system_star_thermal(
+                client,
+                from.solar_system_id,
+                ctx.options.atlas.as_ref(),
+                from.position,
+                from.external_k,
+                quoted_dest_k.is_none() && !ctx.options.is_fleeing,
+            )
+            .await;
+            crate::exec::gate::check_destination_star_and_heat(
+                &thermal,
+                from.position,
+                at,
+                quoted_m,
+                ctx.options.is_fleeing,
+                &format!("laid cast to {label}"),
+            )?;
+            let pred = quoted_dest_k.or_else(|| thermal.worst_case_sunlit_k(at, quoted_m));
+            if pred.is_none() && !ctx.options.is_fleeing {
+                bail!(
+                    "laid cast to {label} refused: arrival external temperature is unknown (no star frostline in atlas/landmarks or map info)"
+                );
+            }
+            pred
+        }
+        Place::System { .. } => quoted_dest_k,
+    };
     if let Some(dest_k) = predicted_dest_k {
         if dest_k > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K {
             bail!(
@@ -2124,7 +2145,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("predicted arrival temperature") && err.contains("star heat"),
+            err.contains("extreme star heat"),
             "expected star-heat refusal before laying torches, got: {err}"
         );
         assert!(

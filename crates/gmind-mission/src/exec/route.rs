@@ -82,6 +82,25 @@ pub(crate) async fn fly_route(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    if let Ok(snap) = ctx.read(client).await {
+        let thermal = crate::exec::gate::resolve_system_star_thermal(
+            client,
+            snap.solar_system_id,
+            ctx.options.atlas.as_ref(),
+            snap.position,
+            snap.external_k,
+            false,
+        )
+        .await;
+        crate::exec::gate::check_destination_star_and_heat(
+            &thermal,
+            snap.position,
+            point,
+            0.0,
+            ctx.options.is_fleeing,
+            "route",
+        )?;
+    }
     match fly_planned(client, point, gap_m, ctx).await? {
         Flight::Flown(flown) => Ok(flown),
         Flight::Unplanned => fly_point(client, point, gap_m, ctx).await,
