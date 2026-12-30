@@ -12,7 +12,7 @@ use crate::resolve::{add, norm, object_ball_id, parse_vec3, resolve_ability, sca
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot, read_safety_snapshot_with};
 use anyhow::{Context, Result};
-use ghost_world::flight::{Held, Keys, Moving};
+use ghost_world::flight::{Held, Keys, Moving, UP};
 use ghost_world::rendezvous::{Rendezvous, RendezvousLook};
 use ghost_world::shapes::{Vec3, cross, dot, normalize};
 use ghost_world::wire::parse_fitted_modules;
@@ -701,6 +701,7 @@ async fn rendezvous_loop(
             .ok_or_else(|| NoWay("ship position missing during rendezvous".into()))?;
         let ship_vel = parse_vec3(&ship_state["velocity"]).unwrap_or([0.0; 3]);
         let ship_nose = parse_vec3(&input["forward"]).unwrap_or([1.0, 0.0, 0.0]);
+        let ship_up = parse_vec3(&input["up"]).unwrap_or(UP);
         let assisted = input["assisted_flight"] == true;
         let centre_m = way["centre_distance"].as_f64().unwrap_or(0.0);
         let surface_gap_m = way["distance"].as_f64().unwrap_or(centre_m).max(0.0);
@@ -752,7 +753,7 @@ async fn rendezvous_loop(
             }
             None => [0.0; 2],
         };
-        let now_moving = Moving { at: ship_pos, velocity: ship_vel, nose: ship_nose, turns };
+        let now_moving = Moving { at: ship_pos, velocity: ship_vel, nose: ship_nose, up: ship_up, turns };
         model = Some((asked, now_moving));
 
         let charge_dt = asked.saturating_duration_since(charge_at).as_secs_f64();

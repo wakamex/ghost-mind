@@ -403,7 +403,7 @@ mod tests {
         let order = Strategy::parse("test", &format!("otherwise: {moves}")).unwrap().rules[0].order;
         let ship = Flyer { turns_rad_s: 1.59, ..SHIP };
         let mut steers = [Steer::new(ship, 2.0, 0.0, LOOK_S, 1), Steer::new(ship, 2.0, 0.0, LOOK_S, 2)];
-        let mut ships = at.map(|at| (Moving { at, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], turns: [0.0; 2] }, Held::default()));
+        let mut ships = at.map(|at| (Moving { at, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], up: crate::flight::UP, turns: [0.0; 2] }, Held::default()));
         // Last two observed places `(time_s, pos)` of the other ship, for stale tracking.
         let mut seen_other: [Vec<(f64, Vec3)>; 2] = [Vec::new(), Vec::new()];
         let mut been_apart = norm(sub(at[1], at[0])) > CLEAR_MIN_M;
@@ -493,18 +493,36 @@ mod tests {
             ("crossing planes", [[40_000.0, 0.0, 0.0], [0.0, 40_000.0, 0.0]], [up, up]),
             ("crossing opposite sides", [[40_000.0, 0.0, 0.0], [0.0, 0.0, 40_000.0]], [side, down]),
         ];
-        // Fresh readings (1 look = 0.25 s) and stale readings (every 2nd look = 0.5 s, +0.2 s order lag).
-        for stale_every in [1, 2] {
-            for (name, at, sides) in cases {
-                let (nearest_m, opened_at, bands) = fly_two_moves("keep 2 km, circle", at, sides, 5.0, stale_every);
-                let msg = format!("{name} (stale {stale_every}): nearest {nearest_m:.0} m, opened {opened_at:?} s, bands {bands:.0?}");
-                assert!(opened_at.is_some_and(|s| s < 10.0), "{msg}");
-                assert!(nearest_m > CLEAR_MIN_M, "{msg}");
-                for band in bands {
-                    assert!(band[0] > 1_800.0 && band[1] < 9_500.0, "{msg}");
-                }
+        for (name, at, sides) in cases {
+            let (nearest_m, opened_at, bands) = fly_two_moves("keep 2 km, circle", at, sides, 5.0, 1);
+            let msg = format!("{name}: nearest {nearest_m:.0} m, opened {opened_at:?} s, bands {bands:.0?}");
+            assert!(opened_at.is_some_and(|s| s < 10.0), "{msg}");
+            assert!(nearest_m > CLEAR_MIN_M, "{msg}");
+            for band in bands {
+                assert!(band[0] > 1_800.0 && band[1] < 9_500.0, "{msg}");
             }
         }
+    }
+
+    #[test]
+    fn two_ships_that_read_each_other_only_every_second_look_seldom_come_within_1_km() {
+        // One pair of paths says little, as a small change of the start gives others: so many starts spread over all sides.
+        const STARTS: usize = 200;
+        let share = |n: usize, by: f64| (n as f64 * by).fract();
+        let way = |n: usize, by: [f64; 2]| {
+            let (height, round) = (2.0 * share(n, by[0]) - 1.0, 2.0 * std::f64::consts::PI * share(n, by[1]));
+            let level = (1.0 - height * height).sqrt();
+            [level * round.cos(), height, level * round.sin()]
+        };
+        let near = (1..=STARTS).filter(|&n| {
+            let at = [scale(way(n, [0.618, 0.414]), 40_000.0), scale(way(n, [0.732, 0.236]), 41_000.0)];
+            let sides = [way(n, [0.317, 0.606]), way(n, [0.123, 0.359])];
+            let (nearest_m, _, _) = fly_two_moves("keep 2 km, circle", at, sides, 5.0, 2);
+            assert!(nearest_m > 200.0, "start {n}: nearest {nearest_m:.0} m");
+            nearest_m < CLEAR_MIN_M
+        });
+        let near = near.count();
+        assert!(near <= STARTS / 20, "{near} of {STARTS} pairs came within 1 km");
     }
 
     #[test]

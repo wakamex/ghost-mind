@@ -16,10 +16,9 @@
 use crate::leap::LeapShipParams;
 use crate::safety_filter::{ASSEMBLY_ANGULAR_AGILITY, ASSEMBLY_BASE_TORQUE, max_angular_speed};
 use crate::shapes::{Vec3, add, cross, dot, normalize, scale, sub};
-use std::f64::consts::PI;
 
 /// The game world's vertical axis.
-pub(crate) const UP: Vec3 = [0.0, 1.0, 0.0];
+pub const UP: Vec3 = [0.0, 1.0, 0.0];
 /// Extra arrival hit radius (m) added to the ship's hull radius for ballistic projectiles.
 pub const PROJECTILE_HIT_MARGIN_M: f64 = 25.0;
 /// How many times as strong the drag of a ship is across its nose as along it, in the coasts after 8 short Leaps (2026-12-26).
@@ -200,9 +199,19 @@ pub struct Moving {
     pub at: Vec3,
     pub velocity: Vec3,
     pub nose: Vec3,
-    /// How fast the nose rises, and swings to the right about the vertical axis, in radians a second. Keep it from what
+    /// Where the top of the ship points, as `up` in `get_flight_input`. A ship may lie on its side or upside down, and does
+    /// so after merges: the keys turn it about its own axes, whichever way those point.
+    pub up: Vec3,
+    /// How fast the nose rises toward the ship's top, and swings to the ship's right, in radians a second. Keep it from what
     /// [`Flyer::flies`] gave last: two looks tell it badly, as each shows the ship at the last tick.
     pub turns: [f64; 2],
+}
+
+/// The ship's top and its right, each square to `nose` and to the other. Right is forward x up.
+fn axes(nose: Vec3, up: Vec3) -> (Vec3, Vec3) {
+    let square = |up: Vec3| normalize(cross(nose, up));
+    let right = square(up).or_else(|| square(UP)).or_else(|| square([1.0, 0.0, 0.0])).unwrap_or([0.0, 0.0, 1.0]);
+    (cross(right, nose), right)
 }
 
 impl Flyer {
@@ -245,11 +254,11 @@ impl Flyer {
         for _ in 0..parts as u32 {
             let [rises, swings] = [(now.turns[0], held.keys.pitch), (now.turns[1], held.keys.yaw)]
                 .map(|(rate, key)| self.rate_after(rate, -key, held.leap, keeps_turning));
-            // Not a unit vector: a nose that points up or down covers less way for the same turn about the vertical axis.
-            let right = cross(now.nose, UP);
-            let above = cross(normalize(right).unwrap_or([0.0, 0.0, 1.0]), now.nose);
+            let (above, right) = axes(now.nose, now.up);
             let sweep = add(scale(above, rises), scale(right, swings));
+            let tips = sub(above, scale(now.nose, rises * part_s));
             now.nose = normalize(add(now.nose, scale(sweep, part_s))).unwrap_or(now.nose);
+            now.up = axes(now.nose, tips).0;
             now.turns = [rises, swings];
 
             // The speed that the drive takes the ship to along the nose and across it, and what it has besides.
@@ -283,12 +292,19 @@ impl Flyer {
     /// will move when they begin to count, and `turns` the axis about which the heading turns meanwhile, as long as it turns in
     /// radians a second.
     pub fn keys(&self, moving: &Moving, heading: Vec3, turns: Vec3, leaping: bool, holds_s: f64) -> Keys {
-        // How high a way points, and how far to the right about the vertical axis.
-        let points = |way: Vec3| [way[1].clamp(-1.0, 1.0).asin(), way[2].atan2(way[0])];
-        let ([height, round], [wants_height, wants_round]) = (points(moving.nose), points(heading));
-        let (level, moves) = (heading[0].hypot(heading[2]).max(0.05), cross(turns, heading));
-        let goes = [moves[1] / level, (heading[0] * moves[2] - heading[2] * moves[0]) / level.powi(2)];
-        let off = [wants_height - height, (wants_round - round + PI).rem_euclid(2.0 * PI) - PI];
+        // How far the heading is off toward the ship's top and to its right. One straight behind is on the side to
+        // which the nose swings already.
+        let (above, right) = axes(moving.nose, moving.up);
+        let sides = [dot(heading, above), dot(heading, right)];
+        let aside = sides[0].hypot(sides[1]);
+        let off_by = aside.atan2(dot(heading, moving.nose));
+        let off = if aside > 1e-6 {
+            sides.map(|side| side / aside * off_by)
+        } else {
+            [0.0, if moving.turns[1] > 0.0 { off_by } else { -off_by }]
+        };
+        let moves = cross(turns, heading);
+        let goes = [dot(moves, above), dot(moves, right)];
         let keeps = (-holds_s / self.turn_lag_s).exp();
         let key = |axis: usize| {
             // As fast as the ship can still stop on the heading.
@@ -315,10 +331,11 @@ mod tests {
     use super::*;
     use crate::safety_filter::WorldState;
     use crate::shapes::norm;
+    use std::f64::consts::PI;
 
     const SHIP: Flyer =
         Flyer { leap_mps: 7_000.0, engine_mps: 78.0, tau_s: 4.6, drag_aside: 1.5, turns_rad_s: 1.6, turn_lag_s: 2.3 };
-    const REST: Moving = Moving { at: [0.0; 3], velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], turns: [0.0; 2] };
+    const REST: Moving = Moving { at: [0.0; 3], velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], up: UP, turns: [0.0; 2] };
 
     fn off_deg(a: Vec3, b: Vec3) -> f64 {
         norm(cross(a, b)).atan2(dot(a, b)).to_degrees()
@@ -356,7 +373,8 @@ mod tests {
             let round = 2.0 * PI * share(0.236);
             let (heading, moving) = ([round.cos(), 0.0, round.sin()], Moving { turns: [0.0, rate], ..REST });
             let yaw = SHIP.keys(&moving, heading, [0.0; 3], leaping, seconds).yaw;
-            let off = (round + PI).rem_euclid(2.0 * PI) - PI;
+            // One straight behind is on the side to which the nose swings.
+            let off = if round == PI && rate > 0.0 { PI } else { (round + PI).rem_euclid(2.0 * PI) - PI };
             let nears = (2.0 * SHIP.turns_rad_s / SHIP.turn_lag_s * off.abs()).sqrt().min(off.abs() / (NEARS_IN * seconds));
             let misses = |key: f64| (after(-key) - nears.copysign(off)).abs();
             let best = (-20..=20).map(|step| misses(0.05 * f64::from(step))).fold(f64::INFINITY, f64::min);
@@ -386,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nose_turns_about_level_axes_and_goes_on_turning_through_a_short_leap() {
+    fn a_nose_turns_about_the_ships_axes_and_goes_on_turning_through_a_short_leap() {
         let holds = |pitch: f64, yaw: f64, leap: bool| Held { keys: Keys { pitch, yaw }, leap, engines: true, ..Held::default() };
         let turning = SHIP.flies(&REST, &holds(0.0, -1.0, false), 2.3);
         assert!((turning.turns[1] - 1.6 * (1.0 - (-1.0_f64).exp())).abs() < 1e-9, "{turning:?}");
@@ -395,11 +413,14 @@ mod tests {
         let leapt = SHIP.flies(&turning, &holds(0.0, -1.0, true), 0.5);
         assert!(leapt.turns[1] > 0.8 * turning.turns[1], "{leapt:?}");
         assert_eq!(SHIP.flies(&turning, &Held::default(), 2.0).turns, [0.0; 2]);
-        // Pitch lifts a nose, and a yaw key keeps it as high as it is.
+        // Pitch lifts a nose toward the top of the ship, and a yaw key swings it to the right of the ship: upside down, that is
+        // down and to the other side.
         let lifted = SHIP.flies(&REST, &holds(-1.0, 0.0, false), 1.0);
         assert!(lifted.nose[1] > 0.1 && lifted.nose[2] == 0.0, "{lifted:?}");
-        let high = Moving { turns: [0.0; 2], ..lifted };
-        assert!((SHIP.flies(&high, &holds(0.0, 1.0, false), 3.0).nose[1] - lifted.nose[1]).abs() < 0.01);
+        assert!(dot(lifted.nose, lifted.up).abs() < 1e-9 && (norm(lifted.up) - 1.0).abs() < 1e-9, "{lifted:?}");
+        let over = Moving { up: scale(UP, -1.0), ..REST };
+        assert!(SHIP.flies(&over, &holds(-1.0, 0.0, false), 1.0).nose[1] < -0.1);
+        assert!(dot(SHIP.flies(&over, &holds(0.0, -1.0, false), 0.5).nose, cross(REST.nose, UP)) < -0.05);
     }
 
     #[test]
@@ -430,12 +451,27 @@ mod tests {
             }
         }
         // A heading straight behind is reached too.
-        let (mut ship, mut held) = (REST, Held::default());
+        assert!(turned_off_deg(REST, [-1.0, 0.0, 0.0]) < 2.0);
+    }
+
+    /// How far off `heading` the nose of `ship` is after 8 s of keys toward it.
+    fn turned_off_deg(mut ship: Moving, heading: Vec3) -> f64 {
+        let mut held = Held::default();
         for _ in 0..32 {
-            held.keys = SHIP.keys(&ship, [-1.0, 0.0, 0.0], [0.0; 3], false, 0.25);
+            held.keys = SHIP.keys(&ship, heading, [0.0; 3], false, 0.25);
             ship = SHIP.flies(&ship, &held, 0.25);
         }
-        assert!(off_deg(ship.nose, [-1.0, 0.0, 0.0]) < 2.0, "{ship:?}");
+        off_deg(ship.nose, heading)
+    }
+
+    #[test]
+    fn a_ship_that_lies_on_its_side_or_upside_down_turns_onto_a_heading_as_an_upright_one_does() {
+        for up in [UP, [0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [0.0, 0.6, -0.8]] {
+            for heading in [[0.6, 0.8, 0.0], [0.0, 0.6, 0.8], [0.0, -1.0, 0.0], [-0.8, 0.0, 0.6], [-0.6, -0.8, 0.0]] {
+                let off = turned_off_deg(Moving { up, ..REST }, heading);
+                assert!(off < 2.0, "up {up:?}, toward {heading:?}: {off:.1} degrees off");
+            }
+        }
     }
 
     #[test]

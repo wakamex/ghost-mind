@@ -686,7 +686,7 @@ pub(crate) mod tests {
         target: impl Fn(f64) -> Vec3,
         mut order: impl FnMut(f64, &SteerLook) -> SteerOrder,
     ) -> ([f64; 2], [f64; 2], f64, f64) {
-        let mut moving = Moving { at, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], turns: [0.0; 2] };
+        let mut moving = Moving { at, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], up: crate::flight::UP, turns: [0.0; 2] };
         let (mut held, mut target_at) = (Held { engines: true, ..Held::default() }, [0.0; 3]);
         let (mut distances, mut turns, mut leapt) = ([f64::INFINITY, 0.0], [f64::INFINITY, 0.0], 0);
         let mut off_s = f64::INFINITY;
@@ -915,7 +915,7 @@ pub(crate) mod tests {
         ] {
             let mut steer = Steer::new(SHIP, 2.0, 0.0, LOOK_S, 3);
             let ord = order(moves);
-            let mut ship = Moving { at: start, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], turns: [0.0; 2] };
+            let mut ship = Moving { at: start, velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], up: crate::flight::UP, turns: [0.0; 2] };
             let mut held = Held::default();
             let mut f_at = friend_at;
             let mut nearest_m = f64::INFINITY;
@@ -1093,7 +1093,7 @@ pub(crate) mod tests {
             .iter()
             .map(|&at| {
                 let nose = normalize(scale(at, 1.0)).unwrap_or([1.0, 0.0, 0.0]);
-                (Moving { at, velocity: [0.0; 3], nose, turns: [0.0; 2] }, Held::default())
+                (Moving { at, velocity: [0.0; 3], nose, up: crate::flight::UP, turns: [0.0; 2] }, Held::default())
             })
             .collect();
         for step in 0..steps {

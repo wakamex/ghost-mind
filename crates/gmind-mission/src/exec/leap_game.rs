@@ -51,7 +51,7 @@ use crate::fuel::{
     OXIDISER_ELECTROLYSIS_KG_PER_RUN, OXIDISER_OUTPUT_UNITS_PER_RUN, RECIPE_FIELD_FUEL_ID, RECIPE_OXIDISER_ID,
 };
 use anyhow::{Result, anyhow, bail, ensure};
-use ghost_world::flight::{Flyer, Held, Keys, Moving};
+use ghost_world::flight::{Flyer, Held, Keys, Moving, UP};
 use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use gmind_client::{GameError, GhostClient, Kept, MockClient};
@@ -634,6 +634,8 @@ pub(crate) struct LeapGame {
     pub position: Vec3,
     pub velocity: Vec3,
     pub nose: Vec3,
+    /// Where the top of the ship points, or pointed before a test turned the nose: see [`Self::top_and_right`].
+    pub up: Vec3,
     /// How far the throttle is open, until a flight or a stop closes it.
     pub throttle: f64,
     /// Whether the game's window is in front.
@@ -1086,6 +1088,7 @@ impl LeapGame {
             position,
             velocity: [0.0; 3],
             nose: add(scale(line, off.cos()), scale(side, off.sin())),
+            up: UP,
             throttle: 0.0,
             in_front: None,
             spin: [0.0; 3],
@@ -1829,9 +1832,10 @@ impl LeapGame {
     fn fly_by(&mut self, flyer: Flyer) {
         let keys = if self.keys_dead { Keys::default() } else { Keys { pitch: self.pitch, yaw: self.yaw } };
         let held = Held { keys, leap: self.leaping(), engines: self.throttle > 0.0, ..Held::default() };
-        let moving = Moving { at: self.position, velocity: self.velocity, nose: self.nose, turns: self.turns };
+        let moving = Moving { at: self.position, velocity: self.velocity, nose: self.nose, up: self.up, turns: self.turns };
         let moved = flyer.flies_at(&moving, &held, self.throttle, STEP_S);
         (self.position, self.velocity, self.nose, self.turns) = (moved.at, moved.velocity, moved.nose, moved.turns);
+        self.up = moved.up;
         if self.leaping() {
             self.capacitor_mj -= 2.0 * STEP_S;
             if self.capacitor_mj <= 0.0 {
@@ -1840,17 +1844,22 @@ impl LeapGame {
         }
     }
 
+    /// The ship's top and its right, square to the nose. The keys turn it about these.
+    fn top_and_right(&self) -> (Vec3, Vec3) {
+        let square = |up: Vec3| normalize(cross(self.nose, up));
+        let right = square(self.up).or_else(|| square(UP)).unwrap_or([1.0, 0.0, 0.0]);
+        (cross(right, self.nose), right)
+    }
+
     /// Where held yaw/pitch keys turn the nose when `self.flyer` is unset.
     fn keyed_to(&self) -> Vec3 {
-        let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
-        let up = cross(right, self.nose);
+        let (up, right) = self.top_and_right();
         normalize(add(scale(right, -self.yaw), scale(up, -self.pitch))).unwrap_or(self.nose)
     }
 
     /// Where the held yaw key turns the nose: square to it, to the left for 1.
     fn yawed_to(&self) -> Vec3 {
-        let right = normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]);
-        scale(right, -self.yaw)
+        scale(self.top_and_right().1, -self.yaw)
     }
 
     /// Turns the nose toward `line`.
@@ -1874,8 +1883,8 @@ impl LeapGame {
             (FLIGHT_TURN_RAD_S2 * STEP_S / norm(change).max(1e-9)).min(1.0)
         };
         self.spin = add(self.spin, scale(change, share));
-        let turned = add(self.nose, scale(cross(self.spin, self.nose), STEP_S));
-        self.nose = normalize(turned).unwrap();
+        let turned = |way: Vec3| normalize(add(way, scale(cross(self.spin, way), STEP_S))).unwrap();
+        (self.nose, self.up) = (turned(self.nose), turned(self.top_and_right().0));
     }
 
     pub fn advance(&mut self, seconds: f64) {
@@ -2588,7 +2597,7 @@ impl LeapGame {
             "get_flight_input" => json!({
                 "throttle": self.commanded_throttle(),
                 "forward": self.nose,
-                "up": cross(normalize(cross(self.nose, [0.0, 1.0, 0.0])).unwrap_or([1.0, 0.0, 0.0]), self.nose),
+                "up": self.top_and_right().0,
                 "velocity": self.shown().1,
                 "assisted_flight": self.assisted,
                 "suppressed": self.taken(),

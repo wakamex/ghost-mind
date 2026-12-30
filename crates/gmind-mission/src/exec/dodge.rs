@@ -662,6 +662,7 @@ mod tests {
                     at: [range_m, 0.0, 0.0],
                     velocity: start_vel,
                     nose: [0.0, 0.0, 1.0],
+                    up: ghost_world::flight::UP,
                     turns: [0.0; 2],
                 };
                 // Shooter aims quadratic lead at launch time t=0.

@@ -266,6 +266,7 @@ mod tests {
             at: [x, 0.0, 0.0],
             velocity: [0.0; 3],
             nose: [nose, 0.0, 0.0],
+            up: crate::flight::UP,
             turns: [0.0; 2],
         };
         let (mut us, mut they) = (still(30_000.0, -1.0), still(0.0, 1.0));

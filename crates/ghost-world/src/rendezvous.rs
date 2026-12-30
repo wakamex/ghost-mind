@@ -232,7 +232,7 @@ mod tests {
             keeps_mj: 10.0,
             step_s: 0.25,
         };
-        let mut ship = Moving { at: start_at, velocity: [0.0; 3], nose: start_nose, turns: [0.0; 2] };
+        let mut ship = Moving { at: start_at, velocity: [0.0; 3], nose: start_nose, up: crate::flight::UP, turns: [0.0; 2] };
         let mut held = Held::default();
         let mut throttle = 0.0;
         let mut charge_mj = 250.0;
@@ -352,7 +352,7 @@ mod tests {
             keeps_mj: 10.0,
             step_s: 0.25,
         };
-        let mut ship = Moving { at: [0.0; 3], velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], turns: [0.0; 2] };
+        let mut ship = Moving { at: [0.0; 3], velocity: [0.0; 3], nose: [1.0, 0.0, 0.0], up: crate::flight::UP, turns: [0.0; 2] };
         let mut held = Held::default();
         let mut throttle = 0.0;
         let mut target_pos = [900.0, 0.0, 0.0];

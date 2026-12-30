@@ -13,7 +13,7 @@ use crate::safety::NearbyShipSummary;
 use crate::sightings::Sightings;
 use anyhow::Result;
 use ghost_world::circle::Friend;
-use ghost_world::flight::{Flyer, Held, Keys, Moving};
+use ghost_world::flight::{Flyer, Held, Keys, Moving, UP};
 use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, parse_id_string, scale, sub};
 use ghost_world::steer::{Steer, SteerLook};
@@ -65,6 +65,8 @@ pub(crate) struct Look {
     pub ship: Vec3,
     pub velocity: Vec3,
     pub nose: Vec3,
+    /// Where the top of the ship points.
+    pub up: Vec3,
     pub to_target: Vec3,
     /// Friends' world positions and velocities at `asked`, from the eyes' and drill's looks.
     pub friends: Vec<(Vec3, Vec3)>,
@@ -84,6 +86,7 @@ impl Look {
             ship: parse_vec3(&state["position"])?,
             velocity: parse_vec3(&state["velocity"]).unwrap_or([0.0; 3]),
             nose: parse_vec3(&input["forward"])?,
+            up: parse_vec3(&input["up"]).unwrap_or(UP),
             to_target,
             friends,
             shows_leap,
@@ -521,7 +524,7 @@ impl Helm {
             let since_s = look.asked.saturating_duration_since(at).as_secs_f64();
             self.flyer.flies(&model, &self.held, since_s).turns
         });
-        let now = Moving { at: look.ship, velocity: look.velocity, nose: look.nose, turns };
+        let now = Moving { at: look.ship, velocity: look.velocity, nose: look.nose, up: look.up, turns };
         let then = self.flyer.flies(&now, &self.held, COUNTS_AFTER_S);
         let drawn_mj = if self.held.leap { LEAP_MW * COUNTS_AFTER_S } else { 0.0 };
         let charge_mj = self.charge.map_or(0.0, |(at, charge_mj)| {
@@ -817,6 +820,7 @@ mod tests {
             ship: [0.0; 3],
             velocity: [0.0; 3],
             nose: [0.0, 1.0, 0.0],
+            up: [1.0, 0.0, 0.0],
             to_target: [30_000.0, 0.0, 0.0],
             friends: Vec::new(),
             shows_leap: false,
@@ -862,6 +866,7 @@ mod tests {
             ship: [0.0; 3],
             velocity: [0.0; 3],
             nose: [-1.0, 0.0, 0.0],
+            up: UP,
             to_target: [60_000.0, 0.0, 0.0],
             friends: Vec::new(),
             shows_leap: false,

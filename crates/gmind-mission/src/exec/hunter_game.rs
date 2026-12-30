@@ -8,7 +8,7 @@
 //! the ship's on them take their hull, until they are destroyed and leave the game.
 
 use crate::exec::leap_game::LeapGame;
-use ghost_world::flight::{Flyer, Held, Keys, Moving};
+use ghost_world::flight::{Flyer, Held, Keys, Moving, UP};
 use ghost_world::hunter::{Hunter, HunterLook, HunterShip, Person};
 use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
 use ghost_world::strategy::{self, Go, Order, Strategy};
@@ -60,7 +60,7 @@ impl GameHunter {
             hunter: Hunter::new(ship, person, flyer.tau_s, [0.0, 1.0, 0.0], seed),
             strategy: Strategy::parse(name, strategy).expect("a strategy that reads"),
             flyer,
-            moving: Moving { at, velocity: [0.0; 3], nose, turns: [0.0; 2] },
+            moving: Moving { at, velocity: [0.0; 3], nose, up: UP, turns: [0.0; 2] },
             held: Held::default(),
             hull_hp: 2_100.0,
             hull_left: 2_100.0,
