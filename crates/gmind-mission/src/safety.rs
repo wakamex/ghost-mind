@@ -2182,28 +2182,70 @@ const READING_HOLDS: Duration = Duration::from_millis(900);
 /// Distance within which a ship is still at the place where its temperature was read.
 const SAME_PLACE_M: f64 = 25.0;
 
+/// Distance above which a ship has moved far enough (e.g. cast or jump) that any cached
+/// temperature must be invalidated immediately even while still moving.
+const TEMP_CACHE_JUMP_M: f64 = 10_000.0;
+
+fn shell_has_heat_active(shell: &Value) -> bool {
+    let heat_eff = shell["effects"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|e| {
+                e["name"]
+                    .as_str()
+                    .or_else(|| e["effect"].as_str())
+                    .or_else(|| e["type"].as_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("heat"))
+            })
+        });
+    let grace = heat_eff
+        .and_then(|e| e["grace"].as_f64())
+        .or_else(|| shell["heat_grace"].as_f64())
+        .or_else(|| shell["heat"]["grace"].as_f64())
+        .unwrap_or(0.0);
+    let armed = heat_eff
+        .and_then(|e| e["armed"].as_bool())
+        .or_else(|| shell["heat_armed"].as_bool())
+        .or_else(|| shell["heat"]["armed"].as_bool())
+        .unwrap_or(false);
+    let triggered = heat_eff
+        .and_then(|e| e["triggered"].as_bool())
+        .or_else(|| shell["heat_triggered"].as_bool())
+        .or_else(|| shell["heat"]["triggered"].as_bool())
+        .unwrap_or(false);
+    grace > 0.0 || armed || triggered
+}
+
 /// The temperature for a look at the ship, read again only when it can have changed. It follows the
-/// place and the light, and under attack it has jumped by 115 K in a second, so then every look reads
-/// it. So does the first look after the ship has come to rest somewhere else.
+/// place and the light, and under attack or after any cast, jump, system change, or heat status
+/// effect it always reads immediately.
 async fn read_temperature(
     client: &mut impl GhostClient,
     ship: &Value,
+    shell: &Value,
     ships: &Value,
     limits: &SafetyLimits,
 ) -> Result<Value> {
     let place = parse_vec3(&ship["position"]);
     let ship_item_id = ship["ship_item_id"].as_u64();
+    let solar_system_id = ship["solar_system_id"].as_u64().unwrap_or(0);
     let moving = ship["speed"].as_f64().unwrap_or(0.0) >= CRAFT_PARKED_SPEED_MPS;
+    let heat_active = shell_has_heat_active(shell);
     let mut others = ships["ships"].as_array().into_iter().flatten();
     let attacked = others.any(|s| s["attacking_me"] == true || s["targeting_me"] == true);
-    let kept_reply = client.kept().and_then(|kept| {
+    let candidate = client.kept().and_then(|kept| {
         kept.temperature
             .as_ref()
             .filter(|kept| {
-                let here = match (place, kept.place) {
-                    (Some(now), Some(then)) => norm(sub(now, then)) < SAME_PLACE_M,
-                    (now, then) => now == then,
+                let elapsed = kept.at.elapsed();
+                let (here, jumped_far) = match (place, kept.place) {
+                    (Some(now), Some(then)) => {
+                        let d = norm(sub(now, then));
+                        (d < SAME_PLACE_M, d >= TEMP_CACHE_JUMP_M)
+                    }
+                    (now, then) => (now == then, now != then),
                 };
+                let same_system = kept.solar_system_id == solar_system_id;
                 let below_sunlit = |key: &str| kept.reply[key].as_f64().is_some_and(|k| k < limits.sunlit_k);
                 let cool = below_sunlit("external") && below_sunlit("internal");
                 let holds = if here && cool && !moving {
@@ -2212,12 +2254,26 @@ async fn read_temperature(
                     READING_HOLDS
                 };
                 let same_ship = kept.ship_item_id == ship_item_id;
-                same_ship && !attacked && (here || moving) && kept.at.elapsed() < holds
+                same_ship
+                    && same_system
+                    && !jumped_far
+                    && !attacked
+                    && !heat_active
+                    && (here || moving)
+                    && elapsed < holds
             })
-            .map(|kept| kept.reply.clone())
+            .map(|kept| (kept.at.elapsed(), kept.reply.clone()))
     });
-    if let Some(reply) = kept_reply {
-        return Ok(reply);
+    if let Some((elapsed, reply)) = candidate {
+        let recent_transit = client
+            .recent_events("cast_arrived", elapsed + Duration::from_millis(500))
+            .is_some_and(|evs| !evs.is_empty())
+            || client
+                .recent_events("gate_jump", elapsed + Duration::from_millis(500))
+                .is_some_and(|evs| !evs.is_empty());
+        if !recent_transit {
+            return Ok(reply);
+        }
     }
     let reply =
         client.call("get_temperature", json!({})).await.context("get_temperature failed")?;
@@ -2229,10 +2285,19 @@ async fn read_temperature(
                     .zip(reply[key].as_f64())
                     .is_some_and(|(a, b)| (a - b).abs() >= TEMP_CHANGE_K)
             };
-            prev.ship_item_id == ship_item_id && (moved("internal") || moved("external"))
+            prev.ship_item_id == ship_item_id
+                && prev.solar_system_id == solar_system_id
+                && (moved("internal") || moved("external"))
         });
         let at = Instant::now();
-        kept.temperature = Some(KeptReply { at, ship_item_id, place, reply: reply.clone(), changing });
+        kept.temperature = Some(KeptReply {
+            at,
+            ship_item_id,
+            solar_system_id,
+            place,
+            reply: reply.clone(),
+            changing,
+        });
     }
     Ok(reply)
 }
@@ -2416,7 +2481,7 @@ async fn see_surroundings(
         left_attacks |= entry["targeting_me"] == true || entry["attacking_me"] == true;
         entry["targeting_me"] = json!(true);
     }
-    let temp = read_temperature(client, &ship, &ships, limits).await?;
+    let temp = read_temperature(client, &ship, &shell, &ships, limits).await?;
     let mut snap = snapshot_from_values(&ship, &temp, &shell, &vitals, &ships, limits);
     if snap.sublight_max_mps.is_none() {
         snap.sublight_max_mps = cached_agility.0;

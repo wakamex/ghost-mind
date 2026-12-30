@@ -273,6 +273,137 @@ pub fn seconds_to_temp(internal_k: f64, equilibrium_k: f64, target_k: f64, tau_s
     -tau_s * ratio.ln()
 }
 
+/// Forecast of remaining time to the last moment an escape can start and to heat loss
+/// (shell failure or critical hull temperature), computed directly from Newton heating,
+/// the 90 s heat grace, and calibrated shell injury rates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatLossForecast {
+    /// Seconds until the last moment an escape can start (`0.0` if already past it).
+    pub left_s: f64,
+    /// Seconds until shell failure or `SHIP_CRITICAL_TEMP_K` if the ship stays exposed.
+    pub death_s: f64,
+    /// False when post-landing Emitter settling or shield drop finishes after the 800 K cast start ceiling.
+    pub cast_possible: bool,
+}
+
+/// Computes `(left_s, death_s, cast_possible)` for a ship exposed to `external_k` (measured or
+/// predicted from position via `star_external_temp_k`). `shield_drop_s` and `cast_settle_s`
+/// overlap in parallel (lowering the shield during post-landing Emitter settling). Returns `None`
+/// when the ship will not suffer fatal heat loss before cooling below `overheat_at_k`.
+#[allow(clippy::too_many_arguments)]
+pub fn forecast_heat_loss(
+    internal_k: f64,
+    external_k: f64,
+    overheat_at_k: f64,
+    heat_grace: f64,
+    heat_triggered: bool,
+    salve_immune_s: f64,
+    shell_points: f64,
+    shell_points_cap: f64,
+    tau_heat_s: f64,
+    idle_offset_k: f64,
+    shield_drop_s: f64,
+    cast_settle_s: f64,
+    has_cast_gear: bool,
+    cal: &SafetyCalibration,
+) -> Option<HeatLossForecast> {
+    if !internal_k.is_finite()
+        || !external_k.is_finite()
+        || !overheat_at_k.is_finite()
+        || overheat_at_k <= 0.0
+    {
+        return None;
+    }
+    let eq_k = external_k + idle_offset_k.max(0.0);
+    if eq_k <= overheat_at_k && internal_k < overheat_at_k {
+        return None;
+    }
+    let tau = tau_heat_s.max(1.0);
+    let t_overheat = if internal_k >= overheat_at_k {
+        0.0
+    } else {
+        seconds_to_temp(internal_k, eq_k, overheat_at_k, tau)
+    };
+    if !t_overheat.is_finite() {
+        return None;
+    }
+    let t_grace = if heat_triggered {
+        0.0
+    } else {
+        salve_immune_s.max(0.0) + (1.0 - heat_grace.clamp(0.0, 1.0)) * HEAT_GRACE_FILL_S
+    };
+    let t_inj_start = t_overheat + t_grace;
+    if eq_k <= overheat_at_k {
+        let t_cool_below = seconds_to_temp(internal_k, eq_k, overheat_at_k, tau);
+        if t_inj_start >= t_cool_below {
+            return None;
+        }
+    }
+    let pts_left = (shell_points_cap.max(1.0) - shell_points.max(0.0)).max(0.0);
+    let mut pts = 0.0;
+    let mut t_shell_death = t_inj_start;
+    if pts_left > 0.0 {
+        let mut elapsed = 0.0;
+        let mut reached_cap = false;
+        while pts < pts_left && elapsed < 3_600.0 {
+            let temp = predict_temp_after(internal_k, eq_k, t_inj_start + elapsed + 0.5, tau);
+            if temp >= SHIP_CRITICAL_TEMP_K {
+                reached_cap = true;
+                break;
+            }
+            let rate = cal.injury_rate_pts_per_s(temp, overheat_at_k);
+            if temp <= overheat_at_k || rate <= 0.0 {
+                if eq_k <= overheat_at_k {
+                    return None;
+                }
+                elapsed = 3_600.0;
+                break;
+            }
+            let rem = pts_left - pts;
+            if rate >= rem {
+                elapsed += rem / rate;
+                reached_cap = true;
+                break;
+            }
+            pts += rate;
+            elapsed += 1.0;
+        }
+        if !reached_cap && eq_k <= overheat_at_k {
+            return None;
+        }
+        t_shell_death = t_inj_start + elapsed;
+    }
+    let t_crit = if eq_k > SHIP_CRITICAL_TEMP_K || internal_k >= SHIP_CRITICAL_TEMP_K {
+        seconds_to_temp(internal_k, eq_k, SHIP_CRITICAL_TEMP_K, tau)
+    } else {
+        f64::INFINITY
+    };
+    let death_s = t_shell_death.min(t_crit);
+
+    let drop_s = shield_drop_s.max(0.0);
+    let settle_s = cast_settle_s.max(0.0);
+    let (left_s, cast_possible) = if has_cast_gear && eq_k >= CAST_HEAT_LIMIT_K - 5.0 {
+        let t_cast = seconds_to_temp(internal_k, eq_k, CAST_HEAT_LIMIT_K - 5.0, tau);
+        let earliest_s = drop_s.max(settle_s);
+        if !t_cast.is_finite() || t_cast < earliest_s {
+            (0.0, false)
+        } else {
+            ((t_cast - drop_s).max(0.0), true)
+        }
+    } else {
+        (
+            (t_inj_start - drop_s).max(0.0),
+            has_cast_gear && internal_k < CAST_HEAT_LIMIT_K - 5.0,
+        )
+    };
+
+    Some(HeatLossForecast {
+        left_s: left_s.min(death_s),
+        death_s,
+        cast_possible,
+    })
+}
+
 /// Evaluates the ship's thermal safety envelope ("Heat Leash").
 ///
 /// When currently sunlit (`external_k >= model.sunlit_threshold_k`), uses live `external_k`.
@@ -726,5 +857,75 @@ mod tests {
         // 42 HP Caird Smash -> 28 HP thermal -> +56.79 K (measured live: +55.79 K).
         let smash_k = thermal_damage_delta_k(42.0 * (2.0 / 3.0), 2_958_361.0, 2.5, 1.0);
         assert!((smash_k - 56.79).abs() < 0.2);
+    }
+
+    #[test]
+    fn heat_loss_forecast_predicts_cast_window_and_shell_loss_from_first_reading() {
+        let cal = SafetyCalibration::default();
+        // Arriving unshielded at 153 K inside, 1,246 K outside with 20 s post-landing settle:
+        // ~39.4 s until 795 K cast start limit (> 20 s settle -> cast_possible = true).
+        let unshielded = forecast_heat_loss(
+            153.0, 1_246.0, 500.0, 0.0, false, 0.0, 0.0, 100.0, 45.0, 7.0, 0.0, 20.0, true, &cal,
+        )
+        .unwrap();
+        assert!(unshielded.cast_possible, "{unshielded:?}");
+        assert!(
+            (37.0..=42.0).contains(&unshielded.left_s),
+            "expected ~39.4 s cast start window, got {unshielded:?}"
+        );
+        assert!(unshielded.death_s > unshielded.left_s && unshielded.death_s < 800.0);
+
+        // Shielded at 603.2 K inside, 1,246.6 K outside (11.1 s shield drop, settle already over):
+        // only ~4.6 s left to start lowering the shield.
+        let shielded = forecast_heat_loss(
+            603.2, 1_246.6, 500.0, 0.185, false, 0.0, 0.0, 100.0, 45.0, 7.0, 11.1, 0.0, true, &cal,
+        )
+        .unwrap();
+        assert!(shielded.cast_possible, "{shielded:?}");
+        assert!(
+            (3.0..=6.5).contains(&shielded.left_s),
+            "expected ~4.6 s cast start window behind shield, got {shielded:?}"
+        );
+
+        // If 20 s post-landing settle finishes AFTER 795 K (e.g. 603.2 K inside -> 15.7 s to 795 K),
+        // no cast can start in time: cast_possible = false, left_s = 0.0.
+        let settle_locked = forecast_heat_loss(
+            603.2, 1_246.6, 500.0, 0.185, false, 0.0, 0.0, 100.0, 45.0, 7.0, 0.0, 20.0, true, &cal,
+        )
+        .unwrap();
+        assert!(!settle_locked.cast_possible && settle_locked.left_s == 0.0, "{settle_locked:?}");
+
+        // Mild 666 K sun with no cast gear: left_s tracks grace expiry (~90 s + warm-up), death_s ~700 s.
+        let starter = forecast_heat_loss(
+            462.0, 666.0, 500.0, 0.0, false, 0.0, 0.0, 100.0, 45.0, 7.0, 0.0, 0.0, false, &cal,
+        )
+        .unwrap();
+        assert!(starter.left_s > 90.0 && starter.left_s < 115.0, "{starter:?}");
+        assert!(starter.death_s > 500.0 && starter.death_s < 900.0, "{starter:?}");
+
+        // Cold space returns None.
+        assert!(
+            forecast_heat_loss(150.0, 15.0, 500.0, 0.0, false, 0.0, 0.0, 100.0, 45.0, 7.0, 0.0, 0.0, true, &cal)
+                .is_none()
+        );
+
+        // Cooling safely in 3 K shade while still above 500 K: returns None when shell survives
+        // cooling below 500 K (both triggered and untriggered), and returns Some if shell is nearly
+        // at cap and would fail before cooling below 500 K.
+        assert!(
+            forecast_heat_loss(550.0, 3.0, 500.0, 0.5, false, 0.0, 0.0, 100.0, 45.0, 7.0, 0.0, 0.0, true, &cal)
+                .is_none(),
+            "untriggered ship cooling in shade must not report heat loss"
+        );
+        assert!(
+            forecast_heat_loss(550.0, 3.0, 500.0, 1.0, true, 0.0, 0.0, 100.0, 45.0, 7.0, 0.0, 0.0, true, &cal)
+                .is_none(),
+            "healthy triggered ship cooling below 500 K in ~4.4 s must not report heat loss"
+        );
+        let dying_in_shade = forecast_heat_loss(
+            550.0, 3.0, 500.0, 1.0, true, 0.0, 99.8, 100.0, 45.0, 7.0, 0.0, 0.0, true, &cal,
+        )
+        .expect("nearly dead triggered ship failing before cooling below 500 K must report loss");
+        assert!(dying_in_shade.death_s < 5.0, "{dying_in_shade:?}");
     }
 }

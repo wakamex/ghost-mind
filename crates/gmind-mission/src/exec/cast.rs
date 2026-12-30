@@ -696,13 +696,57 @@ async fn execute_cast_depth(
     }
     let arrival = parsed_arrival;
     let spread = quote["landing_spread"].as_f64().unwrap_or(0.0);
+    // Note: live get_cast_quote `temperature_k` is the ship's own current internal temperature,
+    // not the destination external temperature. Read explicit destination external_k when present,
+    // otherwise predict arrival external_k from the calibrated atlas star formula (using worst-case
+    // distance minus landing_spread toward the star).
     let quoted_dest_k = quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
-        .or_else(|| quote["temperature_k"].as_f64())
         .filter(|k| k.is_finite());
-    let dest_k = quoted_dest_k.unwrap_or(snap.external_k);
-    let dest_k_known = quoted_dest_k.is_some();
+    let arrival_pos = dest_pos.or_else(|| {
+        let atlas = options.atlas.as_ref()?;
+        if let Some(gate) = gate_to {
+            atlas
+                .find_landmark(snap.solar_system_id, gate, Some("gate"))
+                .map(|lm| lm.position)
+        } else {
+            None
+        }
+    });
+    let atlas_dest_k = arrival_pos.and_then(|p| {
+        options
+            .atlas
+            .as_ref()
+            .and_then(|at| at.worst_case_sunlit_k(snap.solar_system_id, p, spread))
+            .or_else(|| {
+                // Single-reading frostline fallback in an uncalibrated system when currently sunlit.
+                if !ghost_world::thermal::is_sunlight(snap.external_k) {
+                    return None;
+                }
+                let star = options
+                    .atlas
+                    .as_ref()
+                    .and_then(|at| at.system(snap.solar_system_id))
+                    .and_then(|sys| sys.stars.first().copied())
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let here_d = norm(sub(here, star));
+                if here_d <= 1.0 {
+                    return None;
+                }
+                let frostline_m =
+                    here_d * (snap.external_k / ghost_world::thermal::FROSTLINE_TEMP_K).powi(2);
+                let dest_d = (norm(sub(p, star)) - spread.max(0.0)).max(1.0);
+                Some(ghost_world::thermal::star_external_temp_k(&[(
+                    frostline_m,
+                    dest_d,
+                    f64::INFINITY,
+                )]))
+            })
+    });
+    let predicted_dest_k = quoted_dest_k.or(atlas_dest_k);
+    let dest_k = predicted_dest_k.unwrap_or(snap.external_k);
+    let dest_k_known = predicted_dest_k.is_some();
 
     // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
     // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
@@ -3989,6 +4033,71 @@ mod tests {
         assert!(
             !is_homeward_gate_cast(&mut client, 30_000_001, "SYS-MID", &opts).await,
             "leaving the home system is outbound"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cast_refuses_destination_predicted_above_800k_by_atlas_even_when_quote_omits_external_k() {
+        // Live get_cast_quote returns the ship's own `temperature_k` (60 K), not destination
+        // external_k. With a calibrated atlas (frostline_m = 1e11, star at origin), casting to
+        // [1.45e9, 0, 0] (1,245.7 K) or [5e9, 0, 0] with 4e9 m spread (worst-case 1,500 K)
+        // must be refused before cast_plot.
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(100);
+        sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        sys.frostline_m = Some(1.0e11);
+
+        let mut client = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": 100,
+                "ball_id": "self",
+                "position": [1.0e11, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        client.set_default("get_temperature", json!({"external": 15.0, "internal": 60.0, "overheat_at": 500.0}));
+        client.set_default(
+            "get_cast_quote",
+            json!({
+                "castable": true,
+                "arrival": 1.0,
+                "landing_spread": 4.0e9,
+                "temperature_k": 60.0,
+                "heat_k": 40.0,
+                "heat_limit_k": 800.0,
+                "fuel_kg": 150.0
+            }),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+
+        let opts = RunOptions {
+            atlas: Some(atlas),
+            ..RunOptions::default()
+        };
+        let err = execute_cast(
+            &mut client,
+            None,
+            Some([5.0e9, 0.0, 0.0]),
+            None,
+            false,
+            0.0,
+            &opts,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("extreme star heat"),
+            "expected star-heat refusal from atlas worst_case_sunlit_k, got: {err}"
+        );
+        assert!(
+            client.history().iter().all(|c| c.command != "cast_plot" && c.command != "cast_commit"),
+            "must refuse hot cast before cast_plot"
         );
     }
 }

@@ -253,10 +253,24 @@ pub fn chain(
         };
     }
 
-    // Extreme external heat (> 800 K) with internal > 500 K: open Heat immediately without
-    // waiting for heat_grace so the ship casts away before internal temperature passes the
-    // 800 K cast limit (2026-12-20 12:35 UTC: 924 K Stone Cluster hit 753 K inside).
-    if world.external_k > EXTREME_HEAT_EXTERNAL_K && world.internal_k > EXTREME_HEAT_CAST_INTERNAL_K {
+    // Extreme external heat (> 800 K): open Heat immediately without waiting for heat_grace when
+    // internal temperature is already above 500 K OR when Newton heating predicts crossing the
+    // 800 K cast start limit within 35 s (catching fast-heating hulls before overheating).
+    let cast_limit_s = if !world.docked && world.external_k > EXTREME_HEAT_EXTERNAL_K {
+        let eq_k = world.external_k + cal.idle_heat_offset_k;
+        let tau = world.tau_heat_s.max(1.0);
+        crate::thermal::seconds_to_temp(
+            world.internal_k,
+            eq_k,
+            crate::thermal::CAST_HEAT_LIMIT_K - 5.0,
+            tau,
+        )
+    } else {
+        f64::INFINITY
+    };
+    if world.external_k > EXTREME_HEAT_EXTERNAL_K
+        && (world.internal_k > EXTREME_HEAT_CAST_INTERNAL_K || cast_limit_s <= 35.0)
+    {
         let mut hot_world = world.clone();
         hot_world.heat_grace = hot_world.heat_grace.max(0.8);
         let plan = plan_from_decision(evaluate_safety_filter(
@@ -268,11 +282,11 @@ pub fn chain(
             contact: SafetyContact::Heat,
             plan,
             reason: format!(
-                "extreme heat ({:.0} K outside > {:.0} K, {:.0} K inside > {:.0} K): cast away before 800 K cast limit",
+                "extreme heat ({:.0} K outside > {:.0} K, {:.0} K inside, {:.0} s to 800 K cast limit): cast away before cast lockout",
                 world.external_k,
                 EXTREME_HEAT_EXTERNAL_K,
                 world.internal_k,
-                EXTREME_HEAT_CAST_INTERNAL_K
+                cast_limit_s.min(999.0)
             ),
         };
     }

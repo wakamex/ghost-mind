@@ -2719,5 +2719,95 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
     assert_eq!(manual.aborts, 0, "must not call cast_abort when owner_held");
 }
 
+#[tokio::test(start_paused = true)]
+async fn shielded_extreme_heat_drops_shield_prioritizes_escape_cast_over_salve_and_emits_loss_forecast() {
+    // Replays a shielded star-heat arrival: 603.2 K internal, 1,246.6 K external, no shade in
+    // reach, Displacement Shield already UP, Thermal Salves aboard, and a queued `shield up` on
+    // the stack. Must drop shield immediately, emit loss_forecast (heat, temperature basis,
+    // lower_shield_then_cast), prioritize EscapeCast ahead of Thermal Salve once unshielded,
+    // cast to cold space, and emit the clearing loss_forecast (left_s: null).
+    let mut game = game_in_sunlight(45.0);
+    // Keep rock far outside shade-search reach so LeapGame reports sunlight (rock == None means shaded).
+    game.rock = Some(([0.0, 10.0e9, 0.0], 325.0));
+    game.sun_k = 1_246.6;
+    game.sunny_k = 603.2;
+    game.fit_cast_gear();
+    game.shield = Some(crate::exec::leap_game::Shield::up());
+    game.mock.set_default(
+        "list_cargo",
+        json!({"items": [{"item_id": 91, "type_name": "Thermal Salve", "quantity": 5.0}]}),
+    );
+    let queued = json!([{"do": "shield", "up": true}]).to_string();
+    let (_, log) = watch_game(&mut game, "shield_heat_escape_and_forecast", 45, Some(&queued)).await;
+
+    assert!(
+        game.calls.get("deactivate_module").copied().unwrap_or(0) >= 1,
+        "must lower Displacement Shield during heat escape even when queued mission has shield up; calls={:?} log={log:?}",
+        game.calls
+    );
+    assert!(
+        !game.casts.is_empty(),
+        "must cast out to cold space as soon as the Displacement Shield finishes dropping"
+    );
+    assert_eq!(
+        game.calls.get("use_item").copied().unwrap_or(0),
+        0,
+        "EscapeCast should run ahead of Thermal Salve below 800 K and skip salve once cast succeeds"
+    );
+    let forecasts = named(&log, "loss_forecast");
+    assert!(
+        forecasts.iter().any(|p| {
+            p["cause"] == "heat"
+                && p["basis"] == "temperature"
+                && p["left_s"].as_f64().is_some_and(|s| s >= 0.0)
+                && p["death_s"].as_f64().is_some_and(|s| s > 0.0)
+                && p["escape"] == "lower_shield_then_cast"
+        }),
+        "expected initial heat loss_forecast while shielded: {forecasts:?}"
+    );
+    assert!(
+        forecasts.iter().any(|p| p["cause"] == "heat" && p["left_s"].is_null() && p["escape"].is_null()),
+        "expected clearing loss_forecast (left_s: null) after escaping to cold space: {forecasts:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn position_based_star_heat_forecast_starts_escape_before_temperature_updates() {
+    // Replays arriving beside a star (1.45e9 m from star at [0, 0, 0] with calibrated
+    // frostline_m = 1e11 m -> 1,245.7 K by star_external_temp_k) while get_temperature still
+    // reports 0 K (unavailable/lagged) and internal is cool (153 K). Must forecast from position
+    // on tick 1, emit loss_forecast with basis="position", open Heat escape immediately, and cast out.
+    let mut game = game_in_sunlight(45.0);
+    game.rock = Some(([0.0, 10.0e9, 0.0], 325.0));
+    game.position = [1.45e9, 0.0, 0.0];
+    game.sun_k = 0.0;
+    game.sunny_k = 153.0;
+    game.fit_cast_gear();
+    let dir = temp_dir("position_star_heat_forecast");
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(crate::exec::leap_game::SYS_A);
+    sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+    sys.frostline_m = Some(1.0e11);
+    atlas.save(&dir.join("atlas.json")).unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 25, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let forecasts = named(&log, "loss_forecast");
+    assert!(
+        forecasts.iter().any(|p| {
+            p["cause"] == "heat"
+                && p["basis"] == "position"
+                && p["left_s"].as_f64().is_some_and(|s| (30.0..=50.0).contains(&s))
+                && p["death_s"].as_f64().is_some_and(|s| s > 0.0)
+        }),
+        "expected position-based loss_forecast from first reading: {forecasts:?}"
+    );
+    assert!(
+        !game.casts.is_empty(),
+        "must start escape cast immediately from position forecast before overheating"
+    );
+}
+
+
 
 

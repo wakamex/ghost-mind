@@ -102,7 +102,7 @@ const OPERATIONS: [&str; 12] = [
     "wait_exited",
 ];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 133] = [
+const NEWS: [&str; 134] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -198,6 +198,7 @@ const NEWS: [&str; 133] = [
     "leap_ends_elsewhere",
     "locked_by",
     "lookout_left",
+    "loss_forecast",
     "mission_done",
     "mode",
     "module_empty",
@@ -969,6 +970,7 @@ pub async fn show_ship(
                         | "daemon_stopped"
                         | "mission_done"
                         | "goal_failed"
+                        | "loss_forecast"
                         | "ship_immobile"
                         | "target_opportunity"
                         | "target_switch"
@@ -1584,6 +1586,7 @@ mod tests {
             "drill_cannot_go_round",
             "drill_moves_up",
             "drill_cannot_move_up",
+            "loss_forecast",
             "target_opportunity",
             "target_switch",
         ] {

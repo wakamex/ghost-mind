@@ -412,7 +412,41 @@ async fn ready_to_lay(
              been there, and two such guesses were 2 and 14 times too large. Give the real size in `size_ls`"
         ),
     };
-    let (quote, quoted_m, is_clear) = quoted_scatter(client, &order, label, ctx).await?;
+    let (quote, quoted_m, is_clear, quoted_dest_k) = quoted_scatter(client, &order, label, ctx).await?;
+    let predicted_dest_k = quoted_dest_k.or_else(|| match goal.to {
+        Place::Point { at, .. } => ctx
+            .options
+            .atlas
+            .as_ref()
+            .and_then(|atlas| atlas.worst_case_sunlit_k(from.solar_system_id, at, quoted_m)),
+        Place::System { .. } => None,
+    });
+    if let Some(dest_k) = predicted_dest_k {
+        if dest_k > ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K {
+            bail!(
+                "laid cast to {label} refused: predicted arrival temperature is {dest_k:.0} K \
+                 (> {:.0} K star heat, spread {quoted_m:.0} m)",
+                ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+            );
+        }
+        if let Place::Point { at, .. } = goal.to {
+            let salves = count_cargo_qty(client, "Thermal Salve")
+                .await
+                .unwrap_or(0.0)
+                .max(0.0) as u32;
+            crate::safety::ensure_certified(
+                "laid_cast",
+                from.certify_cast(
+                    Some(at),
+                    quoted_m,
+                    dest_k,
+                    true,
+                    salves,
+                    &ctx.options.overlay.avoid_zones,
+                ),
+            )?;
+        }
+    }
     if let Place::System { id, .. } = goal.to
         && id != from.solar_system_id
     {
@@ -510,7 +544,7 @@ async fn quoted_scatter(
     order: &Value,
     label: &str,
     ctx: &mut ExecContext<'_>,
-) -> Result<(CastQuote, f64, bool)> {
+) -> Result<(CastQuote, f64, bool, Option<f64>)> {
     let mut args = order.clone();
     args["lanterns"] = json!(TORCHES);
     let poll = ctx.options.poll_interval;
@@ -533,7 +567,11 @@ async fn quoted_scatter(
             other => bail!("cast quote refused for {label}: {other:?}"),
         };
         let quoted_m = reply["landing_spread"].as_f64().context("the quote gives no landing_spread")?;
-        return Ok((quote, quoted_m, is_clear));
+        let quoted_dest_k = reply["external_k"]
+            .as_f64()
+            .or_else(|| reply["destination_external_k"].as_f64())
+            .filter(|k| k.is_finite());
+        return Ok((quote, quoted_m, is_clear, quoted_dest_k));
     }
 }
 
@@ -2014,5 +2052,84 @@ mod tests {
             .filter(|c| c.command == "get_cast_status")
             .count();
         assert_eq!(status_calls, 0, "fizzle must abort before entering get_cast_status wait loop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn laid_cast_refuses_point_predicted_above_800k_by_atlas_before_laying_torches() {
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(100);
+        sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        sys.frostline_m = Some(1.0e11);
+
+        let mut client = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut client);
+        client.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": 100,
+                "ball_id": "self",
+                "position": [1.0e11, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        client.set_default("get_temperature", json!({"external": 15.0, "internal": 60.0, "overheat_at": 500.0}));
+        client.set_default(
+            "get_map_info",
+            json!({
+                "system_id": 100,
+                "title": "TEST-SYS",
+                "header": [{"text": "1000 LS"}],
+                "celestials": [{"name": "Star"}]
+            }),
+        );
+        client.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 1, "type_name": "Cast Torch", "quantity": 6.0}]}),
+        );
+        client.set_default(
+            "get_cast_status",
+            json!({"plotted": false, "charging": false, "arrival": {}}),
+        );
+        client.set_default(
+            "get_cast_quote",
+            json!({
+                "castable": true,
+                "arrival": 1.0,
+                "landing_spread": 2.0e8,
+                "distance": 9.855e10,
+                "temperature_k": 60.0,
+                "heat_k": 90.0,
+                "heat_limit_k": 800.0
+            }),
+        );
+
+        let opts = RunOptions {
+            atlas: Some(atlas),
+            ..RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_laid_cast(
+            &mut client,
+            None,
+            Some([1.45e9, 0.0, 0.0]),
+            None,
+            &[],
+            true,
+            None,
+            &mut ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("predicted arrival temperature") && err.contains("star heat"),
+            "expected star-heat refusal before laying torches, got: {err}"
+        );
+        assert!(
+            client.history().iter().all(|c| c.command != "deploy_cast"),
+            "must never deploy Cast Torches into star heat"
+        );
     }
 }

@@ -176,10 +176,28 @@ async fn plan_cast(
     let quoted_dest_k = quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
-        .or_else(|| quote["temperature_k"].as_f64())
         .filter(|k| k.is_finite());
-    let dest_k = quoted_dest_k.unwrap_or(snap.external_k);
-    let dest_k_known = quoted_dest_k.is_some();
+    let inferred_dest_k = quoted_dest_k.or_else(|| {
+        let dest = dest_pos?;
+        let here = snap.position?;
+        if !ghost_world::thermal::is_sunlight(snap.external_k) {
+            return None;
+        }
+        let here_d = ghost_world::shapes::norm(here);
+        if here_d <= 1.0 {
+            return None;
+        }
+        let frostline_m =
+            here_d * (snap.external_k / ghost_world::thermal::FROSTLINE_TEMP_K).powi(2);
+        let dest_d = (ghost_world::shapes::norm(dest) - spread.max(0.0)).max(1.0);
+        Some(ghost_world::thermal::star_external_temp_k(&[(
+            frostline_m,
+            dest_d,
+            f64::INFINITY,
+        )]))
+    });
+    let dest_k = inferred_dest_k.unwrap_or(snap.external_k);
+    let dest_k_known = inferred_dest_k.is_some();
     if quote["castable"] == false || arrival < 0.95 {
         bail!("cast quote not acceptable for {label}: castable={}, arrival={arrival:.2}", quote["castable"]);
     }

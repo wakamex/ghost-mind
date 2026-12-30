@@ -1240,6 +1240,9 @@ pub struct EscapeMode {
     /// Set when an `off_target` cast or failed order left the ship in overheating sunlight so it
     /// seeks shade or casts away immediately instead of waiting to overheat.
     pub leave_sunlight: bool,
+    /// Set when `leave_sunlight` came from an `off_target` cast landing into overheating sunlight;
+    /// stays latched across active missions and raised shields until shade/cold space is reached.
+    pub off_target_sunlight: bool,
     /// Set when this escape involved overheating or hot sunlight, so shade cooldown waits until
     /// the hull cools near shade ambient equilibrium (or cooling flattens out) before resuming.
     pub from_heat: bool,
@@ -1484,7 +1487,15 @@ impl EscapeMode {
             self.stepped_aside |= steps_aside;
             self.from_someone |= steps_aside || is_attacked || is_weaker;
             self.from_someone |= raiders_only && world.ws.threats.known_hostile_evade;
-            self.from_heat |= is_hot(&world.snap, &options.limits) || self.leave_sunlight;
+            self.from_heat |= is_hot(&world.snap, &options.limits)
+                || self.leave_sunlight
+                || matches!(
+                    world.chain_state,
+                    ChainState::Open {
+                        contact: SafetyContact::Heat,
+                        ..
+                    }
+                );
             self.cool_sample = None;
             let is_recov = options.auto_resume && (!drops_mission || steps_aside || world.is_held_still());
             if !self.active {

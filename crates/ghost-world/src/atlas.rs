@@ -301,6 +301,16 @@ impl SystemAtlas {
             .collect()
     }
 
+    /// Predicts sunlit external temperature (K) at `pos` from this system's calibrated
+    /// `frostline_m` and recorded stars via `star_external_temp_k`.
+    pub fn predicted_sunlit_k(&self, pos: Vec3) -> Option<f64> {
+        let frostline_m = self.frostline_m.filter(|f| f.is_finite() && *f > 0.0)?;
+        if self.stars.is_empty() {
+            return None;
+        }
+        Some(sunlight_k(frostline_m, pos, &self.stars))
+    }
+
     /// Merges observed star positions for this system.
     pub fn record_stars(&mut self, stars: &[Vec3], now_ms: u64) {
         if stars.is_empty() {
@@ -870,6 +880,37 @@ impl Atlas {
         )
     }
 
+    /// Predicts sunlit external temperature (K) at `pos` in `solar_system_id` from calibrated
+    /// `frostline_m` and recorded stars via `star_external_temp_k`.
+    pub fn predicted_sunlit_k(&self, solar_system_id: u64, pos: Vec3) -> Option<f64> {
+        self.system(solar_system_id)?.predicted_sunlit_k(pos)
+    }
+
+    /// Worst-case sunlit external temperature (K) within `spread_m` of `pos` (moving `spread_m`
+    /// closer to each recorded star, clamped to 1 m) via `star_external_temp_k`.
+    pub fn worst_case_sunlit_k(
+        &self,
+        solar_system_id: u64,
+        pos: Vec3,
+        spread_m: f64,
+    ) -> Option<f64> {
+        let sys = self.system(solar_system_id)?;
+        let frostline_m = sys.frostline_m.filter(|f| f.is_finite() && *f > 0.0)?;
+        if sys.stars.is_empty() {
+            return None;
+        }
+        let s = spread_m.max(0.0);
+        let light: Vec<(f64, f64, f64)> = sys
+            .stars
+            .iter()
+            .map(|&star| {
+                let d = (norm(sub(pos, star)) - s).max(1.0);
+                (frostline_m, d, f64::INFINITY)
+            })
+            .collect();
+        Some(star_external_temp_k(&light))
+    }
+
     /// Populates a live `WorldState` with remembered stars (when live suns were absent), safe
     /// remembered shade points (`atlas_shades`), kill zones, and hazard zones for `solar_system_id`.
     pub fn populate_world_state(&self, solar_system_id: u64, ws: &mut WorldState) {
@@ -1163,5 +1204,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn predicted_and_worst_case_sunlit_k_follow_star_radiative_law() {
+        let mut atlas = Atlas::default();
+        let sys = atlas.system_mut(100);
+        sys.record_stars(&[[0.0, 0.0, 0.0]], 1_000);
+        sys.frostline_m = Some(1.0e11);
+
+        // At 1e11 m (the frostline): 150 K.
+        let at_frost = atlas.predicted_sunlit_k(100, [1.0e11, 0.0, 0.0]).unwrap();
+        assert!((at_frost - 150.0).abs() < 1e-6, "{at_frost}");
+
+        // Close to the star (1.45e9 m): 150 * sqrt(1e11 / 1.45e9) = 1245.7 K.
+        let near_star = atlas.predicted_sunlit_k(100, [1.45e9, 0.0, 0.0]).unwrap();
+        assert!((near_star - 1245.7).abs() < 1.0, "{near_star}");
+
+        // A cast landing 5e9 m from the star with 4e9 m spread can land 1e9 m from the star:
+        // nominal = 670.8 K, worst-case = 1,500 K.
+        let nominal = atlas.predicted_sunlit_k(100, [5.0e9, 0.0, 0.0]).unwrap();
+        let worst = atlas.worst_case_sunlit_k(100, [5.0e9, 0.0, 0.0], 4.0e9).unwrap();
+        assert!((nominal - 670.82).abs() < 0.5, "{nominal}");
+        assert!((worst - 1500.0).abs() < 1.0, "{worst}");
     }
 }

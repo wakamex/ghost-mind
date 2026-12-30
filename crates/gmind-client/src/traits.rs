@@ -51,11 +51,12 @@ impl std::fmt::Display for GameError {
 
 impl std::error::Error for GameError {}
 
-/// A reply kept for later looks, with the time it came, the ship and its place then.
+/// A reply kept for later looks, with the time it came, the ship, solar system, and place then.
 #[derive(Debug, Clone)]
 pub struct KeptReply {
     pub at: Instant,
     pub ship_item_id: Option<u64>,
+    pub solar_system_id: u64,
     pub place: Option<[f64; 3]>,
     pub reply: Value,
     /// True when the latest reading changed meaningfully from the previous one (e.g. cooling/warming).

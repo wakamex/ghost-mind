@@ -892,7 +892,7 @@ mod unix_tests {
         client.follow(Arc::clone(&feed));
         feed.push("locked_by", json!({"event": "locked_by"}), true);
         assert!(client.wait_event(&[], Duration::ZERO).await.unwrap().is_some());
-        let place = KeptReply { at: Instant::now(), ship_item_id: Some(7), place: None, reply: Value::Null, changing: false };
+        let place = KeptReply { at: Instant::now(), ship_item_id: Some(7), solar_system_id: 0, place: None, reply: Value::Null, changing: false };
         client.kept.lock().unwrap().temperature = Some(place);
 
         let mut other = client.beside().await.unwrap();

@@ -405,6 +405,54 @@ fn cold_space_cast_candidates_varied_ringed(
     fresh_out
 }
 
+/// Heat-escape cold open-space candidates ordered to minimize turn/alignment time while racing the
+/// 800 K cast ceiling: tries straight ahead along `forward` first on each distance ring whenever
+/// that ray clears every star and the destination stays well clear (`min_star_dist >= 0.75 * dist`),
+/// then orders the ring's anti-sun hemisphere candidates by smallest turn angle from `forward`.
+fn cold_space_heat_candidates(
+    state: &WorldState,
+    forward: Vec3,
+    recent: &[Vec3],
+    seed: u64,
+) -> Vec<(usize, Vec3)> {
+    let suns = state.effective_suns();
+    let min_star_dist = |pt: Vec3| -> f64 {
+        suns.iter()
+            .map(|&s| norm(sub(pt, s)))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let ray_hits_star = |dist: f64| -> bool {
+        suns.iter().any(|&s| {
+            let to_star = sub(s, state.pos);
+            let d = norm(to_star);
+            d > 1.0 && d < dist && normalize(to_star).is_some_and(|dir| dot(forward, dir) > 0.94)
+        })
+    };
+    let varied = cold_space_cast_candidates_varied_ringed(state, recent, seed);
+    let mut out = Vec::with_capacity(varied.len() + COLD_SPACE_RING_DISTANCES_M.len());
+    for (ring_idx, &base_dist) in COLD_SPACE_RING_DISTANCES_M.iter().enumerate() {
+        let straight = add(state.pos, scale(forward, base_dist));
+        if !ray_hits_star(base_dist)
+            && min_star_dist(straight) >= base_dist * 0.75
+            && !point_in_kill_zone(straight, &state.kill_zones)
+            && !point_in_hazard_zone(straight, &state.hazard_zones)
+        {
+            out.push((ring_idx, straight));
+        }
+        let mut ring_cands: Vec<(f64, Vec3)> = varied
+            .iter()
+            .filter(|(idx, _)| *idx == ring_idx)
+            .map(|(_, pt)| {
+                let dir = normalize(sub(*pt, state.pos)).unwrap_or(forward);
+                (dot(dir, forward), *pt)
+            })
+            .collect();
+        ring_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.extend(ring_cands.into_iter().map(|(_, pt)| (ring_idx, pt)));
+    }
+    out
+}
+
 /// Places [`HOP_M`] away: straight ahead first, because the ship does not have to turn for that, and then to its sides
 /// and behind it.
 fn places_close_by(state: &WorldState, ahead: Vec3) -> impl Iterator<Item = Vec3> {
@@ -547,11 +595,12 @@ async fn execute_escape_cast(
 /// Checks whether a parsed cast quote is clean and safe to commit (ready verdict under
 /// `evaluate_hop_quote` / `evaluate_cast_quote`, no miss/Caustics/system-edge risk, and landing
 /// spread <= 500 km).
+/// Reads an explicit destination external temperature from a cast quote, ignoring the ship's own
+/// internal `temperature_k` field.
 fn quote_dest_temp(quote: &Value) -> Option<f64> {
     quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
-        .or_else(|| quote["temperature_k"].as_f64())
         .filter(|t| t.is_finite())
 }
 
@@ -591,18 +640,35 @@ pub async fn cast_to_cold_space(
     let recent = options.escape_memory.recent();
     let seed = options.escape_memory.next_seed();
     let mut ahead = None;
+    let heat_escape = options.is_fleeing
+        && (state.external_k >= ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+            || state.sunlit_external_k >= ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+            || (state.overheat_at_k > 0.0
+                && state.internal_k >= state.overheat_at_k - 100.0
+                && !is_mild_sunlight(state.sunlit_external_k, options.limits.sunlit_k)));
+    let mut heat_forward = None;
     if options.is_fleeing
-        && state.threats.npc_fire_only
-        && is_mild_sunlight(state.sunlit_external_k, options.limits.sunlit_k)
+        && (heat_escape
+            || (state.threats.npc_fire_only
+                && is_mild_sunlight(state.sunlit_external_k, options.limits.sunlit_k)))
         && let Ok(input) = client.call("get_flight_input", json!({})).await
+        && let Some(fwd) = parse_vec3(&input["forward"]).and_then(normalize)
     {
-        ahead = parse_vec3(&input["forward"]);
+        if heat_escape {
+            heat_forward = Some(fwd);
+        } else {
+            ahead = Some(fwd);
+        }
     }
     let close_by = ahead.into_iter().flat_map(|ahead| places_close_by(state, ahead));
     // Each of these counts as a ring of its own, because what is in the way of one may not be in the way of the next.
     let close_by = (COLD_SPACE_RING_DISTANCES_M.len()..).zip(close_by);
+    let ring_candidates = match heat_forward {
+        Some(fwd) => cold_space_heat_candidates(state, fwd, &recent, seed),
+        None => cold_space_cast_candidates_varied_ringed(state, &recent, seed),
+    };
 
-    for (ring_idx, pt) in close_by.chain(cold_space_cast_candidates_varied_ringed(state, &recent, seed)) {
+    for (ring_idx, pt) in close_by.chain(ring_candidates) {
         let distance = norm(sub(pt, state.pos));
         if skipped_rings.contains(&ring_idx) {
             continue;
@@ -1262,5 +1328,51 @@ mod tests {
             "external_k": 25.0
         });
         assert!(quote_is_clean(&cold_quote, false));
+    }
+
+    #[test]
+    fn cold_space_heat_candidates_prefers_straight_ahead_skips_star_ray_and_minimizes_turn_angle() {
+        let mut ws = WorldState {
+            pos: [500_000_000.0, 0.0, 0.0],
+            sun_pos: [0.0, 0.0, 0.0],
+            external_k: 1_246.6,
+            internal_k: 740.0,
+            overheat_at_k: 500.0,
+            ..WorldState::default()
+        };
+        ws.suns.push([0.0, 0.0, 0.0]);
+
+        // 1. Nose perpendicular to star: straight ahead is 300 Gm clear -> tried FIRST (0 s turn).
+        let perp = [0.0, 1.0, 0.0];
+        let cands = cold_space_heat_candidates(&ws, perp, &[], 42);
+        let first_dir = normalize(sub(cands[0].1, ws.pos)).unwrap();
+        assert_eq!(cands[0].0, 0);
+        assert!(dot(first_dir, perp) > 0.9999, "expected straight-ahead first, got {}", dot(first_dir, perp));
+
+        // 2. Nose pointing straight AT the star (-1, 0, 0): straight-ahead ray hits the star, so
+        //    must be skipped in favor of the smallest-angle anti-sun candidate.
+        let at_star = [-1.0, 0.0, 0.0];
+        let cands_star = cold_space_heat_candidates(&ws, at_star, &[], 42);
+        let star_first_dir = normalize(sub(cands_star[0].1, ws.pos)).unwrap();
+        assert!(
+            dot(star_first_dir, at_star) < 0.94,
+            "ray straight through star must be skipped, got dot={}",
+            dot(star_first_dir, at_star)
+        );
+
+        // 3. Angled away from star: straight ahead leads ring 0, then sorted by smallest turn angle.
+        let angled = normalize([0.5, 0.866, 0.0]).unwrap();
+        let cands2 = cold_space_heat_candidates(&ws, angled, &[], 42);
+        let ring0: Vec<f64> = cands2
+            .iter()
+            .filter(|(idx, _)| *idx == 0)
+            .map(|(_, pt)| dot(normalize(sub(*pt, ws.pos)).unwrap(), angled))
+            .collect();
+        assert!(ring0.len() >= 2);
+        assert!(ring0[0] > 0.9999, "straight ahead must lead ring 0: {ring0:?}");
+        assert!(
+            ring0[1..].windows(2).all(|w| w[0] >= w[1] - 1e-9),
+            "remaining ring 0 candidates must be sorted by smallest turn angle: {ring0:?}"
+        );
     }
 }

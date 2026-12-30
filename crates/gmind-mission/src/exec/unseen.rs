@@ -384,7 +384,6 @@ fn quote_is_clean_stop(quote: &Value) -> bool {
     let temp = quote["external_k"]
         .as_f64()
         .or_else(|| quote["destination_external_k"].as_f64())
-        .or_else(|| quote["temperature_k"].as_f64())
         .filter(|t| t.is_finite());
     if temp.is_some_and(|t| t > EXTREME_HEAT_EXTERNAL_K) {
         return false;

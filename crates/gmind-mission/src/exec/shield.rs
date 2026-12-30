@@ -165,9 +165,22 @@ async fn see_again(client: &mut impl GhostClient, options: &RunOptions) -> Resul
     see(client).await
 }
 
-/// Whether the ship stands in overheating sunlight where raising the Displacement Shield would
-/// pin it in lethal heat.
-fn in_overheating_sunlight(snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
+/// Whether the ship stands in overheating sunlight (by live temperature or immediate position
+/// forecast right after a cast landing) where raising the Displacement Shield would pin it in
+/// lethal heat.
+fn in_overheating_sunlight(
+    snap: &SafetySnapshot,
+    limits: &SafetyLimits,
+    atlas: Option<&ghost_world::Atlas>,
+) -> bool {
+    let just_landed_star_heat = snap.since_landing_s.is_some_and(|s| s < 5.0)
+        && !ghost_world::thermal::is_sunlight(snap.external_k)
+        && atlas
+            .and_then(|at| snap.position.and_then(|p| at.predicted_sunlit_k(snap.solar_system_id, p)))
+            .is_some_and(|k| k >= ghost_world::safety_filter::STAR_HEAT_EXTERNAL_K);
+    if just_landed_star_heat {
+        return true;
+    }
     if snap.is_shaded(limits.sunlit_k) {
         return false;
     }
@@ -211,7 +224,7 @@ async fn check_raise_allowed(
     if moved_by_cast(start_sys, start_pos, &cur, client, step_started) {
         bail!("refusing to raise Displacement Shield: ship was moved by a cast");
     }
-    if in_overheating_sunlight(&cur, &ctx.limits) {
+    if in_overheating_sunlight(&cur, &ctx.limits, ctx.options.atlas.as_ref()) {
         bail!(
             "refusing to raise Displacement Shield in overheating sunlight ({:.0} K external, {:.0} K internal, overheat {:.0} K)",
             cur.external_k,
@@ -240,7 +253,7 @@ pub(crate) async fn execute_shield(
     let (start_sys, start_pos) = if is_ordered && up {
         let initial = ctx.read(client).await?;
         let (sys, pos) = (initial.solar_system_id, initial.position);
-        if in_overheating_sunlight(&initial, &ctx.limits) {
+        if in_overheating_sunlight(&initial, &ctx.limits, ctx.options.atlas.as_ref()) {
             bail!(
                 "refusing to raise Displacement Shield in overheating sunlight ({:.0} K external, {:.0} K internal, overheat {:.0} K)",
                 initial.external_k,
@@ -311,7 +324,7 @@ pub(crate) async fn execute_shield(
         if up {
             let cur = ctx.read(client).await?;
             if moved_by_cast(start_sys, start_pos, &cur, client, step_started)
-                || in_overheating_sunlight(&cur, &ctx.limits)
+                || in_overheating_sunlight(&cur, &ctx.limits, ctx.options.atlas.as_ref())
             {
                 let _ = client.call("deactivate_module", json!({"module_id": seen.module_id})).await;
                 bail!(

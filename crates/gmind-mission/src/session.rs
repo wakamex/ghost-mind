@@ -862,6 +862,77 @@ pub(crate) async fn fly(
 }
 
 /// The loop on one set of connections, and all that it keeps from tick to tick.
+/// Tracks the active `loss_forecast` decision so external supervisors receive immediate urgent
+/// alerts on predicted ship/Shell loss (by position formula, temperature formula, or damage rate)
+/// and a single clearing record (`left_s: null`) once the danger is over.
+#[derive(Debug, Clone, PartialEq)]
+struct LossForecastSnapshot {
+    cause: &'static str,
+    left_s: f64,
+    death_s: Option<f64>,
+    basis: &'static str,
+    escape: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct LossForecastTracker {
+    active: Option<(LossForecastSnapshot, Instant)>,
+}
+
+impl LossForecastTracker {
+    fn round1(v: f64) -> f64 {
+        (v.max(0.0) * 10.0).round() / 10.0
+    }
+
+    fn update(&mut self, next: Option<LossForecastSnapshot>, now: Instant) -> Option<Value> {
+        match (self.active.as_ref(), next) {
+            (None, None) => None,
+            (Some((prev, _)), None) => {
+                let clear = json!({
+                    "cause": prev.cause,
+                    "left_s": Value::Null,
+                    "death_s": Value::Null,
+                    "basis": prev.basis,
+                    "escape": Value::Null,
+                });
+                self.active = None;
+                Some(clear)
+            }
+            (None, Some(cur)) => {
+                let payload = json!({
+                    "cause": cur.cause,
+                    "left_s": cur.left_s,
+                    "death_s": cur.death_s,
+                    "basis": cur.basis,
+                    "escape": cur.escape,
+                });
+                self.active = Some((cur, now));
+                Some(payload)
+            }
+            (Some((prev, last_at)), Some(cur)) => {
+                let changed = prev.cause != cur.cause
+                    || prev.basis != cur.basis
+                    || prev.escape != cur.escape
+                    || (prev.left_s - cur.left_s).abs() >= 10.0
+                    || (prev.left_s > 0.0 && cur.left_s == 0.0)
+                    || now.saturating_duration_since(*last_at) >= Duration::from_secs(15);
+                if !changed {
+                    return None;
+                }
+                let payload = json!({
+                    "cause": cur.cause,
+                    "left_s": cur.left_s,
+                    "death_s": cur.death_s,
+                    "basis": cur.basis,
+                    "escape": cur.escape,
+                });
+                self.active = Some((cur, now));
+                Some(payload)
+            }
+        }
+    }
+}
+
 struct Session<'a, G: GhostClient> {
     operations: Operations,
     client: &'a mut G,
@@ -920,6 +991,9 @@ struct Session<'a, G: GhostClient> {
     contacts: ContactTracker,
     lens_tracker: InFightLensTracker,
     sheet_tracker: CharacterSheetTracker,
+    loss_forecast: LossForecastTracker,
+    last_space_pos: Option<(u64, [f64; 3])>,
+    position_forecast_active: bool,
     sheet_seen: Option<Instant>,
     nest_seen: Option<Instant>,
     respawn_seen: Option<Instant>,
@@ -1934,6 +2008,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             contacts: ContactTracker::default(),
             lens_tracker: InFightLensTracker::default(),
             sheet_tracker: CharacterSheetTracker::default(),
+            loss_forecast: LossForecastTracker::default(),
+            last_space_pos: None,
+            position_forecast_active: false,
             sheet_seen: None,
             nest_seen: None,
             respawn_seen: None,
@@ -2167,6 +2244,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.watch_shield(&mut tick);
         self.hold_refused(&mut tick);
         self.log_mode(&tick.world);
+        self.watch_loss_forecast(&tick);
         self.update_at_rest(&tick);
         self.watch_auto_update(&tick).await;
         let (speed_mps, stood_raiders, docked) =
@@ -4192,7 +4270,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.look_for_the_log(&snap);
 
-        let mut ws = self.world_state(&snap, &extras).await;
+        let mut ws = self.world_state(&mut snap, &extras).await;
         if ws.docked || snap.speed >= 0.5 {
             self.signals.clear_cloak();
         }
@@ -4516,12 +4594,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
             options.log_decision("cast_completed", passive_cast(from, landed_in, now));
             self.ship.rested_in_shade = false;
         }
+        let off_target_hot = snap.external_k >= snap.overheat_at_k
+            || snap.position.and_then(|pos| {
+                self.atlas
+                    .predicted_sunlit_k(snap.solar_system_id, pos)
+            })
+            .is_some_and(|k| k >= snap.overheat_at_k);
         if self.signals.take_cast_off_target()
             && snap.in_space
             && !snap.is_shaded(self.options.limits.sunlit_k)
-            && snap.external_k >= snap.overheat_at_k
+            && off_target_hot
         {
             self.escape.leave_sunlight = true;
+            self.escape.off_target_sunlight = true;
         }
         self.ship.place = snap.position.or(self.ship.place);
         if let Some((damage_before, at)) = self.ship.hull_damage.replace((snap.hull_damage, Instant::now()))
@@ -4597,7 +4682,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// What the safety chain goes by: the look at the ship, and what the atlas knows of the system.
-    async fn world_state(&mut self, snap: &SafetySnapshot, extras: &LiveTickExtras) -> WorldState {
+    async fn world_state(&mut self, snap: &mut SafetySnapshot, extras: &LiveTickExtras) -> WorldState {
         let mut ws =
             build_live_world_state_from_tick(self.client, snap, extras, &self.options.overlay, &mut self.polls).await;
         let system = snap.solar_system_id;
@@ -4605,10 +4690,39 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if !ws.no_shade.is_empty() && self.atlas.system_mut(system).forget_shades(&ws) {
             self.save_atlas();
         }
+        let just_arrived = snap.since_landing_s.is_some_and(|s| s < 5.0)
+            || snap.position.zip(self.last_space_pos).is_some_and(|(pos, (prev_sys, prev_pos))| {
+                (prev_sys != 0 && system != 0 && prev_sys != system)
+                    || norm(sub(pos, prev_pos)) >= 50_000.0
+            });
+        if snap.in_space
+            && system != 0
+            && let Some(pos) = snap.position
+        {
+            self.last_space_pos = Some((system, pos));
+        }
         if system != 0 {
             self.atlas.system_mut(system).record_sunlight(&ws);
         }
         self.atlas.populate_world_state(system, &mut ws);
+        self.position_forecast_active = false;
+        if snap.in_space
+            && !ws.docked
+            && system != 0
+            && let Some(pos) = snap.position
+            && let Some(pred_k) = self.atlas.predicted_sunlit_k(system, pos)
+        {
+            let missing_temp = !ws.external_k.is_finite() || ws.external_k <= 0.0;
+            let lagged_star_heat = just_arrived
+                && pred_k >= ghost_world::safety_filter::STAR_HEAT_EXTERNAL_K
+                && !ghost_world::thermal::is_sunlight(ws.external_k);
+            if missing_temp || lagged_star_heat {
+                ws.external_k = pred_k;
+                ws.sunlit_external_k = pred_k;
+                snap.external_k = pred_k;
+                self.position_forecast_active = true;
+            }
+        }
         ws.leaves_contacts = self.escape.active && self.escape.from_someone;
         // Modules that came back with the ship's power would count as offline for up to a minute.
         if !self.was_powered && ws.ship_powered {
@@ -5287,8 +5401,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             want_ship(&self.state.goals, world.snap.solar_system_id).any(|goal| flies_on(&goal.goal));
         if world.ws.docked
             || world.snap.is_shaded(self.options.limits.sunlit_k)
-            || world.snap.cannot_move()
-            || !self.state.goals.is_empty()
+            || world.snap.external_k < world.snap.overheat_at_k
+        {
+            self.escape.leave_sunlight = false;
+            self.escape.off_target_sunlight = false;
+        } else if !self.escape.off_target_sunlight
+            && (world.snap.cannot_move() || !self.state.goals.is_empty())
         {
             self.escape.leave_sunlight = false;
         }
@@ -6639,13 +6757,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 && shield::is_up(abilities)
                 && shield::why_it_stays_up(&tick.world.snap, &self.options.limits).is_none()
             {
-                let has_explicit_shield_step = tick.orders.iter().any(|order| {
-                    matches!(&order.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Shield { .. }))
+                let has_explicit_shield_down = tick.orders.iter().any(|order| {
+                    matches!(&order.command, ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Shield { up: false, .. }))
                 });
                 let needs_power = tick.orders.iter().any(|order| {
                     order.priority == 0 && matches!(order.command, ShipCommand::SetShipPower { .. })
                 });
-                if !has_explicit_shield_step && !needs_power {
+                if !has_explicit_shield_down && !needs_power {
                     if below_cast_limit {
                         let before = tick.orders.len();
                         tick.orders.retain(|order| {
@@ -6981,6 +7099,173 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    fn active_escape_label(&self, tick: &Tick) -> Option<&'static str> {
+        for order in &tick.orders {
+            if order.priority != 0 {
+                continue;
+            }
+            match &order.command {
+                ShipCommand::ExecuteStep { step, .. }
+                    if matches!(**step, Step::Shield { up: false, .. }) =>
+                {
+                    return Some(if tick.world.has_cast_gear {
+                        "lower_shield_then_cast"
+                    } else {
+                        "lower_shield"
+                    });
+                }
+                ShipCommand::EscapeCast => return Some("escape_cast"),
+                ShipCommand::FlyToPoint { into_shade: true, .. } => return Some("escape_shade"),
+                ShipCommand::FlyToPoint { into_shade: false, .. } => return Some("escape_away"),
+                ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Undock { .. }) => {
+                    return Some("undock_escape");
+                }
+                ShipCommand::ExecuteStep { step, .. } if matches!(**step, Step::Refuel { .. }) => {
+                    return Some("refuel");
+                }
+                _ => {}
+            }
+        }
+        if self.escape.salves_only {
+            Some("salves_only")
+        } else if self.escape.active {
+            Some("escape")
+        } else {
+            None
+        }
+    }
+
+    fn watch_loss_forecast(&mut self, tick: &Tick) {
+        let world = &tick.world;
+        let snap = &world.snap;
+        let ws = &world.ws;
+        if !snap.in_space || ws.docked {
+            if let Some(payload) = self.loss_forecast.update(None, Instant::now()) {
+                self.options.log_decision("loss_forecast", payload);
+            }
+            return;
+        }
+        let shielded = snap.cannot_move() || self.polls.cached_abilities().is_some_and(shield::is_up);
+        let shield_drop_s = if shielded { 11.1 } else { 0.0 };
+        let escape = self.active_escape_label(tick);
+        let cal = SafetyCalibration::default();
+        let mut best: Option<LossForecastSnapshot> = None;
+        let mut consider = |cand: LossForecastSnapshot| {
+            if best.as_ref().is_none_or(|b| cand.left_s < b.left_s) {
+                best = Some(cand);
+            }
+        };
+
+        // 1. Heat forecast by formula (star_external_temp_k from position when temperature is
+        //    absent/lagged, live external_k + Newton heating + 90 s grace + shell injury otherwise).
+        let heat_threatening = ws.external_k >= ghost_world::safety_filter::EXTREME_HEAT_EXTERNAL_K
+            || ws.heat_grace > 0.0
+            || ws.heat_triggered
+            || (ws.overheat_at_k > 0.0 && ws.internal_k >= ws.overheat_at_k - 50.0)
+            || (self.escape.active && self.escape.from_heat);
+        let cast_settle_s = snap.since_landing_s.map_or(0.0, |since| (20.0 - since).max(0.0));
+        if heat_threatening
+            && let Some(hf) = ghost_world::thermal::forecast_heat_loss(
+                ws.internal_k,
+                ws.external_k,
+                ws.overheat_at_k,
+                ws.heat_grace,
+                ws.heat_triggered,
+                ws.salve_immune_s,
+                ws.shell_points,
+                ws.shell_points_cap,
+                ws.tau_heat_s,
+                cal.idle_heat_offset_k,
+                shield_drop_s,
+                cast_settle_s,
+                world.has_cast_gear,
+                &cal,
+            )
+        {
+            let heat_escape = if !hf.cast_possible
+                && matches!(escape, Some("escape_cast" | "lower_shield_then_cast"))
+            {
+                None
+            } else {
+                escape
+            };
+            consider(LossForecastSnapshot {
+                cause: "heat",
+                left_s: LossForecastTracker::round1(hf.left_s),
+                death_s: Some(LossForecastTracker::round1(hf.death_s)),
+                basis: if self.position_forecast_active { "position" } else { "temperature" },
+                escape: heat_escape,
+            });
+        }
+
+        // 2. Shell hazard (Strain or Corruption) by grace + injury interval formula.
+        if ws.strain_triggered || ws.strain_grace > 0.0 || ws.corruption_triggered || ws.corruption_grace > 0.0 {
+            let (grace, triggered) = if ws.strain_triggered || ws.strain_grace > 0.0 {
+                (ws.strain_grace, ws.strain_triggered)
+            } else {
+                (ws.corruption_grace, ws.corruption_triggered)
+            };
+            let t_grace = if triggered {
+                0.0
+            } else {
+                (1.0 - grace.clamp(0.0, 1.0)) * ghost_world::thermal::STRAIN_GRACE_FILL_S
+            };
+            let pts_left = (ws.shell_points_cap.max(1.0) - ws.shell_points.max(0.0)).max(0.0);
+            let death_s = t_grace + pts_left * ghost_world::thermal::STRAIN_INJURY_INTERVAL_S;
+            let left_s = (t_grace - shield_drop_s).max(0.0).min(death_s);
+            consider(LossForecastSnapshot {
+                cause: "shell",
+                left_s: LossForecastTracker::round1(left_s),
+                death_s: Some(LossForecastTracker::round1(death_s)),
+                basis: "rate",
+                escape,
+            });
+        }
+
+        // 3. Hull loss by observed DPS rate.
+        if ws.threats.observed_dps > 0.0 && ws.hull_hp > 0.0 {
+            let hull_left = (ws.hull_hp - snap.hull_damage).max(0.0);
+            let death_s = hull_left / ws.threats.observed_dps;
+            let lead_s = shield_drop_s + if world.has_cast_gear { 12.0 } else { 3.0 };
+            consider(LossForecastSnapshot {
+                cause: "hull",
+                left_s: LossForecastTracker::round1((death_s - lead_s).max(0.0)),
+                death_s: Some(LossForecastTracker::round1(death_s)),
+                basis: "rate",
+                escape,
+            });
+        }
+
+        // 4. Fuel exhaustion away from a configured home on a cast-capable ship (only when no
+        //    lethal finite-death_s threat such as heat, shell, or hull is already active).
+        let away_from_home = self.options.overlay.fuel.home_system_id.is_some_and(|hid| {
+            hid != snap.solar_system_id
+                || self.options.overlay.fuel.home_point.is_some_and(|hp| {
+                    snap.position
+                        .is_some_and(|p| norm(sub(p, hp)) > crate::HOME_ARRIVAL_RADIUS_M)
+                })
+        });
+        if best.is_none()
+            && world.has_cast_gear
+            && away_from_home
+            && let Some(bay_kg) = snap.fuel
+            && let Some(cargo_fuel_kg) = self.polls.cached_cargo_fuel_kg()
+            && bay_kg + cargo_fuel_kg < 55.0
+        {
+            best = Some(LossForecastSnapshot {
+                cause: "fuel",
+                left_s: 0.0,
+                death_s: None,
+                basis: "position",
+                escape,
+            });
+        }
+
+        if let Some(payload) = self.loss_forecast.update(best, Instant::now()) {
+            self.options.log_decision("loss_forecast", payload);
+        }
+    }
+
     // ---- The orders ----
 
     /// Carries out the order that wins each slot, one after the other.
@@ -7058,10 +7343,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // refused there, because only here does a refusal count, so that an order it never takes ends its goal. But a step
         // that has waited for the answer to one goes before another.
         let step_waits = std::mem::take(&mut self.step_waits);
+        let escape_cast_first = self.escape.active
+            && tick.world.snap.internal_k < ghost_world::thermal::CAST_HEAT_LIMIT_K - 5.0
+            && tick.world.snap.heat_grace < 0.7
+            && winners.iter().any(|w| matches!(w.command, ShipCommand::EscapeCast));
         winners.sort_by_key(|win| {
             let is_to_fit = matches!(win.command, ShipCommand::CollectCraft { fit: true, .. });
             let not_beside = refuels(win) || is_to_fit || self.refused_beside.contains(&win.goal_id);
-            (step_waits && takes_long(win), win.priority > 1 && !not_beside)
+            let defer_salve = escape_cast_first
+                && matches!(&win.command, ShipCommand::UseConsumable { type_name } if type_name == "Thermal Salve");
+            (defer_salve, step_waits && takes_long(win), win.priority > 1 && !not_beside)
         });
         if let Some(log) = &self.options.log {
             let mining = self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true);
@@ -7080,7 +7371,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.advance_escape_route(&tick.world).await;
         }
         for win in winners {
-            self.execute(win, &mut tick).await;
+            let is_escape_cast = matches!(win.command, ShipCommand::EscapeCast);
+            let ok = self.execute(win, &mut tick).await;
+            if is_escape_cast && ok {
+                break;
+            }
         }
 
         // While nothing is under way, other programs may act on the ship.
@@ -7386,7 +7681,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Gives one order. If the game takes long to answer it, it goes on beside the loop. Any other is seen through, and what
     /// comes of it is booked.
-    async fn execute(&mut self, win: CommandProposal, tick: &mut Tick) {
+    async fn execute(&mut self, win: CommandProposal, tick: &mut Tick) -> bool {
         let (takes_long, is_step) = (takes_long(&win), matches!(win.command, ShipCommand::ExecuteStep { .. }));
         // One such order at a time, and none beside a step from here: the loop books the answer, and a step keeps it from that.
         // The game's client would hold one to repair the hull back until then, and the loop with it.
@@ -7394,19 +7689,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.is_order_out() && (takes_long || is_step || is_repair) {
             self.operations.block(&win.goal_id, Wait::CommandResponse, json!({"until":"outstanding_order_answered"}));
             self.step_waits |= is_step && !takes_long;
-            return;
+            return false;
         }
         // The game's client holds an order to fly back until such an order is answered, and a Leap has to be let go of on time.
         if takes_long && (self.ship.leap.is_some() || tick.is_out_of_date) {
             self.operations.block(&win.goal_id, Wait::SchedulerDelay, json!({"until":"fresh_observation"}));
-            return;
+            return false;
         }
         if self.has_to_wait(&win, &tick.world).await {
             self.operations.block(&win.goal_id, Wait::NavigationProgress, json!({"until":"flight_end"}));
-            return;
+            return false;
         }
         if self.try_execute_shade_escape_route(&win, &tick.world).await {
-            return;
+            return true;
         }
         let moves_ship = !takes_long && (is_step || matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
         if moves_ship {
@@ -7490,11 +7785,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let order = Order::new(win, options, action);
         if takes_long && let Ok(client) = self.client.beside().await {
             self.under_way.replace(Some(UnderWay::new(order, &tick.world, tick.base_hull, client)));
-            return;
+            return true;
         }
         let ended = self.carry_out(&order, tick).await;
+        let ok = ended.is_ok();
         tick.is_out_of_date |= takes_long || is_step;
         self.book(&order, &tick.world, ended).await;
+        ok
     }
 
     /// Books what has come of an order that was given when the loop saw `world`.
