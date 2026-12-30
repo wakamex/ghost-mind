@@ -818,10 +818,10 @@ pub(crate) async fn execute_can_take(
     let before = totals(&before_cargo)?;
     let mut partial_taken = false;
     let mut partial_free_m3: Option<Value> = None;
-    let cargo_full = if let (Some(need_m3), Some(free_m3)) = (
+    let cargo_full = if let (Some(need_m3), Some(holds)) = (
         crate::exec::dock::container_total_m3(&container),
-        crate::exec::dock::max_free_hold_m3(&before_cargo),
-    ) && need_m3 > free_m3
+        crate::exec::dock::ship_holds(&before_cargo),
+    ) && !crate::exec::dock::container_fits_in_single_accepting_hold(&container, &holds)
     {
         crate::exec::flight::ensure_uncloaked(client, ctx, "can_take").await?;
         let res = crate::exec::dock::take_what_fits_from_container(
@@ -829,21 +829,30 @@ pub(crate) async fn execute_can_take(
             &can_id.to_string(),
             &container,
             need_m3,
-            free_m3,
+            &before_cargo,
             ctx,
         )
         .await?;
-        partial_taken = true;
         partial_free_m3 = res.get("free_m3").cloned();
         let taken_arr = res["taken"].as_array().cloned().unwrap_or_default();
         if taken_arr.is_empty() {
+            let hold_info = res["hold_summary"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!(
+                        "free_m3={:.2}",
+                        partial_free_m3.as_ref().and_then(Value::as_f64).unwrap_or(0.0)
+                    )
+                });
             bail!(
-                "the hold is full; nothing fit from can {can_id} (free_m3={}): {}",
-                partial_free_m3.as_ref().and_then(Value::as_f64).unwrap_or(0.0),
+                "the hold is full; nothing fit from can {can_id} ({hold_info}): {} ({need_m3:.1} m3)",
                 format_goods(&total_in_can)
             );
         }
-        // Wait for the partially requested `take_from_container` stacks to arrive in cargo.
+        // Wait for the requested `take_from_container` stacks (including multi-hold splits) to
+        // arrive in cargo.
         let mut expected: BTreeMap<String, f64> = BTreeMap::new();
         let mut expected_ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         let mut split_types: BTreeSet<String> = BTreeSet::new();
@@ -864,11 +873,18 @@ pub(crate) async fn execute_can_take(
                     // Partial-stack take creates a new item_id in cargo, so fall back to totals.
                     split_types.insert(orig.type_name.clone());
                 }
+            } else if let Some(ty) = entry["type_name"].as_str().filter(|s| !s.is_empty()) {
+                *expected.entry(ty.to_owned()).or_default() += qty;
+                split_types.insert(ty.to_owned());
             }
         }
         for split_ty in split_types {
             expected_ids.remove(&split_ty);
         }
+        let all_taken = total_in_can
+            .iter()
+            .all(|(ty, &want)| expected.get(ty).copied().unwrap_or(0.0) + ROUNDING >= want);
+        partial_taken = !all_taken;
         if !expected.is_empty() {
             remaining = expected;
             can_ids_by_type = expected_ids;
@@ -913,7 +929,7 @@ pub(crate) async fn execute_can_take(
             let floor = min_seen
                 .entry(what.clone())
                 .and_modify(|m| *m = m.min(have))
-                .or_insert(have);
+                .or_insert(0.0);
             let target = *floor + 0.99 * *quantity;
             let all_ids_seen = can_ids_by_type
                 .get(what)
@@ -1442,6 +1458,183 @@ mod tests {
             .find(|c| c.command == "take_from_container")
             .expect("expected take_from_container");
         assert_eq!(take_call.arguments["quantity"], 10.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_take_splits_across_multiple_holds_and_names_accepting_holds_on_refusal() {
+        let seed_base = |client: &mut gmind_client::MockClient| {
+            client.set_default("list_abilities", json!({"modules": []}));
+            client.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+            client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+            client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+            client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+            client.set_default("list_ships", json!({"ships": []}));
+        };
+
+        // 1. Single stack of 4 x 40 m3 Ion Tubes split across two general holds (82.72 m3 + 85.0 m3):
+        //    takes 2 + 2 = all 4 across both holds without calling loot or jettison.
+        let mut split_full = gmind_client::MockClient::new();
+        seed_base(&mut split_full);
+        split_full.push_reply(
+            "list_container",
+            json!({"items": [{"item_id": 601, "type_name": "Ion Tube", "quantity": 4.0, "volume": 160.0}]}),
+        );
+        split_full.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 601, "type_name": "Ion Tube", "quantity": 2.0, "volume": 80.0}]}),
+        );
+        split_full.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold #A", "capacity": 349.8, "free": 82.72, "dedicated": false},
+                    {"container_id": 2, "name": "Cargo Hold #B", "capacity": 349.8, "free": 85.0, "dedicated": false}
+                ],
+                "items": []
+            }),
+        );
+        split_full.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold #A", "capacity": 349.8, "free": 2.72, "dedicated": false},
+                    {"container_id": 2, "name": "Cargo Hold #B", "capacity": 349.8, "free": 5.0, "dedicated": false}
+                ],
+                "items": [
+                    {"item_id": 801, "container_id": 1, "type_name": "Ion Tube", "quantity": 2.0, "volume": 80.0},
+                    {"item_id": 802, "container_id": 2, "type_name": "Ion Tube", "quantity": 2.0, "volume": 80.0}
+                ]
+            }),
+        );
+        split_full.set_default("take_from_container", json!({"ok": true}));
+
+        let opts = test_options(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_take(&mut split_full, Some("777002"), &mut ctx).await.unwrap();
+        assert_eq!(res["taken"]["Ion Tube"], 4.0);
+        assert!(res.get("partial").is_none(), "full multi-hold take must not be flagged partial: {res}");
+        let takes: Vec<f64> = split_full
+            .history()
+            .iter()
+            .filter(|c| c.command == "take_from_container")
+            .map(|c| c.arguments["quantity"].as_f64().unwrap())
+            .collect();
+        assert_eq!(takes, vec![2.0, 2.0]);
+        assert!(split_full.history().iter().all(|c| c.command != "loot" && c.command != "jettison"));
+
+        // 2. Partial multi-hold take: 3 of 4 Ion Tubes fit (2 in Hold #A 82.72 m3 + 1 in Hold #B 45 m3).
+        let mut split_part = gmind_client::MockClient::new();
+        seed_base(&mut split_part);
+        split_part.push_reply(
+            "list_container",
+            json!({"items": [{"item_id": 602, "type_name": "Ion Tube", "quantity": 4.0, "volume": 160.0}]}),
+        );
+        split_part.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 699, "type_name": "Ion Tube", "quantity": 2.0, "volume": 80.0}]}),
+        );
+        split_part.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold #A", "capacity": 349.8, "free": 82.72, "dedicated": false},
+                    {"container_id": 2, "name": "Cargo Hold #B", "capacity": 349.8, "free": 45.0, "dedicated": false},
+                    {"container_id": 3, "name": "Ore Hold #1", "capacity": 352.9, "free": 200.0, "dedicated": true}
+                ],
+                "items": []
+            }),
+        );
+        split_part.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold #A", "capacity": 349.8, "free": 2.72, "dedicated": false},
+                    {"container_id": 2, "name": "Cargo Hold #B", "capacity": 349.8, "free": 5.0, "dedicated": false},
+                    {"container_id": 3, "name": "Ore Hold #1", "capacity": 352.9, "free": 200.0, "dedicated": true}
+                ],
+                "items": [
+                    {"item_id": 811, "container_id": 1, "type_name": "Ion Tube", "quantity": 2.0, "volume": 80.0},
+                    {"item_id": 812, "container_id": 2, "type_name": "Ion Tube", "quantity": 1.0, "volume": 40.0}
+                ]
+            }),
+        );
+        split_part.set_default("take_from_container", json!({"ok": true}));
+
+        let opts2 = test_options(None);
+        let mut ctx2 = ExecContext::new(0.0, &opts2);
+        let res2 = execute_can_take(&mut split_part, Some("777003"), &mut ctx2).await.unwrap();
+        assert_eq!(res2["partial"], true);
+        assert_eq!(res2["taken"]["Ion Tube"], 3.0);
+        let takes2: Vec<(u64, f64)> = split_part
+            .history()
+            .iter()
+            .filter(|c| c.command == "take_from_container")
+            .map(|c| (c.arguments["item_id"].as_u64().unwrap(), c.arguments["quantity"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(takes2, vec![(602, 2.0), (699, 1.0)], "second chunk should pick up renamed remainder item_id");
+
+        // 3. Dedicated Ore Holds have 358.7 m3 free, but general holds only have 27.42 + 8.90 m3:
+        //    0 Ion Tubes (40 m3 each) fit; error must name both accepting and non-accepting holds.
+        let mut no_fit = gmind_client::MockClient::new();
+        seed_base(&mut no_fit);
+        no_fit.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 603, "type_name": "Ion Tube", "quantity": 4.0, "volume": 160.0}]}),
+        );
+        no_fit.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold #A", "capacity": 349.8, "free": 27.42, "dedicated": false},
+                    {"container_id": 2, "name": "Cargo Hold #B", "capacity": 349.8, "free": 8.90, "dedicated": false},
+                    {"container_id": 3, "name": "Ore Hold #1", "capacity": 352.9, "free": 182.90, "dedicated": true}
+                ],
+                "items": []
+            }),
+        );
+        let opts3 = test_options(None);
+        let mut ctx3 = ExecContext::new(0.0, &opts3);
+        let err = execute_can_take(&mut no_fit, Some("777004"), &mut ctx3)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Cargo Hold #A 27.42 m3"), "{err}");
+        assert!(err.contains("Cargo Hold #B 8.90 m3"), "{err}");
+        assert!(err.contains("non-accepting holds: Ore Hold #1 182.90 m3"), "{err}");
+
+        // 4. Dedicated Ore Hold accepts Pyroxenite even when general hold is tiny (10 m3).
+        let mut ore_take = gmind_client::MockClient::new();
+        seed_base(&mut ore_take);
+        ore_take.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 604, "type_name": "Pyroxenite", "quantity": 150.0, "volume": 150.0, "unit": "kg"}]}),
+        );
+        ore_take.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold #A", "capacity": 349.8, "free": 10.0, "dedicated": false},
+                    {"container_id": 2, "name": "Ore Hold #1", "capacity": 352.9, "free": 200.0, "dedicated": true}
+                ],
+                "items": []
+            }),
+        );
+        ore_take.set_default(
+            "list_cargo",
+            json!({
+                "containers": [
+                    {"container_id": 1, "name": "Cargo Hold #A", "capacity": 349.8, "free": 10.0, "dedicated": false},
+                    {"container_id": 2, "name": "Ore Hold #1", "capacity": 352.9, "free": 50.0, "dedicated": true}
+                ],
+                "items": [{"item_id": 604, "container_id": 2, "type_name": "Pyroxenite", "quantity": 150.0, "volume": 150.0}]
+            }),
+        );
+        ore_take.set_default("loot", json!({"cargo_full": false}));
+        let opts4 = test_options(None);
+        let mut ctx4 = ExecContext::new(0.0, &opts4);
+        let res4 = execute_can_take(&mut ore_take, Some("777005"), &mut ctx4).await.unwrap();
+        assert_eq!(res4["taken"]["Pyroxenite"], 150.0);
+        assert!(ore_take.history().iter().any(|c| c.command == "loot"));
     }
 
     #[tokio::test(start_paused = true)]

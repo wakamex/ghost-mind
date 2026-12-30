@@ -514,13 +514,138 @@ pub async fn make_loot_room(
     Ok(thrown.is_ok())
 }
 
-pub(crate) fn max_free_hold_m3(cargo: &Value) -> Option<f64> {
-    cargo["containers"]
-        .as_array()?
+#[derive(Debug, Clone)]
+pub(crate) struct ShipHold {
+    pub(crate) name: String,
+    pub(crate) dedicated: bool,
+    pub(crate) free_m3: f64,
+    pub(crate) raw: Value,
+}
+
+pub(crate) fn ship_holds(cargo: &Value) -> Option<Vec<ShipHold>> {
+    let arr = cargo["containers"].as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let holds: Vec<ShipHold> = arr
         .iter()
-        .filter(|hold| hold["dedicated"] != true)
-        .filter_map(|hold| hold["free"].as_f64())
-        .reduce(f64::max)
+        .filter_map(|c| {
+            let free = c["free"].as_f64().filter(|f| f.is_finite())?;
+            let name = c["name"]
+                .as_str()
+                .or_else(|| c["type_name"].as_str())
+                .unwrap_or("Hold")
+                .to_owned();
+            Some(ShipHold {
+                name,
+                dedicated: c["dedicated"] == true,
+                free_m3: free,
+                raw: c.clone(),
+            })
+        })
+        .collect();
+    (!holds.is_empty()).then_some(holds)
+}
+
+/// Returns true only when one accepting hold has enough free room for the entire container,
+/// making a single `loot` call safe against opening the game's quantity prompt or failing on a
+/// multi-hold split.
+pub(crate) fn container_fits_in_single_accepting_hold(
+    container: &Value,
+    holds: &[ShipHold],
+) -> bool {
+    let Some(items) = container["items"].as_array() else {
+        return true;
+    };
+    if items.is_empty() {
+        return true;
+    }
+    let Some(total_m3) = container_total_m3(container) else {
+        return true;
+    };
+    holds.iter().any(|h| {
+        h.free_m3 >= total_m3
+            && items.iter().all(|it| {
+                it["type_name"]
+                    .as_str()
+                    .is_none_or(|ty| crate::exec::can::container_accepts_item(&h.raw, ty))
+            })
+    })
+}
+
+fn fit_qty_in_hold(free_m3: f64, rem_qty: f64, unit_vol: f64, is_continuous: bool) -> f64 {
+    if free_m3 <= 1e-4 || rem_qty <= 1e-4 || unit_vol <= 0.0 {
+        return 0.0;
+    }
+    let rem_vol = rem_qty * unit_vol;
+    if rem_vol <= free_m3 + 1e-6 {
+        return rem_qty;
+    }
+    if !is_continuous {
+        let fit = (free_m3 / unit_vol).floor();
+        if fit < 1.0 { 0.0 } else { fit.min(rem_qty) }
+    } else {
+        let fit = ((free_m3 / unit_vol) * 0.999).min(rem_qty);
+        if fit * unit_vol >= 0.01 && fit > 1e-4 {
+            fit
+        } else {
+            0.0
+        }
+    }
+}
+
+fn pick_accepting_hold(
+    holds: &[ShipHold],
+    type_name: &str,
+    rem_qty: f64,
+    unit_vol: f64,
+    is_continuous: bool,
+) -> Option<(usize, f64)> {
+    holds
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| {
+            type_name.is_empty() || crate::exec::can::container_accepts_item(&h.raw, type_name)
+        })
+        .filter_map(|(idx, h)| {
+            let chunk = fit_qty_in_hold(h.free_m3, rem_qty, unit_vol, is_continuous);
+            (chunk > 0.0).then_some((idx, h.dedicated, h.free_m3, chunk))
+        })
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
+        .map(|(idx, _, _, chunk)| (idx, chunk))
+}
+
+pub(crate) fn format_accepting_hold_summary(holds: &[ShipHold], item_names: &[&str]) -> String {
+    let mut accepting: Vec<&ShipHold> = Vec::new();
+    let mut ignored: Vec<&ShipHold> = Vec::new();
+    for h in holds {
+        let accepts = item_names.is_empty()
+            || item_names
+                .iter()
+                .any(|ty| crate::exec::can::container_accepts_item(&h.raw, ty));
+        if accepts {
+            accepting.push(h);
+        } else {
+            ignored.push(h);
+        }
+    }
+    let fmt_list = |list: &[&ShipHold]| -> String {
+        list.iter()
+            .map(|h| format!("{} {:.2} m3", h.name, h.free_m3))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if let Some(best) = accepting.iter().max_by(|a, b| a.free_m3.total_cmp(&b.free_m3)) {
+        parts.push(format!("largest accepting hold: {} {:.2} m3", best.name, best.free_m3));
+    }
+    if !accepting.is_empty() {
+        parts.push(format!("accepting holds: {}", fmt_list(&accepting)));
+    }
+    if !ignored.is_empty() {
+        parts.push(format!("non-accepting holds: {}", fmt_list(&ignored)));
+    }
+    parts.join("; ")
 }
 
 pub(crate) fn container_total_m3(container: &Value) -> Option<f64> {
@@ -539,58 +664,174 @@ pub(crate) fn container_total_m3(container: &Value) -> Option<f64> {
     saw_vol.then_some(sum)
 }
 
-/// Takes only what fits from `container` into `free_m3` via `take_from_container`, without
-/// jettisoning any cargo or opening the game's quantity prompt. Logs `loot_skipped_oversize` when
-/// nothing fits.
+/// Takes what fits from `container` across all accepting holds in `cargo` via `take_from_container`
+/// (splitting stacks across multiple holds as needed, dedicated holds first for matching types),
+/// without jettisoning any cargo or opening the game's quantity prompt. Logs
+/// `loot_skipped_oversize` when nothing fits.
 pub(crate) async fn take_what_fits_from_container(
     client: &mut impl GhostClient,
     target: &str,
     container: &Value,
     need_m3: f64,
-    mut free_m3: f64,
+    cargo: &Value,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    let mut holds = ship_holds(cargo).unwrap_or_default();
+    let orig_ids: BTreeSet<u64> = container["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| {
+            it["item_id"]
+                .as_u64()
+                .or_else(|| it["item_id"].as_str()?.parse().ok())
+        })
+        .collect();
+    let item_names: Vec<&str> = container["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| it["type_name"].as_str())
+        .collect();
     let mut taken: Vec<Value> = Vec::new();
+    let settle_poll = up_to(Duration::from_millis(500), ctx.options.poll_interval);
     for item in container["items"].as_array().into_iter().flatten() {
-        let Some(item_id) = item["item_id"].as_u64() else {
+        let Some(item_id) = item["item_id"]
+            .as_u64()
+            .or_else(|| item["item_id"].as_str()?.parse().ok())
+        else {
             continue;
         };
+        let type_name = item["type_name"].as_str().unwrap_or("");
         let qty = item["quantity"].as_f64().unwrap_or(0.0);
         let vol = item["volume"]
             .as_f64()
             .or_else(|| item["volume_m3"].as_f64())
             .unwrap_or(0.0);
-        if qty <= 0.0 || vol <= 0.0 || free_m3 <= 0.0 {
+        if qty <= 0.0 || vol <= 0.0 {
             continue;
         }
-        let take_qty = if vol <= free_m3 {
-            qty
-        } else {
-            let unit_vol = vol / qty;
-            let fit = (free_m3 / unit_vol).floor();
-            if fit < 1.0 {
-                continue;
+        let unit_vol = vol / qty;
+        let is_continuous = item["unit"].as_str() == Some("kg") || qty.fract().abs() > 1e-6;
+        let mut cur_item_id = item_id;
+        let mut rem_qty = qty;
+        let mut guard = 0usize;
+        let max_chunks = holds.len().saturating_mul(2).max(2);
+        while rem_qty > 1e-4 && guard < max_chunks {
+            guard += 1;
+            let Some((hi, chunk_qty)) =
+                pick_accepting_hold(&holds, type_name, rem_qty, unit_vol, is_continuous)
+            else {
+                break;
+            };
+            let args = json!({
+                "ball_id": ball_id_json_value(target),
+                "item_id": cur_item_id,
+                "quantity": chunk_qty,
+            });
+            match ctx.order(client, "take_from_container", args, "looting").await? {
+                Ok(reply) => {
+                    let used = chunk_qty * unit_vol;
+                    let total_free_before: f64 = holds.iter().map(|h| h.free_m3.max(0.0)).sum();
+                    holds[hi].free_m3 = (holds[hi].free_m3 - used).max(0.0);
+                    rem_qty = (rem_qty - chunk_qty).max(0.0);
+                    taken.push(json!({
+                        "item_id": cur_item_id,
+                        "type_name": type_name,
+                        "quantity": chunk_qty,
+                    }));
+                    let another_chunk_fits = rem_qty > 1e-4
+                        && pick_accepting_hold(&holds, type_name, rem_qty, unit_vol, is_continuous)
+                            .is_some();
+                    if another_chunk_fits {
+                        // When splitting a single stack across multiple holds, wait briefly for a
+                        // pending server move to commit into the first hold and refresh the
+                        // container stack ID in case the remainder received a new item_id.
+                        if reply["pending"] == true {
+                            for _ in 0..8 {
+                                ctx.watch(
+                                    client,
+                                    &[],
+                                    settle_poll,
+                                    "waiting for partial take to settle before filling next hold",
+                                )
+                                .await?;
+                                if let Ok(fresh_cargo) = client.call("list_cargo", json!({})).await
+                                    && let Some(fresh_holds) = ship_holds(&fresh_cargo)
+                                {
+                                    let now_free: f64 =
+                                        fresh_holds.iter().map(|h| h.free_m3.max(0.0)).sum();
+                                    if now_free <= total_free_before - (used * 0.5).max(0.05) {
+                                        holds = fresh_holds;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(fresh_can) = client
+                            .call("list_container", json!({"ball_id": ball_id_json_value(target)}))
+                            .await
+                            && let Some(fresh_items) = fresh_can["items"].as_array()
+                        {
+                            let find_id = |it: &Value| {
+                                it["item_id"]
+                                    .as_u64()
+                                    .or_else(|| it["item_id"].as_str()?.parse().ok())
+                            };
+                            if let Some(same) = fresh_items.iter().find(|it| find_id(it) == Some(cur_item_id)) {
+                                if let Some(live_q) = same["quantity"].as_f64().filter(|q| *q > 0.0 && *q < qty - 1e-4) {
+                                    rem_qty = live_q.min(rem_qty);
+                                }
+                            } else if let Some(renamed) = fresh_items.iter().find(|it| {
+                                it["type_name"].as_str() == Some(type_name)
+                                    && find_id(it).is_some_and(|id| !orig_ids.contains(&id))
+                            }) && let Some(new_id) = find_id(renamed)
+                            {
+                                cur_item_id = new_id;
+                                if let Some(live_q) = renamed["quantity"].as_f64().filter(|q| *q > 0.0) {
+                                    rem_qty = live_q.min(rem_qty);
+                                }
+                            } else if !type_name.is_empty()
+                                && !fresh_items.iter().any(|it| it["type_name"].as_str() == Some(type_name))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Hold rejected the chunk (e.g. stale free space or does_not_fit); mark it
+                    // exhausted for this pass and try the next accepting hold.
+                    holds[hi].free_m3 = 0.0;
+                }
             }
-            fit.min(qty)
-        };
-        let args = json!({
-            "ball_id": ball_id_json_value(target),
-            "item_id": item_id,
-            "quantity": take_qty,
-        });
-        if let Ok(Ok(_)) = ctx.order(client, "take_from_container", args, "looting").await {
-            let used = vol * (take_qty / qty);
-            free_m3 = (free_m3 - used).max(0.0);
-            taken.push(json!({"item_id": item_id, "quantity": take_qty}));
         }
     }
+    let accepting_holds: Vec<&ShipHold> = holds
+        .iter()
+        .filter(|h| {
+            item_names.is_empty()
+                || item_names
+                    .iter()
+                    .any(|ty| crate::exec::can::container_accepts_item(&h.raw, ty))
+        })
+        .collect();
+    let max_free_m3 = accepting_holds
+        .iter()
+        .map(|h| h.free_m3.max(0.0))
+        .reduce(f64::max)
+        .unwrap_or(0.0);
+    let total_free_m3: f64 = accepting_holds.iter().map(|h| h.free_m3.max(0.0)).sum();
+    let hold_summary = format_accepting_hold_summary(&holds, &item_names);
     if taken.is_empty() {
         ctx.options.log_decision(
             "loot_skipped_oversize",
             json!({
                 "ball_id": target,
                 "container_m3": need_m3,
-                "free_m3": free_m3,
+                "free_m3": max_free_m3,
+                "total_accepting_free_m3": total_free_m3,
+                "hold_summary": hold_summary,
             }),
         );
     }
@@ -598,15 +839,18 @@ pub(crate) async fn take_what_fits_from_container(
         "ball_id": target,
         "partial": true,
         "taken": taken,
-        "free_m3": free_m3,
+        "free_m3": max_free_m3,
+        "total_accepting_free_m3": total_free_m3,
+        "hold_summary": hold_summary,
     }))
 }
 
 /// Loots `target`, for which `min_room_m3` have to be free. Ends any post-gate-jump cloak first
 /// (and retries once if the server refuses due to cloaking). Before calling `loot`, checks
-/// whether the container fits in free cargo space so the game never opens a quantity prompt; when
-/// a stack does not fit whole even after `make_loot_room`, takes only what fits via
-/// `take_from_container` (or skips and logs `loot_skipped_oversize` if nothing fits).
+/// whether the container fits in one accepting hold so the game never opens a quantity prompt;
+/// when a stack does not fit in a single hold even after `make_loot_room`, takes what fits across
+/// all accepting holds via `take_from_container` (or skips and logs `loot_skipped_oversize` if
+/// nothing fits).
 pub async fn loot_with_room(
     client: &mut impl GhostClient,
     target: &str,
@@ -616,24 +860,25 @@ pub async fn loot_with_room(
     ensure_uncloaked(client, ctx, "looting").await?;
     make_loot_room(client, min_room_m3, SPARE_ROOM * min_room_m3, false, ctx).await?;
 
-    // Guard against opening the game's quantity prompt when a container stack does not fit whole.
+    // Guard against opening the game's quantity prompt when a container does not fit in one hold.
     if let Ok(container) = client
         .call("list_container", json!({"ball_id": target}))
         .await
         && let Some(need_m3) = container_total_m3(&container)
-        && let Ok(cargo) = client.call("list_cargo", json!({})).await
-        && let Some(mut free_m3) = max_free_hold_m3(&cargo)
-        && need_m3 > free_m3
+        && let Ok(mut cargo) = client.call("list_cargo", json!({})).await
+        && let Some(mut holds) = ship_holds(&cargo)
+        && !container_fits_in_single_accepting_hold(&container, &holds)
     {
         if make_loot_room(client, need_m3, SPARE_ROOM * need_m3, false, ctx).await?
             && let Ok(cargo2) = client.call("list_cargo", json!({})).await
-            && let Some(f2) = max_free_hold_m3(&cargo2)
+            && let Some(h2) = ship_holds(&cargo2)
         {
-            free_m3 = f2;
+            cargo = cargo2;
+            holds = h2;
         }
-        if need_m3 > free_m3 {
+        if !container_fits_in_single_accepting_hold(&container, &holds) {
             return Ok(Ok(take_what_fits_from_container(
-                client, target, &container, need_m3, free_m3, ctx,
+                client, target, &container, need_m3, &cargo, ctx,
             )
             .await?));
         }

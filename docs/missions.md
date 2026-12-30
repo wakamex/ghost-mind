@@ -279,7 +279,7 @@ The queued mission is assigned the next priority number (`max + 1`) and starts a
 Two steps handle jetcan transfers between ships in one mission without scripts or fixed sleeps:
 
 - `can_put`: merges split stacks of the requested items (`stack_all`, watching stack count until stable), checks that no non-friend ship is in view, and jettisons the requested items in one order, recording the new container's `ball_id` for the rest of the mission. Set `require_friend: false` when handing off to an unpiloted depot ship of your own.
-- `can_take`: loots a jettison can and waits for its goods to arrive in cargo. When `ball_id` is omitted, it takes the can put out by the preceding `can_put` in the same mission. If the can exceeds free cargo space, it reuses `loot_with_room` (`make_loot_room` + `take_from_container`) so the game's quantity dialog never opens.
+- `can_take`: loots a jettison can and waits for its goods to arrive in cargo. When `ball_id` is omitted, it takes the can put out by the preceding `can_put` in the same mission. If the can does not fit in a single accepting hold, it takes what fits across all accepting holds via `take_from_container` (splitting stacks across holds as needed) without jettisoning cargo or opening the game's quantity dialog.
 
 A complete one-pilot hand-over to an unpiloted depot ship is four steps: `board_ship` (if needed), `can_put`, `board_ship` (depot), `can_take` (no `ball_id`).
 
