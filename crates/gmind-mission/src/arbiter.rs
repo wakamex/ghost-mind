@@ -459,6 +459,9 @@ pub enum GoalKind {
         machine_key: String,
         recipe_id: u64,
         runs: u32,
+        /// Original runs requested per batch before facility-cap splitting mutates `runs`.
+        #[serde(default)]
+        requested_runs: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         keep: Vec<String>,
         target_batches: u32,
@@ -471,6 +474,12 @@ pub enum GoalKind {
         /// How many runs are left for the job after that one, because the game takes only so many at once.
         #[serde(default)]
         rest: u32,
+        /// Cumulative runs actually started across all batches of this craft step.
+        #[serde(default)]
+        runs_made: u32,
+        /// Set when any batch of this craft step was trimmed to available cargo stock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clipped_to_stock: bool,
         #[serde(default)]
         fit: bool,
         /// Write-ahead flag persisted before sending `StartCraft` so a crash mid-call can recover
@@ -522,10 +531,24 @@ impl GoalKind {
         match self {
             GoalKind::RechargeCap { stays, .. } => *stays = None,
             GoalKind::WaitUntil { until_ms, .. } => *until_ms = None,
-            GoalKind::CraftOrder { completed_batches, batch_started, rest, .. } => {
+            GoalKind::CraftOrder {
+                runs,
+                requested_runs,
+                completed_batches,
+                batch_started,
+                rest,
+                runs_made,
+                clipped_to_stock,
+                ..
+            } => {
+                if *requested_runs > 0 {
+                    *runs = *requested_runs;
+                }
                 *completed_batches = 0;
                 *batch_started = false;
                 *rest = 0;
+                *runs_made = 0;
+                *clipped_to_stock = false;
             }
             GoalKind::FinishOrders { .. } => {}
             GoalKind::DelegatedStep { completed, progress, .. } => {
@@ -2153,11 +2176,12 @@ impl ArbiterState {
     /// Remembers the mission of a goal that completed cleanly, so that the stack file does not bring it back.
     pub(crate) fn remember(&mut self, goal: ActiveGoal) {
         let step_idx = goal.steps_done() as i64;
+        let (craft_text, craft_detail) = craft_outcome_summary(&goal);
         if let Some(order_id) = goal.order_id.clone() {
             crate::script_ipc::record_outcome_tracked(
                 &mut self.order_outcomes,
                 &mut self.pruned_order_ids,
-                crate::script_ipc::OrderOutcome::done(order_id, "", step_idx, None),
+                crate::script_ipc::OrderOutcome::done(order_id, craft_text, step_idx, craft_detail),
             );
         }
         if let Some(script_id) = goal.script_id.as_deref() {
@@ -2455,15 +2479,19 @@ fn lift(step: &Step) -> GoalKind {
                 (None, Some(id)) => format!("id:{id}"),
                 (None, None) => "type:printer".into(),
             };
+            let runs_u32 = runs.unwrap_or(1).clamp(1, u32::MAX as u64) as u32;
             GoalKind::CraftOrder {
                 machine_key,
                 recipe_id: *recipe_id,
-                runs: runs.unwrap_or(1).clamp(1, u32::MAX as u64) as u32,
+                runs: runs_u32,
+                requested_runs: runs_u32,
                 keep: keep.clone(),
                 target_batches: 1,
                 completed_batches: 0,
                 batch_started: false,
                 rest: 0,
+                runs_made: 0,
+                clipped_to_stock: false,
                 fit: *fit,
                 in_flight: false,
                 recovered_in_flight: false,
@@ -3349,13 +3377,85 @@ impl StackWatch {
     }
 }
 
+/// Summarizes completed `CraftOrder` steps in `goal` into `(text, detail)` for `OrderOutcome` and
+/// `mission_done`, reporting requested runs vs actual runs made and whether stock trimmed the job.
+pub(crate) fn craft_outcome_summary(goal: &ActiveGoal) -> (String, Option<Value>) {
+    let mut crafts: Vec<Value> = Vec::new();
+    let mut total_requested: u32 = 0;
+    let mut total_made: u32 = 0;
+    let mut any_clipped = false;
+    let mut single_recipe: Option<u64> = None;
+
+    for step in goal.steps() {
+        if let GoalKind::CraftOrder {
+            recipe_id,
+            runs,
+            requested_runs,
+            target_batches,
+            completed_batches,
+            runs_made,
+            clipped_to_stock,
+            ..
+        } = step
+        {
+            let per_batch = if *requested_runs > 0 { *requested_runs } else { *runs };
+            let req = per_batch.saturating_mul((*target_batches).max(1));
+            let made = if *runs_made > 0 || *clipped_to_stock {
+                *runs_made
+            } else if *completed_batches >= *target_batches {
+                req
+            } else {
+                0
+            };
+            let trimmed = *clipped_to_stock || made < req;
+            total_requested = total_requested.saturating_add(req);
+            total_made = total_made.saturating_add(made);
+            any_clipped |= trimmed;
+            single_recipe = if crafts.is_empty() { Some(*recipe_id) } else { None };
+            crafts.push(json!({
+                "recipe_id": recipe_id,
+                "requested_runs": req,
+                "runs": made,
+                "clipped_to_stock": trimmed,
+            }));
+        }
+    }
+    if crafts.is_empty() {
+        return (String::new(), None);
+    }
+    let mut detail = serde_json::Map::new();
+    if let Some(rid) = single_recipe {
+        detail.insert("recipe_id".into(), json!(rid));
+    }
+    detail.insert("requested_runs".into(), json!(total_requested));
+    detail.insert("runs".into(), json!(total_made));
+    detail.insert("clipped_to_stock".into(), json!(any_clipped));
+    detail.insert("crafts".into(), Value::Array(crafts));
+    let text = if any_clipped {
+        format!("craft trimmed to stock: {total_made} of {total_requested} runs")
+    } else {
+        String::new()
+    };
+    (text, Some(Value::Object(detail)))
+}
+
 /// Takes a finished goal off the list and remembers its mission, so that the stack file does not bring it back.
 /// Returns what the hooks are told.
 pub(crate) fn retire(state: &mut ArbiterState, idx: usize, status: &mut DaemonStatus, options: &RunOptions) -> Value {
     let done = state.goals.remove(idx);
     status.stack_runs += 1;
     status.last_event = Some(format!("goal_done: {}", done.id));
-    options.log_decision("mission_done", json!({"goal_id": done.id}));
+    let mut done_log = json!({"goal_id": done.id});
+    if let (_, Some(detail)) = craft_outcome_summary(&done)
+        && let (Some(dst), Some(src)) = (done_log.as_object_mut(), detail.as_object())
+    {
+        for key in ["recipe_id", "requested_runs", "runs", "clipped_to_stock"] {
+            if let Some(val) = src.get(key) {
+                dst.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    options.log_decision("mission_done", done_log);
     let told = json!({"goal_id": done.id, "priority": done.priority});
     state.remember(done);
     told
@@ -3408,8 +3508,17 @@ pub(crate) fn book_craft(
             let clipped_to_stock = found["clipped_to_stock"] == true;
             let remaining = if clipped_to_stock { 0 } else { runs.saturating_sub(started) };
             let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
-            if let Some(GoalKind::CraftOrder { batch_started, rest, .. }) = goal.and_then(craft_order) {
+            if let Some(GoalKind::CraftOrder {
+                batch_started,
+                rest,
+                runs_made,
+                clipped_to_stock: step_clipped,
+                ..
+            }) = goal.and_then(craft_order)
+            {
                 (*batch_started, *rest) = (true, remaining);
+                *runs_made = runs_made.saturating_add(started);
+                *step_clipped |= clipped_to_stock;
             }
             let told = if clipped_to_stock {
                 json!({
@@ -3797,11 +3906,14 @@ pub(crate) mod tests {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,
                 runs: 2,
+                requested_runs: 2,
                 keep: vec!["Platinoids".into()],
                 target_batches: 3,
                 completed_batches: 1,
                 batch_started: true,
                 rest: 0,
+                runs_made: 2,
+                clipped_to_stock: false,
                 fit: false,
                 in_flight: false,
                 recovered_in_flight: false,
@@ -5467,6 +5579,90 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+
+        // Complete the second half of the facility-capped craft (25 + 25 = 50 of 50), then
+        // verify OrderOutcome.detail for both trimmed and full crafts.
+        book_craft(
+            &mut st,
+            &mut p_slots,
+            &prop("capped", ShipCommand::StartCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, runs: 25, keep: Vec::new() }),
+            &json!({"started": true, "runs": 25}),
+            &RunOptions::default(),
+        );
+        book_craft(
+            &mut st,
+            &mut p_slots,
+            &prop("capped", ShipCommand::CollectCraft { machine_key: "type:emergency processor".into(), recipe_id: 18, fit: false, collect_mode: CollectMode::DeliverSection }),
+            &json!({}),
+            &RunOptions::default(),
+        );
+
+        let mut clipped_goal = st.goals.remove(0);
+        clipped_goal.order_id = Some("ord-clipped".into());
+        let mut capped_goal = st.goals.remove(0);
+        capped_goal.order_id = Some("ord-capped".into());
+        st.remember(clipped_goal);
+        st.remember(capped_goal);
+
+        let clipped_out = st.order_outcomes.get("ord-clipped").expect("clipped outcome recorded");
+        assert!(clipped_out.done);
+        assert!(clipped_out.text.contains("17 of 20 runs"), "{}", clipped_out.text);
+        let cd = clipped_out.detail.as_ref().expect("clipped detail present");
+        assert_eq!(cd["recipe_id"], json!(18));
+        assert_eq!(cd["requested_runs"], json!(20));
+        assert_eq!(cd["runs"], json!(17));
+        assert_eq!(cd["clipped_to_stock"], json!(true));
+        assert_eq!(
+            cd["crafts"],
+            json!([{"recipe_id": 18, "requested_runs": 20, "runs": 17, "clipped_to_stock": true}])
+        );
+
+        let capped_out = st.order_outcomes.get("ord-capped").expect("capped outcome recorded");
+        assert!(capped_out.done);
+        assert!(capped_out.text.is_empty(), "full multi-batch craft must not report trimmed: {}", capped_out.text);
+        let fd = capped_out.detail.as_ref().expect("capped detail present");
+        assert_eq!(fd["recipe_id"], json!(18));
+        assert_eq!(fd["requested_runs"], json!(50));
+        assert_eq!(fd["runs"], json!(50));
+        assert_eq!(fd["clipped_to_stock"], json!(false));
+
+        // Multi-step craft order where one step runs full and the next is trimmed to stock.
+        let mut multi = mission_to_active_goal(
+            "multi",
+            1,
+            "sha-multi",
+            &crate::step::parse_mission_str(
+                r#"[
+                    {"do": "craft", "module": "Emergency Processor", "recipe_id": 69, "runs": 10},
+                    {"do": "craft", "module": "Emergency Processor", "recipe_id": 70, "runs": 80}
+                ]"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        multi.order_id = Some("ord-multi".into());
+        if let GoalKind::Sequence { steps, cursor } = &mut multi.goal {
+            if let GoalKind::CraftOrder { completed_batches, runs_made, .. } = &mut steps[0] {
+                *completed_batches = 1;
+                *runs_made = 10;
+            }
+            if let GoalKind::CraftOrder { completed_batches, runs_made, clipped_to_stock, .. } = &mut steps[1] {
+                *completed_batches = 1;
+                *runs_made = 79;
+                *clipped_to_stock = true;
+            }
+            *cursor = 2;
+        }
+        st.remember(multi);
+        let multi_out = st.order_outcomes.get("ord-multi").expect("multi outcome recorded");
+        assert!(multi_out.done);
+        assert!(multi_out.text.contains("89 of 90 runs"), "{}", multi_out.text);
+        let md = multi_out.detail.as_ref().expect("multi detail present");
+        assert!(md.get("recipe_id").is_none());
+        assert_eq!(md["requested_runs"], json!(90));
+        assert_eq!(md["runs"], json!(89));
+        assert_eq!(md["clipped_to_stock"], json!(true));
+        assert_eq!(md["crafts"].as_array().unwrap().len(), 2);
     }
 
     /// Print steps for the ship's printer, each for a job of its own.
