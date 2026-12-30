@@ -44,6 +44,8 @@ pub(crate) fn within_can_threat_range_with(distance_m: f64, clear_m: Option<f64>
 }
 /// Maximum number of 1 s polls while waiting for a new can or for looted stacks to reach the hold.
 const CAN_LOOKS: usize = 90;
+/// Maximum number of 1 s polls after a new can appears to verify that jettisoned items left cargo.
+const CAN_PUT_VERIFY_LOOKS: usize = 8;
 /// Interval between polls while waiting for a can or looted cargo.
 const CAN_LOOK_EVERY: Duration = Duration::from_secs(1);
 /// Rolling window for the game's 5-jettisons-in-5-minutes rate limit (+5 s safety margin).
@@ -500,6 +502,7 @@ pub(crate) async fn execute_can_put(
     // Validate all requested items before splitting any stack.
     let mut plan = Vec::with_capacity(items.len());
     let mut placed = BTreeMap::new();
+    let mut before_totals = BTreeMap::new();
     for (item, amount) in items {
         let have = by_type
             .remove(item)
@@ -514,6 +517,7 @@ pub(crate) async fn execute_can_put(
             qty <= total + ROUNDING,
             "only {total:.3} \"{item}\" in cargo, not {qty:.3}"
         );
+        before_totals.insert(item.clone(), total);
         placed.insert(item.clone(), qty);
         plan.push(pick_stacks(have, qty, &container_free));
     }
@@ -560,10 +564,12 @@ pub(crate) async fn execute_can_put(
 
     let mut before: BTreeSet<String> = nearby_cans(client).await?.into_iter().map(|(id, _)| id).collect();
     let mut jettison_started = tokio::time::Instant::now();
+    let mut jettison_reply = Value::Null;
     for attempt in 0..3 {
         match client.call("jettison", json!({"item_ids": ids})).await {
-            Ok(_) => {
+            Ok(reply) => {
                 record_jettison(ctx.options);
+                jettison_reply = reply;
                 break;
             }
             Err(err) => {
@@ -586,31 +592,173 @@ pub(crate) async fn execute_can_put(
             }
         }
     }
+    if let Some(refusal) = jettison_reply_refusal(&jettison_reply) {
+        bail!("can_put failed: jettison refused: {refusal}");
+    }
     let within = jettison_started.elapsed().min(Duration::from_secs(12));
     if let Some(cloak_msg) = recent_cloak_message(client, within) {
         bail!("jettison refused while cloaked: {cloak_msg}");
     }
 
+    let jettisoned_ids: BTreeSet<u64> = ids.iter().copied().collect();
     let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
+    let mut seen_can: Option<String> = None;
+    let mut verify_looks = 0usize;
+    let mut last_remaining: Vec<String> = Vec::new();
+    let mut container_vanished = false;
     for attempt in 0..CAN_LOOKS {
         let now = nearby_cans(client).await?;
-        if let Some((ball_id, _)) = now
-            .into_iter()
-            .filter(|(id, _)| !before.contains(id))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-        {
-            if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
-                *guard = Some(ball_id.clone());
+        let candidate = if let Some(prev_id) = seen_can.as_deref() {
+            if now.iter().any(|(id, _)| id == prev_id) {
+                Some(prev_id.to_owned())
+            } else {
+                // Container appeared briefly and then despawned; check if items stayed in cargo.
+                None
             }
-            let detail = json!({"ball_id": ball_id, "items": placed});
-            ctx.options.log_decision("can_put", detail.clone());
-            return Ok(detail);
+        } else {
+            now.into_iter()
+                .filter(|(id, _)| !before.contains(id))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        };
+        if let Some(ball_id) = candidate {
+            seen_can = Some(ball_id.clone());
+            verify_looks += 1;
+            let cargo_now = client.call("list_cargo", json!({})).await?;
+            let remaining = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
+            if remaining.is_empty() {
+                if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
+                    *guard = Some(ball_id.clone());
+                }
+                let detail = json!({"ball_id": ball_id, "items": placed});
+                ctx.options.log_decision("can_put", detail.clone());
+                return Ok(detail);
+            }
+            last_remaining = remaining;
+            if verify_looks >= CAN_PUT_VERIFY_LOOKS {
+                break;
+            }
+        } else if seen_can.is_some() {
+            let cargo_now = client.call("list_cargo", json!({})).await?;
+            last_remaining = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
+            container_vanished = true;
+            break;
         }
         if attempt + 1 < CAN_LOOKS {
             ctx.watch(client, &[], look, "waiting for jettisoned can").await?;
         }
     }
-    bail!("jettisoned goods, but no new Cargo Container appeared in list_nearby after {CAN_LOOKS} looks")
+    let game_msg = recent_jettison_game_message(client, jettison_started.elapsed() + Duration::from_secs(2)).await;
+    if !last_remaining.is_empty() {
+        let held = last_remaining.join(", ");
+        let can_note = match (seen_can.as_deref(), container_vanished) {
+            (Some(id), true) => format!("cargo container {id} disappeared and "),
+            (Some(id), false) => format!("cargo container {id} appeared but "),
+            (None, _) => String::new(),
+        };
+        match game_msg {
+            Some(msg) => bail!("can_put failed: {can_note}items stayed in cargo ({held}): {msg}"),
+            None => bail!(
+                "can_put failed: {can_note}items stayed in cargo ({held}) (the stack may exceed a single Cargo Container's capacity)"
+            ),
+        }
+    }
+    match game_msg {
+        Some(msg) => bail!("can_put failed: no new Cargo Container appeared after {CAN_LOOKS} looks: {msg}"),
+        None => bail!("jettisoned goods, but no new Cargo Container appeared in list_nearby after {CAN_LOOKS} looks"),
+    }
+}
+
+/// Checks an `Ok` `jettison` RPC reply for explicit refusal fields such as `not_jettisoned` or
+/// `issued: false`.
+fn jettison_reply_refusal(reply: &Value) -> Option<String> {
+    if let Some(arr) = reply["not_jettisoned"].as_array()
+        && !arr.is_empty()
+    {
+        return Some(format!("not_jettisoned: {}", Value::Array(arr.clone())));
+    }
+    if reply["issued"] == false {
+        for key in ["message", "reason", "error"] {
+            if let Some(s) = reply[key].as_str().filter(|s| !s.trim().is_empty()) {
+                return Some(s.trim().to_owned());
+            }
+        }
+        return Some(reply.to_string());
+    }
+    None
+}
+
+/// Returns human-readable descriptions of any jettisoned stacks or quantities that are still in
+/// `list_cargo` after `jettison`. Empty means all requested items left the hold.
+fn remaining_in_cargo(
+    cargo: &Value,
+    jettisoned_ids: &BTreeSet<u64>,
+    before_totals: &BTreeMap<String, f64>,
+    placed: &BTreeMap<String, f64>,
+) -> Result<Vec<String>> {
+    let stacks = parse_stacks(cargo)?;
+    let mut now_totals: BTreeMap<String, f64> = BTreeMap::new();
+    let mut still_ids: Vec<(u64, String, f64)> = Vec::new();
+    for s in stacks {
+        if jettisoned_ids.contains(&s.id) && s.quantity > ROUNDING {
+            still_ids.push((s.id, s.type_name.clone(), s.quantity));
+        }
+        *now_totals.entry(s.type_name).or_default() += s.quantity;
+    }
+    let mut remaining = Vec::new();
+    let mut reported_types: BTreeSet<String> = BTreeSet::new();
+    for (item, &qty) in placed {
+        let before_q = before_totals.get(item).copied().unwrap_or(0.0);
+        let expected_max = (before_q - qty).max(0.0);
+        let now_q = now_totals.get(item).copied().unwrap_or(0.0);
+        if now_q > expected_max + ROUNDING {
+            reported_types.insert(item.clone());
+            remaining.push(format!("{item} (still {now_q:.3} in hold; expected <= {expected_max:.3})"));
+        }
+    }
+    for (id, ty, qty) in still_ids {
+        if !reported_types.contains(&ty) {
+            remaining.push(format!("{ty} stack {id} ({qty:.3}) still in hold"));
+        }
+    }
+    Ok(remaining)
+}
+
+/// Collects the most recent non-combat game message from Pipe 1 or `list_game_messages` when
+/// `can_put` detects that jettisoned items did not leave cargo.
+async fn recent_jettison_game_message(
+    client: &mut impl GhostClient,
+    within: Duration,
+) -> Option<String> {
+    let recent = client.recent_events("game_message", within);
+    if let Some(msg) = recent
+        .iter()
+        .flatten()
+        .rev()
+        .filter(|e| e["payload"]["kind"].as_str() != Some("combat"))
+        .filter_map(|e| e["payload"]["text"].as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+    {
+        return Some(msg.to_owned());
+    }
+    let Ok(listed) = client.call("list_game_messages", json!({"limit": 10})).await else {
+        return None;
+    };
+    let msgs = listed["messages"].as_array()?;
+    let max_t = msgs.iter().filter_map(|m| m["time"].as_f64()).reduce(f64::max);
+    let cutoff = max_t.map(|t| t - within.as_secs_f64().max(10.0));
+    msgs.iter()
+        .rev()
+        .filter(|m| m["kind"].as_str() != Some("combat"))
+        .filter(|m| match (m["time"].as_f64(), cutoff) {
+            (Some(t), Some(min_t)) => t >= min_t,
+            _ => true,
+        })
+        .filter_map(|m| m["text"].as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Executes `Step::CanTake`: loots a named container (or the last can put out by `can_put` in
@@ -1301,15 +1449,26 @@ mod tests {
         client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
         client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
         client.set_default("list_ships", json!({"ships": []}));
+        let before_cargo = json!({
+            "containers": [
+                {"container_id": 1, "capacity": 100.0, "free": -0.416, "dedicated": false},
+                {"container_id": 2, "capacity": 300.0, "free": 220.0, "dedicated": true}
+            ],
+            "items": [
+                {"item_id": 901, "type_name": "Pyroxenite", "quantity": 25.0, "container_id": 1, "volume": 25.0}
+            ]
+        });
+        client.push_reply("list_cargo", before_cargo.clone());
+        client.push_reply("list_cargo", before_cargo);
         client.set_default(
             "list_cargo",
             json!({
                 "containers": [
-                    {"container_id": 1, "capacity": 100.0, "free": -0.416, "dedicated": false},
+                    {"container_id": 1, "capacity": 100.0, "free": 17.584, "dedicated": false},
                     {"container_id": 2, "capacity": 300.0, "free": 220.0, "dedicated": true}
                 ],
                 "items": [
-                    {"item_id": 901, "type_name": "Pyroxenite", "quantity": 25.0, "container_id": 1, "volume": 25.0}
+                    {"item_id": 901, "type_name": "Pyroxenite", "quantity": 7.0, "container_id": 2, "volume": 7.0}
                 ]
             }),
         );
@@ -1627,5 +1786,112 @@ mod tests {
             clear_m: Some(-1.0),
         };
         assert!(bad.validate_can().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_verifies_items_left_cargo_and_reports_game_message_on_phantom_can() {
+        use gmind_client::MockClient;
+
+        let opts = test_options(None);
+        let setup_common = |c: &mut MockClient| {
+            c.set_default("get_ship_state", json!({"solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0, "in_space": true, "docked": false}));
+            c.set_default("get_temperature", json!({"external": 20.0, "internal": 40.0, "overheat_at": 500.0}));
+            c.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 500.0, "capacitor_capacity": 500.0}));
+            c.set_default("get_shell_status", json!({"injuries": [], "total_points": 0, "corruption": 0.0}));
+            c.set_default("list_modules", json!({"modules": []}));
+            c.set_default("list_abilities", json!({"modules": []}));
+            c.set_default("get_flight_input", json!({"throttle": 0.0}));
+            c.set_default("list_ships", json!({"ships": []}));
+        };
+
+        // 1. Phantom can: split_stack succeeds, jettison returns pending:true, a Cargo Container
+        //    appears briefly on look 1 while the split stack remains in cargo, then the container
+        //    vanishes on look 2 -> can_put fails with the game's message and never records ball_id.
+        let mut phantom = MockClient::new();
+        setup_common(&mut phantom);
+        phantom.push_reply(
+            "list_cargo",
+            json!({"containers": [{"container_id": 1, "free": 5.0, "dedicated": false}], "items": [
+                {"item_id": 101, "container_id": 1, "type_name": "Nickel-iron", "quantity": 541_206.0, "volume": 68.16}
+            ]}),
+        );
+        phantom.set_default("split_stack", json!({"new_item_id": 102, "pending": true, "split": true}));
+        phantom.set_default("jettison", json!({"issued": true, "item_id": 102, "pending": true}));
+        phantom.push_reply("list_nearby", json!({"objects": []})); // before jettison
+        phantom.push_reply(
+            "list_nearby",
+            json!({"objects": [{"group_name": "Cargo Container", "ball_id": "888001", "distance": 20.0}]}),
+        );
+        phantom.set_default("list_nearby", json!({"objects": []})); // container despawned
+        // Stack 102 stays in cargo on every subsequent list_cargo call.
+        phantom.set_default(
+            "list_cargo",
+            json!({"containers": [{"container_id": 1, "free": 5.0, "dedicated": false}], "items": [
+                {"item_id": 101, "container_id": 1, "type_name": "Nickel-iron", "quantity": 291_206.0, "volume": 36.67},
+                {"item_id": 102, "container_id": 1, "type_name": "Nickel-iron", "quantity": 250_000.0, "volume": 31.49},
+            ]}),
+        );
+        phantom.set_default(
+            "list_game_messages",
+            json!({"messages": [{"time": 100.0, "kind": "notify", "text": "Not enough space in Cargo Container (27.5 m3 available, 31.5 m3 required)"}]}),
+        );
+        let items = BTreeMap::from([("Nickel-iron".into(), CanAmount::Quantity(250_000.0))]);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = execute_can_put(&mut phantom, &items, false, None, &mut ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("can_put failed:"), "{err}");
+        assert!(err.contains("888001") && err.contains("disappeared"), "{err}");
+        assert!(err.contains("Nickel-iron"), "{err}");
+        assert!(err.contains("Not enough space in Cargo Container"), "{err}");
+        assert!(opts.last_can_ball_id.lock().unwrap().is_none());
+
+        // 2. jettison Ok reply with non-empty not_jettisoned fails immediately.
+        let mut refused = MockClient::new();
+        setup_common(&mut refused);
+        refused.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 201, "type_name": "Nickel-iron", "quantity": 1_000.0}]}),
+        );
+        refused.set_default("list_nearby", json!({"objects": []}));
+        refused.set_default(
+            "jettison",
+            json!({"not_jettisoned": [{"item_id": 201, "reason": "too_large"}]}),
+        );
+        let items2 = BTreeMap::from([("Nickel-iron".into(), CanAmount::Quantity(1_000.0))]);
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let err2 = execute_can_put(&mut refused, &items2, false, None, &mut ctx2)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("can_put failed:") && err2.contains("not_jettisoned"), "{err2}");
+
+        // 3. Delayed async jettison: stack is still in cargo on look 1, gone on look 2 while can
+        //    remains -> succeeds cleanly once departure is confirmed.
+        let mut delayed = MockClient::new();
+        setup_common(&mut delayed);
+        delayed.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 301, "type_name": "Structural Plate", "quantity": 14_000.0}]}),
+        );
+        delayed.push_reply("list_nearby", json!({"objects": []})); // before
+        delayed.set_default("jettison", json!({"issued": true, "item_id": 301, "pending": true}));
+        delayed.set_default(
+            "list_nearby",
+            json!({"objects": [{"group_name": "Cargo Container", "ball_id": "888002", "distance": 20.0}]}),
+        );
+        // Look 1: still in cargo; Look 2: gone.
+        delayed.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 301, "type_name": "Structural Plate", "quantity": 14_000.0}]}),
+        );
+        delayed.set_default("list_cargo", json!({"items": []}));
+        let items3 = BTreeMap::from([("Structural Plate".into(), CanAmount::Quantity(14_000.0))]);
+        let mut ctx3 = ExecContext::new(0.0, &opts);
+        let ok = execute_can_put(&mut delayed, &items3, false, None, &mut ctx3)
+            .await
+            .unwrap();
+        assert_eq!(ok["ball_id"], json!("888002"));
     }
 }

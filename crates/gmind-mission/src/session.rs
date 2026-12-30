@@ -6688,6 +6688,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 crate::exec::craft::CRAFT_SHORTAGES_PREFIX,
                 crate::exec::craft::CRAFT_OUTPUT_TOO_LARGE_PREFIX,
                 "CreationCargoNoContainer",
+                "can_put failed:",
                 "no cargo container aboard accepts",
                 "has no cargo container that accepts",
                 "changed ship",
