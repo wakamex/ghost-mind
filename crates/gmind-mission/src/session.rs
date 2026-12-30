@@ -990,6 +990,14 @@ struct EscapeRoute {
     replans: u8,
 }
 
+impl EscapeRoute {
+    /// How far it is from `here` along the points that are left.
+    fn left_m(&self, here: Vec3) -> f64 {
+        let points = self.current.iter().chain(&self.waypoints).map(|turn| turn.point);
+        points.fold((0.0, here), |(left_m, at), point| (left_m + norm(sub(point, at)), point)).0
+    }
+}
+
 /// Seconds a movement step may remain parked (< 1.0 m/s) with no valid wait before emitting
 /// `decision/step_mismatch`.
 const STEP_MISMATCH_PARKED_S: f64 = 25.0;
@@ -5045,6 +5053,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         };
         let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
         (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
+        self.escape.route_left_m =
+            self.escape_route.as_ref().zip(world.snap.position).map(|(route, here)| route.left_m(here));
         match self.escape.tick(world, tick.base_hull, &options) {
             EscapeTick::Nominal => {}
             EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
@@ -7271,12 +7281,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "escape_route",
                     json!({"target": point, "waypoints": waypoints.len()}),
                 );
-                self.escape_route = Some(EscapeRoute {
-                    target: point,
-                    waypoints: waypoints.into(),
-                    current: None,
-                    replans: 0,
-                });
+                let route = EscapeRoute { target: point, waypoints: waypoints.into(), current: None, replans: 0 };
+                self.escape.follow_route(route.left_m(here), now_ms());
+                self.escape_route = Some(route);
                 self.advance_escape_route(world).await;
                 true
             }
@@ -7351,6 +7358,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         route.waypoints = turns(Some(here), &waypoints, turn_radii_m.as_deref()).into();
                         route.current = None;
                         route.replans += 1;
+                        self.escape.follow_route(route.left_m(here), now_ms());
                     } else {
                         self.options.no_shade.add(
                             self.client,

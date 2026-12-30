@@ -2356,9 +2356,10 @@ async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_b
     }
     atlas.save(&dir.join("atlas.json")).unwrap();
 
-    // Hook script returns Shut for shade_shut (x > 501000) and a 2-waypoint RockPath for shade_open.
+    // (a ship with a Leap aims for the shade behind shade_shut, 5,000 m from where it starts)
+    // Hook script returns Shut for the shade of shade_shut and a 2-waypoint RockPath for shade_open.
     let hook_script = format!(
-        r#"line=$(cat); case "$line" in *503000*) echo '{{"kind":"shut","reason":"interior wall"}}';; *) echo '{{"kind":"rock_path","waypoints":[[{},{},{}],[{},{},{}]]}}';; esac"#,
+        r#"line=$(cat); case "$line" in *'"to":[505000.0,'*) echo '{{"kind":"shut","reason":"interior wall"}}';; *) echo '{{"kind":"rock_path","waypoints":[[{},{},{}],[{},{},{}]],"turn_radii_m":[5.0,0.0]}}';; esac"#,
         bend[0], bend[1], bend[2], shade_open[0], shade_open[1], shade_open[2]
     );
     let hook = WaypointDetourHook {
@@ -2404,11 +2405,14 @@ async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_b
         !no_shades.is_empty(),
         "blocked shade_shut must be blacklisted via no_shade on DetourReply::Shut; log={log:?}"
     );
-    let routes = named(&log, "escape_route");
     assert!(
-        !routes.is_empty(),
-        "reachable shade_open inside enclosing structure must plan an escape_route via detour_hook; log={log:?}"
+        no_shades.iter().all(|shade| shade["end"].as_str().is_some_and(|end| end.contains("interior wall"))),
+        "a way that first leads away from the shade is no stall: {no_shades:?}"
     );
+    let routes = named(&log, "escape_route");
+    assert_eq!(routes.len(), 1, "one way leads to shade_open: {routes:?}");
+    let turned_at = game.flown_from[1].1;
+    assert!(norm(sub(turned_at, bend)) <= 5.0, "turned at {turned_at:?}, and the hook allows 5 m");
     assert!(
         game.shaded(),
         "ship must reach shade_open via detour_hook waypoints, ended at {:?}",

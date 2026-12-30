@@ -1176,6 +1176,8 @@ pub struct EscapeMode {
     pub last_escape_fly: Option<(Vec3, u64)>,
     /// Closing-distance progress for `last_escape_fly`.
     pub escape_fly_progress: Option<EscapeFlyProgress>,
+    /// How much of a planned way to the shade is left to fly. Such a way can lead away from the shade at first.
+    pub route_left_m: Option<f64>,
     /// One-shot shade destination that made < 50 m closing progress over 30 s while sunlit so the
     /// session blacklists it in `options.no_shade` and tries the next candidate.
     pub stalled_shade_point: Option<Vec3>,
@@ -1280,6 +1282,13 @@ impl EscapeMode {
     pub(crate) fn clear_escape_fly(&mut self) {
         self.last_escape_fly = None;
         self.escape_fly_progress = None;
+    }
+
+    /// Counts progress from here on along a planned way of this length.
+    pub(crate) fn follow_route(&mut self, left_m: f64, now_ms: u64) {
+        self.route_left_m = Some(left_m);
+        self.escape_fly_progress =
+            Some(EscapeFlyProgress { best_dist_m: left_m, best_dist_ms: now_ms, is_away: false });
     }
 
     /// Consumes a shade point that stalled without closing progress so the session blacklists it.
@@ -1848,7 +1857,7 @@ impl EscapeMode {
                 const SHADE_STALL_TIMEOUT_MS: u64 = 30_000;
                 let mut just_stalled_pt: Option<Vec3> = None;
                 let latch_alive = if let Some((latched_pt, ts)) = self.last_escape_fly {
-                    let dist_now = norm(sub(latched_pt, here));
+                    let dist_now = self.route_left_m.unwrap_or_else(|| norm(sub(latched_pt, here)));
                     let since_issue = world.now_ms.saturating_sub(ts);
                     let prog = self.escape_fly_progress.get_or_insert(EscapeFlyProgress {
                         best_dist_m: dist_now,
@@ -6613,6 +6622,17 @@ pub(crate) mod tests {
                 other => panic!("expected Active, got {other:?}"),
             }
         }
+
+        // A planned way round a wall leads away from the shade for longer than that, and only the way left counts.
+        let mut led = esc.clone();
+        led.follow_route(9_000.0, 61_000);
+        for (now_ms, x, left_m) in [(81_000, 1_800.0, 8_100.0), (101_000, 900.0, 7_200.0), (121_000, 0.0, 6_300.0)] {
+            led.route_left_m = Some(left_m);
+            led.tick(&make_world([x, 0.0, 0.0], 45.0, now_ms, shade_b), 0.0, &opts);
+            assert_eq!((led.last_escape_fly.map(|(p, _)| p), led.stalled_shade_point), (Some(shade_a), None));
+        }
+        led.tick(&make_world([0.0, 0.0, 0.0], 0.0, 152_000, shade_b), 0.0, &opts);
+        assert_eq!(led.take_stalled_shade_point(), Some(shade_a));
 
         // Ship hits a wall at x=2,700 m and fails to close >= 50 m for 30 s (61 s -> 92 s):
         // EscapeMode records stalled_shade_point = Some(shade_a) and switches to shade_b.
