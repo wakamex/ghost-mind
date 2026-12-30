@@ -1959,3 +1959,62 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
     assert_eq!(live_ship["respawn_phase"], Value::Null);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn see_ship_refreshes_leap_speed_immediately_after_install_or_online() {
+    use crate::script_ipc::ScriptResponse;
+
+    let (dir, config) = in_folder("see_ship_refresh_leap");
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    game.mock.set_default("list_modules", json!({"modules": []}));
+
+    let overlay = LocalOverlay::default();
+    let mut session = begin(&mut game, &config, &overlay).await;
+    let tick = session.observe().await.unwrap().expect("initial tick");
+
+    let before = match session.answer_script_see("ship", &tick.world).await {
+        ScriptResponse::Seen { data } => data,
+        other => panic!("expected Seen, got {other:?}"),
+    };
+    assert_eq!(before["has_online_leap"], json!(false));
+    assert_eq!(before["leap_max_speed_mps"], json!(0.0));
+
+    // Now the game has a Leap + Booster online, and a SetModuleOnline step finishes.
+    session.client.mock.set_default(
+        "list_modules",
+        json!({"modules": [
+            {"module_id": 10, "type_name": "Leap", "online": true},
+            {"module_id": 11, "type_name": "Leap Twin Booster", "online": true},
+        ]}),
+    );
+    let win = CommandProposal {
+        priority: 2,
+        goal_id: "fit-leap".into(),
+        resource: ResourceSlot::ShipSystem,
+        command: ShipCommand::ExecuteStep {
+            step: Box::new(Step::SetModuleOnline {
+                module: crate::step::ModuleTarget::ByName("Leap".into()),
+                online: true,
+            }),
+            known_wrecks: Vec::new(),
+            drill_reach_m: None,
+            drill_standoff_m: None,
+            has_following_drill: false,
+            next_drill_pilot: None,
+        },
+        reason: "online leap".into(),
+    };
+    session.book_success(&win, &json!({"ok": true}), 1000, &tick.world).await;
+
+    // Immediately calling see("ship") without waiting 30 s must refresh list_modules and report the Leap.
+    let after = match session.answer_script_see("ship", &tick.world).await {
+        ScriptResponse::Seen { data } => data,
+        other => panic!("expected Seen, got {other:?}"),
+    };
+    assert_eq!(after["has_online_leap"], json!(true));
+    assert!(
+        after["leap_max_speed_mps"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected non-zero leap_max_speed_mps right after set_module_online, got {after}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

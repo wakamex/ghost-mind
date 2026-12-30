@@ -530,6 +530,13 @@ impl StaggeredPollCache {
         self.cached_modules.as_ref()
     }
 
+    /// Stores a freshly fetched `list_modules` payload in the cache (for example when `see("ship")`
+    /// runs right after an `install` or `set_module_online` step invalidated the cache).
+    pub fn store_modules(&mut self, modules: Value, tick: u64) {
+        self.cached_modules = Some(modules);
+        self.last_modules_tick = Some(tick);
+    }
+
     /// Returns the cached inertia time constant `tau_s` derived from `get_ship_stats`, if available.
     pub(crate) fn cached_tau_s(&self) -> Option<f64> {
         let stats = self.cached_stats.as_ref()?;

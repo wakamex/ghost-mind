@@ -3064,9 +3064,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
         use crate::script_ipc::ScriptResponse;
         let snap = &world.snap;
         match what {
-            "ship" => ScriptResponse::Seen {
-                data: self.build_script_see_ship(world),
-            },
+            "ship" => {
+                if self.polls.cached_modules().is_none()
+                    && let Ok(modules) = self.client.call("list_modules", json!({})).await
+                {
+                    self.polls.store_modules(modules, self.ticks);
+                }
+                ScriptResponse::Seen {
+                    data: self.build_script_see_ship(world),
+                }
+            }
             "hold" => match self.client.call("list_cargo", json!({})).await {
                 Ok(mut cargo) => {
                     let containers = cargo["containers"].as_array().cloned().unwrap_or_default();
@@ -7793,7 +7800,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             outcome.found(&win.goal_id, found);
         }
         match &win.command {
-            ShipCommand::CollectCraft { .. } | ShipCommand::StartCraft { .. } => {
+            ShipCommand::CollectCraft { fit, .. } => {
+                book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
+                if *fit {
+                    self.forget_modules();
+                }
+            }
+            ShipCommand::StartCraft { .. } => {
                 book_craft(&mut self.state, &mut self.ship.machines, win, found, options);
             }
             ShipCommand::Jettison { item_ids, goods } => {
@@ -7869,6 +7882,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 if matches!(step.as_ref(), Step::Shield { up: false, .. }) {
                     self.escape.cast_backoff_until_ms = 0;
+                }
+                if matches!(
+                    step.as_ref(),
+                    Step::Install { .. }
+                        | Step::InstallExterior { .. }
+                        | Step::Uninstall { .. }
+                        | Step::SetModuleOnline { .. }
+                        | Step::MergeSection { .. }
+                        | Step::DetachSection { .. }
+                        | Step::CrecheExit { .. }
+                        | Step::BoardShip { .. }
+                ) {
+                    self.forget_modules();
                 }
                 if win.goal_id == "P1:fuel_guard" {
                     if found["loads"].as_u64().unwrap_or(0) > 0 {
