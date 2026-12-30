@@ -139,7 +139,7 @@ mod tests {
 
     const NOW_S: u64 = 1_800_000_000;
     const HOUR_S: u64 = 3_600;
-    const MISSION: &str = r#"{"format": 1, "name": "Gate", "steps": [{"do": "wait", "seconds": 10}]}"#;
+    const MISSION: &str = r#"{"format": 1, "name": "Gate", "steps": [{"do": "wait", "seconds": 10, "reason": "hold_in_shade", "until": "timer_elapsed"}]}"#;
 
     fn roster(names: &[&str]) -> TribeRoster {
         let mut roster = TribeRoster::default();
@@ -197,7 +197,7 @@ mod tests {
     fn only_a_whole_and_fresh_mission_from_the_roster_waits() {
         let mut roster = roster(&["alice", "bob"]);
         roster.peers[1].revoked = true;
-        let json = r#"{"steps": [{"do": "wait", "seconds": 5}]}"#;
+        let json = r#"{"steps": [{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}]}"#;
         let said = |text: &str| message("m", &roster, 0, text, NOW_S - HOUR_S);
         let at = |created_at, received_at| InboxRecord { created_at, received_at, ..said(MISSION) };
         for (case, message, written_at) in [
@@ -248,7 +248,7 @@ mod tests {
         let roster = roster(&["al/ice"]);
         gmind_mission::save_roster_to(&roster_path, &roster).unwrap();
         let spaced = format!("  {MISSION}\n\n");
-        let json = r#" {"steps":[{"do":"wait","seconds":5}]}"#;
+        let json = r#" {"steps":[{"do":"wait","seconds":5,"reason":"hold_in_shade","until":"timer_elapsed"}]}"#;
         let raw = r#"{"steps":[{"do":"call","command":"stop"}]}"#;
         let texts = [&spaced, MISSION, json, raw];
         for (n, text) in texts.iter().enumerate() {

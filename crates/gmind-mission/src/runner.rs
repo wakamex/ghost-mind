@@ -1761,7 +1761,7 @@ pub(crate) mod tests {
         let steps = parse_mission_str(
             r#"[
                 {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
-                {"do": "wait", "seconds": 1}
+                {"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}
             ]"#,
         )
         .unwrap();

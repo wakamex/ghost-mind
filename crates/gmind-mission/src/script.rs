@@ -568,11 +568,11 @@ fn lint_script_waits(source: &str) -> Vec<crate::lint::Diagnostic> {
                 }
                 if !has_reason || !has_until {
                     diagnostics.push(Diagnostic {
-                        severity: Severity::Warning,
+                        severity: Severity::Error,
                         step: Some(call_line),
                         code: if ident == "sleep" { "bare_sleep" } else { "bare_wait" }.into(),
                         message: format!(
-                            "line {call_line}: {ident}() should state reason (what it waits for) and until (how to tell it is over) alongside seconds (longest time)"
+                            "line {call_line}: {ident}() must state reason (what it waits for) and until (how to tell it is over) alongside seconds (longest time)"
                         ),
                     });
                 }
@@ -1406,6 +1406,10 @@ fly(wait(seconds=30))
         let diags = lint_script(bare, "bare.py").unwrap();
         let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(codes, vec!["bare_sleep", "bare_wait"], "{diags:?}");
+        assert!(
+            diags.iter().all(|d| d.severity == crate::lint::Severity::Error),
+            "bare_sleep and bare_wait must be errors: {diags:?}"
+        );
 
         let blank = r#"
 sleep(5, reason="", until="timer_elapsed")

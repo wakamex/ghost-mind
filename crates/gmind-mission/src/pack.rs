@@ -709,7 +709,7 @@ mod tests {
   "name": "Quick Shade",
   "steps": [
     {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
-    {"do": "wait", "seconds": 15}
+    {"do": "wait", "seconds": 15, "reason": "hold_in_shade", "until": "timer_elapsed"}
   ]
 }
 "#;

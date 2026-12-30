@@ -448,7 +448,7 @@ async fn a_ship_at_rest_repairs_its_hull_and_gives_the_lease_back_after_each_run
 
     let (mut game, _) = game_at_rest();
     (game.repair_unit, game.ship.hull_damage) = (Some(RepairUnit::default()), 500.0);
-    run(&mut game, &json!([{"do": "wait", "seconds": 60}]), RunOptions::default()).await.unwrap();
+    run(&mut game, &json!([{"do": "wait", "seconds": 60, "reason": "hold_in_shade", "until": "timer_elapsed"}]), RunOptions::default()).await.unwrap();
     assert_eq!((repairs(&game).len(), game.hull_damage()), (2, 0.0));
 }
 

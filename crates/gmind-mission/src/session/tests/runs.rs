@@ -20,9 +20,9 @@ async fn a_run_tells_what_each_of_its_steps_has_found() {
     game.printer.borrow_mut().job_s = Some(20.0);
     let mission = json!([
         {"do": "travel", "point": shade},
-        {"do": "wait", "seconds": 7.5},
+        {"do": "wait", "seconds": 7.5, "reason": "hold_in_shade", "until": "timer_elapsed"},
         {"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5},
-        {"do": "wait", "seconds": 2.5},
+        {"do": "wait", "seconds": 2.5, "reason": "hold_in_shade", "until": "timer_elapsed"},
     ]);
     let report = run(&mut game, &mission, RunOptions::default()).await.unwrap();
     let told: Vec<_> = report.steps.iter().map(|step| (step.index, &step.step[..], &step.status[..])).collect();
@@ -56,7 +56,7 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
         (|_| {}, |options| options.auto_resume = false, |options| options.auto_escape = false);
     let there = [501_505.0, 0.0, -60_000.0];
     let neighbour = ("Neighbour", [501_505.0, 22_900.0, 0.0], [0.0; 3]);
-    let mission = json!([{"do": "wait", "seconds": 5}, {"do": "travel", "point": there, "shade": false}]);
+    let mission = json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": there, "shade": false}]);
     for (tag, by, later, hits, why, in_shade) in [
         ("heat", goes_on, vec![HOT], vec![], None, false),
         ("heat, beside a neighbour", goes_on, vec![HOT], vec![], None, false),
@@ -99,7 +99,7 @@ async fn a_run_says_what_happens_as_it_happens() {
     let mut game = game_in_sunlight(777.0);
     game.later = vec![(20.0, |game| game.sunny_k = 470.0), (60.0, |game| game.sunny_k = 300.0)];
     let mission = json!([
-        {"do": "wait", "seconds": 5}, {"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false}
+        {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false}
     ]);
     run(&mut game, &mission, options()).await.unwrap();
     assert_eq!(
@@ -125,7 +125,7 @@ async fn a_run_says_what_happens_as_it_happens() {
     // Silphids that a laser could provoke, before it begins.
     let mut game = game_at_rest().0;
     game.raiders = vec![("Silphid", add(game.position, [0.0, 2_000.0, 0.0]), [0.0; 3])];
-    run(&mut game, &json!([{"do": "wait", "seconds": 1}]), options()).await.unwrap();
+    run(&mut game, &json!([{"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}]), options()).await.unwrap();
     let heard = heard();
     assert!(heard[0].starts_with("Warning: \"Silphid\" 2.0 km leave a ship alone until a laser"), "{heard:?}");
     assert_eq!(heard[1..], ["run: wait is done."]);
@@ -161,7 +161,7 @@ async fn a_run_leaves_the_raiders_behind_who_still_attack_when_it_is_over() {
 #[tokio::test(start_paused = true)]
 async fn each_step_of_a_run_starts_with_nothing_done() {
     let (mut game, _) = game_at_rest();
-    let wait = json!({"do": "wait", "seconds": 5});
+    let wait = json!({"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"});
     run(&mut game, &json!([wait, wait]), RunOptions::default()).await.unwrap();
     assert!((10.0..12.0).contains(&game.time_s), "took {} s", game.time_s);
 }
@@ -175,7 +175,7 @@ async fn the_damage_of_a_ship_that_a_mission_boards_is_no_hit() {
         game.others = vec![("1", [502_100.0, 0.0, 0.0], 10.0)];
         game.pass(1.0).await;
         let options = RunOptions { allow_raw_call: true, ..RunOptions::default() };
-        let report = run(&mut game, &json!([board, {"do": "wait", "seconds": 5}]), options).await.unwrap();
+        let report = run(&mut game, &json!([board, {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}]), options).await.unwrap();
         assert_eq!((report.preflight.hull_damage, game.ship.hull_damage), (0.0, 65.3));
         assert_eq!(report.escapes, 0, "{board}");
     }
@@ -191,7 +191,7 @@ fn game_without_shade(sunny_k: f64) -> LeapGame {
 #[tokio::test(start_paused = true)]
 async fn in_a_sun_without_shade_the_missions_keep_the_ship_until_it_gets_hot() {
     const HOT: (f64, Change) = (10.0, |game| game.sunny_k = 470.0);
-    let mission = json!([{"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}, {"do": "wait", "seconds": 30}]);
+    let mission = json!([{"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}, {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
     for (tag, later, can_cast, why) in [
         ("cool", vec![], false, None),
         ("cool, with cast gear", vec![], true, None),
@@ -263,7 +263,7 @@ async fn a_run_ends_at_a_step_that_the_ship_cannot_do_and_the_daemon_waits_when_
             "(recharge): the ship cannot hold 300.0 MJ, but 250.0 MJ at most",
         ),
     ] {
-        let mission = json!([{"do": "wait", "seconds": 5}, step]);
+        let mission = json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, step]);
         let mut game = begin(beside_a_player, is_refused);
         let error = run_fails(&mut game, &mission, RunOptions::default()).await;
         assert!(error.starts_with("step 2 of 2 ") && error.contains(why), "{error}");
@@ -292,7 +292,7 @@ async fn a_mission_that_cannot_go_on_fails_only_once_it_is_the_first() {
 
 #[tokio::test(start_paused = true)]
 async fn a_run_ends_when_it_no_longer_holds_the_lease() {
-    let flight = json!([{"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}, {"do": "wait", "seconds": 60}]);
+    let flight = json!([{"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}, {"do": "wait", "seconds": 60, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
     for by_task in [true, false] {
         let mut game = game_in_sunlight(777.0);
         let heartbeat = LeaseHeartbeat::new();
@@ -324,7 +324,7 @@ async fn a_run_leaves_the_daemons_duties_alone() {
     overlay.preferred_ship_name = Some("Example".into());
     (overlay.fuel.auto_print_fuel, overlay.fuel.home_system_id) = (Some(true), Some(game.system_id()));
     // The game finds no way for the flight, five times in a row or twice in the same manner.
-    let mission = json!([{"do": "wait", "seconds": 40}, {"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}]);
+    let mission = json!([{"do": "wait", "seconds": 40, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}]);
     let error = run_fails(&mut game, &mission, options).await;
     assert!(error.starts_with("step 2 of 2 (travel): ") && error.contains("something is in the way"), "{error}");
     let done = ["rename_ship", "refuel", "list_industry", "start_job"].map(|command| game.calls.contains_key(command));
@@ -337,7 +337,7 @@ async fn a_run_leaves_the_daemons_duties_alone() {
 async fn a_run_stops_or_parks_when_it_is_asked_to() {
     let dir = temp_dir("run_control");
     let control = dir.join("control.json");
-    let flight = json!([{"do": "wait", "seconds": 5}, {"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}]);
+    let flight = json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}]);
     type Ask = fn(&Path, &str) -> Result<()>;
     let cases: [(&str, Ask, &str, bool); 2] = [
         ("stop", write_stop_request, "enough", false),
@@ -633,7 +633,7 @@ async fn plan_a_flight_and_a_print(game: &mut LeapGame, dir: &Path, there: Vec3,
     let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
     let modules = [game.fitted(), vec![printer]].concat();
     game.mock.set_default("list_modules", json!({"modules": modules}));
-    let flight = json!([{"do": "travel", "point": there}, {"do": "wait", "seconds": 5}, {"do": "shade"}]).to_string();
+    let flight = json!([{"do": "travel", "point": there}, {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "shade"}]).to_string();
     let prints = json!({"format": 1, "requires": {"modules": ["Printer"]}, "steps": [print_step()]}).to_string();
     put_all_on_stack(dir, &[("flight", flight), ("prints", prints)]);
     let missions = load_stacked_missions_from_file(&dir.join("stack.toml")).unwrap();
@@ -773,7 +773,7 @@ async fn a_mission_waits_for_a_module_that_has_just_gone() {
         game.mock.set_default("list_modules", json!({"modules": modules}));
     }
     let dir = temp_dir("module_gone");
-    let waits = json!([{"do": "wait", "seconds": 40}]).to_string();
+    let waits = json!([{"do": "wait", "seconds": 40, "reason": "hold_in_shade", "until": "timer_elapsed"}]).to_string();
     let prints = json!({"format": 1, "requires": {"modules": ["Printer"]}, "steps": [print_step()]}).to_string();
     let (path, missions) = (dir.clone(), [("waits", waits), ("prints", prints)]);
     put_all_on_stack(&dir, &missions[..1]);

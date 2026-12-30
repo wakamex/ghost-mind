@@ -1052,7 +1052,7 @@ async fn a_pilot_drill_target_that_already_locks_or_is_avoided_does_not_stop_the
     let mut target = Npc::player("p-1", "Raider", 42001, add(game.position, [0.0, 14_000.0, 0.0]));
     target.locks_s = 0.0;
     (game.npcs, game.hits) = (vec![target], vec![]);
-    let wait_step: Step = serde_json::from_value(json!({"do": "wait", "seconds": 5})).unwrap();
+    let wait_step: Step = serde_json::from_value(json!({"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"})).unwrap();
     let drill_step: Step = serde_json::from_value(drill).unwrap();
     let err = game
         .share(async |mut link| {
@@ -1398,7 +1398,7 @@ async fn a_ship_that_loses_its_shade_goes_back_in_unless_someone_took_it_elsewhe
     // `gmind run` flies in the same loop.
     let mut game = game_at_the_edge_of_shade();
     game.later = vec![(5.0, opens)];
-    run_mission(&mut game, &parse_mission_str(r#"[{"do": "wait", "seconds": 60}]"#).unwrap(), &RunOptions::default()).await.unwrap();
+    run_mission(&mut game, &parse_mission_str(r#"[{"do": "wait", "seconds": 60, "reason": "hold_in_shade", "until": "timer_elapsed"}]"#).unwrap(), &RunOptions::default()).await.unwrap();
     assert_eq!((game.stops > 0, game.shaded()), (true, true), "at {:?}", game.position);
 }
 

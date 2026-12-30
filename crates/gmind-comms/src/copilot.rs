@@ -1364,7 +1364,7 @@ mod tests {
     }
 
     fn wait() -> Value {
-        json!([{"do": "wait", "seconds": 5}])
+        json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}])
     }
 
     /// Alice, whose ship it is, and Bob, who may fly it.
@@ -1446,7 +1446,7 @@ mod tests {
         let jump = json!({"do": "jump", "gate_to": "SYS-B"});
         let circle = json!({"do": "kite_drill", "unarmed": true, "ship": "Bench", "moves": ["otherwise: keep 4 km, circle"]});
         let shield = json!({"do": "shield", "up": false});
-        let legacy_allow = json!({"format": 1, "allow": {"scopes": ["observe"]}, "steps": [{"do": "wait", "seconds": 5}]}).to_string();
+        let legacy_allow = json!({"format": 1, "allow": {"scopes": ["observe"]}, "steps": [{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}]}).to_string();
         for (tag, text, granted, refused) in [
             ("a wait", mission("a wait", wait()), &[][..], None),
             ("circle", mission("circle", json!([circle])), &[][..], None),
@@ -1463,7 +1463,7 @@ mod tests {
                     "name": "Hunt Transit",
                     "when_attacked": "fight",
                     "max_death_chance": 1.0,
-                    "steps": [{"do": "wait", "seconds": 1}]
+                    "steps": [{"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}]
                 })
                 .to_string(),
                 &[Right::Fire],
@@ -1476,12 +1476,13 @@ mod tests {
                     "name": "fight settings allowed with fire and attack-player",
                     "when_attacked": "fight",
                     "max_death_chance": 1.0,
-                    "steps": [{"do": "wait", "seconds": 1}]
+                    "steps": [{"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}]
                 })
                 .to_string(),
                 &[Right::Fire, Right::AttackPlayer],
                 None,
             ),
+            ("bare wait", mission("bare wait", json!([{"do": "wait", "seconds": 5}])), &Right::ALL, Some("bare_wait")),
             ("legacy allow", legacy_allow, &Right::ALL, Some("allow")),
             ("raw", mission("raw", json!([{"do": "call", "command": "stop"}])), &Right::ALL, Some("raw")),
             ("path", mission("path", json!([{"do": "backtrack", "log_path": "x"}])), &Right::ALL, Some("log_path")),
@@ -2166,7 +2167,10 @@ mod tests {
             script_id: "shared-name".into(),
             claim_seq: None,
             order_id: "shared-name:1".into(),
-            steps: gmind_mission::parse_mission_str(r#"[{"do": "wait", "seconds": 5}]"#).unwrap(),
+            steps: gmind_mission::parse_mission_str(
+                r#"[{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}]"#,
+            )
+            .unwrap(),
             requires: Default::default(),
             when_attacked: None,
             max_death_chance: None,

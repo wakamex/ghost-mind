@@ -504,10 +504,10 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
                 if reason.is_none() || until.is_none() {
                     diagnostics.push(Diagnostic {
-                        severity: Severity::Warning,
+                        severity: Severity::Error,
                         step: Some(idx),
                         code: "bare_wait".into(),
-                        message: "wait step should state reason (what it waits for) and until (how to tell it is over) alongside seconds (longest time)".into(),
+                        message: "wait step must state reason (what it waits for) and until (how to tell it is over) alongside seconds (longest time)".into(),
                     });
                 }
             }
@@ -2344,13 +2344,13 @@ mod tests {
     }
 
     #[test]
-    fn lint_warns_on_bare_wait_and_accepts_structured_wait() {
+    fn lint_rejects_bare_wait_and_accepts_structured_wait() {
         let bare = lint_str(r#"[{"do": "wait", "seconds": 15}]"#, LintOptions::default());
-        assert_eq!(bare.error_count(), 0, "{:?}", bare.diagnostics);
+        assert_eq!(bare.error_count(), 1, "{:?}", bare.diagnostics);
         assert!(
             bare.diagnostics
                 .iter()
-                .any(|d| d.code == "bare_wait" && d.severity == Severity::Warning),
+                .any(|d| d.code == "bare_wait" && d.severity == Severity::Error),
             "{:?}",
             bare.diagnostics
         );

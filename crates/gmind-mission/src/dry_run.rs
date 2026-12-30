@@ -756,7 +756,7 @@ mod tests {
         let options = RunOptions { dry_run: true, ..RunOptions::default() };
         let to_point = json!({"do": "cast", "point": [9.0e9, 0.0, 0.0], "along": ["Friend"]});
         for (steps, unseen) in [
-            (json!([to_point, harvest, {"do": "wait", "seconds": 5}]), Some([false, true, false])),
+            (json!([to_point, harvest, {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}]), Some([false, true, false])),
             // Here is no such rock.
             (json!([harvest]), None),
         ] {
@@ -783,7 +783,7 @@ mod tests {
         let steps = parse_mission_str(
             r#"[
                 {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
-                {"do": "wait", "seconds": 10},
+                {"do": "wait", "seconds": 10, "reason": "hold_in_shade", "until": "timer_elapsed"},
                 {"do": "shade"}
             ]"#,
         )

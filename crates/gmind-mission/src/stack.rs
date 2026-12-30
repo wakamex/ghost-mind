@@ -848,7 +848,7 @@ mod tests {
     }
 
     const FLY: &str = r#"{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}"#;
-    const WAIT: &str = r#"{"do": "wait", "seconds": 30}"#;
+    const WAIT: &str = r#"{"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}"#;
     const PRINT: &str = r#"{"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 2}"#;
     const REFINE: &str = r#"{"do": "craft", "module": "Refinery", "recipe_id": 99}"#;
     const FINISH: &str = r#"{"do": "finish_orders"}"#;

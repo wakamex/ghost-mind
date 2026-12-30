@@ -463,7 +463,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
             "name": "E2E Shade",
             "steps": [
                 {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
-                {"do": "wait", "seconds": 0}
+                {"do": "wait", "seconds": 0, "reason": "hold_in_shade", "until": "timer_elapsed"}
             ]
         })
         .to_string(),
@@ -477,7 +477,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
             "name": "E2E Shade",
             "steps": [
                 {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
-                {"do": "wait", "seconds": 15}
+                {"do": "wait", "seconds": 15, "reason": "hold_in_shade", "until": "timer_elapsed"}
             ]
         })
         .to_string(),

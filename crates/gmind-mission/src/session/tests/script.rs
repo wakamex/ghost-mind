@@ -137,7 +137,7 @@ async fn daemon_killed_during_order_and_between_two_orders_continues_without_dou
 
     let source = format!(
         r#"
-r1 = fly(travel(point=[{}, 0.0, 0.0]), wait(seconds=1))
+r1 = fly(travel(point=[{}, 0.0, 0.0]), wait(seconds=1, reason="hold_in_shade", until="timer_elapsed"))
 assert r1.done, f"first order failed: {{r1.reason}} {{r1.text}}"
 r2 = fly(travel(point=[{}, 0.0, 0.0]))
 assert r2.done, f"second order failed: {{r2.reason}} {{r2.text}}"
@@ -684,7 +684,7 @@ async fn attack_player_refused_without_right_and_json_wrapper_fuel_advisory_unkn
         let json_path = dir.join("req.json");
         std::fs::write(
             &json_path,
-            r#"{"requires": {"modules": ["Nonexistent Supermodule"]}, "steps": [{"do": "wait", "seconds": 1}]}"#,
+            r#"{"requires": {"modules": ["Nonexistent Supermodule"]}, "steps": [{"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}]}"#,
         )
         .unwrap();
         let (wrapped_src, wrapped_args) = load_script_or_json(&json_path).unwrap();
@@ -701,7 +701,7 @@ async fn attack_player_refused_without_right_and_json_wrapper_fuel_advisory_unkn
 
         // 4. Valid JSON step list runs and carries fuel-home advisory in text without refusing.
         let ok_path = dir.join("ok.json");
-        std::fs::write(&ok_path, r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+        std::fs::write(&ok_path, r#"[{"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}]"#).unwrap();
         let (ok_src, ok_args) = load_script_or_json(&ok_path).unwrap();
         let mut t_ok = fast_transport(ipc.clone(), "json-ok", ClaimMode::Normal, routine_rights());
         let cfg4 = ScriptRunConfig {
@@ -1190,7 +1190,7 @@ async fn opportunistic_attack_over_five_minutes_interrupts_script_trip_keeps_cla
                 let src = r#"
 r1 = fly([
     travel(point=[500200.0, 0.0, 0.0]),
-    wait(seconds=10),
+    wait(seconds=10, reason="hold_in_shade", until="timer_elapsed"),
     travel(point=[500400.0, 0.0, 0.0]),
 ])
 assert r1.done, f"order 1 failed: {r1.state}:{r1.reason}:{r1.text}"
@@ -1410,7 +1410,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
         );
 
         // Script still holds its claim and can immediately fly a new order under the same claim_seq.
-        let short_step = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 1}]"#).unwrap();
+        let short_step = crate::step::parse_mission_str(r#"[{"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}]"#).unwrap();
         let fly2 = ipc
             .round_trip(
                 "fly-2",
