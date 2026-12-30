@@ -53,6 +53,10 @@ pub struct DetourQuery {
     /// Set when the way leads near or through a structure, for which the answer may take 60 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surroundings: Option<Surroundings>,
+    /// Asks for a way through a structure that the hook has kept from an earlier query with
+    /// `surroundings`. A hook that keeps none there answers [`DetourReply::UnknownSite`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_site: bool,
 }
 
 /// What stands around a ship at rest in `DetourQuery::from`, as the game tells it.
@@ -75,6 +79,8 @@ pub enum DetourReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The answer to a query with `saved_site` where the hook has kept no structure.
+    UnknownSite,
 }
 
 /// Default maximum wall-clock duration allowed for one external `WaypointDetourHook` query so a
@@ -1288,7 +1294,7 @@ async fn travel_styled(
         let solar_system_id = snap.solar_system_id;
         let ask_hook = |to: Vec3| async move {
             let hook = detour_hook?;
-            let way = DetourQuery { solar_system_id, from: here, to, ship_radius_m: 30.0, surroundings: None };
+            let way = DetourQuery { solar_system_id, from: here, to, ship_radius_m: 30.0, surroundings: None, saved_site: false };
             hook.query(&way).await.ok()
         };
         let pass_from_m = if passed { MULTIHOP_LEAP_MIN_M } else { PASS_FROM_M };
@@ -1312,7 +1318,7 @@ async fn travel_styled(
             aim = Some(clear);
         } else if let Some(reply) = ask_hook(aim.unwrap_or(destination)).await {
             match reply {
-                DetourReply::Clear => {}
+                DetourReply::Clear | DetourReply::UnknownSite => {}
                 DetourReply::Shut { reason } => {
                     let _ = client.call("stop", json!({})).await;
                     let why = match reason.as_deref().filter(|r| !r.is_empty()) {
@@ -2997,6 +3003,7 @@ mod tests {
                 to: [1_000.0, 0.0, 0.0],
                 ship_radius_m: 30.0,
                 surroundings: None,
+                saved_site: false,
             })
             .await
             .unwrap_err();
@@ -3023,7 +3030,7 @@ done"#;
         std::fs::write(&file, script).unwrap();
         let hook = WaypointDetourHook { command: vec!["/bin/sh".into(), file.display().to_string(), SERVE.into()], timeout: Duration::from_millis(500) };
         let ask = async |to: f64| {
-            let query = DetourQuery { solar_system_id: 1, from: [0.0; 3], to: [to, 0.0, 0.0], ship_radius_m: 30.0, surroundings: None };
+            let query = DetourQuery { solar_system_id: 1, from: [0.0; 3], to: [to, 0.0, 0.0], ship_radius_m: 30.0, surroundings: None, saved_site: false };
             match hook.query(&query).await {
                 Ok(DetourReply::Shut { reason: Some(reason) }) => reason,
                 other => format!("{:#}", other.unwrap_err()),

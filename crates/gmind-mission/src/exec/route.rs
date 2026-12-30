@@ -144,7 +144,13 @@ pub(crate) async fn fly_planned(
         return Ok(Flight::Unplanned);
     };
     for plans in 1..=ROUTE_TRIES {
-        let waypoints = match plan(client, hook, point, ctx).await? {
+        // A ship that missed the way looks round again, which also renews what the hook keeps.
+        let saved = if plans == 1 { plan_saved(client, hook, point, ctx).await? } else { None };
+        let planned = match saved {
+            Some(waypoints) => Ok(DetourReply::RockPath { waypoints }),
+            None => plan(client, hook, point, ctx).await?,
+        };
+        let waypoints = match planned {
             Ok(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => waypoints,
             Ok(DetourReply::Shut { reason }) => {
                 let why = match reason.as_deref().filter(|r| !r.is_empty()) {
@@ -165,6 +171,45 @@ pub(crate) async fn fly_planned(
     Ok(Flight::NoWay(format!("missed the way to the point {ROUTE_TRIES} times")))
 }
 
+/// The way to `point` through a structure that the hook has kept, without stopping the ship or looking
+/// round. `None` when the hook keeps none here, finds no way through what it keeps, or does not know the
+/// question.
+async fn plan_saved(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    point: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Option<Vec<Vec3>>> {
+    let mut has_stopped = false;
+    loop {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let Some(from) = parse_vec3(&ship["position"]) else { return Ok(None) };
+        let query = DetourQuery { saved_site: true, ..query_from(&ship, from, point) };
+        let waypoints = match ask(client, hook, &query, ctx).await? {
+            Ok(DetourReply::RockPath { waypoints }) if !waypoints.is_empty() => waypoints,
+            _ => return Ok(None),
+        };
+        // A ship that is fast in another direction drifts off the way, and into a wall.
+        if !has_stopped
+            && let Some(velocity) = parse_vec3(&ship["velocity"])
+            && norm(velocity) > AT_REST_MPS
+            && !is_gentle_turn(velocity, sub(waypoints[0], from))
+        {
+            come_to_rest(client, ctx).await?;
+            has_stopped = true;
+            continue;
+        }
+        if let Some(seen) = ctx.seen.as_mut() {
+            seen.position = Some(from);
+        }
+        return Ok(Some(waypoints));
+    }
+}
+
+fn is_gentle_turn(along: Vec3, next: Vec3) -> bool {
+    matches!((normalize(along), normalize(next)), (Some(a), Some(b)) if dot(a, b) >= GENTLE_TURN_COS)
+}
+
 /// What the hook answers about the way to `point`, or why it does not. `Clear` when nothing large stands
 /// around the ship.
 async fn plan(
@@ -176,15 +221,31 @@ async fn plan(
     let Some((ship, surroundings)) = surroundings(client, ctx).await? else {
         return Ok(Ok(DetourReply::Clear));
     };
-    let query = DetourQuery {
+    let from = parse_vec3(&ship["position"]).context("ship position unavailable")?;
+    let query = DetourQuery { surroundings: Some(surroundings), ..query_from(&ship, from, point) };
+    ask(client, hook, &query, ctx).await
+}
+
+fn query_from(ship: &Value, from: Vec3, to: Vec3) -> DetourQuery {
+    DetourQuery {
         solar_system_id: ship["solar_system_id"].as_u64().unwrap_or(0),
-        from: parse_vec3(&ship["position"]).context("ship position unavailable")?,
-        to: point,
+        from,
+        to,
         ship_radius_m: ship["radius"].as_f64().unwrap_or(30.0),
-        surroundings: Some(surroundings),
-    };
+        surroundings: None,
+        saved_site: false,
+    }
+}
+
+/// Asks the hook, and goes on watching over the ship while it plans.
+async fn ask(
+    client: &mut impl GhostClient,
+    hook: &WaypointDetourHook,
+    query: &DetourQuery,
+    ctx: &mut ExecContext<'_>,
+) -> Result<std::result::Result<DetourReply, String>> {
     let hook = hook.clone().with_timeout(PLAN_TIME);
-    let mut answer = std::pin::pin!(hook.query(&query));
+    let mut answer = std::pin::pin!(hook.query(query));
     loop {
         if let Ok(reply) = tokio::time::timeout(Duration::from_secs(1), &mut answer).await {
             return Ok(reply.map_err(|err| format!("planning a way through the structure: {err:#}")));
@@ -581,11 +642,10 @@ async fn fly_way(
         } else if let Some(from) = prev {
             let next = chain[i + 1];
             let leg_m = norm(sub(point, from));
-            match (normalize(sub(point, from)), normalize(sub(next, point))) {
-                (Some(d1), Some(d2)) if dot(d1, d2) >= GENTLE_TURN_COS => {
-                    (leg_m * 0.35).clamp(TURN_M, TURN_GENTLE_M)
-                }
-                _ => TURN_M,
+            if is_gentle_turn(sub(point, from), sub(next, point)) {
+                (leg_m * 0.35).clamp(TURN_M, TURN_GENTLE_M)
+            } else {
+                TURN_M
             }
         } else {
             TURN_M
@@ -811,7 +871,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_route_goes_from_point_to_point_of_the_way_the_hook_plans() {
-        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+        let (opts, queries) = hook_that_says(vec![DetourReply::UnknownSite, way(&[HALL, DOOR, END])]);
         let mut game = ship_in_the_hull();
         game.ship.velocity = [0.0, 0.0, 70.0];
         let mut ctx = ExecContext::new(0.0, &opts);
@@ -826,12 +886,69 @@ mod tests {
         assert!((50.0..=100.0).contains(&left_m), "there at {left_m} m");
 
         let queries = queries();
-        assert_eq!(queries.len(), 1);
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].saved_site && queries[0].surroundings.is_none());
         // The ship was under way, and the hook has to know where it stands.
-        assert!(norm(sub(queries[0].from, legs[0])) < 1.0, "{:?} and {:?}", queries[0].from, legs[0]);
-        assert_eq!(queries[0].to, END);
-        let around = queries[0].surroundings.as_ref().unwrap();
+        assert!(norm(sub(queries[1].from, legs[0])) < 1.0, "{:?} and {:?}", queries[1].from, legs[0]);
+        assert_eq!(queries[1].to, END);
+        assert!(!queries[1].saved_site);
+        let around = queries[1].surroundings.as_ref().unwrap();
         assert_eq!((around.objects.len(), around.samples.len()), (3, 1));
+    }
+
+    fn times(game: &CrecheGame, command: &str) -> usize {
+        game.ship.calls.get(command).copied().unwrap_or(0)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_way_through_a_kept_structure_needs_no_look_round() {
+        let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END])]);
+        let mut game = ship_in_the_hull();
+        fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        assert!(norm(sub(game.ship.position, END)) <= 100.0);
+        assert_eq!(game.ship.flown_from.len(), 3);
+        assert_eq!(queries().len(), 1);
+        for command in ["list_collision_objects", "get_collision_shapes", "get_direction"] {
+            assert_eq!(times(&game, command), 0, "{command}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_is_fast_in_another_direction_stops_before_it_takes_a_kept_way() {
+        for (velocity, asked) in [([0.0, 0.0, 70.0], 1), ([70.0, 0.0, 0.0], 2)] {
+            let (opts, queries) = hook_that_says(vec![way(&[HALL, DOOR, END]), way(&[HALL, DOOR, END])]);
+            let mut game = ship_in_the_hull();
+            game.ship.velocity = velocity;
+            fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            let queries = queries();
+            assert_eq!(queries.len(), asked, "{velocity:?}");
+            assert!(queries.iter().all(|query| query.saved_site));
+            assert_eq!(times(&game, "list_collision_objects"), 0);
+            if asked == 2 {
+                let begun = game.ship.flown_from[0].1;
+                assert!(norm(sub(queries[1].from, begun)) < 1.0, "{:?} and {begun:?}", queries[1].from);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_that_knows_no_way_through_a_kept_structure_is_told_the_surroundings() {
+        // An older hook answers for the rocks it has kept, or not at all.
+        for old in [DetourReply::Shut { reason: None }, DetourReply::Clear, DetourReply::LeapVia { point: DOOR }, way(&[])] {
+            let (opts, queries) = hook_that_says(vec![old.clone(), way(&[HALL, DOOR, END])]);
+            let mut game = ship_in_the_hull();
+            fly_route(&mut game, END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!(queries().len(), 2, "{old:?}");
+            assert!(queries()[1].surroundings.is_some());
+        }
+        let command = "read q; case $q in *saved_site*) exit 1;; esac; echo '{\"kind\":\"shut\",\"reason\":\"looked\"}'";
+        let hook = WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), command.into()],
+            timeout: Duration::from_secs(5),
+        };
+        let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+        let err = fly_route(&mut ship_in_the_hull(), END, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap_err();
+        assert!(err.to_string().contains("looked"), "{err:#}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -848,13 +965,15 @@ mod tests {
         assert!((250.0..=350.0).contains(&norm(sub(missed, HALL))), "{missed:?}");
         assert!(norm(sub(from, add(missed, [0.0, 0.0, 250.0]))) <= END_M, "{missed:?}, then {from:?}");
         assert_eq!(queries().len(), 2);
+        // What the hook had kept did not get the ship there, so it is told what stands there now.
+        assert!(queries()[0].saved_site && !queries()[1].saved_site);
+        assert!(queries()[1].surroundings.is_some());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_route_fails_when_the_hook_finds_no_way() {
-        let (opts, _queries) = hook_that_says(vec![DetourReply::Shut {
-            reason: Some("exit shaft sealed".into()),
-        }]);
+        let shut = DetourReply::Shut { reason: Some("exit shaft sealed".into()) };
+        let (opts, _queries) = hook_that_says(vec![shut.clone(), shut]);
         let mut game = ship_in_the_hull();
         let mut ctx = ExecContext::new(0.0, &opts);
         let err = fly_route(&mut game, END, 50.0, &mut ctx).await.unwrap_err();
@@ -923,8 +1042,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_game_steers_where_nothing_large_stands_or_the_hook_knows_of_nothing() {
-        for (inside, asked) in [(false, 0), (true, 1)] {
-            let (opts, queries) = hook_that_says(vec![DetourReply::Clear]);
+        for (inside, asked) in [(false, 1), (true, 2)] {
+            let (opts, queries) = hook_that_says(vec![DetourReply::UnknownSite, DetourReply::Clear]);
             let mut game = ship_in_the_hull();
             game.inside = inside;
             let mut ctx = ExecContext::new(0.0, &opts);

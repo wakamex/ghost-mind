@@ -5115,6 +5115,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             to: shade,
             ship_radius_m: world.ws.ship_radius_m.max(28.0),
             surroundings: None,
+            saved_site: false,
         };
         let detour = match self.options.detour_hook.as_ref() {
             Some(hook) => hook.query(&query).await.ok(),

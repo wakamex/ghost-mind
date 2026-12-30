@@ -1068,6 +1068,7 @@ pub(crate) async fn cmd_detour(
         to,
         ship_radius_m,
         surroundings,
+        saved_site: false,
     };
     let started = std::time::Instant::now();
     let reply = hook.query(&query).await?;
