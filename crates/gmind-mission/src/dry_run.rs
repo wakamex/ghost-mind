@@ -526,8 +526,19 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         } => {
             json!({"action": "scout_system", "expect_system": expect_system, "refuel": refuel})
         }
-        Step::ScanAround { scanner_id } => {
-            json!({"action": "scan_around", "scanner_id": scanner_id})
+        Step::ScanAround {
+            scanner_id,
+            point,
+            direction,
+            angle_deg,
+        } => {
+            json!({
+                "action": "scan_around",
+                "scanner_id": scanner_id,
+                "point": point,
+                "direction": direction,
+                "angle_deg": angle_deg,
+            })
         }
         Step::Look { range_m } => {
             json!({"action": "look", "range_m": range_m.unwrap_or(crate::exec::scan::MAX_LOOK_RANGE_M)})

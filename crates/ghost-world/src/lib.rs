@@ -12,6 +12,7 @@ pub mod lead;
 pub mod leap;
 pub mod rendezvous;
 pub mod safety_filter;
+pub mod scout;
 pub mod shadow;
 pub mod shapes;
 pub mod ship_log;
@@ -53,6 +54,11 @@ pub use safety_filter::{
     BackupPrimitive, ChainState, DEFAULT_COVER_RADIUS_M, NearbyPlayer, PLAYER_KILL_ZONE_RADIUS_M,
     ProposedAction, RiskEnvelope, SafetyCalibration, SafetyContact, SafetyDecision, WorldState,
     chain, evaluate_safety_filter,
+};
+pub use scout::{
+    ClusterSweepPlan, DEFAULT_MIN_STANDOFF_M, MAX_DSCAN_HALF_ANGLE_DEG, MAX_DSCAN_RANGE_M,
+    MAX_SINGLE_CONE_CLUSTER_RADIUS_M, MIN_DSCAN_HALF_ANGLE_DEG, SweepSite, SweepStop, SystemTour,
+    TourLeg, plan_cluster_sweep, plan_graph_tour, plan_system_tour,
 };
 pub use shapes::{Hull, HullClass, Vec3, add, cross, dot, norm, normalize, scale, sub};
 pub use thermal::{MAX_SAFE_LEAP_INTERNAL_K, SHADOW_TEMP_K, SHIP_CRITICAL_TEMP_K};

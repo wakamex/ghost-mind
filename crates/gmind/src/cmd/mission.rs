@@ -751,9 +751,14 @@ pub(crate) async fn cmd_run_script(
         ClaimMode::Normal
     };
 
+    let atlas = default_atlas_path()
+        .ok()
+        .and_then(|p| ghost_world::Atlas::load(&p).ok());
+
     let config = ScriptRunConfig {
         filename: script.display().to_string(),
         args,
+        atlas,
         max_memory_bytes: Some(
             max_memory_mb
                 .map(|mb| mb.saturating_mul(1024 * 1024))

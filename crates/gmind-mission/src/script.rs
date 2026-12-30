@@ -1,10 +1,12 @@
 //! Embedded Python (`monty` 1.7.0) script runner executed in a separate `gmind run` process beside
 //! the daemon.
 //!
-//! Exposes exactly four host bindings to scripts:
+//! Exposes host bindings to scripts:
 //! - `fly(*steps, requires=..., when_attacked=..., max_death_chance=..., avoid_zones=...)`
 //! - `see(what)` for `"ship"`, `"hold"`, `"surroundings"`, or `"machines"`
 //! - `sleep(seconds)` (sends daemon heartbeats while sleeping so a long sleep keeps the claim)
+//! - `plan_tour(targets, start=None, return_home=False, edges=None)` (Graph TSP over Stargate links)
+//! - `plan_sweep(sites, entry=None, exit=None, star=None, min_standoff_m=None)` (1-cone standoff set-cover)
 //! - `args` (parsed caller JSON/key=value dictionary)
 //!
 //! Plus one step-builder function per typed step kind in [`STEP_DOCS`].
@@ -12,6 +14,7 @@
 use crate::duel::WhenAttacked;
 use crate::mission::Requirements;
 use crate::overlay::AvoidZone;
+use crate::resolve::parse_vec3;
 use crate::script_ipc::{
     ClaimMode, OrderOutcome, ScriptIpcPaths, ScriptRequest, ScriptResponse,
 };
@@ -275,6 +278,8 @@ pub struct ScriptRunConfig {
     pub script_id: String,
     pub filename: String,
     pub args: Value,
+    /// Optional loaded spatial atlas providing remembered Stargate links for `plan_tour()`.
+    pub atlas: Option<ghost_world::Atlas>,
     pub max_turn_duration: Duration,
     pub max_recursion_depth: usize,
     pub max_memory_bytes: Option<usize>,
@@ -287,6 +292,7 @@ impl Default for ScriptRunConfig {
             script_id: format!("script-{}", crate::telemetry::unique_id()),
             filename: "script.py".to_owned(),
             args: json!({}),
+            atlas: None,
             max_turn_duration: DEFAULT_MAX_TURN_DURATION,
             max_recursion_depth: DEFAULT_MAX_RECURSION_DEPTH,
             max_memory_bytes: Some(DEFAULT_MAX_MEMORY_BYTES),
@@ -362,6 +368,29 @@ def sleep(seconds):
         raise RuntimeError(res["__gmind_error__"])
     return None
 
+def plan_tour(targets, start=None, return_home=False, edges=None):
+    res = json.loads(_plan_tour(json.dumps({
+        "targets": targets,
+        "start": start,
+        "return_home": bool(return_home),
+        "edges": edges,
+    })))
+    if isinstance(res, dict) and "__gmind_error__" in res:
+        raise ValueError(res["__gmind_error__"])
+    return res
+
+def plan_sweep(sites, entry=None, exit=None, star=None, min_standoff_m=None):
+    res = json.loads(_plan_sweep(json.dumps({
+        "sites": sites,
+        "entry": entry,
+        "exit": exit,
+        "star": star,
+        "min_standoff_m": min_standoff_m,
+    })))
+    if isinstance(res, dict) and "__gmind_error__" in res:
+        raise ValueError(res["__gmind_error__"])
+    return res
+
 args = json.loads(_args())
 "#,
     );
@@ -397,20 +426,29 @@ pub fn validate_step_call(kind: &str, fields_json: &str) -> Value {
     }
 }
 
+const HOST_FUNCTIONS: &[&str] = &[
+    "_fly",
+    "_see",
+    "_sleep",
+    "_args",
+    "_check_step",
+    "_plan_tour",
+    "_plan_sweep",
+];
+
 /// Compiles `source` with the `gmind` prelude under `monty` to verify Python syntax without
 /// executing any code.
 pub fn check_script_syntax(source: &str, filename: &str) -> Result<()> {
     let prelude = build_prelude();
     let full_source = format!("{prelude}\n{source}\n");
-    let host_names = ["_fly", "_see", "_sleep", "_args", "_check_step"];
-    let input_names: Vec<String> = host_names.iter().map(|s| (*s).to_owned()).collect();
+    let input_names: Vec<String> = HOST_FUNCTIONS.iter().map(|s| (*s).to_owned()).collect();
     MontyRun::new(full_source, filename, input_names, CompileOptions::default())
         .map_err(|e| anyhow!("script syntax error: {e}"))?;
     Ok(())
 }
 
 /// Runs a Python script source under `monty` 1.7.0 with strict resource limits, dispatching host
-/// calls (`fly`, `see`, `sleep`, `args`) through `transport`.
+/// calls (`fly`, `see`, `sleep`, `plan_tour`, `plan_sweep`, `args`) through `transport`.
 pub async fn run_script<T: ScriptTransport>(
     source: &str,
     config: &ScriptRunConfig,
@@ -418,8 +456,7 @@ pub async fn run_script<T: ScriptTransport>(
 ) -> Result<ScriptReport> {
     let prelude = build_prelude();
     let full_source = format!("{prelude}\n{source}\n");
-    let host_names = ["_fly", "_see", "_sleep", "_args", "_check_step"];
-    let input_names: Vec<String> = host_names.iter().map(|s| (*s).to_owned()).collect();
+    let input_names: Vec<String> = HOST_FUNCTIONS.iter().map(|s| (*s).to_owned()).collect();
     let runner = MontyRun::new(
         full_source,
         &config.filename,
@@ -434,7 +471,7 @@ pub async fn run_script<T: ScriptTransport>(
         max_memory: config.max_memory_bytes,
         ..Default::default()
     };
-    let inputs: Vec<MontyObject> = host_names
+    let inputs: Vec<MontyObject> = HOST_FUNCTIONS
         .iter()
         .map(|n| MontyObject::function((*n).to_owned(), None))
         .collect();
@@ -491,6 +528,8 @@ pub async fn run_script<T: ScriptTransport>(
         let reply: String = match call.function_name.as_str() {
             "_args" => serde_json::to_string(&config.args)?,
             "_check_step" => serde_json::to_string(&validate_step_call(&arg0, &arg1))?,
+            "_plan_tour" => handle_plan_tour(&arg0, config.atlas.as_ref(), transport).await?,
+            "_plan_sweep" => handle_plan_sweep(&arg0)?,
             "_see" => {
                 if !SEE_TOPICS.contains(&arg0.as_str()) {
                     json!({
@@ -723,4 +762,260 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
         );
     }
     Ok((raw, json!({})))
+}
+
+fn script_err_json(msg: impl Into<String>) -> String {
+    json!({"__gmind_error__": msg.into()}).to_string()
+}
+
+async fn handle_plan_tour<T: ScriptTransport>(
+    payload_json: &str,
+    atlas: Option<&ghost_world::Atlas>,
+    transport: &mut T,
+) -> Result<String> {
+    let payload: Value = match serde_json::from_str(payload_json) {
+        Ok(v) => v,
+        Err(err) => return Ok(script_err_json(format!("plan_tour invalid JSON: {err}"))),
+    };
+    let Some(target_arr) = payload["targets"].as_array() else {
+        return Ok(script_err_json("plan_tour `targets` must be a list of system IDs"));
+    };
+    let mut targets = Vec::with_capacity(target_arr.len());
+    for item in target_arr {
+        if let Some(id) = item.as_u64() {
+            targets.push(id);
+        } else {
+            return Ok(script_err_json(format!(
+                "plan_tour target `{item}` must be an integer solar_system_id"
+            )));
+        }
+    }
+    let return_home = payload["return_home"].as_bool().unwrap_or(false);
+    let start = match payload.get("start") {
+        Some(v) if !v.is_null() => match v.as_u64() {
+            Some(id) => id,
+            None => {
+                return Ok(script_err_json(format!(
+                    "plan_tour `start` must be an integer solar_system_id, got `{v}`"
+                )));
+            }
+        },
+        _ => match transport.see("ship").await {
+            Ok(ship) => match ship["solar_system_id"].as_u64() {
+                Some(id) => id,
+                None => {
+                    return Ok(script_err_json(
+                        "plan_tour could not determine `start` from see(\"ship\"); pass start=<solar_system_id>",
+                    ));
+                }
+            },
+            Err(err) => {
+                return Ok(script_err_json(format!(
+                    "plan_tour failed to read current system via see(\"ship\"): {err:#}"
+                )));
+            }
+        },
+    };
+
+    let tour = if let Some(edge_arr) = payload.get("edges").and_then(Value::as_array) {
+        let mut edges = Vec::with_capacity(edge_arr.len());
+        for pair in edge_arr {
+            let Some(arr) = pair.as_array() else {
+                return Ok(script_err_json("plan_tour `edges` entries must be [u, v] pairs"));
+            };
+            if arr.len() != 2 {
+                return Ok(script_err_json("plan_tour `edges` entries must be [u, v] pairs"));
+            }
+            let (Some(u), Some(v)) = (arr[0].as_u64(), arr[1].as_u64()) else {
+                return Ok(script_err_json("plan_tour `edges` endpoints must be integer system IDs"));
+            };
+            edges.push((u, v));
+        }
+        ghost_world::plan_graph_tour(&edges, start, &targets, return_home)
+    } else if let Some(atlas) = atlas {
+        ghost_world::plan_system_tour(atlas, start, &targets, return_home)
+    } else {
+        return Ok(script_err_json(
+            "plan_tour requires either an explicit `edges` list or a loaded local atlas",
+        ));
+    };
+
+    Ok(serde_json::to_string(&tour)?)
+}
+
+fn handle_plan_sweep(payload_json: &str) -> Result<String> {
+    let payload: Value = match serde_json::from_str(payload_json) {
+        Ok(v) => v,
+        Err(err) => return Ok(script_err_json(format!("plan_sweep invalid JSON: {err}"))),
+    };
+    let Some(site_arr) = payload["sites"].as_array() else {
+        return Ok(script_err_json(
+            "plan_sweep `sites` must be a list of [x, y, z] points or site dicts with `position`",
+        ));
+    };
+    let mut sites = Vec::with_capacity(site_arr.len());
+    for (idx, item) in site_arr.iter().enumerate() {
+        if let Some(pos) = parse_vec3(item) {
+            sites.push(ghost_world::SweepSite {
+                id: format!("site-{idx}"),
+                position: pos,
+                radius_m: 0.0,
+            });
+        } else if let Some(obj) = item.as_object() {
+            let pos_val = obj
+                .get("position")
+                .or_else(|| obj.get("point"))
+                .or_else(|| obj.get("center"));
+            let Some(pos) = pos_val.and_then(parse_vec3) else {
+                return Ok(script_err_json(format!(
+                    "plan_sweep site #{idx} missing finite 3D `position`"
+                )));
+            };
+            let id = obj
+                .get("id")
+                .or_else(|| obj.get("ball_id"))
+                .or_else(|| obj.get("name"))
+                .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_u64().map(|n| n.to_string())))
+                .unwrap_or_else(|| format!("site-{idx}"));
+            let radius_m = obj
+                .get("radius_m")
+                .and_then(Value::as_f64)
+                .filter(|r| r.is_finite() && *r >= 0.0)
+                .unwrap_or(0.0);
+            sites.push(ghost_world::SweepSite { id, position: pos, radius_m });
+        } else {
+            return Ok(script_err_json(format!(
+                "plan_sweep site #{idx} must be [x, y, z] or a dict with `position`"
+            )));
+        }
+    }
+    let entry = match payload.get("entry") {
+        Some(v) if !v.is_null() => match parse_vec3(v) {
+            Some(p) => Some(p),
+            None => return Ok(script_err_json("plan_sweep `entry` must be a finite [x, y, z] point")),
+        },
+        _ => None,
+    };
+    let exit = match payload.get("exit") {
+        Some(v) if !v.is_null() => match parse_vec3(v) {
+            Some(p) => Some(p),
+            None => return Ok(script_err_json("plan_sweep `exit` must be a finite [x, y, z] point")),
+        },
+        _ => None,
+    };
+    let star = match payload.get("star") {
+        Some(v) if !v.is_null() => match parse_vec3(v) {
+            Some(p) => p,
+            None => return Ok(script_err_json("plan_sweep `star` must be a finite [x, y, z] point")),
+        },
+        _ => [0.0, 0.0, 0.0],
+    };
+    let min_standoff_m = match payload.get("min_standoff_m") {
+        Some(v) if !v.is_null() => match v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
+            Some(m) => Some(m),
+            None => {
+                return Ok(script_err_json(
+                    "plan_sweep `min_standoff_m` must be a non-negative finite number",
+                ));
+            }
+        },
+        _ => None,
+    };
+
+    let plan = ghost_world::plan_cluster_sweep(&sites, entry, exit, star, min_standoff_m);
+    Ok(serde_json::to_string(&plan)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubTransport {
+        ship: Value,
+        flown: Vec<Vec<MissionStep>>,
+    }
+
+    impl ScriptTransport for StubTransport {
+        async fn fly(
+            &mut self,
+            order_id: &str,
+            steps: Vec<MissionStep>,
+            _opts: FlyOptions,
+        ) -> Result<OrderOutcome> {
+            self.flown.push(steps);
+            Ok(OrderOutcome::done(order_id, "", 0, None))
+        }
+
+        async fn see(&mut self, what: &str) -> Result<Value> {
+            match what {
+                "ship" => Ok(self.ship.clone()),
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn heartbeat(&mut self) -> Result<HeartbeatStatus> {
+            Ok(HeartbeatStatus::Alive)
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn has_claim(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn monty_plan_tour_and_plan_sweep_drive_aimed_scan_steps() {
+        let mut atlas = ghost_world::Atlas::default();
+        atlas.record_gate_link(100, Some("SYS-A"), 200, Some("SYS-B"), 1);
+        atlas.record_gate_link(100, Some("SYS-A"), 300, Some("SYS-C"), 1);
+        atlas.record_gate_link(300, Some("SYS-C"), 400, Some("SYS-D"), 1);
+
+        let src = r#"
+tour = plan_tour([400, 200], return_home=False)
+assert tour["visited_targets"] == [200, 400], f"got {tour}"
+assert tour["total_hops"] == 4, f"got {tour}"
+
+graph_tour = plan_tour([2, 3, 4], start=1, return_home=False, edges=[[1, 2], [2, 3], [3, 4], [4, 1], [1, 3]])
+assert graph_tour["total_hops"] == 3, f"got {graph_tour}"
+
+au = 149597870700.0
+sweep = plan_sweep(
+    [
+        {"id": "belt-1", "position": [au, 0.0, 0.0]},
+        {"id": "belt-2", "position": [au + 1000000.0, 0.0, 0.0]},
+        {"id": "belt-3", "position": [0.0, 0.0, au]},
+    ],
+    entry=[au * 0.8, 0.0, -au * 0.4],
+    exit=[-au * 0.8, 0.0, -au * 0.4],
+)
+assert sweep["total_scans"] == 2, f"got {sweep}"
+assert sweep["sun_doglegs"] == 0, f"got {sweep}"
+for stop in sweep["stops"]:
+    t = fly(
+        cast(point=stop["standoff"]),
+        scan_around(point=stop["center"], angle_deg=stop["angle_deg"]),
+    )
+    assert t.done
+"#;
+        check_script_syntax(src, "scout.py").unwrap();
+        let cfg = ScriptRunConfig {
+            script_id: "scout-test".into(),
+            atlas: Some(atlas),
+            ..Default::default()
+        };
+        let mut transport = StubTransport {
+            ship: json!({"solar_system_id": 100}),
+            flown: Vec::new(),
+        };
+        let rep = run_script(src, &cfg, &mut transport).await.unwrap();
+        assert!(rep.completed, "script failed: {:?}", rep.error);
+        assert_eq!(transport.flown.len(), 2);
+        assert!(matches!(
+            transport.flown[0][1].step,
+            Step::ScanAround { point: Some(_), angle_deg: Some(45.0), .. }
+        ));
+    }
 }

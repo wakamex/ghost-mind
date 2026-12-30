@@ -46,7 +46,7 @@ pub const DEFAULT_HARVEST_SEARCH_RANGE_M: f64 = 500_000.0;
 /// Maximum `directional_scan` invocations per harvest belt search to bound capacitor/time cost.
 const MAX_BELT_SCANS: usize = 8;
 /// Maximum `directional_scan` cone angle accepted by Ghost Protocol (degrees).
-const MAX_DSCAN_ANGLE_DEG: f64 = 45.0;
+const MAX_DSCAN_ANGLE_DEG: f64 = ghost_world::MAX_DSCAN_HALF_ANGLE_DEG;
 
 /// How far behind a rock the ship cuts it from.
 const ROCK_CLEARANCE_M: f64 = 1_200.0;

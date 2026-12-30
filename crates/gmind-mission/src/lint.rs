@@ -959,13 +959,69 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                     });
                 }
             }
-            Step::ScanAround { scanner_id } => {
+            Step::ScanAround {
+                scanner_id,
+                point,
+                direction,
+                angle_deg,
+            } => {
                 if scanner_id.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
                         step: Some(idx),
                         code: "non_portable_id".into(),
                         message: "scan_around uses a numeric scanner_id; without it the step finds the scanner itself".into(),
+                    });
+                }
+                if point.is_some() && direction.is_some() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_value".into(),
+                        message: "scan_around accepts either point or direction, not both".into(),
+                    });
+                }
+                if let Some(p) = point
+                    && p.iter().any(|v| !v.is_finite())
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_value".into(),
+                        message: "scan_around point coordinates must be finite numbers".into(),
+                    });
+                }
+                if let Some(d) = direction {
+                    if d.iter().any(|v| !v.is_finite()) {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "invalid_value".into(),
+                            message: "scan_around direction components must be finite numbers".into(),
+                        });
+                    } else if ghost_world::shapes::norm(*d) <= 1e-9 {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            step: Some(idx),
+                            code: "invalid_value".into(),
+                            message: "scan_around direction must be a non-zero vector".into(),
+                        });
+                    }
+                }
+                if let Some(a) = angle_deg
+                    && (!a.is_finite()
+                        || *a < ghost_world::MIN_DSCAN_HALF_ANGLE_DEG
+                        || *a > ghost_world::MAX_DSCAN_HALF_ANGLE_DEG)
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "invalid_value".into(),
+                        message: format!(
+                            "scan_around angle_deg must be between {} and {} degrees",
+                            ghost_world::MIN_DSCAN_HALF_ANGLE_DEG,
+                            ghost_world::MAX_DSCAN_HALF_ANGLE_DEG
+                        ),
                     });
                 }
             }

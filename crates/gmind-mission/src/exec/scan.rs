@@ -29,7 +29,7 @@ use tokio::time::Instant;
 const SCANNER: &str = "Directional Scanner";
 const SENSOR: &str = "Gravity Sensor";
 /// Maximum `directional_scan` half-angle accepted by Ghost Protocol (degrees).
-pub(crate) const CONE_ANGLE_DEG: f64 = 45.0;
+pub(crate) const CONE_ANGLE_DEG: f64 = ghost_world::MAX_DSCAN_HALF_ANGLE_DEG;
 /// Longest wait for one directional scan to finish.
 pub(crate) const SCAN_LONGEST: Duration = Duration::from_secs(10);
 /// Maximum distance (m) at which signatures or Atlas landmarks/wrecks count as local scan hints.
@@ -969,14 +969,35 @@ pub async fn execute_look(
     Ok(detail)
 }
 
-/// Executes `Step::ScanAround`: verifies scanner + gravity sensor, sweeps 10 overlapping 45-degree
-/// cones covering the full 3D sphere, and keeps every player ship seen with name, owner, distance,
-/// and unit direction.
+/// Executes `Step::ScanAround`: verifies scanner + gravity sensor, sweeps either 10 overlapping
+/// 45-degree cones covering the full 3D sphere or 1 aimed cone when `point` or `direction` is
+/// supplied, and keeps every player ship seen with name, owner, distance, and unit direction.
 pub async fn execute_scan_around(
     client: &mut impl GhostClient,
     scanner_id: Option<u64>,
+    point: Option<Vec3>,
+    direction: Option<Vec3>,
+    angle_deg: Option<f64>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
+    if point.is_some() && direction.is_some() {
+        bail!("scan_around accepts either point or direction, not both");
+    }
+    let scan_angle = match angle_deg {
+        Some(a)
+            if a.is_finite()
+                && (ghost_world::MIN_DSCAN_HALF_ANGLE_DEG..=ghost_world::MAX_DSCAN_HALF_ANGLE_DEG)
+                    .contains(&a) =>
+        {
+            a
+        }
+        Some(a) => bail!(
+            "scan_around angle_deg ({a}) must be between {} and {} degrees",
+            ghost_world::MIN_DSCAN_HALF_ANGLE_DEG,
+            ghost_world::MAX_DSCAN_HALF_ANGLE_DEG
+        ),
+        None => CONE_ANGLE_DEG,
+    };
     let modules = client.call("list_modules", json!({})).await?;
     let requires = Requirements {
         modules: vec![SCANNER.to_owned(), SENSOR.to_owned()],
@@ -1025,13 +1046,31 @@ pub async fn execute_scan_around(
     let mut known_npcs: HashSet<String> = HashSet::new();
     capture_player_ships(client, &mut seen, &mut known_npcs).await;
 
-    let contact_dirs: Vec<Vec3> = seen
-        .values()
-        .filter(|s| !s.empty_hull)
-        .filter_map(|s| s.direction)
-        .collect();
-    let order = gather_scan_cone_ranking(client, ctx, solar_system_id, position, &contact_dirs).await;
-    let dirs = all_around_directions();
+    let sweep_dirs: Vec<Vec3> = if let Some(target_point) = point {
+        let origin = position.ok_or_else(|| {
+            anyhow::anyhow!("scan_around with point requires ship position from get_ship_state")
+        })?;
+        let aim = ghost_world::shapes::normalize(ghost_world::shapes::sub(target_point, origin))
+            .ok_or_else(|| {
+                anyhow::anyhow!("scan_around point coincides with current ship position")
+            })?;
+        vec![aim]
+    } else if let Some(raw_dir) = direction {
+        let aim = ghost_world::shapes::normalize(raw_dir)
+            .ok_or_else(|| anyhow::anyhow!("scan_around direction must be a non-zero vector"))?;
+        vec![aim]
+    } else {
+        let contact_dirs: Vec<Vec3> = seen
+            .values()
+            .filter(|s| !s.empty_hull)
+            .filter_map(|s| s.direction)
+            .collect();
+        let order =
+            gather_scan_cone_ranking(client, ctx, solar_system_id, position, &contact_dirs).await;
+        let all = all_around_directions();
+        order.into_iter().map(|i| all[i]).collect()
+    };
+    let planned_cones = sweep_dirs.len();
     let mut scans_completed = 0usize;
     let mut scans_failed = 0usize;
     let mut broke_cloak = false;
@@ -1039,8 +1078,20 @@ pub async fn execute_scan_around(
     // Hold NeedsAnswers so background machine orders never delay looks during the 1 to 10 s window.
     let _looks = NeedsAnswers::new(ctx.options.signals.as_ref());
 
-    for cone_idx in order {
-        let [x, y, z] = dirs[cone_idx];
+    let log_partial = |ctx: &ExecContext<'_>, completed: usize, failed: usize, seen: &BTreeMap<String, ScannedShip>| {
+        let partial = build_report(
+            solar_system_id,
+            position,
+            planned_cones,
+            completed,
+            failed,
+            true,
+            seen,
+        );
+        ctx.options.log_decision("scan_around", partial);
+    };
+
+    for [x, y, z] in sweep_dirs {
         let mut retries = 0usize;
         let mut busy_retries = 0usize;
         loop {
@@ -1048,7 +1099,7 @@ pub async fn execute_scan_around(
             let _ = client.wait_event(&[], Duration::ZERO).await;
             let cone = json!({
                 "module_id": scanner,
-                "angle": CONE_ANGLE_DEG,
+                "angle": scan_angle,
                 "x": x,
                 "y": y,
                 "z": z,
@@ -1069,16 +1120,7 @@ pub async fn execute_scan_around(
                         )
                         .await
                     {
-                        let partial = build_report(
-                            solar_system_id,
-                            position,
-                            dirs.len(),
-                            scans_completed,
-                            scans_failed,
-                            true,
-                            &seen,
-                        );
-                        ctx.options.log_decision("scan_around", partial);
+                        log_partial(ctx, scans_completed, scans_failed, &seen);
                         return Err(wait_err);
                     }
                     capture_player_ships(client, &mut seen, &mut known_npcs).await;
@@ -1092,16 +1134,7 @@ pub async fn execute_scan_around(
                         continue;
                     }
                 }
-                let partial = build_report(
-                    solar_system_id,
-                    position,
-                    dirs.len(),
-                    scans_completed,
-                    scans_failed,
-                    true,
-                    &seen,
-                );
-                ctx.options.log_decision("scan_around", partial);
+                log_partial(ctx, scans_completed, scans_failed, &seen);
                 return Err(err);
             }
 
@@ -1121,16 +1154,7 @@ pub async fn execute_scan_around(
                 {
                     Ok(ev) => ev.unwrap_or_default(),
                     Err(err) => {
-                        let partial = build_report(
-                            solar_system_id,
-                            position,
-                            dirs.len(),
-                            scans_completed,
-                            scans_failed,
-                            true,
-                            &seen,
-                        );
-                        ctx.options.log_decision("scan_around", partial);
+                        log_partial(ctx, scans_completed, scans_failed, &seen);
                         return Err(err);
                     }
                 };
@@ -1156,16 +1180,7 @@ pub async fn execute_scan_around(
                         .watch(client, &[], wait, "recharging for next scan")
                         .await
                     {
-                        let partial = build_report(
-                            solar_system_id,
-                            position,
-                            dirs.len(),
-                            scans_completed,
-                            scans_failed,
-                            true,
-                            &seen,
-                        );
-                        ctx.options.log_decision("scan_around", partial);
+                        log_partial(ctx, scans_completed, scans_failed, &seen);
                         return Err(err);
                     }
                     continue;
@@ -1185,16 +1200,7 @@ pub async fn execute_scan_around(
                         continue;
                     }
                 }
-                let partial = build_report(
-                    solar_system_id,
-                    position,
-                    dirs.len(),
-                    scans_completed,
-                    scans_failed,
-                    true,
-                    &seen,
-                );
-                ctx.options.log_decision("scan_around", partial);
+                log_partial(ctx, scans_completed, scans_failed, &seen);
                 return Err(err);
             }
             if outcome["event"] == "scan_finished" {
@@ -1209,7 +1215,7 @@ pub async fn execute_scan_around(
     let report = build_report(
         solar_system_id,
         position,
-        dirs.len(),
+        planned_cones,
         scans_completed,
         scans_failed,
         scans_completed == 0 && scans_failed > 0,
@@ -1218,8 +1224,7 @@ pub async fn execute_scan_around(
     ctx.options.log_decision("scan_around", report.clone());
     if scans_completed == 0 && scans_failed > 0 {
         bail!(
-            "scan_around completed 0 of {} cones ({scans_failed} failed without finishing)",
-            dirs.len()
+            "scan_around completed 0 of {planned_cones} cones ({scans_failed} failed without finishing)"
         );
     }
     Ok(report)
@@ -1888,7 +1893,9 @@ mod tests {
             mock2.push_wait("scan_finished", true);
         }
         let mut ctx2 = ExecContext::new(0.0, &opts);
-        let rep = execute_scan_around(&mut mock2, None, &mut ctx2).await.unwrap();
+        let rep = execute_scan_around(&mut mock2, None, None, None, None, &mut ctx2)
+            .await
+            .unwrap();
         assert_eq!(rep["scans_completed"], 10);
         assert_eq!(rep["scans_failed"], 0);
     }
@@ -1963,5 +1970,51 @@ mod tests {
         .unwrap();
         let bad = crate::lint::lint_steps(bad_steps, crate::lint::LintOptions { strict: true });
         assert!(bad.diagnostics.iter().any(|d| d.code == "inspect_not_read_only"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_around_with_point_fires_single_aimed_cone_at_requested_angle() {
+        let mut mock = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut mock);
+        mock.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 105, "type_name": "Directional Scanner", "online": true},
+                {"module_id": 106, "type_name": "Gravity Sensor", "online": true},
+            ]}),
+        );
+        mock.set_default("get_flight_input", json!({"suppressed": false, "guided": {"flight": null}}));
+        mock.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 2_000_000.0, 0.0], "speed": 0.0}),
+        );
+        mock.set_default("list_ships", json!({"ships": []}));
+        mock.set_default("directional_scan", json!({"ok": true}));
+        mock.push_wait("scan_finished", true);
+        let opts = crate::runner::RunOptions {
+            poll_interval: Duration::ZERO,
+            ..crate::runner::RunOptions::default()
+        };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let rep = execute_scan_around(
+            &mut mock,
+            None,
+            Some([0.0, 0.0, 0.0]),
+            None,
+            Some(30.0),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep["cones"], 1);
+        assert_eq!(rep["scans_completed"], 1);
+        let scans: Vec<_> = mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "directional_scan")
+            .collect();
+        assert_eq!(scans.len(), 1, "aimed scan must fire exactly 1 cone, not 10");
+        assert_eq!(scans[0].arguments["angle"], json!(30.0));
+        assert!((scans[0].arguments["y"].as_f64().unwrap() - (-1.0)).abs() < 1e-6);
     }
 }

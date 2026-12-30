@@ -10,7 +10,7 @@ use crate::shapes::{Vec3, norm, sub};
 use crate::thermal::{is_sunlight, star_external_temp_k};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Current on-disk JSON schema version for `Atlas`.
@@ -812,6 +812,37 @@ impl Atlas {
         }
     }
 
+    /// Builds a deterministic undirected Stargate adjacency table and system-name map from
+    /// remembered `AtlasGate` edges.
+    pub(crate) fn gate_graph_and_names(
+        &self,
+    ) -> (BTreeMap<u64, Vec<u64>>, HashMap<u64, String>) {
+        let mut adj: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut names: HashMap<u64, String> = HashMap::new();
+        for (&sys_id, sys) in &self.systems {
+            if !sys.system_name.is_empty() {
+                names.insert(sys_id, sys.system_name.clone());
+            }
+            for gate in &sys.gates {
+                if gate.to_system_id == 0 || gate.to_system_id == sys_id {
+                    continue;
+                }
+                if !gate.to_system_name.is_empty() {
+                    names
+                        .entry(gate.to_system_id)
+                        .or_insert_with(|| gate.to_system_name.clone());
+                }
+                adj.entry(sys_id).or_default().push(gate.to_system_id);
+                adj.entry(gate.to_system_id).or_default().push(sys_id);
+            }
+        }
+        for nbrs in adj.values_mut() {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+        (adj, names)
+    }
+
     /// Finds the shortest Stargate hop route from `from_id` to `to_id` over remembered `AtlasGate`
     /// edges using BFS, returning ordered `(system_id, system_name)` hops (excluding `from_id`).
     pub fn shortest_gate_route(&self, from_id: u64, to_id: u64) -> Option<Vec<(u64, String)>> {
@@ -821,44 +852,22 @@ impl Atlas {
         if from_id == to_id {
             return Some(Vec::new());
         }
-        let mut queue: VecDeque<u64> = VecDeque::new();
-        let mut parent: HashMap<u64, (u64, String)> = HashMap::new();
-        queue.push_back(from_id);
-        parent.insert(from_id, (0, String::new()));
-
-        while let Some(cur) = queue.pop_front() {
-            let Some(sys) = self.systems.get(&cur) else {
-                continue;
-            };
-            for gate in &sys.gates {
-                if parent.contains_key(&gate.to_system_id) {
-                    continue;
-                }
-                let label = if !gate.to_system_name.is_empty() {
-                    gate.to_system_name.clone()
-                } else {
-                    self.systems
-                        .get(&gate.to_system_id)
-                        .map(|s| s.system_name.clone())
+        let (adj, names) = self.gate_graph_and_names();
+        let tree = crate::scout::bfs_tree(&adj, from_id);
+        tree.get(&to_id)?;
+        let raw = crate::scout::reconstruct_bfs_path(&tree, from_id, to_id);
+        Some(
+            raw.into_iter()
+                .map(|id| {
+                    let label = names
+                        .get(&id)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| gate.to_system_id.to_string())
-                };
-                parent.insert(gate.to_system_id, (cur, label));
-                if gate.to_system_id == to_id {
-                    let mut path = Vec::new();
-                    let mut walk = to_id;
-                    while walk != from_id {
-                        let (prev, name) = parent.get(&walk)?;
-                        path.push((walk, name.clone()));
-                        walk = *prev;
-                    }
-                    path.reverse();
-                    return Some(path);
-                }
-                queue.push_back(gate.to_system_id);
-            }
-        }
-        None
+                        .cloned()
+                        .unwrap_or_else(|| id.to_string());
+                    (id, label)
+                })
+                .collect(),
+        )
     }
 
     /// Populates a live `WorldState` with remembered stars (when live suns were absent), safe

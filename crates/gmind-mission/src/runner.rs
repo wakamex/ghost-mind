@@ -1245,10 +1245,24 @@ async fn execute_step_inner(
             ))
             .await?
         }
-        Step::ScanAround { scanner_id } => {
+        Step::ScanAround {
+            scanner_id,
+            point,
+            direction,
+            angle_deg,
+        } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| crate::exec::scan::execute_scan_around(client, *scanner_id, &mut ctx))
-                .await?
+            on_heap(|| {
+                crate::exec::scan::execute_scan_around(
+                    client,
+                    *scanner_id,
+                    *point,
+                    *direction,
+                    *angle_deg,
+                    &mut ctx,
+                )
+            })
+            .await?
         }
         Step::Look { range_m } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);

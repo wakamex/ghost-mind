@@ -677,6 +677,12 @@ pub enum Step {
     ScanAround {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scanner_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle_deg: Option<f64>,
     },
     /// Lists nearby objects up to `range_m` (default and max 500 km) without moving the ship,
     /// returning each object's type, name, ball_id, and distance and logging a shared `look_around`
@@ -2059,8 +2065,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "scan_around",
         executable: true,
-        fields: "scanner_id?",
-        summary: "Sweep 10 overlapping 45-degree directional scans covering the full sphere at a stop and record every player ship seen with name, owner, distance, and direction",
+        fields: "scanner_id?, point?, direction?, angle_deg?",
+        summary: "Sweep 10 overlapping 45-degree directional scans covering the full sphere (or 1 aimed cone when point or direction is given) and record every player ship seen with name, owner, distance, and direction",
     },
     StepDoc {
         kind: "look",
