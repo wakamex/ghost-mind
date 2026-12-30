@@ -585,8 +585,12 @@ pub async fn resolve_stargate(
     let mut name = String::new();
     let mut distance_m = f64::INFINITY;
     let mut position: Option<[f64; 3]> = None;
+    let mut confirmed_gate = false;
 
     // 1. Primary: positive Stargate lookup via list_landmarks({"kind": "stargate"}).
+    //    Live list_landmarks supplies positive gate identity, ball_id, distance, and 3D position,
+    //    but omits the cast target_id (item_id). Never substitute ball_id for target_id; keep
+    //    going to list_overview / list_cast_targets to fetch the real item_id / target_id.
     if let Ok(lm) = client
         .call("list_landmarks", json!({"kind": "stargate"}))
         .await
@@ -597,69 +601,86 @@ pub async fn resolve_stargate(
             .flatten()
             .filter(|entry| {
                 !is_non_gate_celestial(entry)
-                    && entry["kind"]
-                        .as_str()
-                        .is_some_and(|k| {
-                            let low = k.trim().to_ascii_lowercase();
-                            low == "stargate" || low == "gate"
-                        })
+                    && entry["kind"].as_str().is_some_and(|k| {
+                        let low = k.trim().to_ascii_lowercase();
+                        low == "stargate" || low == "gate"
+                    })
             })
             .collect();
-        if !stargates.is_empty() {
-            if let Some(hit) = stargates.into_iter().find(|entry| {
-                entry["name"]
-                    .as_str()
-                    .is_some_and(|n| normalize_gate_name(n) == want)
-            }) {
-                let bid = object_ball_id(hit);
-                let tid = hit["item_id"]
-                    .as_u64()
-                    .or_else(|| hit["item_id"].as_str().and_then(|s| s.parse().ok()))
-                    .or_else(|| bid.as_deref().and_then(|s| s.parse().ok()));
-                return Ok(ResolvedGate {
-                    ball_id: bid,
-                    target_id: tid,
-                    name: hit["name"].as_str().unwrap_or(dest_system).to_owned(),
-                    distance_m: hit["distance"].as_f64().unwrap_or(f64::INFINITY),
-                    position: parse_vec3(&hit["position"]),
-                });
-            }
-            bail!("no Stargate found for destination \"{dest_system}\"");
+        if let Some(hit) = stargates.into_iter().find(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|n| normalize_gate_name(n) == want)
+        }) {
+            confirmed_gate = true;
+            ball_id = object_ball_id(hit);
+            target_id = hit["item_id"]
+                .as_u64()
+                .or_else(|| hit["item_id"].as_str().and_then(|s| s.parse().ok()));
+            name = hit["name"].as_str().unwrap_or(dest_system).to_owned();
+            distance_m = hit["distance"].as_f64().unwrap_or(f64::INFINITY);
+            position = parse_vec3(&hit["position"]);
         }
     }
 
-    // 2. Fallback: positively identified Stargates in list_overview.
+    // 2. Fetch target_id (item_id) and/or fallback gate metadata from positively identified
+    //    Stargates in list_overview.
     for query in ["Stargate", dest_system] {
-        if ball_id.is_some() {
+        if ball_id.is_some() && target_id.is_some() {
             break;
         }
         if let Ok(overview) = client
             .call("list_overview", json!({"query": query, "limit": 100}))
             .await
         {
-            for obj in overview["objects"].as_array().into_iter().flatten() {
-                if !is_positive_stargate(obj) {
-                    continue;
-                }
-                let obj_name = obj["name"].as_str().unwrap_or("");
-                if normalize_gate_name(obj_name) == want {
+            let objects: Vec<&Value> = overview["objects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|obj| {
+                    is_positive_stargate(obj)
+                        && obj["name"]
+                            .as_str()
+                            .is_some_and(|n| normalize_gate_name(n) == want)
+                })
+                .collect();
+            let hit = ball_id
+                .as_deref()
+                .and_then(|bid| {
+                    objects
+                        .iter()
+                        .copied()
+                        .find(|obj| object_ball_id(obj).as_deref() == Some(bid))
+                })
+                .or_else(|| objects.first().copied());
+            if let Some(obj) = hit {
+                confirmed_gate = true;
+                if ball_id.is_none() {
                     ball_id = object_ball_id(obj);
+                }
+                if target_id.is_none() {
                     target_id = obj["item_id"]
                         .as_u64()
                         .or_else(|| obj["item_id"].as_str().and_then(|s| s.parse().ok()));
-                    name = obj_name.to_owned();
-                    distance_m = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
-                    position = parse_vec3(&obj["position"]);
-                    break;
                 }
+                if name.is_empty() {
+                    name = obj["name"].as_str().unwrap_or("").to_owned();
+                }
+                if !distance_m.is_finite() {
+                    distance_m = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
+                }
+                if position.is_none() {
+                    position = parse_vec3(&obj["position"]);
+                }
+                break;
             }
         }
     }
 
-    // 3. Fallback: list_cast_targets, accepting only entries positively identified as Stargates
-    //    (explicit Stargate metadata/prefix, or matching a gate already confirmed by list_overview).
+    // 3. Fetch target_id from list_cast_targets, accepting only entries positively identified as
+    //    Stargates (explicit Stargate metadata/prefix, or matching a gate already confirmed by
+    //    list_landmarks or list_overview).
     if target_id.is_none() {
-        let confirmed_gate = ball_id.is_some();
         let mut offset = 0usize;
         for _page in 0..10 {
             let Ok(targets) = client
@@ -1403,6 +1424,133 @@ mod tests {
             is_current_solar_system(&mut empty_client, "SYS-HOME", Some(30000001), Some(&with_atlas)).await,
             "atlas system_name must match current solar system"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_stargate_and_cast_plot_never_use_landmark_ball_id_as_target_id() {
+        // Real live shape: list_landmarks({"kind":"stargate"}) has ball_id, distance, kind, name,
+        // position, and NO item_id. target_id must come from list_overview item_id or
+        // list_cast_targets target_id (never the 19-digit ball_id).
+        let lm_reply = json!({
+            "solar_system_id": 30000100,
+            "solar_system_name": "SYS-HOME",
+            "landmarks": [
+                {
+                    "ball_id": "9000000000000001304",
+                    "distance": 1.0e12,
+                    "kind": "Stargate",
+                    "name": "Stargate (SYS-DEST)",
+                    "position": [-8.0e11, 0.0, -6.0e11]
+                }
+            ]
+        });
+
+        // Case 1: target_id comes from list_overview item_id, position from list_landmarks.
+        let mut ov_client = MockClient::new();
+        ov_client.set_default("list_landmarks", lm_reply.clone());
+        ov_client.set_default(
+            "list_overview",
+            json!({
+                "objects": [{
+                    "ball_id": "9000000000000001304",
+                    "group_name": "Stargate",
+                    "item_id": 60000288,
+                    "name": "Stargate (SYS-DEST)",
+                    "distance": 1.0e12
+                }]
+            }),
+        );
+        ov_client.set_default("list_cast_targets", json!({"truncated": false, "targets": []}));
+        let gate_ov = resolve_stargate(&mut ov_client, "SYS-DEST").await.unwrap();
+        assert_eq!(gate_ov.ball_id.as_deref(), Some("9000000000000001304"));
+        assert_eq!(gate_ov.target_id, Some(60000288));
+        assert_eq!(gate_ov.position, Some([-8.0e11, 0.0, -6.0e11]));
+
+        // Case 2: list_overview is empty, target_id comes from list_cast_targets, and execute_cast
+        // sends cast_plot with target_id 60000288 (never the landmark ball_id).
+        let mut cast_client = MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut cast_client);
+        cast_client.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true,
+                "solar_system_id": 30000100,
+                "ball_id": "self",
+                "position": [1.0e11, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0],
+                "speed": 0.0
+            }),
+        );
+        cast_client.set_default(
+            "get_temperature",
+            json!({"external": 80.0, "internal": 60.0, "overheat_at": 500.0}),
+        );
+        cast_client.set_default("list_landmarks", lm_reply.clone());
+        cast_client.set_default("list_overview", json!({"objects": []}));
+        cast_client.set_default(
+            "list_cast_targets",
+            json!({
+                "truncated": false,
+                "targets": [
+                    {"kind": "site", "target_id": 40000100, "name": "SYS-HOME", "distance": 1.0e11},
+                    {"kind": "site", "target_id": 60000288, "name": "SYS-DEST", "distance": 1.0e12}
+                ]
+            }),
+        );
+        cast_client.set_default(
+            "get_cast_quote",
+            json!({
+                "castable": true,
+                "arrival": 1.0,
+                "landing_spread": 2_000.0,
+                "temperature_k": 60.0,
+                "heat_k": 40.0,
+                "heat_limit_k": 800.0,
+                "fuel_kg": 150.0
+            }),
+        );
+        cast_client.set_default(
+            "cast_plot",
+            json!({"plot": {"aligned": true, "direction": [-1.0, 0.0, 0.0], "quote": {"castable": true, "arrival": 1.0, "distance": 1.0e12}}}),
+        );
+        cast_client.set_default("cast_commit", json!({"ok": true}));
+        cast_client.push_reply(
+            "get_cast_status",
+            json!({"arrival": null, "charging": false, "phase": null, "plot": {"aligned": true, "aligning": true, "off_rad": 0.0001}}),
+        );
+        cast_client.set_default(
+            "get_cast_status",
+            json!({"arrival": {"outcome": "arrived"}, "charging": false, "phase": null, "plot": null}),
+        );
+        cast_client.set_default("list_cargo", json!({"items": []}));
+
+        let opts = crate::runner::RunOptions {
+            poll_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        crate::exec::cast::execute_cast(&mut cast_client, Some("SYS-DEST"), None, None, false, 0.0, &opts)
+            .await
+            .expect("gate cast with landmark position + list_cast_targets target_id must succeed");
+        let plot_call = cast_client
+            .history()
+            .iter()
+            .find(|c| c.command == "cast_plot")
+            .expect("cast_plot must be called");
+        assert_eq!(
+            plot_call.arguments["target_id"],
+            json!(60000288),
+            "cast_plot must use 8-digit target_id from list_cast_targets, never landmark ball_id"
+        );
+
+        // Case 3: if list_landmarks has no item_id and neither list_overview nor list_cast_targets
+        // supplies target_id, target_id stays None (never falls back to ball_id).
+        let mut no_tid = MockClient::new();
+        no_tid.set_default("list_landmarks", lm_reply);
+        no_tid.set_default("list_overview", json!({"objects": []}));
+        no_tid.set_default("list_cast_targets", json!({"truncated": false, "targets": []}));
+        let gate_no_tid = resolve_stargate(&mut no_tid, "SYS-DEST").await.unwrap();
+        assert_eq!(gate_no_tid.ball_id.as_deref(), Some("9000000000000001304"));
+        assert_eq!(gate_no_tid.target_id, None, "must never fall back to ball_id for target_id");
     }
 
     /// The replies as the game gives them (build 3862672 and later): the star is a `site` with
