@@ -47,6 +47,22 @@ pub const PLAN_TIME: Duration = Duration::from_secs(30);
 const AT_REST_MPS: f64 = 2.0;
 /// An object of more parts than this can have an inside.
 const LARGE_PARTS: u64 = 20;
+/// So can a wide one of fewer boxes, such as a shipyard, and a ship can stand in it.
+const HOLLOW_BOXES: u64 = 4;
+const HOLLOW_RADIUS_M: f64 = 100.0;
+const HOLLOW_GAP_M: f64 = 500.0;
+
+fn parts(object: &Value) -> u64 {
+    ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum()
+}
+
+/// Whether the hook has to know the shape of an object, because the ship may have to fly through it.
+fn has_inside(object: &Value) -> bool {
+    let is_near_hollow = object["boxes"].as_u64().is_some_and(|boxes| boxes >= HOLLOW_BOXES)
+        && object["radius"].as_f64().is_some_and(|radius_m| radius_m >= HOLLOW_RADIUS_M)
+        && object["gap"].as_f64().is_some_and(|gap_m| gap_m <= HOLLOW_GAP_M);
+    object["type_name"] != "Dungeon Decor" && (parts(object) > LARGE_PARTS || is_near_hollow)
+}
 
 /// Cached collision surroundings sampled at `sampled_at`, translated on demand as the ship moves.
 #[derive(Clone)]
@@ -332,12 +348,10 @@ async fn surroundings_inner(
     come_to_rest(client, ctx).await?;
     let listed = read_geometry(client, "list_collision_objects", json!({}), ctx).await?;
     let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
-    let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
     let mut samples = Vec::new();
     // Loose rocks are listed as one object, which has no way of being turned.
     for large in objects.iter().filter(|o| {
-        parts(o) > LARGE_PARTS
-            && o["type_name"] != "Dungeon Decor"
+        has_inside(o)
             && (!enclosing_only || !o["gap"].as_f64().is_some_and(|g| g > 0.0))
     }) {
         let args = json!({"ball_id": large["ball_id"], "max_triangles": 100});
@@ -476,9 +490,8 @@ pub async fn collect_surroundings_readonly(
 ) -> Result<(Value, Option<Surroundings>)> {
     let listed = read_geometry_readonly(client, "list_collision_objects", json!({})).await?;
     let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
-    let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
     let mut samples = Vec::new();
-    for large in objects.iter().filter(|o| parts(o) > LARGE_PARTS && o["type_name"] != "Dungeon Decor") {
+    for large in objects.iter().filter(|o| has_inside(o)) {
         let args = json!({"ball_id": large["ball_id"], "max_triangles": max_triangles});
         samples.push(read_geometry_readonly(client, "get_collision_shapes", args).await?);
     }
@@ -511,7 +524,6 @@ async fn attach_nearby_obstacle_positions(
     objects: &mut [Value],
     here: Vec3,
 ) {
-    let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
     let mut targets: Vec<(usize, Value)> = Vec::new();
     for (idx, obj) in objects.iter().enumerate() {
         if obj.get("position").is_some() || obj["type_name"] == "Dungeon Decor" {
@@ -872,12 +884,6 @@ pub(crate) async fn plan_escape_waypoints(
     } else {
         let listed = client.call("list_collision_objects", json!({})).await?;
         let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
-        let parts = |object: &Value| {
-            ["boxes", "pieces"]
-                .iter()
-                .filter_map(|part| object[part].as_u64())
-                .sum::<u64>()
-        };
         let enclosing: Vec<Value> = objects
             .iter()
             .filter(|o| {
@@ -1218,6 +1224,18 @@ mod tests {
         let exit = derive_exit_point(&[hull], [100.0, 550.0, 300.0]).unwrap();
         assert_eq!(exit, [100.0, 2_600.0, 300.0]);
         assert!(derive_exit_point(&[], [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn a_ship_can_stand_inside_what_is_large_or_wide_and_near() {
+        let object = |kind: &str, boxes: u64, radius_m: f64, gap_m: f64| {
+            has_inside(&json!({"type_name": kind, "boxes": boxes, "pieces": 0, "radius": radius_m, "gap": gap_m}))
+        };
+        assert!(object("Creche 01", 360, 40_000.0, 3_000.0));
+        assert!(object("Shipyard", 17, 187.0, 71.0));
+        assert!(!object("Shipyard", 17, 187.0, 5_000.0));
+        assert!(!object("Pipe", 1, 187.0, 71.0) && !object("Crate", 6, 20.0, 71.0));
+        assert!(!object("Dungeon Decor", 360, 40_000.0, 0.0));
     }
 
     #[test]
