@@ -595,10 +595,11 @@ impl ScriptIpcPaths {
         None
     }
 
-    /// Reads and drains only pending `CancelOrder` request envelopes so an active step inside
-    /// `MachineWork::beside` can cancel an in-flight or background script order promptly without
-    /// consuming other pending requests (`Fly`, `Poll`, `Heartbeat`, `See`).
-    pub fn drain_cancel_requests(&self) -> Vec<IpcEnvelope> {
+    /// Reads and drains pending requests that can be answered immediately while a foreground step
+    /// or safety escape is running (`CancelOrder`, `Heartbeat`, `Poll`, and cached `See("ship")`),
+    /// leaving mutating or live-RPC requests (`Fly`, `Release`, `EvictPrefix`, `See("hold"|...)`)
+    /// for the main arbiter tick.
+    pub fn drain_beside_requests(&self) -> Vec<IpcEnvelope> {
         let Ok(entries) = std::fs::read_dir(&self.requests) else {
             return Vec::new();
         };
@@ -610,7 +611,13 @@ impl ScriptIpcPaths {
             }
             if let Ok(raw) = std::fs::read_to_string(&path)
                 && let Ok(env) = serde_json::from_str::<IpcEnvelope>(&raw)
-                && matches!(env.request, ScriptRequest::CancelOrder { .. })
+                && match &env.request {
+                    ScriptRequest::CancelOrder { .. }
+                    | ScriptRequest::Heartbeat { .. }
+                    | ScriptRequest::Poll { .. } => true,
+                    ScriptRequest::See { what } => what == "ship",
+                    _ => false,
+                }
             {
                 let _ = std::fs::remove_file(&path);
                 out.push(env);

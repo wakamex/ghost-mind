@@ -38,8 +38,8 @@ pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// How often `fly()` polls the daemon for a running order's outcome.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(200);
-/// Default per-IPC round-trip timeout (tolerates a daemon restart/swap mid-request).
-pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default per-IPC round-trip timeout (tolerates a multi-minute safety escape or daemon restart/swap).
+pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Options attached to a single `fly(...)` call from a script.
 #[derive(Debug, Clone, Default)]

@@ -798,6 +798,9 @@ struct Session<'a, G: GhostClient> {
     auto_respawn: crate::exec::shell::AutoRespawn,
     craft_checked: HashSet<(String, usize)>,
     hold_stuck: HoldStuckTracker,
+    /// Cached `see("ship")` payload from the latest observe tick, served during active steps,
+    /// escape casts, and respawn/loading waits so read-only `see("ship")` calls never time out.
+    last_see_ship: Option<Value>,
 }
 
 /// How often a daemon writes a compact `grid_look` summary to `watch.ndjson` even when no players enter or leave.
@@ -1476,6 +1479,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             auto_respawn: crate::exec::shell::AutoRespawn::default(),
             craft_checked: HashSet::new(),
             hold_stuck: HoldStuckTracker::default(),
+            last_see_ship: None,
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -1582,7 +1586,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.ticks += 1;
         self.reload_files();
-        let Some(mut tick) = self.observe().await? else { return Ok(None) };
+        let Some(mut tick) = self.observe().await? else {
+            if let Some(ipc) = self.script_ipc.clone() {
+                crate::machines::service_beside_script_ipc(
+                    &ipc,
+                    &mut self.state,
+                    &mut self.failures,
+                    self.last_see_ship.as_ref(),
+                    None,
+                );
+            }
+            return Ok(None);
+        };
+        self.last_see_ship = Some(self.build_script_see_ship(&tick.world));
         self.service_script_ipc(&tick.world).await;
         self.shield(&mut tick).await;
         self.watch_dodge(&mut tick);
@@ -2447,6 +2463,63 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
     }
 
+    fn build_script_see_ship(&mut self, world: &ArbiterWorld) -> Value {
+        let snap = &world.snap;
+        let shield_up = self.polls.cached_abilities().is_some_and(shield::is_up);
+        let at_home = self.options.overlay.fuel.is_at_home_point(
+            snap.solar_system_id,
+            snap.position,
+        );
+        let fitted = self
+            .polls
+            .cached_modules()
+            .map(ghost_world::wire::parse_fitted_modules);
+        let has_online_leap = fitted.as_ref().is_some_and(|f| f.has_online_leap);
+        let measured_leap_mps = self
+            .client
+            .kept()
+            .and_then(|k| k.leap.clone())
+            .filter(|(id, _)| snap.ship_ball_id.as_deref() == Some(id.as_str()))
+            .map(|(_, mps)| mps);
+        let leap_max_speed_mps = if has_online_leap {
+            measured_leap_mps
+                .or_else(|| {
+                    fitted
+                        .as_ref()
+                        .map(|f| f.estimated_leap_speed_mps)
+                        .filter(|&s| s > 0.0)
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        json!({
+            "solar_system_id": snap.solar_system_id,
+            "position": snap.position,
+            "speed": snap.speed,
+            "max_speed_mps": snap.max_speed,
+            "has_online_leap": has_online_leap,
+            "leap_max_speed_mps": leap_max_speed_mps,
+            "in_space": snap.in_space,
+            "docked": world.ws.docked,
+            "external_k": snap.external_k,
+            "internal_k": snap.internal_k,
+            "overheat_at_k": snap.overheat_at_k,
+            "shaded": snap.is_shaded(self.options.limits.sunlit_k),
+            "hull_hp": snap.hull_hp,
+            "hull_damage": snap.hull_damage,
+            "capacitor": snap.capacitor,
+            "capacitor_capacity": snap.capacitor_capacity,
+            "fuel_kg": snap.fuel,
+            "shield_up": shield_up,
+            "at_home": at_home,
+            "owner_held": self.state.owner_held,
+            "owner_held_reason": self.state.owner_held_reason,
+            "mode": self.logged.mode,
+            "escaping": self.escape.active,
+        })
+    }
+
     async fn answer_script_see(
         &mut self,
         what: &str,
@@ -2455,61 +2528,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         use crate::script_ipc::ScriptResponse;
         let snap = &world.snap;
         match what {
-            "ship" => {
-                let shield_up = self.polls.cached_abilities().is_some_and(shield::is_up);
-                let at_home = self.options.overlay.fuel.is_at_home_point(
-                    snap.solar_system_id,
-                    snap.position,
-                );
-                let fitted = self
-                    .polls
-                    .cached_modules()
-                    .map(ghost_world::wire::parse_fitted_modules);
-                let has_online_leap = fitted.as_ref().is_some_and(|f| f.has_online_leap);
-                let measured_leap_mps = self
-                    .client
-                    .kept()
-                    .and_then(|k| k.leap.clone())
-                    .filter(|(id, _)| snap.ship_ball_id.as_deref() == Some(id.as_str()))
-                    .map(|(_, mps)| mps);
-                let leap_max_speed_mps = if has_online_leap {
-                    measured_leap_mps
-                        .or_else(|| {
-                            fitted
-                                .as_ref()
-                                .map(|f| f.estimated_leap_speed_mps)
-                                .filter(|&s| s > 0.0)
-                        })
-                        .unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                ScriptResponse::Seen {
-                    data: json!({
-                        "solar_system_id": snap.solar_system_id,
-                        "position": snap.position,
-                        "speed": snap.speed,
-                        "max_speed_mps": snap.max_speed,
-                        "has_online_leap": has_online_leap,
-                        "leap_max_speed_mps": leap_max_speed_mps,
-                        "in_space": snap.in_space,
-                        "docked": world.ws.docked,
-                        "external_k": snap.external_k,
-                        "internal_k": snap.internal_k,
-                        "overheat_at_k": snap.overheat_at_k,
-                        "shaded": snap.is_shaded(self.options.limits.sunlit_k),
-                        "hull_hp": snap.hull_hp,
-                        "hull_damage": snap.hull_damage,
-                        "capacitor": snap.capacitor,
-                        "capacitor_capacity": snap.capacitor_capacity,
-                        "fuel_kg": snap.fuel,
-                        "shield_up": shield_up,
-                        "at_home": at_home,
-                        "owner_held": self.state.owner_held,
-                        "owner_held_reason": self.state.owner_held_reason,
-                    }),
-                }
-            }
+            "ship" => ScriptResponse::Seen {
+                data: self.build_script_see_ship(world),
+            },
             "hold" => match self.client.call("list_cargo", json!({})).await {
                 Ok(mut cargo) => {
                     let containers = cargo["containers"].as_array().cloned().unwrap_or_default();
@@ -6325,12 +6346,32 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let _ = crate::exec::flight::ensure_uncloaked(self.client, &mut ctx, step.kind()).await?;
         }
         let is_of_goal = matches!(win.command, ShipCommand::ExecuteStep { .. }) && options.active_goal_id.is_some();
+        let see_ship_snap = Some(self.build_script_see_ship(&tick.world));
         // The step has this connection to itself until it ends.
         let other = if is_of_goal { self.client.beside().await.ok() } else { None };
         let step = execute_arbiter_command(self.client, &tick.world, &win.command, tick.base_hull, options);
-        let step = Box::pin(Action::scope(action.clone(), step));
+        let mut step = Box::pin(Action::scope(action.clone(), step));
         if !is_of_goal {
-            return step.await;
+            let Some(ipc) = self.script_ipc.as_ref() else {
+                return step.await;
+            };
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut step => return res,
+                    _ = ticker.tick() => {
+                        crate::machines::service_beside_script_ipc(
+                            ipc,
+                            &mut self.state,
+                            &mut self.failures,
+                            see_ship_snap.as_ref(),
+                            None,
+                        );
+                    }
+                }
+            }
         }
         let work = MachineWork {
             operations: &mut self.operations,
@@ -6351,6 +6392,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             signals: &self.signals,
             stacks: self.polls.stacks(),
             script_ipc: self.script_ipc.as_ref(),
+            see_ship: see_ship_snap,
         };
         let flown = Box::pin(work.beside(step, other.as_ref())).await;
         if !self.state.drop_after_refine.is_empty() {
@@ -6561,7 +6603,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
 
         let before = self.failures.remove(goal_id);
-        let attempts = before.as_ref().map_or(1, |last| last.attempts + 1);
+        // Thermal safety preemptions under auto_escape reset consecutive failure attempts whenever
+        // the ship made spatial progress (>= 500 m) since the previous preemption so multi-stop
+        // cooling across sunlit stretches resumes instead of aborting at MAX_GOAL_CONSECUTIVE_FAILURES.
+        let is_thermal_preemption = self.options.auto_escape
+            && (error.contains("reached warning margin") || error.contains("overheat"));
+        let thermal_made_progress = is_thermal_preemption
+            && match (world.snap.position, before.as_ref().and_then(|b| b.position)) {
+                (Some(now), Some(prev)) => norm(sub(now, prev)) >= 500.0,
+                _ => false,
+            };
+        let attempts = if thermal_made_progress {
+            1
+        } else {
+            before.as_ref().map_or(1, |last| last.attempts + 1)
+        };
         let failure = GoalFailure {
             attempts,
             started_ms,

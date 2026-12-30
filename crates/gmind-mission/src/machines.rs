@@ -70,9 +70,141 @@ pub(crate) struct MachineWork<'a> {
     pub signals: &'a EventSignals,
     /// How many stacks were in the hold before the step.
     pub stacks: usize,
-    /// Optional script IPC spool so `CancelOrder` requests cancel an active in-flight or
-    /// background script order promptly while a step runs.
+    /// Optional script IPC spool so `CancelOrder`, `Heartbeat`, `Poll`, and cached `See("ship")`
+    /// requests are answered promptly while a foreground step runs.
     pub script_ipc: Option<&'a crate::script_ipc::ScriptIpcPaths>,
+    /// Pre-built `see("ship")` snapshot from the last observe tick.
+    pub see_ship: Option<Value>,
+}
+
+/// Answers non-blocking script IPC requests (`CancelOrder`, `Heartbeat`, `Poll`, and cached
+/// `See("ship")`) without waiting for a foreground step or safety escape to finish. Returns true
+/// if `state` changed and was saved.
+pub(crate) fn service_beside_script_ipc(
+    ipc: &crate::script_ipc::ScriptIpcPaths,
+    state: &mut ArbiterState,
+    failures: &mut HashMap<String, GoalFailure>,
+    see_ship: Option<&Value>,
+    under_way: Option<&mut Option<UnderWay>>,
+) -> bool {
+    use crate::script_ipc::{OrderOutcome, ScriptRequest, ScriptResponse};
+    let envelopes = ipc.drain_beside_requests();
+    if envelopes.is_empty() {
+        return false;
+    }
+    let current_ms = now_ms();
+    let mut dirty = false;
+    let mut under_way = under_way;
+    for env in envelopes {
+        let resp = match env.request {
+            ScriptRequest::See { .. } => match see_ship {
+                Some(data) => ScriptResponse::Seen { data: data.clone() },
+                None => ScriptResponse::Error {
+                    reason: "execution_error".to_owned(),
+                    text: "ship snapshot not yet available".to_owned(),
+                },
+            },
+            ScriptRequest::Heartbeat { script_id, claim_seq } => {
+                if let Some(claim) = state.script_claim.as_mut()
+                    && claim.script_id == script_id
+                    && claim_seq.is_none_or(|s| s == claim.claim_seq)
+                {
+                    claim.last_seen_ms = current_ms;
+                    dirty = true;
+                    ScriptResponse::HeartbeatOk { claim_seq: Some(claim.claim_seq) }
+                } else if state.evicted_scripts.contains(&script_id) {
+                    ScriptResponse::Evicted {
+                        reason: "script claim was evicted".to_owned(),
+                    }
+                } else {
+                    ScriptResponse::HeartbeatOk { claim_seq: None }
+                }
+            }
+            ScriptRequest::Poll { script_id, claim_seq, order_id } => {
+                if let Some(claim) = state.script_claim.as_mut()
+                    && claim.script_id == script_id
+                    && claim_seq.is_none_or(|s| s == claim.claim_seq)
+                {
+                    claim.last_seen_ms = current_ms;
+                    dirty = true;
+                }
+                let seq = state
+                    .script_claim
+                    .as_ref()
+                    .filter(|c| c.script_id == script_id)
+                    .map(|c| c.claim_seq);
+                if let Some(outcome) = state.order_outcomes.get(&order_id).cloned() {
+                    ScriptResponse::Outcome { outcome, claim_seq: seq }
+                } else if let Some(goal) = state
+                    .goals
+                    .iter()
+                    .find(|g| g.order_id.as_deref() == Some(order_id.as_str()))
+                {
+                    ScriptResponse::Pending {
+                        order_id,
+                        step: goal.steps_done(),
+                        claim_seq: seq,
+                    }
+                } else if state.pruned_order_ids.contains(&order_id) {
+                    ScriptResponse::Outcome {
+                        outcome: OrderOutcome::refused(
+                            order_id,
+                            "order_pruned",
+                            "order was previously recorded and its outcome was pruned past retention cap",
+                            -1,
+                        ),
+                        claim_seq: None,
+                    }
+                } else if state.evicted_scripts.contains(&script_id) {
+                    ScriptResponse::Evicted {
+                        reason: "script claim was evicted".to_owned(),
+                    }
+                } else {
+                    ScriptResponse::Outcome {
+                        outcome: OrderOutcome::refused(
+                            order_id,
+                            "order_unknown",
+                            "daemon has never seen this order_id",
+                            -1,
+                        ),
+                        claim_seq: None,
+                    }
+                }
+            }
+            ScriptRequest::CancelOrder { script_id, claim_seq, order_id } => {
+                let (cancel_outcome, _was_fg, changed) =
+                    state.cancel_script_order(&script_id, &order_id);
+                if changed {
+                    dirty = true;
+                    failures.retain(|id, _| state.goals.iter().any(|g| g.id == *id));
+                    if let Some(uw) = under_way.as_mut()
+                        && uw.as_ref().is_some_and(|u| {
+                            u.order.options.is_script_order
+                                && !state.goals.iter().any(|g| g.id == u.order.win.goal_id)
+                        })
+                    {
+                        **uw = None;
+                    }
+                }
+                let seq = state
+                    .script_claim
+                    .as_ref()
+                    .filter(|c| c.script_id == script_id)
+                    .map(|c| c.claim_seq)
+                    .or(claim_seq);
+                ScriptResponse::Outcome {
+                    outcome: cancel_outcome,
+                    claim_seq: seq,
+                }
+            }
+            _ => continue,
+        };
+        let _ = ipc.write_response(&env.req_id, &resp);
+    }
+    if dirty {
+        let _ = state.save();
+    }
+    dirty
 }
 
 /// How a step ended, and what the machines did meanwhile.
@@ -97,7 +229,7 @@ impl MachineWork<'_> {
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
             operations, state, failures, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
-            options, signals, stacks, script_ipc,
+            options, signals, stacks, script_ipc, see_ship,
         } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
@@ -212,40 +344,13 @@ impl MachineWork<'_> {
                 () = follow_stack_tick() => {
                     let changes = stack.follow(state, failures, status, Some(flying), options);
                     if let Some(ipc) = script_ipc {
-                        for env in ipc.drain_cancel_requests() {
-                            if let crate::script_ipc::ScriptRequest::CancelOrder {
-                                script_id,
-                                claim_seq,
-                                order_id,
-                            } = env.request
-                            {
-                                let (cancel_outcome, _was_fg, changed) =
-                                    state.cancel_script_order(&script_id, &order_id);
-                                if changed {
-                                    failures.retain(|id, _| state.goals.iter().any(|g| g.id == *id));
-                                    if under_way.as_ref().is_some_and(|u| {
-                                        u.order.options.is_script_order
-                                            && !state.goals.iter().any(|g| g.id == u.order.win.goal_id)
-                                    }) {
-                                        under_way = None;
-                                    }
-                                    let _ = state.save();
-                                }
-                                let seq = state
-                                    .script_claim
-                                    .as_ref()
-                                    .filter(|c| c.script_id == script_id)
-                                    .map(|c| c.claim_seq)
-                                    .or(claim_seq);
-                                let _ = ipc.write_response(
-                                    &env.req_id,
-                                    &crate::script_ipc::ScriptResponse::Outcome {
-                                        outcome: cancel_outcome,
-                                        claim_seq: seq,
-                                    },
-                                );
-                            }
-                        }
+                        service_beside_script_ipc(
+                            ipc,
+                            state,
+                            failures,
+                            see_ship.as_ref(),
+                            Some(&mut under_way),
+                        );
                     }
                     operations.sync(&mut state.goals, options.log.as_ref(), false);
                     if !changes.is_empty() {

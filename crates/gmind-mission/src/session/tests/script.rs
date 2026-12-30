@@ -1650,3 +1650,115 @@ async fn focused_window_during_leap_or_guided_flight_does_not_latch_owner_held()
     assert_eq!(session3.state.owner_held_reason.as_deref(), Some("flown_by_hand"));
     let _ = std::fs::remove_dir_all(&dir3);
 }
+
+#[tokio::test]
+async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resumes_with_progress() {
+    use crate::machines::service_beside_script_ipc;
+    use crate::script_ipc::{ScriptClaim, ScriptIpcPaths, ScriptRequest, ScriptResponse};
+
+    // 1. service_beside_script_ipc answers See("ship"), Heartbeat, and Poll while a step or
+    //    escape is active without touching non-beside requests like Fly.
+    let dir = std::env::temp_dir().join(format!("gmind-beside-ipc-{}", now_ms()));
+    let ipc = ScriptIpcPaths::from_daemon_dir(&dir);
+    ipc.ensure_dirs().unwrap();
+    let mut state = ArbiterState {
+        script_claim: Some(ScriptClaim {
+            script_id: "s-live".into(),
+            claim_seq: 4,
+            last_seen_ms: 1,
+            has_active_order: false,
+        }),
+        ..Default::default()
+    };
+    let mut failures = HashMap::new();
+    let ship_snap = json!({
+        "solar_system_id": 42,
+        "speed": 45.0,
+        "escaping": true,
+        "mode": "Escape",
+    });
+
+    let write_req = |id: &str, req: ScriptRequest| {
+        let env = crate::script_ipc::IpcEnvelope {
+            req_id: id.into(),
+            sent_ms: 100,
+            request: req,
+        };
+        std::fs::write(ipc.request_path(id), serde_json::to_vec(&env).unwrap()).unwrap();
+    };
+    write_req("r-see", ScriptRequest::See { what: "ship".into() });
+    write_req("r-hb", ScriptRequest::Heartbeat { script_id: "s-live".into(), claim_seq: Some(4) });
+    write_req(
+        "r-fly",
+        ScriptRequest::Fly {
+            script_id: "s-live".into(),
+            claim_seq: Some(4),
+            order_id: "ord-1".into(),
+            steps: vec![],
+            requires: crate::mission::Requirements::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: vec![],
+            allow_rights: vec![],
+            mode: crate::script_ipc::ClaimMode::Normal,
+        },
+    );
+
+    service_beside_script_ipc(&ipc, &mut state, &mut failures, Some(&ship_snap), None);
+
+    let see_resp: ScriptResponse =
+        serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-see")).unwrap()).unwrap();
+    match see_resp {
+        ScriptResponse::Seen { data } => {
+            assert_eq!(data["escaping"], json!(true));
+            assert_eq!(data["mode"], json!("Escape"));
+        }
+        other => panic!("expected Seen response, got {other:?}"),
+    }
+    let hb_resp: ScriptResponse =
+        serde_json::from_str(&std::fs::read_to_string(ipc.response_path("r-hb")).unwrap()).unwrap();
+    assert!(matches!(hb_resp, ScriptResponse::HeartbeatOk { claim_seq: Some(4) }));
+    assert!(ipc.request_path("r-fly").exists(), "Fly must stay queued for main arbiter tick");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Thermal safety preemptions (reached warning margin) under auto_escape do NOT fail a goal
+    //    after MAX_GOAL_CONSECUTIVE_FAILURES when the ship makes >= 500 m progress between pauses,
+    //    but still fail cleanly once stuck at the same spot (< 500 m) for MAX_GOAL_CONSECUTIVE_FAILURES.
+    let (dir2, mut cfg) = in_folder("thermal_pause_progress");
+    cfg.max_ticks = 1;
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    let mut session = begin(&mut game, &cfg, &overlay).await;
+    session.options.auto_escape = true;
+    let steps = crate::step::parse_mission_str(r#"[{"do": "route", "outside": true}]"#).unwrap();
+    let goal = crate::arbiter::mission_to_active_goal(
+        "creche-thermal-goal",
+        3,
+        "sha-thermal",
+        &steps,
+    )
+    .unwrap();
+    session.state.goals.push(goal);
+
+    let err = "aborted while flying a route: internal temperature 450.7 K reached warning margin (50.0 K below overheat 500.0 K) in sunlight";
+    let mut world = session.observe().await.unwrap().unwrap().world;
+    // 5 thermal pauses while advancing 1,000 m each time -> goal stays alive.
+    for i in 0..5u32 {
+        world.snap.position = Some([f64::from(i) * 1_000.0, 0.0, 0.0]);
+        session.fail_goal("creche-thermal-goal", err, 1_000 + u64::from(i), &world);
+        assert!(
+            session.state.goals.iter().any(|g| g.id == "creche-thermal-goal"),
+            "goal making >= 500 m progress between thermal pauses must stay alive on pause {i}"
+        );
+    }
+    // 4 consecutive thermal pauses at the exact same spot -> fails cleanly on the 4th.
+    world.snap.position = Some([5_000.0, 0.0, 0.0]);
+    for _ in 0..MAX_GOAL_CONSECUTIVE_FAILURES {
+        session.fail_goal("creche-thermal-goal", err, 2_000, &world);
+    }
+    assert!(
+        !session.state.goals.iter().any(|g| g.id == "creche-thermal-goal"),
+        "goal stuck at the exact same spot for MAX_GOAL_CONSECUTIVE_FAILURES thermal pauses must fail"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}

@@ -79,6 +79,26 @@ fn known_way(creche: &str) -> Option<CrechePlan> {
     Some(CrechePlan { hull, way_in: way_in.to_vec(), way_out: way_out.to_vec() })
 }
 
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct CrecheProgress {
+    #[serde(default)]
+    outfitted: bool,
+    #[serde(default)]
+    has_leap: bool,
+    #[serde(default)]
+    leaps_fitted: usize,
+    #[serde(default)]
+    leaps_in_cargo: usize,
+    #[serde(default)]
+    boosters: usize,
+    #[serde(default)]
+    boosters_in_cargo: usize,
+    #[serde(default)]
+    fuel: Value,
+    #[serde(default)]
+    outfit_note: Option<String>,
+}
+
 /// Executes `Step::CrecheExit`.
 pub async fn execute_creche_exit(
     client: &mut impl GhostClient,
@@ -124,85 +144,127 @@ pub async fn execute_creche_exit(
         return Ok(json!({"boosters": 0, "fuel": Value::Null, "sublight_exit": true, "outfit": false}));
     }
 
-    let mut outfit_note = None;
-    if let OutfitOutcome::Incomplete { lacking, reason } = outfit(client, &ways, take_all, ctx).await? {
-        if require_leap {
-            bail!("{reason}. {BY_HAND}");
-        }
+    let saved: CrecheProgress = ctx.options.progress.get();
+    let (has_leap, leaps_fitted, leaps_in_cargo, boosters, boosters_in_cargo, fuel, outfit_note) = if saved.outfitted {
         note(
             ctx,
-            "outfit_incomplete",
-            json!({"lacking": lacking, "reason": reason}),
-            &format!("Leaving under sublight without {lacking}: {reason}."),
-        );
-        outfit_note = Some(reason);
-    }
-
-    let kit_before_fit = Kit::of(client).await?;
-    let leaps_fitted = if kit_before_fit.leap {
-        fit_leaps(client, take_all, ctx).await?
-    } else {
-        0
-    };
-    let has_leap = leaps_fitted > 0;
-    let boosters = if kit_before_fit.boosters > 0 || kit_before_fit.twin_boosters > 0 {
-        fit_boosters(client, require_leap, take_all, ctx).await?
-    } else {
-        let mut excluded: Vec<SectionFacing> = Vec::new();
-        let _ = ensure_aft_thrusters(client, take_all, &mut excluded, ctx).await?;
-        if require_leap {
-            bail!("no Leap Booster works on any side of the ship");
-        }
-        0
-    };
-    let kit_after = Kit::of(client).await?;
-    if take_all {
-        note(
-            ctx,
-            "fitted",
+            "resume_leave",
             json!({
-                "leaps": leaps_fitted,
-                "leaps_in_cargo": kit_after.leaps_in_cargo,
-                "boosters": boosters,
-                "boosters_in_cargo": kit_after.boosters_in_cargo,
+                "has_leap": saved.has_leap,
+                "leaps": saved.leaps_fitted,
+                "boosters": saved.boosters,
             }),
-            &format!(
-                "Fitted {leaps_fitted} Leap(s) and {boosters} booster(s) (carrying {} Leap(s) and {} booster(s) in cargo).",
-                kit_after.leaps_in_cargo, kit_after.boosters_in_cargo
-            ),
+            "Outfitting already completed; resuming exit flight.",
         );
-    } else if has_leap {
-        note(
-            ctx,
-            "fitted",
-            json!({"boosters": boosters}),
-            &format!("The Leap and {boosters} of its boosters are fitted."),
-        );
-    } else if boosters > 0 {
-        note(
-            ctx,
-            "fitted",
-            json!({"boosters": boosters, "has_leap": false}),
-            &format!("Fitted {boosters} of its boosters (no Leap aboard)."),
-        );
-    }
-
-    let fuel = if has_leap {
-        let fuel = refuel(client, &ways, ctx).await?;
-        let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
-        note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
-        fuel
+        (
+            saved.has_leap,
+            saved.leaps_fitted,
+            saved.leaps_in_cargo,
+            saved.boosters,
+            saved.boosters_in_cargo,
+            saved.fuel,
+            saved.outfit_note,
+        )
     } else {
-        Value::Null
+        let mut outfit_note = None;
+        if let OutfitOutcome::Incomplete { lacking, reason } = outfit(client, &ways, take_all, ctx).await? {
+            if require_leap {
+                bail!("{reason}. {BY_HAND}");
+            }
+            note(
+                ctx,
+                "outfit_incomplete",
+                json!({"lacking": lacking, "reason": reason}),
+                &format!("Leaving under sublight without {lacking}: {reason}."),
+            );
+            outfit_note = Some(reason);
+        }
+
+        let kit_before_fit = Kit::of(client).await?;
+        let leaps_fitted = if kit_before_fit.leap {
+            fit_leaps(client, take_all, ctx).await?
+        } else {
+            0
+        };
+        let has_leap = leaps_fitted > 0;
+        let boosters = if kit_before_fit.boosters > 0 || kit_before_fit.twin_boosters > 0 {
+            fit_boosters(client, require_leap, take_all, ctx).await?
+        } else {
+            let mut excluded: Vec<SectionFacing> = Vec::new();
+            let _ = ensure_aft_thrusters(client, take_all, &mut excluded, ctx).await?;
+            if require_leap {
+                bail!("no Leap Booster works on any side of the ship");
+            }
+            0
+        };
+        let kit_after = Kit::of(client).await?;
+        if take_all {
+            note(
+                ctx,
+                "fitted",
+                json!({
+                    "leaps": leaps_fitted,
+                    "leaps_in_cargo": kit_after.leaps_in_cargo,
+                    "boosters": boosters,
+                    "boosters_in_cargo": kit_after.boosters_in_cargo,
+                }),
+                &format!(
+                    "Fitted {leaps_fitted} Leap(s) and {boosters} booster(s) (carrying {} Leap(s) and {} booster(s) in cargo).",
+                    kit_after.leaps_in_cargo, kit_after.boosters_in_cargo
+                ),
+            );
+        } else if has_leap {
+            note(
+                ctx,
+                "fitted",
+                json!({"boosters": boosters}),
+                &format!("The Leap and {boosters} of its boosters are fitted."),
+            );
+        } else if boosters > 0 {
+            note(
+                ctx,
+                "fitted",
+                json!({"boosters": boosters, "has_leap": false}),
+                &format!("Fitted {boosters} of its boosters (no Leap aboard)."),
+            );
+        }
+
+        let fuel = if has_leap {
+            let fuel = refuel(client, &ways, ctx).await?;
+            let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
+            note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
+            fuel
+        } else {
+            Value::Null
+        };
+        ctx.options.progress.set(&CrecheProgress {
+            outfitted: true,
+            has_leap,
+            leaps_fitted,
+            leaps_in_cargo: kit_after.leaps_in_cargo,
+            boosters,
+            boosters_in_cargo: kit_after.boosters_in_cargo,
+            fuel: fuel.clone(),
+            outfit_note: outfit_note.clone(),
+        });
+        (
+            has_leap,
+            leaps_fitted,
+            kit_after.leaps_in_cargo,
+            boosters,
+            kit_after.boosters_in_cargo,
+            fuel,
+            outfit_note,
+        )
     };
     leave(client, &ways, POINT_GAP_M, has_leap, ctx).await?;
     note(ctx, "out", json!({"sublight_exit": !has_leap}), "The ship is out of the creche.");
     if take_all {
         Ok(json!({
             "leaps": leaps_fitted,
-            "leaps_in_cargo": kit_after.leaps_in_cargo,
+            "leaps_in_cargo": leaps_in_cargo,
             "boosters": boosters,
-            "boosters_in_cargo": kit_after.boosters_in_cargo,
+            "boosters_in_cargo": boosters_in_cargo,
             "fuel": fuel,
             "sublight_exit": !has_leap,
             "outfit_note": outfit_note,
@@ -331,18 +393,21 @@ pub async fn execute_route_outside(
         }),
         &known,
     );
-    leave(client, &ways, gap_m, false, ctx).await?;
+    let has_leap = modules(client)
+        .await
+        .is_ok_and(|mods| mods.iter().any(|m| m["type_name"] == LEAP && m["online"] == true));
+    leave(client, &ways, gap_m, has_leap, ctx).await?;
     let exit_point = ways.out.last().copied();
     note(
         ctx,
         "out",
-        json!({"exit_point": exit_point, "sublight_exit": true}),
+        json!({"exit_point": exit_point, "sublight_exit": !has_leap}),
         "The ship is out of the structure.",
     );
     Ok(json!({
         "exit_point": exit_point,
         "derived": ways.derived_out.is_some(),
-        "sublight_exit": true,
+        "sublight_exit": !has_leap,
     }))
 }
 
@@ -1240,12 +1305,36 @@ async fn leave(
                 }
             }
             Flight::Unplanned => {
+                // The detour hook confirmed a clear path to `final_exit`. If the ship is already
+                // at or past `final_exit` along the exit axis (for example after a shade escape
+                // carried it outside the structure walls), finish immediately instead of flying
+                // backwards toward `way_out`.
+                if let Ok(ship) = client.call("get_ship_state", json!({})).await
+                    && let Some(here) = parse_vec3(&ship["position"])
+                {
+                    let past_exit = ways.out.len() >= 2 && {
+                        let prev = ways.out[ways.out.len() - 2];
+                        let exit_dir = sub(final_exit, prev);
+                        dot(sub(here, final_exit), exit_dir) >= 0.0
+                    };
+                    if past_exit || norm(sub(here, final_exit)) <= gap_m {
+                        note(
+                            ctx,
+                            "leave_plan",
+                            json!({"outcome": "already_past_exit"}),
+                            "Ship is already clear past the exit point.",
+                        );
+                        return Ok(());
+                    }
+                }
                 note(
                     ctx,
                     "leave_plan",
                     json!({"outcome": "unplanned"}),
-                    "Detour hook reported clear/unplanned; following exit waypoints.",
+                    "Detour hook reported clear/unplanned; flying directly to exit point.",
                 );
+                fly_by(client, final_exit, gap_m, ctx).await?;
+                return Ok(());
             }
         }
     }
@@ -2315,6 +2404,58 @@ mod tests {
                 .iter()
                 .any(|c| c.command == "install_exterior_module" && c.arguments["facing"] == "y-"),
             "must install Thruster onto the validated aft face y-"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn creche_exit_resumes_past_outfitting_and_finishes_when_already_past_exit() {
+        // 1. Saved CrecheProgress { outfitted: true } skips outfit/fit/refuel and flies straight out.
+        let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)])]);
+        game.ship.wall = |_, _| false;
+        let opts = options();
+        opts.progress.set(&CrecheProgress {
+            outfitted: true,
+            has_leap: true,
+            leaps_fitted: 1,
+            leaps_in_cargo: 0,
+            boosters: 1,
+            boosters_in_cargo: 0,
+            fuel: json!({"fuel": 900.0, "fuel_capacity": 1500.0}),
+            outfit_note: None,
+        });
+        let out = execute_creche_exit(&mut game, true, false, false, &mut ExecContext::new(0.0, &opts))
+            .await
+            .unwrap();
+        assert!(is_out(&game), "resumed creche_exit must reach outside, ended {:?}", game.ship.position);
+        assert!(
+            game.outfit.as_ref().unwrap().merged.is_empty(),
+            "resumed creche_exit must skip assembly merges"
+        );
+        assert_eq!(out["boosters"], json!(1));
+
+        // 2. When the ship is already past way_out.last() along the exit direction and the detour
+        //    hook confirms a clear path (Clear -> Flight::Unplanned), leave() returns immediately
+        //    instead of flying backwards into the creche.
+        let mut past_game = wakes_up(vec![]);
+        let exit_pt = there(WAY_OUT[2]);
+        let prev_pt = there(WAY_OUT[1]);
+        let exit_dir = normalize(sub(exit_pt, prev_pt)).unwrap();
+        let past_pos = add(exit_pt, scale(exit_dir, 5_000.0));
+        past_game.ship.position = past_pos;
+        let reply = serde_json::to_string(&crate::DetourReply::Clear).unwrap();
+        let hook = crate::WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), format!("printf '%s\\n' '{reply}'")],
+            timeout: Duration::from_secs(5),
+        };
+        let opts2 = RunOptions { detour_hook: Some(hook), ..options() };
+        let mut ctx2 = ExecContext::new(0.0, &opts2);
+        let ways = find_ways(&mut past_game, &mut ctx2).await.unwrap();
+        leave(&mut past_game, &ways, POINT_GAP_M, true, &mut ctx2).await.unwrap();
+        assert!(
+            norm(sub(past_game.ship.position, past_pos)) < 1.0,
+            "ship already past exit must not fly backwards: moved to {:?}",
+            past_game.ship.position
         );
     }
 }
