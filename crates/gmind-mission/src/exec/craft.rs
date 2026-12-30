@@ -310,75 +310,260 @@ pub(crate) async fn start_job(
 ) -> Result<Value> {
     let mut job = json!({"module_id": module_id, "recipe_id": recipe_id});
     let mut requested_runs = runs;
+    let initial_want = runs.unwrap_or(1).max(1);
+    let mut cached_recipe: Option<Value> = None;
+    let mut cached_cargo: Option<Value> = None;
+    let mut active_plan: Option<StackPlan> = None;
+    let mut used_shared_split = false;
+    let mut shared_deferral_failed = false;
+
     if !keep.is_empty() {
         let listed = client.call("list_recipes", job.clone()).await?;
         let cargo = client.call("list_cargo", json!({})).await?;
-        let mut recipes = listed["recipes"].as_array().into_iter().flatten();
-        let recipe = recipes.find(|recipe| recipe["recipe_id"] == recipe_id);
-        let plan = plan_stacks(recipe.unwrap_or(&Value::Null), &cargo, keep, requested_runs.unwrap_or(1).max(1))?;
-        let stacks = materialize_plan(client, plan, &cargo, options).await?;
+        let recipe = listed["recipes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|recipe| recipe["recipe_id"] == recipe_id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let plan = plan_stacks_inner(&recipe, &cargo, keep, initial_want, true)?;
+        if let Some(adj_runs) = plan.adjusted_runs {
+            requested_runs = Some(adj_runs);
+        }
+        used_shared_split = plan.split.is_some();
+        let stacks = materialize_plan(client, &plan, &cargo, options).await?;
         // (for an empty list the game would pick freely)
         ensure!(!stacks.is_empty(), "the game names no inputs of recipe {recipe_id}");
         job["item_ids"] = json!(stacks);
+        cached_recipe = Some(recipe);
+        cached_cargo = Some(cargo);
+        active_plan = Some(plan);
     }
     if let Some(runs) = requested_runs {
         job["runs"] = json!(runs);
     }
     let mut started = client.call("start_job", job.clone()).await;
+
+    // If a shared-material deferral (with `keep`) hit a short/missing auto-pick or capped below
+    // what an explicit distinct-material plan covers, fall back to distinct explicit `item_ids`.
     if let Err(ref err) = started
-        && keep.is_empty()
-        && (is_shared_input_refusal(err) || is_auto_pick_short_refusal(err))
-        && let Ok(listed) = client
-            .call("list_recipes", json!({"module_id": module_id, "recipe_id": recipe_id}))
-            .await
-        && let Ok(cargo) = client.call("list_cargo", json!({})).await
-        && let Some(recipe) = listed["recipes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|recipe| recipe["recipe_id"] == recipe_id)
+        && active_plan.as_ref().is_some_and(|p| p.has_deferred)
     {
-        let (fallback_plan, decision_name) = if is_shared_input_refusal(err) {
-            (
-                plan_shared_fallback(recipe, &cargo, requested_runs.unwrap_or(1).max(1)).ok(),
-                "craft_shared_input_partition",
-            )
-        } else {
-            (
-                plan_auto_pick_fallback(recipe, &cargo, requested_runs.unwrap_or(1).max(1)).ok(),
-                "craft_auto_pick_fallback",
-            )
-        };
-        if let Some(plan) = fallback_plan {
-            if let Some(adj_runs) = plan.adjusted_runs {
-                requested_runs = Some(adj_runs);
-                job["runs"] = json!(adj_runs);
+        let short_or_shared = is_shared_input_refusal(err) || is_auto_pick_short_refusal(err);
+        let capped_below_cap = most_runs_limit(err)
+            .filter(|(most, cap)| cap.is_none_or(|c| *most < c))
+            .map(|(most, _)| most);
+        if short_or_shared || capped_below_cap.is_some() {
+            if used_shared_split
+                && let Ok(listed) = client
+                    .call("list_recipes", json!({"module_id": module_id, "recipe_id": recipe_id}))
+                    .await
+                && let Ok(cargo) = client.call("list_cargo", json!({})).await
+                && let Some(recipe) = listed["recipes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|recipe| recipe["recipe_id"] == recipe_id)
+                    .cloned()
+            {
+                cached_recipe = Some(recipe);
+                cached_cargo = Some(cargo);
             }
-            let had_split = plan.split.is_some();
-            if let Ok(stacks) = materialize_plan(client, plan, &cargo, options).await
+            if let (Some(recipe), Some(cargo)) = (cached_recipe.as_ref(), cached_cargo.as_ref())
+                && let Ok(distinct_plan) = plan_stacks_inner(recipe, cargo, keep, initial_want, false)
+                && distinct_plan.covers_one_run
+                && capped_below_cap.is_none_or(|most| distinct_plan.planned_runs > most)
+                && let Ok(stacks) = materialize_plan(client, &distinct_plan, cargo, options).await
                 && !stacks.is_empty()
             {
-                options.log_decision(
-                    decision_name,
-                    json!({
-                        "module_id": module_id,
-                        "recipe_id": recipe_id,
-                        "item_ids": stacks,
-                        "split": had_split,
-                        "runs": requested_runs,
-                    }),
-                );
+                shared_deferral_failed = short_or_shared;
+                requested_runs = runs;
+                if let Some(r) = requested_runs {
+                    job["runs"] = json!(r);
+                } else {
+                    job.as_object_mut().map(|o| o.remove("runs"));
+                }
                 job["item_ids"] = json!(stacks);
+                active_plan = Some(distinct_plan);
                 started = client.call("start_job", job.clone()).await;
             }
         }
     }
+
+    if let Err(ref err) = started && keep.is_empty() {
+        let shared_refusal = is_shared_input_refusal(err);
+        let auto_short_refusal = is_auto_pick_short_refusal(err);
+        let stock_capped = most_runs_limit(err)
+            .filter(|(most, cap)| cap.is_none_or(|c| *most < c))
+            .map(|(most, _)| most);
+        if (shared_refusal || auto_short_refusal || stock_capped.is_some())
+            && let Ok(listed) = client
+                .call("list_recipes", json!({"module_id": module_id, "recipe_id": recipe_id}))
+                .await
+            && let Ok(cargo) = client.call("list_cargo", json!({})).await
+            && let Some(recipe) = listed["recipes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|recipe| recipe["recipe_id"] == recipe_id)
+                .cloned()
+        {
+            let (fallback_plan, decision_name) = if shared_refusal {
+                (
+                    plan_shared_fallback(&recipe, &cargo, initial_want).ok(),
+                    "craft_shared_input_partition",
+                )
+            } else if auto_short_refusal {
+                (
+                    plan_auto_pick_fallback(&recipe, &cargo, initial_want).ok(),
+                    "craft_auto_pick_fallback",
+                )
+            } else {
+                let most = stock_capped.unwrap_or(0);
+                (
+                    plan_stacks_inner(&recipe, &cargo, &[], initial_want, true)
+                        .ok()
+                        .filter(|p| p.covers_one_run && p.planned_runs > most),
+                    "craft_auto_pick_fallback",
+                )
+            };
+            cached_recipe = Some(recipe);
+            cached_cargo = Some(cargo);
+            if let Some(plan) = fallback_plan {
+                let cargo_ref = cached_cargo.as_ref().expect("just set");
+                let mut try_job = job.clone();
+                let mut try_runs = requested_runs;
+                if let Some(adj_runs) = plan.adjusted_runs {
+                    try_runs = Some(adj_runs);
+                    try_job["runs"] = json!(adj_runs);
+                }
+                let had_split = plan.split.is_some();
+                if let Ok(stacks) = materialize_plan(client, &plan, cargo_ref, options).await
+                    && !stacks.is_empty()
+                {
+                    options.log_decision(
+                        decision_name,
+                        json!({
+                            "module_id": module_id,
+                            "recipe_id": recipe_id,
+                            "item_ids": stacks,
+                            "split": had_split,
+                            "runs": try_runs,
+                        }),
+                    );
+                    try_job["item_ids"] = json!(stacks);
+                    let retried = client.call("start_job", try_job.clone()).await;
+                    // If a shared-deferral retry after a stock cap hit short auto-pick, try distinct explicit stacks.
+                    if let Err(ref retry_err) = retried
+                        && plan.has_deferred
+                        && (is_shared_input_refusal(retry_err) || is_auto_pick_short_refusal(retry_err))
+                    {
+                        shared_deferral_failed = true;
+                        if had_split
+                            && let Ok(fresh_listed) = client
+                                .call("list_recipes", json!({"module_id": module_id, "recipe_id": recipe_id}))
+                                .await
+                            && let Ok(fresh_cargo) = client.call("list_cargo", json!({})).await
+                            && let Some(fresh_recipe) = fresh_listed["recipes"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find(|r| r["recipe_id"] == recipe_id)
+                                .cloned()
+                        {
+                            cached_recipe = Some(fresh_recipe);
+                            cached_cargo = Some(fresh_cargo);
+                        }
+                        if let (Some(r), Some(c)) = (cached_recipe.as_ref(), cached_cargo.as_ref())
+                            && let Ok(distinct) = plan_stacks_inner(r, c, &[], initial_want, false)
+                            && distinct.covers_one_run
+                            && stock_capped.is_none_or(|most| distinct.planned_runs > most)
+                            && let Ok(dstacks) = materialize_plan(client, &distinct, c, options).await
+                            && !dstacks.is_empty()
+                        {
+                            if let Some(orig) = requested_runs {
+                                try_job["runs"] = json!(orig);
+                            }
+                            try_job["item_ids"] = json!(dstacks);
+                            job = try_job;
+                            active_plan = Some(distinct);
+                            started = client.call("start_job", job.clone()).await;
+                        } else if stock_capped.is_none() {
+                            job = try_job;
+                            active_plan = Some(plan);
+                            started = retried;
+                        }
+                    } else {
+                        job = try_job;
+                        active_plan = Some(plan);
+                        started = retried;
+                    }
+                }
+            }
+        }
+    }
+
     let Some((most, facility_cap)) = started.as_ref().err().and_then(most_runs_limit) else {
+        if let Ok(ref mut val) = started
+            && let Some(sent_runs) = job["runs"].as_u64()
+            && sent_runs < initial_want
+        {
+            let has_more = cached_recipe
+                .as_ref()
+                .zip(cached_cargo.as_ref())
+                .is_some_and(|(recipe, cargo)| {
+                    has_more_stock_after_batch(
+                        recipe,
+                        cargo,
+                        keep,
+                        active_plan.as_ref(),
+                        sent_runs,
+                        !shared_deferral_failed,
+                    )
+                });
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("runs").or_insert_with(|| json!(sent_runs));
+                if !has_more {
+                    obj.insert("clipped_to_stock".into(), json!(true));
+                }
+            }
+        }
         return started;
     };
     job["runs"] = json!(most);
     let mut retried = client.call("start_job", job).await?;
-    let clipped_to_stock = facility_cap.is_none_or(|cap| most < cap);
+    let facility_limited = facility_cap.is_some_and(|cap| most >= cap);
+    let mut clipped_to_stock = !facility_limited;
+    if clipped_to_stock {
+        if cached_recipe.is_none()
+            && let Ok(listed) = client
+                .call("list_recipes", json!({"module_id": module_id, "recipe_id": recipe_id}))
+                .await
+            && let Ok(cargo) = client.call("list_cargo", json!({})).await
+            && let Some(recipe) = listed["recipes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|recipe| recipe["recipe_id"] == recipe_id)
+                .cloned()
+        {
+            cached_recipe = Some(recipe);
+            cached_cargo = Some(cargo);
+        }
+        if let (Some(recipe), Some(cargo)) = (cached_recipe.as_ref(), cached_cargo.as_ref())
+            && has_more_stock_after_batch(
+                recipe,
+                cargo,
+                keep,
+                active_plan.as_ref(),
+                most,
+                !shared_deferral_failed,
+            )
+        {
+            clipped_to_stock = false;
+        }
+    }
     if let Some(obj) = retried.as_object_mut() {
         obj.entry("runs").or_insert_with(|| json!(most));
         if clipped_to_stock {
@@ -416,6 +601,7 @@ fn most_runs_limit(refused: &anyhow::Error) -> Option<(u64, Option<u64>)> {
     Some((most, facility_cap))
 }
 
+#[derive(Clone)]
 struct StackSplit {
     /// Index into `StackPlan::slots` where the newly split stack ID should be inserted.
     slot_index: usize,
@@ -424,7 +610,7 @@ struct StackSplit {
 }
 
 struct StackPlan {
-    /// Per-input stack IDs (in recipe input order); `None` means the input is intentionally left
+    /// Per-input stack IDs (in recipe input order); empty means the input is intentionally left
     /// out of `item_ids` so it draws remaining unallocated stacks of its shared material from cargo.
     slots: Vec<Vec<Value>>,
     /// Optional single stack split needed when a shared material cannot be partitioned with whole stacks.
@@ -433,6 +619,12 @@ struct StackPlan {
     adjusted_runs: Option<u64>,
     /// True when every planned input's qualifying stacks cover at least one full run.
     covers_one_run: bool,
+    /// Minimum floored runs covered across all inputs (capped at `want_runs`).
+    planned_runs: u64,
+    /// Material assigned to each recipe input (including both ends of any shared pair).
+    chosen_materials: Vec<Option<String>>,
+    /// True when at least one input is deferred out of `item_ids` for shared-material partitioning.
+    has_deferred: bool,
 }
 
 #[derive(Clone)]
@@ -609,9 +801,67 @@ fn partition_shared_stacks(
     })
 }
 
+fn material_runs_f64(input: &Value, cargo: &Value, material: &str, stacks: &[RecipeStack<'_>]) -> f64 {
+    let total: f64 = stacks.iter().map(|s| s.qty).sum();
+    let per_run = per_run_kg_for_material(input, cargo, material);
+    if per_run > 0.0 {
+        total / per_run
+    } else {
+        total
+    }
+}
+
+fn material_runs_floored(input: &Value, cargo: &Value, material: &str, stacks: &[RecipeStack<'_>]) -> Option<u64> {
+    let per_run = per_run_kg_for_material(input, cargo, material);
+    if per_run > 0.0 {
+        let total: f64 = stacks.iter().map(|s| s.qty).sum();
+        Some(((total + 1e-6) / per_run).floor().max(0.0) as u64)
+    } else {
+        None
+    }
+}
+
+/// Returns true if deferring `input` out of `item_ids` could let the game consume any kept
+/// material aboard. Kept stacks strictly below 90% of one run cannot cover even a single run, so
+/// the game can never consume them.
+fn input_has_usable_kept(
+    input: &Value,
+    aboard: &BTreeMap<&str, Vec<RecipeStack<'_>>>,
+    cargo: &Value,
+    is_kept: &impl Fn(&str) -> bool,
+) -> bool {
+    let has_volume_req = input["per_run_m3"]
+        .as_f64()
+        .is_some_and(|v| v.is_finite() && v > 0.0);
+    aboard.iter().any(|(&mat, stacks)| {
+        if !is_kept(mat) {
+            return false;
+        }
+        if has_volume_req && density(cargo, mat).is_none() {
+            return true;
+        }
+        let per_run = per_run_kg_for_material(input, cargo, mat);
+        if per_run <= 0.0 {
+            return true;
+        }
+        let total: f64 = stacks.iter().map(|s| s.qty).sum();
+        total >= per_run * 0.9
+    })
+}
+
 /// Plans `item_ids` for `recipe` respecting `keep` (and handling shared-material input collisions
 /// when safe to defer the second sharing input out of `item_ids`).
 fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -> Result<StackPlan> {
+    plan_stacks_inner(recipe, cargo, keep, want_runs, true)
+}
+
+fn plan_stacks_inner(
+    recipe: &Value,
+    cargo: &Value,
+    keep: &[String],
+    want_runs: u64,
+    allow_sharing: bool,
+) -> Result<StackPlan> {
     let inputs = recipe["inputs_per_run"].as_array().map_or(&[][..], Vec::as_slice);
     let is_kept = |material: &str| keep.iter().any(|name| name.trim().eq_ignore_ascii_case(material));
 
@@ -626,18 +876,12 @@ fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -
         input_abords.push(aboard);
     }
 
-    let runs_for = |input: &Value, material: &str, stacks: &[RecipeStack<'_>]| {
-        let volume_m3 = input["per_run_m3"].as_f64();
-        let usual = volume_m3.and_then(|m3| Some(input["per_run"].as_f64()? / m3));
-        let amount: f64 = stacks.iter().map(|stack| stack.qty).sum();
-        amount / usual.map_or(1.0, |usual| density(cargo, material).unwrap_or(usual))
-    };
-
     let mut taken_by: BTreeMap<&str, usize> = BTreeMap::new();
     let mut chosen_material: Vec<Option<&str>> = vec![None; inputs.len()];
     let mut slots: Vec<Vec<Value>> = vec![Vec::new(); inputs.len()];
     let mut shared_pairs: Vec<(usize, usize, &str)> = Vec::new();
     let mut deferred_inputs: BTreeSet<usize> = BTreeSet::new();
+    let item_free = cargo_container_free_by_item(cargo);
 
     // Visit inputs from most constrained (fewest un-kept materials aboard) to least constrained,
     // breaking ties by recipe order, so single-material inputs claim their sole material first
@@ -654,42 +898,211 @@ fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -
     for idx in order {
         let input = &inputs[idx];
         let aboard = &input_abords[idx];
-        let free = aboard
-            .iter()
-            .filter(|(material, _)| !is_kept(material) && !taken_by.contains_key(*material));
-        if let Some((&material, best)) = free.max_by(|a, b| runs_for(input, a.0, a.1).total_cmp(&runs_for(input, b.0, b.1))) {
-            taken_by.insert(material, idx);
-            chosen_material[idx] = Some(material);
-            slots[idx] = best.iter().map(|s| s.id_val.clone()).collect();
-            continue;
-        }
-        // Only share a material with another input if leaving the later input out of `item_ids`
-        // cannot allow the game to pick any kept material aboard for it.
-        let candidate = aboard
-            .iter()
-            .filter(|(material, _)| !is_kept(material) && taken_by.contains_key(*material))
-            .max_by(|a, b| runs_for(input, a.0, a.1).total_cmp(&runs_for(input, b.0, b.1)))
-            .map(|(&material, _)| material);
-        if let Some(material) = candidate
-            && let Some(&other_idx) = taken_by.get(material)
-            && !shared_pairs.iter().any(|(_, _, m)| *m == material)
-        {
-            let (first_idx, second_idx) = if other_idx < idx {
-                (other_idx, idx)
-            } else {
-                (idx, other_idx)
-            };
-            let second_has_kept = input_abords[second_idx].keys().any(|m| is_kept(m));
-            if !second_has_kept {
-                // Keep the earlier input in `item_ids` and defer the later input to cargo.
-                chosen_material[first_idx] = Some(material);
-                chosen_material[second_idx] = None;
-                slots[second_idx].clear();
-                shared_pairs.push((first_idx, second_idx, material));
-                deferred_inputs.insert(second_idx);
-                continue;
+
+        let overlaps_earlier_deferred = |candidate_idx: usize, mat: &str| {
+            deferred_inputs
+                .iter()
+                .any(|&def_idx| def_idx < candidate_idx && input_abords[def_idx].contains_key(mat))
+        };
+
+        let pick_best_free = |target_idx: usize, taken: &BTreeMap<&str, usize>| -> Option<(&str, f64, u64)> {
+            let target_input = &inputs[target_idx];
+            let target_aboard = &input_abords[target_idx];
+            let mut cands: Vec<(&str, f64, u64)> = target_aboard
+                .iter()
+                .filter(|(m, _)| !is_kept(m) && !taken.contains_key(*m))
+                .map(|(&m, st)| {
+                    let rf = material_runs_f64(target_input, cargo, m, st);
+                    let rcap = material_runs_floored(target_input, cargo, m, st)
+                        .unwrap_or(want_runs)
+                        .min(want_runs);
+                    (m, rf, rcap)
+                })
+                .collect();
+            let non_overlap: Vec<_> = cands
+                .iter()
+                .copied()
+                .filter(|(m, _, _)| !overlaps_earlier_deferred(target_idx, m))
+                .collect();
+            if !non_overlap.is_empty() {
+                cands = non_overlap;
+            }
+            cands.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))
+        };
+
+        let best_free = pick_best_free(idx, &taken_by);
+        let best_free_cap = best_free.map_or(0, |(_, _, c)| c);
+
+        // If the best free material does not cover `want_runs`, check whether swapping with an
+        // already-assigned input raises the pair's minimum runs without needing any stack split.
+        let mut best_swap: Option<(usize, &str, &str, u64)> = None;
+        if best_free.is_none() || best_free_cap < want_runs {
+            for (&mat, st) in aboard {
+                if is_kept(mat) || overlaps_earlier_deferred(idx, mat) {
+                    continue;
+                }
+                let Some(&other_idx) = taken_by.get(mat) else {
+                    continue;
+                };
+                if shared_pairs.iter().any(|(_, _, m)| *m == mat) {
+                    continue;
+                }
+                let Some((alt_mat, _, alt_cap)) = pick_best_free(other_idx, &taken_by) else {
+                    continue;
+                };
+                let idx_cap = material_runs_floored(input, cargo, mat, st)
+                    .unwrap_or(want_runs)
+                    .min(want_runs);
+                let old_other_cap = material_runs_floored(
+                    &inputs[other_idx],
+                    cargo,
+                    mat,
+                    &input_abords[other_idx][mat],
+                )
+                .unwrap_or(want_runs)
+                .min(want_runs);
+                let cur_pair = if best_free.is_some() {
+                    best_free_cap.min(old_other_cap)
+                } else {
+                    0
+                };
+                let swap_pair = idx_cap.min(alt_cap);
+                if swap_pair > cur_pair
+                    && best_swap.is_none_or(|(_, _, _, prev)| swap_pair > prev)
+                {
+                    best_swap = Some((other_idx, mat, alt_mat, swap_pair));
+                }
             }
         }
+
+        // Also check whether sharing an already-assigned material (partitioning its stacks so the
+        // earlier input gets explicit `item_ids` and the later draws from cargo) covers strictly
+        // more runs than `best_free` / `best_swap`, while never risking any usable kept material.
+        let mut best_share: Option<(usize, usize, &str, u64, bool)> = None;
+        if allow_sharing && (best_free.is_none() || best_free_cap < want_runs) {
+            let existing_needs_split = shared_pairs.iter().any(|&(fa, fb, m)| {
+                let st = &input_abords[fa][m];
+                let pa = per_run_kg_for_material(&inputs[fa], cargo, m);
+                let pb = per_run_kg_for_material(&inputs[fb], cargo, m);
+                let tot: f64 = st.iter().map(|s| s.qty).sum();
+                let eff = if pa + pb > 0.0 {
+                    ((tot + 1e-6) / (pa + pb)).floor().max(0.0).min(want_runs as f64)
+                } else {
+                    want_runs as f64
+                };
+                partition_shared_stacks(st, pa * eff, pb * eff, &item_free)
+                    .is_some_and(|p| p.split.is_some())
+            });
+            for &mat in aboard.keys() {
+                if is_kept(mat) {
+                    continue;
+                }
+                let Some(&other_idx) = taken_by.get(mat) else {
+                    continue;
+                };
+                if shared_pairs.iter().any(|(_, _, m)| *m == mat) {
+                    continue;
+                }
+                let (first_idx, second_idx) = if other_idx < idx {
+                    (other_idx, idx)
+                } else {
+                    (idx, other_idx)
+                };
+                if input_has_usable_kept(&inputs[second_idx], &input_abords[second_idx], cargo, &is_kept) {
+                    continue;
+                }
+                // Check no already-assigned later input overlaps `second_idx`.
+                let later_overlaps = chosen_material
+                    .iter()
+                    .enumerate()
+                    .skip(second_idx + 1)
+                    .any(|(_, m)| m.is_some_and(|lm| input_abords[second_idx].contains_key(lm)));
+                if later_overlaps {
+                    continue;
+                }
+                let stacks = &input_abords[first_idx][mat];
+                let per_a = per_run_kg_for_material(&inputs[first_idx], cargo, mat);
+                let per_b = per_run_kg_for_material(&inputs[second_idx], cargo, mat);
+                let total: f64 = stacks.iter().map(|s| s.qty).sum();
+                let shared_runs = if per_a + per_b > 0.0 {
+                    ((total + 1e-6) / (per_a + per_b)).floor().max(0.0) as u64
+                } else {
+                    want_runs
+                };
+                let shared_cap = shared_runs.min(want_runs);
+                let old_other_cap = material_runs_floored(
+                    &inputs[other_idx],
+                    cargo,
+                    mat,
+                    &input_abords[other_idx][mat],
+                )
+                .unwrap_or(want_runs)
+                .min(want_runs);
+                let cur_pair = if best_free.is_some() {
+                    best_free_cap.min(old_other_cap)
+                } else {
+                    0
+                };
+                // When a free material exists, only share if sharing strictly beats both free and
+                // swap AND can actually partition stacks without exceeding the 1-split budget.
+                if best_free.is_some() {
+                    if shared_cap <= cur_pair || shared_cap == 0 {
+                        continue;
+                    }
+                    let Some(part) = partition_shared_stacks(
+                        stacks,
+                        per_a * shared_cap as f64,
+                        per_b * shared_cap as f64,
+                        &item_free,
+                    ) else {
+                        continue;
+                    };
+                    if part.split.is_some() && existing_needs_split {
+                        continue;
+                    }
+                }
+                if best_share.is_none_or(|(_, _, _, prev_cap, _)| shared_cap > prev_cap) {
+                    best_share = Some((first_idx, second_idx, mat, shared_cap, shared_runs > 0));
+                }
+            }
+        }
+
+        // Prefer swap over share on ties (no split/auto-pick), and prefer share over free only
+        // when share strictly beats free (or when no free material exists).
+        let swap_score = best_swap.map_or(0, |(_, _, _, s)| s);
+        let share_score = best_share.map_or(0, |(_, _, _, s, _)| s);
+
+        if let Some((other_idx, mat, alt_mat, _)) = best_swap
+            && swap_score >= share_score
+        {
+            taken_by.insert(alt_mat, other_idx);
+            chosen_material[other_idx] = Some(alt_mat);
+            slots[other_idx] = input_abords[other_idx][alt_mat]
+                .iter()
+                .map(|s| s.id_val.clone())
+                .collect();
+            taken_by.insert(mat, idx);
+            chosen_material[idx] = Some(mat);
+            slots[idx] = input_abords[idx][mat].iter().map(|s| s.id_val.clone()).collect();
+            continue;
+        }
+        if let Some((first_idx, second_idx, mat, _, _)) = best_share
+            && (best_free.is_none() || share_score > best_free_cap)
+        {
+            chosen_material[first_idx] = Some(mat);
+            chosen_material[second_idx] = None;
+            slots[second_idx].clear();
+            shared_pairs.push((first_idx, second_idx, mat));
+            deferred_inputs.insert(second_idx);
+            continue;
+        }
+        if let Some((mat, _, _)) = best_free {
+            taken_by.insert(mat, idx);
+            chosen_material[idx] = Some(mat);
+            slots[idx] = input_abords[idx][mat].iter().map(|s| s.id_val.clone()).collect();
+            continue;
+        }
+
         let left_out = aboard.keys().map(|material| match is_kept(material) {
             true => format!("{material} is to be kept"),
             false => format!("{material} goes into another input"),
@@ -724,10 +1137,17 @@ fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -
         }
     }
 
-    let item_free = cargo_container_free_by_item(cargo);
+    let mut chosen_materials: Vec<Option<String>> = chosen_material
+        .iter()
+        .map(|m| m.map(str::to_owned))
+        .collect();
     let mut split: Option<StackSplit> = None;
     let mut adjusted_runs: Option<u64> = None;
-    for (first_idx, second_idx, material) in shared_pairs {
+    let mut planned_runs = if inputs.is_empty() { 0 } else { want_runs };
+
+    for &(first_idx, second_idx, material) in &shared_pairs {
+        chosen_materials[first_idx] = Some(material.to_owned());
+        chosen_materials[second_idx] = Some(material.to_owned());
         let stacks = &input_abords[first_idx][material];
         let per_a = per_run_kg_for_material(&inputs[first_idx], cargo, material);
         let per_b = per_run_kg_for_material(&inputs[second_idx], cargo, material);
@@ -735,7 +1155,7 @@ fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -
         let eff_runs = if total + 1e-6 >= (per_a + per_b) * want_runs as f64 {
             want_runs
         } else if per_a + per_b > 0.0 {
-            let max_r = (total / (per_a + per_b)).floor() as u64;
+            let max_r = ((total + 1e-6) / (per_a + per_b)).floor().max(0.0) as u64;
             if max_r == 0 {
                 bail!(
                     "not enough {material} aboard ({total:.1} kg) for both shared inputs of {} ({:.1} + {:.1} kg)",
@@ -749,6 +1169,7 @@ fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -
         } else {
             want_runs
         };
+        planned_runs = planned_runs.min(eff_runs);
         let SharedPartition {
             whole,
             split: maybe_split,
@@ -779,29 +1200,170 @@ fn plan_stacks(recipe: &Value, cargo: &Value, keep: &[String], want_runs: u64) -
         }
     }
 
-    let mut covers_one_run = !inputs.is_empty();
     for (idx, mat) in chosen_material.iter().enumerate() {
-        if deferred_inputs.contains(&idx) {
+        if deferred_inputs.contains(&idx) || shared_pairs.iter().any(|&(f, _, _)| f == idx) {
             continue;
         }
-        if let Some(material) = mat {
-            let total: f64 = input_abords[idx]
-                .get(material)
-                .map_or(0.0, |st| st.iter().map(|s| s.qty).sum());
-            let need = per_run_kg_for_material(&inputs[idx], cargo, material);
-            if need > 0.0 && total + 1e-6 < need {
-                covers_one_run = false;
-                break;
-            }
+        if let Some(material) = mat
+            && let Some(st) = input_abords[idx].get(material)
+            && let Some(runs_cov) = material_runs_floored(&inputs[idx], cargo, material, st)
+        {
+            planned_runs = planned_runs.min(runs_cov);
         }
     }
+
+    let covers_one_run = !inputs.is_empty() && planned_runs >= 1;
+    let has_deferred = !deferred_inputs.is_empty();
 
     Ok(StackPlan {
         slots,
         split,
         adjusted_runs,
         covers_one_run,
+        planned_runs,
+        chosen_materials,
+        has_deferred,
     })
+}
+
+/// Checks whether at least one additional run of `recipe` remains possible after a `started_runs`
+/// batch consumes its inputs, using other allowed materials or remaining shared stacks aboard.
+fn has_more_stock_after_batch(
+    recipe: &Value,
+    cargo: &Value,
+    keep: &[String],
+    plan: Option<&StackPlan>,
+    started_runs: u64,
+    allow_sharing: bool,
+) -> bool {
+    let Some(inputs) = recipe["inputs_per_run"].as_array() else {
+        return false;
+    };
+    if inputs.is_empty() || started_runs == 0 {
+        return false;
+    }
+    let is_kept = |material: &str| keep.iter().any(|name| name.trim().eq_ignore_ascii_case(material));
+
+    // Estimate kg consumed per material across the recipe's inputs and mark any bottleneck
+    // material that the server just exhausted (runs <= started_runs) as fully depleted so small
+    // density-estimate differences never loop on the same exhausted material.
+    let mut consumed_kg: BTreeMap<String, f64> = BTreeMap::new();
+    let mut exhausted: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(plan) = plan {
+        for (idx, input) in inputs.iter().enumerate() {
+            let Some(mat) = plan.chosen_materials.get(idx).and_then(|m| m.as_deref()) else {
+                continue;
+            };
+            let per_run = per_run_kg_for_material(input, cargo, mat);
+            if per_run > 0.0 {
+                *consumed_kg.entry(mat.to_owned()).or_default() += per_run * started_runs as f64;
+            }
+            let total: f64 = input["stacks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(parse_recipe_stack)
+                .filter(|(m, _)| *m == mat)
+                .map(|(_, s)| s.qty)
+                .sum();
+            let est_runs = if per_run > 0.0 {
+                ((total + 1e-6) / per_run).floor().max(0.0) as u64
+            } else {
+                u64::MAX
+            };
+            if est_runs <= started_runs.saturating_add(1) {
+                exhausted.insert(mat.to_owned());
+            }
+            // If this input was deferred and the server capped below our planned shared runs,
+            // also mark any un-kept material on this input whose stock matched `started_runs`.
+            if plan.slots.get(idx).is_some_and(Vec::is_empty) && started_runs < plan.planned_runs {
+                let mut by_mat: BTreeMap<&str, f64> = BTreeMap::new();
+                for stack in input["stacks"].as_array().into_iter().flatten() {
+                    if let Some((m, parsed)) = parse_recipe_stack(stack)
+                        && !is_kept(m)
+                    {
+                        *by_mat.entry(m).or_default() += parsed.qty;
+                    }
+                }
+                for (m, tot) in by_mat {
+                    let pr = per_run_kg_for_material(input, cargo, m);
+                    if pr > 0.0 {
+                        let r = ((tot + 1e-6) / pr).floor().max(0.0) as u64;
+                        if r <= started_runs.saturating_add(1) {
+                            exhausted.insert(m.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Auto-picked batch (`keep` empty): mark any un-kept material covering `<= started_runs + 1`
+        // as exhausted (the likely bottleneck the game picked) and subtract `started_runs` from
+        // the largest single remaining material on inputs without a matching bottleneck.
+        for input in inputs {
+            let mut by_mat: BTreeMap<&str, f64> = BTreeMap::new();
+            for stack in input["stacks"].as_array().into_iter().flatten() {
+                if let Some((m, parsed)) = parse_recipe_stack(stack)
+                    && !is_kept(m)
+                {
+                    *by_mat.entry(m).or_default() += parsed.qty;
+                }
+            }
+            let mut hit_bottleneck = false;
+            for (&m, &tot) in &by_mat {
+                let pr = per_run_kg_for_material(input, cargo, m);
+                if pr > 0.0 {
+                    let r = ((tot + 1e-6) / pr).floor().max(0.0) as u64;
+                    if r >= started_runs.saturating_sub(1) && r <= started_runs.saturating_add(1) {
+                        exhausted.insert(m.to_owned());
+                        hit_bottleneck = true;
+                    }
+                }
+            }
+            if !hit_bottleneck
+                && let Some((&m, _)) = by_mat.iter().max_by(|a, b| a.1.total_cmp(b.1))
+            {
+                let pr = per_run_kg_for_material(input, cargo, m);
+                if pr > 0.0 {
+                    *consumed_kg.entry(m.to_owned()).or_default() += pr * started_runs as f64;
+                }
+            }
+        }
+    }
+
+    let mut remaining = recipe.clone();
+    if let Some(rem_inputs) = remaining["inputs_per_run"].as_array_mut() {
+        for input in rem_inputs {
+            let Some(stacks) = input["stacks"].as_array_mut() else {
+                continue;
+            };
+            let mut rem_to_drain = consumed_kg.clone();
+            let mut kept_stacks = Vec::with_capacity(stacks.len());
+            for mut st in stacks.drain(..) {
+                let mat = st["type_name"].as_str().unwrap_or("").to_owned();
+                if exhausted.contains(&mat) {
+                    continue;
+                }
+                if let Some(drain) = rem_to_drain.get_mut(&mat)
+                    && *drain > 0.0
+                    && let Some(qty) = st["quantity"].as_f64()
+                {
+                    if qty <= *drain + 1e-6 {
+                        *drain = (*drain - qty).max(0.0);
+                        continue;
+                    }
+                    st["quantity"] = json!(qty - *drain);
+                    *drain = 0.0;
+                }
+                kept_stacks.push(st);
+            }
+            *stacks = kept_stacks;
+        }
+    }
+
+    plan_stacks_inner(&remaining, cargo, keep, 1, allow_sharing)
+        .is_ok_and(|next_plan| next_plan.covers_one_run)
 }
 
 /// Fallback planner when `keep` is empty and the game refused `start_job` without `item_ids`:
@@ -828,11 +1390,12 @@ fn plan_auto_pick_fallback(recipe: &Value, cargo: &Value, want_runs: u64) -> Res
 
 async fn materialize_plan(
     client: &mut impl GhostClient,
-    mut plan: StackPlan,
+    plan: &StackPlan,
     cargo: &Value,
     options: &RunOptions,
 ) -> Result<Vec<Value>> {
-    if let Some(split) = plan.split.take() {
+    let mut slots = plan.slots.clone();
+    if let Some(split) = plan.split.as_ref() {
         let answer = match client
             .call(
                 "split_stack",
@@ -895,9 +1458,9 @@ async fn materialize_plan(
             .as_u64()
             .or_else(|| answer["new_item_id"].as_str()?.parse().ok())
             .with_context(|| format!("split_stack named no new_item_id: {answer}"))?;
-        plan.slots[split.slot_index].push(json!(new_id));
+        slots[split.slot_index].push(json!(new_id));
     }
-    Ok(plan.slots.into_iter().flatten().collect())
+    Ok(slots.into_iter().flatten().collect())
 }
 
 /// The stacks for a job of `recipe`, as listed for the facility, without the materials that `keep` names.
@@ -1924,7 +2487,12 @@ pub(crate) mod tests {
             client.set_default("start_job", json!({"started": true}));
             client.push_error("start_job", gmind_client::GameError::new(-32000, "game_error", refusal));
             let done = start_job(&mut client, &json!(7), 18, Some(req), &[], &RunOptions::default()).await;
-            let sent: Vec<_> = client.history().iter().map(|call| call.arguments["runs"].as_u64().unwrap()).collect();
+            let sent: Vec<_> = client
+                .history()
+                .iter()
+                .filter(|call| call.command == "start_job")
+                .map(|call| call.arguments["runs"].as_u64().unwrap())
+                .collect();
             assert_eq!((sent, done.is_ok()), (expected_runs, expected_clipped.is_some()), "{refusal}");
             if let Some(want_clip) = expected_clipped {
                 let val = done.unwrap();
@@ -2716,5 +3284,354 @@ pub(crate) mod tests {
             short.history().iter().filter(|c| c.command == "start_job").count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn start_job_shares_abundant_material_and_continues_across_alternate_materials_before_clipping() {
+        let opts = RunOptions::default();
+        let keep = vec!["Tetrataenite".to_owned(), "Platinoids".to_owned()];
+
+        let make_r69 = |ni_stacks: Value, sch_kg: f64, pyr_kg: f64, tetra_kg: f64, plat_kg: f64| {
+            let mut input0 = ni_stacks.as_array().cloned().unwrap_or_default();
+            if tetra_kg > 0.0 {
+                input0.push(json!({"item_id": 9001, "type_name": "Tetrataenite", "quantity": tetra_kg}));
+            }
+            if plat_kg > 0.0 {
+                input0.push(json!({"item_id": 9002, "type_name": "Platinoids", "quantity": plat_kg}));
+            }
+            let mut input1 = ni_stacks.as_array().cloned().unwrap_or_default();
+            if sch_kg > 0.0 {
+                input1.push(json!({"item_id": 5002, "type_name": "Schreibersite", "quantity": sch_kg}));
+            }
+            if pyr_kg > 0.0 {
+                input1.push(json!({"item_id": 5003, "type_name": "Pyroxene", "quantity": pyr_kg}));
+            }
+            if tetra_kg > 0.0 {
+                input1.push(json!({"item_id": 9001, "type_name": "Tetrataenite", "quantity": tetra_kg}));
+            }
+            if plat_kg > 0.0 {
+                input1.push(json!({"item_id": 9002, "type_name": "Platinoids", "quantity": plat_kg}));
+            }
+            json!({"recipes": [{
+                "recipe_id": 69,
+                "name": "Structural Plate",
+                "inputs_per_run": [
+                    {"name": "Any item carrying: Structural", "per_run": 1353.36, "per_run_m3": 0.17047, "stacks": input0},
+                    {"name": "Any item carrying: Reinforcement", "per_run": 205.3, "per_run_m3": 0.05682, "stacks": input1},
+                ]
+            }]})
+        };
+        let cargo_for = |ni_kg: f64, sch_kg: f64, pyr_kg: f64, tetra_kg: f64, plat_kg: f64| {
+            let mut items = vec![
+                json!({"item_id": 5001, "container_id": 1, "type_name": "Nickel-iron", "quantity": ni_kg, "volume": ni_kg / 7940.0}),
+            ];
+            if sch_kg > 0.0 {
+                items.push(json!({"item_id": 5002, "container_id": 1, "type_name": "Schreibersite", "quantity": sch_kg, "volume": sch_kg / 7100.0}));
+            }
+            if pyr_kg > 0.0 {
+                items.push(json!({"item_id": 5003, "container_id": 1, "type_name": "Pyroxene", "quantity": pyr_kg, "volume": pyr_kg / 3200.0}));
+            }
+            if tetra_kg > 0.0 {
+                items.push(json!({"item_id": 9001, "container_id": 1, "type_name": "Tetrataenite", "quantity": tetra_kg, "volume": tetra_kg / 8290.0}));
+            }
+            if plat_kg > 0.0 {
+                items.push(json!({"item_id": 9002, "container_id": 1, "type_name": "Platinoids", "quantity": plat_kg, "volume": plat_kg / 18640.0}));
+            }
+            json!({
+                "containers": [{"container_id": 1, "free": 50.0, "dedicated": false}],
+                "items": items,
+            })
+        };
+
+        // 1. 60 runs requested with 417,580 kg Nickel-iron, 10,206 kg Schreibersite (25 runs),
+        //    1,039 kg Pyroxene (5 runs), and kept Tetrataenite (274 kg < 1 run) + Platinoids (130 kg < 1 run):
+        //    shares Nickel-iron (splitting ~82t off for input 0) so all 60 runs start in one job.
+        let mut shared = MockClient::new();
+        shared.set_default(
+            "list_recipes",
+            make_r69(
+                json!([{"item_id": 5001, "type_name": "Nickel-iron", "quantity": 417580.0}]),
+                10206.0,
+                1039.0,
+                274.0,
+                130.0,
+            ),
+        );
+        shared.set_default("list_cargo", cargo_for(417580.0, 10206.0, 1039.0, 274.0, 130.0));
+        shared.set_default("split_stack", json!({"new_item_id": 5999}));
+        shared.set_default("start_job", json!({"started": true, "runs": 60}));
+        let res = start_job(&mut shared, &json!(7), 69, Some(60), &keep, &opts)
+            .await
+            .unwrap();
+        assert_eq!(res["runs"], json!(60));
+        assert!(res.get("clipped_to_stock").is_none());
+        let split_call = shared.history().iter().find(|c| c.command == "split_stack").unwrap();
+        let split_qty = split_call.arguments["quantity"].as_f64().unwrap();
+        assert!(
+            (81_000.0..=83_000.0).contains(&split_qty),
+            "expected ~82t Nickel-iron split for 60 runs, got {split_qty}"
+        );
+        let start_call = shared.history().iter().rfind(|c| c.command == "start_job").unwrap();
+        assert_eq!(start_call.arguments["runs"], json!(60));
+        assert_eq!(start_call.arguments["item_ids"], json!([5999]));
+
+        // 2. If server auto-pick on the deferred slot hits a short kept stack, start_job re-fetches
+        //    recipes/cargo, falls back to explicit distinct stacks (Nickel-iron + Schreibersite),
+        //    starts 25 runs, and leaves clipped_to_stock FALSE because Pyroxene (5 runs) remains.
+        let mut fallback = MockClient::new();
+        fallback.push_reply(
+            "list_recipes",
+            make_r69(
+                json!([{"item_id": 5001, "type_name": "Nickel-iron", "quantity": 417580.0}]),
+                10206.0,
+                1039.0,
+                274.0,
+                130.0,
+            ),
+        );
+        fallback.set_default(
+            "list_recipes",
+            make_r69(
+                json!([
+                    {"item_id": 5001, "type_name": "Nickel-iron", "quantity": 335580.0},
+                    {"item_id": 5999, "type_name": "Nickel-iron", "quantity": 82000.0},
+                ]),
+                10206.0,
+                1039.0,
+                274.0,
+                130.0,
+            ),
+        );
+        fallback.set_default("list_cargo", cargo_for(417580.0, 10206.0, 1039.0, 274.0, 130.0));
+        fallback.set_default("split_stack", json!({"new_item_id": 5999}));
+        fallback.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "The stacks picked cover not even one run: Any item carrying: Reinforcement drew Tetrataenite (274 of 471 kg a run: short)",
+            ),
+        );
+        fallback.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "60 runs is more than these stacks allow here: at most 25 (each input takes one material, drawn from every stack of it the job lists, and the facility caps the runs at 1000)",
+            ),
+        );
+        fallback.set_default("start_job", json!({"started": true}));
+        let res = start_job(&mut fallback, &json!(7), 69, Some(60), &keep, &opts)
+            .await
+            .unwrap();
+        assert_eq!(res["runs"], json!(25));
+        assert!(
+            res.get("clipped_to_stock").is_none(),
+            "Pyroxene still covers 5 more runs, so batch 1 must not clip: {res}"
+        );
+        let start_calls: Vec<_> = fallback
+            .history()
+            .iter()
+            .filter(|c| c.command == "start_job")
+            .collect();
+        assert_eq!(start_calls.len(), 3);
+        assert_eq!(start_calls[2].arguments["runs"], json!(25));
+        assert_eq!(start_calls[2].arguments["item_ids"], json!([5001, 5999, 5002]));
+
+        // 3. When kept Tetrataenite covers >= 1 run (1,000 kg), never defer input 1 (protects keep).
+        //    Batch 1 runs 25 on Schreibersite with clipped_to_stock=false (Pyroxene remains);
+        //    Batch 2 runs 5 on Pyroxene with clipped_to_stock=true (no allowed material remains).
+        let mut usable_kept = MockClient::new();
+        usable_kept.set_default(
+            "list_recipes",
+            make_r69(
+                json!([{"item_id": 5001, "type_name": "Nickel-iron", "quantity": 417580.0}]),
+                10206.0,
+                1039.0,
+                1000.0,
+                130.0,
+            ),
+        );
+        usable_kept.set_default("list_cargo", cargo_for(417580.0, 10206.0, 1039.0, 1000.0, 130.0));
+        usable_kept.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "60 runs is more than these stacks allow here: at most 25 (each input takes one material, drawn from every stack of it the job lists, and the facility caps the runs at 1000)",
+            ),
+        );
+        usable_kept.set_default("start_job", json!({"started": true}));
+        let batch1 = start_job(&mut usable_kept, &json!(7), 69, Some(60), &keep, &opts)
+            .await
+            .unwrap();
+        assert!(
+            usable_kept.history().iter().all(|c| c.command != "split_stack"),
+            "must never defer/split when kept Tetrataenite covers >= 1 run"
+        );
+        assert_eq!(batch1["runs"], json!(25));
+        assert!(
+            batch1.get("clipped_to_stock").is_none(),
+            "Pyroxene remains, so batch 1 must continue: {batch1}"
+        );
+
+        let mut last_batch = MockClient::new();
+        last_batch.set_default(
+            "list_recipes",
+            make_r69(
+                json!([{"item_id": 5001, "type_name": "Nickel-iron", "quantity": 383746.0}]),
+                120.0,
+                1039.0,
+                1000.0,
+                130.0,
+            ),
+        );
+        last_batch.set_default("list_cargo", cargo_for(383746.0, 120.0, 1039.0, 1000.0, 130.0));
+        last_batch.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "game_error",
+                "35 runs is more than these stacks allow here: at most 5 (each input takes one material, drawn from every stack of it the job lists, and the facility caps the runs at 1000)",
+            ),
+        );
+        last_batch.set_default("start_job", json!({"started": true}));
+        let batch2 = start_job(&mut last_batch, &json!(7), 69, Some(35), &keep, &opts)
+            .await
+            .unwrap();
+        assert_eq!(batch2["runs"], json!(5));
+        assert_eq!(
+            batch2["clipped_to_stock"],
+            json!(true),
+            "only when all allowed materials are exhausted should batch clip: {batch2}"
+        );
+
+        // 4. Input swap: Input 0 has Nickel-iron (100 runs) + Copper (60 runs), Input 1 has
+        //    Nickel-iron (100 runs) + Schreibersite (25 runs) -> swaps Input 0 to Copper and
+        //    Input 1 to Nickel-iron so all 60 runs run in one job without splitting.
+        let mut swap_client = MockClient::new();
+        swap_client.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 69,
+                "name": "Structural Plate",
+                "inputs_per_run": [
+                    {
+                        "name": "Structural",
+                        "per_run": 1000.0,
+                        "stacks": [
+                            {"item_id": 101, "type_name": "Nickel-iron", "quantity": 100_000.0},
+                            {"item_id": 102, "type_name": "Copper", "quantity": 60_000.0},
+                        ]
+                    },
+                    {
+                        "name": "Reinforcement",
+                        "per_run": 500.0,
+                        "stacks": [
+                            {"item_id": 101, "type_name": "Nickel-iron", "quantity": 100_000.0},
+                            {"item_id": 103, "type_name": "Schreibersite", "quantity": 12_500.0},
+                        ]
+                    }
+                ]
+            }]}),
+        );
+        swap_client.set_default("list_cargo", json!({"items": []}));
+        swap_client.set_default("start_job", json!({"started": true, "runs": 60}));
+        start_job(&mut swap_client, &json!(7), 69, Some(60), &keep, &opts)
+            .await
+            .unwrap();
+        let swap_call = swap_client.history().iter().rfind(|c| c.command == "start_job").unwrap();
+        assert_eq!(swap_call.arguments["item_ids"], json!([102, 101]));
+        assert!(swap_client.history().iter().all(|c| c.command != "split_stack"));
+
+        // 5. Shared adjusted_runs below initial_want:
+        //    (a) 50 shared runs of Nickel-iron + 25 runs of Schreibersite with 80 requested and no
+        //        other Structural material left after Nickel-iron is exhausted -> starts 50 and
+        //        sets clipped_to_stock=true so arbiter finishes cleanly instead of failing batch 2.
+        let mut adj_exhausted = MockClient::new();
+        let ni_50 = 50.0 * (0.17047 + 0.05682) * 7940.0 + 10.0;
+        adj_exhausted.set_default(
+            "list_recipes",
+            make_r69(
+                json!([{"item_id": 5001, "type_name": "Nickel-iron", "quantity": ni_50}]),
+                10206.0,
+                0.0,
+                274.0,
+                130.0,
+            ),
+        );
+        adj_exhausted.set_default("list_cargo", cargo_for(ni_50, 10206.0, 0.0, 274.0, 130.0));
+        adj_exhausted.set_default("split_stack", json!({"new_item_id": 5999}));
+        adj_exhausted.set_default("start_job", json!({"started": true}));
+        let res_exhausted = start_job(&mut adj_exhausted, &json!(7), 69, Some(80), &keep, &opts)
+            .await
+            .unwrap();
+        assert_eq!(res_exhausted["runs"], json!(50));
+        assert_eq!(
+            res_exhausted["clipped_to_stock"],
+            json!(true),
+            "exhausted adjusted_runs batch must clip to stock: {res_exhausted}"
+        );
+
+        //    (b) Same 50 shared runs of Nickel-iron, but Copper (30 runs) + Schreibersite (25 runs)
+        //        remain for a follow-up batch -> starts 50 and leaves clipped_to_stock unset.
+        let mut adj_more = MockClient::new();
+        let mut r69_with_copper = make_r69(
+            json!([{"item_id": 5001, "type_name": "Nickel-iron", "quantity": ni_50}]),
+            10206.0,
+            0.0,
+            274.0,
+            130.0,
+        );
+        r69_with_copper["recipes"][0]["inputs_per_run"][0]["stacks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"item_id": 5004, "type_name": "Copper", "quantity": 45_000.0}));
+        let mut cargo_with_copper = cargo_for(ni_50, 10206.0, 0.0, 274.0, 130.0);
+        cargo_with_copper["items"].as_array_mut().unwrap().push(json!({
+            "item_id": 5004,
+            "container_id": 1,
+            "type_name": "Copper",
+            "quantity": 45_000.0,
+            "volume": 45_000.0 / 8960.0,
+        }));
+        adj_more.set_default("list_recipes", r69_with_copper);
+        adj_more.set_default("list_cargo", cargo_with_copper);
+        adj_more.set_default("split_stack", json!({"new_item_id": 5999}));
+        adj_more.set_default("start_job", json!({"started": true}));
+        let res_more = start_job(&mut adj_more, &json!(7), 69, Some(80), &keep, &opts)
+            .await
+            .unwrap();
+        assert_eq!(res_more["runs"], json!(50));
+        assert!(
+            res_more.get("clipped_to_stock").is_none(),
+            "Copper + Schreibersite remain for batch 2, so batch 1 must continue: {res_more}"
+        );
+
+        // 6. Unknown density for a kept material on a per_run_m3 input conservatively refuses to
+        //    defer/share input 1 so kept stacks cannot be misclassified as < 1 run.
+        let mut unknown_dens = MockClient::new();
+        unknown_dens.set_default(
+            "list_recipes",
+            make_r69(
+                json!([{"item_id": 5001, "type_name": "Nickel-iron", "quantity": 417580.0}]),
+                10206.0,
+                0.0,
+                150.0,
+                0.0,
+            ),
+        );
+        // Cargo omits Tetrataenite volume so density("Tetrataenite") is None.
+        unknown_dens.set_default("list_cargo", cargo_for(417580.0, 10206.0, 0.0, 0.0, 0.0));
+        unknown_dens.set_default("start_job", json!({"started": true}));
+        start_job(&mut unknown_dens, &json!(7), 69, Some(60), &keep, &opts)
+            .await
+            .unwrap();
+        assert!(
+            unknown_dens.history().iter().all(|c| c.command != "split_stack"),
+            "unknown kept-material density must never defer/split input 1"
+        );
+        let call = unknown_dens.history().iter().rfind(|c| c.command == "start_job").unwrap();
+        assert_eq!(call.arguments["item_ids"], json!([5001, 5002]));
     }
 }
