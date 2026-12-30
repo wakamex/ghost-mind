@@ -1,7 +1,7 @@
 //! Flights that the game guides, watched until they end or something comes up.
 
 use crate::exec::ExecContext;
-use crate::exec::combat::helm::{self, LOOK as HELM_LOOK, shows_leap};
+use crate::exec::combat::helm::{self, LOOK as HELM_LOOK, StillNose, shows_leap};
 use crate::exec::dock::{docked, undock};
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
@@ -363,33 +363,7 @@ struct ManualFlightState {
     held: Held,
     throttle: f64,
     leap_since: Option<Instant>,
-    /// The nose as the held keys have left it, and since when.
-    nose_still: Option<(Instant, Vec3)>,
-}
-
-/// The game can go on reporting held keys that turn the ship no more, for example where it was still
-/// stopping the ship when they came. A nose that moves less than `STILL_RAD` in this time is not turning.
-const STILL_AFTER: Duration = Duration::from_secs(1);
-const STILL_RAD: f64 = 2e-4;
-/// A heavy ship may turn less than that on a key held lighter than this.
-const TURNS_FOR_SURE: f64 = 0.2;
-
-impl ManualFlightState {
-    /// Whether the ship does not answer the keys that it holds. A Leap turns it too slowly to tell.
-    fn is_stuck(&mut self, now: Instant, nose: Vec3) -> bool {
-        let Keys { pitch, yaw } = self.held.keys;
-        if self.held.leap || pitch.abs().max(yaw.abs()) < TURNS_FOR_SURE {
-            self.nose_still = None;
-            return false;
-        }
-        match self.nose_still {
-            Some((since, was)) if norm(sub(nose, was)) < STILL_RAD => now.saturating_duration_since(since) >= STILL_AFTER,
-            _ => {
-                self.nose_still = Some((now, nose));
-                false
-            }
-        }
-    }
+    still_nose: StillNose,
 }
 
 fn manual_keys_json(keys: Keys) -> Value {
@@ -770,9 +744,9 @@ async fn rendezvous_loop(
         }
 
         // The order stays the same for a ship that does not turn, and would not be sent again.
-        if state.is_stuck(asked, ship_nose) {
+        if state.still_nose.is_stuck(state.held.keys, state.held.leap || shows_leap(&ship_state), asked, ship_nose) {
             release_manual_flight(client, leap_id, state, false).await;
-            (state.nose_still, model) = (None, None);
+            (state.still_nose, model) = (StillNose::default(), None);
             // The game needs a moment in Assisted Flight before manual flight counts as begun anew.
             wait_for_collision(client, HELM_LOOK).await?;
             continue;
@@ -1516,23 +1490,6 @@ mod tests {
             // Once for the flight, and once more where the keys were dead.
             assert_eq!(game.taken_in_hand, 1 + usize::from(keys_dead));
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_a_ship_that_has_to_turn_and_does_not_is_stuck() {
-        let begun = Instant::now();
-        let is_stuck = |keys, leap, turned: f64| {
-            let mut state = ManualFlightState { held: Held { keys, leap, ..Held::default() }, ..Default::default() };
-            let first = state.is_stuck(begun, [0.0, 0.0, 1.0]);
-            assert!(!first);
-            state.is_stuck(begun + STILL_AFTER, [turned, 0.0, 1.0])
-        };
-        let full = Keys { pitch: 0.0, yaw: -1.0 };
-        assert!(is_stuck(full, false, 0.0));
-        assert!(!is_stuck(full, false, 1e-3));
-        assert!(!is_stuck(full, true, 0.0));
-        assert!(!is_stuck(Keys { pitch: 0.05, yaw: 0.0 }, false, 0.0));
-        assert!(!is_stuck(Keys::default(), false, 0.0));
     }
 
     #[tokio::test(start_paused = true)]

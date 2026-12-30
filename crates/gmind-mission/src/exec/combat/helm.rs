@@ -236,9 +236,39 @@ pub(crate) fn shows_leap(state: &Value) -> bool {
     state["max_speed"].as_f64().is_some_and(|max_mps| max_mps > 500.0)
 }
 
+/// The nose as the held keys have left it, and since when.
+#[derive(Default)]
+pub(crate) struct StillNose(Option<(Instant, Vec3)>);
+
+/// The game can go on reporting held keys that turn the ship no more, for example where it was still stopping the ship
+/// when they came. A nose that moves less than `STILL_RAD` in this time is not turning.
+const STILL_AFTER: Duration = Duration::from_secs(1);
+const STILL_RAD: f64 = 2e-4;
+/// A heavy ship may turn less than that on a key held lighter than this.
+const TURNS_FOR_SURE: f64 = 0.2;
+
+impl StillNose {
+    /// Whether the ship does not answer the keys that it holds. A Leap turns it too slowly to tell.
+    pub(crate) fn is_stuck(&mut self, held: Keys, leaps: bool, now: Instant, nose: Vec3) -> bool {
+        if leaps || held.pitch.abs().max(held.yaw.abs()) < TURNS_FOR_SURE {
+            self.0 = None;
+            return false;
+        }
+        match self.0 {
+            Some((since, was)) if norm(sub(nose, was)) < STILL_RAD => now.saturating_duration_since(since) >= STILL_AFTER,
+            _ => {
+                self.0 = Some((now, nose));
+                false
+            }
+        }
+    }
+}
+
 /// The orders that a look calls for, each only where it changes what the ship holds.
 #[derive(Debug, Default)]
 pub(crate) struct Orders {
+    /// Whether to let go of keys that the ship does not answer. The next look takes it in hand again.
+    lets_go: bool,
     manual: bool,
     throttle: Option<f64>,
     keys: Option<Keys>,
@@ -282,6 +312,7 @@ pub(crate) struct Helm {
     /// its nose, which two looks tell badly.
     held: Held,
     model: Option<(Instant, Moving)>,
+    still_nose: StillNose,
     leap_since: Option<Instant>,
     steered: Option<Instant>,
     /// Whether the helm turned Assisted Flight off, and where it set the throttle.
@@ -336,6 +367,7 @@ impl Helm {
             began: Instant::now(),
             held: Held { engines: true, ..Held::default() },
             model: None,
+            still_nose: StillNose::default(),
             leap_since: None,
             steered: None,
             manual: false,
@@ -478,6 +510,9 @@ impl Helm {
             self.leaves = Some(self.strategy.rules[rule].to_string());
             return Orders::default();
         }
+        if self.still_nose.is_stuck(self.held.keys, self.held.leap || look.shows_leap, look.asked, look.nose) {
+            return Orders { lets_go: true, ..Orders::default() };
+        }
         if self.order.as_ref().is_none_or(|(at, ..)| at.elapsed() >= RULES_EVERY) {
             let order = holds.map_or(Order { go: Go::Hold, dodge: None }, |rule| self.strategy.rules[rule].order.in_metres(&seen));
             self.order = Some((Instant::now(), holds, order));
@@ -553,7 +588,8 @@ impl Helm {
         let keys = wants.heading.map_or(Keys::default(), key);
         let throttle = if wants.engines { 1.0 } else { 0.0 };
         orders.throttle = (self.throttle != Some(throttle)).then_some(throttle);
-        orders.keys = (keys != self.held.keys).then_some(keys);
+        // Keys that came while Assisted Flight was still on do not count, so they go out again with manual flight.
+        orders.keys = (keys != self.held.keys || orders.manual && keys != Keys::default()).then_some(keys);
         orders.leap = (leap != self.held.leap).then_some(leap);
         orders.charge = self.charge.is_none_or(|(at, _)| at.elapsed() >= CHARGE_EVERY);
         self.held = Held { keys, leap, engines: wants.engines, ..Held::default() };
@@ -584,6 +620,13 @@ impl Helm {
 
     /// Gives `orders` on `link`, and takes in what came of them.
     pub(crate) async fn give(&mut self, link: &mut impl GhostClient, orders: Orders) {
+        if orders.lets_go {
+            let _ = link.call("set_flight_input", keys_json(Keys::default())).await;
+            let _ = link.call("set_flight_mode", json!({"assisted": true})).await;
+            (self.held.keys, self.model, self.manual, self.throttle) = (Keys::default(), None, false, None);
+            self.still_nose = StillNose::default();
+            return;
+        }
         if orders.manual && link.call("set_flight_mode", json!({"assisted": false})).await.is_ok() {
             self.manual = true;
         }
@@ -641,7 +684,7 @@ impl Helm {
         let _ = link.call("stop", json!({})).await;
         (self.held, self.model, self.leap_since, self.steered, self.manual, self.throttle) =
             (Held { engines: true, ..Held::default() }, None, None, None, false, None);
-        (self.steer, self.order) = (None, None);
+        (self.steer, self.order, self.still_nose) = (None, None, StillNose::default());
         self.end_record();
     }
 
@@ -660,7 +703,7 @@ impl Helm {
         }
         (self.held, self.model, self.leap_since, self.steered, self.manual, self.throttle) =
             (Held { engines: true, ..Held::default() }, None, None, None, false, None);
-        (self.steer, self.order) = (None, None);
+        (self.steer, self.order, self.still_nose) = (None, None, StillNose::default());
         self.end_record();
     }
 
@@ -783,5 +826,69 @@ mod tests {
         assert_eq!(orders.leap, Some(true), "nose already off slug line must engage evade Leap: {orders:?}");
         assert_eq!(helm.flown.as_ref().unwrap().evades, 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_a_ship_that_has_to_turn_and_does_not_is_stuck() {
+        let begun = Instant::now();
+        let is_stuck = |keys, leap, turned: f64| {
+            let mut nose = StillNose::default();
+            assert!(!nose.is_stuck(keys, leap, begun, [0.0, 0.0, 1.0]));
+            nose.is_stuck(keys, leap, begun + STILL_AFTER, [turned, 0.0, 1.0])
+        };
+        let full = Keys { pitch: 0.0, yaw: -1.0 };
+        assert!(is_stuck(full, false, 0.0));
+        assert!(!is_stuck(full, false, 1e-3));
+        assert!(!is_stuck(full, true, 0.0));
+        assert!(!is_stuck(Keys { pitch: 0.05, yaw: 0.0 }, false, 0.0));
+        assert!(!is_stuck(Keys::default(), false, 0.0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helm_whose_keys_do_nothing_lets_go_and_takes_the_ship_in_hand_again() {
+        let strat = drill_strategy(&["otherwise: keep 30 km".to_owned()]).unwrap();
+        let flyer = Flyer { leap_mps: 7_000.0, engine_mps: 78.0, tau_s: 4.6, drag_aside: 1.5, turns_rad_s: 1.6, turn_lag_s: 2.3 };
+        let mut helm = Helm::new(strat, 45_000.0, json!(99), flyer);
+        let mut game = gmind_client::MockClient::new();
+        for command in ["set_flight_input", "set_flight_mode", "set_throttle", "get_vitals"] {
+            game.set_default(command, json!({}));
+        }
+        let mut assisted = true;
+        let mut late = vec![];
+        // The nose points away from the target, and stays there whatever the keys say.
+        let look = |assisted| Look {
+            asked: Instant::now(),
+            ship_ball_id: None,
+            ship: [0.0; 3],
+            velocity: [0.0; 3],
+            nose: [-1.0, 0.0, 0.0],
+            to_target: [60_000.0, 0.0, 0.0],
+            friends: Vec::new(),
+            shows_leap: false,
+            assisted,
+        };
+        for _ in 0..8 {
+            let orders = helm.steer(&json!("enemy-1"), &look(assisted), 5.0, None);
+            late.push((orders.manual, orders.keys.is_some()));
+            helm.give(&mut game, orders).await;
+            assisted = game.history().iter().rfind(|call| call.command == "set_flight_mode").unwrap().arguments["assisted"] == true;
+            tokio::time::advance(LOOK).await;
+        }
+        let modes: Vec<bool> = game
+            .history()
+            .iter()
+            .filter(|call| call.command == "set_flight_mode")
+            .map(|call| call.arguments["assisted"] == true)
+            .collect();
+        assert_eq!(modes, [false, true, false]);
+        assert!(late.iter().all(|(manual, keys)| *keys || !manual), "manual flight begins with its keys: {late:?}");
+
+        // A look from just before the ship was let go of still shows manual flight, and the keys that it brings are lost.
+        helm.give(&mut game, Orders { lets_go: true, ..Orders::default() }).await;
+        let stale = helm.steer(&json!("enemy-1"), &look(false), 5.0, None);
+        assert!(!stale.manual && stale.keys.is_some());
+        helm.give(&mut game, stale).await;
+        let next = helm.steer(&json!("enemy-1"), &look(true), 5.0, None);
+        assert!(next.manual && next.keys.is_some(), "{next:?}");
     }
 }
