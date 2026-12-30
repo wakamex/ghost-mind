@@ -283,6 +283,7 @@ pub fn classify_reason(error: &str) -> &'static str {
         return "timeout";
     }
     if lower.contains("no way through")
+        || lower.contains("no_rotation_authority")
         || lower.contains("blocked")
         || lower.contains("stalled")
         || lower.contains("collision")

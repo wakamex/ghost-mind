@@ -242,10 +242,10 @@ pub(crate) struct StillNose(Option<(Instant, Vec3)>);
 
 /// The game can go on reporting held keys that turn the ship no more, for example where it was still stopping the ship
 /// when they came. A nose that moves less than `STILL_RAD` in this time is not turning.
-const STILL_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const STILL_AFTER: Duration = Duration::from_secs(1);
 const STILL_RAD: f64 = 2e-4;
 /// A heavy ship may turn less than that on a key held lighter than this.
-const TURNS_FOR_SURE: f64 = 0.2;
+pub(crate) const TURNS_FOR_SURE: f64 = 0.2;
 
 impl StillNose {
     /// Whether the ship does not answer the keys that it holds. A Leap turns it too slowly to tell.

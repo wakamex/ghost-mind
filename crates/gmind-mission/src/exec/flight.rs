@@ -1,7 +1,7 @@
 //! Flights that the game guides, watched until they end or something comes up.
 
 use crate::exec::ExecContext;
-use crate::exec::combat::helm::{self, LOOK as HELM_LOOK, StillNose, shows_leap};
+use crate::exec::combat::helm::{self, LOOK as HELM_LOOK, STILL_AFTER, StillNose, TURNS_FOR_SURE, shows_leap};
 use crate::exec::dock::{docked, undock};
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
@@ -364,6 +364,53 @@ struct ManualFlightState {
     throttle: f64,
     leap_since: Option<Instant>,
     still_nose: StillNose,
+    /// First time and `(nose, pos)` observed with zero rotation under commanded pitch/yaw across
+    /// manual-flight release-and-retake retries, plus retry count.
+    rotation_stall: Option<(Instant, Vec3, Vec3)>,
+    rotation_resets: u32,
+}
+
+/// How long manual rendezvous or guided align may command pitch/yaw with zero measurable attitude
+/// or position change before failing with `rendezvous_no_rotation_authority`.
+const NO_ROTATION_AUTHORITY_AFTER: Duration = Duration::from_secs(15);
+const NO_ROTATION_MIN_RESETS: u32 = 3;
+const ROTATION_STALL_RAD: f64 = 0.01;
+const ROTATION_STALL_POS_M: f64 = 2.0;
+
+/// Summarizes fitted online/offline Thruster or propulsion modules from `list_modules` for
+/// rotation-authority stall diagnostics.
+async fn thruster_authority_summary(client: &mut impl GhostClient) -> (usize, usize, String) {
+    let Ok(mods) = client.call("list_modules", json!({})).await else {
+        return (0, 0, "list_modules unavailable".to_owned());
+    };
+    let mut online = 0usize;
+    let mut offline = 0usize;
+    for m in mods["modules"].as_array().into_iter().flatten() {
+        let ty = m["type_name"]
+            .as_str()
+            .or_else(|| m["name"].as_str())
+            .unwrap_or("");
+        let grp = m["group_name"].as_str().unwrap_or("");
+        let is_thruster = ty.eq_ignore_ascii_case("Thruster")
+            || ty.to_ascii_lowercase().contains("thruster")
+            || ty.to_ascii_lowercase().contains("rcs")
+            || grp.eq_ignore_ascii_case("Propulsion");
+        if is_thruster {
+            if m["online"].as_bool().unwrap_or(true) {
+                online += 1;
+            } else {
+                offline += 1;
+            }
+        }
+    }
+    let note = if online == 0 && offline == 0 {
+        "no online Thruster or RCS module fitted".to_owned()
+    } else if online == 0 {
+        format!("no online Thruster fitted ({offline} offline)")
+    } else {
+        format!("{online} online Thruster(s), {offline} offline")
+    };
+    (online, offline, note)
 }
 
 fn manual_keys_json(keys: Keys) -> Value {
@@ -743,8 +790,53 @@ async fn rendezvous_loop(
             state.manual = true;
         }
 
+        if let Some((_, start_nose, start_pos)) = state.rotation_stall
+            && (norm(sub(ship_nose, start_nose)) >= ROTATION_STALL_RAD
+                || norm(sub(ship_pos, start_pos)) >= ROTATION_STALL_POS_M)
+        {
+            state.rotation_stall = None;
+            state.rotation_resets = 0;
+        }
+
         // The order stays the same for a ship that does not turn, and would not be sent again.
-        if state.still_nose.is_stuck(state.held.keys, state.held.leap || shows_leap(&ship_state), asked, ship_nose) {
+        if state
+            .still_nose
+            .is_stuck(state.held.keys, state.held.leap || shows_leap(&ship_state), asked, ship_nose)
+        {
+            let held_keys = state.held.keys;
+            let (since, start_nose, start_pos) = *state
+                .rotation_stall
+                .get_or_insert((asked.checked_sub(STILL_AFTER).unwrap_or(asked), ship_nose, ship_pos));
+            state.rotation_resets = state.rotation_resets.saturating_add(1);
+            let stalled_for = asked.saturating_duration_since(since);
+            if state.rotation_resets >= NO_ROTATION_MIN_RESETS
+                && stalled_for >= NO_ROTATION_AUTHORITY_AFTER
+                && norm(sub(ship_nose, start_nose)) < ROTATION_STALL_RAD
+                && norm(sub(ship_pos, start_pos)) < ROTATION_STALL_POS_M
+            {
+                let (online_thrusters, offline_thrusters, thruster_note) =
+                    thruster_authority_summary(client).await;
+                options.log_decision(
+                    "rendezvous_no_rotation_authority",
+                    json!({
+                        "source": "manual_rendezvous",
+                        "ball_id": ball_id,
+                        "held_still_s": (stalled_for.as_secs_f64() * 10.0).round() / 10.0,
+                        "pitch": held_keys.pitch,
+                        "yaw": held_keys.yaw,
+                        "resets": state.rotation_resets,
+                        "online_thrusters": online_thrusters,
+                        "offline_thrusters": offline_thrusters,
+                    }),
+                );
+                return Err(NoWay(format!(
+                    "rendezvous_no_rotation_authority: nose held still for {:.0}s under commanded pitch={:.2} yaw={:.2} ({thruster_note})",
+                    stalled_for.as_secs_f64(),
+                    held_keys.pitch,
+                    held_keys.yaw
+                ))
+                .into());
+            }
             release_manual_flight(client, leap_id, state, false).await;
             (state.still_nose, model) = (StillNose::default(), None);
             // The game needs a moment in Assisted Flight before manual flight counts as begun anew.
@@ -1308,6 +1400,7 @@ async fn monitor_guided_flight_outcome(
     let mut detour_stalls: u32 = 0;
     let mut immobile_polls: u32 = 0;
     let mut immobile_origin: Option<Vec3> = None;
+    let mut align_stall: Option<(Instant, Vec3, Vec3)> = None;
     loop {
         check_signals(client, options, &options.limits, "guided flight", true).await?;
         if !patience.wait(client, &["came_to_rest", "collision"], wait).await {
@@ -1356,6 +1449,52 @@ async fn monitor_guided_flight_outcome(
             }
         } else {
             detour_stalls = 0;
+        }
+        let pitch = flight["pitch"].as_f64().unwrap_or(0.0);
+        let yaw = flight["yaw"].as_f64().unwrap_or(0.0);
+        if !suppressed
+            && throttle <= 0.05
+            && snap.speed < 0.25
+            && pitch.abs().max(yaw.abs()) >= TURNS_FOR_SURE
+            && let (Some(nose), Some(pos)) = (parse_vec3(&flight["forward"]), snap.position)
+        {
+            let now = Instant::now();
+            match align_stall {
+                Some((since, start_nose, start_pos))
+                    if norm(sub(nose, start_nose)) < ROTATION_STALL_RAD
+                        && norm(sub(pos, start_pos)) < ROTATION_STALL_POS_M =>
+                {
+                    let stalled_for = now.saturating_duration_since(since);
+                    if stalled_for >= NO_ROTATION_AUTHORITY_AFTER {
+                        let _ = client.call("stop", json!({})).await;
+                        let (online_thrusters, offline_thrusters, thruster_note) =
+                            thruster_authority_summary(client).await;
+                        options.log_decision(
+                            "rendezvous_no_rotation_authority",
+                            json!({
+                                "source": "guided_align",
+                                "held_still_s": (stalled_for.as_secs_f64() * 10.0).round() / 10.0,
+                                "pitch": pitch,
+                                "yaw": yaw,
+                                "online_thrusters": online_thrusters,
+                                "offline_thrusters": offline_thrusters,
+                            }),
+                        );
+                        return Err(NoWay(format!(
+                            "rendezvous_no_rotation_authority: guided align held still for {:.0}s under commanded pitch={:.2} yaw={:.2} ({thruster_note})",
+                            stalled_for.as_secs_f64(),
+                            pitch,
+                            yaw
+                        ))
+                        .into());
+                    }
+                }
+                _ => {
+                    align_stall = Some((now, nose, pos));
+                }
+            }
+        } else {
+            align_stall = None;
         }
         if !suppressed
             && throttle >= 0.1
@@ -1899,5 +2038,148 @@ mod tests {
             "must not retry go_around: true when overlap clear was blocked"
         );
         assert!(boxed_in.history().last().is_some_and(|c| c.command == "stop"));
+    }
+
+    struct SleepingMock(MockClient);
+
+    impl GhostClient for SleepingMock {
+        type Beside = MockClient;
+
+        async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+            self.0.call(command, args).await
+        }
+
+        async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+            self.0.call_batch(calls).await
+        }
+
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.0.beside().await
+        }
+
+        fn holds_lease(&self) -> bool {
+            self.0.holds_lease()
+        }
+
+        async fn try_claim(&mut self, controller_id: &str, ttl_s: u32) -> Result<Value> {
+            self.0.try_claim(controller_id, ttl_s).await
+        }
+
+        async fn release(&mut self) -> Result<()> {
+            self.0.release().await
+        }
+
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.0.kept()
+        }
+
+        fn since_landing(&self) -> Option<Duration> {
+            self.0.since_landing()
+        }
+
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.0.recent_events(name, within)
+        }
+
+        fn set_harmless(&self, ships: std::collections::HashSet<String>) {
+            self.0.set_harmless(ships);
+        }
+
+        fn is_in_front(&self) -> Option<bool> {
+            self.0.is_in_front()
+        }
+
+        async fn wait_event(&mut self, _events: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            tokio::time::sleep(timeout).await;
+            Ok(None)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rendezvous_and_guided_align_fail_fast_with_no_rotation_authority() {
+        let opts = RunOptions {
+            poll_interval: Duration::from_secs(1),
+            max_flight_polls: 120,
+            ..RunOptions::default()
+        };
+
+        // 1. Manual closed-loop rendezvous: ship has base thrust (max_speed=45) but zero online
+        //    Thrusters, target sits behind the nose (-X), forward vector stays frozen despite
+        //    commanded pitch/yaw -> fails fast (~15 s) with rendezvous_no_rotation_authority.
+        let mut manual_inner = MockClient::new();
+        seed_safe_space(&mut manual_inner);
+        manual_inner.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+        manual_inner.set_default("list_modules", json!({"modules": [
+            {"module_id": 10, "type_name": "Cutting Laser", "online": true}
+        ]}));
+        manual_inner.set_default(
+            "get_ship_state",
+            json!({"ball_id": "self-1", "position": [0.0, 0.0, 0.0], "velocity": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 45.0, "radius": 20.0, "in_space": true}),
+        );
+        manual_inner.set_default(
+            "get_ship_stats",
+            json!({"sections": [{"stats": [
+                {"label": "Mass", "value": 500_000.0},
+                {"label": "Inertia Modifier", "value": 2.1}
+            ]}]}),
+        );
+        manual_inner.set_default(
+            "get_direction",
+            json!({"ball_id": "target-9", "distance": 212.0, "centre_distance": 250.0, "direction": [-1.0, 0.0, 0.0]}),
+        );
+        manual_inner.set_default(
+            "get_flight_input",
+            json!({"assisted_flight": false, "suppressed": false, "throttle": 0.0, "forward": [1.0, 0.0, 0.0], "guided": {"flight": null, "last_end": "arrived"}}),
+        );
+        manual_inner.set_default("set_flight_mode", json!({"assisted": false}));
+        manual_inner.set_default("set_flight_input", json!({"ok": true}));
+        manual_inner.set_default("set_throttle", json!({"ok": true}));
+        manual_inner.set_default("stop", json!({"ok": true}));
+        let mut manual = SleepingMock(manual_inner);
+        let err = rendezvous_with_ship(&mut manual, "target-9", 70.0, 75.0, false, 0.0, &opts)
+            .await
+            .unwrap_err();
+        assert!(err.is::<NoWay>(), "{err:#}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rendezvous_no_rotation_authority")
+                && msg.contains("no online Thruster")
+                && msg.contains("pitch=")
+                && msg.contains("yaw="),
+            "expected rotation-authority diagnostic, got: {msg}"
+        );
+
+        // 2. Guided align fallback: guided flight holds throttle 0 with pitch=1.0 yaw=-1.0 and
+        //    unchanged forward/position -> fails fast with rendezvous_no_rotation_authority.
+        let mut guided_inner = MockClient::new();
+        seed_safe_space(&mut guided_inner);
+        guided_inner.set_default("list_modules", json!({"modules": [
+            {"module_id": 11, "type_name": "Thruster", "online": false}
+        ]}));
+        guided_inner.set_default(
+            "get_ship_state",
+            json!({"ball_id": "self-1", "position": [100.0, 0.0, 0.0], "speed": 0.0, "max_speed": 45.0, "in_space": true}),
+        );
+        guided_inner.set_default(
+            "get_direction",
+            json!({"ball_id": "target-9", "distance": 212.0, "centre_distance": 250.0, "direction": [-1.0, 0.0, 0.0]}),
+        );
+        guided_inner.push_reply("get_flight_input", json!({"suppressed": false, "throttle": 0.0, "guided": {"flight": null}}));
+        guided_inner.set_default(
+            "get_flight_input",
+            json!({"suppressed": false, "throttle": 0.0, "pitch": 1.0, "yaw": -1.0, "forward": [0.1, 0.99, -0.07], "guided": {"flight": "fly_to", "detours": 0}}),
+        );
+        guided_inner.set_default("fly_to", json!({"issued": true}));
+        guided_inner.set_default("stop", json!({"ok": true}));
+        let mut guided = SleepingMock(guided_inner);
+        let gerr = steer_to_object(&mut guided, "target-9", 70.0, 0.0, &opts)
+            .await
+            .unwrap_err();
+        assert!(gerr.is::<NoWay>(), "{gerr:#}");
+        let gmsg = gerr.to_string();
+        assert!(
+            gmsg.contains("rendezvous_no_rotation_authority") && gmsg.contains("1 offline"),
+            "expected guided align rotation-authority diagnostic, got: {gmsg}"
+        );
     }
 }
