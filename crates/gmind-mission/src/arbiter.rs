@@ -492,6 +492,10 @@ pub enum GoalKind {
         /// (after emptying any finished output already in the machine) instead of waiting to collect.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         leave: bool,
+        /// Per-job run cap reported by the facility on a prior batch so subsequent batches send
+        /// `runs.min(cap)` directly without paying a rejected `start_job` round-trip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facility_cap: Option<u32>,
         /// Write-ahead flag persisted before sending `StartCraft` so a crash mid-call can recover
         /// into `batch_started` (if the printer took the job) or fail `outcome_unknown` (never double-start).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -815,6 +819,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             clipped_to_stock,
             fit,
             leave,
+            facility_cap,
             in_flight,
             recovered_in_flight,
         } => {
@@ -883,6 +888,9 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     if let Some(ref hold) = world.craft_held_reason {
                         return GoalTick::Held(format!("craft held: {hold}"));
                     }
+                    let send_runs = facility_cap
+                        .filter(|&cap| cap > 0)
+                        .map_or(*runs, |cap| (*runs).min(cap));
                     GoalTick::Propose(vec![CommandProposal {
                         priority,
                         goal_id: goal_id.to_owned(),
@@ -890,12 +898,12 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                         command: ShipCommand::StartCraft {
                             machine_key: machine_key.clone(),
                             recipe_id: *recipe_id,
-                            runs: *runs,
+                            runs: send_runs,
                             keep: keep.clone(),
                             exact_runs: *leave,
                         },
                         reason: format!(
-                            "start craft recipe {recipe_id} x{runs} on {machine_key} ({}/{target_batches})",
+                            "start craft recipe {recipe_id} x{send_runs} on {machine_key} ({}/{target_batches})",
                             *completed_batches + 1
                         ),
                     }])
@@ -2738,6 +2746,7 @@ fn lift(step: &Step) -> GoalKind {
                 clipped_to_stock: false,
                 fit: *fit,
                 leave: *leave,
+                facility_cap: None,
                 in_flight: false,
                 recovered_in_flight: false,
             }
@@ -3771,7 +3780,10 @@ pub(crate) fn book_craft(
             }
             let started = found["runs"].as_f64().map_or(*runs, |started| started as u32);
             let clipped_to_stock = found["clipped_to_stock"] == true;
-            let remaining = if clipped_to_stock { 0 } else { runs.saturating_sub(started) };
+            let reported_cap = found["facility_cap"]
+                .as_u64()
+                .and_then(|c| u32::try_from(c).ok())
+                .filter(|&c| c > 0);
             let goal = state.goals.iter_mut().find(|goal| goal.id == *goal_id);
             let mut left_running = false;
             if let Some(GoalKind::CraftOrder {
@@ -3784,9 +3796,18 @@ pub(crate) fn book_craft(
                 runs_made,
                 clipped_to_stock: step_clipped,
                 leave,
+                facility_cap,
                 ..
             }) = goal.and_then(craft_order)
             {
+                if let Some(cap) = reported_cap {
+                    *facility_cap = Some(cap);
+                }
+                let remaining = if clipped_to_stock {
+                    0
+                } else {
+                    (*step_runs).saturating_sub(started)
+                };
                 (*batch_started, *rest) = (true, remaining);
                 *runs_made = runs_made.saturating_add(started);
                 *step_clipped |= clipped_to_stock;
@@ -4204,6 +4225,7 @@ pub(crate) mod tests {
                 clipped_to_stock: false,
                 fit: false,
                 leave: false,
+                facility_cap: None,
                 in_flight: false,
                 recovered_in_flight: false,
             },
@@ -6012,6 +6034,63 @@ pub(crate) mod tests {
         assert_eq!(d["requested_runs"], json!(30));
         assert_eq!(d["runs"], json!(30));
         assert_eq!(d["left_running"], json!(true));
+    }
+
+    #[test]
+    fn craft_order_remembers_facility_cap_across_subsequent_batches() {
+        let steps = crate::step::parse_mission_str(
+            r#"[{"do": "craft", "module": "Emergency Processor", "recipe_id": 12, "runs": 60}]"#,
+        )
+        .unwrap();
+        let goal = mission_to_active_goal("refine-60", 2, "sha", &steps).unwrap();
+        let mut world = world_of(ship_at_rest());
+        world.industry = parse_industry_slots(&json!({
+            "modules": [{"module_id": 71, "name": "Emergency Processor", "job": null}]
+        }));
+        let mut st = ArbiterState { goals: vec![goal], ..ArbiterState::default() };
+
+        // Batch 1: cap unknown -> sends full 60; server reports runs=25, facility_cap=25.
+        let GoalTick::Propose(p1) = st.goals[0].tick(&world) else { panic!("expected batch 1 StartCraft") };
+        assert!(matches!(p1[0].command, ShipCommand::StartCraft { runs: 60, .. }));
+        book_craft(
+            &mut st,
+            &mut world.industry,
+            &p1[0],
+            &json!({"started": true, "runs": 25, "facility_cap": 25}),
+            &RunOptions::default(),
+        );
+        world.industry.get_mut("type:emergency processor").unwrap().state = IndustryJobState::Ready;
+        let GoalTick::Propose(c1) = st.goals[0].tick(&world) else { panic!("expected batch 1 CollectCraft") };
+        book_craft(&mut st, &mut world.industry, &c1[0], &json!({}), &RunOptions::default());
+
+        // Batch 2: 35 remaining, cap 25 remembered -> proposes 25 directly (no wasted rejected RPC).
+        let GoalTick::Propose(p2) = st.goals[0].tick(&world) else { panic!("expected batch 2 StartCraft") };
+        assert!(matches!(p2[0].command, ShipCommand::StartCraft { runs: 25, .. }));
+        book_craft(
+            &mut st,
+            &mut world.industry,
+            &p2[0],
+            &json!({"started": true, "runs": 25}),
+            &RunOptions::default(),
+        );
+        world.industry.get_mut("type:emergency processor").unwrap().state = IndustryJobState::Ready;
+        let GoalTick::Propose(c2) = st.goals[0].tick(&world) else { panic!("expected batch 2 CollectCraft") };
+        book_craft(&mut st, &mut world.industry, &c2[0], &json!({}), &RunOptions::default());
+
+        // Batch 3: 10 remaining (< cap 25) -> proposes 10 directly and completes.
+        let GoalTick::Propose(p3) = st.goals[0].tick(&world) else { panic!("expected batch 3 StartCraft") };
+        assert!(matches!(p3[0].command, ShipCommand::StartCraft { runs: 10, .. }));
+        book_craft(
+            &mut st,
+            &mut world.industry,
+            &p3[0],
+            &json!({"started": true, "runs": 10}),
+            &RunOptions::default(),
+        );
+        world.industry.get_mut("type:emergency processor").unwrap().state = IndustryJobState::Ready;
+        let GoalTick::Propose(c3) = st.goals[0].tick(&world) else { panic!("expected batch 3 CollectCraft") };
+        book_craft(&mut st, &mut world.industry, &c3[0], &json!({}), &RunOptions::default());
+        assert!(matches!(st.goals[0].tick(&world), GoalTick::Done));
     }
 
     #[test]

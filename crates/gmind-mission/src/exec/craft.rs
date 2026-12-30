@@ -610,6 +610,9 @@ pub(crate) async fn start_job_with_exact(
     }
     if let Some(obj) = retried.as_object_mut() {
         obj.entry("runs").or_insert_with(|| json!(most));
+        if let Some(cap) = facility_cap {
+            obj.insert("facility_cap".into(), json!(cap));
+        }
         if clipped_to_stock {
             obj.insert("clipped_to_stock".into(), json!(true));
         }
@@ -3713,6 +3716,7 @@ pub(crate) mod tests {
                 batch_started,
                 fit: false,
                 leave: false,
+                facility_cap: None,
                 in_flight,
                 recovered_in_flight: false,
                 rest: 0,
@@ -3935,5 +3939,26 @@ pub(crate) mod tests {
             .await
             .expect_err("leave: true with partial stock (12/30) must fail preflight");
         assert!(format!("{partial_err:#}").contains(CRAFT_SHORTAGES_PREFIX), "{partial_err:#}");
+    }
+
+    #[tokio::test]
+    async fn start_job_reports_facility_cap_when_capped_by_printer() {
+        let mut client = MockClient::new();
+        client.push_error(
+            "start_job",
+            gmind_client::GameError::new(
+                -32000,
+                "invalid_runs",
+                "requested 60 runs, more than these stacks allow here: at most 25 (facility caps the runs at 25)",
+            ),
+        );
+        client.push_reply("start_job", json!({"started": true, "runs": 25}));
+
+        let out = start_job(&mut client, &json!(71), 12, Some(60), &[], &RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out["runs"], json!(25));
+        assert_eq!(out["facility_cap"], json!(25));
+        assert!(out.get("clipped_to_stock").is_none());
     }
 }

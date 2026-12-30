@@ -471,6 +471,17 @@ pub async fn make_loot_room(
     let Some(ids) = thrown.find(|ids| !ids.is_empty()) else {
         return Ok(false);
     };
+    let mut dropped_names = BTreeSet::new();
+    let mut dropped_quantities: BTreeMap<String, f64> = BTreeMap::new();
+    for item in cargo["items"].as_array().into_iter().flatten() {
+        if ids.contains(&item["item_id"])
+            && let Some(name) = item["type_name"].as_str()
+        {
+            dropped_names.insert(name.to_owned());
+            *dropped_quantities.entry(name.to_owned()).or_insert(0.0) +=
+                item["quantity"].as_f64().unwrap_or(0.0);
+        }
+    }
     if let Some(fifth_last) = ctx.thrown.len().checked_sub(THROWS) {
         let again_in = (ctx.thrown[fifth_last] + THROWS_PER).saturating_duration_since(Instant::now());
         if !again_in.is_zero() && !waits {
@@ -478,6 +489,7 @@ pub async fn make_loot_room(
         }
         ctx.watch(client, &[], again_in, "waiting to make room in the hold").await?;
     }
+    let stack_count = ids.len();
     let mut thrown = ctx.order(client, "jettison", json!({"item_ids": ids}), "making room in the hold").await?;
     if let Err(ref err) = thrown
         && waits
@@ -489,6 +501,15 @@ pub async fn make_loot_room(
     ctx.thrown.push(Instant::now());
     if thrown.is_ok() {
         crate::exec::can::record_jettison(ctx.options);
+        ctx.options.log_decision(
+            "dropped_goods",
+            json!({
+                "reason": "make_loot_room",
+                "stacks": stack_count,
+                "goods": dropped_names.into_iter().collect::<Vec<_>>(),
+                "quantities": dropped_quantities,
+            }),
+        );
     }
     Ok(thrown.is_ok())
 }
@@ -2453,5 +2474,46 @@ mod tests {
             .collect();
         assert_eq!(takes.len(), 1);
         assert_eq!(takes[0].arguments["quantity"], 26.0);
+    }
+
+    #[tokio::test]
+    async fn make_loot_room_logs_dropped_goods_with_reason_and_quantities() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let mut opts = fast_opts();
+        opts.log = Some(sink.clone());
+
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", json!({"modules": []}));
+        client.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "capacity": 100.0, "free": 5.0, "dedicated": false}],
+                "items": [
+                    {"item_id": 701, "container_id": 1, "type_name": "Organics", "quantity": 54222.0, "volume": 50.0},
+                    {"item_id": 702, "container_id": 1, "type_name": "Organics", "quantity": 20499.0, "volume": 19.0}
+                ]
+            }),
+        );
+        client.set_default("jettison", json!({"issued": true}));
+
+        let mut ctx = ExecContext::new(0.0, &opts);
+        assert!(make_loot_room(&mut client, 20.0, 40.0, false, &mut ctx).await.unwrap());
+        drop(ctx);
+        sink.flush();
+        drop(opts);
+        drop(sink);
+
+        let lines = std::fs::read_to_string(&log_path).unwrap();
+        let rec: Value = lines
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["kind"] == "decision" && v["name"] == "dropped_goods")
+            .expect("make_loot_room must log decision/dropped_goods");
+        assert_eq!(rec["payload"]["reason"], "make_loot_room");
+        assert_eq!(rec["payload"]["stacks"], 1);
+        assert_eq!(rec["payload"]["goods"], json!(["Organics"]));
+        assert_eq!(rec["payload"]["quantities"]["Organics"], json!(54222.0));
     }
 }

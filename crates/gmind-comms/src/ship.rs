@@ -102,7 +102,7 @@ const OPERATIONS: [&str; 12] = [
     "wait_exited",
 ];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 132] = [
+const NEWS: [&str; 133] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -162,6 +162,7 @@ const NEWS: [&str; 132] = [
     "drill_shield_hold",
     "drill_shot",
     "drill_summary",
+    "dropped_goods",
     "duel_policy_mismatch",
     "duo_cast_after",
     "duo_cast_done",
@@ -1803,6 +1804,7 @@ mod tests {
             "drill_beam_failed",
             "drill_beam_skipped",
             "drill_kill",
+            "dropped_goods",
         ] {
             let line = serde_json::json!({
                 "kind": "decision",
