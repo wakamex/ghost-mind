@@ -220,7 +220,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "only_empty": only_empty,
             })
         }
-        Step::Dock { target, take, stay } => {
+        Step::Dock { target, take, stay, connect } => {
             let resolved = resolve_target(client, target).await?;
             json!({
                 "action": "dock",
@@ -228,6 +228,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "target_type": resolved.type_name,
                 "take": take,
                 "stay": stay,
+                "connect": connect,
             })
         }
         Step::Undock {} => json!({"action": "undock"}),

@@ -1856,6 +1856,9 @@ pub(crate) async fn execute_merge_section(
             .as_str()
             .or_else(|| preview["refusal"].as_str())
             .unwrap_or("merge preview marked not mergeable");
+        if preview["refusal"] == "CreationError_MergeNotSectionPorts" {
+            bail!("merge_section aborted by get_merge_preview: {why} (dock at a connector instead, with connect: true)");
+        }
         bail!("merge_section aborted by get_merge_preview: {why}");
     }
     if let Some(refusal) = preview["refusal"].as_str().filter(|s| !s.is_empty()) {

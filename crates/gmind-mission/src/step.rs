@@ -400,6 +400,9 @@ pub enum Step {
         take: bool,
         #[serde(default)]
         stay: bool,
+        /// Dock only at a connector, where sections can be merged, and never at a Docking Module.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        connect: bool,
     },
     Undock {},
     BoardShip {
@@ -1879,8 +1882,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "dock",
         executable: true,
-        fields: "target, take?, stay?",
-        summary: "Fly to a station or assembly and dock; take: true empties its hold into the cargo; undocks afterward unless stay: true",
+        fields: "target, take?, stay?, connect?",
+        summary: "Fly to a station or assembly and dock; take: true empties its hold into the cargo; undocks afterward unless stay: true; connect: true docks only at a connector, which merge_section needs",
     },
     StepDoc {
         kind: "undock",

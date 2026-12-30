@@ -1015,17 +1015,19 @@ const DOCK_LOOK: Duration = Duration::from_secs(1);
 /// Nothing when the ship is docked, or why it is not.
 pub(crate) type Docking = std::result::Result<(), String>;
 
-/// The pair of ports to ask for when `asked` pairs did not work, or `None` for the game to choose.
-///
-/// The game may change its own choice while the ship flies in, and has then left it hanging in front
-/// of the port. So a pair that is the only one ready is asked for by name, which the game keeps to. Out
-/// of several, the game knows best which ones face each other, and the others are tried after its own.
-fn ports_to_ask(ports: &Value, asked: usize) -> Option<(Value, Value)> {
+/// Whether a lane joins two connectors. Only sections that are docked there can be merged.
+fn joins_connectors(lane: &Value) -> bool {
+    lane["kind"] == "connect"
+}
+
+/// The pairs of ports that are ready, those of a quay or a Docking Module first, or only connectors.
+fn ready_pairs(ports: &Value, connect: bool) -> Vec<(Value, Value)> {
     let ready = |lane: &Value, side: &str| -> Vec<Value> {
         let ports = lane[side].as_array().into_iter().flatten();
         ports.filter(|port| port["mark"] == "ready").map(|port| port["port"].clone()).collect()
     };
     let mut lanes: Vec<&Value> = ports["lanes"].as_array().into_iter().flatten().collect();
+    lanes.retain(|lane| !connect || joins_connectors(lane));
     lanes.sort_by_key(|lane| ["quay", "dock"].iter().position(|kind| lane["kind"] == *kind).unwrap_or(2));
     let mut pairs = Vec::new();
     for lane in lanes {
@@ -1034,14 +1036,33 @@ fn ports_to_ask(ports: &Value, asked: usize) -> Option<(Value, Value)> {
             pairs.extend(target_ports.into_iter().map(|port| (ship_port.clone(), port)));
         }
     }
+    pairs
+}
+
+/// The pair of ports to ask for when `asked` pairs did not work, or `None` for the game to choose.
+///
+/// The game may change its own choice while the ship flies in, and has then left it hanging in front
+/// of the port. So a pair that is the only one ready is asked for by name, which the game keeps to. Out
+/// of several, the game knows best which ones face each other, and the others are tried after its own.
+fn ports_to_ask(mut pairs: Vec<(Value, Value)>, asked: usize) -> Option<(Value, Value)> {
     let nth = if pairs.len() == 1 { asked } else { asked.checked_sub(1)? };
     (nth < pairs.len()).then(|| pairs.swap_remove(nth))
 }
 
-/// Flies up to an object, docks with it, and returns once the ship is clamped on or cannot dock.
+/// Whether the game chose a port where nothing can be merged.
+fn is_docking_module(ports: &Value, chosen: &Value) -> bool {
+    let holds = |lane: &Value| {
+        lane["target_ports"].as_array().into_iter().flatten().any(|port| port["port"] == chosen["target_port"])
+    };
+    ports["lanes"].as_array().into_iter().flatten().any(|lane| !joins_connectors(lane) && holds(lane))
+}
+
+/// Flies up to an object, docks with it, only at a connector with `connect`, and returns once the ship is
+/// clamped on or cannot dock.
 pub(crate) async fn dock_at(
     client: &mut impl GhostClient,
     ball_id: &str,
+    connect: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
     let again = |refusal: &str| DOCK_AGAIN.iter().any(|reason| refusal.contains(reason));
@@ -1064,13 +1085,20 @@ pub(crate) async fn dock_at(
             }
             ports => ports.unwrap_or_default(),
         };
+        let pairs = ready_pairs(&ports, connect);
+        if connect && pairs.is_empty() && ports["lanes"].is_array() {
+            return Ok(Err("no connector is free on both sides".into()));
+        }
         let mut order = json!({"ball_id": ball});
-        if let Some((ship_port, target_port)) = ports_to_ask(&ports, asked) {
+        if let Some((ship_port, target_port)) = ports_to_ask(pairs, asked) {
             order["ship_port"] = ship_port;
             order["target_port"] = target_port;
         }
         asked += 1;
         let ended = match client.call("dock", order).await {
+            Ok(chosen) if connect && is_docking_module(&ports, &chosen) => {
+                Ok(Err("the game chose a Docking Module, where nothing can be merged".into()))
+            }
             Ok(_) => docking_ended(client, ctx).await,
             Err(err) if again(&err.to_string()) => Ok(Err(err.to_string())),
             Err(err) => return Ok(Err(err.to_string())),
@@ -1144,6 +1172,7 @@ pub async fn execute_dock(
     target: &Target,
     take: bool,
     stay: bool,
+    connect: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     let resolved = resolve_target_settling(client, target, ctx).await?;
@@ -1153,7 +1182,7 @@ pub async fn execute_dock(
             .await
             .context("approaching dock target")?;
     }
-    if let Err(why) = dock_at(client, id, ctx).await? {
+    if let Err(why) = dock_at(client, id, connect, ctx).await? {
         bail!("could not dock with {}: {why}", resolved.type_name);
     }
     let taken = if take { take_dock_hold(client).await } else { Ok(Value::Null) };
@@ -1687,7 +1716,7 @@ mod tests {
                 hold: vec!["Thermal Salve", "Gravity Sensor"],
             });
             let mut ctx = ExecContext::new(0.0, &opts);
-            let out = execute_dock(&mut game, &target, true, stay, &mut ctx).await.unwrap();
+            let out = execute_dock(&mut game, &target, true, stay, false, &mut ctx).await.unwrap();
             assert_eq!(game.taken, ["Thermal Salve", "Gravity Sensor"]);
             assert_eq!(out["taken"]["left"], json!([]));
             assert_eq!((game.asked.len(), game.is_docked()), (1, stay));
@@ -1708,7 +1737,7 @@ mod tests {
         for docked in [false, true] {
             if docked {
                 let mut ctx = ExecContext::new(0.0, &opts);
-                execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, &mut ctx).await.unwrap();
+                execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, false, &mut ctx).await.unwrap();
             }
             assert_eq!(game.is_docked(), docked);
             let undock = crate::step::Step::Undock {};
@@ -1724,7 +1753,7 @@ mod tests {
             let mut game = ship_at_a_dock(distance_m, quay(|_| true));
             game.stops_in_reach = true;
             let mut ctx = ExecContext::new(0.0, &opts);
-            execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, &mut ctx).await.unwrap();
+            execute_dock(&mut game, &Target::ByBallId("dock-1".into()), false, true, false, &mut ctx).await.unwrap();
             assert_eq!((game.is_docked(), game.asked.len()), (true, 1), "from {distance_m} m");
         }
     }
@@ -1746,12 +1775,38 @@ mod tests {
                 hold: vec![],
             });
             let mut ctx = ExecContext::new(0.0, &opts);
-            let docking = dock_at(&mut game, "assembly-1", &mut ctx).await.unwrap();
+            let docking = dock_at(&mut game, "assembly-1", false, &mut ctx).await.unwrap();
             let pairs: Vec<_> = game.asked.iter().map(|(_, pair)| *pair).collect();
             assert_eq!((pairs, docking.is_ok()), (asked, game.is_docked()));
             // A try that hangs is over as soon as the game says so.
             let tries = game.asked.windows(2).map(|t| t[1].0 - t[0].0);
             assert!(tries.clone().all(|s| s < 26.0), "{:?} s", tries.collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_docking_for_a_merge_takes_only_connectors() {
+        let port = |section: u64, n: u64, mark: &str| json!({"port": [section, n], "mark": mark});
+        let ports = json!({"lanes": [
+            {"kind": "connect", "ship_ports": [port(1, 2, "ready"), port(1, 3, "blocked")],
+             "target_ports": [port(8, 1, "ready"), port(8, 2, "ready")]},
+            {"kind": "dock", "ship_ports": [port(2, 0, "ready")], "target_ports": [port(9, 0, "ready")]},
+        ]});
+        let ask = |connect: bool, asked: usize| {
+            ports_to_ask(ready_pairs(&ports, connect), asked).map(|(_, target)| target)
+        };
+        assert_eq!((0..4).map(|n| ask(true, n)).collect::<Vec<_>>(), [None, Some(json!([8, 1])), Some(json!([8, 2])), None]);
+        assert_eq!(ask(false, 1), Some(json!([9, 0])));
+        assert!(is_docking_module(&ports, &json!({"target_port": [9, 0]})));
+        assert!(!is_docking_module(&ports, &json!({"target_port": [8, 2]})) && !is_docking_module(&ports, &json!({})));
+
+        let opts = RunOptions::default();
+        for (lane, asked) in [("connect", 1), ("dock", 0)] {
+            let dock = Dock { id: "assembly-1", place: PLACE, lane, ready: [1, 1], closes: |_| true, hold: vec![] };
+            let mut game = ship_at_a_dock(100.0, dock);
+            let mut ctx = ExecContext::new(0.0, &opts);
+            let docking = dock_at(&mut game, "assembly-1", true, &mut ctx).await.unwrap();
+            assert_eq!((docking.is_ok(), game.is_docked(), game.asked.len()), (asked == 1, asked == 1, asked), "{lane}");
         }
     }
 
@@ -1766,7 +1821,7 @@ mod tests {
             let mut game = ship_at_a_dock(1_000.0, quay(|_| true));
             game.short_flights = short_flights;
             let mut ctx = ExecContext::new(0.0, &opts);
-            let docking = dock_at(&mut game, "dock-1", &mut ctx).await.unwrap();
+            let docking = dock_at(&mut game, "dock-1", false, &mut ctx).await.unwrap();
             assert_eq!((game.is_docked(), docking.is_ok()), (docked, docked));
             assert_eq!(game.asked.len(), usize::from(docked));
             let why = docking.err().unwrap_or_default();
@@ -1783,7 +1838,7 @@ mod tests {
         let stop = move || crate::daemon::write_stop_request(&control, "test").map(drop).unwrap();
         game.ship.then = Some((15.0, Box::new(stop)));
         let mut ctx = ExecContext::new(0.0, &opts);
-        let err = dock_at(&mut game, "dock-1", &mut ctx).await.unwrap_err();
+        let err = dock_at(&mut game, "dock-1", false, &mut ctx).await.unwrap_err();
         assert!(err.to_string().starts_with("docking stopped cleanly"), "{err}");
         assert_eq!(game.call("get_dock_status", json!({})).await.unwrap()["docking_mode"], json!(false));
     }

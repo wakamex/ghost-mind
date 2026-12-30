@@ -917,7 +917,7 @@ async fn merge(
         return Ok(Err(format!("could not reach assembly: {why}")));
     }
     ctx.options.say("Docking with it.");
-    if let Err(why) = dock_at(client, assembly, ctx).await? {
+    if let Err(why) = dock_at(client, assembly, true, ctx).await? {
         return Ok(Err(why));
     }
     ctx.options.say("Docked with it.");
@@ -1240,7 +1240,7 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
             }
         }
         fly_near(client, &dock, BESIDE_M, ctx).await?;
-        refused = match dock_at(client, &dock, ctx).await? {
+        refused = match dock_at(client, &dock, false, ctx).await? {
             Ok(()) => {
                 // This waits up to 25 s for the ship to settle in the berth.
                 let mut filled = client.call("refuel_at_dock", json!({})).await;

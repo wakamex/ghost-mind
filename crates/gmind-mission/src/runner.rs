@@ -933,9 +933,9 @@ async fn execute_step_inner(
             }
             on_heap(|| execute_shield(client, *up, &mut ctx)).await?
         }
-        Step::Dock { target, take, stay } => {
+        Step::Dock { target, take, stay, connect } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, &mut ctx)).await?
+            on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, *connect, &mut ctx)).await?
         }
         Step::Undock {} if !docked(client).await => json!({"docked": false}),
         Step::Undock {} => json!({"result": undock(client, options).await?}),

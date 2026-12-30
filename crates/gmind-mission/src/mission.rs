@@ -479,8 +479,9 @@ pub(crate) fn describe_step(step: &Step) -> String {
             Some(a) => format!("Refuel {a} units from cargo"),
             None => "Refuel to full from cargo".into(),
         },
-        Step::Dock { target, take, stay } => format!(
-            "Dock at {} (take={}, stay={})",
+        Step::Dock { target, take, stay, connect } => format!(
+            "Dock at {}{} (take={}, stay={})",
+            if *connect { "a connector of " } else { "" },
             target.describe(),
             take,
             stay
