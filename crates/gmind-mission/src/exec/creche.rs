@@ -815,10 +815,15 @@ async fn free_exterior_modules_for_merge(
 
     let mut removed = 0usize;
     for (_, id) in candidates.into_iter().take(needed) {
-        if take_off(client, &id, ctx).await.is_ok() {
-            removed += 1;
-        } else {
-            break;
+        match take_off(client, &id, ctx).await {
+            Ok(()) => removed += 1,
+            Err(err)
+                if err.is::<crate::exec::escape::Interrupted>()
+                    || crate::exec::escape::stop_asked(ctx.options).is_some() =>
+            {
+                return Err(err);
+            }
+            Err(_) => break,
         }
     }
     Ok(removed)
@@ -881,7 +886,18 @@ async fn merge(
                 );
             }
         }
-        return Ok(Err(preview["refusal_text"].as_str().unwrap_or("the game does not merge them").into()));
+        let text = preview["refusal_text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| preview["refusal_code"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("the game does not merge them");
+        let reason = match preview["refusal_code"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(code) if is_exterior_ceiling_preview(&preview) && !is_exterior_ceiling_error(text) => {
+                format!("{text} ({code})")
+            }
+            _ => text.to_owned(),
+        };
+        return Ok(Err(reason));
     }
     let merged = client.call("merge_section", json!({})).await?;
     let [sections, modules] = ["section_count", "module_count"].map(|count| &preview[count]);

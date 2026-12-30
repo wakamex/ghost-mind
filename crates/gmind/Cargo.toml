@@ -29,5 +29,5 @@ monty-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["process", "signal"] }
+tokio = { workspace = true, features = ["io-std", "process", "signal"] }
 zip.workspace = true

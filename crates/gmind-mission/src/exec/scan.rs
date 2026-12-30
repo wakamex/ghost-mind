@@ -226,11 +226,21 @@ pub(crate) async fn gather_scan_cone_ranking(
                 .or_else(|| parse_vec3(&entry["world_direction"]))
             {
                 hint_dirs.push(dir);
-            } else if let (Some(here), Some(pt)) = (pos, parse_vec3(&entry["position"])) {
-                let delta = [pt[0] - here[0], pt[1] - here[1], pt[2] - here[2]];
-                let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-                if dist.is_finite() && (MIN_HINT_DISTANCE_M..=SCAN_HINT_REACH_M).contains(&dist) {
-                    hint_dirs.push(delta);
+            } else if let Some(pt) = parse_vec3(&entry["position"]) {
+                if pos.is_none()
+                    && let Ok(ship) = client.call("get_ship_state", json!({})).await
+                {
+                    if sys_id.is_none() {
+                        sys_id = ship["solar_system_id"].as_u64();
+                    }
+                    pos = parse_vec3(&ship["position"]);
+                }
+                if let Some(here) = pos {
+                    let delta = [pt[0] - here[0], pt[1] - here[1], pt[2] - here[2]];
+                    let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                    if dist.is_finite() && (MIN_HINT_DISTANCE_M..=SCAN_HINT_REACH_M).contains(&dist) {
+                        hint_dirs.push(delta);
+                    }
                 }
             }
         }
