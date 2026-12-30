@@ -75,6 +75,11 @@ pub(crate) struct MachineWork<'a> {
     pub script_ipc: Option<&'a crate::script_ipc::ScriptIpcPaths>,
     /// Pre-built `see("ship")` snapshot from the last observe tick.
     pub see_ship: Option<Value>,
+    /// Shared expected-state mismatch tracker (`decision/step_mismatch`) checked every second
+    /// while a foreground step runs.
+    pub step_mismatch: &'a mut crate::session::StepMismatchTracker,
+    /// Latest cached `list_modules` snapshot for diagnosing thruster/beam mismatches.
+    pub cached_modules: Option<&'a Value>,
 }
 
 /// Answers non-blocking script IPC requests (`CancelOrder`, `Heartbeat`, `Poll`, and cached
@@ -229,7 +234,7 @@ impl MachineWork<'_> {
     pub async fn beside<T>(self, step: impl Future<Output = T>, other: Option<&impl GhostClient>) -> Flown<T> {
         let Self {
             operations, state, failures, slots, stack, status, mut outcome, flying, flying_is_script, world, wants_fuel, daemon, recipes, refusals,
-            options, signals, stacks, script_ipc, see_ship,
+            options, signals, stacks, script_ipc, see_ship, step_mismatch, cached_modules,
         } = self;
         let mut step = pin!(step);
         // The step looks out for other ships itself, and a job goes on wherever the ship goes.
@@ -353,6 +358,26 @@ impl MachineWork<'_> {
                         );
                     }
                     operations.sync(&mut state.goals, options.log.as_ref(), false);
+                    if let Some(log) = &options.log
+                        && let Some(goal) = state.goals.iter().find(|g| g.id == flying)
+                    {
+                        let fw = log.flight_watch();
+                        let last_err = failures.get(flying).map(|f| f.error.as_str());
+                        if let Some(payload) = step_mismatch.observe_beside(
+                            goal,
+                            &fw,
+                            now_ms(),
+                            options.limits.sunlit_k,
+                            operations.is_waiting(flying),
+                            signals.is_cloaked(),
+                            state.owner_held,
+                            cached_modules,
+                            last_err,
+                            Instant::now(),
+                        ) {
+                            options.log_decision("step_mismatch", payload);
+                        }
+                    }
                     if !changes.is_empty() {
                         look_at = Instant::now();
                     }

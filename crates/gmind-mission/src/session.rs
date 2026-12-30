@@ -797,10 +797,256 @@ struct Session<'a, G: GhostClient> {
     auto_update: AutoUpdateWatch,
     auto_respawn: crate::exec::shell::AutoRespawn,
     craft_checked: HashSet<(String, usize)>,
+    cast_checked: HashSet<(String, usize)>,
     hold_stuck: HoldStuckTracker,
+    step_mismatch: StepMismatchTracker,
     /// Cached `see("ship")` payload from the latest observe tick, served during active steps,
     /// escape casts, and respawn/loading waits so read-only `see("ship")` calls never time out.
     last_see_ship: Option<Value>,
+}
+
+/// Seconds a movement step may remain parked (< 1.0 m/s) with no valid wait before emitting
+/// `decision/step_mismatch`.
+const STEP_MISMATCH_PARKED_S: f64 = 25.0;
+/// Minimum ship speed (m/s) that counts as moving and clears an active parked mismatch episode.
+const STEP_MISMATCH_MOVING_MPS: f64 = 1.0;
+
+/// Expected-state monitor for active mission steps. Emits `decision/step_mismatch` once per
+/// mismatch episode (and again only after the expected state is satisfied in between).
+#[derive(Default)]
+pub(crate) struct StepMismatchTracker {
+    key: Option<(String, usize, &'static str)>,
+    parked_since: Option<Instant>,
+    parked_emitted: bool,
+    beam_emitted: bool,
+}
+
+fn active_delegated_step(goal: &ActiveGoal) -> Option<(usize, &Step)> {
+    let idx = goal.steps_done();
+    let kind = goal.steps().get(idx)?;
+    match kind {
+        GoalKind::DelegatedStep { step, completed: false, .. } => Some((idx, step.as_ref())),
+        _ => None,
+    }
+}
+
+fn step_expects_movement(step: &Step, shaded: bool, creche_stage: Option<&str>) -> bool {
+    match step {
+        Step::Travel { .. } | Step::Route { .. } | Step::Jump { .. } | Step::GoHome { .. } => true,
+        Step::Shade { .. } => !shaded,
+        Step::CrecheExit { .. } => creche_stage == Some("leave"),
+        _ => false,
+    }
+}
+
+fn has_online_thruster(modules: Option<&Value>) -> Option<bool> {
+    let arr = modules
+        .and_then(|v| v["modules"].as_array())
+        .filter(|arr| !arr.is_empty())?;
+    let online = arr.iter().any(|m| {
+        let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
+        let grp = m["group_name"].as_str().unwrap_or("");
+        let is_thruster = ty.eq_ignore_ascii_case("Thruster")
+            || (grp.eq_ignore_ascii_case("Propulsion") && ty.to_ascii_lowercase().contains("thruster"));
+        is_thruster && m["online"].as_bool().unwrap_or(true)
+    });
+    Some(online)
+}
+
+fn has_online_mining_beam(modules: Option<&Value>) -> Option<bool> {
+    let arr = modules
+        .and_then(|v| v["modules"].as_array())
+        .filter(|arr| !arr.is_empty())?;
+    let has = ghost_world::wire::parse_fitted_modules(&json!({"modules": arr}))
+        .laser_module_id
+        .is_some()
+        || arr.iter().any(|m| {
+            let grp = m["group_name"].as_str().unwrap_or("").to_ascii_lowercase();
+            grp.contains("mining") && m["online"].as_bool().unwrap_or(true)
+        });
+    Some(has)
+}
+
+fn diagnose_parked_reason(
+    docked: bool,
+    shield_up: bool,
+    flown_by_hand: bool,
+    ship_powered: Option<bool>,
+    max_speed_mps: Option<f64>,
+    modules: Option<&Value>,
+    last_error: Option<&str>,
+) -> &'static str {
+    if docked {
+        "docked"
+    } else if shield_up {
+        "shield up"
+    } else if flown_by_hand {
+        "flown by hand"
+    } else if ship_powered == Some(false) {
+        "power off"
+    } else if has_online_thruster(modules) == Some(false) {
+        "no thruster online"
+    } else if max_speed_mps.is_some_and(|m| m <= 0.5) {
+        "max speed 0"
+    } else if last_error.is_some() {
+        "stopped after step error"
+    } else {
+        "parked with no movement"
+    }
+}
+
+impl StepMismatchTracker {
+    fn reset_if_changed(&mut self, goal_id: &str, step_idx: usize, do_kind: &'static str) {
+        let same = self
+            .key
+            .as_ref()
+            .is_some_and(|(id, idx, kind)| id == goal_id && *idx == step_idx && *kind == do_kind);
+        if !same {
+            self.key = Some((goal_id.to_owned(), step_idx, do_kind));
+            self.parked_since = None;
+            self.parked_emitted = false;
+            self.beam_emitted = false;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.key = None;
+        self.parked_since = None;
+        self.parked_emitted = false;
+        self.beam_emitted = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe(
+        &mut self,
+        goal: &ActiveGoal,
+        in_space: bool,
+        speed_mps: f64,
+        max_speed_mps: Option<f64>,
+        shaded: bool,
+        docked: bool,
+        shield_up: bool,
+        flown_by_hand: bool,
+        ship_powered: Option<bool>,
+        valid_wait: bool,
+        creche_stage: Option<&str>,
+        modules: Option<&Value>,
+        last_error: Option<&str>,
+        now: Instant,
+    ) -> Option<Value> {
+        let Some((step_idx, step)) = active_delegated_step(goal) else {
+            self.clear();
+            return None;
+        };
+        let do_kind = step.kind();
+        self.reset_if_changed(&goal.id, step_idx, do_kind);
+
+        if matches!(step, Step::Harvest { .. } | Step::Extract { .. }) {
+            if !in_space || docked || valid_wait {
+                return None;
+            }
+            match has_online_mining_beam(modules) {
+                Some(true) => {
+                    self.beam_emitted = false;
+                    return None;
+                }
+                Some(false) if !self.beam_emitted => {
+                    self.beam_emitted = true;
+                    return Some(json!({
+                        "goal_id": goal.id,
+                        "step": step_idx,
+                        "do": do_kind,
+                        "expected": "beam_online",
+                        "seen": "no_beam_online",
+                        "for_s": 0.0,
+                        "reason": "no mining beam online",
+                        "last_error": last_error,
+                    }));
+                }
+                _ => return None,
+            }
+        }
+
+        if !step_expects_movement(step, shaded, creche_stage) {
+            self.parked_since = None;
+            return None;
+        }
+        if !in_space || valid_wait {
+            self.parked_since = None;
+            return None;
+        }
+        if speed_mps >= STEP_MISMATCH_MOVING_MPS {
+            self.parked_since = None;
+            self.parked_emitted = false;
+            return None;
+        }
+        let since = *self.parked_since.get_or_insert(now);
+        let for_s = now.saturating_duration_since(since).as_secs_f64();
+        if self.parked_emitted || for_s < STEP_MISMATCH_PARKED_S {
+            return None;
+        }
+        self.parked_emitted = true;
+        let reason = diagnose_parked_reason(
+            docked,
+            shield_up,
+            flown_by_hand,
+            ship_powered,
+            max_speed_mps,
+            modules,
+            last_error,
+        );
+        Some(json!({
+            "goal_id": goal.id,
+            "step": step_idx,
+            "do": do_kind,
+            "expected": "moving",
+            "seen": "parked",
+            "for_s": (for_s * 10.0).round() / 10.0,
+            "reason": reason,
+            "last_error": last_error,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_beside(
+        &mut self,
+        goal: &ActiveGoal,
+        fw: &crate::telemetry::FlightWatch,
+        now_ms: u64,
+        sunlit_k: f64,
+        operations_waiting: bool,
+        cloaked: bool,
+        owner_held: bool,
+        modules: Option<&Value>,
+        last_error: Option<&str>,
+        now: Instant,
+    ) -> Option<Value> {
+        let speed_mps = fw.speed_mps?;
+        // Skip advancing the parked clock when no fresh get_ship_state arrived recently (for
+        // example while an external collision detour hook or slow RPC is solving).
+        if fw.last_ship_poll_ms == 0 || now_ms.saturating_sub(fw.last_ship_poll_ms) > 5_000 {
+            return None;
+        }
+        let cast_busy = now_ms < fw.cast_busy_until_ms;
+        let valid_wait = operations_waiting || cloaked || owner_held || cast_busy || fw.planned_wait_active;
+        let shaded = fw.external_k.is_some_and(|k| k < sunlit_k);
+        self.observe(
+            goal,
+            fw.in_space,
+            speed_mps,
+            fw.max_speed_mps,
+            shaded,
+            fw.docked,
+            fw.shield_up,
+            false,
+            None,
+            valid_wait,
+            fw.creche_stage.as_deref(),
+            modules,
+            last_error,
+            now,
+        )
+    }
 }
 
 /// How often a daemon writes a compact `grid_look` summary to `watch.ndjson` even when no players enter or leave.
@@ -1478,7 +1724,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             auto_update: AutoUpdateWatch::default(),
             auto_respawn: crate::exec::shell::AutoRespawn::default(),
             craft_checked: HashSet::new(),
+            cast_checked: HashSet::new(),
             hold_stuck: HoldStuckTracker::default(),
+            step_mismatch: StepMismatchTracker::default(),
             last_see_ship: None,
         };
         if session.limits.self_character_id.is_none()
@@ -1634,6 +1882,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.hold_place(&mut tick).await;
         self.watch_immobile(&tick).await;
+        self.watch_step_mismatch(&tick, is_parking, feral_fighting);
         self.watch_shield(&mut tick);
         self.hold_refused(&mut tick);
         self.log_mode(&tick.world);
@@ -4822,6 +5071,60 @@ impl<'a, G: GhostClient> Session<'a, G> {
         );
     }
 
+    /// Checks expected step state (for example parked while a movement step expects motion, or
+    /// mining without an online beam) and emits `decision/step_mismatch` once per episode.
+    fn watch_step_mismatch(&mut self, tick: &Tick, is_parking: bool, feral_fighting: bool) {
+        let system = tick.world.snap.solar_system_id;
+        let Some(goal) = want_ship(&self.state.goals, system).next() else {
+            self.step_mismatch.clear();
+            return;
+        };
+        let fw = self
+            .options
+            .log
+            .as_ref()
+            .map(crate::telemetry::LogSink::flight_watch)
+            .unwrap_or_default();
+        let cast_busy = self.cast_plotted || tick.world.now_ms < fw.cast_busy_until_ms;
+        let park_asked = self.is_asked(park_requested).is_some();
+        let resting = goal.rests_until(Some(system)).is_some();
+        let valid_wait = self.escape.active
+            || is_parking
+            || feral_fighting
+            || self.state.owner_held
+            || park_asked
+            || resting
+            || self.signals.is_cloaked()
+            || cast_busy
+            || fw.planned_wait_active
+            || self.operations.is_waiting(&goal.id);
+        let snap = &tick.world.snap;
+        let shaded = snap.is_shaded(self.options.limits.sunlit_k);
+        let ship_powered = self
+            .polls
+            .cached_abilities()
+            .and_then(|v| v["ship_powered"].as_bool());
+        let last_err = self.failures.get(&goal.id).map(|f| f.error.as_str());
+        if let Some(payload) = self.step_mismatch.observe(
+            goal,
+            snap.in_space,
+            snap.speed,
+            snap.max_speed,
+            shaded,
+            tick.world.ws.docked,
+            tick.world.is_held_still(),
+            self.ship.flown_by_hand,
+            ship_powered,
+            valid_wait,
+            fw.creche_stage.as_deref(),
+            self.polls.cached_modules(),
+            last_err,
+            Instant::now(),
+        ) {
+            self.options.log_decision("step_mismatch", payload);
+        }
+    }
+
     /// Holds back an order of the daemon's own that the game has refused, or done nothing with, for as long as it has
     /// done so within [these limits](waits_for), or until `list_cargo` shows enough room after a full-hold refusal.
     /// Meanwhile the lease is free, so that somebody else can change what stands in its way.
@@ -5793,6 +6096,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     async fn check_requirements(&mut self, world: &ArbiterWorld) {
         let active_ids: HashSet<&str> = self.state.goals.iter().map(|g| g.id.as_str()).collect();
         self.craft_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
+        self.cast_checked.retain(|(id, _)| active_ids.contains(id.as_str()));
         let system = world.snap.solar_system_id;
         let first = want_ship(&self.state.goals, system).next().map(|goal| goal.id.clone());
         let (mut is_first, mut failed) = (true, None);
@@ -5819,6 +6123,26 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let cursor = goal.steps_done();
             if cursor > 0 {
                 self.craft_checked.remove(&(goal.id.clone(), 0));
+                self.cast_checked.remove(&(goal.id.clone(), 0));
+            }
+            if is_first
+                && failed.is_none()
+                && !self.cast_checked.contains(&(goal.id.clone(), cursor))
+            {
+                self.cast_checked.insert((goal.id.clone(), cursor));
+                if let Err(err) = crate::plan::check_cast_equipment_for_goal(
+                    self.client,
+                    &goal.goal,
+                    &world.snap,
+                    &self.options.overlay.fuel,
+                    self.options.atlas.as_ref(),
+                    self.polls.cached_modules(),
+                    self.polls.cached_cargo(),
+                )
+                .await
+                {
+                    failed = Some((goal.id.clone(), format!("{err:#}")));
+                }
             }
             if is_first
                 && failed.is_none()
@@ -6404,6 +6728,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             stacks: self.polls.stacks(),
             script_ipc: self.script_ipc.as_ref(),
             see_ship: see_ship_snap,
+            step_mismatch: &mut self.step_mismatch,
+            cached_modules: self.polls.cached_modules(),
         };
         let flown = Box::pin(work.beside(step, other.as_ref())).await;
         if !self.state.drop_after_refine.is_empty() {
@@ -6685,6 +7011,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "create_crown refused:",
                 "crown_shell refused:",
                 "outcome_unknown:",
+                crate::plan::CAST_EQUIPMENT_REFUSED_PREFIX,
                 crate::exec::craft::CRAFT_SHORTAGES_PREFIX,
                 crate::exec::craft::CRAFT_OUTPUT_TOO_LARGE_PREFIX,
                 "CreationCargoNoContainer",

@@ -47,8 +47,8 @@ const TRAIL_STATE: [&str; 4] = ["get_ship_state", "get_vitals", "get_shell_statu
 const MIN_NEW_PLAYER_REPORT: Duration = Duration::from_secs(3);
 /// How long after one report of a list the next one waits, in reports.
 const LIST_WAITS: u32 = 3;
-/// How many of the last events and decisions each report repeats, so that a lost one takes none with it.
-const REPEATS: usize = 40;
+/// How many of the last events, decisions, and step operations each report repeats, so that a lost one takes none with it.
+const REPEATS: usize = 80;
 /// How long a relay keeps a report.
 const KEPT_S: u64 = 86_400;
 /// How long a relay keeps an order, and how long it counts.
@@ -85,8 +85,21 @@ const STATE: [&str; 9] = [
 ];
 /// Sensitive local records that a ship-log receiver never stores, even from a future sender.
 const NEVER_RECEIVE: [&str; 3] = ["chat_message", "get_wallet", "sign_dapp_message"];
+/// Step lifecycle and progress operation records shared with co-pilots so stuck-mission monitors
+/// see planned waits, blocks, resumptions, and step transitions on shared ships.
+const OPERATIONS: [&str; 9] = [
+    "progress_changed",
+    "step_blocked",
+    "step_cancelled",
+    "step_completed",
+    "step_entered",
+    "step_failed",
+    "step_resumed",
+    "step_timed_out",
+    "step_waiting",
+];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 128] = [
+const NEWS: [&str; 129] = [
     "arbiter",
     "cast_quote",
     "client_recovery",
@@ -211,6 +224,7 @@ const NEWS: [&str; 128] = [
     "status_effect_armed",
     "status_effect_disarmed",
     "status_effect_triggered",
+    "step_mismatch",
     "target_opportunity",
     "target_switch",
     "wait_peer_done",
@@ -554,6 +568,7 @@ impl Record {
             "poll" if STATE.contains(&name) => NOW,
             "poll" => LISTS.into_iter().find(|list| *list == name)?,
             "event" | "decision" if NEWS.contains(&name) => NOW,
+            "operation" if OPERATIONS.contains(&name) => NOW,
             _ => return None,
         };
         let at = (record["ts_ms"].as_u64()?, record["seq"].as_u64()?);
@@ -563,7 +578,7 @@ impl Record {
             strip_industry_progress(&mut normalized);
             normalized.to_string().hash(&mut content);
         } else {
-            record["result"].to_string().hash(&mut content);
+            record.get("payload").unwrap_or(&record["result"]).to_string().hash(&mut content);
         }
         Some(Self { topic, name: name.to_owned(), at, content: content.finish(), line: line.trim_end().to_owned() })
     }
@@ -593,7 +608,7 @@ impl ReceivedRecord {
             "poll" if record.get("result").is_none() => return None,
             "poll" if STATE.contains(&name) => NOW.to_owned(),
             "poll" => name.to_owned(),
-            "event" | "decision" => NOW.to_owned(),
+            "event" | "decision" | "operation" => NOW.to_owned(),
             _ => return None,
         };
         let at = (record["ts_ms"].as_u64()?, record["seq"].as_u64()?);
@@ -613,7 +628,7 @@ struct Ship {
 
 impl Ship {
     fn take(&mut self, record: Record) {
-        if NEWS.contains(&&*record.name) {
+        if NEWS.contains(&&*record.name) || OPERATIONS.contains(&&*record.name) {
             self.news.push_back(record);
             if self.news.len() > REPEATS {
                 self.news.pop_front();
@@ -1915,5 +1930,63 @@ mod tests {
         let tail = read_ndjson_tail(&path, 65_536).unwrap();
         assert!(tail.starts_with('{'), "tail must start on a complete line boundary: {:?}", &tail[..40.min(tail.len())]);
         assert!(tail.contains("\"ts_ms\":42000"), "tail must preserve final record");
+    }
+
+    #[test]
+    fn shared_ship_forwards_step_operations_and_step_mismatch() {
+        let mut ship = Ship::default();
+        let ops = [
+            "step_entered",
+            "step_waiting",
+            "step_blocked",
+            "step_resumed",
+            "step_failed",
+            "step_timed_out",
+            "step_cancelled",
+            "step_completed",
+            "progress_changed",
+        ];
+        for (i, name) in ops.iter().enumerate() {
+            let line = serde_json::json!({
+                "kind": "operation",
+                "name": name,
+                "ts_ms": 1_800_000_000_000u64 + (i as u64) * 1000,
+                "seq": i as u64 + 1,
+                "mission": "haul-1",
+                "step_index": 0,
+                "payload": {"goal_id": "haul-1", "step_index": 0, "do": "travel", "reason": "cooldown"},
+            })
+            .to_string();
+            let rec = Record::of(&line).unwrap_or_else(|| panic!("Record::of dropped operation {name}"));
+            assert_eq!(rec.topic, NOW);
+            assert!(ReceivedRecord::of(&line).is_some(), "ReceivedRecord::of dropped operation {name}");
+            ship.take(rec);
+        }
+        let mismatch = serde_json::json!({
+            "kind": "decision",
+            "name": "step_mismatch",
+            "ts_ms": 1_800_000_020_000u64,
+            "seq": 20,
+            "payload": {
+                "goal_id": "haul-1",
+                "step": 0,
+                "do": "travel",
+                "expected": "moving",
+                "seen": "parked",
+                "for_s": 25.0,
+                "reason": "shield up",
+            },
+        })
+        .to_string();
+        let rec = Record::of(&mismatch).expect("Record::of must forward decision/step_mismatch");
+        assert_eq!(rec.topic, NOW);
+        assert!(ReceivedRecord::of(&mismatch).is_some());
+        ship.take(rec);
+
+        let (_ts, report) = ship.report(NOW).unwrap();
+        for name in ops {
+            assert!(report.contains(&format!("\"name\":\"{name}\"")), "report missing {name}");
+        }
+        assert!(report.contains("\"name\":\"step_mismatch\""), "report missing step_mismatch");
     }
 }

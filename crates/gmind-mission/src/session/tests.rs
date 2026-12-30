@@ -210,6 +210,14 @@ async fn operational_wait_lifecycle_tracks_multiple_steps_and_new_execution_ids(
             "step_entered","step_waiting","wait_entered","wait_exited","step_completed",
             "step_entered","step_waiting","wait_entered","wait_exited","step_completed","mission_completed"]);
         assert_ne!(events[3]["step_id"],events[8]["step_id"]);
+        let mission_id = events[3]["mission"].as_str().unwrap();
+        assert!(!mission_id.is_empty());
+        assert_eq!(events[3]["payload"]["goal_id"], mission_id);
+        assert_eq!(events[3]["payload"]["step_index"], 0);
+        assert_eq!(events[3]["payload"]["do"], "wait");
+        assert_eq!(events[4]["payload"]["goal_id"], mission_id);
+        assert_eq!(events[4]["payload"]["step_index"], 0);
+        assert_eq!(events[4]["payload"]["do"], "wait");
         assert_eq!(events[4]["payload"]["expected_duration_ms"],2000);
         assert_eq!(events[5]["payload"]["reason"],"planned_rest");
     }
@@ -580,4 +588,186 @@ fn nest_module_id_prefers_online_nest_and_skips_unrelated_modules() {
         {"module_id": 21, "type_name": "Nest", "online": true}
     ]});
     assert_eq!(nest_module_id(&both), Some(json!(21)));
+}
+
+#[test]
+fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam() {
+    let make_goal = |id: &str, step: Value| ActiveGoal {
+        id: id.into(),
+        priority: 2,
+        goal: GoalKind::Sequence {
+            steps: vec![GoalKind::DelegatedStep {
+                step: Box::new(serde_json::from_value::<Step>(step).unwrap()),
+                completed: false,
+                next: None,
+                progress: Value::Null,
+                in_flight: false,
+                recovered_in_flight: false,
+            }],
+            cursor: 0,
+        },
+        background: false,
+        parked_ok: std::collections::BTreeMap::new(),
+        avoid_zones: Vec::new(),
+        allowed_scopes: Vec::new(),
+        when_attacked: None,
+        max_death_chance: None,
+        requires: crate::mission::Requirements::default(),
+        execution_id: None,
+        assignment_id: None,
+        mission_sha256: None,
+        script_id: None,
+        order_id: None,
+    };
+
+    let travel_goal = make_goal(
+        "trip-1",
+        json!({"do": "travel", "point": [100_000.0, 0.0, 0.0]}),
+    );
+    let mods_with_thruster = json!({"modules": [
+        {"module_id": 1, "type_name": "Thruster", "group_name": "Propulsion", "online": true}
+    ]});
+    let mods_no_thruster = json!({"modules": [
+        {"module_id": 1, "type_name": "Thruster", "group_name": "Propulsion", "online": false}
+    ]});
+
+    let mut tracker = StepMismatchTracker::default();
+    let t0 = Instant::now();
+
+    // Below threshold (20 s): silent.
+    assert!(tracker
+        .observe(&travel_goal, true, 0.0, Some(45.0), false, false, true, false, Some(true), false, None, Some(&mods_with_thruster), None, t0)
+        .is_none());
+    assert!(tracker
+        .observe(&travel_goal, true, 0.0, Some(45.0), false, false, true, false, Some(true), false, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(20))
+        .is_none());
+
+    // At 25 s with shield up: emits once with expected="moving", seen="parked", reason="shield up".
+    let hit = tracker
+        .observe(&travel_goal, true, 0.0, Some(45.0), false, false, true, false, Some(true), false, None, Some(&mods_with_thruster), Some("held_still"), t0 + Duration::from_secs(25))
+        .expect("should emit step_mismatch at 25 s");
+    assert_eq!(hit["goal_id"], "trip-1");
+    assert_eq!(hit["step"], 0);
+    assert_eq!(hit["do"], "travel");
+    assert_eq!(hit["expected"], "moving");
+    assert_eq!(hit["seen"], "parked");
+    assert_eq!(hit["for_s"], 25.0);
+    assert_eq!(hit["reason"], "shield up");
+    assert_eq!(hit["last_error"], "held_still");
+
+    // Still parked at 40 s: does NOT re-emit while state stays bad.
+    assert!(tracker
+        .observe(&travel_goal, true, 0.0, Some(45.0), false, false, true, false, Some(true), false, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(40))
+        .is_none());
+
+    // Moves (>= 1.0 m/s): clears the mismatch episode.
+    assert!(tracker
+        .observe(&travel_goal, true, 40.0, Some(45.0), false, false, false, false, Some(true), false, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(45))
+        .is_none());
+
+    // Valid wait (e.g. Escape / cast / cooling): never triggers even across 60 s.
+    assert!(tracker
+        .observe(&travel_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), true, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(50))
+        .is_none());
+    assert!(tracker
+        .observe(&travel_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), true, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(110))
+        .is_none());
+
+    // Parks again with thruster offline -> emits a fresh alert with reason "no thruster online".
+    assert!(tracker
+        .observe(&travel_goal, true, 0.0, Some(0.0), false, false, false, false, Some(true), false, None, Some(&mods_no_thruster), None, t0 + Duration::from_secs(120))
+        .is_none());
+    let hit2 = tracker
+        .observe(&travel_goal, true, 0.0, Some(0.0), false, false, false, false, Some(true), false, None, Some(&mods_no_thruster), None, t0 + Duration::from_secs(146))
+        .expect("should re-emit after moving in between");
+    assert_eq!(hit2["reason"], "no thruster online");
+
+    // creche_exit before stage "leave" is silent; at stage "leave" it monitors movement.
+    let creche_goal = make_goal("exit-1", json!({"do": "creche_exit"}));
+    assert!(tracker
+        .observe(&creche_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), false, Some("outfit"), Some(&mods_with_thruster), None, t0 + Duration::from_secs(200))
+        .is_none());
+    assert!(tracker
+        .observe(&creche_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), false, Some("outfit"), Some(&mods_with_thruster), None, t0 + Duration::from_secs(260))
+        .is_none());
+
+    // Harvest without online mining beam alerts immediately once, resets when beam comes online.
+    let harvest_goal = make_goal(
+        "mine-1",
+        json!({"do": "harvest", "kind": "Spar", "max_cuts": 1}),
+    );
+    let mods_with_beam = json!({"modules": [
+        {"module_id": 2, "type_name": "Cutting Laser", "group_name": "Mining", "online": true}
+    ]});
+    let beam_hit = tracker
+        .observe(&harvest_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), false, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(300))
+        .expect("harvest without mining beam should emit step_mismatch");
+    assert_eq!(beam_hit["expected"], "beam_online");
+    assert_eq!(beam_hit["seen"], "no_beam_online");
+    assert_eq!(beam_hit["reason"], "no mining beam online");
+    // Does not repeat while beam stays absent.
+    assert!(tracker
+        .observe(&harvest_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), false, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(305))
+        .is_none());
+    // Beam comes online -> clears; goes offline again -> emits again.
+    assert!(tracker
+        .observe(&harvest_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), false, None, Some(&mods_with_beam), None, t0 + Duration::from_secs(310))
+        .is_none());
+    assert!(tracker
+        .observe(&harvest_goal, true, 0.0, Some(45.0), false, false, false, false, Some(true), false, None, Some(&mods_with_thruster), None, t0 + Duration::from_secs(315))
+        .is_some());
+
+    // Live-shaped get_temperature ("external", not "external_k") suppresses step_mismatch during
+    // Step::Shade in observe_beside, and planned waits / cast_waiting (> 30 s) suppress it during travel.
+    let dir = tempfile::tempdir().unwrap();
+    let sink = crate::telemetry::LogSink::spawn(dir.path().join("watch.ndjson"), "test").unwrap();
+    let now_ms = crate::daemon::now_ms();
+    sink.write_poll(
+        "get_ship_state",
+        &json!({}),
+        &Ok(json!({"in_space": true, "speed": 0.0, "max_speed": 45.0})),
+        Duration::from_millis(5),
+    );
+    sink.write_poll(
+        "get_temperature",
+        &json!({}),
+        &Ok(json!({"external": 66.7, "internal": 72.1, "overheat_at": 500.0})),
+        Duration::from_millis(5),
+    );
+    let shade_goal = make_goal("shade-1", json!({"do": "shade"}));
+    let mut beside_tracker = StepMismatchTracker::default();
+    let fw_shaded = sink.flight_watch();
+    assert_eq!(fw_shaded.external_k, Some(66.7));
+    assert!(beside_tracker
+        .observe_beside(&shade_goal, &fw_shaded, now_ms, 250.0, false, false, false, Some(&mods_with_thruster), None, t0)
+        .is_none());
+    assert!(beside_tracker
+        .observe_beside(&shade_goal, &fw_shaded, now_ms, 250.0, false, false, false, Some(&mods_with_thruster), None, t0 + Duration::from_secs(40))
+        .is_none());
+
+    // Planned wait guard (e.g. cooling stop or Interval::new(Wait::Cooldown)) suppresses step_mismatch across 40 s.
+    let _cooldown = crate::telemetry::Interval::new(
+        &sink,
+        crate::telemetry::Wait::Cooldown,
+        json!({"expected_duration_ms": 45_000}),
+    );
+    let fw_wait = sink.flight_watch();
+    assert!(fw_wait.planned_wait_active);
+    assert!(beside_tracker
+        .observe_beside(&travel_goal, &fw_wait, now_ms, 250.0, false, false, false, Some(&mods_with_thruster), None, t0 + Duration::from_secs(50))
+        .is_none());
+    assert!(beside_tracker
+        .observe_beside(&travel_goal, &fw_wait, now_ms, 250.0, false, false, false, Some(&mods_with_thruster), None, t0 + Duration::from_secs(90))
+        .is_none());
+    drop(_cooldown);
+    assert!(!sink.flight_watch().planned_wait_active);
+
+    // cast_waiting with wait_s: 45 extends cast_busy_until_ms past 45 s (to 60 s).
+    sink.write("decision", "cast_waiting", json!({"label": "gate", "reason": "cooldown", "wait_s": 45.0}));
+    let fw_cast = sink.flight_watch();
+    assert!(
+        fw_cast.cast_busy_until_ms >= now_ms + 55_000,
+        "cast_waiting(wait_s=45) should cover full cooldown + margin: {}",
+        fw_cast.cast_busy_until_ms.saturating_sub(now_ms)
+    );
 }

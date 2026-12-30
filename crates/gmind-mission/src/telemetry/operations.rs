@@ -7,7 +7,7 @@ use crate::arbiter::{
 use crate::step::{Step, StepResource};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,9 +32,25 @@ pub(crate) enum Wait {
     Unknown,
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct FlightWatch {
+    pub speed_mps: Option<f64>,
+    pub max_speed_mps: Option<f64>,
+    pub external_k: Option<f64>,
+    pub in_space: bool,
+    pub last_ship_poll_ms: u64,
+    pub cast_busy_until_ms: u64,
+    pub creche_stage: Option<String>,
+    pub shield_up: bool,
+    pub docked: bool,
+    pub planned_wait_active: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Health {
     activity: Mutex<Activity>,
+    flight: Mutex<FlightWatch>,
+    planned_waits: AtomicUsize,
     connected: AtomicBool,
     ever_connected: AtomicBool,
     pub(super) controller_ms: AtomicU64,
@@ -104,10 +120,48 @@ impl LogSink {
 
     // Long-running executors can own the main loop for minutes. Keep these readings current between ticks.
     pub(super) fn activity_poll(&self, at: u64, name: &str, reply: &Value) {
+        let at_ms = at / 1000;
         match name {
             "get_ship_state" => {
                 if let Some(speed) = reply["speed"].as_f64() {
                     self.activity(at, |a| a.motion = speed >= 0.5);
+                }
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.speed_mps = reply["speed"].as_f64();
+                    w.max_speed_mps = reply["max_speed"].as_f64();
+                    w.in_space = reply["in_space"].as_bool().unwrap_or(true);
+                    w.last_ship_poll_ms = at_ms;
+                }
+            }
+            "get_cast_status" => {
+                let busy = ghost_world::cast::parse_cast_status(reply)
+                    .is_some_and(|c| c.under_way() || c.phase_left_s.is_some_and(|s| s > 0.0))
+                    || reply["charging"].as_bool() == Some(true)
+                    || reply["plotted"].as_bool() == Some(true)
+                    || reply["in_transit"].as_bool() == Some(true);
+                if busy && let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(25_000));
+                }
+            }
+            "cast_plot" | "cast_commit" | "deploy_cast" | "jump" => {
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(30_000));
+                }
+            }
+            "get_dock_status" => {
+                if let Some(docked) = reply["docked"].as_bool()
+                    && let Ok(mut w) = self.source.health.flight.try_lock()
+                {
+                    w.docked = docked;
+                }
+            }
+            "get_temperature" => {
+                if let Some(ext_k) = reply["external"]
+                    .as_f64()
+                    .or_else(|| reply["external_k"].as_f64())
+                    && let Ok(mut w) = self.source.health.flight.try_lock()
+                {
+                    w.external_k = Some(ext_k);
                 }
             }
             "get_beam_state" => {
@@ -116,6 +170,10 @@ impl LogSink {
                 }
             }
             "list_abilities" => {
+                let shield_up = crate::exec::shield::is_up(reply);
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    w.shield_up = shield_up;
+                }
                 self.activity(at, |a| a.repair = crate::exec::repair::running_repair_unit(reply).is_some())
             }
             "list_industry" => {
@@ -124,6 +182,55 @@ impl LogSink {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn observe_flight_signal(&self, at_ms: u64, kind: &str, name: &str, fields: &Value) {
+        let payload = &fields["payload"];
+        match (kind, name) {
+            ("decision", "creche_exit") => {
+                if let Some(stage) = payload["stage"].as_str()
+                    && let Ok(mut w) = self.source.health.flight.try_lock()
+                {
+                    w.creche_stage = Some(stage.to_owned());
+                }
+            }
+            ("decision", "cast_quote" | "cast_waiting" | "duo_cast_waiting" | "cast_completed" | "gate_jump")
+            | ("event", "cast_arrived" | "jumped") => {
+                if let Ok(mut w) = self.source.health.flight.try_lock() {
+                    let window_ms = if name == "cast_waiting" {
+                        let wait_s = payload["wait_s"]
+                            .as_f64()
+                            .filter(|s| s.is_finite() && *s > 0.0)
+                            .unwrap_or(15.0);
+                        ((wait_s.clamp(15.0, 300.0) + 15.0) * 1_000.0) as u64
+                    } else if matches!(name, "cast_completed" | "gate_jump" | "cast_arrived" | "jumped") {
+                        15_000
+                    } else {
+                        30_000
+                    };
+                    w.cast_busy_until_ms = w.cast_busy_until_ms.max(at_ms.saturating_add(window_ms));
+                }
+            }
+            ("event", "dock_changed") => {
+                if let Some(docked) = payload["docked"].as_bool()
+                    && let Ok(mut w) = self.source.health.flight.try_lock()
+                {
+                    w.docked = docked;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn planned_wait(&self) -> PlannedWaitGuard {
+        self.source.health.planned_waits.fetch_add(1, Ordering::AcqRel);
+        PlannedWaitGuard(self.clone())
+    }
+
+    pub(crate) fn flight_watch(&self) -> FlightWatch {
+        let mut w = self.source.health.flight.lock().map(|w| w.clone()).unwrap_or_default();
+        w.planned_wait_active = self.source.health.planned_waits.load(Ordering::Acquire) > 0;
+        w
     }
 
     fn track(&self, id: &str, fields: Value) -> Live {
@@ -302,6 +409,7 @@ pub(crate) struct Action {
     id: String,
     log: LogSink,
     mission: Option<Identity>,
+    step: &'static str,
     slot: ResourceSlot,
     live: Live,
     ended: Arc<AtomicBool>,
@@ -328,7 +436,17 @@ impl Action {
             if let Ok(mut live) = a.live.try_lock() {
                 live["progress"] = compact(value);
             }
-            a.emit("progress_changed", json!({"progress":value}));
+            let mut payload = json!({"progress": value});
+            if let Some(ids) = &a.mission {
+                payload["goal_id"] = json!(ids.mission);
+                if let Some(idx) = ids.index {
+                    payload["step_index"] = json!(idx);
+                }
+            }
+            if !a.step.is_empty() {
+                payload["do"] = json!(a.step);
+            }
+            a.emit("progress_changed", payload);
         });
     }
 
@@ -369,8 +487,19 @@ fn compact(progress: &Value) -> Value {
     }
 }
 
+/// RAII guard marking an intentional in-step wait (cooling, cooldown, hidden-base pause,
+/// partner rendezvous) so `step_mismatch` does not flag legitimate parked phases inside a step.
+pub(crate) struct PlannedWaitGuard(LogSink);
+
+impl Drop for PlannedWaitGuard {
+    fn drop(&mut self) {
+        self.0.source.health.planned_waits.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct Interval {
     _live: Live,
+    _planned_wait: Option<PlannedWaitGuard>,
     log: LogSink,
     id: String,
     reason: Wait,
@@ -407,7 +536,12 @@ impl Interval {
         correlate(&mut fields);
         let live = log.track(&id, fields.clone());
         log.send_at(now_us(), "operation", "wait_entered", fields);
-        Self { _live: live, log: log.clone(), id, reason }
+        let _planned_wait = (!matches!(
+            reason,
+            Wait::NavigationProgress | Wait::Unknown | Wait::RetryingAction
+        ))
+        .then(|| log.planned_wait());
+        Self { _live: live, _planned_wait, log: log.clone(), id, reason }
     }
 }
 
@@ -459,7 +593,28 @@ struct Execution {
 }
 
 impl Execution {
-    fn emit(&self, name: &str, payload: Value) {
+    fn emit(&self, name: &str, mut payload: Value) {
+        if matches!(
+            name,
+            "step_entered"
+                | "step_waiting"
+                | "step_blocked"
+                | "step_resumed"
+                | "step_failed"
+                | "step_timed_out"
+                | "step_cancelled"
+                | "step_completed"
+                | "progress_changed"
+        ) && let Some(obj) = payload.as_object_mut()
+        {
+            obj.entry("goal_id").or_insert_with(|| json!(self.ids.mission));
+            if let Some(idx) = self.ids.index {
+                obj.entry("step_index").or_insert_with(|| json!(idx));
+            }
+            if !self.step.is_empty() {
+                obj.entry("do").or_insert_with(|| json!(self.step));
+            }
+        }
         let mut fields = json!({"payload":payload});
         self.ids.attach(&mut fields);
         self.log.send_at(now_us(), "operation", name, fields);
@@ -754,11 +909,18 @@ impl Operations {
         }
     }
 
+    pub(crate) fn is_waiting(&self, goal_id: &str) -> bool {
+        self.active.get(goal_id).is_some_and(|e| e.hold.is_some())
+    }
+
     pub(crate) fn begin(&mut self, win: &CommandProposal, log: &LogSink) -> Action {
-        let mission = self.active.get_mut(&win.goal_id).map(|e| {
-            e.resume(true);
-            e.ids.clone()
-        });
+        let (mission, step) = match self.active.get_mut(&win.goal_id) {
+            Some(e) => {
+                e.resume(true);
+                (Some(e.ids.clone()), e.step)
+            }
+            None => (None, ""),
+        };
         let id = unique_id();
         let command = match &win.command {
             ShipCommand::ExecuteStep { step, .. } => json!(step.kind()),
@@ -769,7 +931,7 @@ impl Operations {
             m.attach(&mut fields);
         }
         let live = log.track(&id, fields);
-        let a = Action { log: log.clone(), id, mission, slot: win.resource.clone(), live, ended: Arc::default() };
+        let a = Action { log: log.clone(), id, mission, step, slot: win.resource.clone(), live, ended: Arc::default() };
         a.emit("action_started", json!({"goal_id":win.goal_id,"command":command,"priority":win.priority}));
         a
     }

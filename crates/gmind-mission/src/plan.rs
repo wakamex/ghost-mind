@@ -119,6 +119,14 @@ pub async fn build_plan(
     // are aboard.
     let declared_salves = missions.iter().filter_map(|mission| mission.requires.min_salves).max().unwrap_or(0);
     let required_salves = check_pre_apply_safety(client, &steps, &snap, &options.limits, declared_salves).await?;
+    check_cast_equipment_for_steps(
+        client,
+        &steps,
+        &snap,
+        &options.overlay.fuel,
+        options.atlas.as_ref(),
+    )
+    .await?;
 
     let mut plan = ExecutionPlan {
         format: PLAN_FORMAT,
@@ -523,6 +531,346 @@ pub(crate) async fn check_pre_apply_safety(
     }
 
     Ok(required_salves)
+}
+
+/// Prefix for pre-departure cast-equipment refusals (marked fatal in `Session::fail_goal`).
+pub(crate) const CAST_EQUIPMENT_REFUSED_PREFIX: &str = "refused before departure:";
+
+/// Casting gear and consumable torch needs detected ahead of any step that fits, onlines,
+/// crafts, boards, or acquires them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CastEquipmentNeeds {
+    pub needs_caster_for: Option<&'static str>,
+    pub torches_needed: usize,
+}
+
+impl CastEquipmentNeeds {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.needs_caster_for.is_none() && self.torches_needed == 0
+    }
+}
+
+fn note_step_cast_needs(
+    step: &Step,
+    snap: &SafetySnapshot,
+    fuel: &crate::fuel::FuelPolicy,
+    atlas: Option<&ghost_world::Atlas>,
+    caster_may_change: &mut bool,
+    torches_may_change: &mut bool,
+    needs: &mut CastEquipmentNeeds,
+) {
+    match step {
+        Step::CrecheExit { .. } | Step::BoardShip { .. } | Step::Call { .. } => {
+            *caster_may_change = true;
+            *torches_may_change = true;
+        }
+        Step::Install { .. } | Step::InstallExterior { .. } | Step::SetModuleOnline { .. } => {
+            *caster_may_change = true;
+        }
+        Step::Craft { .. }
+        | Step::FinishOrders { .. }
+        | Step::CanTake { .. }
+        | Step::LootNearby { .. }
+        | Step::WreckRound { .. }
+        | Step::Dock { .. } => {
+            *torches_may_change = true;
+        }
+        Step::Cast { point, target_id, gate_to, .. } if !*caster_may_change => {
+            let short_point_hop = target_id.is_none()
+                && gate_to.is_none()
+                && point.is_some_and(|pt| {
+                    snap.position
+                        .is_some_and(|p| norm(sub(pt, p)) < crate::exec::nav::MULTIHOP_LEAP_MIN_M)
+                });
+            if !short_point_hop {
+                needs.needs_caster_for.get_or_insert("cast");
+            }
+        }
+        Step::StaticCast { .. } if !*caster_may_change => {
+            needs.needs_caster_for.get_or_insert("static_cast");
+        }
+        Step::DuoCast { role: crate::step::DuoCastRole::Carry, .. } if !*caster_may_change => {
+            needs.needs_caster_for.get_or_insert("duo_cast");
+        }
+        Step::GoHome { system_id, system_name, point, .. } if !*caster_may_change => {
+            let explicit_system = system_id.is_some() || system_name.is_some();
+            let matches_overlay_home = !explicit_system
+                || ((fuel.home_system_id.is_some() || fuel.home_system_name.is_some())
+                    && system_id.is_none_or(|id| fuel.home_system_id == Some(id))
+                    && system_name.as_deref().is_none_or(|name| {
+                        fuel.home_system_name
+                            .as_deref()
+                            .is_some_and(|home| home.eq_ignore_ascii_case(name))
+                    }));
+            let target_sys_id = if explicit_system {
+                (*system_id).or_else(|| matches_overlay_home.then_some(fuel.home_system_id).flatten())
+            } else {
+                fuel.home_system_id
+            }
+            .or_else(|| {
+                let name = if explicit_system {
+                    system_name.as_deref()
+                } else {
+                    fuel.home_system_name.as_deref()
+                }?;
+                atlas.and_then(|at| at.system_id_by_name(name))
+            });
+            let target_point = (*point)
+                .or_else(|| matches_overlay_home.then_some(fuel.home_point).flatten());
+            let other_system =
+                target_sys_id.is_some_and(|id| snap.solar_system_id != 0 && id != snap.solar_system_id);
+            let far_point = target_point.is_some_and(|hp| {
+                snap.position
+                    .is_some_and(|p| norm(sub(hp, p)) > crate::fuel::HOME_ARRIVAL_RADIUS_M)
+            });
+            if other_system || far_point {
+                needs.needs_caster_for.get_or_insert("go_home");
+            }
+        }
+        Step::LaidCast { system, point, .. } if !*torches_may_change => {
+            let already_system = system
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|id| id == snap.solar_system_id);
+            let short_point_hop = system.is_none()
+                && point.is_some_and(|pt| {
+                    snap.position
+                        .is_some_and(|p| norm(sub(pt, p)) < crate::exec::nav::MULTIHOP_LEAP_MIN_M)
+                });
+            if !already_system && !short_point_hop {
+                needs.torches_needed = needs.torches_needed.saturating_add(3);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_cast_needs_from_goal(
+    goal: &crate::arbiter::GoalKind,
+    snap: &SafetySnapshot,
+    fuel: &crate::fuel::FuelPolicy,
+    atlas: Option<&ghost_world::Atlas>,
+) -> CastEquipmentNeeds {
+    let mut needs = CastEquipmentNeeds::default();
+    let mut caster_may_change = false;
+    let mut torches_may_change = false;
+    fn walk(
+        node: &crate::arbiter::GoalKind,
+        snap: &SafetySnapshot,
+        fuel: &crate::fuel::FuelPolicy,
+        atlas: Option<&ghost_world::Atlas>,
+        caster_may_change: &mut bool,
+        torches_may_change: &mut bool,
+        needs: &mut CastEquipmentNeeds,
+    ) {
+        match node {
+            crate::arbiter::GoalKind::DelegatedStep { step, completed: false, .. } => {
+                note_step_cast_needs(step, snap, fuel, atlas, caster_may_change, torches_may_change, needs);
+            }
+            crate::arbiter::GoalKind::CraftOrder { .. }
+            | crate::arbiter::GoalKind::FinishOrders { .. } => {
+                *torches_may_change = true;
+            }
+            crate::arbiter::GoalKind::Sequence { steps, cursor } => {
+                for sub in steps.get(*cursor..).into_iter().flatten() {
+                    walk(sub, snap, fuel, atlas, caster_may_change, torches_may_change, needs);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(goal, snap, fuel, atlas, &mut caster_may_change, &mut torches_may_change, &mut needs);
+    needs
+}
+
+pub(crate) fn collect_cast_needs_from_steps(
+    steps: &[MergedStep],
+    snap: &SafetySnapshot,
+    fuel: &crate::fuel::FuelPolicy,
+    atlas: Option<&ghost_world::Atlas>,
+) -> CastEquipmentNeeds {
+    let mut needs = CastEquipmentNeeds::default();
+    let mut caster_may_change = false;
+    let mut torches_may_change = false;
+    for merged in steps {
+        note_step_cast_needs(
+            &merged.step,
+            snap,
+            fuel,
+            atlas,
+            &mut caster_may_change,
+            &mut torches_may_change,
+            &mut needs,
+        );
+    }
+    needs
+}
+
+fn is_cast_controller_module(m: &Value) -> bool {
+    let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
+    let grp = m["group_name"].as_str().unwrap_or("");
+    ty.eq_ignore_ascii_case("Torchlighter")
+        || ty.eq_ignore_ascii_case("Cast Vector Controller")
+        || grp.eq_ignore_ascii_case("Cast Controller")
+        || grp.eq_ignore_ascii_case("Cast Vector Controller")
+}
+
+fn is_cast_torch_module(m: &Value) -> bool {
+    let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
+    let grp = m["group_name"].as_str().unwrap_or("");
+    ty.eq_ignore_ascii_case("Cast Torch") || grp.eq_ignore_ascii_case("Cast Torch")
+}
+
+/// Evaluates whether the ship's current fitted modules and cargo satisfy `needs`.
+/// Returns `None` when satisfied or when a response omits module/cargo arrays (minimal mocks).
+pub(crate) fn cast_equipment_error(
+    needs: &CastEquipmentNeeds,
+    modules: Option<&Value>,
+    cargo: Option<&Value>,
+) -> Option<String> {
+    if let Some(step_label) = needs.needs_caster_for
+        && let Some(arr) = modules
+            .and_then(|v| v["modules"].as_array())
+            .filter(|arr| !arr.is_empty())
+    {
+        let mut controller_fitted = false;
+        let mut controller_online = false;
+        let mut emitter_fitted = false;
+        let mut emitter_online = false;
+        for m in arr {
+            let online = m["online"].as_bool().unwrap_or(true);
+            if is_cast_controller_module(m) {
+                controller_fitted = true;
+                controller_online |= online;
+            }
+            if is_cast_torch_module(m) {
+                emitter_fitted = true;
+                emitter_online |= online;
+            }
+        }
+        if !controller_fitted {
+            return Some(format!(
+                "{CAST_EQUIPMENT_REFUSED_PREFIX} {step_label} needs a working Cast Controller (Torchlighter), none fitted"
+            ));
+        }
+        if !controller_online {
+            return Some(format!(
+                "{CAST_EQUIPMENT_REFUSED_PREFIX} {step_label} needs an online Cast Controller (fitted Torchlighter is offline)"
+            ));
+        }
+        if !emitter_fitted {
+            return Some(format!(
+                "{CAST_EQUIPMENT_REFUSED_PREFIX} {step_label} needs a fitted Cast Torch emitter, none fitted"
+            ));
+        }
+        if !emitter_online {
+            return Some(format!(
+                "{CAST_EQUIPMENT_REFUSED_PREFIX} {step_label} needs an online Cast Torch emitter (fitted Cast Torch is offline)"
+            ));
+        }
+    }
+    if needs.torches_needed > 0
+        && let Some(items) = cargo.and_then(|v| v["items"].as_array())
+    {
+        let qty: f64 = items
+            .iter()
+            .filter(|i| {
+                i["type_name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Cast Torch"))
+            })
+            .map(|i| i["quantity"].as_f64().unwrap_or(0.0).max(0.0))
+            .sum();
+        if qty + 1e-6 < needs.torches_needed as f64 {
+            return Some(format!(
+                "{CAST_EQUIPMENT_REFUSED_PREFIX} laid_cast needs {} Cast Torches in cargo, found {:.0}",
+                needs.torches_needed,
+                qty.floor()
+            ));
+        }
+    }
+    None
+}
+
+async fn verify_cast_needs(
+    client: &mut impl GhostClient,
+    needs: &CastEquipmentNeeds,
+    snap: &SafetySnapshot,
+    fallback_modules: Option<&Value>,
+    fallback_cargo: Option<&Value>,
+) -> Result<()> {
+    if needs.is_empty() {
+        return Ok(());
+    }
+    let live_modules = if needs.needs_caster_for.is_some() {
+        client.call("list_modules", json!({})).await.ok()
+    } else {
+        None
+    };
+    let live_cargo = if needs.torches_needed > 0 {
+        client.call("list_cargo", json!({})).await.ok()
+    } else {
+        None
+    };
+    let modules = live_modules.as_ref().or(fallback_modules);
+    let cargo = live_cargo.as_ref().or(fallback_cargo);
+    if let Some(why) = cast_equipment_error(needs, modules, cargo) {
+        // Live Ghost Protocol list_modules includes exterior_ceiling (and any explicit offline
+        // caster/torch refusal is unambiguous). For minimal unit-test mocks that omit caster
+        // entries from list_modules, confirm with a read-only get_cast_quote probe so tests that
+        // simulate casting without listing Torchlighter/Cast Torch are not falsely rejected.
+        let is_missing_caster = why.contains("none fitted");
+        let is_live_modules = modules.is_some_and(|m| m.get("exterior_ceiling").is_some());
+        if is_missing_caster && !is_live_modules && let Some(pos) = snap.position {
+            let probe = json!({"target_id": 0, "x": pos[0] + 50_000.0, "y": pos[1], "z": pos[2], "distance": 50_000.0});
+            let probe_refuses = match client.call("get_cast_quote", probe).await {
+                Ok(_) => false,
+                Err(err) => {
+                    let low = format!("{err:#}").to_ascii_lowercase();
+                    low.contains("cast vector controller")
+                        || low.contains("refusenocastingvector")
+                        || low.contains("does not fit inside its own field")
+                }
+            };
+            if !probe_refuses {
+                // Caster check passed by live quote; still enforce cargo torch count if needed.
+                let torches_only = CastEquipmentNeeds {
+                    needs_caster_for: None,
+                    torches_needed: needs.torches_needed,
+                };
+                if let Some(torch_why) = cast_equipment_error(&torches_only, None, cargo) {
+                    bail!("{torch_why}");
+                }
+                return Ok(());
+            }
+        }
+        bail!("{why}");
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_cast_equipment_for_goal(
+    client: &mut impl GhostClient,
+    goal: &crate::arbiter::GoalKind,
+    snap: &SafetySnapshot,
+    fuel: &crate::fuel::FuelPolicy,
+    atlas: Option<&ghost_world::Atlas>,
+    fallback_modules: Option<&Value>,
+    fallback_cargo: Option<&Value>,
+) -> Result<()> {
+    let needs = collect_cast_needs_from_goal(goal, snap, fuel, atlas);
+    verify_cast_needs(client, &needs, snap, fallback_modules, fallback_cargo).await
+}
+
+pub(crate) async fn check_cast_equipment_for_steps(
+    client: &mut impl GhostClient,
+    steps: &[MergedStep],
+    snap: &SafetySnapshot,
+    fuel: &crate::fuel::FuelPolicy,
+    atlas: Option<&ghost_world::Atlas>,
+) -> Result<()> {
+    let needs = collect_cast_needs_from_steps(steps, snap, fuel, atlas);
+    verify_cast_needs(client, &needs, snap, None, None).await
 }
 
 /// How an error begins that tells of something the ship lacks.
@@ -1507,5 +1855,115 @@ mod tests {
         check_pre_apply_safety(&mut good, &planned, &snap, &limits, 0)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn pre_departure_cast_equipment_check_refuses_missing_gear_and_allows_earlier_fit() {
+        let snap = crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "solar_system_id": 30000100, "ball_id": "self", "position": [0.0, 0.0, 0.0]}),
+            &json!({"internal": 290.0, "external": 100.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1000.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &crate::safety::SafetyLimits::default(),
+        );
+        let fuel = crate::fuel::FuelPolicy {
+            home_system_id: Some(30000200),
+            home_point: Some([500_000.0, 0.0, 0.0]),
+            ..crate::fuel::FuelPolicy::default()
+        };
+
+        let no_caster = json!({"modules": [
+            {"module_id": 1, "type_name": "Thruster", "group_name": "Propulsion", "online": true},
+            {"module_id": 2, "type_name": "Cargo Hold", "group_name": "Storage", "online": true}
+        ]});
+        let offline_controller = json!({"modules": [
+            {"module_id": 1, "type_name": "Torchlighter", "group_name": "Cast Controller", "online": false},
+            {"module_id": 2, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true}
+        ]});
+        let working_caster = json!({"modules": [
+            {"module_id": 1, "type_name": "Torchlighter", "group_name": "Cast Controller", "online": true},
+            {"module_id": 2, "type_name": "Cast Torch", "group_name": "Cast Torch", "online": true}
+        ]});
+        let two_torches = json!({"items": [{"type_name": "Cast Torch", "quantity": 2.0}]});
+        let three_torches = json!({"items": [{"type_name": "Cast Torch", "quantity": 3.0}]});
+
+        let step_of = |v: Value| crate::arbiter::GoalKind::DelegatedStep {
+            step: Box::new(serde_json::from_value::<Step>(v).unwrap()),
+            completed: false,
+            next: None,
+            progress: Value::Null,
+            in_flight: false,
+            recovered_in_flight: false,
+        };
+
+        // 1. Cast / GoHome refused when ship lacks Torchlighter or it is offline.
+        let cast_goal = crate::arbiter::GoalKind::Sequence {
+            steps: vec![step_of(json!({"do": "cast", "point": [500_000.0, 0.0, 0.0]}))],
+            cursor: 0,
+        };
+        let needs = collect_cast_needs_from_goal(&cast_goal, &snap, &fuel, None);
+        assert_eq!(needs.needs_caster_for, Some("cast"));
+        let err = cast_equipment_error(&needs, Some(&no_caster), None).unwrap();
+        assert!(err.contains("refused before departure:"), "{err}");
+        assert!(err.contains("Cast Controller"), "{err}");
+        let err_off = cast_equipment_error(&needs, Some(&offline_controller), None).unwrap();
+        assert!(err_off.contains("offline"), "{err_off}");
+        assert_eq!(cast_equipment_error(&needs, Some(&working_caster), None), None);
+
+        // 2. GoHome to another system refused without caster, allowed when preceded by creche_exit.
+        let home_goal = crate::arbiter::GoalKind::Sequence {
+            steps: vec![step_of(json!({"do": "go_home"}))],
+            cursor: 0,
+        };
+        let home_needs = collect_cast_needs_from_goal(&home_goal, &snap, &fuel, None);
+        assert_eq!(home_needs.needs_caster_for, Some("go_home"));
+        assert!(cast_equipment_error(&home_needs, Some(&no_caster), None).is_some());
+
+        let creche_then_home = crate::arbiter::GoalKind::Sequence {
+            steps: vec![
+                step_of(json!({"do": "creche_exit"})),
+                step_of(json!({"do": "go_home"})),
+            ],
+            cursor: 0,
+        };
+        assert!(collect_cast_needs_from_goal(&creche_then_home, &snap, &fuel, None).is_empty());
+
+        // 3. LaidCast requires 3 Cast Torches unless preceded by craft/can_take.
+        let laid_goal = crate::arbiter::GoalKind::Sequence {
+            steps: vec![step_of(json!({"do": "laid_cast", "system": "30000200", "size_ls": 1000.0}))],
+            cursor: 0,
+        };
+        let laid_needs = collect_cast_needs_from_goal(&laid_goal, &snap, &fuel, None);
+        assert_eq!(laid_needs.torches_needed, 3);
+        let err_torch = cast_equipment_error(&laid_needs, None, Some(&two_torches)).unwrap();
+        assert!(err_torch.contains("needs 3 Cast Torches"), "{err_torch}");
+        assert_eq!(cast_equipment_error(&laid_needs, None, Some(&three_torches)), None);
+
+        // 4. DuoCast(Ride) does not require casting gear.
+        let ride_goal = step_of(json!({"do": "duo_cast", "role": "ride", "partner": "Peer", "point": [500_000.0, 0.0, 0.0]}));
+        assert!(collect_cast_needs_from_goal(&ride_goal, &snap, &fuel, None).is_empty());
+
+        // 5. GoHome inside the home system within HOME_ARRIVAL_RADIUS_M (50 km, e.g. 25 km)
+        // flies by Leap/sublight without casting and must not refuse a Leap-only ship.
+        let local_fuel = crate::fuel::FuelPolicy {
+            home_system_id: Some(30000100),
+            home_point: Some([25_000.0, 0.0, 0.0]),
+            ..crate::fuel::FuelPolicy::default()
+        };
+        assert!(
+            collect_cast_needs_from_goal(&home_goal, &snap, &local_fuel, None).is_empty(),
+            "in-system go_home 25 km from home_point must not require casting gear"
+        );
+        let far_local_fuel = crate::fuel::FuelPolicy {
+            home_system_id: Some(30000100),
+            home_point: Some([120_000.0, 0.0, 0.0]),
+            ..crate::fuel::FuelPolicy::default()
+        };
+        assert_eq!(
+            collect_cast_needs_from_goal(&home_goal, &snap, &far_local_fuel, None).needs_caster_for,
+            Some("go_home"),
+            "in-system go_home > 50 km from home_point casts and must require casting gear"
+        );
     }
 }

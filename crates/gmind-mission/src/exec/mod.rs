@@ -303,6 +303,7 @@ impl<'a> ExecContext<'a> {
         longest: Duration,
         doing: &str,
     ) -> Result<Option<Value>> {
+        let _planned_wait = self.options.log.as_ref().map(crate::telemetry::LogSink::planned_wait);
         let ends = Instant::now() + longest;
         loop {
             let left = ends.saturating_duration_since(Instant::now());

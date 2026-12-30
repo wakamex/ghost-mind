@@ -25,7 +25,7 @@ pub(crate) use passive::Look;
 pub(crate) use passive::observe_skills_sheet;
 #[cfg(test)]
 mod reliability;
-pub(crate) use operations::{Action, Interval, Operations, Wait};
+pub(crate) use operations::{Action, FlightWatch, Interval, Operations, Wait};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -306,9 +306,10 @@ impl LogSink {
         let critical = match kind {
             "operation" => !matches!(name, "progress_changed" | "wait_entered" | "wait_exited" | "heartbeat"),
             "event" => matches!(name, "attacked_by" | "locked_by" | "hull_low" | "hull_critical" | "game_message"),
-            "decision" => matches!(name, "psf_calibration" | "psf_snapshot" | "combat_event" | "guard_escape" | "mode"),
+            "decision" => matches!(name, "psf_calibration" | "psf_snapshot" | "combat_event" | "guard_escape" | "mode" | "step_mismatch"),
             _ => kind == "meta",
         };
+        self.observe_flight_signal(ts_us / 1000, kind, name, &fields);
         operations::correlate(&mut fields);
         self.enqueue(ts_us, kind, name, fields, critical);
     }
