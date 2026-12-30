@@ -15,7 +15,7 @@ use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::point_to_segment_distance;
 use ghost_world::shapes::{Hull, Vec3, add, dot, norm, normalize, scale, sub};
-use gmind_client::{GhostClient, rate_limit_wait};
+use gmind_client::{GhostClient, MAX_BATCH_CALLS, rate_limit_wait};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -282,23 +282,22 @@ async fn surroundings_inner(
     if samples.is_empty() {
         return Ok(None);
     }
-    if !enclosing_only {
-        // When inside a large structure, also sample any enclosing Dungeon Decor mesh
-        // (`gap <= 0`, `triangles > 100`) so external detour hooks can resolve interior decor
-        // meshes alongside the main structure without sampling bare open-space rock fields.
-        for decor in objects.iter().filter(|o| {
-            o["type_name"] == "Dungeon Decor"
-                && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
-                && o["triangles"].as_u64().is_some_and(|t| t > 100)
-        }) {
-            let args = json!({"ball_id": decor["ball_id"], "max_triangles": 100});
-            if let Ok(sample) = read_geometry(client, "get_collision_shapes", args, ctx).await {
-                samples.push(sample);
-            }
+    // Whenever inside a large structure (including `surroundings_enclosing`), sample any
+    // enclosing Dungeon Decor mesh (`gap <= 0`, `triangles > 100`) and attach world positions to
+    // nearby interior obstacles (pipes, constructs, shipyard modules) so external detour hooks
+    // receive the full interior obstacle set rather than an empty outer shell.
+    for decor in objects.iter().filter(|o| {
+        o["type_name"] == "Dungeon Decor"
+            && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+            && o["triangles"].as_u64().is_some_and(|t| t > 100)
+    }) {
+        let args = json!({"ball_id": decor["ball_id"], "max_triangles": 100});
+        if let Ok(sample) = read_geometry(client, "get_collision_shapes", args, ctx).await {
+            samples.push(sample);
         }
-        if let Some(here) = parse_vec3(&ship["position"]) {
-            attach_nearby_obstacle_positions(client, &mut objects, here).await;
-        }
+    }
+    if let Some(here) = parse_vec3(&ship["position"]) {
+        attach_nearby_obstacle_positions(client, &mut objects, here).await;
     }
     let around = Surroundings { objects, samples };
     if let Some(sampled_at) = parse_vec3(&ship["position"]) {
@@ -468,19 +467,21 @@ async fn attach_nearby_obstacle_positions(
     if targets.is_empty() {
         return;
     }
-    let asks: Vec<(&str, Value)> = targets
-        .iter()
-        .map(|(_, bid)| ("get_direction", json!({"ball_id": bid})))
-        .collect();
-    let Ok(replies) = client.call_batch(&asks).await else {
-        return;
-    };
-    for ((idx, _), way) in targets.into_iter().zip(replies) {
-        if let Ok(way) = way
-            && let Some(body) = place_told(&way, here)
-            && let Some(map) = objects[idx].as_object_mut()
-        {
-            map.insert("position".to_owned(), json!(body.center));
+    for chunk in targets.chunks(MAX_BATCH_CALLS) {
+        let asks: Vec<(&str, Value)> = chunk
+            .iter()
+            .map(|(_, bid)| ("get_direction", json!({"ball_id": bid})))
+            .collect();
+        let Ok(replies) = client.call_batch(&asks).await else {
+            break;
+        };
+        for ((idx, _), way) in chunk.iter().zip(replies) {
+            if let Ok(way) = way
+                && let Some(body) = place_told(&way, here)
+                && let Some(map) = objects[*idx].as_object_mut()
+            {
+                map.insert("position".to_owned(), json!(body.center));
+            }
         }
     }
 }
@@ -913,5 +914,80 @@ mod tests {
             .expect("pipe object present");
         let pos = parse_vec3(&pipe["position"]).expect("pipe must carry world position");
         assert!((pos[0] - 1_603.0).abs() < 1e-3, "got {pos:?}");
+    }
+
+    #[tokio::test]
+    async fn surroundings_enclosing_includes_decor_and_chunks_more_than_16_interior_pipes() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "solar_system_id": 1, "position": [1_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "get_temperature",
+            json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}),
+        );
+        client.set_default(
+            "get_shell_status",
+            json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+        );
+        client.set_default(
+            "get_vitals",
+            json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}),
+        );
+        client.set_default("list_ships", json!({"ships": []}));
+
+        let mut objects = vec![
+            json!({"ball_id": "10", "type_name": "Creche 01", "boxes": 360, "pieces": 7889, "triangles": 269548, "radius": 47673.0, "gap": 0.0}),
+            json!({"ball_id": "20", "type_name": "Dungeon Decor", "boxes": 0, "pieces": 2128, "triangles": 82649, "radius": 276077.0, "gap": 0.0}),
+            json!({"ball_id": "25", "type_name": "Assembly", "boxes": 12, "pieces": 40, "triangles": 500, "radius": 300.0, "gap": 900.0}),
+        ];
+        // 24 interior pipes (> MAX_BATCH_CALLS = 16) to verify batch chunking.
+        for i in 0..24 {
+            objects.push(json!({
+                "ball_id": format!("pipe-{i}"),
+                "type_name": "kb_int_exr_pipes_02v01",
+                "boxes": 0,
+                "pieces": 1,
+                "triangles": 126,
+                "radius": 103.0,
+                "gap": 500.0 + f64::from(i) * 50.0,
+            }));
+        }
+        client.set_default("list_collision_objects", json!({"objects": objects}));
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "10", "type_name": "Creche 01", "boxes": [], "spheres": [], "faces": []}]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "20", "type_name": "Dungeon Decor", "boxes": [], "spheres": [], "faces": [[[0.0,0.0,0.0],[10.0,0.0,0.0],[0.0,10.0,0.0]]]}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "distance": 500.0, "centre_distance": 603.0, "radius": 103.0}),
+        );
+
+        let opts = crate::runner::RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let (_ship, around) = surroundings_enclosing(&mut client, &mut ctx)
+            .await
+            .unwrap()
+            .expect("expected enclosing surroundings");
+        // Must sample Creche 01 and enclosing Dungeon Decor, skipping non-enclosing Assembly 25.
+        assert_eq!(around.samples.len(), 2);
+        let sampled_ids: Vec<&str> = around
+            .samples
+            .iter()
+            .filter_map(|s| s["objects"][0]["ball_id"].as_str())
+            .collect();
+        assert_eq!(sampled_ids, vec!["10", "20"]);
+        // Every one of the 24 pipes must have a world-space position attached across 2 batches.
+        let pipes_with_pos = around
+            .objects
+            .iter()
+            .filter(|o| o["type_name"] == "kb_int_exr_pipes_02v01" && parse_vec3(&o["position"]).is_some())
+            .count();
+        assert_eq!(pipes_with_pos, 24, "all 24 pipes (> MAX_BATCH_CALLS) must receive world positions");
     }
 }

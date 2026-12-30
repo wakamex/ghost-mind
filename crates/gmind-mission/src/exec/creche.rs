@@ -381,10 +381,15 @@ async fn find_ways(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> 
         if outside {
             continue;
         }
+        let name = hull["type_name"].as_str().unwrap_or_default();
+        // Enclosing Dungeon Decor is sampled for external detour hooks; keep its giant bounding
+        // box out of creche plan matching and derived exit bounds.
+        if name == "Dungeon Decor" {
+            continue;
+        }
         if let Ok(parsed) = parse_collision_shapes_world(sample, here) {
             enclosing_hulls.extend(parsed);
         }
-        let name = hull["type_name"].as_str().unwrap_or_default();
         names.push(name);
         let Some(plan) = ctx.options.overlay.creches.get(name).cloned().or_else(|| known_way(name)) else { continue };
         let centre = |number: usize| parse_vec3(&hull["boxes"][number][0]).map(|c| add(here, c));
@@ -706,10 +711,9 @@ async fn outfit(
         );
         let merged = merge(client, &assembly, ctx).await?;
         let after = if merged.is_ok() { Kit::of(client).await.ok() } else { None };
-        let non_mergeable_dock = merged
-            .as_ref()
-            .err()
-            .is_some_and(|why| why.to_ascii_lowercase().contains("docking module"));
+        let non_countable = merged.as_ref().err().is_some_and(|why| {
+            why.to_ascii_lowercase().contains("docking module") || is_exterior_ceiling_error(why)
+        });
         let line = match (&merged, &after) {
             (Ok(()), Some(k)) if !k.leap => "The new modules are online (no Leap aboard yet).".into(),
             (Ok(()), _) => "The new modules are online.".into(),
@@ -721,7 +725,7 @@ async fn outfit(
             json!({
                 "assembly": assembly,
                 "refused": merged.as_ref().err(),
-                "counted_attempt": !non_mergeable_dock,
+                "counted_attempt": !non_countable,
                 "has_thruster": after.as_ref().map(|k| k.thruster),
                 "has_leap": after.as_ref().map(|k| k.leap),
                 "boosters": after.as_ref().map(|k| k.boosters + k.twin_boosters),
@@ -731,7 +735,7 @@ async fn outfit(
         if let Err(why) = merged {
             refused = format!("; {why}");
         }
-        if !non_mergeable_dock {
+        if !non_countable {
             attempts += 1;
         }
         tried.insert(assembly);
@@ -767,6 +771,59 @@ async fn next_assembly(
     }
 }
 
+fn is_exterior_ceiling_preview(preview: &Value) -> bool {
+    preview["refusal_code"]
+        .as_str()
+        .is_some_and(|c| c.contains("MergeExteriorCeiling"))
+        || preview["refusal_text"].as_str().is_some_and(|t| {
+            let low = t.to_ascii_lowercase();
+            low.contains("exterior") && low.contains("limit")
+        })
+}
+
+fn is_exterior_ceiling_error(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    low.contains("mergeexteriorceiling") || (low.contains("exterior") && low.contains("limit"))
+}
+
+/// Uninstalls up to `needed` offline exterior modules (preferring non-propulsion before offline
+/// thrusters/boosters, never touching online modules) to make room below the merge exterior limit.
+async fn free_exterior_modules_for_merge(
+    client: &mut impl GhostClient,
+    needed: usize,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
+    if needed == 0 {
+        return Ok(0);
+    }
+    let all = modules(client).await?;
+    let mut candidates: Vec<(u8, Value)> = all
+        .into_iter()
+        .filter(|m| {
+            m["placement"]["facing"].as_str().is_some() && m["online"] != true
+        })
+        .map(|m| {
+            let is_propulsion = matches!(
+                m["type_name"].as_str(),
+                Some("Thruster" | LEAP | BOOSTER | TWIN_BOOSTER)
+            );
+            let rank = u8::from(is_propulsion);
+            (rank, m["module_id"].clone())
+        })
+        .collect();
+    candidates.sort_by_key(|(rank, _)| *rank);
+
+    let mut removed = 0usize;
+    for (_, id) in candidates.into_iter().take(needed) {
+        if take_off(client, &id, ctx).await.is_ok() {
+            removed += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(removed)
+}
+
 /// Merges the ship with an Assembly, and returns once its modules work or why it cannot be.
 async fn merge(
     client: &mut impl GhostClient,
@@ -789,9 +846,41 @@ async fn merge(
         return Ok(Err(why));
     }
     ctx.options.say("Docked with it.");
-    let preview = client.call("get_merge_preview", json!({})).await?;
+    let mut preview = client.call("get_merge_preview", json!({})).await?;
+    let mut ceiling_excess = 0usize;
+    if preview["mergeable"] != true && is_exterior_ceiling_preview(&preview) {
+        ceiling_excess = preview["exterior_modules"]["after"]
+            .as_u64()
+            .zip(preview["exterior_modules"]["limit"].as_u64())
+            .map(|(after, limit)| after.saturating_sub(limit) as usize)
+            .unwrap_or(0);
+        if ceiling_excess > 0 {
+            let removed = free_exterior_modules_for_merge(client, ceiling_excess, ctx).await?;
+            if removed > 0 {
+                note(
+                    ctx,
+                    "trim_exterior",
+                    json!({"assembly": assembly, "excess": ceiling_excess, "removed": removed}),
+                    &format!("Uninstalled {removed} offline exterior module(s) to clear the merge exterior limit."),
+                );
+                ceiling_excess = ceiling_excess.saturating_sub(removed);
+                preview = client.call("get_merge_preview", json!({})).await?;
+            }
+        }
+    }
     if preview["mergeable"] != true {
         undock(client, ctx.options).await?;
+        if ceiling_excess > 0 {
+            let removed = free_exterior_modules_for_merge(client, ceiling_excess, ctx).await?;
+            if removed > 0 {
+                note(
+                    ctx,
+                    "trim_exterior",
+                    json!({"assembly": assembly, "excess": ceiling_excess, "removed": removed, "after_undock": true}),
+                    &format!("Uninstalled {removed} offline exterior module(s) after undocking for the next merge."),
+                );
+            }
+        }
         return Ok(Err(preview["refusal_text"].as_str().unwrap_or("the game does not merge them").into()));
     }
     let merged = client.call("merge_section", json!({})).await?;
@@ -1089,11 +1178,34 @@ async fn leave(
         && let Some(&final_exit) = ways.out.last()
     {
         match fly_planned(client, final_exit, gap_m, ctx).await? {
-            Flight::Flown(_) => return Ok(()),
-            Flight::NoWay(why) if ways.derived_out == Some(final_exit) => {
-                derived_no_way = Some(why);
+            Flight::Flown(flown) => {
+                note(
+                    ctx,
+                    "leave_plan",
+                    json!({"outcome": "flown", "plan": flown}),
+                    "Flew out by the detour hook plan.",
+                );
+                return Ok(());
             }
-            Flight::NoWay(_) | Flight::Unplanned => {}
+            Flight::NoWay(why) => {
+                note(
+                    ctx,
+                    "leave_plan",
+                    json!({"outcome": "no_way", "reason": &why}),
+                    &format!("Detour hook did not complete the exit ({why}); falling back."),
+                );
+                if ways.derived_out == Some(final_exit) {
+                    derived_no_way = Some(why);
+                }
+            }
+            Flight::Unplanned => {
+                note(
+                    ctx,
+                    "leave_plan",
+                    json!({"outcome": "unplanned"}),
+                    "Detour hook reported clear/unplanned; following exit waypoints.",
+                );
+            }
         }
     }
     if ways.unknown.is_none() {
@@ -1912,5 +2024,74 @@ mod tests {
         assert!(is_out(&game), "ended {:?}", game.ship.position);
         assert_eq!(out["boosters"], json!(2));
         assert_eq!(working(&game), (2, 1, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exterior_ceiling_refusal_does_not_consume_attempts_and_trims_offline_exterior_modules() {
+        // 1. Exterior ceiling refusal with no removable offline modules does not consume attempts.
+        let mut game = wakes_up(vec![
+            assembly("full-1", "Keeper", [3_100.0, 0.0, 800.0], vec![]),
+            assembly("full-2", "Keeper", [3_200.0, 0.0, 800.0], vec![]),
+            assembly("full-3", "Keeper", [3_300.0, 0.0, 800.0], vec![]),
+            assembly("real-keeper", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+        ]);
+        for bad in ["full-1", "full-2", "full-3"] {
+            game.outfit
+                .as_mut()
+                .unwrap()
+                .refusal_by_id
+                .insert(bad, "18 exterior Modules, limit 15");
+        }
+        let out = exit(&mut game, &options()).await.unwrap();
+        assert!(is_out(&game), "ended {:?}", game.ship.position);
+        assert_eq!(out["boosters"], json!(2));
+        assert_eq!(working(&game), (2, 1, 2));
+
+        // 2. free_exterior_modules_for_merge removes only offline exterior modules (preferring
+        //    non-propulsion over offline thrusters) and never touches online or interior modules.
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("uninstall_module", json!({"ok": true}));
+        let initial_mods = json!({"modules": [
+            {"module_id": 1, "type_name": "Thruster", "online": true, "placement": {"facing": "z-"}},
+            {"module_id": 2, "type_name": "Emergency Generator", "online": false, "placement": {"section_id": 1, "level": 0, "x": 1, "y": 1}},
+            {"module_id": 3, "type_name": "Thruster", "online": false, "placement": {"facing": "z-"}},
+            {"module_id": 4, "type_name": "Searchlight", "online": false, "placement": {"facing": "y+"}},
+            {"module_id": 5, "type_name": "Mining Laser", "online": false, "placement": {"facing": "x+"}}
+        ]});
+        let after_4 = json!({"modules": [
+            {"module_id": 1, "type_name": "Thruster", "online": true, "placement": {"facing": "z-"}},
+            {"module_id": 2, "type_name": "Emergency Generator", "online": false, "placement": {"section_id": 1, "level": 0, "x": 1, "y": 1}},
+            {"module_id": 3, "type_name": "Thruster", "online": false, "placement": {"facing": "z-"}},
+            {"module_id": 5, "type_name": "Mining Laser", "online": false, "placement": {"facing": "x+"}}
+        ]});
+        let after_5 = json!({"modules": [
+            {"module_id": 1, "type_name": "Thruster", "online": true, "placement": {"facing": "z-"}},
+            {"module_id": 2, "type_name": "Emergency Generator", "online": false, "placement": {"section_id": 1, "level": 0, "x": 1, "y": 1}},
+            {"module_id": 3, "type_name": "Thruster", "online": false, "placement": {"facing": "z-"}}
+        ]});
+        client.push_reply("list_modules", initial_mods);
+        client.push_reply("list_modules", after_4);
+        client.set_default("list_modules", after_5);
+
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let removed = free_exterior_modules_for_merge(&mut client, 2, &mut ctx).await.unwrap();
+        assert_eq!(removed, 2);
+        let uninstalled: Vec<u64> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "uninstall_module")
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(
+            uninstalled,
+            vec![4, 5],
+            "must uninstall offline non-propulsion exterior modules first and leave online/interior untouched"
+        );
     }
 }
