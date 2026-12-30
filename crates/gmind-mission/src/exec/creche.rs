@@ -147,9 +147,12 @@ pub async fn execute_creche_exit(
     let has_leap = leaps_fitted > 0;
     let boosters = if kit_before_fit.boosters > 0 || kit_before_fit.twin_boosters > 0 {
         fit_boosters(client, require_leap, take_all, ctx).await?
-    } else if require_leap {
-        bail!("no Leap Booster works on any side of the ship");
     } else {
+        let mut excluded: Vec<SectionFacing> = Vec::new();
+        let _ = ensure_aft_thrusters(client, take_all, &mut excluded, ctx).await?;
+        if require_leap {
+            bail!("no Leap Booster works on any side of the ship");
+        }
         0
     };
     let kit_after = Kit::of(client).await?;
@@ -902,16 +905,37 @@ async fn merge(
         return Ok(Err(reason));
     }
     let merged = client.call("merge_section", json!({})).await?;
-    let [sections, modules] = ["section_count", "module_count"].map(|count| &preview[count]);
+    let [sections, modules_count] = ["section_count", "module_count"].map(|count| &preview[count]);
     ctx.options.say(&format!(
-        "Merged: the ship has {sections} Sections and {modules} modules now. They need a minute or so to come online."
+        "Merged: the ship has {sections} Sections and {modules_count} modules now. They need a minute or so to come online."
     ));
-    // They came online within 72 s, but one that is off for good stays off.
+    // Wait until all merged modules appear and either at least one Thruster comes online or every
+    // Thruster on the hull has settled into an aft-facing hold ("must face backward"). A rotated
+    // merge whose Thrusters all face non-aft would otherwise hang 60 s and restart creche_exit.
     let count = merged["modules"].as_u64().unwrap_or(0) as usize;
     let work = |all: &[Value]| {
-        all.len() >= count && all.iter().any(|m| m["type_name"] == "Thruster" && m["online"] == true)
+        if all.len() < count {
+            return false;
+        }
+        let thrusters: Vec<&Value> = all
+            .iter()
+            .filter(|m| m["type_name"] == "Thruster")
+            .collect();
+        thrusters.iter().any(|m| m["online"] == true)
+            || (!thrusters.is_empty() && thrusters.iter().all(|m| is_held_back_aft(m)))
     };
-    modules_when(client, 60, work, ctx).await?.context("the merged modules did not come online")?;
+    if modules_when(client, 60, work, ctx).await?.is_none() {
+        let all = modules(client).await?;
+        if all.len() < count {
+            bail!("the merged modules did not come online");
+        }
+        note(
+            ctx,
+            "merge_online_timeout",
+            json!({"assembly": assembly, "modules": all.len(), "expected": count}),
+            "Merged modules are present on the hull; continuing without an online Thruster yet.",
+        );
+    }
     Ok(Ok(()))
 }
 
@@ -985,18 +1009,23 @@ fn is_booster_type(type_name: &Value) -> bool {
     *type_name == BOOSTER || *type_name == TWIN_BOOSTER
 }
 
-/// Fits boosters using the shared section-aware exterior fitter until there are enough (or until
-/// no more exterior spots / Leap link ports remain when `take_all` is true), cleaning up any
-/// aft-held exterior junk left behind by merged sections first.
-async fn fit_boosters(
+/// Strips aft-held exterior junk left behind by rotated merged sections, switches valid-facing
+/// offline Thrusters online, and reinstalls up to `want` working Thrusters from cargo on valid
+/// aft faces so a rotated merge does not leave the hull crawling at 45 m/s base thrust.
+async fn ensure_aft_thrusters(
     client: &mut impl GhostClient,
-    require_leap: bool,
     take_all: bool,
+    excluded: &mut Vec<SectionFacing>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<usize> {
     for module in modules(client).await? {
         if is_held_back_aft(&module) {
-            take_off(client, &module["module_id"], ctx).await?;
+            if let Err(err) = take_off(client, &module["module_id"], ctx).await
+                && (err.is::<crate::exec::escape::Interrupted>()
+                    || crate::exec::escape::stop_asked(ctx.options).is_some())
+            {
+                return Err(err);
+            }
         } else if module["type_name"] == "Thruster"
             && module["online"] != true
             && module["offline_reason"].as_str().is_none_or(|r| r.trim().is_empty())
@@ -1006,13 +1035,54 @@ async fn fit_boosters(
                 .await;
         }
     }
+    let mut online_thrusters = modules(client)
+        .await?
+        .iter()
+        .filter(|m| m["type_name"] == "Thruster" && m["online"] == true)
+        .count();
+    let want_thrusters = if take_all { 2 } else { 1 };
+    while online_thrusters < want_thrusters
+        && find_cargo_item(client, "Thruster").await?.is_some()
+    {
+        match install_exterior_aligned(client, "Thruster", None, None, None, excluded, ctx).await {
+            Ok(_) => online_thrusters += 1,
+            Err(err) => {
+                if err.is::<crate::exec::escape::Interrupted>()
+                    || crate::exec::escape::stop_asked(ctx.options).is_some()
+                {
+                    return Err(err);
+                }
+                let msg = format!("{err:#}");
+                if is_exterior_ceiling_error(&msg) {
+                    let freed = free_exterior_modules_for_merge(client, 1, ctx).await?;
+                    if freed > 0 {
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(online_thrusters)
+}
+
+/// Fits boosters using the shared section-aware exterior fitter until there are enough (or until
+/// no more exterior spots / Leap link ports remain when `take_all` is true), cleaning up any
+/// aft-held exterior junk left behind by merged sections and restoring working aft Thrusters first.
+async fn fit_boosters(
+    client: &mut impl GhostClient,
+    require_leap: bool,
+    take_all: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<usize> {
+    let mut excluded: Vec<SectionFacing> = Vec::new();
+    let _ = ensure_aft_thrusters(client, take_all, &mut excluded, ctx).await?;
     let fitted = modules(client).await?;
     let mut working = fitted
         .iter()
         .filter(|m| is_booster_type(&m["type_name"]) && m["online"] == true)
         .count();
     let target = if take_all { usize::MAX } else { BOOSTERS };
-    let mut excluded: Vec<SectionFacing> = Vec::new();
     while working < target {
         let booster_type = if find_cargo_item(client, TWIN_BOOSTER).await?.is_some() {
             TWIN_BOOSTER
@@ -2149,6 +2219,102 @@ mod tests {
                 .iter()
                 .any(|c| c.command == "set_module_online" && c.arguments["module_id"] == 11 && c.arguments["online"] == true),
             "must switch valid-facing offline Thruster online"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rotated_merge_with_only_aft_held_thrusters_completes_and_reinstalls_thruster_facing_aft() {
+        // 1. merge() does not hang 60 s or bail "the merged modules did not come online" when all
+        //    merged Thrusters settle into "Held back: must face backward".
+        let mut client = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut client);
+        client.set_default("get_dock_status", json!({"docked": true, "target_id": "asm-1"}));
+        client.set_default("get_direction", json!({"direction": [1.0, 0.0, 0.0], "distance": 100.0, "centre_distance": 150.0, "radius": 50.0}));
+        client.set_default("list_collision_objects", json!({"objects": []}));
+        client.set_default("fly_to", json!({"ok": true}));
+        client.set_default("get_flight_input", json!({"suppressed": false, "guided": {"flight": null}}));
+        client.set_default("dock", json!({"ok": true}));
+        client.set_default(
+            "get_merge_preview",
+            json!({"mergeable": true, "section_count": 3, "module_count": 3}),
+        );
+        client.set_default("merge_section", json!({"merged": "asm-1", "modules": 3, "sections": 3}));
+        client.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 1, "type_name": "Leap", "online": true},
+                {"module_id": 2, "type_name": "Thruster", "online": false, "offline_reason": "Held back: must face backward", "placement": {"section_id": 20, "facing": "y-"}},
+                {"module_id": 3, "type_name": "Thruster", "online": false, "offline_reason": "Held back: must face backward", "placement": {"section_id": 20, "facing": "y-"}},
+            ]}),
+        );
+        let opts = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = merge(&mut client, "asm-1", &mut ctx).await.unwrap();
+        assert!(res.is_ok(), "rotated merge with aft-held Thrusters must succeed cleanly: {res:?}");
+        let mod_polls = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "list_modules")
+            .count();
+        assert!(mod_polls <= 3, "must settle immediately instead of polling 60 times, polled {mod_polls}");
+
+        // 2. ensure_aft_thrusters strips aft-held dead Thrusters and reinstalls a working Thruster
+        //    from cargo onto a valid aft face instead of leaving the hull at 45 m/s base thrust.
+        let mut client2 = gmind_client::MockClient::new();
+        crate::runner::tests::seed_safe_space(&mut client2);
+        client2.set_default("list_abilities", json!({"modules": []}));
+        client2.set_default(
+            "get_vitals",
+            json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0, "engine_output": 100.0, "engine_output_max": 100.0}),
+        );
+        client2.set_default("show_info", json!({"title": "Thruster", "attributes": []}));
+        client2.set_default("uninstall_module", json!({"ok": true}));
+        client2.set_default("install_exterior_module", json!({"installed": true}));
+        client2.set_default("set_module_online", json!({"ok": true}));
+        client2.set_default(
+            "list_exterior_spots",
+            json!({"spots": [{"section_id": 10, "level": 0, "facing": "y-", "x": 0, "y": 0, "quarter_turns": 0}], "truncated": false}),
+        );
+        // Initial modules: 1 aft-held Thruster on rotated section 20 (0 online) + 1 online Leap Booster on (10, y-).
+        client2.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 50, "type_name": "Thruster", "online": false, "offline_reason": "Held back: must face backward", "placement": {"section_id": 20, "facing": "x-"}},
+                {"module_id": 51, "type_name": "Leap Booster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+            ]}),
+        );
+        // After uninstall of 50 (take_off + online count + 4 pre-install checks inside install_exterior_aligned).
+        let base_after_strip = json!({"modules": [
+            {"module_id": 51, "type_name": "Leap Booster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+        ]});
+        for _ in 0..6 {
+            client2.push_reply("list_modules", base_after_strip.clone());
+        }
+        client2.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 900, "type_name": "Thruster", "quantity": 1}]}),
+        );
+        // After install_exterior_module: Thruster 52 is fitted and online on (10, y-).
+        client2.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 51, "type_name": "Leap Booster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+                {"module_id": 52, "type_name": "Thruster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+            ]}),
+        );
+        let opts_fast = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx2 = ExecContext::new(0.0, &opts_fast);
+        let mut excluded = Vec::new();
+        let online = ensure_aft_thrusters(&mut client2, false, &mut excluded, &mut ctx2)
+            .await
+            .unwrap();
+        assert_eq!(online, 1, "must reinstall a working Thruster facing aft");
+        assert!(
+            client2
+                .history()
+                .iter()
+                .any(|c| c.command == "install_exterior_module" && c.arguments["facing"] == "y-"),
+            "must install Thruster onto the validated aft face y-"
         );
     }
 }
