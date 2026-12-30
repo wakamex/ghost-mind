@@ -153,18 +153,18 @@ impl Outfit {
     }
 
     fn works(&self, module: &Module, now_s: f64) -> bool {
-        let is_booster = matches!(module.kind, "Leap Booster" | "Twin Leap Booster");
+        let is_booster = matches!(module.kind, "Leap Booster" | "Leap Twin Booster");
         module.works_s <= now_s && (!is_booster || module.side == self.aft)
     }
 
     fn listed(&self, now_s: f64) -> Value {
         let shown = self.modules.iter().filter(|m| m.shows_s <= now_s && now_s < m.gone_s);
         let modules = shown.map(|m| {
-            let is_booster = matches!(m.kind, "Leap Booster" | "Twin Leap Booster");
+            let is_booster = matches!(m.kind, "Leap Booster" | "Leap Twin Booster");
             let misaligned = is_booster && m.side != self.aft && m.works_s <= now_s;
             json!({
                 "module_id": m.id, "type_name": m.kind, "name": m.kind, "online": self.works(m, now_s),
-                "offline_reason": misaligned.then_some("Held back: misaligned"), "power_draw": draw_mw(m.kind),
+                "offline_reason": misaligned.then_some("Held back: must face backward"), "power_draw": draw_mw(m.kind),
                 "placement": {"section_id": 7, "level": 3, "x": m.id % 50, "y": 0, "facing": m.side}
             })
         });

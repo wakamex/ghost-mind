@@ -6,7 +6,11 @@
 
 use crate::exec::ExecContext;
 use crate::exec::dock::{BESIDE_M, Docking, dock_at, docked, undock};
-use crate::exec::fit::{auto_link_exterior, fit_inside, fit_outside, modules};
+use crate::exec::fit::{
+    LEAP_BOOSTER as BOOSTER, LEAP_TWIN_BOOSTER as TWIN_BOOSTER, SectionFacing, fit_inside,
+    install_exterior_aligned, is_aft_facing_refusal, is_exterior_ceiling_error, is_held_back_aft,
+    modules,
+};
 use crate::exec::nav::ensure_arrived;
 use crate::exec::pace::Patience;
 use crate::exec::route::{
@@ -23,13 +27,11 @@ use ghost_world::shapes::{
 };
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::time::Instant;
 
 const LEAP: &str = "Leap";
-const BOOSTER: &str = "Leap Booster";
-const TWIN_BOOSTER: &str = "Twin Leap Booster";
 /// One is enough for the Leap to work, and two take it to its usual speed.
 const BOOSTERS: usize = 2;
 /// How many of the Keeper's Assemblies to try. One brought no Leap where the next one brought two.
@@ -781,13 +783,10 @@ fn is_exterior_ceiling_preview(preview: &Value) -> bool {
         })
 }
 
-fn is_exterior_ceiling_error(why: &str) -> bool {
-    let low = why.to_ascii_lowercase();
-    low.contains("mergeexteriorceiling") || (low.contains("exterior") && low.contains("limit"))
-}
-
-/// Uninstalls up to `needed` offline exterior modules (preferring non-propulsion before offline
-/// thrusters/boosters, never touching online modules) to make room below the merge exterior limit.
+/// Uninstalls up to `needed` offline exterior modules to make room below the exterior ceiling:
+/// 1. Permanently misaligned `"must face backward"` modules first,
+/// 2. Other offline non-propulsion exterior modules (spare clamps, headlights, etc.),
+/// 3. Other offline propulsion exterior modules last (never touching online or interior modules).
 async fn free_exterior_modules_for_merge(
     client: &mut impl GhostClient,
     needed: usize,
@@ -799,15 +798,18 @@ async fn free_exterior_modules_for_merge(
     let all = modules(client).await?;
     let mut candidates: Vec<(u8, Value)> = all
         .into_iter()
-        .filter(|m| {
-            m["placement"]["facing"].as_str().is_some() && m["online"] != true
-        })
+        .filter(|m| m["placement"]["facing"].as_str().is_some() && m["online"] != true)
         .map(|m| {
-            let is_propulsion = matches!(
+            let rank = if is_held_back_aft(&m) {
+                0
+            } else if matches!(
                 m["type_name"].as_str(),
                 Some("Thruster" | LEAP | BOOSTER | TWIN_BOOSTER)
-            );
-            let rank = u8::from(is_propulsion);
+            ) {
+                2
+            } else {
+                1
+            };
             (rank, m["module_id"].clone())
         })
         .collect();
@@ -983,14 +985,9 @@ fn is_booster_type(type_name: &Value) -> bool {
     *type_name == BOOSTER || *type_name == TWIN_BOOSTER
 }
 
-enum BoosterFit {
-    Online,
-    MisalignedOrNoSpot,
-    NoPortOrPower,
-}
-
-/// Fits boosters until there are enough (or until no more exterior spots / Leap link ports remain
-/// when `take_all` is true), and returns how many work.
+/// Fits boosters using the shared section-aware exterior fitter until there are enough (or until
+/// no more exterior spots / Leap link ports remain when `take_all` is true), cleaning up any
+/// aft-held exterior junk left behind by merged sections first.
 async fn fit_boosters(
     client: &mut impl GhostClient,
     require_leap: bool,
@@ -998,8 +995,15 @@ async fn fit_boosters(
     ctx: &mut ExecContext<'_>,
 ) -> Result<usize> {
     for module in modules(client).await? {
-        if is_booster_type(&module["type_name"]) && is_misaligned(&module) {
+        if is_held_back_aft(&module) {
             take_off(client, &module["module_id"], ctx).await?;
+        } else if module["type_name"] == "Thruster"
+            && module["online"] != true
+            && module["offline_reason"].as_str().is_none_or(|r| r.trim().is_empty())
+        {
+            let _ = client
+                .call("set_module_online", json!({"module_id": &module["module_id"], "online": true}))
+                .await;
         }
     }
     let fitted = modules(client).await?;
@@ -1007,92 +1011,43 @@ async fn fit_boosters(
         .iter()
         .filter(|m| is_booster_type(&m["type_name"]) && m["online"] == true)
         .count();
-    let thruster = fitted.iter().find(|module| module["type_name"] == "Thruster");
-    let mut sides: VecDeque<&str> = ["up", "down", "x-", "x+", "y-", "y+"].into();
-    if let Some(side) = thruster.and_then(|module| module["placement"]["facing"].as_str()) {
-        sides.retain(|other| *other != side);
-        sides.push_front(side);
-    }
     let target = if take_all { usize::MAX } else { BOOSTERS };
-    while working < target && let Some(side) = sides.front() {
-        let item = match find_cargo_item(client, TWIN_BOOSTER).await? {
-            Some(twin) => Some(twin),
-            None => find_cargo_item(client, BOOSTER).await?,
-        };
-        let Some(item) = item else {
+    let mut excluded: Vec<SectionFacing> = Vec::new();
+    while working < target {
+        let booster_type = if find_cargo_item(client, TWIN_BOOSTER).await?.is_some() {
+            TWIN_BOOSTER
+        } else if find_cargo_item(client, BOOSTER).await?.is_some() {
+            BOOSTER
+        } else {
             break;
         };
-        match fit_booster(client, &item, side, take_all, ctx).await? {
-            BoosterFit::Online => working += 1,
-            BoosterFit::MisalignedOrNoSpot => {
-                sides.pop_front();
+        match install_exterior_aligned(client, booster_type, None, None, None, &mut excluded, ctx).await {
+            Ok(_) => working += 1,
+            Err(err) => {
+                if err.is::<crate::exec::escape::Interrupted>()
+                    || crate::exec::escape::stop_asked(ctx.options).is_some()
+                {
+                    return Err(err);
+                }
+                let msg = format!("{err:#}");
+                if is_exterior_ceiling_error(&msg) {
+                    let freed = free_exterior_modules_for_merge(client, 1, ctx).await?;
+                    if freed > 0 {
+                        continue;
+                    }
+                }
+                if take_all && !is_aft_facing_refusal(&msg) {
+                    let line = "No free Leap port, exterior slot, or power remains for another booster, so it stays in cargo.";
+                    note(ctx, "booster_cargo", json!({"type": booster_type, "reason": msg}), line);
+                }
+                break;
             }
-            BoosterFit::NoPortOrPower => break,
         }
     }
     if working == 0 && require_leap {
         bail!("no Leap Booster works on any side of the ship");
     }
     Ok(working)
-}
-
-/// Fits a booster on a side of the ship. Returns [`BoosterFit::Online`] when online,
-/// [`BoosterFit::MisalignedOrNoSpot`] when it did not fit or was misaligned (and returned to cargo),
-/// or [`BoosterFit::NoPortOrPower`] when no free Leap link port or power remained (returned to cargo).
-async fn fit_booster(
-    client: &mut impl GhostClient,
-    item: &Value,
-    side: &str,
-    take_all: bool,
-    ctx: &mut ExecContext<'_>,
-) -> Result<BoosterFit> {
-    let before = modules(client).await?;
-    if fit_outside(client, item, Some(side), None).await?.is_none() {
-        return Ok(BoosterFit::MisalignedOrNoSpot);
-    }
-    // One from a stack gets an id of its own.
-    let is_new = |id: &Value| before.iter().all(|module| module["module_id"] != *id);
-    let new = |all: &[Value]| all.iter().map(|module| module["module_id"].clone()).find(is_new);
-    let fitted = modules_when(client, 15, |all| new(all).is_some(), ctx).await?;
-    let fitted_mods = fitted.context("the Leap Booster does not show as fitted")?;
-    let id = new(&fitted_mods).context("the Leap Booster does not show as fitted")?;
-
-    let is_it = |module: &&Value| module["module_id"] == id;
-    let decided = |all: &[Value]| {
-        all.iter().find(is_it).is_some_and(|module| module["online"] == true || is_misaligned(module))
-    };
-    if take_all
-        && fitted_mods.iter().find(is_it).is_some_and(|m| m["online"] != true && !is_misaligned(m))
-        && let Some(uid) = id.as_u64().or_else(|| id.as_str().and_then(|s| s.parse().ok()))
-        && auto_link_exterior(client, uid, &fitted_mods).await.is_some()
-    {
-        let _ = client.call("set_module_online", json!({"module_id": id, "online": true})).await;
-    }
-    // It comes online by itself, and this helps one that does not.
-    let _ = client.call("set_module_online", json!({"module_id": id, "online": true})).await;
-    let works = modules_when(client, 8, decided, ctx).await?;
-    if works.as_ref().is_some_and(|all| all.iter().find(is_it).is_some_and(|module| module["online"] == true)) {
-        return Ok(BoosterFit::Online);
-    }
-    let misaligned = works
-        .as_ref()
-        .and_then(|all| all.iter().find(is_it))
-        .is_some_and(is_misaligned);
-    if take_all && !misaligned {
-        let line = "No free Leap port or power remains for another booster, so it stays in cargo.";
-        note(ctx, "booster_cargo", json!({"side": side}), line);
-        take_off(client, &id, ctx).await?;
-        return Ok(BoosterFit::NoPortOrPower);
-    }
-    let line = format!("A Leap Booster does not work on side {side} of the ship, so it comes off again.");
-    note(ctx, "booster_off", json!({"side": side}), &line);
-    take_off(client, &id, ctx).await?;
-    Ok(BoosterFit::MisalignedOrNoSpot)
-}
-
-fn is_misaligned(module: &Value) -> bool {
-    let reason = module["offline_reason"].as_str().unwrap_or_default();
-    module["online"] != true && reason.to_ascii_lowercase().contains("misaligned")
 }
 
 async fn take_off(client: &mut impl GhostClient, id: &Value, ctx: &mut ExecContext<'_>) -> Result<()> {
@@ -2108,6 +2063,92 @@ mod tests {
             uninstalled,
             vec![4, 5],
             "must uninstall offline non-propulsion exterior modules first and leave online/interior untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn trim_and_fit_boosters_strip_aft_held_thrusters_first_and_online_valid_thrusters() {
+        // 1. free_exterior_modules_for_merge removes "must face backward" dead modules BEFORE
+        //    offline non-propulsion modules and BEFORE valid-facing offline Thrusters.
+        let mut client = gmind_client::MockClient::new();
+        client.set_default("get_ship_state", json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("uninstall_module", json!({"ok": true}));
+        client.set_default("set_module_online", json!({"ok": true}));
+        client.set_default("list_cargo", json!({"items": []}));
+
+        let initial = json!({"modules": [
+            {"module_id": 1, "type_name": "Thruster", "online": false, "offline_reason": null, "placement": {"section_id": 10, "facing": "y-"}},
+            {"module_id": 2, "type_name": "Headlight", "online": false, "offline_reason": null, "placement": {"section_id": 10, "facing": "x+"}},
+            {"module_id": 3, "type_name": "Thruster", "online": false, "offline_reason": "Held back: must face backward", "placement": {"section_id": 20, "facing": "x-"}},
+        ]});
+        let after_3 = json!({"modules": [
+            {"module_id": 1, "type_name": "Thruster", "online": false, "offline_reason": null, "placement": {"section_id": 10, "facing": "y-"}},
+            {"module_id": 2, "type_name": "Headlight", "online": false, "offline_reason": null, "placement": {"section_id": 10, "facing": "x+"}},
+        ]});
+        client.push_reply("list_modules", initial);
+        client.set_default("list_modules", after_3);
+
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let removed = free_exterior_modules_for_merge(&mut client, 1, &mut ctx).await.unwrap();
+        assert_eq!(removed, 1);
+        let uninstalled: Vec<u64> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "uninstall_module")
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(uninstalled, vec![3], "aft-held dead Thruster must be uninstalled before Headlight");
+
+        // 2. fit_boosters strips remaining aft-held Thrusters and switches valid-facing offline
+        //    Thrusters online, and recognizes the canonical "Leap Twin Booster" type name.
+        assert_eq!(TWIN_BOOSTER, "Leap Twin Booster");
+        let mut client2 = gmind_client::MockClient::new();
+        client2.set_default("get_ship_state", json!({"in_space": true, "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+        client2.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+        client2.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client2.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+        client2.set_default("list_ships", json!({"ships": []}));
+        client2.set_default("uninstall_module", json!({"ok": true}));
+        client2.set_default("set_module_online", json!({"ok": true}));
+        client2.set_default("list_cargo", json!({"items": []}));
+        client2.push_reply(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Thruster", "online": false, "offline_reason": "Held back: must face backward", "placement": {"section_id": 20, "facing": "x-"}},
+                {"module_id": 11, "type_name": "Thruster", "online": false, "offline_reason": null, "placement": {"section_id": 10, "facing": "y-"}},
+                {"module_id": 12, "type_name": "Leap Twin Booster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+                {"module_id": 13, "type_name": "Leap Twin Booster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+            ]}),
+        );
+        client2.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 11, "type_name": "Thruster", "online": true, "offline_reason": null, "placement": {"section_id": 10, "facing": "y-"}},
+                {"module_id": 12, "type_name": "Leap Twin Booster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+                {"module_id": 13, "type_name": "Leap Twin Booster", "online": true, "placement": {"section_id": 10, "facing": "y-"}},
+            ]}),
+        );
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let working = fit_boosters(&mut client2, false, false, &mut ctx2).await.unwrap();
+        assert_eq!(working, 2);
+        assert!(
+            client2
+                .history()
+                .iter()
+                .any(|c| c.command == "uninstall_module" && c.arguments["module_id"] == 10),
+            "must strip aft-held dead Thruster before fitting boosters"
+        );
+        assert!(
+            client2
+                .history()
+                .iter()
+                .any(|c| c.command == "set_module_online" && c.arguments["module_id"] == 11 && c.arguments["online"] == true),
+            "must switch valid-facing offline Thruster online"
         );
     }
 }
