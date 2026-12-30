@@ -2460,4 +2460,48 @@ mod tests {
             past_game.ship.position
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn creche_exit_without_leap_retreats_to_shade_and_fails_too_hot_without_falling_back() {
+        // Sublight ship (no Leap) inside a shaded creche whose exit point sits 15 km out in 666 K
+        // sunlight. When the planned exit route enters continuous 666 K sunlight and sees the
+        // remaining leg will overheat, leave() must retreat into shade and propagate too_hot
+        // immediately rather than falling back to Way::go_on into sunlight.
+        let mut game = wakes_up(vec![]);
+        let start = game.ship.position;
+        let far_exit = add(start, [0.0, 15_000.0, 0.0]);
+        game.ship.rock = Some(([start[0] - 500.0, start[1], start[2]], 300.0));
+        game.ship.sun_k = 666.0;
+        game.ship.sunny_k = 120.0;
+        game.ship.shade_k = 2.7;
+        game.ship.ship.internal_k = 40.0;
+        let reply = serde_json::to_string(&crate::DetourReply::RockPath {
+            waypoints: vec![far_exit],
+            turn_radii_m: None,
+        })
+        .unwrap();
+        let hook = crate::WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), format!("printf '%s\\n' '{reply}'")],
+            timeout: Duration::from_secs(5),
+        };
+        let opts = RunOptions { detour_hook: Some(hook), ..options() };
+        let ways = Ways { out: vec![start, far_exit], ..Ways::default() };
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let err = leave(&mut game, &ways, POINT_GAP_M, false, &mut ctx)
+            .await
+            .expect_err("sublight creche_exit into infeasible 666 K sun must fail too_hot");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("too_hot:"), "{msg}");
+        assert!(
+            game.ship.shaded(),
+            "ship must be back in shade when creche_exit fails too_hot: pos {:?}",
+            game.ship.position
+        );
+        assert!(
+            norm(sub(game.ship.position, start)) < 1_500.0,
+            "must not fall back into open sunlight: dist {:.0} m",
+            norm(sub(game.ship.position, start))
+        );
+    }
 }
