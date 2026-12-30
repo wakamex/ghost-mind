@@ -594,6 +594,7 @@ async fn outfit(
     let deadline = if take_all { OUTFIT_TIMEOUT_TAKE_ALL } else { OUTFIT_TIMEOUT };
     let mut way_in = Way::new(&ways.into, ways);
     let mut tried = HashSet::new();
+    let mut attempts = 0usize;
     let mut refused = String::new();
     let initial = Kit::of(client).await?;
     let outfit_line = if take_all {
@@ -635,15 +636,26 @@ async fn outfit(
                 }
             }
         }
+        if take_all && kit.leap && kit.leaps_in_cargo > 0 {
+            let fitted_now = modules(client).await.unwrap_or_default();
+            let already_fitted = fitted_now.iter().any(|m| m["type_name"] == LEAP);
+            if !already_fitted {
+                let _ = fit_leaps(client, false, ctx).await;
+                if kit.boosters > 0 || kit.twin_boosters > 0 {
+                    let _ = fit_boosters(client, false, false, ctx).await;
+                }
+                kit = Kit::of(client).await?;
+            }
+        }
         let lacking = kit.lacks();
         if !take_all && lacking.is_none() {
             return Ok(OutfitOutcome::Complete);
         }
         let timed_out = started.elapsed() >= deadline;
-        let assembly = if tried.len() >= ASSEMBLIES || timed_out {
+        let assembly = if attempts >= ASSEMBLIES || tried.len() >= ASSEMBLIES * 4 || timed_out {
             None
         } else {
-            let attempt = tried.len() + 1;
+            let attempt = attempts + 1;
             let line = match lacking {
                 Some(missing) => format!(
                     "The ship has no {missing} yet, so it looks for Keeper Assembly {attempt} of {ASSEMBLIES}."
@@ -675,8 +687,7 @@ async fn outfit(
                     String::new()
                 };
                 let reason = format!(
-                    "no {missing} for the way out: tried {} of the Keeper's Assemblies{refused}{unknown}{timeout_note}",
-                    tried.len(),
+                    "no {missing} for the way out: tried {attempts} of the Keeper's Assemblies{refused}{unknown}{timeout_note}",
                 );
                 return Ok(OutfitOutcome::Incomplete { lacking: missing, reason });
             }
@@ -687,7 +698,7 @@ async fn outfit(
             json!({
                 "stage": "assembly_found",
                 "detail": {
-                    "attempt": tried.len() + 1,
+                    "attempt": attempts + 1,
                     "max_attempts": ASSEMBLIES,
                     "assembly": assembly,
                 }
@@ -695,6 +706,10 @@ async fn outfit(
         );
         let merged = merge(client, &assembly, ctx).await?;
         let after = if merged.is_ok() { Kit::of(client).await.ok() } else { None };
+        let non_mergeable_dock = merged
+            .as_ref()
+            .err()
+            .is_some_and(|why| why.to_ascii_lowercase().contains("docking module"));
         let line = match (&merged, &after) {
             (Ok(()), Some(k)) if !k.leap => "The new modules are online (no Leap aboard yet).".into(),
             (Ok(()), _) => "The new modules are online.".into(),
@@ -706,6 +721,7 @@ async fn outfit(
             json!({
                 "assembly": assembly,
                 "refused": merged.as_ref().err(),
+                "counted_attempt": !non_mergeable_dock,
                 "has_thruster": after.as_ref().map(|k| k.thruster),
                 "has_leap": after.as_ref().map(|k| k.leap),
                 "boosters": after.as_ref().map(|k| k.boosters + k.twin_boosters),
@@ -714,6 +730,9 @@ async fn outfit(
         );
         if let Err(why) = merged {
             refused = format!("; {why}");
+        }
+        if !non_mergeable_dock {
+            attempts += 1;
         }
         tried.insert(assembly);
     }
@@ -755,7 +774,16 @@ async fn merge(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Docking> {
     ctx.options.say("Flying to one of them.");
-    fly_near(client, assembly, BESIDE_M, ctx).await?;
+    if let Err(err) = fly_near(client, assembly, BESIDE_M, ctx).await {
+        let why = format!("{err:#}");
+        if err.is::<crate::exec::escape::Interrupted>()
+            || why.contains("aborted while")
+            || crate::exec::escape::stop_asked(ctx.options).is_some()
+        {
+            return Err(err);
+        }
+        return Ok(Err(format!("could not reach assembly: {why}")));
+    }
     ctx.options.say("Docking with it.");
     if let Err(why) = dock_at(client, assembly, ctx).await? {
         return Ok(Err(why));
@@ -1863,5 +1891,26 @@ mod tests {
             .filter_map(|c| c.arguments["module_id"].as_u64())
             .collect();
         assert_eq!(online_ids, vec![101, 102], "must bring offline Generator and Command Pod online");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn docking_module_merge_refusal_does_not_consume_assembly_attempts() {
+        let mut game = wakes_up(vec![
+            assembly("dock-1", "Keeper", [3_100.0, 0.0, 800.0], vec![]),
+            assembly("dock-2", "Keeper", [3_200.0, 0.0, 800.0], vec![]),
+            assembly("dock-3", "Keeper", [3_300.0, 0.0, 800.0], vec![]),
+            assembly("real-keeper", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)]),
+        ]);
+        for bad in ["dock-1", "dock-2", "dock-3"] {
+            game.outfit
+                .as_mut()
+                .unwrap()
+                .refusal_by_id
+                .insert(bad, "Docking Modules do not merge.");
+        }
+        let out = exit(&mut game, &options()).await.unwrap();
+        assert!(is_out(&game), "ended {:?}", game.ship.position);
+        assert_eq!(out["boosters"], json!(2));
+        assert_eq!(working(&game), (2, 1, 2));
     }
 }

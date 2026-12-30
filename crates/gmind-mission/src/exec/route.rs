@@ -22,16 +22,16 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// How often to plan a way before giving it up. A ship that missed a point has to plan again.
-const ROUTE_TRIES: usize = 6;
+const ROUTE_TRIES: usize = 3;
 /// Turning at a point any earlier cuts the corner, and a planned way keeps only some metres off the walls.
 const TURN_M: f64 = 18.0;
 /// Earlier waypoint switch on gentle bends (<= 25 deg) so sublight flight stays smooth instead of
 /// crawling down to a stop at every straight-corridor waypoint.
-const TURN_GENTLE_M: f64 = 60.0;
+const TURN_GENTLE_M: f64 = 100.0;
 const GENTLE_TURN_COS: f64 = 0.90;
-/// Collinear pruning thresholds for intermediate waypoints on a straight corridor (< 5 deg, <= 8 m).
-const COLLINEAR_COS: f64 = 0.996;
-const COLLINEAR_OFFSET_M: f64 = 8.0;
+/// Collinear pruning thresholds for intermediate waypoints on a straight corridor (< 10 deg, <= 25 m).
+const COLLINEAR_COS: f64 = 0.985;
+const COLLINEAR_OFFSET_M: f64 = 25.0;
 const END_M: f64 = 40.0;
 /// Farther than this from a point, a wall may stand in front of the next one.
 pub(crate) const MISSED_M: f64 = 75.0;
@@ -42,8 +42,8 @@ pub(crate) const EXIT_CLEARANCE_M: f64 = 2_000.0;
 /// How long and how far cached static structure surroundings remain reusable across legs.
 const SURROUNDINGS_CACHE_AGE: Duration = Duration::from_secs(300);
 const SURROUNDINGS_CACHE_MOVE_M: f64 = 20_000.0;
-/// A hook takes seconds to plan through a large structure.
-pub const PLAN_TIME: Duration = Duration::from_secs(60);
+/// A hook takes seconds to plan through a large structure (hook self-limits at 25 s).
+pub const PLAN_TIME: Duration = Duration::from_secs(30);
 const AT_REST_MPS: f64 = 2.0;
 /// An object of more parts than this can have an inside.
 const LARGE_PARTS: u64 = 20;
@@ -105,8 +105,13 @@ pub(crate) async fn fly_near(
     gap_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
-    if let Some(place) = place_of(client, ball_id).await? {
-        fly_planned(client, place, gap_m, ctx).await?;
+    if let Some(place) = place_of(client, ball_id).await?
+        && let Flight::NoWay(why) = fly_planned(client, place, gap_m, ctx).await?
+        && why.contains("missed the way")
+        && let Ok(way) = client.call("get_direction", json!({"ball_id": ball_id})).await
+        && way["distance"].as_f64().is_some_and(|d| d > gap_m.max(500.0))
+    {
+        bail!(why);
     }
     steer_to_object(client, ball_id, gap_m, ctx.baseline_hull_damage, ctx.options).await?;
     Ok(())
@@ -261,7 +266,7 @@ async fn surroundings_inner(
     }
     come_to_rest(client, ctx).await?;
     let listed = read_geometry(client, "list_collision_objects", json!({}), ctx).await?;
-    let objects = listed["objects"].as_array().cloned().unwrap_or_default();
+    let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
     let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
     let mut samples = Vec::new();
     // Loose rocks are listed as one object, which has no way of being turned.
@@ -276,6 +281,24 @@ async fn surroundings_inner(
     let ship = client.call("get_ship_state", json!({})).await?;
     if samples.is_empty() {
         return Ok(None);
+    }
+    if !enclosing_only {
+        // When inside a large structure, also sample any enclosing Dungeon Decor mesh
+        // (`gap <= 0`, `triangles > 100`) so external detour hooks can resolve interior decor
+        // meshes alongside the main structure without sampling bare open-space rock fields.
+        for decor in objects.iter().filter(|o| {
+            o["type_name"] == "Dungeon Decor"
+                && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+                && o["triangles"].as_u64().is_some_and(|t| t > 100)
+        }) {
+            let args = json!({"ball_id": decor["ball_id"], "max_triangles": 100});
+            if let Ok(sample) = read_geometry(client, "get_collision_shapes", args, ctx).await {
+                samples.push(sample);
+            }
+        }
+        if let Some(here) = parse_vec3(&ship["position"]) {
+            attach_nearby_obstacle_positions(client, &mut objects, here).await;
+        }
     }
     let around = Surroundings { objects, samples };
     if let Some(sampled_at) = parse_vec3(&ship["position"]) {
@@ -388,7 +411,7 @@ pub async fn collect_surroundings_readonly(
     max_triangles: u64,
 ) -> Result<(Value, Option<Surroundings>)> {
     let listed = read_geometry_readonly(client, "list_collision_objects", json!({})).await?;
-    let objects = listed["objects"].as_array().cloned().unwrap_or_default();
+    let mut objects = listed["objects"].as_array().cloned().unwrap_or_default();
     let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
     let mut samples = Vec::new();
     for large in objects.iter().filter(|o| parts(o) > LARGE_PARTS && o["type_name"] != "Dungeon Decor") {
@@ -396,8 +419,70 @@ pub async fn collect_surroundings_readonly(
         samples.push(read_geometry_readonly(client, "get_collision_shapes", args).await?);
     }
     let ship = client.call("get_ship_state", json!({})).await?;
+    if !samples.is_empty() {
+        for decor in objects.iter().filter(|o| {
+            o["type_name"] == "Dungeon Decor"
+                && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
+                && o["triangles"].as_u64().is_some_and(|t| t > 100)
+        }) {
+            let args = json!({"ball_id": decor["ball_id"], "max_triangles": max_triangles});
+            if let Ok(sample) = read_geometry_readonly(client, "get_collision_shapes", args).await {
+                samples.push(sample);
+            }
+        }
+        if let Some(here) = parse_vec3(&ship["position"]) {
+            attach_nearby_obstacle_positions(client, &mut objects, here).await;
+        }
+    }
     let around = (!samples.is_empty()).then_some(Surroundings { objects, samples });
     Ok((ship, around))
+}
+
+/// Populates world-space `"position": [x, y, z]` via one batched `get_direction` call on nearby
+/// smaller structural obstacles (`1 <= boxes + pieces <= LARGE_PARTS`, `radius >= 20 m`,
+/// `gap <= 10 km`, such as creche interior pipes, constructs, and shipyard modules) so external
+/// detour hooks can route around them without rate-limited `get_collision_shapes` calls.
+async fn attach_nearby_obstacle_positions(
+    client: &mut impl GhostClient,
+    objects: &mut [Value],
+    here: Vec3,
+) {
+    let parts = |object: &Value| ["boxes", "pieces"].iter().filter_map(|part| object[part].as_u64()).sum::<u64>();
+    let mut targets: Vec<(usize, Value)> = Vec::new();
+    for (idx, obj) in objects.iter().enumerate() {
+        if obj.get("position").is_some() || obj["type_name"] == "Dungeon Decor" {
+            continue;
+        }
+        let n_parts = parts(obj);
+        let big_enough = obj["radius"].as_f64().is_some_and(|r| r >= 20.0);
+        let close_enough = obj["gap"].as_f64().is_some_and(|g| g <= 10_000.0);
+        if n_parts > 0
+            && n_parts <= LARGE_PARTS
+            && big_enough
+            && close_enough
+            && let Some(bid) = obj.get("ball_id").filter(|v| !v.is_null())
+        {
+            targets.push((idx, bid.clone()));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let asks: Vec<(&str, Value)> = targets
+        .iter()
+        .map(|(_, bid)| ("get_direction", json!({"ball_id": bid})))
+        .collect();
+    let Ok(replies) = client.call_batch(&asks).await else {
+        return;
+    };
+    for ((idx, _), way) in targets.into_iter().zip(replies) {
+        if let Ok(way) = way
+            && let Some(body) = place_told(&way, here)
+            && let Some(map) = objects[idx].as_object_mut()
+        {
+            map.insert("position".to_owned(), json!(body.center));
+        }
+    }
 }
 
 async fn read_geometry_readonly(
@@ -504,7 +589,7 @@ async fn fly_way(
         } else {
             TURN_M
         };
-        if fly_straight(client, point, near_m, ctx).await? > near_m.max(MISSED_M) {
+        if fly_straight_leg(client, point, near_m, !last, ctx).await? > near_m.max(MISSED_M) {
             return Ok(false);
         }
         prev = Some(point);
@@ -520,6 +605,16 @@ async fn fly_straight(
     near_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<f64> {
+    fly_straight_leg(client, point, near_m, false, ctx).await
+}
+
+async fn fly_straight_leg(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    near_m: f64,
+    advance_if_passed: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<f64> {
     let [x, y, z] = point;
     let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 1, "go_around": false});
     order_flight(client, flight).await.context("fly_to waypoint failed")?;
@@ -527,6 +622,7 @@ async fn fly_straight(
     let tau_s = coast_tau_s(client).await;
     let mut patience = Patience::new(ctx.options.max_flight_polls, poll);
     let mut wait = SOON.min(poll);
+    let mut prev_pos: Option<Vec3> = None;
     loop {
         let goes_on = patience.wait(client, &["came_to_rest", "collision"], wait).await;
         let snap = ctx.look(client, "flying a route").await?;
@@ -534,6 +630,19 @@ async fn fly_straight(
         if left_m <= near_m {
             return Ok(left_m);
         }
+        // If an intermediate waypoint slipped slightly astern as we flew past it within MISSED_M,
+        // advance smoothly to the next waypoint instead of braking and turning 180 degrees.
+        if advance_if_passed
+            && left_m <= near_m.max(MISSED_M)
+            && snap.speed > AT_REST_MPS
+            && let (Some(prev), Some(here)) = (prev_pos, snap.position)
+        {
+            let step_vec = sub(here, prev);
+            if norm(step_vec) > 1.0 && dot(step_vec, sub(point, here)) < 0.0 {
+                return Ok(left_m);
+            }
+        }
+        prev_pos = snap.position;
         let flight = client.call("get_flight_input", json!({})).await?;
         if !goes_on || flight["guided"]["flight"].is_null() {
             let _ = client.call("stop", json!({})).await;
@@ -544,8 +653,9 @@ async fn fly_straight(
 }
 
 /// Moves a ship that is stuck at a wall to where it has the most room.
+/// Keeps `ctx.cached_surroundings` warm across retries (translated by ship motion in
+/// `surroundings_inner`) so re-planning does not pay a fresh rate-limited collision sweep.
 async fn back_off(client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
-    ctx.cached_surroundings = None;
     let ship = client.call("get_ship_state", json!({})).await?;
     let here = parse_vec3(&ship["position"]).context("ship position unavailable")?;
     let radius_m = ship["radius"].as_f64().unwrap_or(30.0);
@@ -764,5 +874,44 @@ mod tests {
         ];
         let kept = simplify_waypoints(from, &chain);
         assert_eq!(kept, vec![[3_000.0, 0.0, 0.0], [3_000.0, 3_000.0, 0.0]]);
+    }
+
+    #[tokio::test]
+    async fn surroundings_samples_enclosing_dungeon_decor_and_attaches_pipe_positions() {
+        let mut client = gmind_client::MockClient::new();
+        client.set_default(
+            "get_ship_state",
+            json!({"solar_system_id": 1, "position": [1_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default(
+            "list_collision_objects",
+            json!({"objects": [
+                {"ball_id": "10", "type_name": "Creche 01", "boxes": 360, "pieces": 7889, "triangles": 269548, "radius": 47673.0, "gap": 0.0},
+                {"ball_id": "20", "type_name": "Dungeon Decor", "boxes": 0, "pieces": 2128, "triangles": 82649, "radius": 276077.0, "gap": 0.0},
+                {"ball_id": "30", "type_name": "kb_int_exr_pipes_02v01", "boxes": 0, "pieces": 1, "triangles": 126, "radius": 103.0, "gap": 500.0},
+            ]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "10", "type_name": "Creche 01", "boxes": [], "spheres": [], "faces": []}]}),
+        );
+        client.push_reply(
+            "get_collision_shapes",
+            json!({"objects": [{"ball_id": "20", "type_name": "Dungeon Decor", "boxes": [], "spheres": [], "faces": [[[0.0,0.0,0.0],[10.0,0.0,0.0],[0.0,10.0,0.0]]]}]}),
+        );
+        client.set_default(
+            "get_direction",
+            json!({"direction": [1.0, 0.0, 0.0], "distance": 500.0, "centre_distance": 603.0, "radius": 103.0}),
+        );
+        let (_ship, around) = collect_surroundings_readonly(&mut client, 100).await.unwrap();
+        let around = around.expect("expected surroundings");
+        assert_eq!(around.samples.len(), 2, "must sample both Creche 01 and enclosing Dungeon Decor");
+        let pipe = around
+            .objects
+            .iter()
+            .find(|o| o["ball_id"] == "30")
+            .expect("pipe object present");
+        let pos = parse_vec3(&pipe["position"]).expect("pipe must carry world position");
+        assert!((pos[0] - 1_603.0).abs() < 1e-3, "got {pos:?}");
     }
 }

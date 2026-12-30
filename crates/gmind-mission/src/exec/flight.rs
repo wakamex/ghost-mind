@@ -1098,6 +1098,15 @@ async fn try_clear_overlapping_obstacle(
             let Some(dist) = obj["distance"].as_f64().filter(|d| d.is_finite() && *d <= OVERLAP_BLOCKER_MAX_M) else {
                 continue;
             };
+            let ty = obj["type_name"].as_str().unwrap_or_default();
+            let type_id = obj["type_id"].as_u64();
+            if type_id == Some(54_266)
+                || ty.starts_with("Invisible ")
+                || ty.eq_ignore_ascii_case("Creche Guide Path")
+                || ty.eq_ignore_ascii_case("Landscape Entry Beacon")
+            {
+                continue;
+            }
             let name = obj["name"]
                 .as_str()
                 .or_else(|| obj["type_name"].as_str())

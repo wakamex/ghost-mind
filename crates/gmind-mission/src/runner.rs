@@ -751,13 +751,67 @@ async fn execute_step_inner(
             drop,
         } => {
             let min_room_m3 = room.unwrap_or(0.0);
+            let search_radius = radius.unwrap_or(30_000.0);
             let lootable = lootable_within(
                 client,
-                radius.unwrap_or(30_000.0),
+                search_radius,
                 wants_cargo_container(object_type.as_deref()),
             )
             .await?;
             let targets = matching_loot_targets(&lootable, object_type.as_deref());
+            if targets.is_empty() {
+                let mut seen_kinds: Vec<String> = Vec::new();
+                let mut cuttable_seen: Option<String> = None;
+                for obj in &lootable {
+                    let ty = obj["type_name"].as_str().unwrap_or_default();
+                    let grp = obj["group_name"].as_str().unwrap_or_default();
+                    if ty.is_empty() && grp.is_empty() {
+                        continue;
+                    }
+                    if ty.eq_ignore_ascii_case("Salvageable Wreckage")
+                        || grp.eq_ignore_ascii_case("Cuttable Container Debris")
+                    {
+                        let dist_km = obj["distance"].as_f64().map(|d| d / 1_000.0);
+                        cuttable_seen.get_or_insert_with(|| match dist_km {
+                            Some(km) => format!("{ty} ({grp}, {km:.1} km)"),
+                            None => format!("{ty} ({grp})"),
+                        });
+                    }
+                    if !ty.starts_with("Invisible ") && seen_kinds.len() < 4 {
+                        let label = if !ty.is_empty() && !grp.is_empty() {
+                            format!("{ty} [{grp}]")
+                        } else if !ty.is_empty() {
+                            ty.to_owned()
+                        } else {
+                            grp.to_owned()
+                        };
+                        if !seen_kinds.contains(&label) {
+                            seen_kinds.push(label);
+                        }
+                    }
+                }
+                let wanted_desc = object_type
+                    .as_deref()
+                    .map(|t| format!(" matching \"{t}\""))
+                    .unwrap_or_default();
+                if let Some(cuttable) = cuttable_seen {
+                    bail!(
+                        "nothing to loot{wanted_desc} within {:.0} m (saw {cuttable}; Cuttable Container Debris / Salvageable Wreckage must be cut with `harvest` using a laser, not `loot_nearby`)",
+                        search_radius
+                    );
+                }
+                if !seen_kinds.is_empty() {
+                    bail!(
+                        "nothing to loot{wanted_desc} within {:.0} m (nearest non-lootable objects: {})",
+                        search_radius,
+                        seen_kinds.join(", ")
+                    );
+                }
+                bail!(
+                    "nothing to loot{wanted_desc} within {:.0} m (no containers or wrecks in range)",
+                    search_radius
+                );
+            }
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             ctx.limits.flee_raiders = true;
             ctx.keep.add(keep);
@@ -2238,6 +2292,39 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(live_report.steps[0].detail["target_ball_id"], json!("live-st-1"));
         assert!(live_report.steps[0].detail.get("source").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loot_nearby_with_zero_targets_fails_clearly_and_hints_harvest_for_cuttable_debris() {
+        let mut client = MockClient::new();
+        seed_safe_space(&mut client);
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{
+                "ball_id": "9001",
+                "type_name": "Salvageable Wreckage",
+                "group_name": "Cuttable Container Debris",
+                "category_name": "Asteroid",
+                "distance": 67_202.0
+            }]}),
+        );
+        client.set_default("list_overview", json!({"objects": []}));
+        let steps = parse_mission_str(r#"[{"do": "loot_nearby", "radius": 100000}]"#).unwrap();
+        let err = execute_step(
+            &mut client,
+            &steps[0].step,
+            0.0,
+            &RunOptions {
+                poll_interval: Duration::ZERO,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("nothing to loot"), "{err}");
+        assert!(err.contains("Salvageable Wreckage"), "{err}");
+        assert!(err.contains("harvest"), "{err}");
     }
 
 }

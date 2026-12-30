@@ -98,6 +98,8 @@ pub(crate) struct Outfit {
     pub hull: Vec<Vec3>,
     /// The words in which the game refuses to merge the ship with an Assembly.
     pub refusal: Option<&'static str>,
+    /// Optional per-assembly merge refusal overrides keyed by assembly id.
+    pub refusal_by_id: std::collections::HashMap<&'static str, &'static str>,
     /// What the generator gives at a time, in MW. Nothing means that the ship's power is off.
     pub generator: fn(f64) -> f64,
     modules: Vec<Module>,
@@ -119,6 +121,7 @@ impl Outfit {
             sides_tried: Vec::new(),
             hull: Vec::new(),
             refusal: None,
+            refusal_by_id: std::collections::HashMap::new(),
             generator: |_| 1.85,
             modules: Vec::new(),
             hold: Vec::new(),
@@ -251,8 +254,13 @@ impl Outfit {
             "get_merge_preview" => match find(&json!(dock)) {
                 Some(found) => {
                     let modules = self.modules.len() + self.finds[found].outside.len() + 1;
+                    let refusal = self
+                        .refusal_by_id
+                        .get(self.finds[found].id)
+                        .copied()
+                        .or(self.refusal);
                     json!({
-                        "mergeable": self.refusal.is_none(), "refusal_text": self.refusal,
+                        "mergeable": refusal.is_none(), "refusal_text": refusal,
                         "section_count": 3, "module_count": modules
                     })
                 }

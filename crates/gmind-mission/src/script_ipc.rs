@@ -66,7 +66,9 @@ pub const REASON_CODES: &[&str] = &[
     "cooldown",
     "timeout",
     "stayed_in_system",
+    "cast_chance_too_low",
     "cast_missed",
+    "players_too_close",
     "missing_requirement",
     "missing_right",
     "avoid_zone",
@@ -120,18 +122,12 @@ pub fn classify_reason(error: &str) -> &'static str {
     if lower.contains("avoid zone") || lower.contains("kill zone") || lower.contains("avoid_pilot") {
         return "avoid_zone";
     }
-    if lower.contains("requires ")
-        || lower.contains("requirement")
-        || lower.contains("unmet")
-        || lower.contains("missing required")
-    {
-        return "missing_requirement";
-    }
     if lower.contains("no loaded lens") || lower.contains("no spare lens") {
         return "no_lens";
     }
     if lower.contains("notenoughcargospace")
         || lower.contains("destinationfull")
+        || lower.contains("shipcargooverloaded")
         || lower.contains("no hold has room")
         || lower.contains("output exceeds")
         || lower.contains("craft output too large")
@@ -142,6 +138,17 @@ pub fn classify_reason(error: &str) -> &'static str {
         || lower.contains("hold_full")
     {
         return "hold_full";
+    }
+    if lower.contains("bingo")
+        || lower.contains("not enough fuel")
+        || lower.contains("short of fuel")
+        || lower.contains("insufficient fuel")
+        || lower.contains("refuel loaded 0 kg")
+        || lower.contains("refuel {")
+        || lower.contains("below fuel")
+        || lower.contains("low fuel")
+    {
+        return "low_fuel";
     }
     if lower.contains("nothing_to_harvest")
         || lower.contains("no harvestable")
@@ -156,27 +163,33 @@ pub fn classify_reason(error: &str) -> &'static str {
     if lower.contains("nothing in reach fits")
         || lower.contains("craft_shortages")
         || lower.contains("missing material")
+        || lower.contains("cover not even one run")
+        || lower.contains(": short")
+        || lower.contains("short)")
         || lower.contains("short ")
         || (lower.contains("only ") && lower.contains(" in cargo"))
         || lower.contains("requires 3 spare cast torches")
     {
         return "missing_materials";
     }
-    if lower.contains("bingo")
-        || lower.contains("not enough fuel")
-        || lower.contains("short of fuel")
-        || lower.contains("insufficient fuel")
-        || lower.contains("refuel loaded 0 kg")
-        || lower.contains("below fuel")
-        || lower.contains("low fuel")
+    if lower.contains("requires ")
+        || lower.contains("requirement")
+        || lower.contains("unmet")
+        || lower.contains("missing required")
     {
-        return "low_fuel";
+        return "missing_requirement";
     }
     if lower.contains("stayed in system") || lower.contains("would stay inside the current") {
         return "stayed_in_system";
     }
-    if lower.contains("missed: the ship came down elsewhere") || lower.contains("below min_chance") {
+    if lower.contains("below min_chance") || lower.contains("cast_chance_too_low") {
+        return "cast_chance_too_low";
+    }
+    if lower.contains("missed: the ship came down elsewhere") || lower.contains("cast_missed") {
         return "cast_missed";
+    }
+    if lower.contains("other players are too close") || lower.contains("players_too_close") {
+        return "players_too_close";
     }
     if lower.contains("displaced by escape")
         || lower.contains("estimated chance of dying")

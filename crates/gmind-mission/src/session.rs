@@ -2461,11 +2461,37 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     snap.solar_system_id,
                     snap.position,
                 );
+                let fitted = self
+                    .polls
+                    .cached_modules()
+                    .map(ghost_world::wire::parse_fitted_modules);
+                let has_online_leap = fitted.as_ref().is_some_and(|f| f.has_online_leap);
+                let measured_leap_mps = self
+                    .client
+                    .kept()
+                    .and_then(|k| k.leap.clone())
+                    .filter(|(id, _)| snap.ship_ball_id.as_deref() == Some(id.as_str()))
+                    .map(|(_, mps)| mps);
+                let leap_max_speed_mps = if has_online_leap {
+                    measured_leap_mps
+                        .or_else(|| {
+                            fitted
+                                .as_ref()
+                                .map(|f| f.estimated_leap_speed_mps)
+                                .filter(|&s| s > 0.0)
+                        })
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 ScriptResponse::Seen {
                     data: json!({
                         "solar_system_id": snap.solar_system_id,
                         "position": snap.position,
                         "speed": snap.speed,
+                        "max_speed_mps": snap.max_speed,
+                        "has_online_leap": has_online_leap,
+                        "leap_max_speed_mps": leap_max_speed_mps,
                         "in_space": snap.in_space,
                         "docked": world.ws.docked,
                         "external_k": snap.external_k,
@@ -2508,7 +2534,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "surroundings" => {
                 let nearby = self
                     .client
-                    .call("list_nearby", json!({"distance": 100_000.0}))
+                    .call(
+                        "list_nearby",
+                        json!({"distance": 100_000.0, "skip_category_ids": [2, 25, 54]}),
+                    )
                     .await
                     .unwrap_or_else(|_| json!({}));
                 let signatures = self
@@ -4497,6 +4526,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "attempts": 1,
                     "displaced_by_escape": true,
                     "contact": contact,
+                    "reason": crate::script_ipc::classify_reason(&why),
                     "error": why,
                 });
                 let lowered_shield = goal_lowered_shield(&goal);
@@ -6627,6 +6657,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "attempts": attempts,
             "fatal_invalid_params": is_fatal,
             "same_failure_again": repeats,
+            "reason": crate::script_ipc::classify_reason(error),
             "error": error,
         });
         if let Some(home) = home {

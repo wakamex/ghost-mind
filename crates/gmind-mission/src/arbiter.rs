@@ -3232,7 +3232,14 @@ impl StackWatch {
                 tell("stack_skipped", json!({"goal_id": sm.id, "reason": "previously_failed", "error": why, "key": key}));
             } else if let Some(why) = refused.get(&sm.id) {
                 status.last_event = Some(format!("goal_failed: {}: {why}", sm.id));
-                tell("goal_failed", json!({"goal_id": sm.id, "error": why}));
+                tell(
+                    "goal_failed",
+                    json!({
+                        "goal_id": sm.id,
+                        "reason": crate::script_ipc::classify_reason(why),
+                        "error": why,
+                    }),
+                );
                 note("rejected", &sm.id, Some(sm.priority), why.clone());
                 state.failed_missions.insert(key, truncate_failure_reason(why));
             } else if let Some(goal) = state.goals.iter_mut().find(|goal| goal.id == sm.id) {

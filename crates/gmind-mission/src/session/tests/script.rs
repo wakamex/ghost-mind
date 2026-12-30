@@ -82,7 +82,15 @@ fn reason_codes_classification_covers_every_canonical_code() {
         ("action on cooldown", "cooldown"),
         ("request timed out waiting for reply", "timeout"),
         ("cast would stay inside the current system", "stayed_in_system"),
+        ("laid_cast chance 68% is below min_chance 70%", "cast_chance_too_low"),
         ("cast missed: the ship came down elsewhere", "cast_missed"),
+        ("other players are too close to it: estimated chance of dying 25%", "players_too_close"),
+        ("The stacks picked cover not even one run: Metal (3 of 247 units a run: short)", "missing_materials"),
+        ("min_chance below 95% requires 3 spare cast torches aboard", "missing_materials"),
+        ("craft output too large for any cargo container: finished job requires 384.0 m3", "hold_full"),
+        ("game_error (-32000): ShipCargoOverloaded2", "hold_full"),
+        ("cast quote refused for point: Refuel { need_kg: 120.0, held_kg: 40.0 }", "low_fuel"),
+        ("ship is short of fuel for return cast", "low_fuel"),
         ("missing required module Emergency Printer", "missing_requirement"),
         ("attacking a player requires --allow attack-player", "missing_right"),
         ("30.0 km from local avoid zone \"Den\"", "avoid_zone"),
@@ -703,11 +711,11 @@ async fn attack_player_refused_without_right_and_json_wrapper_fuel_advisory_unkn
             rep4.outcomes[0].text
         );
 
-        // 5. see("ship") returns structured telemetry without touching the game directly.
+        // 5. see("ship") returns structured telemetry including sublight and leap max speed.
         let mut t_see = fast_transport(ipc.clone(), "see-test", ClaimMode::Normal, routine_rights());
         let cfg5 = ScriptRunConfig { script_id: "see-test".into(), ..Default::default() };
         let rep5 = run_script(
-            "s = see('ship')\nassert s['in_space'] is True and 'fuel_kg' in s\n",
+            "s = see('ship')\nassert s['in_space'] is True and 'fuel_kg' in s and 'max_speed_mps' in s and 'leap_max_speed_mps' in s and 'has_online_leap' in s\n",
             &cfg5,
             &mut t_see,
         )
