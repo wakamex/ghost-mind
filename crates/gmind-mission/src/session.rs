@@ -4474,7 +4474,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if under_attack
             || self.ship.leap.is_some()
             || snap.speed >= 200.0
-            || snap.all_players.is_empty()
+            || (snap.all_players.is_empty() && !self.escape.active)
         {
             return false;
         }
@@ -6684,6 +6684,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // The distances and temperatures in a reason differ from tick to tick.
         let what: String = held.join("; ").chars().filter(|c| !c.is_ascii_digit()).collect();
         self.client.log_change("held", &what, json!({"goals": held}));
+        // Drop any planned sublight shade polyline as soon as EscapeMode switches off the shade
+        // leg (e.g. to combat, EscapeCast, away leg, or rests_here) so stale waypoints are never
+        // flown against a higher-priority escape action or kept under_way while resting.
+        if !self.escape.active
+            || self.escape.last_escape_fly.is_none()
+            || self.escape.rests_here
+        {
+            self.escape_route = None;
+        }
         // One mission alone keeps it to its end.
         let mut under_way = self.daemon.is_none()
             || !winners.is_empty()

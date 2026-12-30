@@ -917,6 +917,7 @@ pub(crate) async fn plan_escape_waypoints(
         to: point,
         ship_radius_m,
         surroundings: Some(surroundings),
+        saved_site: false,
     };
     let reply = hook.clone().with_timeout(PLAN_TIME).query(&query).await?;
     Ok(match reply {
