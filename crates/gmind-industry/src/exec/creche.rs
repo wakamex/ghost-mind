@@ -9,7 +9,7 @@ use crate::exec::dock::{BESIDE_M, Docking, dock_at, docked, undock};
 use crate::exec::fit::{
     LEAP_BOOSTER as BOOSTER, LEAP_TWIN_BOOSTER as TWIN_BOOSTER, SectionFacing, fit_inside,
     install_exterior_aligned, is_aft_facing_refusal, is_exterior_ceiling_error, is_held_back_aft,
-    modules,
+    is_transient_online_wait, modules,
 };
 use crate::exec::nav::ensure_arrived;
 use crate::exec::pace::{Patience, wait_out};
@@ -56,6 +56,8 @@ pub const POINT_GAP_M: f64 = 100.0;
 const SAME_HULL_M: f64 = 5.0;
 /// No event tells of a module, of cargo or of a marker.
 const LOOK: Duration = Duration::from_secs(1);
+/// How long a module takes to come online once it is switched on.
+const SWITCHES_ON_IN: Duration = Duration::from_secs(10);
 /// How often a module that the server refused is tried again in place.
 const INSTALL_RETRIES: usize = 2;
 
@@ -269,6 +271,14 @@ pub async fn execute_creche_exit(
             outfit_note,
         )
     };
+    // A merge does not wait for its Section when a Thruster works already, so what that Section still lacks comes on here.
+    let mut patience = Patience::new(SWITCHES_ON_IN.as_secs() as usize, LOOK);
+    loop {
+        let all = modules(client).await?;
+        if switch_on(client, &all).await || !patience.wait(client, &[], LOOK).await {
+            break;
+        }
+    }
     leave(client, &ways, POINT_GAP_M, has_leap, ctx).await?;
     note(ctx, "out", json!({"sublight_exit": !has_leap}), "The ship is out of the creche.");
     if take_all {
@@ -1292,22 +1302,8 @@ pub async fn merge(
     ctx.options.say(&format!(
         "Merged: the ship has {sections} Sections and {modules_count} modules now. They need a minute or so to come online."
     ));
-    // Wait until all merged modules appear and either at least one Thruster comes online or every
-    // Thruster on the hull has settled into an aft-facing hold ("must face backward"). A rotated
-    // merge whose Thrusters all face non-aft would otherwise hang 60 s and restart creche_exit.
     let count = merged["modules"].as_u64().unwrap_or(0) as usize;
-    let work = |all: &[Value]| {
-        if all.len() < count {
-            return false;
-        }
-        let thrusters: Vec<&Value> = all
-            .iter()
-            .filter(|m| m["type_name"] == "Thruster")
-            .collect();
-        thrusters.iter().any(|m| m["online"] == true)
-            || (!thrusters.is_empty() && thrusters.iter().all(|m| is_held_back_aft(m)))
-    };
-    if modules_when(client, 60, work, ctx).await?.is_none() {
+    if !merged_modules_work(client, count, ctx).await? {
         let all = modules(client).await?;
         if all.len() < count {
             bail!("the merged modules did not come online");
@@ -1320,6 +1316,57 @@ pub async fn merge(
         );
     }
     Ok(Ok(()))
+}
+
+/// Waits until the ship shows `count` modules after a merge and a Thruster of it works, or until none of them will.
+/// Returns whether it came to that. A merged Section can stay offline without a reason for good, so the modules of it
+/// are switched on.
+async fn merged_modules_work(
+    client: &mut impl GhostClient,
+    count: usize,
+    ctx: &mut ExecContext<'_>,
+) -> Result<bool> {
+    let poll = ctx.options.poll_interval;
+    let mut patience = Patience::new(60, poll);
+    let mut asked: Option<Instant> = None;
+    loop {
+        ctx.look(client, "waiting for a module").await?;
+        let all = modules(client).await?;
+        if all.len() >= count {
+            let has_thrust = all.iter().any(|m| m["type_name"] == "Thruster" && m["online"] == true);
+            if asked.is_none_or(|at| at.elapsed() >= SWITCHES_ON_IN) {
+                let is_waiting = |m: &Value| m["offline_reason"].as_str().is_some_and(is_transient_online_wait);
+                if !all.iter().any(|m| is_off_without_reason(m) || is_waiting(m)) {
+                    return Ok(true);
+                }
+                asked = Some(Instant::now());
+                switch_on(client, &all).await;
+            }
+            if has_thrust {
+                return Ok(true);
+            }
+        }
+        if !patience.wait(client, &[], LOOK.min(poll)).await {
+            return Ok(false);
+        }
+    }
+}
+
+/// Switches on every module that is off without a reason. Returns whether the game took every order: it refuses one for
+/// a module that is still coming online.
+async fn switch_on(client: &mut impl GhostClient, all: &[Value]) -> bool {
+    let mut took_all = true;
+    for module in all.iter().filter(|m| is_off_without_reason(m)) {
+        let order = json!({"module_id": &module["module_id"], "online": true});
+        took_all &= client.call("set_module_online", order).await.is_ok();
+    }
+    took_all
+}
+
+fn is_off_without_reason(module: &Value) -> bool {
+    module["online"] != true
+        && module["power_switch"] != false
+        && module["offline_reason"].as_str().is_none_or(|reason| reason.trim().is_empty())
 }
 
 /// Takes what is in the containers in sight, except in those it went to before.

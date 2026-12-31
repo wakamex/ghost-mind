@@ -97,6 +97,9 @@ pub struct Outfit {
     pub refuses_install: fn(usize) -> bool,
     pub beacons: Vec<Vec3>,
     pub merged: Vec<&'static str>,
+    /// Set when what a merge brings stays offline without a reason until it is switched on: for how many seconds after a
+    /// module shows the server refuses that.
+    pub merged_stays_off: Option<f64>,
     pub looted: Vec<&'static str>,
     /// Side of each booster that was put on, in order.
     pub sides_tried: Vec<String>,
@@ -130,6 +133,7 @@ impl Outfit {
             refuses_install: |_| false,
             beacons: Vec::new(),
             merged: Vec::new(),
+            merged_stays_off: None,
             looted: Vec::new(),
             sides_tried: Vec::new(),
             hull: Vec::new(),
@@ -323,8 +327,9 @@ impl Outfit {
             "merge_section" => {
                 let merged = self.bring(find(&json!(dock)).expect("docked with it"), now_s + MERGED_S);
                 self.merged.push(merged.id);
+                let works_s = if self.merged_stays_off.is_some() { f64::INFINITY } else { now_s + POWERED_S };
                 for (kind, side) in &merged.outside {
-                    self.fit(kind, side, now_s + MERGED_S, now_s + POWERED_S);
+                    self.fit(kind, side, now_s + MERGED_S, works_s);
                 }
                 // One that stays off for good, and the game gives no reason.
                 self.fit("Spare Gun", "up", now_s + MERGED_S, f64::INFINITY);
@@ -385,7 +390,10 @@ impl Outfit {
                 let id = &args["module_id"];
                 match self.modules.iter().position(|m| *id == json!(m.id)) {
                     Some(at) if self.works(&self.modules[at], now_s) => json!({"changed": false}),
-                    Some(at) if self.modules[at].works_s.is_infinite() => {
+                    Some(at)
+                        if self.modules[at].works_s.is_infinite()
+                            && now_s >= self.modules[at].shows_s + self.merged_stays_off.unwrap_or_default() =>
+                    {
                         self.modules[at].works_s = now_s + 1.0;
                         json!({"changed": false, "issued": true, "pending": true})
                     }

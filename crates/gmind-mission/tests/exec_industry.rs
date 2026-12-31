@@ -1646,6 +1646,42 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_merged_section_that_stays_offline_without_a_reason_is_switched_on() {
+        let mut took_s = Vec::new();
+        for merged_stays_off in [None, Some(0.0)] {
+            let mut keeper = assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)]);
+            keeper.outside = vec![("Thruster", "y-"), ("Propulsion Engine R10", "up")];
+            let mut game = wakes_up(vec![keeper]);
+            game.outfit.as_mut().unwrap().merged_stays_off = merged_stays_off;
+            exit(&mut game, &options()).await.unwrap();
+            let outfit = game.outfit.as_ref().unwrap();
+            let on: Vec<_> = outfit.working(game.ship.time_s).into_iter().map(|(kind, _)| kind).collect();
+            assert!(on.contains(&"Thruster") && on.contains(&"Propulsion Engine R10"), "{merged_stays_off:?}: {on:?}");
+            took_s.push(game.ship.time_s);
+        }
+        assert!(took_s[1] < took_s[0] + 15.0, "took {took_s:?} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_merged_section_whose_first_order_is_refused_is_on_when_the_ship_leaves() {
+        for refuses_s in [0.0, 3.0, 15.0] {
+            let find = |id, at_m: f64| {
+                let mut one = assembly(id, "Keeper", [BAY[0] + at_m, BAY[1], BAY[2]], vec![(BOOSTER, 2), (LEAP, 1)]);
+                one.outside = vec![("Thruster", "y-"), ("Propulsion Engine R10", "up")];
+                one
+            };
+            let mut game = wakes_up(vec![find("one", 0.0), find("two", 700.0), find("three", 1_300.0)]);
+            game.outfit.as_mut().unwrap().merged_stays_off = Some(refuses_s);
+            execute_creche_exit(&mut game, true, false, true, true, &mut ExecContext::new(0.0, &options())).await.unwrap();
+            assert_eq!(game.outfit.as_ref().unwrap().merged.len(), 3);
+            let listed = game.call("list_modules", json!({})).await.unwrap();
+            let is_silent = |m: &&Value| m["online"] == false && m["offline_reason"].is_null();
+            let off: Vec<_> = listed["modules"].as_array().unwrap().iter().filter(is_silent).collect();
+            assert!(off.is_empty(), "refused for {refuses_s} s: {off:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn rotated_merge_with_only_aft_held_thrusters_completes_and_reinstalls_thruster_facing_aft() {
         // 1. merge() does not hang 60 s or bail "the merged modules did not come online" when all
         //    merged Thrusters settle into "Held back: must face backward".

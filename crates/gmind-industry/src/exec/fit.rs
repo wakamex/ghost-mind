@@ -520,7 +520,7 @@ fn opposite_facing(face: &str) -> Option<&'static str> {
     }
 }
 
-fn is_transient_online_wait(reason: &str) -> bool {
+pub(crate) fn is_transient_online_wait(reason: &str) -> bool {
     let low = reason.to_ascii_lowercase();
     low.contains("waiting to come online")
         || low.contains("coming online")
