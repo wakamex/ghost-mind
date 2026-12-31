@@ -323,6 +323,7 @@ pub struct Helm {
     throttle: Option<f64>,
     /// What the capacitor held when the helm last asked, and when, and the shares of the hull and of the capacitor left.
     charge: Option<(Instant, f64)>,
+    leap_mw: f64,
     hull: f64,
     battery: f64,
     /// The way round for a ship that does not yet go round, and how the target moves by the drill's track.
@@ -376,6 +377,7 @@ impl Helm {
             manual: false,
             throttle: None,
             charge: None,
+            leap_mw: LEAP_MW,
             hull: 1.0,
             battery: 1.0,
             side: None,
@@ -388,6 +390,12 @@ impl Helm {
             records: Vec::new(),
             leaves: None,
         }
+    }
+
+    /// Sets the Leap capacitor drain (MW) across all online Leaps fitted on the ship.
+    pub fn with_leap_mw(mut self, leap_mw: f64) -> Self {
+        self.leap_mw = leap_mw.max(LEAP_MW);
+        self
     }
 
     /// Sets the minimum distance to keep from the target, in metres.
@@ -486,7 +494,7 @@ impl Helm {
             self.end_record();
             // Each drill a beat of its own.
             let seed = self.began.elapsed().as_nanos() as u64 ^ distance_m.to_bits();
-            self.steer = Some((ball_id.clone(), Steer::new(self.flyer, LEAP_MW, keeps_mj, LOOK.as_secs_f64(), seed)));
+            self.steer = Some((ball_id.clone(), Steer::new(self.flyer, self.leap_mw, keeps_mj, LOOK.as_secs_f64(), seed)));
             self.order = None;
             self.side = normalize(cross(look.to_target, [0.0, 1.0, 0.0]));
             self.flown = Some(Flown {
@@ -526,9 +534,9 @@ impl Helm {
         });
         let now = Moving { at: look.ship, velocity: look.velocity, nose: look.nose, up: look.up, turns };
         let then = self.flyer.flies(&now, &self.held, COUNTS_AFTER_S);
-        let drawn_mj = if self.held.leap { LEAP_MW * COUNTS_AFTER_S } else { 0.0 };
+        let drawn_mj = if self.held.leap { self.leap_mw * COUNTS_AFTER_S } else { 0.0 };
         let charge_mj = self.charge.map_or(0.0, |(at, charge_mj)| {
-            charge_mj - if self.held.leap { LEAP_MW * at.elapsed().as_secs_f64() } else { 0.0 }
+            charge_mj - if self.held.leap { self.leap_mw * at.elapsed().as_secs_f64() } else { 0.0 }
         });
         let friends: Vec<Friend> = look
             .friends
@@ -895,5 +903,47 @@ mod tests {
         helm.give(&mut game, stale).await;
         let next = helm.steer(&json!("enemy-1"), &look(true), 5.0, None);
         assert!(next.manual && next.keys.is_some(), "{next:?}");
+    }
+
+    #[test]
+    fn helm_counts_multi_leap_capacitor_drain_when_deciding_to_leap() {
+        let strat = drill_strategy(&["otherwise: keep 30 km".to_owned()]).unwrap();
+        let flyer = Flyer {
+            leap_mps: 7_000.0,
+            engine_mps: 78.0,
+            tau_s: 4.6,
+            drag_aside: 1.5,
+            turns_rad_s: 1.6,
+            turn_lag_s: 2.3,
+        };
+        let look = Look {
+            asked: Instant::now(),
+            ship_ball_id: None,
+            ship: [0.0; 3],
+            velocity: [0.0; 3],
+            nose: [1.0, 0.0, 0.0],
+            up: UP,
+            to_target: [80_000.0, 0.0, 0.0],
+            friends: Vec::new(),
+            shows_leap: false,
+            assisted: false,
+        };
+        // 37 MJ with 35 MJ reserve (2 MJ spare): covers 1 online Leap (2 MW * 0.25 s = 0.5 MJ),
+        // not 9 online Leaps (18 MW * 0.25 s = 4.5 MJ).
+        let mut one_leap = Helm::new(strat.clone(), 45_000.0, json!(99), flyer);
+        one_leap.charge = Some((Instant::now(), 37.0));
+        let mut nine_leaps =
+            Helm::new(strat, 45_000.0, json!(99), flyer).with_leap_mw(ghost_world::leap::leaps_drain_mw(9));
+        nine_leaps.charge = Some((Instant::now(), 37.0));
+        assert_eq!(
+            one_leap.steer(&json!("enemy-1"), &look, 35.0, None).leap,
+            Some(true),
+            "1 online Leap (2 MW) should Leap with 2 MJ spare above reserve"
+        );
+        assert_ne!(
+            nine_leaps.steer(&json!("enemy-1"), &look, 35.0, None).leap,
+            Some(true),
+            "9 online Leaps (18 MW) must not start a Leap when 2 MJ spare cannot cover 4.5 MJ step drain"
+        );
     }
 }

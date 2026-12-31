@@ -2518,10 +2518,30 @@ pub async fn helm_of(client: &mut impl GhostClient, moves: ghost_world::strategy
     let leap = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
     let leap = leap.context("moving by a strategy needs a Leap")?;
     let ship = client.call("get_ship_state", json!({})).await?["ball_id"].as_str().map(str::to_owned);
-    let leap_mps = leap_speed_mps(client, ship.as_deref()).await;
+    let cached_leap_mps = client
+        .kept()
+        .and_then(|kept| kept.leap.clone())
+        .filter(|(id, _)| Some(id.as_str()) == ship.as_deref())
+        .map(|(_, mps)| mps);
+    let cached_online_leaps = client
+        .kept()
+        .and_then(|kept| kept.online_leaps.clone())
+        .filter(|(id, ids)| Some(id.as_str()) == ship.as_deref() && !ids.is_empty())
+        .map(|(_, ids)| ids.len());
+    let (leap_mps, online_leaps) = match (cached_leap_mps, cached_online_leaps) {
+        (Some(mps), Some(n)) => (mps, n),
+        (mps_opt, n_opt) => {
+            let parsed = parse_fitted_modules(&client.call("list_modules", json!({})).await.unwrap_or_default());
+            (
+                mps_opt.unwrap_or(parsed.estimated_leap_speed_mps),
+                n_opt.unwrap_or(parsed.online_leap_engines.max(1)),
+            )
+        }
+    };
     let stats = client.call("get_ship_stats", json!({})).await?;
     let flyer = helm::flyer(&stats, leap_mps).context("the ship's mass is not known, by which it moves by a strategy")?;
-    Ok(Helm::new(moves, reach_m, leap, flyer))
+    let leap_mw = ghost_world::leap::leaps_drain_mw(online_leaps);
+    Ok(Helm::new(moves, reach_m, leap, flyer).with_leap_mw(leap_mw))
 }
 
 /// How fast the Leap of the ship `ship` goes: as the client measured it, or else as the fitted modules have it.

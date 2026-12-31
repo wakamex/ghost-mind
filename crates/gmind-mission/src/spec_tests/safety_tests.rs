@@ -1836,4 +1836,111 @@ tier = "hunter"
         let used_count = client.mock.history().iter().filter(|c| c.command == "use_item").count();
         assert_eq!(used_count, 1);
     }
+
+    #[tokio::test]
+    async fn trimmed_ship_keeps_single_leap_drain_in_world_state_while_module_cache_is_stale() {
+        // Proof for #90 review finding: a ship initially observed with 9 online Leaps populates
+        // StaggeredPollCache::cached_modules for 60 ticks. Once trim_extra_online_leaps switches
+        // 8 spares off (updating Kept::online_leaps to 1 ID) while cached_modules still lists 9,
+        // build_live_world_state_from_tick must report 1-Leap drain (2 MW, not 18 MW) so
+        // evaluate_safety_filter continues a good mid-Leap flight instead of preempting it.
+        let mut game = LeapGame::new([0.0; 3], [150_000.0, 0.0, 0.0], 0.0);
+        let mut mods = game.fitted();
+        for id in 901..=908 {
+            mods.push(json!({"module_id": id, "type_name": "Leap", "online": true}));
+        }
+        game.mock.set_default("list_modules", json!({"modules": mods}));
+
+        let snap = SafetySnapshot {
+            ship_ball_id: Some("self-1".into()),
+            solar_system_id: 1,
+            position: Some([0.0, 0.0, 0.0]),
+            velocity: [5_000.0, 0.0, 0.0],
+            speed: 5_000.0,
+            max_speed: Some(6_500.0),
+            sublight_max_mps: Some(78.0),
+            external_k: 700.0,
+            internal_k: 300.0,
+            overheat_at_k: 500.0,
+            capacitor: 200.0,
+            capacitor_capacity: 257.0,
+            ..safe_snapshot()
+        };
+        let extras = LiveTickExtras::default();
+        let overlay = LocalOverlay::default();
+        let mut cache = StaggeredPollCache::new();
+        let cal = SafetyCalibration::default();
+
+        // Tick 1: fresh list_modules populates StaggeredPollCache with 9 online Leaps -> 18 MW.
+        let mut ws_untrimmed =
+            build_live_world_state_from_tick(&mut game, &snap, &extras, &overlay, &mut cache).await;
+        assert!(
+            (ws_untrimmed.ship_params.leap_cap_drain_mw - ghost_world::leap::leaps_drain_mw(9))
+                .abs()
+                < 1e-6,
+            "untrimmed 9-Leap ship must report 18 MW drain, got {}",
+            ws_untrimmed.ship_params.leap_cap_drain_mw
+        );
+        ws_untrimmed.leaping = true;
+        ws_untrimmed.atlas_shades = vec![[150_000.0, 0.0, 0.0], [-20_000.0, 0.0, 0.0]];
+        ws_untrimmed.planned_flight = Some(ghost_world::safety_filter::PlannedFlightPath {
+            goal: [150_000.0, 0.0, 0.0],
+            goal_in_shade: true,
+            remaining_s: 30.0,
+            peak_internal_k: 400.0,
+            peak_grace: 0.0,
+            expected_shell_injuries: 0.0,
+            survives: true,
+            leap_speed_mps: 6_500.0,
+        });
+        let dec_untrimmed = ghost_world::safety_filter::evaluate_safety_filter(
+            &ws_untrimmed,
+            &ghost_world::safety_filter::ProposedAction::PreemptibleStep { target_pos: None },
+            &cal,
+        );
+        assert!(
+            matches!(
+                dec_untrimmed,
+                ghost_world::safety_filter::SafetyDecision::PreemptForBackup { .. }
+            ),
+            "untrimmed 9-Leap ship with 200/257 MJ over 150 km in 700 K sun should preempt, got {dec_untrimmed:?}"
+        );
+
+        // Trim switches 8 spares off (updating Kept::online_leaps to [102]) while cached_modules
+        // still holds all 9 Leaps for the remaining 59 ticks.
+        {
+            let mut kept = game.kept().expect("LeapGame has Kept");
+            kept.online_leaps = Some(("self-1".into(), vec![102]));
+        }
+        assert!(
+            cache.cached_modules().is_some(),
+            "module cache must still hold the stale 9-Leap list"
+        );
+
+        // Tick 2: WorldState must use Kept::online_leaps (1 Leap = 2 MW) and allow the Leap to continue.
+        let mut ws_trimmed =
+            build_live_world_state_from_tick(&mut game, &snap, &extras, &overlay, &mut cache).await;
+        assert!(
+            (ws_trimmed.ship_params.leap_cap_drain_mw - ghost_world::leap::leaps_drain_mw(1))
+                .abs()
+                < 1e-6,
+            "trimmed 1-Leap ship must report 2 MW drain despite stale cached_modules, got {}",
+            ws_trimmed.ship_params.leap_cap_drain_mw
+        );
+        ws_trimmed.leaping = true;
+        ws_trimmed.atlas_shades = vec![[150_000.0, 0.0, 0.0], [-20_000.0, 0.0, 0.0]];
+        ws_trimmed.planned_flight = ws_untrimmed.planned_flight;
+        let dec_trimmed = ghost_world::safety_filter::evaluate_safety_filter(
+            &ws_trimmed,
+            &ghost_world::safety_filter::ProposedAction::PreemptibleStep { target_pos: None },
+            &cal,
+        );
+        assert!(
+            matches!(
+                dec_trimmed,
+                ghost_world::safety_filter::SafetyDecision::Allow { .. }
+            ),
+            "trimmed 1-Leap ship must continue its planned Leap, got {dec_trimmed:?}"
+        );
+    }
 }

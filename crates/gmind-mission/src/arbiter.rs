@@ -1144,11 +1144,12 @@ pub(crate) fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
         return false;
     }
     let sunlit = !world.snap.is_shaded(ghost_world::SHADOW_TEMP_K);
-    let resume_mj = crate::exec::nav::leap_resume_cap_mj(
+    let resume_mj = crate::exec::nav::leap_resume_cap_mj_with_drain(
         dist_m,
         world.ws.ship_params.leap_speed_mps,
         world.ws.cap_max_mj,
         sunlit,
+        world.ws.ship_params.leap_cap_drain_mw,
     );
     world.ws.cap_mj + 0.5 >= resume_mj
 }

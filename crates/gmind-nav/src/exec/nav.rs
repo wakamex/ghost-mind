@@ -218,13 +218,26 @@ pub fn leap_resume_cap_mj(
     capacity_mj: f64,
     sunlit: bool,
 ) -> f64 {
+    leap_resume_cap_mj_with_drain(distance_m, leap_speed_mps, capacity_mj, sunlit, LEAP_MJ_PER_S)
+}
+
+/// Capacitor charge (MJ) required to start or resume a Leap across `distance_m` when all online
+/// Leaps drain `leap_drain_mw` MW together.
+pub fn leap_resume_cap_mj_with_drain(
+    distance_m: f64,
+    leap_speed_mps: f64,
+    capacity_mj: f64,
+    sunlit: bool,
+    leap_drain_mw: f64,
+) -> f64 {
     let cap_max = (capacity_mj * 0.90).max(1.0);
     let speed = if leap_speed_mps > 500.0 {
         leap_speed_mps
     } else {
         1_500.0
     };
-    let leg_need = (distance_m.max(0.0) / speed) * LEAP_MJ_PER_S + 30.0;
+    let drain_mw = leap_drain_mw.max(LEAP_MJ_PER_S);
+    let leg_need = (distance_m.max(0.0) / speed) * drain_mw + 30.0;
     if leg_need <= cap_max {
         leg_need.clamp(40.0_f64.min(cap_max), cap_max)
     } else if sunlit {
@@ -858,28 +871,37 @@ pub async fn fly_point_with_leap(
                     };
                     sun_k.is_some_and(|k| k >= overheat_k)
                 };
-                let fitted_leap_mps = if hot_sun {
+                let fitted_leap = if hot_sun {
                     client
                         .call("list_modules", json!({}))
                         .await
                         .ok()
                         .and_then(|m| {
                             let f = ghost_world::wire::parse_fitted_modules(&m);
-                            (f.has_online_leap && f.online_boosters > 0)
-                                .then_some(f.estimated_leap_speed_mps.max(200.0))
+                            (f.has_online_leap && f.online_boosters > 0).then_some((
+                                f.estimated_leap_speed_mps.max(200.0),
+                                ghost_world::leap::leaps_drain_mw(f.online_leap_engines),
+                            ))
                         })
                 } else {
                     None
                 };
-                let has_leap = if let Some(leap_mps) = fitted_leap_mps {
+                let has_leap = if let Some((leap_mps, leap_drain_mw)) = fitted_leap {
                     let sunlit_now = ext_k >= ctx.limits.sunlit_k;
                     if let Some(s) = ctx.seen.as_ref().filter(|s| s.capacitor_capacity > 0.0) {
-                        capacitor_missing_mj(s, dist_m, leap_mps, ctx.options) <= 0.0
+                        capacitor_missing_mj(s, dist_m, leap_mps, leap_drain_mw, ctx.options) <= 0.0
                     } else if let Ok(v) = client.call("get_vitals", json!({})).await {
                         let cap = v["capacitor"].as_f64().unwrap_or(0.0);
                         let cap_max = v["capacitor_capacity"].as_f64().unwrap_or(0.0);
                         cap_max <= 0.0
-                            || cap >= leap_resume_cap_mj(dist_m, leap_mps, cap_max.max(1.0), sunlit_now)
+                            || cap
+                                >= leap_resume_cap_mj_with_drain(
+                                    dist_m,
+                                    leap_mps,
+                                    cap_max.max(1.0),
+                                    sunlit_now,
+                                    leap_drain_mw,
+                                )
                     } else {
                         true
                     }
@@ -1910,7 +1932,7 @@ async fn travel_styled_inner(
         // A long leg goes by Leap when the ship has one online and the capacitor covers the distance.
         let mut leap_id: Option<Value> = None;
         let mut leap_speed_mps: Option<f64> = None;
-        let mut recharging_for_mps: Option<f64> = None;
+        let mut recharging_for: Option<(f64, f64)> = None;
         let mut can_brake = false;
         let mut live_shade_points: Vec<Vec3> = Vec::new();
         let mut release_delay_s = RELEASE_DELAY_S;
@@ -2147,6 +2169,11 @@ async fn travel_styled_inner(
             let mut why_not = "no Leap online";
             if ws.ship_params.has_online_leap {
                 let trimmed = trim_extra_online_leaps(client, snap.ship_ball_id.as_deref(), ctx.options).await;
+                let leap_drain_mw = if trimmed.remaining > 0 {
+                    ghost_world::leap::leaps_drain_mw(trimmed.remaining)
+                } else {
+                    ws.ship_params.leap_cap_drain_mw
+                };
                 release_delay_s = leap_release_delay_s(client, snap.ship_ball_id.as_deref());
                 let shortest_push_m = leap_shortest_push_m(leap_mps, release_delay_s);
                 let overshoots_target = if leaps_used > 0 {
@@ -2156,17 +2183,17 @@ async fn travel_styled_inner(
                 };
                 if !style.require_leap && overshoots_target {
                     why_not = "shortest Leap push would overshoot target; flying on engines";
-                } else if capacitor_missing_mj(&snap, leap_m, leap_mps, ctx.options) <= 0.0 {
+                } else if capacitor_missing_mj(&snap, leap_m, leap_mps, leap_drain_mw, ctx.options) <= 0.0 {
                     leap_id = match trimmed.leap_id {
                         Some(id) => Some(id),
                         None => resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id),
                     };
                     leap_speed_mps = Some(leap_mps);
                     // The ship keeps the charge that an escape needs, even if it gets none on the way.
-                    let left_mj = snap.capacitor - LEAP_MJ_PER_S * leap_m / leap_mps - BRAKE_MJ;
+                    let left_mj = snap.capacitor - leap_drain_mw * leap_m / leap_mps - BRAKE_MJ;
                     can_brake = left_mj >= ESCAPE_LEAP_MIN_CAP_MJ;
                 } else {
-                    recharging_for_mps = Some(leap_mps);
+                    recharging_for = Some((leap_mps, leap_drain_mw));
                     why_not = "recharging the capacitor for a Leap";
                 }
             }
@@ -2285,7 +2312,7 @@ async fn travel_styled_inner(
             gap_m,
             leap_only: style.leap_only,
             require_leap: style.require_leap,
-            recharging_for_mps,
+            recharging_for,
             tau_s,
             last_shade_pos: initial_shade,
             live_shades: live_shade_points,
@@ -2377,8 +2404,9 @@ struct TravelLeg {
     leap_only: bool,
     /// Hard-fail (`leap_required`) instead of falling back to sublight engines if the Leap is refused.
     require_leap: bool,
-    /// Leap speed to resume at once the capacitor covers the distance left.
-    recharging_for_mps: Option<f64>,
+    /// Leap speed (m/s) and total online-Leap drain (MW) to resume at once the capacitor covers
+    /// the distance left.
+    recharging_for: Option<(f64, f64)>,
     tau_s: f64,
     /// Most recent shaded ship position seen on this leg (for return-to-shade margin and retreat).
     last_shade_pos: Option<Vec3>,
@@ -2439,7 +2467,7 @@ impl TravelLeg {
         let mut patience = Patience::new(options.max_flight_polls.clamp(1, 120), poll);
         let mut recharge = Trend::default();
         let mut wait = SOON.min(poll);
-        let is_recharging = self.leap.is_none() && self.recharging_for_mps.is_some();
+        let is_recharging = self.leap.is_none() && self.recharging_for.is_some();
         let _only_waits = is_recharging.then(|| OnlyWaits::new(options.signals.as_ref()));
         loop {
             if let Some((is_stop, reason)) = pending_signal(options, &ctx.limits) {
@@ -2523,7 +2551,7 @@ impl TravelLeg {
                 }
                 inoculate(client, &snap, options).await;
                 // A flight that waits for the charge of its next Leap has none to spare.
-                if self.leap.is_none() && self.recharging_for_mps.is_none() {
+                if self.leap.is_none() && self.recharging_for.is_none() {
                     let _ = repair_hull(client, &snap, options).await;
                 }
             }
@@ -2642,10 +2670,11 @@ impl TravelLeg {
                         .into());
                     }
                 }
-                if let Some(leap_mps) = self.recharging_for_mps
+                if let Some((leap_mps, leap_drain_mw)) = self.recharging_for
                     && left_m >= MULTIHOP_LEAP_MIN_M
                 {
-                    let missing_mj = capacitor_missing_mj(&snap, left_m, leap_mps, options);
+                    let missing_mj =
+                        capacitor_missing_mj(&snap, left_m, leap_mps, leap_drain_mw, options);
                     if missing_mj <= 0.0 {
                         return Ok(());
                     }
@@ -2689,16 +2718,18 @@ impl TravelLeg {
     }
 }
 
-/// What the capacitor lacks to Leap `distance_m`, or to start on a longer way.
+/// What the capacitor lacks to Leap `distance_m`, or to start on a longer way, at `leap_drain_mw`.
 fn capacitor_missing_mj(
     snap: &SafetySnapshot,
     distance_m: f64,
     leap_mps: f64,
+    leap_drain_mw: f64,
     options: &RunOptions,
 ) -> f64 {
     let sunlit = !snap.is_shaded(options.limits.sunlit_k);
     let capacity = snap.capacitor_capacity.max(1.0);
-    leap_resume_cap_mj(distance_m, leap_mps, capacity, sunlit) - snap.capacitor
+    leap_resume_cap_mj_with_drain(distance_m, leap_mps, capacity, sunlit, leap_drain_mw)
+        - snap.capacitor
 }
 
 /// Records why a leg long enough to Leap is flown at sublight speed, which takes 13 s per km.
@@ -4736,6 +4767,59 @@ mod tests {
             boxed.engaged.is_empty() && boxed.flown_from.is_empty(),
             "boxed-in ship must refuse before moving (err={err_box:#}, flown={:?})",
             boxed.flown_from
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_leap_ship_with_little_charge_waits_for_full_drain_and_reaches_goal() {
+        // Proof for #90: a ship with 9 online Leaps (18 MW drain) and little starting charge
+        // (60 MJ) flying 40 km waits until its capacitor covers the whole Leap at 18 MW drain
+        // (~132-141 MJ, not 42 MJ) before Leaping, never drains dry mid-Leap, and ends within
+        // reach of its goal in one Leap.
+        let start = [500_000.0, 0.0, 0.0];
+        let target = [500_000.0, 0.0, 40_000.0];
+        let mut game = LeapGame::new(start, target, 0.0);
+        game.sunny_k = 100.0;
+        game.sun_k = 100.0;
+        game.capacitor_mj = 60.0;
+        game.leap_drain_mw = ghost_world::leap::leaps_drain_mw(9);
+        // Match the ~1.4 s release delay of 9 online Leaps so LeapLeg's pre-measurement estimate
+        // (estimate_release_delay_s(9) = 1.39 s) releases right onto the 40 km goal in one Leap.
+        game.released_s = 1.4;
+        // 9 online Leaps with no booster links reported so trim_extra_online_leaps leaves all 9 on.
+        let mut mods = game.fitted();
+        for id in 901..=908 {
+            mods.push(json!({"module_id": id, "type_name": "Leap", "online": true}));
+        }
+        game.mock.set_default("list_modules", json!({"modules": mods}));
+        game.mock.set_default("list_module_links", json!({"modules": []}));
+
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        travel(&mut game, &spot(target), 200.0, None, None, &mut ctx)
+            .await
+            .expect("9-Leap ship with 60 MJ starting charge must recharge and reach 40 km goal");
+
+        assert!(
+            norm(sub(game.position, target)) <= 250.0,
+            "ship did not arrive within reach of goal: pos={:?}",
+            game.position
+        );
+        assert_eq!(
+            game.engaged.len(),
+            1,
+            "must complete the 40 km hop in one Leap without running out of capacitor: {:?}",
+            game.engaged
+        );
+        assert!(
+            game.engaged[0].0 >= 20.0,
+            "must wait to recharge for 18 MW drain before engaging Leap (engaged at {:.1} s)",
+            game.engaged[0].0
+        );
+        assert!(
+            game.capacitor_mj > 10.0,
+            "capacitor must not run empty during the Leap (left {:.1} MJ)",
+            game.capacitor_mj
         );
     }
 }

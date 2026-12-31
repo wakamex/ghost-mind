@@ -682,6 +682,8 @@ pub struct LeapGame {
     /// `engaged_s + release_reply_s = PUSH_BESIDE_S`), or follows any custom `order_s` set by a test.
     pub release_reply_s: Option<f64>,
     pub capacitor_mj: f64,
+    /// Capacitor drain while Leaping (MW); defaults to `DEFAULT_LEAP_CAP_DRAIN_MW` (2.0 MW) for 1 online Leap.
+    pub leap_drain_mw: f64,
     /// What the generator gives, in MW.
     pub generator_mw: f64,
     /// The game holds the ship, as it does for a while after a cast lands: it does not turn.
@@ -1159,6 +1161,7 @@ impl LeapGame {
             release_at_s: None,
             release_reply_s: None,
             capacitor_mj: 250.0,
+            leap_drain_mw: ghost_world::leap::DEFAULT_LEAP_CAP_DRAIN_MW,
             generator_mw: 16.6,
             held: false,
             rock: None,
@@ -1949,7 +1952,7 @@ impl LeapGame {
         (self.position, self.velocity, self.nose, self.turns) = (moved.at, moved.velocity, moved.nose, moved.turns);
         self.up = moved.up;
         if self.leaping() {
-            self.capacitor_mj -= 2.0 * STEP_S;
+            self.capacitor_mj -= self.leap_drain_mw * STEP_S;
             if self.capacitor_mj <= 0.0 {
                 self.finish_leap();
             }
@@ -2026,7 +2029,7 @@ impl LeapGame {
                 if self.leaping() {
                 self.steer(if self.yaw == 0.0 { self.steered_to } else { self.yawed_to() });
                 push = scale(self.nose, self.leap_mps);
-                self.capacitor_mj -= 2.0 * STEP_S;
+                self.capacitor_mj -= self.leap_drain_mw * STEP_S;
                 if self.capacitor_mj <= 0.0 {
                     self.finish_leap();
                 }

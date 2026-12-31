@@ -751,25 +751,40 @@ impl PlannedFlightPath {
                     if state.leaping && ship_params.has_online_leap {
                         let v_leap = ship_params.leap_speed_mps.max(fast_speed_mps);
                         let hold_s = ((fast_m - fast_speed_mps * tau).max(0.0)) / v_leap;
-                        if hold_s > 0.0 {
+                        let drain_mw = ship_params.leap_cap_drain_mw.max(0.1);
+                        let cap_hold_s = (sim.cap_mj / drain_mw).max(0.0).min(hold_s);
+                        if cap_hold_s > 0.0 {
                             let leap_off = state.effective_leap_offset_k(cal);
                             sim.step_segment(
-                                hold_s,
+                                cap_hold_s,
                                 sunlit_k,
                                 leap_off,
-                                -ship_params.leap_cap_drain_mw,
+                                -drain_mw,
                                 0.0,
                                 ship_params.leap_fuel_rate_per_s,
                                 cal,
                             );
-                            remaining_s += hold_s;
+                            remaining_s += cap_hold_s;
                         }
-                        let v_rel = v_leap - (v_leap - fast_speed_mps) * (-hold_s / tau).exp();
+                        let v_rel = v_leap - (v_leap - fast_speed_mps) * (-cap_hold_s / tau).exp();
                         let coast_s = ship_params.stop_time_s(v_rel, nominal_cruise, false);
                         if coast_s > 0.0 {
                             let idle_off = state.effective_idle_offset_k(cal);
                             sim.step_segment(coast_s, sunlit_k, idle_off, 0.0, 0.0, 0.0, cal);
                             remaining_s += coast_s;
+                        }
+                        let unpowered_s = (hold_s - cap_hold_s).max(0.0);
+                        if unpowered_s > 0.0 {
+                            let rem_m = unpowered_s * v_leap;
+                            remaining_s += step_remaining_after_cap_empty(
+                                &mut sim,
+                                rem_m,
+                                state,
+                                &ship_params,
+                                sunlit_k,
+                                nominal_cruise,
+                                cal,
+                            );
                         }
                     } else {
                         let coast_m = (fast_speed_mps * tau).min(fast_m);
@@ -825,34 +840,15 @@ impl PlannedFlightPath {
                         sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
                         remaining_s += wait_s;
                     }
-                    for leg in &legs {
-                        let heat_off = match leg.offset {
-                            crate::thermal::HeatOffsetMode::Sublight => {
-                                state.effective_sublight_offset_k(cal)
-                            }
-                            crate::thermal::HeatOffsetMode::Leap => {
-                                state.effective_leap_offset_k(cal)
-                            }
-                            crate::thermal::HeatOffsetMode::Idle => {
-                                state.effective_idle_offset_k(cal)
-                            }
-                            crate::thermal::HeatOffsetMode::Cast => {
-                                state.cast_offset_k.max(cal.leap_heat_offset_k)
-                            }
-                            crate::thermal::HeatOffsetMode::Custom(v) => v,
-                        };
-                        let (cap_mw, fuel_rate) =
-                            if matches!(leg.offset, crate::thermal::HeatOffsetMode::Leap) {
-                                (
-                                    -ship_params.leap_cap_drain_mw,
-                                    ship_params.leap_fuel_rate_per_s,
-                                )
-                            } else {
-                                (0.0, 0.0)
-                            };
-                        sim.step_segment(leg.seconds, sunlit_k, heat_off, cap_mw, 0.0, fuel_rate, cal);
-                        remaining_s += leg.seconds;
-                    }
+                    remaining_s += step_planned_legs(
+                        &mut sim,
+                        &legs,
+                        state,
+                        &ship_params,
+                        sunlit_k,
+                        sublight_speed,
+                        cal,
+                    );
                 } else {
                     let sub_s = d / sublight_speed;
                     let heat_off = state.effective_sublight_offset_k(cal);
@@ -925,41 +921,15 @@ impl PlannedFlightPath {
                                 let idle_off = state.effective_idle_offset_k(cal);
                                 sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
                             }
-                            for leg in &back_legs {
-                                let heat_off = match leg.offset {
-                                    crate::thermal::HeatOffsetMode::Sublight => {
-                                        state.effective_sublight_offset_k(cal)
-                                    }
-                                    crate::thermal::HeatOffsetMode::Leap => {
-                                        state.effective_leap_offset_k(cal)
-                                    }
-                                    crate::thermal::HeatOffsetMode::Idle => {
-                                        state.effective_idle_offset_k(cal)
-                                    }
-                                    crate::thermal::HeatOffsetMode::Cast => {
-                                        state.cast_offset_k.max(cal.leap_heat_offset_k)
-                                    }
-                                    crate::thermal::HeatOffsetMode::Custom(v) => v,
-                                };
-                                let (cap_mw, fuel_rate) =
-                                    if matches!(leg.offset, crate::thermal::HeatOffsetMode::Leap) {
-                                        (
-                                            -ship_params.leap_cap_drain_mw,
-                                            ship_params.leap_fuel_rate_per_s,
-                                        )
-                                    } else {
-                                        (0.0, 0.0)
-                                    };
-                                sim.step_segment(
-                                    leg.seconds,
-                                    sunlit_k,
-                                    heat_off,
-                                    cap_mw,
-                                    0.0,
-                                    fuel_rate,
-                                    cal,
-                                );
-                            }
+                            step_planned_legs(
+                                &mut sim,
+                                &back_legs,
+                                state,
+                                &ship_params,
+                                sunlit_k,
+                                nominal_cruise,
+                                cal,
+                            );
                             flew_leap_back = true;
                         }
                     }
@@ -1006,5 +976,234 @@ impl PlannedFlightPath {
             survives,
             within_grace_budget,
         }
+    }
+}
+
+/// Steps planned thermal legs through `sim`, cutting any Leap leg short when `sim.cap_mj` runs
+/// dry at `ship_params.leap_cap_drain_mw` and crawling the un-Leapt distance at `sublight_speed`.
+fn step_planned_legs(
+    sim: &mut SimState,
+    legs: &[crate::thermal::TripHeatLeg],
+    state: &WorldState,
+    ship_params: &crate::leap::LeapShipParams,
+    sunlit_k: f64,
+    sublight_speed: f64,
+    cal: &SafetyCalibration,
+) -> f64 {
+    let mut elapsed_s = 0.0;
+    let drain_mw = ship_params.leap_cap_drain_mw.max(0.1);
+    let sub_off = state.effective_sublight_offset_k(cal);
+    for leg in legs {
+        if matches!(leg.offset, crate::thermal::HeatOffsetMode::Leap) {
+            let leap_off = state.effective_leap_offset_k(cal);
+            let avail_s = (sim.cap_mj / drain_mw).max(0.0);
+            let powered_s = leg.seconds.min(avail_s);
+            if powered_s > 0.0 {
+                sim.step_segment(
+                    powered_s,
+                    sunlit_k,
+                    leap_off,
+                    -drain_mw,
+                    0.0,
+                    ship_params.leap_fuel_rate_per_s,
+                    cal,
+                );
+                elapsed_s += powered_s;
+            }
+            let unpowered_s = (leg.seconds - powered_s).max(0.0);
+            if unpowered_s > 0.0 {
+                let rem_m = unpowered_s * ship_params.leap_speed_mps.max(sublight_speed);
+                elapsed_s += step_remaining_after_cap_empty(
+                    sim,
+                    rem_m,
+                    state,
+                    ship_params,
+                    sunlit_k,
+                    sublight_speed,
+                    cal,
+                );
+            }
+        } else {
+            let heat_off = match leg.offset {
+                crate::thermal::HeatOffsetMode::Sublight => sub_off,
+                crate::thermal::HeatOffsetMode::Idle => state.effective_idle_offset_k(cal),
+                crate::thermal::HeatOffsetMode::Cast => {
+                    state.cast_offset_k.max(cal.leap_heat_offset_k)
+                }
+                crate::thermal::HeatOffsetMode::Custom(v) => v,
+                crate::thermal::HeatOffsetMode::Leap => unreachable!(),
+            };
+            sim.step_segment(leg.seconds, sunlit_k, heat_off, 0.0, 0.0, 0.0, cal);
+            elapsed_s += leg.seconds;
+        }
+    }
+    elapsed_s
+}
+
+/// Models what multi-hop travel actually does after a Leap drains `sim.cap_mj` dry:
+/// recharges at `RECHARGE_MW` up to the hop target (65% of cap in sunlight, 90% in shade,
+/// capped to what `rem_m` needs) and Leaps again until the remaining distance is shorter than
+/// `BACKUP_LEAP_MIN_DISTANCE_M`, falling back to sublight crawl if the ship cannot Leap.
+fn step_remaining_after_cap_empty(
+    sim: &mut SimState,
+    mut rem_m: f64,
+    state: &WorldState,
+    ship_params: &crate::leap::LeapShipParams,
+    sunlit_k: f64,
+    sublight_speed: f64,
+    cal: &SafetyCalibration,
+) -> f64 {
+    let mut elapsed_s = 0.0;
+    let drain_mw = ship_params.leap_cap_drain_mw.max(0.1);
+    let v_leap = ship_params.leap_speed_mps.max(sublight_speed);
+    let cap_max_mj = ship_params.cap_max_mj.max(state.cap_max_mj);
+    let cap_ceiling = (cap_max_mj * 0.90).max(1.0);
+    let sunlit = crate::thermal::is_sunlight(sunlit_k);
+    let idle_off = state.effective_idle_offset_k(cal);
+    let leap_off = state.effective_leap_offset_k(cal);
+    let sub_off = state.effective_sublight_offset_k(cal);
+    let mut hops = 0usize;
+
+    while rem_m > 10.0 && sim.alive {
+        if hops < 20
+            && ship_params.has_online_leap
+            && rem_m >= BACKUP_LEAP_MIN_DISTANCE_M
+            && cap_ceiling >= ESCAPE_LEAP_MIN_CAP_MJ
+        {
+            let leg_need = (rem_m / v_leap) * drain_mw + RECHARGE_MARGIN_MJ;
+            let target_cap = if leg_need <= cap_ceiling {
+                leg_need.clamp(ESCAPE_LEAP_MIN_CAP_MJ.min(cap_ceiling), cap_ceiling)
+            } else if sunlit {
+                (cap_max_mj * 0.65)
+                    .min(cap_ceiling)
+                    .max(ESCAPE_LEAP_MIN_CAP_MJ.min(cap_ceiling))
+            } else {
+                cap_ceiling
+            };
+            let wait_s = ((target_cap - sim.cap_mj).max(0.0)) / RECHARGE_MW;
+            if wait_s > 0.0 {
+                sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
+                elapsed_s += wait_s;
+            }
+            let avail_s = (sim.cap_mj / drain_mw).max(0.0);
+            let hop_s = (rem_m / v_leap).min(avail_s);
+            if hop_s <= 1e-3 {
+                let crawl_s = rem_m / sublight_speed.max(2.0);
+                sim.step_segment(crawl_s, sunlit_k, sub_off, 0.0, 0.0, 0.0, cal);
+                elapsed_s += crawl_s;
+                break;
+            }
+            sim.step_segment(
+                hop_s,
+                sunlit_k,
+                leap_off,
+                -drain_mw,
+                0.0,
+                ship_params.leap_fuel_rate_per_s,
+                cal,
+            );
+            elapsed_s += hop_s;
+            rem_m = (rem_m - hop_s * v_leap).max(0.0);
+            hops += 1;
+        } else {
+            let crawl_s = rem_m / sublight_speed.max(2.0);
+            sim.step_segment(crawl_s, sunlit_k, sub_off, 0.0, 0.0, 0.0, cal);
+            elapsed_s += crawl_s;
+            break;
+        }
+    }
+    elapsed_s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_remaining_accounts_for_multi_leap_cap_depletion_and_recharge() {
+        let cal = SafetyCalibration::default();
+        let goal = [120_000.0, 0.0, 0.0];
+        let plan = PlannedFlightPath {
+            goal,
+            goal_in_shade: true,
+            remaining_s: 30.0,
+            peak_internal_k: 400.0,
+            peak_grace: 0.0,
+            expected_shell_injuries: 0.0,
+            survives: true,
+            leap_speed_mps: 6_500.0,
+        };
+
+        // 1) Planned Leap where 9 online Leaps (18 MW) require > cap_max_mj (250 MJ):
+        //    live_remaining must NOT fly all Leap legs as if cap held; it must recharge and
+        //    multi-hop at RECHARGE_MW, exposing the extra sun time.
+        let mut ws_single = WorldState {
+            pos: [0.0, 0.0, 0.0],
+            external_k: 666.0,
+            sunlit_external_k: 666.0,
+            internal_k: 300.0,
+            overheat_at_k: 500.0,
+            cap_mj: 120.0,
+            cap_max_mj: 250.0,
+            ..WorldState::default()
+        };
+        ws_single.ship_params.has_online_leap = true;
+        ws_single.ship_params.leap_speed_mps = 6_500.0;
+        ws_single.ship_params.cruise_speed_mps = 75.0;
+        ws_single.ship_params.cap_max_mj = 250.0;
+        ws_single.ship_params.leap_cap_drain_mw = crate::leap::leaps_drain_mw(1);
+
+        let mut ws_nine = ws_single.clone();
+        ws_nine.ship_params.leap_cap_drain_mw = crate::leap::leaps_drain_mw(9);
+
+        let one = plan.live_remaining(&ws_single, &cal);
+        let nine = plan.live_remaining(&ws_nine, &cal);
+        assert!(
+            nine.remaining_s > one.remaining_s + 80.0,
+            "9 online Leaps exceeding cap_max must count recharge hops: one={:.1}s nine={:.1}s",
+            one.remaining_s,
+            nine.remaining_s
+        );
+        assert!(
+            !nine.within_grace_budget,
+            "9 online Leaps recharging in 666 K sun must not claim safe grace budget: {nine:?}"
+        );
+
+        // 2) 250 km with 9 Leaps and 120/257 MJ models recharge+Leap hops at RECHARGE_MW (0.36 MW)
+        //    rather than a ~2,750 s pure sublight crawl after the initial 120 MJ empties.
+        let far_plan = PlannedFlightPath {
+            goal: [250_000.0, 0.0, 0.0],
+            ..plan.clone()
+        };
+        let mut ws_far_cool = ws_nine.clone();
+        ws_far_cool.external_k = 100.0;
+        ws_far_cool.sunlit_external_k = 100.0;
+        ws_far_cool.cap_max_mj = 257.0;
+        ws_far_cool.ship_params.cap_max_mj = 257.0;
+        let far_cool = far_plan.live_remaining(&ws_far_cool, &cal);
+        assert!(
+            far_cool.survives && far_cool.remaining_s > 1_000.0 && far_cool.remaining_s < 2_000.0,
+            "250 km multi-hop recharge forecast should be ~1,600 s at 0.36 MW, not a 2,750 s crawl: {far_cool:?}"
+        );
+
+        // 3) Already mid-Leap with 9 online Leaps and only 40 MJ left: capacitor runs empty
+        //    after ~2.2 s (~14 km) and the remaining distance needs recharge hops.
+        let mut ws_mid_one = ws_single.clone();
+        ws_mid_one.leaping = true;
+        ws_mid_one.speed_mps = 4_000.0;
+        ws_mid_one.vel = [4_000.0, 0.0, 0.0];
+        ws_mid_one.cap_mj = 40.0;
+
+        let mut ws_mid_nine = ws_mid_one.clone();
+        ws_mid_nine.ship_params.leap_cap_drain_mw = crate::leap::leaps_drain_mw(9);
+
+        let mid_one = plan.live_remaining(&ws_mid_one, &cal);
+        let mid_nine = plan.live_remaining(&ws_mid_nine, &cal);
+        assert!(
+            mid_nine.remaining_s > mid_one.remaining_s + 80.0,
+            "mid-Leap cap depletion with 9 Leaps must account for recharge hops: one={:.1}s nine={:.1}s",
+            mid_one.remaining_s,
+            mid_nine.remaining_s
+        );
     }
 }

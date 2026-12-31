@@ -541,18 +541,29 @@ async fn rendezvous_with_ship_inner(
     }
 
     let ship_ball_id = object_ball_id(&ship_state);
-    let leap_mps = if leap_id.is_some() {
+    let (leap_mps, online_leaps) = if leap_id.is_some() {
         let measured = client
             .kept()
             .and_then(|kept| kept.leap.clone())
-            .filter(|(id, _)| Some(id.as_str()) == ship_ball_id.as_deref());
-        match measured {
-            Some((_, mps)) => mps,
-            None => parse_fitted_modules(&client.call("list_modules", json!({})).await.unwrap_or_default())
-                .estimated_leap_speed_mps,
+            .filter(|(id, _)| Some(id.as_str()) == ship_ball_id.as_deref())
+            .map(|(_, mps)| mps);
+        let cached_online = client
+            .kept()
+            .and_then(|kept| kept.online_leaps.clone())
+            .filter(|(id, ids)| Some(id.as_str()) == ship_ball_id.as_deref() && !ids.is_empty())
+            .map(|(_, ids)| ids.len());
+        match (measured, cached_online) {
+            (Some(mps), Some(n)) => (mps, n),
+            (mps_opt, n_opt) => {
+                let parsed = parse_fitted_modules(&client.call("list_modules", json!({})).await.unwrap_or_default());
+                (
+                    mps_opt.unwrap_or(parsed.estimated_leap_speed_mps),
+                    n_opt.unwrap_or(parsed.online_leap_engines.max(1)),
+                )
+            }
         }
     } else {
-        0.0
+        (0.0, 0)
     };
 
     let has_telemetry = parse_vec3(&ship_state["position"]).is_some()
@@ -588,12 +599,17 @@ async fn rendezvous_with_ship_inner(
     }
 
     let ready = ready_m.max(gap_m + 5.0);
+    let leap_mw = if online_leaps > 0 {
+        ghost_world::leap::leaps_drain_mw(online_leaps)
+    } else {
+        RENDEZVOUS_LEAP_MW
+    };
     let ctrl = Rendezvous {
         ship: flyer,
         gap_m,
         ready_m: ready,
         settle_mps: (gap_m * 0.15).clamp(5.0, 15.0),
-        leap_mw: RENDEZVOUS_LEAP_MW,
+        leap_mw,
         keeps_mj: RENDEZVOUS_CAP_RESERVE_MJ,
         step_s: HELM_LOOK.as_secs_f64(),
     };
@@ -760,7 +776,7 @@ async fn rendezvous_loop(
 
         let charge_dt = asked.saturating_duration_since(charge_at).as_secs_f64();
         let est_charge = if state.held.leap {
-            (charge_mj - RENDEZVOUS_LEAP_MW * charge_dt).max(0.0)
+            (charge_mj - ctrl.leap_mw * charge_dt).max(0.0)
         } else {
             charge_mj
         };

@@ -2279,10 +2279,26 @@ async fn build_live_world_state_inner(
     let of_this_ship = |told: Option<(String, f64)>| {
         told.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, value)| value)
     };
-    let (last_leap, turn_radius_m) =
-        client.kept().map(|kept| (kept.leap.clone(), kept.turn_radius_m.clone())).unwrap_or_default();
+    let (last_leap, turn_radius_m, kept_online_leaps) = client
+        .kept()
+        .map(|kept| {
+            (
+                kept.leap.clone(),
+                kept.turn_radius_m.clone(),
+                kept.online_leaps.clone(),
+            )
+        })
+        .unwrap_or_default();
     count_with(&mut ws.ship_params, stats.as_ref(), of_this_ship(last_leap));
     ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or(ws.turn_radius_m);
+    // Prefer Kept::online_leaps when it matches this ship so trimming spare Leaps from N -> 1
+    // updates leap_cap_drain_mw immediately even while cached_modules still holds the 60-tick list.
+    if let Some((id, ids)) = kept_online_leaps
+        && Some(&id) == snapshot.ship_ball_id.as_ref()
+        && !ids.is_empty()
+    {
+        ws.ship_params.leap_cap_drain_mw = leaps_drain_mw(ids.len());
+    }
 
     // Populate ship-specific thermal time constant and per-mode engine heat offsets from live
     // `get_ship_stats` and observed `get_vitals` fuel burn rates.
