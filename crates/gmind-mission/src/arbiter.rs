@@ -1384,11 +1384,17 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
     }
     let is_hot = is_hot(&world.snap, limits);
     let cal = SafetyCalibration::default();
-    let planned_flight_safe = world.snap.speed >= AT_REST_MPS
-        && world.ws.planned_flight.as_ref().is_some_and(|p| {
-            let live = p.live_remaining(&world.ws, &cal);
+    let planned_flight_safe = world.ws.planned_flight.as_ref().is_some_and(|p| {
+        let live = p.live_remaining(&world.ws, &cal);
+        if world.snap.speed >= AT_REST_MPS {
             p.within_budget(&world.ws, &live)
-        });
+        } else {
+            !world.snap.cannot_move()
+                && p.goal_in_shade
+                && p.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE
+                && live.within_grace_budget
+        }
+    });
     match &world.chain_state {
         ChainState::Open { contact: SafetyContact::Cover, plan: None, .. } => {
             let can_cast = should_cast_for_escape(&world.ws, None, world.has_cast_gear, false);

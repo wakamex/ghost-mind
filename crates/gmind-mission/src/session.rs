@@ -5391,13 +5391,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     .and_then(|g| g.max_shell_injuries)
                     .filter(|v| v.is_finite() && *v >= 0.0)
                     .unwrap_or(f64::INFINITY);
+                // `Step::Route` and raw `fly_to` do not execute multi-hop shade cooling stops, so
+                // pass `candidate_shades` only when multi-hop Leap planning (`allow_leap`) applies.
                 let req = ghost_world::route_opt::FlightPlanRequest {
                     start: ws.pos,
                     goal: dest,
                     goal_label: "active_flight",
                     goal_in_shade: goal_is_shade,
                     start_in_shade: snap.is_shaded(limits.sunlit_k),
-                    candidate_shades: &shades,
+                    candidate_shades: if allow_leap { &shades } else { &[] },
                     shadows: None,
                     ship: &ws.ship_params,
                     thermal: &thermal,

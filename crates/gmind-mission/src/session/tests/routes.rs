@@ -17,6 +17,10 @@ const SHADE_REACHES_M: f64 = 700.0;
 const LONGEST_TRIP_S: u64 = 700;
 /// How much longer all routes together may take before the test fails.
 const SLOWER: f64 = 1.02;
+/// Per-route slowdown threshold: a single route getting more than this many seconds AND more than
+/// `ROUTE_SLOWER_RATIO` slower than the baseline is reported individually.
+const ROUTE_SLOWER_MIN_S: f64 = 20.0;
+const ROUTE_SLOWER_RATIO: f64 = 1.30;
 
 #[derive(Deserialize)]
 struct FlownLeap {
@@ -156,6 +160,13 @@ fn losses(before: &[Outcome], now: &[Outcome]) -> Vec<String> {
             ));
             continue;
         };
+        if is_s > was_s + ROUTE_SLOWER_MIN_S && is_s > was_s * ROUTE_SLOWER_RATIO {
+            losses.push(format!(
+                "route {number} takes {is_s:.0} s instead of {was_s:.0} s (+{:.0} s, +{:.0}%)",
+                is_s - was_s,
+                (is_s / was_s.max(1.0) - 1.0) * 100.0
+            ));
+        }
         (before_s, now_s) = (before_s + was_s, now_s + is_s);
     }
     if now_s > before_s * SLOWER {
@@ -253,6 +264,27 @@ fn a_lost_or_more_harmful_or_slower_route_counts_as_a_loss() {
         "the routes that both reach take 60 s",
     ];
     assert!(told.len() == expected.len() && told.iter().zip(expected).all(|(told, start)| told.starts_with(start)), "{told:?}");
+
+    // Per-route slowdown gate: only routes that are BOTH > 20 s AND > 30% slower are named, even
+    // when another faster route hides the regression in the total sum.
+    let per_before = [
+        outcome(Some(100.0), 0.0), // +25 s (+25% <= 30%): not named
+        outcome(Some(30.0), 0.0),  // +15 s (+50%, <= 20 s): not named
+        outcome(Some(50.0), 0.0),  // +25 s (+50%, > 20 s and > 30%): named
+        outcome(Some(200.0), 0.0), // -80 s faster, hiding the sum regression
+    ];
+    let per_now = [
+        outcome(Some(125.0), 0.0),
+        outcome(Some(45.0), 0.0),
+        outcome(Some(75.0), 0.0),
+        outcome(Some(120.0), 0.0),
+    ];
+    let per_losses = losses(&per_before, &per_now);
+    assert_eq!(per_losses.len(), 1, "only route 2 should trip per-route slowdown: {per_losses:?}");
+    assert!(
+        per_losses[0].starts_with("route 2 takes 75 s instead of 50 s"),
+        "{per_losses:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
