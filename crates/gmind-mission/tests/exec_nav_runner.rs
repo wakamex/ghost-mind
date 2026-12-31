@@ -795,6 +795,23 @@ mod dock_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_ship_that_the_magnet_let_go_of_flies_in_again_at_once() {
+        let mut game = ship_at_a_dock(100.0, quay(|_| true));
+        game.lets_go = 1;
+        let docking = dock_at(&mut game, "dock-1", false, &mut ExecContext::new(0.0, &RunOptions::default())).await.unwrap();
+        assert_eq!((docking.is_ok(), game.is_docked(), game.asked.len()), (true, true, 2));
+        assert!(game.asked[1].0 - game.asked[0].0 < 25.0, "{:?}", game.asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_that_the_magnet_still_draws_in_is_waited_for() {
+        let mut game = ship_at_a_dock(100.0, quay(|_| true));
+        game.pulls_s = 3.0;
+        let docking = dock_at(&mut game, "dock-1", false, &mut ExecContext::new(0.0, &RunOptions::default())).await.unwrap();
+        assert_eq!((docking.is_ok(), game.is_docked(), game.asked.len()), (true, true, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_docking_flies_in_again_after_a_flight_that_ended_too_far_out() {
         let opts = RunOptions::default();
         for (short_flights, docked) in [(1, true), (9, false)] {

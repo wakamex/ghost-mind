@@ -1275,10 +1275,11 @@ async fn docking_ended(
         // The magnet can go on pulling at a ship that hangs in front of a port and never comes closer.
         let approach = &status["approach"];
         let state = approach["state"].as_str().unwrap_or_default();
-        if approach["ended"] == true
-            && !matches!(state, "captured" | "docked")
-            && status["magnet"] != "captured"
-        {
+        // It can also let go of a ship it had, which then drifts off while the way in still counts as captured.
+        let is_wider = status["gap"].as_f64().zip(approach["gap"].as_f64()).is_some_and(|(now_m, then_m)| now_m > then_m);
+        let has_let_go = state == "captured" && status["magnet"].is_null() && is_wider;
+        let is_shut = !matches!(state, "captured" | "docked") && status["magnet"] != "captured";
+        if approach["ended"] == true && (is_shut || has_let_go) {
             return Ok(Err(format!("the way in to the port ended: {state}")));
         }
     }

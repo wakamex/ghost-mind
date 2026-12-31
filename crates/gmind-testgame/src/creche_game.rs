@@ -412,6 +412,10 @@ pub struct CrecheGame {
     pub taken: Vec<&'static str>,
     /// How many of the next flights end 300 m early.
     pub short_flights: usize,
+    /// How many of the next dockings the magnet lets go of again, so that the ship drifts off.
+    pub lets_go: usize,
+    /// How long the magnet still pulls after the way in counts as captured.
+    pub pulls_s: f64,
     /// Whether the game calls a flight to a port over as soon as that is in reach.
     pub stops_in_reach: bool,
     /// Whether the large structure stands around the ship, and its type.
@@ -423,6 +427,8 @@ pub struct CrecheGame {
     /// The dock the ship flies in to, since when, and whether it will get there.
     way_in: Option<(usize, f64, bool)>,
     docked: Option<(usize, f64)>,
+    /// Whether the magnet lets go of the ship on this way in.
+    slips: bool,
     /// How the last way in ended.
     ended: Value,
     undocked_s: f64,
@@ -447,6 +453,8 @@ impl CrecheGame {
             asked: Vec::new(),
             taken: Vec::new(),
             short_flights: 0,
+            lets_go: 0,
+            pulls_s: 0.0,
             stops_in_reach: false,
             inside: true,
             hull_type: "Old Hull",
@@ -454,6 +462,7 @@ impl CrecheGame {
             geometry_s: f64::NEG_INFINITY,
             way_in: None,
             docked: None,
+            slips: false,
             ended: Value::Null,
             undocked_s: f64::NEG_INFINITY,
         }
@@ -525,7 +534,11 @@ impl CrecheGame {
             None => (self.ended.clone(), Value::Null),
             Some((_, since, closes)) => match self.ship.time_s - since {
                 s if closes && s >= CAPTURED_S => {
-                    (json!({"ended": true, "gap": 27.5, "state": "captured"}), json!("captured"))
+                    let magnet = if s < CAPTURED_S + self.pulls_s { "pulling" } else { "captured" };
+                    (json!({"ended": true, "gap": 27.5, "state": "captured"}), json!(magnet))
+                }
+                s if self.slips && s >= CAPTURED_S => {
+                    (json!({"ended": true, "gap": 27.5, "state": "captured"}), Value::Null)
                 }
                 s if !closes && s >= BLOCKED_S => (hangs, json!("pulling")),
                 _ => (json!({"ended": false, "gap": 50.0, "state": "approaching"}), Value::Null),
@@ -533,7 +546,7 @@ impl CrecheGame {
         };
         json!({
             "approach": approach, "docked": self.is_docked(), "docking_mode": self.way_in.is_some(),
-            "magnet": magnet
+            "magnet": magnet, "gap": self.way_in.map(|_| 60.0)
         })
     }
 
@@ -577,7 +590,10 @@ impl CrecheGame {
                 let pair = port("ship_port").zip(port("target_port")).map(|(a, b)| [a, b]);
                 self.asked.push((now_s, pair));
                 let away_m = norm(sub(self.docks[dock].place, self.ship.position));
-                self.way_in = Some((dock, now_s, away_m <= CLOSES_FROM_M && (self.docks[dock].closes)(pair)));
+                self.slips = self.lets_go > 0;
+                self.lets_go = self.lets_go.saturating_sub(1);
+                let closes = !self.slips && away_m <= CLOSES_FROM_M && (self.docks[dock].closes)(pair);
+                self.way_in = Some((dock, now_s, closes));
                 if self.docks[dock].lane != "connect" {
                     self.ship.news.push((now_s + DOCKED_S, "dock_changed"));
                 }
