@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: release-eligibility-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -41,35 +45,6 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: test-x86_64-unknown-linux-gnu
-      - name: Test workspace
-        run: cargo test --workspace --locked
-
-  test-windows:
-    name: release-eligible / test (windows-2025)
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test-x86_64-pc-windows-msvc
-      - name: Test workspace
-        shell: bash
-        run: cargo test --workspace --locked
-
-  test-macos:
-    name: release-eligible / test (macos-15)
-    runs-on: macos-15
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test-aarch64-apple-darwin
       - name: Test workspace
         run: cargo test --workspace --locked
 
@@ -206,13 +181,13 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # Edge prereleases are no longer published automatically from main; Windows tests and
-  # edge artifact uploads above continue to run and gate downstream edge publishing.
+  # Edge prereleases are published separately from the 3-OS edge artifacts uploaded above;
+  # 3-OS workspace tests remain in validation.yml for tagged v* releases.
 
   validate:
     name: release-eligible / validate
     if: always()
-    needs: [lint, test-linux, test-windows, test-macos, build-linux, build-windows, build-macos]
+    needs: [lint, test-linux, build-linux, build-windows, build-macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: wakamex/release-actions/validate-gate@stable
