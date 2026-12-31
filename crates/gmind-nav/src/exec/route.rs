@@ -3074,7 +3074,7 @@ async fn find_clearer_place(
 }
 
 /// The place a short move away that is farthest from all that the looks met. On the way there the ship comes no
-/// closer to any of it than the nearest is now.
+/// closer to any of it than the nearest is now, and never goes as far as what the look in its direction met.
 fn clearer_place(here: Vec3, room: &[(Vec3, f64)]) -> Option<Vec3> {
     let met: Vec<Vec3> = room
         .iter()
@@ -3089,7 +3089,10 @@ fn clearer_place(here: Vec3, room: &[(Vec3, f64)]) -> Option<Vec3> {
     };
     let now_m = nearest_m(here, here);
     room.iter()
-        .flat_map(|(direction, _)| CLEAR_STEPS_M.map(|step_m| add(here, scale(*direction, step_m))))
+        .flat_map(|(direction, free_m)| {
+            let steps = CLEAR_STEPS_M.into_iter().filter(move |step_m| step_m < free_m);
+            steps.map(move |step_m| add(here, scale(*direction, step_m)))
+        })
         .filter(|place| nearest_m(here, *place) >= now_m - 0.1)
         .map(|place| (place, nearest_m(place, place)))
         .filter(|(_, room_m)| *room_m >= now_m + CLEAR_GAIN_M)
@@ -4405,6 +4408,22 @@ mod tests {
         assert_eq!(clearer_place(START, &looks([50.0; 6])), None);
         assert_eq!(clearer_place(START, &looks([LOOK_M; 6])), None);
         assert_eq!(clearer_place(START, &[]), None);
+    }
+
+    #[test]
+    fn a_clearer_place_is_never_behind_a_wall_that_touches_the_hull() {
+        // Only +x is open. The slanted wall leaves less room there than there seems to be behind the touching one.
+        let looks = [
+            ([1.0, 0.0, 0.0], LOOK_M),
+            ([-1.0, 0.0, 0.0], 0.0),
+            ([0.0, -1.0, 0.0], 0.05),
+            ([0.0, 1.0, 0.0], 20.0),
+            ([0.6, 0.8, 0.0], 25.0),
+            ([0.0, 0.0, 1.0], 40.0),
+            ([0.0, 0.0, -1.0], 40.0),
+        ];
+        let place = clearer_place(START, &looks).unwrap();
+        assert!(norm(sub(place, add(START, [30.0, 0.0, 0.0]))) < 1e-6, "{place:?}");
     }
 
     #[tokio::test(start_paused = true)]
