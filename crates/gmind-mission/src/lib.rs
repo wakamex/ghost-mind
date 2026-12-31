@@ -129,8 +129,8 @@ pub use guard::{
     should_cast_out_of_heat, vary_away_escape_point,
 };
 pub use lint::{
-    Diagnostic, LintOptions, LintReport, Severity, lint_mission, lint_single_order, lint_steps,
-    single_step_mission_json,
+    Diagnostic, LintOptions, LintReport, Severity, lint_live_order_steps, lint_mission,
+    lint_single_order, lint_steps, single_step_mission_json,
 };
 pub use mission::{
     Mission, MissionDiff, Requirements, derive_mission_permissions, diff_missions, explain_mission,

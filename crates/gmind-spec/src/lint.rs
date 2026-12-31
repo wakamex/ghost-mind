@@ -263,16 +263,30 @@ pub fn lint_mission(mission: &Mission, options: LintOptions) -> LintReport {
     report
 }
 
-/// Lints a single live order targeted at one shared ship right now: enforces every strict lint rule
-/// (`raw_call`, `risk_override`, `non_portable_path`, declared permissions, and all semantic invariants),
-/// while allowing live numeric object/module IDs (`non_portable_id`) as warnings.
-pub fn lint_single_order(mission: &Mission) -> LintReport {
-    let mut report = lint_mission(mission, LintOptions { strict: true });
+fn downgrade_non_portable_id(report: &mut LintReport) {
     for diag in &mut report.diagnostics {
         if diag.code == "non_portable_id" && diag.severity == Severity::Error {
             diag.severity = Severity::Warning;
         }
     }
+}
+
+/// Lints a single live order targeted at one shared ship right now: enforces every strict lint rule
+/// (`raw_call`, `risk_override`, `non_portable_path`, declared permissions, and all semantic invariants),
+/// while allowing live numeric object/module IDs (`non_portable_id`) as warnings.
+pub fn lint_single_order(mission: &Mission) -> LintReport {
+    let mut report = lint_mission(mission, LintOptions { strict: true });
+    downgrade_non_portable_id(&mut report);
+    report
+}
+
+/// Lints live step lists sent to a ship right now (such as remote `ScriptRequest::Fly` orders):
+/// enforces every strict lint rule (`raw_call`, `risk_override`, `non_portable_path`, and all
+/// semantic invariants), while downgrading live numeric target/object/module IDs
+/// (`non_portable_id`) to warnings so dynamic mission scripts can cast to live site or object IDs.
+pub fn lint_live_order_steps(steps: Vec<MissionStep>) -> LintReport {
+    let mut report = lint_steps(steps, LintOptions { strict: true });
+    downgrade_non_portable_id(&mut report);
     report
 }
 

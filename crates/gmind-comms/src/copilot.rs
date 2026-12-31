@@ -16,7 +16,7 @@ use gmind_mission::ghost_world::{atomic_write_file, lock_sibling_file};
 use gmind_mission::{
     ClaimMode, FlyOptions, HeartbeatStatus, LintOptions, NewMission, OrderOutcome, Right,
     SEE_TOPICS, SavedWork, ScriptIpcPaths, ScriptRequest, ScriptResponse, ScriptTransport,
-    StackFile, StackFileEntry, add_to_stack, lint_mission, lint_steps, load_stack_file,
+    StackFile, StackFileEntry, add_to_stack, lint_live_order_steps, lint_mission, load_stack_file,
     lock_stack_file, parse_kept_mission_file, parse_mission_doc_str, parse_shield_readings,
     printable, sanitize_pack_name, single_step_mission_json, take_off_stack,
 };
@@ -1162,7 +1162,7 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
                 *stuck_after_check_ins,
             )?;
             gmind_mission::script_ipc::validate_switch_wait_s(*switch_wait_s)?;
-            lint_steps(steps.clone(), LintOptions { strict: true }).refuse_errors()?;
+            lint_live_order_steps(steps.clone()).refuse_errors()?;
             Ok(())
         }
         ScriptRequest::See { what } => {
@@ -3000,5 +3000,110 @@ mod tests {
         assert_eq!(outcome.state, gmind_mission::OrderState::Refused);
         assert_eq!(outcome.reason, "missing_right");
         assert!(outcome.text.contains("shield"), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn remote_script_fly_allows_live_target_id_and_refuses_strict_errors() {
+        let crew = Crew::new().await;
+        crew.grants(&[]);
+        let ipc = ScriptIpcPaths::from_status_file(&crew.cockpit.status);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let ipc_bg = ipc.clone();
+        let daemon_loop = tokio::spawn(async move {
+            let mut seq = 0u64;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                for env in ipc_bg.drain_requests() {
+                    let resp = match env.request {
+                        ScriptRequest::Fly { order_id, .. } => {
+                            seq += 1;
+                            ScriptResponse::Accepted { order_id, claim_seq: Some(seq), advisory: None }
+                        }
+                        _ => ScriptResponse::Released,
+                    };
+                    let _ = ipc_bg.write_response(&env.req_id, &resp);
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+        let mk_req = |order_id: &str, steps: Vec<gmind_mission::MissionStep>| ScriptRequest::Fly {
+            script_id: "survey-script".into(),
+            claim_seq: None,
+            mode: ClaimMode::Normal,
+            order_id: order_id.into(),
+            steps,
+            requires: Default::default(),
+            when_attacked: Some(gmind_mission::WhenAttacked::Leave),
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            shield_on_failure: false,
+            allow_rights: Vec::new(),
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            switch_wait_s: None,
+        };
+        let mut ts = now_unix_ms();
+        let mut next_ts = || {
+            ts += 1_000;
+            ts
+        };
+
+        // 1. Live cast(target_id=..., refuel=true) + look() passes both validate_remote_script_request
+        //    and Cockpit::carry_out_script (non_portable_id downgraded to warning like lint_single_order).
+        let live_steps = gmind_mission::parse_mission_str(
+            r#"[{"do": "cast", "target_id": 700001, "refuel": true}, {"do": "look"}]"#,
+        )
+        .unwrap();
+        let live_req = mk_req("survey-script:1", live_steps);
+        validate_remote_script_request(&live_req).unwrap();
+        let ans_ok = crew.gets(Order::Script(live_req), next_ts()).await.unwrap();
+        assert!(
+            matches!(ans_ok.script_response, Some(ScriptResponse::Accepted { .. })),
+            "remote ScriptRequest::Fly with live cast target_id must be accepted: {ans_ok:?}"
+        );
+
+        // 2. raw_call, risk_override, and non_portable_path remain strictly refused on both
+        //    validate_remote_script_request and Cockpit::carry_out_script.
+        for (idx, (steps_json, expected_code)) in [
+            (r#"[{"do": "call", "command": "stop_ship", "arguments": {}}]"#, "raw_call"),
+            (
+                r#"[{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed", "accept_risk": true}]"#,
+                "risk_override",
+            ),
+            (
+                r#"[{"do": "backtrack", "log_path": "/tmp/example.ndjson"}]"#,
+                "non_portable_path",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_steps = gmind_mission::parse_mission_str(steps_json).unwrap();
+            let bad_req = mk_req(&format!("survey-script:bad-{idx}"), bad_steps);
+            let err = validate_remote_script_request(&bad_req)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(expected_code),
+                "expected {expected_code} from validate_remote_script_request, got: {err}"
+            );
+            let ans_bad = crew.gets(Order::Script(bad_req), next_ts()).await.unwrap();
+            assert!(
+                ans_bad
+                    .refused
+                    .as_deref()
+                    .is_some_and(|r| r.contains(expected_code)),
+                "expected {expected_code} refusal from Cockpit::carry_out_script, got: {ans_bad:?}"
+            );
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = daemon_loop.await;
     }
 }
