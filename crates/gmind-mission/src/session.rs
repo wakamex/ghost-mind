@@ -853,8 +853,11 @@ pub async fn run_arbiter_daemon_session(
     let beats = Arc::clone(&heartbeat);
     let owner = async {
         let stack = StackWatch::new(config.stack_file.clone());
-        let mut session = Session::begin(client, Some(config), stack, options, reconnects, signals, heartbeat).await;
-        session.run().await
+        let mut session = gmind_spec::run_options::on_heap(|| {
+            Session::begin(client, Some(config), stack, options, reconnects, signals, heartbeat)
+        })
+        .await;
+        gmind_spec::run_options::on_heap(|| session.run()).await
     };
     beats.beat_while(owner).await
 }
@@ -2267,10 +2270,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let answered = self.under_way.borrow_mut().take_if(|out| out.is_answered());
         if let Some(mut out) = answered {
             let answer = out.answer().await;
-            self.book(&out.order, &out.world, answer).await;
+            gmind_spec::run_options::on_heap(|| self.book(&out.order, &out.world, answer)).await;
         }
         let tick_ends = Instant::now() + self.tick_interval;
-        if let Some(report) = self.stop_if_asked().await {
+        if let Some(report) = gmind_spec::run_options::on_heap(|| self.stop_if_asked()).await {
             return Ok(Some(report));
         }
         if let Some(reason) = self.is_asked(hand_back_requested) {
@@ -2313,7 +2316,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.ticks += 1;
         self.reload_files();
         self.maybe_clear_lease_taken_hold().await;
-        let Some(mut tick) = self.observe().await? else {
+        let Some(mut tick) = gmind_spec::run_options::on_heap(|| self.observe()).await? else {
             if let Some(ipc) = self.script_ipc.clone() {
                 if let Some(phase) = self.auto_respawn.current_phase().filter(|_| self.auto_respawn.is_ship_lost()) {
                     crate::machines::service_dead_ship_script_ipc(
@@ -2348,21 +2351,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return Ok(None);
         };
         self.last_see_ship = Some(self.build_script_see_ship(&tick.world));
-        self.service_script_ipc(&tick.world).await;
-        self.shield(&mut tick).await;
+        gmind_spec::run_options::on_heap(|| self.service_script_ipc(&tick.world)).await;
+        gmind_spec::run_options::on_heap(|| self.shield(&mut tick)).await;
         self.watch_dodge(&mut tick);
-        self.free_ship_for_escape(&tick).await;
-        if let Some(report) = self.hand_over_if_asked(Some(&tick)).await {
+        gmind_spec::run_options::on_heap(|| self.free_ship_for_escape(&tick)).await;
+        if let Some(report) = gmind_spec::run_options::on_heap(|| self.hand_over_if_asked(Some(&tick))).await {
             return Ok(Some(report));
         }
-        let is_parking = Box::pin(self.park(&mut tick)).await;
+        let is_parking = gmind_spec::run_options::on_heap(|| self.park(&mut tick)).await;
         let slug_print_active = self.watch_slugs(&mut tick);
         self.watch_fuel(&mut tick, slug_print_active);
         self.watch_debris(&mut tick);
         self.watch_drop(&mut tick);
         self.watch_shell(&mut tick);
         self.watch_hull(&mut tick);
-        self.watch_gun(&mut tick).await;
+        gmind_spec::run_options::on_heap(|| self.watch_gun(&mut tick)).await;
         self.watch_feral_fight(&mut tick, is_parking);
         self.watch_opportunistic_attack(&mut tick, is_parking);
         self.hold_if_stuck(&mut tick);
@@ -2376,8 +2379,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.operations.pause(&self.state.goals, Wait::ThermalRecovery);
             }
         }
-        let orphan_cast_active = self.clear_orphan_cast(&mut tick).await;
-        let rejoin_holding = self.watch_rejoin_recovery(&mut tick).await;
+        let orphan_cast_active = gmind_spec::run_options::on_heap(|| self.clear_orphan_cast(&mut tick)).await;
+        let rejoin_holding = gmind_spec::run_options::on_heap(|| self.watch_rejoin_recovery(&mut tick)).await;
         let swap_req_pre = self
             .options
             .control_file
@@ -2385,18 +2388,18 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .and_then(swap_request_full);
         let swap_pending_pre = self.auto_update_swapping_now() || swap_req_pre.is_some();
         if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
-            self.check_requirements(&tick.world).await;
+            gmind_spec::run_options::on_heap(|| self.check_requirements(&tick.world)).await;
             self.ask_goals(&mut tick);
         }
-        self.hold_place(&mut tick).await;
-        self.watch_immobile(&tick).await;
+        gmind_spec::run_options::on_heap(|| self.hold_place(&mut tick)).await;
+        gmind_spec::run_options::on_heap(|| self.watch_immobile(&tick)).await;
         self.watch_step_mismatch(&tick, is_parking, feral_fighting);
         self.watch_shield(&mut tick);
         self.hold_refused(&mut tick);
         self.log_mode(&tick.world);
         self.watch_loss_forecast(&tick);
         self.update_at_rest(&tick);
-        self.watch_auto_update(Some(&tick)).await;
+        gmind_spec::run_options::on_heap(|| self.watch_auto_update(Some(&tick))).await;
         self.sync_auto_update_status();
         self.status.safe_to_restart = Some(
             self.auto_swap_busy_reason(&tick).is_none()
@@ -2435,7 +2438,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let (speed_mps, stood_raiders, docked) =
             (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
-        self.act(tick).await?;
+        gmind_spec::run_options::on_heap(|| self.act(tick)).await?;
         // Raiders whom the ship has put up with for its mission may be a reason to leave once that is over.
         if !is_parking && !stood_raiders && self.is_mission_over(speed_mps, docked) {
             return Ok(Some(self.end("done", None)));
@@ -11259,7 +11262,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             step_mismatch: &mut self.step_mismatch,
             cached_modules: self.polls.cached_modules(),
         };
-        let flown = Box::pin(work.beside(step, other.as_ref())).await;
+        let flown = gmind_spec::run_options::on_heap(|| work.beside(step, other.as_ref())).await;
         if !self.state.drop_after_refine.is_empty() {
             self.polls.forget_hold();
         }

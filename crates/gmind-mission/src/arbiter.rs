@@ -3433,6 +3433,41 @@ pub(crate) async fn execute_arbiter_command(
     baseline_hull_damage: f64,
     options: &RunOptions,
 ) -> Result<Value> {
+    if let ShipCommand::ExecuteStep {
+        step,
+        known_wrecks,
+        drill_reach_m,
+        drill_standoff_m,
+        has_following_drill,
+        next_drill_pilot,
+    } = cmd
+    {
+        let options = RunOptions {
+            known_wrecks: known_wrecks.clone(),
+            drill_reach_m: *drill_reach_m,
+            drill_standoff_m: *drill_standoff_m,
+            has_following_drill: *has_following_drill,
+            next_drill_pilot: *next_drill_pilot,
+            ..options.clone()
+        };
+        return gmind_spec::run_options::on_heap(|| {
+            fly_step(client, step, baseline_hull_damage, options)
+        })
+        .await;
+    }
+    gmind_spec::run_options::on_heap(|| {
+        execute_arbiter_command_other(client, world, cmd, baseline_hull_damage, options)
+    })
+    .await
+}
+
+async fn execute_arbiter_command_other(
+    client: &mut impl GhostClient,
+    world: &ArbiterWorld,
+    cmd: &ShipCommand,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
     match cmd {
         ShipCommand::Stop => client.call("stop", json!({})).await,
         ShipCommand::SetShipPower { powered } => client.call("set_ship_power", json!({"on": powered})).await,
@@ -3684,31 +3719,7 @@ pub(crate) async fn execute_arbiter_command(
                 .await;
             client.call("activate_module", json!({"module_id": weapon_module_id})).await
         }
-        ShipCommand::ExecuteStep {
-            step,
-            known_wrecks,
-            drill_reach_m,
-            drill_standoff_m,
-            has_following_drill,
-            next_drill_pilot,
-        } => {
-            let (known_wrecks, drill_reach_m, drill_standoff_m, has_following_drill, next_drill_pilot) = (
-                known_wrecks.clone(),
-                *drill_reach_m,
-                *drill_standoff_m,
-                *has_following_drill,
-                *next_drill_pilot,
-            );
-            let options = RunOptions {
-                known_wrecks,
-                drill_reach_m,
-                drill_standoff_m,
-                has_following_drill,
-                next_drill_pilot,
-                ..options.clone()
-            };
-            fly_step(client, step, baseline_hull_damage, options).await
-        }
+        ShipCommand::ExecuteStep { .. } => unreachable!("handled in execute_arbiter_command"),
     }
 }
 

@@ -164,7 +164,7 @@ pub async fn fly_rock_waypoints(
                 break;
             }
 
-            let snap = ctx.read(client).await?;
+            let snap = gmind_spec::run_options::on_heap(|| ctx.read(client)).await?;
             verify_snapshot(
                 client,
                 &snap,
@@ -951,7 +951,7 @@ pub async fn fly_point_with_leap(
                     false
                 };
                 let has_leap = has_leap && {
-                    let snap = ctx.read(client).await?;
+                    let snap = gmind_spec::run_options::on_heap(|| ctx.read(client)).await?;
                     let (_, chain) = evaluate_guard_chain(
                         client,
                         &snap,
@@ -1711,8 +1711,10 @@ async fn travel_styled_inner(
     let mut backed_off_close: Option<Vec3> = None;
 
     loop {
-        let mut snap = ctx.read(client).await?;
-        if wrap_salve(client, &snap, &ctx.limits, ctx.options).await {
+        let mut snap = gmind_spec::run_options::on_heap(|| ctx.read(client)).await?;
+        if gmind_spec::run_options::on_heap(|| wrap_salve(client, &snap, &ctx.limits, ctx.options))
+            .await
+        {
             snap.heat_immune = true;
         }
         let here = snap.position.unwrap_or(to.center);
@@ -1743,7 +1745,17 @@ async fn travel_styled_inner(
         } else {
             std::borrow::Cow::Borrowed(&ctx.limits)
         };
-        verify_snapshot(client, &snap, ctx.baseline_hull_damage, check_limits.as_ref(), ctx.options, "aborted during multi-hop travel").await?;
+        gmind_spec::run_options::on_heap(|| {
+            verify_snapshot(
+                client,
+                &snap,
+                ctx.baseline_hull_damage,
+                check_limits.as_ref(),
+                ctx.options,
+                "aborted during multi-hop travel",
+            )
+        })
+        .await?;
         let stops_short = ctx.sees_others(&snap);
         if dist <= gap_m + 50.0 || stops_short {
             ctx.shaded_leap_plan = None;
@@ -1765,7 +1777,7 @@ async fn travel_styled_inner(
                     }
                     let wait = ctx.options.poll_interval.min(Duration::from_secs(1));
                     let _ = client.wait_event(&["came_to_rest"], wait).await;
-                    let Ok(next) = ctx.read(client).await else { break };
+                    let Ok(next) = gmind_spec::run_options::on_heap(|| ctx.read(client)).await else { break };
                     let decel = prev_speed - next.speed;
                     snap = next;
                     if snap.speed < 5.0 || decel < 0.5 {
@@ -1931,7 +1943,10 @@ async fn travel_styled_inner(
                     aim = Some(point);
                 }
                 DetourReply::RockPath { waypoints, .. } if !waypoints.is_empty() => {
-                    if fly_rock_waypoints(client, &waypoints, gap_m, ctx).await?
+                    if gmind_spec::run_options::on_heap(|| {
+                        fly_rock_waypoints(client, &waypoints, gap_m, ctx)
+                    })
+                    .await?
                         == RockFlyOutcome::Done
                     {
                         continue;
@@ -1986,7 +2001,11 @@ async fn travel_styled_inner(
             && ctx.options.detour_hook.is_some()
             && crate::exec::route::walls_within(client, dist.max(1_000.0)).await
         {
-            match crate::exec::route::fly_planned(client, destination, gap_m, ctx).await? {
+            match gmind_spec::run_options::on_heap(|| {
+                crate::exec::route::fly_planned(client, destination, gap_m, ctx)
+            })
+            .await?
+            {
                 crate::exec::route::Flight::Flown(flown) => {
                     let mut done = report(&snap, hops, leaps_used, 0.0);
                     done["planned_approach"] = flown;
@@ -2005,9 +2024,10 @@ async fn travel_styled_inner(
         let mut live_shade_points: Vec<Vec3> = Vec::new();
         let mut release_delay_s = RELEASE_DELAY_S;
         if beside.is_some() || leap_m >= effective_min_leap_m {
-            let (ws, chain_state) =
+            let (ws, chain_state) = gmind_spec::run_options::on_heap(|| {
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
-                    .await;
+            })
+            .await;
             live_shade_points = crate::exec::shade::exact_shade_points(&ws);
             let mut active_plan_safe = false;
             // Unified flight planner (`ghost_world::route_opt::plan_flight`): on hop 1 of a sunlit
@@ -2084,8 +2104,10 @@ async fn travel_styled_inner(
                                 !h.uses_leap && h.distance_m <= gmind_spec::solids::REACH_M
                             });
                         if (!plan.direct_safe || direct_sublight_within_reach)
-                            && let Some(scene) =
-                                shadows_around(client, snap.solar_system_id, start_in_shade, ctx.options).await
+                            && let Some(scene) = gmind_spec::run_options::on_heap(|| {
+                                shadows_around(client, snap.solar_system_id, start_in_shade, ctx.options)
+                            })
+                            .await
                         {
                             let run_m = (dist - gap_m.max(0.0)).max(0.0);
                             let stop_at = if gap_m > 0.0 && dist > 1e-6 {
@@ -2237,14 +2259,16 @@ async fn travel_styled_inner(
                                 }
                             }
                             if let Some(cool_k) = target_k {
-                                cool_at_transit_stop(
-                                    client,
-                                    here,
-                                    cool_k,
-                                    plan.start_dwell_target_grace.or(Some(0.0)),
-                                    plan.start_dwell_target_cap_mj,
-                                    ctx,
-                                )
+                                gmind_spec::run_options::on_heap(|| {
+                                    cool_at_transit_stop(
+                                        client,
+                                        here,
+                                        cool_k,
+                                        plan.start_dwell_target_grace.or(Some(0.0)),
+                                        plan.start_dwell_target_cap_mj,
+                                        ctx,
+                                    )
+                                })
                                 .await?;
                             }
                         }
@@ -2285,14 +2309,17 @@ async fn travel_styled_inner(
                                     });
                                 }
                                 if leg.is_cooling_stop {
-                                    let leg_done = Box::pin(travel(
-                                        client,
-                                        &spot(leg.to),
-                                        SHADE_GAP_M,
-                                        None,
-                                        None,
-                                        ctx,
-                                    ))
+                                    let stop_spot = spot(leg.to);
+                                    let leg_done = gmind_spec::run_options::on_heap(|| {
+                                        travel(
+                                            client,
+                                            &stop_spot,
+                                            SHADE_GAP_M,
+                                            None,
+                                            None,
+                                            ctx,
+                                        )
+                                    })
                                     .await?;
                                     total_hops +=
                                         leg_done["hops"].as_u64().unwrap_or(0) as usize;
@@ -2301,25 +2328,30 @@ async fn travel_styled_inner(
                                     if leg.cooldown_s > 0.5 || leg.dwell_target_cap_mj > 0.0 {
                                         let target_k =
                                             leg.dwell_target_temp_k.unwrap_or(80.0);
-                                        cool_at_transit_stop(
-                                            client,
-                                            leg.to,
-                                            target_k,
-                                            leg.dwell_target_grace,
-                                            leg.dwell_target_cap_mj,
-                                            ctx,
-                                        )
+                                        gmind_spec::run_options::on_heap(|| {
+                                            cool_at_transit_stop(
+                                                client,
+                                                leg.to,
+                                                target_k,
+                                                leg.dwell_target_grace,
+                                                leg.dwell_target_cap_mj,
+                                                ctx,
+                                            )
+                                        })
                                         .await?;
                                     }
                                 } else {
-                                    let mut done = Box::pin(travel(
-                                        client,
-                                        &spot(destination),
-                                        gap_m,
-                                        None,
-                                        None,
-                                        ctx,
-                                    ))
+                                    let dest_spot = spot(destination);
+                                    let mut done = gmind_spec::run_options::on_heap(|| {
+                                        travel(
+                                            client,
+                                            &dest_spot,
+                                            gap_m,
+                                            None,
+                                            None,
+                                            ctx,
+                                        )
+                                    })
                                     .await?;
                                     total_hops += done["hops"].as_u64().unwrap_or(0) as usize;
                                     total_leaps +=
@@ -2387,15 +2419,17 @@ async fn travel_styled_inner(
                 && dangerous_sun_now
                 && dist > gap_m
             {
-                crate::exec::route::check_sunlit_flight_heat_over(
-                    client,
-                    here,
-                    Some(destination),
-                    (dist - gap_m).max(0.0),
-                    "sunlit sublight travel",
-                    false,
-                    ctx,
-                )
+                gmind_spec::run_options::on_heap(|| {
+                    crate::exec::route::check_sunlit_flight_heat_over(
+                        client,
+                        here,
+                        Some(destination),
+                        (dist - gap_m).max(0.0),
+                        "sunlit sublight travel",
+                        false,
+                        ctx,
+                    )
+                })
                 .await?;
             }
             if norm(sub(leg_target, here)) >= effective_min_leap_m {
@@ -2420,14 +2454,16 @@ async fn travel_styled_inner(
         let use_leap = leap_id.is_some();
         if use_leap {
             leg_target = aim.unwrap_or(destination);
-            match clear_close_obstacle_before_leap(
-                client,
-                &snap,
-                here,
-                leg_target,
-                &mut backed_off_close,
-                ctx,
-            )
+            match gmind_spec::run_options::on_heap(|| {
+                clear_close_obstacle_before_leap(
+                    client,
+                    &snap,
+                    here,
+                    leg_target,
+                    &mut backed_off_close,
+                    ctx,
+                )
+            })
             .await?
             {
                 CloseLeapClearance::Clear => {}
@@ -2460,28 +2496,40 @@ async fn travel_styled_inner(
         let mut leap = match (leap_id, beside) {
             (Some(id), Some(Beside { aim, reach })) => {
                 let body = pass.and_then(|pass| pass.ball_id).filter(|_| can_brake).map(str::to_owned);
-                Some(LeapLeg::resting(client, id, aim, reach, body, ctx.options).await)
+                Some(
+                    gmind_spec::run_options::on_heap(|| {
+                        LeapLeg::resting(client, id, aim, reach, body, ctx.options)
+                    })
+                    .await,
+                )
             }
             (Some(id), None) if style.leap_into => {
                 let mps = leap_speed_mps.unwrap_or(7_000.0);
                 let reach = Sphere { center: leg_target, radius: gap_m.max(1_500.0) };
-                let leg = LeapLeg::into(client, id, leg_target, mps, ctx.options)
-                    .await
-                    .with_reach(reach);
+                let leg = gmind_spec::run_options::on_heap(|| {
+                    LeapLeg::into(client, id, leg_target, mps, ctx.options)
+                })
+                .await
+                .with_reach(reach);
                 Some(if around.is_none() { leg.with_rear_wall_guard() } else { leg })
             }
             (Some(id), None) if use_point_leap_into => {
                 let mps = leap_speed_mps.unwrap_or(7_000.0);
                 let reach = Sphere { center: leg_target, radius: gap_m.max(500.0) };
                 Some(
-                    LeapLeg::into(client, id, leg_target, mps, ctx.options)
-                        .await
-                        .with_reach(reach)
-                        .with_rear_wall_guard(),
+                    gmind_spec::run_options::on_heap(|| {
+                        LeapLeg::into(client, id, leg_target, mps, ctx.options)
+                    })
+                    .await
+                    .with_reach(reach)
+                    .with_rear_wall_guard(),
                 )
             }
             (Some(id), None) => {
-                let mut leg = LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await;
+                let mut leg = gmind_spec::run_options::on_heap(|| {
+                    LeapLeg::toward(client, id, leg_target, gap_m, ctx.options)
+                })
+                .await;
                 if release_delay_s > RELEASE_DELAY_S + 0.05
                     && let Some(real_mps) = client.kept().and_then(|k| {
                         k.leap
@@ -2560,7 +2608,7 @@ async fn travel_styled_inner(
         } else if met.is_none() {
             ctx.shaded_leap_plan = None;
         }
-        let flown = leg.fly(client, snap, ctx).await;
+        let flown = gmind_spec::run_options::on_heap(|| leg.fly(client, snap, ctx)).await;
         let leap_engaged = if let Some(ref mut leap) = leg.leap {
             leap.release(client).await;
             let eng = leap.engaged();
@@ -2582,7 +2630,7 @@ async fn travel_styled_inner(
         flown?;
         if style.leap_only && (met.is_some() || leg.leap.is_none()) {
             ctx.shaded_leap_plan = None;
-            let snap = ctx.read(client).await?;
+            let snap = gmind_spec::run_options::on_heap(|| ctx.read(client)).await?;
             let here = snap.position.unwrap_or(to.center);
             let dist = norm(sub(to.center, here)) - to.radius;
             let mut done = report(&snap, hops, leaps_used, dist);
@@ -2757,7 +2805,7 @@ impl TravelLeg {
 
             let to_go_m = |pos: Vec3| norm(sub(self.to.center, pos)) - self.to.radius - self.gap_m;
             if let Some(ref mut leap) = self.leap {
-                match leap.look(client).await? {
+                match gmind_spec::run_options::on_heap(|| leap.look(client)).await? {
                     LegState::Refused(err) => {
                         self.leap = None;
                         ctx.shaded_leap_plan = None;

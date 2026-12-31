@@ -298,6 +298,41 @@ async fn execute_step_inner(
         named.iter().try_for_each(|point| options.check_destination(system, *point))?;
     }
     let detail = match step {
+        Step::Travel {
+            target: None,
+            point: Some(point),
+            gap,
+            leap,
+            ..
+        } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| {
+                crate::exec::nav::fly_point_with_leap(
+                    client,
+                    *point,
+                    gap.unwrap_or(POINT_GAP_M),
+                    *leap == Some(true),
+                    &mut ctx,
+                )
+            })
+            .await?
+        }
+        Step::Route { point: Some(point), outside: false, gap, .. } => {
+            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
+            on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
+        }
+        _ => on_heap(|| execute_step_other(client, step, baseline_hull_damage, options)).await?,
+    };
+    Ok(detail)
+}
+
+async fn execute_step_other(
+    client: &mut impl GhostClient,
+    step: &Step,
+    baseline_hull_damage: f64,
+    options: &RunOptions,
+) -> Result<Value> {
+    let detail = match step {
         // The loop sees to these itself, see `arbiter::lift`.
         Step::Wait { .. } | Step::Recharge { .. } | Step::Craft { .. } | Step::FinishOrders { .. } => {
             bail!("{} takes no flight", step.kind())

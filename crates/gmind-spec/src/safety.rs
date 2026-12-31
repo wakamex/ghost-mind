@@ -2740,6 +2740,19 @@ fn pilot_target_ball_id(
 /// it away. Where they are not `known`, they are asked for when somebody around could be a danger to the ship.
 async fn see_surroundings(
     client: &mut impl GhostClient,
+    read: [Value; 4],
+    known: Option<(&Value, &Value)>,
+    cached_agility: (Option<f64>, Option<f64>),
+    limits: &SafetyLimits,
+) -> Result<SafetySnapshot> {
+    crate::run_options::on_heap(|| {
+        see_surroundings_inner(client, read, known, cached_agility, limits)
+    })
+    .await
+}
+
+async fn see_surroundings_inner(
+    client: &mut impl GhostClient,
     [ship, shell, vitals, mut ships]: [Value; 4],
     known: Option<(&Value, &Value)>,
     cached_agility: (Option<f64>, Option<f64>),
@@ -2934,7 +2947,7 @@ pub async fn read_safety_snapshot(
     client: &mut impl GhostClient,
     limits: &SafetyLimits,
 ) -> Result<SafetySnapshot> {
-    Ok(read_safety_snapshot_with(client, limits, &[]).await?.0)
+    Ok(crate::run_options::on_heap(|| read_safety_snapshot_with(client, limits, &[])).await?.0)
 }
 
 /// What [`read_safety_snapshot`] reads, with the calls `also` in the same batch: the snapshot, the ship's state and the

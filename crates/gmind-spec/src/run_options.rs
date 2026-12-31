@@ -1087,6 +1087,7 @@ impl fmt::Display for FailedMission {
 
 /// Makes the future of a step on the heap. Made in `execute_step` itself, those of all kinds of steps would take their
 /// room on the stack while any step runs.
+#[inline(never)]
 pub fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
     Box::pin(step())
 }
