@@ -5,12 +5,12 @@
 pub use gmind_spec::run_options::{Faces, Rock};
 
 use crate::exec::ExecContext;
-use crate::exec::dock::is_full_hold_error;
+use crate::exec::dock::{is_full_hold_error, room_needed_m3};
 use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot};
-use crate::exec::harvest::tell_parked_from_moving;
+use crate::exec::harvest::{hold_accepts_harvest, tell_parked_from_moving};
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
-use crate::resolve::count_cargo_qty;
+use crate::resolve::{cargo_qty, count_cargo_qty};
 use crate::safety::{
     SafetySnapshot, certify_aim_mining_live, certify_start_mining_live,
     ensure_certified, near_the_beam,
@@ -282,19 +282,91 @@ pub async fn cut_many_with_pickup(
     })
 }
 
-async fn handle_full_hold_prompt(client: &mut impl GhostClient, event: Option<&Value>) -> Option<String> {
+/// Returns true when `cargo` reports bounded free space across holds accepting `item_type` and
+/// the largest accepting hold cannot fit the space required by `full_msg`.
+fn accepting_hold_is_short(cargo: &Value, item_type: &str, full_msg: &str) -> bool {
+    let Some(holds) = cargo["containers"].as_array() else {
+        return false;
+    };
+    let mut best_free: Option<f64> = None;
+    for hold in holds {
+        if !hold_accepts_harvest(hold, item_type) {
+            continue;
+        }
+        match hold["free"].as_f64() {
+            Some(f) if f.is_finite() => {
+                best_free = Some(best_free.map_or(f.max(0.0), |cur| cur.max(f.max(0.0))));
+            }
+            _ => return false,
+        }
+    }
+    let Some(free) = best_free else {
+        return false;
+    };
+    match room_needed_m3(full_msg) {
+        Some(needed) => free + 1e-6 < needed,
+        None => free < 1.0,
+    }
+}
+
+/// Checks whether a `prompt_opened` event is a full-hold refusal caused by our own in-flight
+/// `active_reel` (ignoring boxes from other orders, type-mismatched `NotEnoughCargoSpaceFor1Unit`
+/// prompts, boxes arriving after our piece already came aboard, or boxes while our accepting holds
+/// still have room). Credits any units already brought aboard by the in-flight reel.
+async fn handle_full_hold_prompt(
+    client: &mut impl GhostClient,
+    event: Option<&Value>,
+    active_reel: &mut Option<ActiveReel>,
+    cut: &mut Cut,
+) -> Option<String> {
     let event = event?;
     if event["event"].as_str() != Some("prompt_opened") {
         return None;
     }
+    let reel = active_reel.as_ref()?;
     let payload = &event["payload"];
     let id = payload["prompt_id"].as_str().unwrap_or("");
     if !is_full_hold_error(id) {
         return None;
     }
     let text = payload["text"].as_str().unwrap_or("");
-    let _ = client.call("answer_prompt", json!({"prompt_id": id, "option": "ok"})).await;
-    Some(format!("{id}: {text}"))
+    if id.to_ascii_lowercase().contains("notenoughcargospacefor1unit")
+        && !text.is_empty()
+        && !text
+            .to_ascii_lowercase()
+            .contains(&reel.type_name.to_ascii_lowercase())
+    {
+        return None;
+    }
+    let full_msg = format!("{id}: {text}");
+    let cargo = client.call("list_cargo", json!({})).await.ok();
+    let units = cargo
+        .as_ref()
+        .map(|c| (cargo_qty(c, &reel.type_name) - reel.before_qty).max(0.0))
+        .unwrap_or(0.0);
+    let is_gone = matches!(
+        client.call("get_direction", json!({"ball_id": reel.ball_id})).await,
+        Err(err) if err.to_string().contains("No object")
+    );
+    if is_gone && units > 0.0 {
+        cut.pieces_taken += 1;
+        *active_reel = None;
+        return None;
+    }
+    if !cargo
+        .as_ref()
+        .is_some_and(|c| accepting_hold_is_short(c, &reel.type_name, &full_msg))
+    {
+        return None;
+    }
+    if units > 0.0 {
+        cut.pieces_taken += 1;
+    }
+    *active_reel = None;
+    let _ = client
+        .call("answer_prompt", json!({"prompt_id": id, "option": "ok"}))
+        .await;
+    Some(full_msg)
 }
 
 /// Waits for an already-in-flight `take` reel to finish after the beams stop, without sending a
@@ -311,25 +383,29 @@ async fn finish_active_reel(
     let settle_look = up_to(FINISH_SETTLE_LOOK, ctx.options.poll_interval);
     let mut gone_since: Option<Patience> =
         reel.gone_since.map(|_| Patience::new(FINISH_SETTLE_LOOKS, settle_look));
+    let mut active = Some(reel);
     loop {
         let step = if gone_since.is_some() { settle_look } else { look };
         let news = ctx
             .watch(client, &["prompt_opened"], step, "finishing in-cut reel")
             .await?;
-        if let Some(full) = handle_full_hold_prompt(client, news.as_ref()).await {
+        if let Some(full) = handle_full_hold_prompt(client, news.as_ref(), &mut active, cut).await {
             cut.hold_full = Some(full);
             return Ok(());
         }
+        let Some(reel_ref) = active.as_ref() else {
+            return Ok(());
+        };
         let is_gone = if gone_since.is_some() {
             true
         } else {
-            match client.call("get_direction", json!({"ball_id": reel.ball_id})).await {
+            match client.call("get_direction", json!({"ball_id": reel_ref.ball_id})).await {
                 Ok(_) => false,
                 Err(err) if err.to_string().contains("No object") => true,
                 Err(err) => return Err(err),
             }
         };
-        let units = (count_cargo_qty(client, &reel.type_name).await? - reel.before_qty).max(0.0);
+        let units = (count_cargo_qty(client, &reel_ref.type_name).await? - reel_ref.before_qty).max(0.0);
         if is_gone {
             if units > 0.0 {
                 cut.pieces_taken += 1;
@@ -339,8 +415,9 @@ async fn finish_active_reel(
             if settle.lasts(settle_look) {
                 continue;
             }
+            let ball_id = active.take().map(|r| r.ball_id).unwrap_or_default();
             pickup.missed.insert(
-                reel.ball_id,
+                ball_id,
                 "it was gone, and the hold had gained nothing".to_owned(),
             );
             return Ok(());
@@ -348,14 +425,15 @@ async fn finish_active_reel(
         if patience.lasts(look) {
             continue;
         }
+        let ball_id = active.take().map(|r| r.ball_id).unwrap_or_default();
         if units > 0.0 {
             cut.pieces_taken += 1;
             pickup.missed.insert(
-                reel.ball_id,
+                ball_id,
                 "not enough cargo room for the rest of it".to_owned(),
             );
         } else {
-            pickup.missed.insert(reel.ball_id, "it did not come".to_owned());
+            pickup.missed.insert(ball_id, "it did not come".to_owned());
         }
         return Ok(());
     }
@@ -478,13 +556,16 @@ impl Beam<'_> {
             let ends = length + searched + self.paused;
             let left = ends.saturating_sub(started.elapsed());
             let tick_wait = if poll.is_zero() { Duration::ZERO } else { ctx.look_due().min(poll) };
-            let events = ["beam_failed", "beam_hit_changed", "module_empty", "prompt_opened"];
-            let Some(event) = patience.wait_event(client, &events, left.min(tick_wait)).await else {
+            let events: &[&str] = if active_reel.is_some() {
+                &["prompt_opened", "beam_failed", "beam_hit_changed", "module_empty"]
+            } else {
+                &["beam_failed", "beam_hit_changed", "module_empty"]
+            };
+            let Some(event) = patience.wait_event(client, events, left.min(tick_wait)).await else {
                 break;
             };
-            if let Some(full) = handle_full_hold_prompt(client, event.as_ref()).await {
+            if let Some(full) = handle_full_hold_prompt(client, event.as_ref(), active_reel, &mut cut).await {
                 cut.hold_full = Some(full);
-                *active_reel = None;
                 break;
             }
             if started.elapsed() >= ends {
@@ -619,7 +700,11 @@ impl Beam<'_> {
                 }
             }
             if let Some((_, _, _, piece_id, type_name)) = best {
-                let before_qty = count_cargo_qty(client, &type_name).await.unwrap_or(0.0);
+                let Ok(before_qty) = count_cargo_qty(client, &type_name).await else {
+                    return Ok(true);
+                };
+                // Forget stale prompt boxes opened before our take starts (as pickup::reel_in does).
+                let _ = client.wait_event(&[], Duration::ZERO).await;
                 match client.call("take", json!({"ball_id": &piece_id})).await {
                     Ok(_) => {
                         *active_reel = Some(ActiveReel {

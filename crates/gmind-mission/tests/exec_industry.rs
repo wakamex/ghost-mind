@@ -460,6 +460,40 @@ mod beam_tests {
         );
         assert_eq!(crossing.active_beams(), 0);
         assert!(!crossing.taken_while_lit.is_empty());
+
+        // 4. Foreign full-hold prompts (tracker's probe at 6, 12, 20, 30 s with unbounded hold,
+        //    plus ErisPrime's real NotEnoughCargoSpaceFor1Unit for Cargo Blister on a 12.3 m3 hold)
+        //    never cut a harvest short or drop an in-flight reel.
+        for at_s in [6.0, 12.0, 20.0, 30.0] {
+            let mut foreign = asteroid(1_505.0);
+            foreign.later = vec![(at_s, |game| {
+                game.open_foreign_prompt(
+                    "message:NotEnoughCargoSpace",
+                    "21.00 cargo units would be required to complete this operation.",
+                );
+            })];
+            let out = harvest(&mut foreign, &RunOptions::default(), 2, 35).await.unwrap();
+            assert_eq!(out["cuts"], 2, "foreign box at {at_s} s must not end cut early: {out}");
+            assert_eq!(out["hold_full"], Value::Null, "foreign box at {at_s} s set hold_full: {out}");
+            assert!(
+                foreign.aboard >= 8.0 && out["pieces_taken"].as_u64().unwrap_or(0) >= 8,
+                "foreign box at {at_s} s dropped pieces: aboard={} out={out}",
+                foreign.aboard
+            );
+        }
+
+        let mut blister = asteroid(1_505.0);
+        blister.ore_room = 12.3;
+        blister.later = vec![(12.0, |game| {
+            game.open_foreign_prompt(
+                "message:NotEnoughCargoSpaceFor1Unit",
+                "One unit of Cargo Blister would take 16.00 units of space. This container only has 12.30 units free.",
+            );
+        })];
+        let out = harvest(&mut blister, &RunOptions::default(), 2, 35).await.unwrap();
+        assert_eq!(out["cuts"], 2, "foreign Cargo Blister prompt must not abort ore harvest: {out}");
+        assert_eq!(out["hold_full"], Value::Null, "{out}");
+        assert!(blister.aboard >= 8.0, "expected >= 8 ore pieces aboard, got {}", blister.aboard);
     }
 
     #[tokio::test(start_paused = true)]

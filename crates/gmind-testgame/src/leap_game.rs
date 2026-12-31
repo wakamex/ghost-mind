@@ -867,6 +867,8 @@ pub struct LeapGame {
     pub ore_room: f64,
     /// Whether the box that tells of a full hold is open.
     pub full_box: bool,
+    /// Optional custom `(prompt_id, text)` payload for the next `prompt_opened` event.
+    foreign_prompt: Option<(&'static str, &'static str)>,
     /// Whether the client draws the game world: "on", "off", or "always" when it refuses to stop. The daemon is told
     /// to stop it unless this is empty.
     pub drawing: &'static str,
@@ -1322,6 +1324,7 @@ impl LeapGame {
             aboard: 0.0,
             ore_room: f64::INFINITY,
             full_box: false,
+            foreign_prompt: None,
             drawing: "",
             gate: None,
             jumped_s: None,
@@ -1490,6 +1493,13 @@ impl LeapGame {
     pub fn fit_lasers(&mut self, ids: &[u64]) {
         self.lasers = ids.to_vec();
         self.mock.set_default("list_modules", json!({"modules": self.fitted()}));
+    }
+
+    /// Opens a full-hold prompt box from an unrelated order (e.g. a machine collect) at the current time.
+    pub fn open_foreign_prompt(&mut self, prompt_id: &'static str, text: &'static str) {
+        self.foreign_prompt = Some((prompt_id, text));
+        self.full_box = true;
+        self.events.push("prompt_opened");
     }
 
     pub fn active_beams(&self) -> usize {
@@ -3787,9 +3797,13 @@ impl LeapGame {
         let news = std::mem::take(&mut self.events);
         // A combat event ends every wait.
         let name = *["locked_by"].iter().chain(names).find(|name| news.contains(name))?;
+        let (prompt_id, prompt_text) = self.foreign_prompt.take().unwrap_or((
+            FULL_BOX,
+            "21.00 cargo units would be required to complete this operation.",
+        ));
         let box_of_full_hold = json!({
-            "options": "ok", "prompt_id": FULL_BOX, "title": "Not Enough Cargo Space",
-            "text": "21.00 cargo units would be required to complete this operation."
+            "options": "ok", "prompt_id": prompt_id, "title": "Not Enough Cargo Space",
+            "text": prompt_text
         });
         let payload = match name {
             "prompt_opened" => box_of_full_hold,
