@@ -28,12 +28,31 @@ pub(super) struct TrackedContact {
 #[doc(hidden)]
 pub struct ContactTracker {
     pub(super) seen: HashMap<String, TrackedContact>,
+    /// Per-contact last observed distance/timestamp across all players (including beyond clearance)
+    /// so `is_closing` tracks approaching strangers without altering `seen` escalation telemetry.
+    last_distances: HashMap<String, (f64, Instant)>,
+    /// Ball IDs of players observed closing toward our ship on the most recent `evaluate_tick`.
+    closing_contacts: HashSet<String>,
+    /// Ball IDs of players observed on at least two consecutive ticks so closing motion has been
+    /// measured at least once.
+    measured_contacts: HashSet<String>,
     /// Whether the ship is leaving the players around it, which it does until none of them could hit it
     /// any more, so that it does not stop as soon as the danger is just small enough to stay.
     leaving: bool,
 }
 
 impl ContactTracker {
+    /// Returns `true` when `ball_id` was observed closing toward our ship on the most recent tick.
+    pub(crate) fn is_closing(&self, ball_id: &str) -> bool {
+        self.closing_contacts.contains(ball_id)
+    }
+
+    /// Returns `true` when `ball_id` has been observed across at least two consecutive ticks so
+    /// closing motion has been measured at least once.
+    pub(crate) fn has_motion_sample(&self, ball_id: &str) -> bool {
+        self.measured_contacts.contains(ball_id)
+    }
+
     /// Returns `true` when any non-tribe stranger in `snap.all_players` is observed closing
     /// toward our ship relative to the previous tracked sample.
     pub(crate) fn has_closing_stranger(&self, snap: &SafetySnapshot) -> bool {
@@ -68,6 +87,21 @@ impl ContactTracker {
         };
         let active_ids: HashSet<&str> = players.iter().map(|p| p.ball_id.as_str()).collect();
         self.seen.retain(|id, _| active_ids.contains(id.as_str()));
+        self.last_distances.retain(|id, _| active_ids.contains(id.as_str()));
+        self.closing_contacts.clear();
+        self.measured_contacts.clear();
+        for ship in players {
+            if let Some(&(prev_dist, prev_at)) = self.last_distances.get(&ship.ball_id) {
+                self.measured_contacts.insert(ship.ball_id.clone());
+                let dt = now.duration_since(prev_at).as_secs_f64().max(0.1);
+                let delta = prev_dist - ship.distance_m;
+                let rate = (delta / dt).max(0.0);
+                if delta > 50.0 || rate >= 25.0 {
+                    self.closing_contacts.insert(ship.ball_id.clone());
+                }
+            }
+            self.last_distances.insert(ship.ball_id.clone(), (ship.distance_m, now));
+        }
         self.leaving = snap.danger.as_ref().is_some_and(|danger| {
             danger.must_leave() || (self.leaving && !danger.attackers.is_empty())
         });

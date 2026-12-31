@@ -219,10 +219,12 @@ pub enum DaemonControl {
         requested_ms: u64,
     },
     /// Graceful binary-swap handoff: waits until P0 safety chain is closed and no non-idempotent
-    /// intent is in flight (and when `safe_only` is true, until the ship is at rest in shade with
-    /// no active mission, cast, lock, weapon fire, or non-trusted player in view), flushes
+    /// intent is in flight (and when `safe_only` is true, until the ship is at a safe boundary in
+    /// shade, docked, or behind a raised Displacement Shield with fuel, with no in-flight order,
+    /// cast, lock, weapon fire, dangerous raiders, or hostile/closing player in view), flushes
     /// `daemon_state.json` + telemetry, releases the lease, and exits 0 (or
-    /// [`SWAP_RELAUNCH_EXIT_CODE`] 75 when `no_relaunch` is true).
+    /// [`SWAP_RELAUNCH_EXIT_CODE`] 75 when `no_relaunch` is true). Any active mission stays saved
+    /// in `daemon_state.json` and carries on in the new daemon.
     Swap {
         #[serde(default)]
         reason: String,
@@ -285,10 +287,10 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub at_rest: bool,
     /// Authoritative signal to external supervisors (such as `ghub`) whether restarting/swapping
-    /// `gmind` right now is safe: `Some(true)` only at full auto-update rest with no cast
-    /// plotted/charging, or during `auto_respawn_wait` (no ship in space); `Some(false)` on all
-    /// other live ticks (mid-flight, cast charging/plotted, escaping, active mission/order, threat,
-    /// sunlit unshielded, or system loading).
+    /// `gmind` right now is safe: `Some(true)` only at a safe swap boundary with no in-flight
+    /// order or cast plotted/charging, or during `auto_respawn_wait` (no ship in space);
+    /// `Some(false)` on all other live ticks (mid-flight, cast charging/plotted, escaping,
+    /// in-flight order, active threat, sunlit unshielded, or system loading).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_to_restart: Option<bool>,
     /// Current state of `gmind`'s built-in auto-updater (`"idle"`, `"checking"`, `"staged"`,

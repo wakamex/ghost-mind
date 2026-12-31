@@ -1539,6 +1539,8 @@ struct AutoUpdateWatch {
     last_wait_reason: Option<String>,
     last_check_error: Option<String>,
     swap_spawned_at: Option<Instant>,
+    swap_child: Option<std::process::Child>,
+    mission_hold_logged: bool,
 }
 
 impl Drop for AutoUpdateWatch {
@@ -2342,7 +2344,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let orphan_cast_active = self.clear_orphan_cast(&mut tick).await;
         let rejoin_holding = self.watch_rejoin_recovery(&mut tick).await;
-        if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding {
+        let swap_req_pre = self
+            .options
+            .control_file
+            .as_deref()
+            .and_then(swap_request_full);
+        let swap_pending_pre = self.auto_update_swapping_now() || swap_req_pre.is_some();
+        if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
             self.check_requirements(&tick.world).await;
             self.ask_goals(&mut tick);
         }
@@ -2362,6 +2370,35 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 && !self.cast_plotted
                 && !self.auto_update_swapping_now(),
         );
+        let swap_req_post = self
+            .options
+            .control_file
+            .as_deref()
+            .and_then(swap_request_full);
+        let swap_pending_post = self.auto_update_swapping_now() || swap_req_post.is_some();
+        if swap_pending_post {
+            tick.orders.retain(|o| o.priority < 2);
+        }
+        if swap_pending_pre || swap_pending_post {
+            if !self.state.goals.is_empty() && !self.auto_update.mission_hold_logged {
+                self.auto_update.mission_hold_logged = true;
+                let reason = swap_req_post
+                    .as_ref()
+                    .or(swap_req_pre.as_ref())
+                    .map(|(r, _, _)| r.as_str())
+                    .unwrap_or("auto-update swap in progress");
+                let goals: Vec<&str> = self.state.goals.iter().map(|g| g.id.as_str()).collect();
+                self.options.log_decision(
+                    "swap_holding_missions",
+                    json!({"reason": reason, "goals": goals}),
+                );
+                self.options.say(&format!(
+                    "holding mission steps while waiting for swap ({reason})"
+                ));
+            }
+        } else {
+            self.auto_update.mission_hold_logged = false;
+        }
         let (speed_mps, stood_raiders, docked) =
             (tick.world.snap.speed, tick.world.snap.stands_raiders, tick.world.ws.docked);
         self.act(tick).await?;
@@ -3607,14 +3644,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         had_all.then(|| self.end("idle_done", None))
     }
 
-    /// Returns `Some(reason)` when the ship is not at a safe rest moment for an automatic update
-    /// swap: requires Rest mode, no active mission, escape, Leap, cast, beam, or queued order, and
-    /// either:
+    /// Returns `Some(reason)` when the ship is not at a safe boundary for an automatic update
+    /// swap: requires no active escape, open safety chain, in-flight order, P0/P1 safety or
+    /// daemon maintenance order, Leap, cast, beam, fight-back, or manual flight, and either:
     /// - behind a raised Displacement Shield at rest with reactor fuel (`>= 5 kg`) so the shield
-    ///   stays up across the ~15 s swap regardless of sunlight or strangers in view, or
-    /// - at rest in shade (or docked) with no lock, weapon fire, dangerous raiders, or non-trusted
-    ///   player in view (friends, tribe members, and `never_attack` ships without locking/attacking
-    ///   do not block).
+    ///   stays up across the ~15 s swap regardless of sunlight or players in view, or
+    /// - at rest in shade (or docked) with no lock, weapon fire, dangerous raiders, or hostile or
+    ///   closing player threat in view (harmless parked/non-closing strangers do not block).
+    ///
+    /// Active stacked or script/coordinator missions do not block swapping at a safe boundary
+    /// between in-flight steps: `daemon_state.json` preserves the mission and its progress so the
+    /// replacement daemon carries on afterwards.
     fn auto_swap_busy_reason(&self, tick: &Tick) -> Option<String> {
         let shield_up = self.polls.cached_abilities().is_some_and(shield::is_up);
         let shielded_at_rest = shield_up
@@ -3629,12 +3669,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.is_asked(park_requested).is_some() {
             return Some("park hold requested".into());
         }
-        let mode = self.current_mode(&tick.world);
-        if mode != "Rest" {
-            return Some(format!("mode is {mode}"));
-        }
-        if !tick.orders.is_empty() {
-            return Some("orders queued on this tick".into());
+        if tick.orders.iter().any(|o| o.priority < 2) {
+            return Some("safety or daemon order queued on this tick".into());
         }
         if self.ship.leap.is_some() {
             return Some("Leap under way".into());
@@ -3651,9 +3687,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.state.breaks_off_from.is_some() {
             return Some("breaking off from attacker".into());
         }
-        if !self.state.goals.is_empty() {
-            return Some("mission active on stack".into());
-        }
         if self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true) {
             return Some("beam firing".into());
         }
@@ -3668,6 +3701,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             || self.signals.locked_by.load(std::sync::atomic::Ordering::Acquire)
             || self.signals.attacked_by.load(std::sync::atomic::Ordering::Acquire)
             || self.signals.incoming_combat_hit.load(std::sync::atomic::Ordering::Acquire)
+            || tick
+                .world
+                .snap
+                .all_players
+                .iter()
+                .any(|ship| ship.targeting_me || ship.attacking_me)
         {
             return Some("lock or weapon fire".into());
         }
@@ -3682,14 +3721,37 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if tick.world.snap.raid.as_ref().is_some_and(|r| r.must_leave()) {
             return Some("dangerous raiders in view".into());
         }
-        if let Some(ship) = tick.world.snap.all_players.iter().find(|ship| {
-            !ship.npc
-                && !ship.empty_hull
-                && !ship.friend
-                && crate::exec::can::within_can_threat_range(ship.distance_m)
-                && !ship.pilot_id.is_some_and(|pid| self.options.overlay.is_never_attack(pid))
-        }) {
-            return Some(format!("non-trusted player \"{}\" in view", ship.label()));
+        if tick.world.snap.danger.as_ref().is_some_and(|d| d.must_leave()) {
+            return Some("dangerous players in view".into());
+        }
+        if tick.world.ws.threats.known_hostile_evade {
+            return Some("hostile player threat in view".into());
+        }
+        for ship in &tick.world.snap.all_players {
+            if ship.npc
+                || ship.empty_hull
+                || ship.friend
+                || ship.is_shielded_non_aggressor()
+                || !crate::exec::can::within_can_threat_range(ship.distance_m)
+                || ship
+                    .pilot_id
+                    .is_some_and(|pid| self.options.overlay.is_never_attack(pid))
+            {
+                continue;
+            }
+            let closing = self.contacts.is_closing(&ship.ball_id);
+            if matches!(
+                self.options.overlay.evaluate_pilot_threat(ship, closing),
+                crate::overlay::PilotThreatAction::Evade { .. }
+            ) {
+                return Some(format!("hostile player \"{}\" in view", ship.label()));
+            }
+            if closing {
+                return Some(format!("closing player \"{}\" in view", ship.label()));
+            }
+            if !self.contacts.has_motion_sample(&ship.ball_id) {
+                return Some(format!("new player \"{}\" in view (checking motion)", ship.label()));
+            }
         }
         None
     }
@@ -3762,16 +3824,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
             match handle.await {
                 Ok(Ok(Some(staged))) => {
                     self.auto_update.last_check_error = None;
-                    self.auto_update.last_wait_reason = None;
-                    self.options.log_decision(
-                        "auto_update_staged",
-                        json!({"version": staged.version, "id": staged.id}),
-                    );
-                    self.options.say(&format!(
-                        "auto-update staged {} ({}); waiting for safe rest moment to swap",
-                        staged.version, staged.id
-                    ));
-                    self.auto_update.staged = Some(staged);
+                    if self.auto_update.staged.as_ref().is_some_and(|old| old.id == staged.id) {
+                        let _ = std::fs::remove_dir_all(&staged.cleanup_dir);
+                    } else {
+                        if let Some(old) = self.auto_update.staged.replace(staged) {
+                            let _ = std::fs::remove_dir_all(&old.cleanup_dir);
+                        }
+                        self.auto_update.last_wait_reason = None;
+                        if let Some(cur) = self.auto_update.staged.as_ref() {
+                            self.options.log_decision(
+                                "auto_update_staged",
+                                json!({"version": cur.version, "id": cur.id}),
+                            );
+                            self.options.say(&format!(
+                                "auto-update staged {} ({}); waiting for safe boundary to swap",
+                                cur.version, cur.id
+                            ));
+                        }
+                    }
                 }
                 Ok(Ok(None)) => {
                     self.auto_update.last_check_error = None;
@@ -3788,6 +3858,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.options.log_decision("auto_update_check_error", json!({"error": msg}));
                 }
             }
+        }
+
+        // Reap an exited swap helper early so a failed swap attempt does not stall mission dispatch
+        // for the full 90 s timeout window.
+        if let Some(child) = self.auto_update.swap_child.as_mut()
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            self.auto_update.swap_child = None;
+            self.auto_update.swap_spawned_at = None;
         }
 
         let Some(cfg) = self.auto_update.cfg.clone().filter(|c| c.enabled) else {
@@ -3816,15 +3895,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
 
+        let interval = Duration::from_secs(cfg.interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S));
+
         // Launch a non-blocking update check when due and nothing is staged or in flight;
         // always return while nothing is staged yet (including while a check is still in flight).
         if self.auto_update.staged.is_none() {
-            if self.auto_update.in_flight.is_none() {
-                let interval = Duration::from_secs(cfg.interval_s.max(MIN_AUTO_UPDATE_INTERVAL_S));
-                if self.auto_update.last_check.is_none_or(|at| at.elapsed() >= interval) {
-                    let cfg_clone = cfg.clone();
-                    self.auto_update.in_flight = Some(tokio::task::spawn_blocking(move || fetcher.fetch(&cfg_clone)));
-                }
+            if self.auto_update.in_flight.is_none()
+                && self.auto_update.last_check.is_none_or(|at| at.elapsed() >= interval)
+            {
+                let cfg_clone = cfg.clone();
+                self.auto_update.in_flight = Some(tokio::task::spawn_blocking(move || fetcher.fetch(&cfg_clone)));
             }
             return;
         }
@@ -3841,30 +3921,33 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
 
-        // A verified binary is staged: wait for a verified safe rest moment (or confirmed respawn
+        // A verified binary is staged: wait for a verified safe boundary (or confirmed respawn
         // wait with no in-flight order), then hand off to a detached swap helper running our
-        // current known-good executable.
-        if let Some(tick) = tick {
+        // current known-good executable. While waiting longer than `interval`, refresh in the
+        // background so a newer release replaces the stale staged binary.
+        let busy_reason = if let Some(tick) = tick {
             if let Some(busy) = self.auto_swap_busy_reason(tick) {
-                if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
-                    self.auto_update.last_wait_reason = Some(busy.clone());
-                    self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
-                }
-                return;
-            }
-            if crate::safety::is_cast_plotted(self.client).await {
-                let busy = "cast plotted".to_owned();
-                if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
-                    self.auto_update.last_wait_reason = Some(busy.clone());
-                    self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
-                }
-                return;
+                Some(busy)
+            } else if crate::safety::is_cast_plotted(self.client).await {
+                Some("cast plotted".to_owned())
+            } else {
+                None
             }
         } else if self.is_order_out() {
-            let busy = "order in flight".to_owned();
+            Some("order in flight".to_owned())
+        } else {
+            None
+        };
+        if let Some(busy) = busy_reason {
             if self.auto_update.last_wait_reason.as_deref() != Some(busy.as_str()) {
                 self.auto_update.last_wait_reason = Some(busy.clone());
                 self.options.log_decision("auto_update_waiting", json!({"reason": busy}));
+            }
+            if self.auto_update.in_flight.is_none()
+                && self.auto_update.last_check.is_none_or(|at| at.elapsed() >= interval)
+            {
+                let cfg_clone = cfg.clone();
+                self.auto_update.in_flight = Some(tokio::task::spawn_blocking(move || fetcher.fetch(&cfg_clone)));
             }
             return;
         }
@@ -3914,7 +3997,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let helper_log = daemon.status_file.with_extension("autoupdate.stderr.txt");
         match spawn_detached_process(&exe, &args, Some(&helper_log)) {
-            Ok(_) => {
+            Ok(child) => {
+                self.auto_update.swap_child = Some(child);
                 self.auto_update.swap_spawned_at = Some(Instant::now());
                 self.auto_update.last_wait_reason = None;
                 self.status.safe_to_restart = Some(false);
@@ -3929,7 +4013,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     }),
                 );
                 self.options.say(&format!(
-                    "auto-update swapping at safe rest moment to {}",
+                    "auto-update swapping at safe boundary to {}",
                     staged.version
                 ));
             }
@@ -9658,6 +9742,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .iter()
             .any(|goal| goal.id == goal_id && goal.cancelling);
         let is_gone = is_removed || !self.state.goals.iter().any(|goal| goal.id == goal_id);
+        let is_swap_cut = error.contains("daemon swap requested:");
         let immediate_swap = self
             .options
             .control_file
@@ -9667,6 +9752,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if is_gone
             || is_cancelling
             || is_feral_yield
+            || is_swap_cut
             || immediate_swap
             || [stop_requested, park_requested]
                 .iter()

@@ -1335,7 +1335,7 @@ async fn a_session_claims_the_lease_to_act_and_ends_without_acting_once_it_is_lo
 async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
     use crate::daemon::{read_daemon_status, write_swap_request_with};
 
-    let run_case = |external_k: f64, ships: Value, cast_plotted: bool, never_attack: Vec<u64>| async move {
+    let run_case_overlay = |external_k: f64, ships: Value, cast_plotted: bool, overlay: LocalOverlay| async move {
         let dir = temp_dir("safe_only_swap");
         let control = dir.join("daemon.control.json");
         let status = dir.join("daemon.status.json");
@@ -1374,7 +1374,6 @@ async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
             tick_interval: Duration::ZERO,
             max_ticks: 2,
         };
-        let overlay = LocalOverlay { never_attack: Some(never_attack), ..LocalOverlay::default() };
         let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::by(overlay) };
         let rep = run_arbiter_daemon_session(
             &mut client,
@@ -1390,6 +1389,10 @@ async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
         let _ = std::fs::remove_dir_all(&dir);
         (rep, st)
     };
+    let run_case = |external_k: f64, ships: Value, cast_plotted: bool, never_attack: Vec<u64>| {
+        let overlay = LocalOverlay { never_attack: Some(never_attack), ..LocalOverlay::default() };
+        run_case_overlay(external_k, ships, cast_plotted, overlay)
+    };
 
     // 1. Clean rest in shade -> hands over cleanly as ready_for_swap.
     let (_, st) = run_case(2.7, json!({"ships": []}), false, vec![]).await;
@@ -1403,10 +1406,10 @@ async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
     let (_, st) = run_case(2.7, json!({"ships": []}), true, vec![]).await;
     assert_ne!(st.state, "ready_for_swap", "plotted cast must not auto-swap: {st:?}");
 
-    // 4. Untrusted player nearby -> refuses safe_only swap.
+    // 4. Harmless stationary stranger nearby -> does NOT block auto-swap.
     let stranger = json!({"ships": [{"ball_id": "p-1", "npc": false, "name": "Hull", "pilot_id": 9999, "pilot_name": "Stranger", "distance": 40_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false}]});
-    let (_, st) = run_case(2.7, stranger, false, vec![]).await;
-    assert_ne!(st.state, "ready_for_swap", "untrusted player must block auto-swap: {st:?}");
+    let (_, st) = run_case(2.7, stranger.clone(), false, vec![]).await;
+    assert_eq!(st.state, "ready_for_swap", "harmless stranger in view must not block auto-swap: {st:?}");
 
     // 5. Peaceful never_attack player nearby -> ignored, hands over cleanly.
     let trusted = json!({"ships": [{"ball_id": "p-2", "npc": false, "name": "WingHull", "pilot_id": 7777, "pilot_name": "Wingman", "distance": 40_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false}]});
@@ -1425,6 +1428,175 @@ async fn safe_only_auto_swap_respects_shade_rest_casts_and_trusted_players() {
     ]});
     let (_, st) = run_case(2.7, far_hulls, false, vec![]).await;
     assert_eq!(st.state, "ready_for_swap", "distant >100 km ships/hulls must not block auto-swap: {st:?}");
+
+    // 8. Known hostile (avoid_pilots) at 40 km -> still blocks auto-swap.
+    let hostile_overlay = LocalOverlay {
+        avoid_pilots: vec!["Stranger".into()],
+        ..LocalOverlay::default()
+    };
+    let (_, st) = run_case_overlay(2.7, stranger, false, hostile_overlay).await;
+    assert_ne!(st.state, "ready_for_swap", "avoid_pilots hostile must block auto-swap: {st:?}");
+
+    // 9. Closing stranger approaching from 45 km -> 43 km across ticks -> blocks auto-swap.
+    {
+        let dir = temp_dir("safe_only_closing");
+        let control = dir.join("daemon.control.json");
+        let status = dir.join("daemon.status.json");
+        let mut client = MockClient::new();
+        client.set_holds_lease(true);
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 500.0}));
+        client.push_reply(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-9", "npc": false, "name": "Hull", "pilot_id": 9998, "pilot_name": "Approacher", "distance": 45_000.0, "speed": 100.0, "targeting_me": false, "attacking_me": false}]}),
+        );
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-9", "npc": false, "name": "Hull", "pilot_id": 9998, "pilot_name": "Approacher", "distance": 43_000.0, "speed": 100.0, "targeting_me": false, "attacking_me": false}]}),
+        );
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: control.clone(),
+            status_file: status.clone(),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut session = Session::begin(
+            &mut client,
+            Some(&cfg),
+            StackWatch::new(cfg.stack_file.clone()),
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        // Tick 1 establishes baseline distance (45 km).
+        assert!(session.step_once().await.unwrap().is_none());
+        // Now request safe_only swap while Approacher closes to 43 km on tick 2.
+        write_swap_request_with(&control, "auto-update closing test", true).unwrap();
+        assert!(
+            session.step_once().await.unwrap().is_none(),
+            "closing stranger must block safe_only swap"
+        );
+        assert!(
+            session
+                .status
+                .last_event
+                .as_deref()
+                .is_some_and(|ev| ev.contains("closing player")),
+            "expected closing player wait reason, got {:?}",
+            session.status.last_event
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 10. Newly appeared stranger (40 km, 900 m/s) on the same tick as a waiting safe_only swap
+    //     request -> blocks on tick 1 while checking motion, then blocks on tick 2 as closing.
+    {
+        let dir = temp_dir("safe_only_newcomer");
+        let control = dir.join("daemon.control.json");
+        let status = dir.join("daemon.status.json");
+        write_swap_request_with(&control, "manual safe_only swap", true).unwrap();
+        let mut client = MockClient::new();
+        client.set_holds_lease(true);
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 500.0}));
+        client.push_reply(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-10", "npc": false, "name": "Hull", "pilot_id": 9997, "pilot_name": "Newcomer", "distance": 40_000.0, "speed": 900.0, "targeting_me": false, "attacking_me": false}]}),
+        );
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-10", "npc": false, "name": "Hull", "pilot_id": 9997, "pilot_name": "Newcomer", "distance": 39_100.0, "speed": 900.0, "targeting_me": false, "attacking_me": false}]}),
+        );
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+        let cfg = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: control,
+            status_file: status,
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: None,
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::ZERO,
+            max_ticks: 2,
+        };
+        let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let mut session = Session::begin(
+            &mut client,
+            Some(&cfg),
+            StackWatch::new(cfg.stack_file.clone()),
+            &opts,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        assert!(
+            session.step_once().await.unwrap().is_none(),
+            "first-tick newcomer must block safe_only swap until motion is measured"
+        );
+        assert!(
+            session
+                .status
+                .last_event
+                .as_deref()
+                .is_some_and(|ev| ev.contains("checking motion")),
+            "expected checking motion wait reason on tick 1, got {:?}",
+            session.status.last_event
+        );
+        assert!(
+            session.step_once().await.unwrap().is_none(),
+            "closing newcomer on tick 2 must continue blocking safe_only swap"
+        );
+        assert!(
+            session
+                .status
+                .last_event
+                .as_deref()
+                .is_some_and(|ev| ev.contains("closing player")),
+            "expected closing player wait reason on tick 2, got {:?}",
+            session.status.last_event
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]
@@ -1766,6 +1938,541 @@ async fn auto_update_watch_does_not_panic_while_fetch_is_in_flight_and_stages_cl
             "expected swap handoff attempt in log: {log_text}"
         );
     }
+}
+
+#[tokio::test]
+async fn automatic_update_installs_with_harmless_stranger_and_resumes_interrupted_missions() {
+    use crate::daemon::{
+        AutoUpdateConfig, AutoUpdateFetcher, StagedAutoUpdate, read_daemon_status,
+        save_auto_update, write_swap_request_full,
+    };
+    use crate::script_ipc::{ClaimMode, IpcEnvelope, OrderState, ScriptIpcPaths, ScriptRequest, ScriptResponse};
+    use crate::step::{MissionStep, Step};
+    use crate::telemetry::LogSink;
+
+    let make_client_with_stranger = || {
+        let mut client = MockClient::new();
+        client.set_holds_lease(true);
+        client.set_default("claim_lease", json!({"lease_id": "l1", "ttl_s": 60}));
+        client.set_default("renew_lease", json!({"ok": true}));
+        client.set_default("release_lease", json!({"ok": true}));
+        client.set_default("stop", json!({"ok": true}));
+        client.set_default("rename_ship", json!({"ok": true}));
+        client.set_default(
+            "get_ship_state",
+            json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+        );
+        client.set_default("get_temperature", json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+        client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 500.0}));
+        // Harmless stationary stranger in view (not a friend, not in never_attack).
+        client.set_default(
+            "list_ships",
+            json!({"ships": [{"ball_id": "p-stranger", "npc": false, "name": "Hull", "pilot_id": 9999, "pilot_name": "Stranger", "distance": 35_000.0, "speed": 0.0, "targeting_me": false, "attacking_me": false}]}),
+        );
+        client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+        client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+        client.set_default("get_cast_status", json!({"plotted": false}));
+        client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+        client
+    };
+
+    // Part A: Stacked three-step mission interrupted by an automatic update with a harmless
+    // stranger in view and nobody clicking -> hands over cleanly mid-mission and carries on in
+    // the replacement session without repeating step 1.
+    {
+        let dir = temp_dir("auto_update_stranger_stack");
+        let status = dir.join("daemon.status.json");
+        let control = dir.join("daemon.control.json");
+        let log_file = dir.join("watch.ndjson");
+        let mission_steps = json!([
+            {"do": "rename_ship", "name": "Step-One"},
+            {"do": "wait", "seconds": 0.4, "reason": "cooldown between steps", "until": "0.4 s elapsed"},
+            {"do": "rename_ship", "name": "Step-Two"}
+        ]);
+        put_on_stack(&dir, &mission_steps.to_string());
+
+        // Enable built-in auto-update (nobody clicking).
+        save_auto_update(
+            &status,
+            &AutoUpdateConfig {
+                enabled: true,
+                no_relaunch: true,
+                ..AutoUpdateConfig::default()
+            },
+        )
+        .unwrap();
+        let stage_dir = dir.join("stage_v2");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let staged_exe = stage_dir.join("gmind_v2");
+        std::fs::write(&staged_exe, b"staged-binary").unwrap();
+        let stage_dir_bg = stage_dir.clone();
+        let staged_exe_bg = staged_exe.clone();
+        let fetcher = AutoUpdateFetcher::new(move |_| {
+            // Brief delay so Step-One completes and enters the Wait step before staging.
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(Some(StagedAutoUpdate {
+                id: "newsha2".into(),
+                version: "edge-newsha2".into(),
+                staged_exe: staged_exe_bg.clone(),
+                cleanup_dir: stage_dir_bg.clone(),
+            }))
+        });
+
+        let mut client1 = make_client_with_stranger();
+        let sink1 = LogSink::spawn(&log_file, "test").unwrap();
+        let cfg1 = DaemonConfig {
+            stack_file: dir.join("stack.toml"),
+            control_file: control.clone(),
+            status_file: status.clone(),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: Some(fetcher),
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::from_millis(15),
+            max_ticks: 200,
+        };
+        let opts1 = RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink1.clone()),
+            ..RunOptions::default()
+        };
+        // Simulate the detached swap helper writing `Swap { safe_only: true, no_relaunch: true }`
+        // as soon as `watch_auto_update` logs `auto_update_swapping` with nobody clicking.
+        let sw_control = control.clone();
+        let sw_log = log_file.clone();
+        let sw_sink = sink1.clone();
+        let helper_triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let helper_triggered_bg = std::sync::Arc::clone(&helper_triggered);
+        let helper = tokio::spawn(async move {
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                sw_sink.flush();
+                let txt = std::fs::read_to_string(&sw_log).unwrap_or_default();
+                if txt.contains("\"auto_update_swapping\"") || txt.contains("\"auto_update_swap_error\"") {
+                    helper_triggered_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = write_swap_request_full(&sw_control, "auto-update to edge-newsha2", true, true);
+                    break;
+                }
+            }
+        });
+        let rep1 = run_arbiter_daemon_session(
+            &mut client1,
+            &cfg1,
+            &opts1,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        helper.abort();
+        sink1.flush();
+        assert!(
+            helper_triggered.load(std::sync::atomic::Ordering::SeqCst),
+            "watch_auto_update must trigger swapping automatically with a harmless stranger in view"
+        );
+        let log1_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log1_text.contains("\"name\":\"swap_holding_missions\""),
+            "expected swap_holding_missions decision in ship log while holding active mission for swap: {log1_text}"
+        );
+        assert_eq!(rep1.exit_code, Some(crate::daemon::SWAP_RELAUNCH_EXIT_CODE));
+        let st1 = read_daemon_status(&status).unwrap().unwrap();
+        assert_eq!(st1.state, "ready_for_swap");
+        let saved1 = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        assert_eq!(saved1.goals.len(), 1, "interrupted mission must remain saved in daemon_state.json");
+        let renames1: Vec<String> = client1
+            .history()
+            .iter()
+            .filter(|c| c.command == "rename_ship")
+            .filter_map(|c| c.arguments["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(renames1, vec!["Step-One"], "step 2 must not run before the swap completes: {renames1:?}");
+
+        // Session 2 (the updated daemon) boots with the same state dir and carries on!
+        save_auto_update(
+            &status,
+            &AutoUpdateConfig {
+                enabled: false,
+                ..AutoUpdateConfig::default()
+            },
+        )
+        .unwrap();
+        let mut client2 = make_client_with_stranger();
+        let cfg2 = DaemonConfig {
+            auto_update_fetcher: None,
+            tick_interval: Duration::from_millis(25),
+            max_ticks: 40,
+            ..cfg1
+        };
+        let opts2 = RunOptions {
+            poll_interval: Duration::ZERO,
+            ..RunOptions::default()
+        };
+        let _rep2 = run_arbiter_daemon_session(
+            &mut client2,
+            &cfg2,
+            &opts2,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let saved2 = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        assert!(saved2.goals.is_empty(), "resumed mission must complete in session 2: {:?}", saved2.goals);
+        let renames2: Vec<String> = client2
+            .history()
+            .iter()
+            .filter(|c| c.command == "rename_ship")
+            .filter_map(|c| c.arguments["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(renames2, vec!["Step-Two"], "session 2 must run only remaining Step-Two: {renames2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B: Script / coordinator (`script_ipc`) multi-step order interrupted by an automatic
+    // update with a harmless stranger in view -> carries on in the new daemon and reports `Done`
+    // for the original `order_id`.
+    {
+        let dir = temp_dir("auto_update_stranger_script");
+        let status = dir.join("daemon.status.json");
+        let control = dir.join("daemon.control.json");
+        let log_file = dir.join("watch.ndjson");
+        let ipc = ScriptIpcPaths::from_status_file(&status);
+        save_auto_update(
+            &status,
+            &AutoUpdateConfig {
+                enabled: true,
+                no_relaunch: true,
+                ..AutoUpdateConfig::default()
+            },
+        )
+        .unwrap();
+        let stage_dir = dir.join("stage_v3");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let staged_exe = stage_dir.join("gmind_v3");
+        std::fs::write(&staged_exe, b"staged-binary-v3").unwrap();
+        let stage_dir_bg = stage_dir.clone();
+        let staged_exe_bg = staged_exe.clone();
+        let fetcher = AutoUpdateFetcher::new(move |_| {
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(Some(StagedAutoUpdate {
+                id: "newsha3".into(),
+                version: "edge-newsha3".into(),
+                staged_exe: staged_exe_bg.clone(),
+                cleanup_dir: stage_dir_bg.clone(),
+            }))
+        });
+
+        let fly_req = ScriptRequest::Fly {
+            script_id: "coord-1".into(),
+            claim_seq: None,
+            order_id: "job-77#1".into(),
+            steps: vec![
+                MissionStep::new(Step::RenameShip { name: "Coord-Step-1".into() }),
+                MissionStep::new(Step::Wait {
+                    seconds: 0.4,
+                    reason: Some("cooldown between steps".into()),
+                    until: Some("0.4 s elapsed".into()),
+                }),
+                MissionStep::new(Step::RenameShip { name: "Coord-Step-2".into() }),
+            ],
+            requires: crate::mission::Requirements::default(),
+            when_attacked: None,
+            max_death_chance: None,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            allow_rights: Vec::new(),
+            mode: ClaimMode::Normal,
+        };
+        ipc.ensure_dirs().unwrap();
+        std::fs::write(
+            ipc.request_path("req-fly-1"),
+            serde_json::to_vec(&IpcEnvelope { req_id: "req-fly-1".into(), sent_ms: 1, request: fly_req }).unwrap(),
+        )
+        .unwrap();
+
+        let mut client1 = make_client_with_stranger();
+        let sink1 = LogSink::spawn(&log_file, "test").unwrap();
+        let cfg1 = DaemonConfig {
+            stack_file: dir.join("missing.toml"),
+            control_file: control.clone(),
+            status_file: status.clone(),
+            atlas_path: None,
+            overlay_path: None,
+            duel_policy_path: None,
+            shields_path: None,
+            auto_update_fetcher: Some(fetcher),
+            hooks: Vec::new(),
+            detour_hook: None,
+            render_off: false,
+            tick_interval: Duration::from_millis(15),
+            max_ticks: 200,
+        };
+        let opts1 = RunOptions {
+            poll_interval: Duration::ZERO,
+            log: Some(sink1.clone()),
+            ..RunOptions::default()
+        };
+        let sw_control = control.clone();
+        let sw_log = log_file.clone();
+        let sw_sink = sink1.clone();
+        let helper_triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let helper_triggered_bg = std::sync::Arc::clone(&helper_triggered);
+        let helper = tokio::spawn(async move {
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                sw_sink.flush();
+                let txt = std::fs::read_to_string(&sw_log).unwrap_or_default();
+                if txt.contains("\"auto_update_swapping\"") || txt.contains("\"auto_update_swap_error\"") {
+                    helper_triggered_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = write_swap_request_full(&sw_control, "auto-update to edge-newsha3", true, true);
+                    break;
+                }
+            }
+        });
+        let rep1 = run_arbiter_daemon_session(
+            &mut client1,
+            &cfg1,
+            &opts1,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        helper.abort();
+        sink1.flush();
+        assert!(
+            helper_triggered.load(std::sync::atomic::Ordering::SeqCst),
+            "session 1 must auto-swap during script mission"
+        );
+        assert_eq!(rep1.exit_code, Some(crate::daemon::SWAP_RELAUNCH_EXIT_CODE));
+        let saved1 = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        let fly_resp = std::fs::read_to_string(ipc.response_path("req-fly-1")).unwrap_or_default();
+        assert_eq!(
+            saved1.goals.len(),
+            1,
+            "expected 1 saved script goal; fly_resp={fly_resp}; outcomes={:?}; claim={:?}; owner_held={:?}",
+            saved1.order_outcomes,
+            saved1.script_claim,
+            saved1.owner_held_reason
+        );
+        assert_eq!(saved1.script_claim.as_ref().map(|c| c.script_id.as_str()), Some("coord-1"));
+        assert!(!saved1.order_outcomes.contains_key("job-77#1"));
+        let renames1: Vec<String> = client1
+            .history()
+            .iter()
+            .filter(|c| c.command == "rename_ship")
+            .filter_map(|c| c.arguments["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(renames1, vec!["Coord-Step-1"]);
+
+        // Session 2 boots, resumes `job-77#1`, finishes Coord-Step-2, and answers `Poll` with Done.
+        save_auto_update(
+            &status,
+            &AutoUpdateConfig {
+                enabled: false,
+                ..AutoUpdateConfig::default()
+            },
+        )
+        .unwrap();
+        let mut client2 = make_client_with_stranger();
+        let cfg2 = DaemonConfig {
+            auto_update_fetcher: None,
+            tick_interval: Duration::from_millis(25),
+            max_ticks: 40,
+            ..cfg1
+        };
+        let opts2 = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+        let _rep2 = run_arbiter_daemon_session(
+            &mut client2,
+            &cfg2,
+            &opts2,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await
+        .unwrap();
+        let saved2 = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
+        assert!(saved2.goals.is_empty(), "resumed script mission must complete: {:?}", saved2.goals);
+        let outcome = saved2
+            .order_outcomes
+            .get("job-77#1")
+            .expect("terminal Done outcome must be recorded for job-77#1");
+        assert_eq!(outcome.state, OrderState::Done, "resumed coordinator order must finish Done: {outcome:?}");
+        // Also verify ScriptRequest::Poll returns that exact Done outcome to the returning script.
+        let poll_req = ScriptRequest::Poll {
+            script_id: "coord-1".into(),
+            claim_seq: saved1.script_claim.as_ref().map(|c| c.claim_seq),
+            order_id: "job-77#1".into(),
+        };
+        std::fs::write(
+            ipc.request_path("req-poll-1"),
+            serde_json::to_vec(&IpcEnvelope { req_id: "req-poll-1".into(), sent_ms: 2, request: poll_req }).unwrap(),
+        )
+        .unwrap();
+        let mut session_poll = Session::begin(
+            &mut client2,
+            Some(&cfg2),
+            StackWatch::new(cfg2.stack_file.clone()),
+            &opts2,
+            0,
+            EventSignals::new(),
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        assert!(session_poll.step_once().await.unwrap().is_none());
+        let raw_resp = std::fs::read_to_string(ipc.response_path("req-poll-1")).expect("poll response written");
+        let resp: ScriptResponse = serde_json::from_str(&raw_resp).unwrap();
+        match resp {
+            ScriptResponse::Outcome { outcome, .. } => {
+                assert_eq!(outcome.state, OrderState::Done, "poll must return Done: {outcome:?}");
+            }
+            other => panic!("expected Done outcome after auto-update resume, got {other:?}"),
+        }
+        let renames2: Vec<String> = client2
+            .history()
+            .iter()
+            .filter(|c| c.command == "rename_ship")
+            .filter_map(|c| c.arguments["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(renames2, vec!["Coord-Step-2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_update_refreshes_stale_staged_build_while_waiting() {
+    use crate::daemon::{AutoUpdateConfig, AutoUpdateFetcher, StagedAutoUpdate, save_auto_update};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = temp_dir("auto_update_stale_refresh");
+    let status = dir.join("daemon.status.json");
+    let control = dir.join("daemon.control.json");
+    save_auto_update(
+        &status,
+        &AutoUpdateConfig {
+            enabled: true,
+            interval_s: 60,
+            no_relaunch: true,
+            ..AutoUpdateConfig::default()
+        },
+    )
+    .unwrap();
+
+    let dir_v1 = dir.join("stage_v1");
+    let dir_v2 = dir.join("stage_v2");
+    std::fs::create_dir_all(&dir_v1).unwrap();
+    std::fs::create_dir_all(&dir_v2).unwrap();
+    let exe_v1 = dir_v1.join("gmind_v1");
+    let exe_v2 = dir_v2.join("gmind_v2");
+    std::fs::write(&exe_v1, b"v1").unwrap();
+    std::fs::write(&exe_v2, b"v2").unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let (d1, e1, d2, e2) = (dir_v1.clone(), exe_v1.clone(), dir_v2.clone(), exe_v2.clone());
+    let fetcher = AutoUpdateFetcher::new(move |_| {
+        let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            Ok(Some(StagedAutoUpdate {
+                id: "sha-v1".into(),
+                version: "edge-v1".into(),
+                staged_exe: e1.clone(),
+                cleanup_dir: d1.clone(),
+            }))
+        } else {
+            Ok(Some(StagedAutoUpdate {
+                id: "sha-v2".into(),
+                version: "edge-v2".into(),
+                staged_exe: e2.clone(),
+                cleanup_dir: d2.clone(),
+            }))
+        }
+    });
+
+    let mut client = MockClient::new();
+    client.set_holds_lease(true);
+    client.set_default(
+        "get_ship_state",
+        json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 1, "position": [10_000.0, 0.0, 0.0], "speed": 0.0}),
+    );
+    // Sunlit so auto-update stages v1 and waits instead of swapping immediately.
+    client.set_default("get_temperature", json!({"external": 350.0, "internal": 40.0, "overheat_at": 500.0}));
+    client.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+    client.set_default("get_vitals", json!({"hull_hp": 2100.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 500.0}));
+    client.set_default("list_ships", json!({"ships": []}));
+    client.set_default("get_dock_status", json!({"docked": false, "docking_mode": false}));
+    client.set_default("get_flight_input", json!({"guided": {"flight": null}}));
+    client.set_default("get_cast_status", json!({"plotted": false}));
+    client.set_default("list_abilities", json!({"ship_powered": true, "abilities": [], "modules": []}));
+    client.set_default("list_modules", json!({"modules": []}));
+    client.set_default("list_cargo", json!({"items": []}));
+    client.set_default("get_character_sheet", json!({"character_id": 1001, "tribe_id": null}));
+
+    let cfg = DaemonConfig {
+        stack_file: dir.join("missing.toml"),
+        control_file: control,
+        status_file: status,
+        atlas_path: None,
+        overlay_path: None,
+        duel_policy_path: None,
+        shields_path: None,
+        auto_update_fetcher: Some(fetcher),
+        hooks: Vec::new(),
+        detour_hook: None,
+        render_off: false,
+        tick_interval: Duration::ZERO,
+        max_ticks: 50,
+    };
+    let opts = RunOptions { poll_interval: Duration::ZERO, ..RunOptions::default() };
+    let mut session = Session::begin(
+        &mut client,
+        Some(&cfg),
+        StackWatch::new(cfg.stack_file.clone()),
+        &opts,
+        0,
+        EventSignals::new(),
+        LeaseHeartbeat::new(),
+    )
+    .await;
+
+    // Wait for v1 to stage while sunlit.
+    for _ in 0..20 {
+        assert!(session.step_once().await.unwrap().is_none());
+        if session.auto_update.staged.as_ref().is_some_and(|s| s.id == "sha-v1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.auto_update.staged.as_ref().map(|s| s.id.as_str()), Some("sha-v1"));
+
+    // Advance virtual clock past interval_s (60 s) while still waiting -> must refresh to sha-v2.
+    tokio::time::advance(Duration::from_secs(65)).await;
+    for _ in 0..20 {
+        assert!(session.step_once().await.unwrap().is_none());
+        if session.auto_update.staged.as_ref().is_some_and(|s| s.id == "sha-v2") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.auto_update.staged.as_ref().map(|s| s.id.as_str()), Some("sha-v2"));
+    assert!(!dir_v1.exists(), "superseded stage_v1 cleanup_dir must be removed");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
