@@ -8,6 +8,7 @@ description = "Cross-platform Ghost Protocol client for EVE Frontier (Unix socke
 
 [dependencies]
 anyhow.workspace = true
+ghost-world = { path = "../ghost-world" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

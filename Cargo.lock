@@ -1340,6 +1340,7 @@ name = "gmind-client"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "ghost-world",
  "libc",
  "serde",
  "serde_json",

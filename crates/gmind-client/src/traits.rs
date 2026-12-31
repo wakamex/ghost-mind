@@ -1,10 +1,11 @@
 //! Core trait and error types shared between live Ghost Protocol clients and offline tests.
 
 use anyhow::{Result, anyhow};
+use ghost_world::shapes::Hull;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -104,6 +105,26 @@ pub struct Kept {
     /// Active equidistant empty stop flown specifically for an inbound hidden-base cast:
     /// `(stop_position, destination_base_position, landed_at, followed_by)`.
     pub hidden_stop: Option<([f64; 3], [f64; 3], Instant, Instant)>,
+    /// The whole shapes of the solid things in the ship's system, in world metres. They stay where they are.
+    pub solids: HashMap<SolidKey, Arc<Hull>>,
+    /// The shapes that are being read, page by page.
+    pub solid_parts: HashMap<SolidKey, SolidPart>,
+}
+
+/// The pages of a shape read so far, from the place `from`. The next one begins after `skip` triangles.
+#[derive(Debug, Clone)]
+pub struct SolidPart {
+    pub from: [f64; 3],
+    pub skip: u64,
+    pub hull: Hull,
+}
+
+/// What tells one solid thing from another, also after the game gave its ball id to something else.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SolidKey {
+    pub system: u64,
+    pub ball_id: String,
+    pub radius_m: u64,
 }
 
 /// Borrowed or mutex-locked handle to a client's [`Kept`] cache, allowing sibling connections to

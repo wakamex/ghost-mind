@@ -472,6 +472,11 @@ enum Outline {
 pub const SHADE_STANDOFF_M: f64 = ghost_world::safety_filter::DEFAULT_ANTI_SUN_STANDOFF_M;
 /// Speed below which a ship is still where it was when the game answered the read before.
 const PLACE_STANDS_MPS: f64 = 2.0;
+/// Speed up to which a ship reads the shape of a structure around it.
+const SHAPE_READ_MPS: f64 = 0.5;
+/// How long, and how far from where it was asked, a list of the solid things around holds. Structures stay in place.
+const SOLIDS_LISTED_FOR: Duration = Duration::from_secs(30);
+const SOLIDS_LISTED_WITHIN_M: f64 = 500.0;
 /// Speed up to which a ship moves by no more than a few metres from one reply to the next.
 const PLACE_HOLDS_MPS: f64 = 100.0;
 
@@ -521,6 +526,8 @@ pub struct StaggeredPollCache {
     last_speed_mps: f64,
     last_sublight_max_mps: Option<f64>,
     cached_occluders: HashMap<String, CachedOccluder>,
+    /// The solid things around, when and from where the game listed them.
+    listed_solids: Option<(Instant, [f64; 3], Value)>,
 }
 
 impl StaggeredPollCache {
@@ -690,9 +697,25 @@ impl StaggeredPollCache {
                 self.cached_abilities = None;
                 self.last_modules_tick = None;
                 self.cached_occluders.clear();
+                self.listed_solids = None;
                 self.cached_nearby = None;
                 self.last_nearby_tick = None;
             }
+        }
+    }
+
+    /// What the game listed a moment ago from about here. The list and the shapes have to wait for each other.
+    fn solids_listed_near(&self, here: [f64; 3]) -> Option<Value> {
+        let (at, from, listed) = self.listed_solids.as_ref()?;
+        let holds = at.elapsed() < SOLIDS_LISTED_FOR && norm(sub(*from, here)) <= SOLIDS_LISTED_WITHIN_M;
+        holds.then(|| listed.clone())
+    }
+
+    /// Keeps a new list, but no empty one: after a landing it may come before the things themselves.
+    fn note_listed_solids(&mut self, here: [f64; 3], listed: &Value) {
+        let is_empty = listed["objects"].as_array().is_none_or(Vec::is_empty);
+        if !is_empty && self.solids_listed_near(here).is_none() {
+            self.listed_solids = Some((Instant::now(), here, listed.clone()));
         }
     }
 
@@ -1854,12 +1877,15 @@ async fn build_live_world_state_inner(
                     if snapshot.ship_ball_id.as_deref() == Some(sid.as_str()) {
                         return;
                     }
-                    if !objs.iter().any(|o| {
+                    match objs.iter_mut().find(|o| {
                         o["ball_id"].as_str() == Some(sid.as_str())
                             || o["ball_id"].as_u64().map(|n| n.to_string()).as_deref()
                                 == Some(sid.as_str())
                     }) {
-                        objs.push(entry);
+                        // Only the list of collision objects tells the radius.
+                        Some(known) if known["radius"].is_null() => known["radius"] = entry["radius"].clone(),
+                        Some(_) => {}
+                        None => objs.push(entry),
                     }
                 };
 
@@ -1917,16 +1943,16 @@ async fn build_live_world_state_inner(
                         }
                     }
 
-                    let has_any_before_coll = objs.iter().any(is_solid_occluder_entry);
-                    let nearest_solid_m = objs
-                        .iter()
-                        .filter(|obj| is_solid_occluder_entry(obj))
-                        .filter_map(|obj| obj["distance"].as_f64())
-                        .fold(f64::INFINITY, f64::min);
-                    if (!has_any_before_coll
-                        || (snapshot.speed <= 5.0 && nearest_solid_m > 100_000.0))
-                        && let Ok(coll) = client.call("list_collision_objects", json!({})).await
-                    {
+                    // Asked also when a wreck or a rock is near: a structure gives more shade than these.
+                    let from = snapshot.position.unwrap_or_default();
+                    let coll = match cache.as_deref().and_then(|c| c.solids_listed_near(from)) {
+                        Some(listed) => Ok(listed),
+                        None => client.call("list_collision_objects", json!({"reach": crate::solids::REACH_M})).await,
+                    };
+                    if let Ok(coll) = coll {
+                        if let Some(c) = cache.as_deref_mut() {
+                            c.note_listed_solids(from, &coll);
+                        }
                         for co in coll["objects"].as_array().into_iter().flatten() {
                             let type_name = co["type_name"].as_str().unwrap_or("");
                             let group = co["group_name"].as_str().unwrap_or("");
@@ -2002,6 +2028,7 @@ async fn build_live_world_state_inner(
     };
 
     if let (Some(ship_pos), Some(nearby)) = (snapshot.position, nearby_val) {
+        let mut listed_radii: HashMap<String, f64> = HashMap::new();
         let mut candidates: Vec<(f64, String, String, bool)> = nearby["objects"]
             .as_array()
             .into_iter()
@@ -2017,6 +2044,9 @@ async fn build_live_world_state_inner(
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| obj["ball_id"].as_u64().map(|n| n.to_string()))?;
+                if let Some(radius_m) = obj["radius"].as_f64() {
+                    listed_radii.insert(ball_id.clone(), radius_m);
+                }
                 let dist = obj["distance"].as_f64().unwrap_or(f64::INFINITY);
                 let despawnable = group.contains("Wreck") || type_name.contains("Wreck");
                 let label = if !type_name.is_empty() {
@@ -2053,7 +2083,8 @@ async fn build_live_world_state_inner(
                     continue;
                 };
                 let outline = covers.get(id).map_or(Outline::Unread, |kept| kept.outline);
-                let radius_m = body.radius.max(20.0);
+                // Inside a body the game says that its surface is 0 m away, which makes it look too small.
+                let radius_m = body.radius.max(20.0).max(listed_radii.get(id).copied().unwrap_or(0.0));
                 covers.insert(id.clone(), CachedOccluder { pos: body.center, radius_m, read_at_mps, outline });
             }
         }
@@ -2064,7 +2095,14 @@ async fn build_live_world_state_inner(
             .iter()
             .filter(|(distance_m, _, _, _)| looks_again || *distance_m <= 5_000.0)
             .map(|(_, id, _, _)| id)
-            .filter(|id| covers.get(*id).is_some_and(|kept| kept.outline == Outline::Unread))
+            .filter(|id| {
+                // A structure takes many pages, which fit together only when they are all read from one place.
+                covers.get(*id).is_some_and(|kept| {
+                    kept.outline == Outline::Unread
+                        && (snapshot.speed <= SHAPE_READ_MPS
+                            || !ghost_world::safety_filter::is_inside_hollow(ship_pos, kept.pos, kept.radius_m))
+                })
+            })
             .collect();
         if looks_again {
             unread.truncate(usize::from(snapshot.speed <= PLACE_HOLDS_MPS));
@@ -2073,7 +2111,11 @@ async fn build_live_world_state_inner(
             let radius_m = covers[id].radius_m;
             let shades = shades_behind(client, id, radius_m, ship_pos, &suns, SHADE_STANDOFF_M).await;
             let deep = |shades: Vec<ShadowCandidate>| shades.into_iter().find(|shade| shade.deep_umbra);
-            let outline = shades.map_or(Outline::Unknown, |shades| Outline::Shade(deep(shades).map(|s| s.point)));
+            let outline = match shades {
+                Some(shades) => Outline::Shade(deep(shades).map(|s| s.point)),
+                None if crate::solids::is_begun(client, id) => Outline::Unread,
+                None => Outline::Unknown,
+            };
             covers.entry(id.clone()).and_modify(|kept| kept.outline = outline);
         }
 
@@ -2081,6 +2123,10 @@ async fn build_live_world_state_inner(
             let Some(kept) = covers.get(&ball_id) else {
                 continue;
             };
+            let is_inside = ghost_world::safety_filter::is_inside_hollow(ship_pos, kept.pos, kept.radius_m);
+            if is_inside && !matches!(kept.outline, Outline::Shade(Some(_))) {
+                continue;
+            }
             let exact_shade_point = match kept.outline {
                 Outline::Shade(from_centre) => from_centre.map(|from_centre| add(kept.pos, from_centre)),
                 Outline::Unread | Outline::Unknown => None,

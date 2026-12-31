@@ -192,7 +192,7 @@ pub fn classify_object_name(type_name: &str, group_name: &str, is_hostile: bool)
 }
 
 /// All collision primitives belonging to one game object (`ball_id`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Hull {
     pub ball_id: String,
     pub type_name: String,

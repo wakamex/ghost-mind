@@ -240,6 +240,7 @@ pub fn validate_command_arguments(
             &[],
             &["target_id", "x", "y", "z", "distance", "lanterns"],
         ),
+        "list_collision_objects" => check(&[], &["reach"]),
         "get_collision_shapes" => check(
             &[],
             &["ball_id", "max_triangles", "reach", "skip_triangles"],

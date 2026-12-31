@@ -399,6 +399,15 @@ impl SafetyCalibration {
     }
 }
 
+/// Single rocks and wrecks are up to 700 m in radius, structures that a ship can be inside of 4 km and more.
+pub const HOLLOW_FROM_M: f64 = 2_000.0;
+
+/// Whether `place` is inside a hollow structure, going by the ball around it. That ball tells neither where its walls
+/// are nor where its shade is. To a ship inside, the game gives 0 m to the surface, so a radius from that is right at it.
+pub fn is_inside_hollow(place: Vec3, centre: Vec3, radius_m: f64) -> bool {
+    radius_m >= HOLLOW_FROM_M && dist(place, centre) <= radius_m + 1.0
+}
+
 /// A live static occluder discovered from current sensors (`get_collision_shapes` or
 /// `list_nearby` / `list_overview` + cached `get_direction`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

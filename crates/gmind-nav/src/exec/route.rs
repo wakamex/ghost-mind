@@ -2202,7 +2202,7 @@ async fn log_route_leg_hit(
     });
     let mut obstacle_gap_m: Option<f64> = None;
     if obstacle_ball_id.is_none()
-        && let Ok(listed) = client.call("list_collision_objects", json!({"max_distance": 500.0})).await
+        && let Ok(listed) = client.call("list_collision_objects", json!({"reach": 500.0})).await
         && let Some(nearest) = listed["objects"]
             .as_array()
             .into_iter()

@@ -5,6 +5,7 @@
 //! shadow-volume edges for Ghost Glass visualization.
 
 use crate::shapes::{Hull, Vec3, add, cross, dot, norm, normalize, scale, sub};
+use crate::thermal::star_external_temp_k;
 
 /// Options controlling solar shadow candidate selection.
 #[derive(Debug, Clone)]
@@ -72,6 +73,87 @@ pub fn is_in_shadow(sun: [f64; 3], point: [f64; 3], hulls: &[Hull]) -> bool {
 /// Returns `false` if `suns` is empty.
 pub fn is_in_shadow_all_suns(suns: &[Vec3], point: [f64; 3], hulls: &[Hull]) -> bool {
     !suns.is_empty() && suns.iter().all(|&sun| is_in_shadow(sun, point, hulls))
+}
+
+/// The shadows that a set of static hulls throws, prepared once and then asked about many points.
+///
+/// The rays to a star are taken as parallel to the one from `origin`. At a distance `r` from `origin` a
+/// shadow edge is off by at most `r * r / star distance`: 0.2 m at 50 km, with the star 15 million km away.
+pub struct ShadowScene {
+    origin: Vec3,
+    suns: Vec<SunScene>,
+}
+
+struct SunScene {
+    star: Vec3,
+    frostline_m: f64,
+    basis: SunBasis,
+    scene: PreparedScene,
+}
+
+impl ShadowScene {
+    /// `suns` holds each star's place and frostline, `hulls` and `origin` are in world metres.
+    pub fn build(origin: Vec3, suns: &[(Vec3, f64)], hulls: &[Hull]) -> Self {
+        let suns = suns
+            .iter()
+            .filter_map(|&(star, frostline_m)| {
+                let basis = SunBasis::from_sun_and_origin(star, origin)?;
+                let scene = PreparedScene::build(hulls, origin, &basis, &[], false);
+                Some(SunScene { star, frostline_m, basis, scene })
+            })
+            .collect();
+        Self { origin, suns }
+    }
+
+    /// Whether solid matter stands between `pos` and every star. A hull around `pos` shades it only
+    /// with its pieces on the way to the star, never by its bounding box.
+    pub fn is_point_shaded(&self, pos: Vec3) -> bool {
+        !self.suns.is_empty() && self.suns.iter().all(|sun| sun.shades(self.origin, pos))
+    }
+
+    /// The shade nearest to `from`, about, that reaches `margin_m` around the ship there and is `clearance_m` off
+    /// anything solid. It is `within_m`, but not where the ship is already. Unlike [`shadow_candidates`], which looks
+    /// behind the whole of each hull, this also finds the shade between the walls of a hollow structure.
+    pub fn nearest_shade(&self, from: Vec3, margin_m: f64, clearance_m: f64, within_m: f64) -> Option<Vec3> {
+        const WAYS: usize = 96;
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        let way = |i: usize| {
+            let y = 1.0 - (2 * i + 1) as f64 / WAYS as f64;
+            let (sin, cos) = (golden * i as f64).sin_cos();
+            let level = (1.0 - y * y).sqrt();
+            [cos * level, y, sin * level]
+        };
+        let is_good = |place: &Vec3| {
+            let at = sub(*place, self.origin);
+            self.suns.iter().all(|sun| {
+                let [u, v, w] = [sun.basis.u, sun.basis.v, sun.basis.w].map(|axis| dot(at, axis));
+                sun.scene.in_padded_umbra(u, v, w, margin_m)
+                    && sun.scene.min_dist_and_push(u, v, w, clearance_m).0 >= clearance_m
+            })
+        };
+        std::iter::successors(Some(250.0_f64), |far_m| Some(far_m * 1.25))
+            .take_while(|&far_m| far_m <= within_m)
+            .find_map(|far_m| (0..WAYS).map(|i| add(from, scale(way(i), far_m))).find(is_good))
+    }
+
+    /// The outside temperature at `pos` from the stars that reach it, `SHADOW_TEMP_K` when none does.
+    pub fn external_temp_k(&self, pos: Vec3) -> f64 {
+        let light: Vec<_> = self
+            .suns
+            .iter()
+            .filter(|sun| !sun.shades(self.origin, pos))
+            .map(|sun| (sun.frostline_m, norm(sub(pos, sun.star)), f64::INFINITY))
+            .collect();
+        star_external_temp_k(&light)
+    }
+}
+
+impl SunScene {
+    fn shades(&self, origin: Vec3, pos: Vec3) -> bool {
+        let at = sub(pos, origin);
+        let (u, v, w) = (dot(at, self.basis.u), dot(at, self.basis.v), dot(at, self.basis.w));
+        self.scene.has_sunward_occluder(u, v, w).is_some()
+    }
 }
 
 /// Returns ranked safe shadow candidates that are dark for EVERY star in `suns` (for binary and
@@ -347,10 +429,10 @@ enum PreparedGeom {
         inv_axes: Option<[[f64; 3]; 3]>,
         unit_axes: [(Vec3, f64); 3],
     },
+    /// A convex piece in sun axes: its outline as the sun sees it, and all its corners.
     Face {
-        poly_2d: Vec<(f64, f64)>,
-        min_w: f64,
-        max_w: f64,
+        outline: Vec<Vec3>,
+        corners: Vec<Vec3>,
     },
 }
 
@@ -442,39 +524,33 @@ impl PreparedScene {
                 if f.corners.len() < 3 {
                     continue;
                 }
-                let corners: Vec<Vec3> = f.corners.iter().map(|&p| sub(p, origin)).collect();
-                let mut umin = f64::INFINITY;
-                let mut umax = f64::NEG_INFINITY;
-                let mut vmin = f64::INFINITY;
-                let mut vmax = f64::NEG_INFINITY;
-                let mut wmin = f64::INFINITY;
-                let mut wmax = f64::NEG_INFINITY;
-                let mut pts2d = Vec::with_capacity(corners.len());
-                for &c in &corners {
-                    let u = dot(c, basis.u);
-                    let v = dot(c, basis.v);
-                    let w = dot(c, basis.w);
-                    umin = umin.min(u);
-                    umax = umax.max(u);
-                    vmin = vmin.min(v);
-                    vmax = vmax.max(v);
-                    wmin = wmin.min(w);
-                    wmax = wmax.max(w);
-                    pts2d.push((u, v));
+                let corners: Vec<Vec3> = f
+                    .corners
+                    .iter()
+                    .map(|&p| sub(p, origin))
+                    .map(|c| [dot(c, basis.u), dot(c, basis.v), dot(c, basis.w)])
+                    .collect();
+                let mut low = [f64::INFINITY; 3];
+                let mut high = [f64::NEG_INFINITY; 3];
+                for c in &corners {
+                    for axis in 0..3 {
+                        low[axis] = low[axis].min(c[axis]);
+                        high[axis] = high[axis].max(c[axis]);
+                    }
                 }
-                let poly_2d = convex_hull_2d(pts2d);
-                if poly_2d.len() < 3 {
+                let outline = convex_outline(corners.clone());
+                if outline.len() < 3 {
                     continue;
                 }
                 prims.push(PreparedPrim {
                     hull_idx,
-                    bu: 0.5 * (umin + umax),
-                    bv: 0.5 * (vmin + vmax),
-                    bw: 0.5 * (wmin + wmax),
-                    eu: 0.5 * (umax - umin),
-                    ev: 0.5 * (vmax - vmin),
-                    ew: 0.5 * (wmax - wmin),
-                    geom: PreparedGeom::Face { poly_2d, min_w: wmin, max_w: wmax },
+                    bu: 0.5 * (low[0] + high[0]),
+                    bv: 0.5 * (low[1] + high[1]),
+                    bw: 0.5 * (low[2] + high[2]),
+                    eu: 0.5 * (high[0] - low[0]),
+                    ev: 0.5 * (high[1] - low[1]),
+                    ew: 0.5 * (high[2] - low[2]),
+                    geom: PreparedGeom::Face { outline, corners },
                 });
             }
 
@@ -549,12 +625,11 @@ impl PreparedScene {
             PreparedGeom::Box { center, inv_axes, unit_axes } => {
                 ray_obb_interval(origin, self.w_axis, *center, *inv_axes, unit_axes)
             }
-            PreparedGeom::Face { poly_2d, min_w, max_w } => {
-                if point_in_convex_poly_2d(qu, qv, poly_2d) {
-                    Some((*min_w, *max_w))
-                } else {
-                    None
-                }
+            PreparedGeom::Face { outline, corners } => {
+                let start = triangle_around(qu, qv, outline)?;
+                let exit = surface_w(qu, qv, start, corners, 1.0).unwrap_or(p.bw + p.ew);
+                let entry = surface_w(qu, qv, start, corners, -1.0).unwrap_or(p.bw - p.ew);
+                Some((entry, exit))
             }
         }
     }
@@ -828,27 +903,23 @@ fn mat3_mul_vec(rows: [[f64; 3]; 3], v: Vec3) -> Vec3 {
     [dot(rows[0], v), dot(rows[1], v), dot(rows[2], v)]
 }
 
-fn convex_hull_2d(mut pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9);
+/// The outline of points as seen along their third coordinate, counterclockwise.
+fn convex_outline(mut pts: Vec<Vec3>) -> Vec<Vec3> {
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
     if pts.len() < 3 {
         return pts;
     }
-    let cross2 = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
-        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
-    };
-    let mut lower = Vec::with_capacity(pts.len());
+    let mut lower: Vec<Vec3> = Vec::with_capacity(pts.len());
     for p in &pts {
-        while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], *p) <= 0.0
-        {
+        while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], *p) <= 0.0 {
             lower.pop();
         }
         lower.push(*p);
     }
-    let mut upper = Vec::with_capacity(pts.len());
+    let mut upper: Vec<Vec3> = Vec::with_capacity(pts.len());
     for p in pts.iter().rev() {
-        while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], *p) <= 0.0
-        {
+        while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], *p) <= 0.0 {
             upper.pop();
         }
         upper.push(*p);
@@ -859,20 +930,55 @@ fn convex_hull_2d(mut pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     lower
 }
 
-fn point_in_convex_poly_2d(x: f64, y: f64, poly: &[(f64, f64)]) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
+/// Twice the area of the triangle `o`, `a`, `b` as seen along the third coordinate.
+#[inline]
+fn cross2(o: Vec3, a: Vec3, b: Vec3) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+/// The triangle of a convex outline, fanned out from its first corner, that holds `(u, v)`.
+fn triangle_around(u: f64, v: f64, outline: &[Vec3]) -> Option<[Vec3; 3]> {
+    let q = [u, v, 0.0];
+    let n = outline.len();
+    if n < 3 || (0..n).any(|i| cross2(outline[i], outline[(i + 1) % n], q) < -1e-7) {
+        return None;
     }
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        let c = (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
-        if c < -1e-7 {
-            return false;
+    let last = (1..n - 1).find(|&i| cross2(outline[0], outline[i + 1], q) <= 0.0).unwrap_or(n - 2);
+    Some([outline[0], outline[last], outline[last + 1]])
+}
+
+/// Where the line along the third coordinate through `(u, v)` leaves a convex piece: at its far side for
+/// `side` 1, at its near side for -1. Climbs from triangle to triangle of the piece's corners until none
+/// lies beyond the plane of the last one. `None` when it does not get there.
+fn surface_w(u: f64, v: f64, mut tri: [Vec3; 3], corners: &[Vec3], side: f64) -> Option<f64> {
+    // The shares of the three corners that add up to a point.
+    let shares = |tri: &[Vec3; 3], p: Vec3| {
+        let area = cross2(tri[0], tri[1], tri[2]);
+        (area.abs() > 1e-9).then(|| {
+            [cross2(tri[1], tri[2], p) / area, cross2(tri[2], tri[0], p) / area, cross2(tri[0], tri[1], p) / area]
+        })
+    };
+    let height = |tri: &[Vec3; 3], s: [f64; 3]| s[0] * tri[0][2] + s[1] * tri[1][2] + s[2] * tri[2][2];
+    for _ in 0..64 {
+        let here = shares(&tri, [u, v, 0.0])?;
+        let mut beyond: Option<(f64, Vec3, [f64; 3])> = None;
+        for &corner in corners {
+            let of = shares(&tri, corner)?;
+            let by = side * (corner[2] - height(&tri, of));
+            if by > 1e-6 && beyond.is_none_or(|(most, ..)| by > most) {
+                beyond = Some((by, corner, of));
+            }
         }
+        let Some((_, corner, of)) = beyond else {
+            return Some(height(&tri, here));
+        };
+        // The corner that gives way is the one whose share runs out first, so that the triangle keeps `(u, v)`.
+        let gone = (0..3)
+            .filter(|&i| of[i] > 1e-12)
+            .min_by(|&a, &b| (here[a].max(0.0) / of[a]).total_cmp(&(here[b].max(0.0) / of[b])))?;
+        tri[gone] = corner;
     }
-    true
+    None
 }
 
 #[cfg(test)]
@@ -1123,6 +1229,22 @@ mod tests {
     }
 
     #[test]
+    fn the_nearest_shade_inside_a_hollow_structure_is_behind_its_near_wall() {
+        let wall = |x: f64, y: f64| OrientedBox {
+            center: [x, y, 0.0],
+            axes: [[100.0, 0.0, 0.0], [0.0, 3_000.0, 0.0], [0.0, 0.0, 3_000.0]],
+        };
+        // The ship looks past the edge of the first wall. Another stands 40 km on.
+        let hull = Hull { boxes: vec![wall(-5_000.0, 0.0), wall(40_000.0, 0.0)], ..Hull::default() };
+        let (sun, ship) = ([-1.0e11, 0.0, 0.0], [0.0, 3_600.0, 0.0]);
+        let scene = ShadowScene::build(ship, &[(sun, 1.0e11)], std::slice::from_ref(&hull));
+        assert!(!scene.is_point_shaded(ship));
+        let shade = scene.nearest_shade(ship, 10.0, 100.0, 30_000.0).unwrap();
+        assert!(scene.is_point_shaded(shade) && norm(sub(shade, ship)) < 1_500.0, "{shade:?}");
+        assert!(scene.nearest_shade(ship, 10.0, 100.0, 500.0).is_none(), "none so near");
+    }
+
+    #[test]
     fn binary_star_shadow_requires_occlusion_from_every_star() {
         use crate::shapes::Sphere;
         // Synthetic binary-star system with ship near S2 and a 238 m asteroid 40 km away.
@@ -1172,5 +1294,68 @@ mod tests {
             &ShadowOptions::new(60.0),
         );
         assert!(opp_cands.is_empty(), "opposite stars must leave no single-rock shade: {opp_cands:?}");
+    }
+
+    /// A wall that leans over a ship: the part of it over the ship is sunward, its foot is not.
+    fn leaning_wall() -> Hull {
+        let corners = [-500.0, 500.0]
+            .into_iter()
+            .flat_map(|y| [[1_000.0, y, 0.0], [1_000.0, y, 20.0], [3_000.0, y, 1_000.0], [3_000.0, y, 1_020.0]])
+            .collect();
+        Hull {
+            ball_id: "wall".into(),
+            type_name: "Creche 01".into(),
+            spheres: vec![],
+            boxes: vec![],
+            faces: vec![ConvexFace { corners }],
+        }
+    }
+
+    #[test]
+    fn a_leaning_wall_shades_by_its_surface_and_not_by_its_extent() {
+        let wall = [leaning_wall()];
+        let scene = ShadowScene::build([2_000.0, 0.0, 500.0], &[([-1.0e10, 0.0, 500.0], 1.0e10)], &wall);
+        // Along x at height 500 the wall lies between 1,960 m and 2,000 m.
+        assert!(scene.is_point_shaded([2_100.0, 0.0, 500.0]), "behind the wall, though not behind its far edge");
+        assert!(!scene.is_point_shaded([1_900.0, 0.0, 500.0]), "in front of the wall, though behind its near edge");
+        assert!(!scene.is_point_shaded([1_980.0, 0.0, 500.0]), "a piece around the point is no shade");
+        assert!(!scene.is_point_shaded([2_100.0, 600.0, 500.0]), "beside the wall");
+        assert!(is_in_shadow([-1.0e10, 0.0, 500.0], [2_100.0, 0.0, 500.0], &wall));
+    }
+
+    #[test]
+    fn a_scene_is_as_warm_as_the_stars_that_reach_a_point() {
+        let wall = [leaning_wall()];
+        let (west, north) = (([-1.0e10, 0.0, 500.0], 4.0e10), ([2_000.0, 1.0e10, 500.0], 1.0e10));
+        let behind = [2_100.0, 0.0, 500.0];
+        let one = ShadowScene::build(behind, &[west], &wall);
+        assert_eq!(one.external_temp_k(behind), crate::thermal::SHADOW_TEMP_K);
+        assert!((one.external_temp_k([1_900.0, 0.0, 500.0]) - 300.0).abs() < 0.1);
+        let two = ShadowScene::build(behind, &[west, north], &wall);
+        assert!(!two.is_point_shaded(behind));
+        assert!((two.external_temp_k(behind) - 150.0).abs() < 0.1, "only the northern star reaches it");
+        assert!(!ShadowScene::build(behind, &[], &wall).is_point_shaded(behind));
+    }
+
+    #[test]
+    fn the_surface_of_a_many_cornered_piece_is_found_from_every_side() {
+        // Corners of a ball of 100 m around the origin, so that every line through it has a known length.
+        let corners: Vec<Vec3> = (0..2_000)
+            .map(|i| {
+                let (z, turn) = (1.0 - (2 * i + 1) as f64 / 2_000.0, i as f64 * 2.399_963);
+                let r = (1.0 - z * z).sqrt();
+                [100.0 * r * turn.cos(), 100.0 * r * turn.sin(), 100.0 * z]
+            })
+            .collect();
+        let outline = convex_outline(corners.clone());
+        for (u, v) in [(0.0, 0.0), (30.0, -40.0), (-70.0, 10.0), (5.0, 90.0)] {
+            let start = triangle_around(u, v, &outline).unwrap();
+            let half = f64::sqrt(10_000.0 - u * u - v * v);
+            for side in [1.0, -1.0] {
+                let w = surface_w(u, v, start, &corners, side).unwrap();
+                assert!((w - side * half).abs() < 1.5, "at {u}, {v}: {w} for {half}");
+            }
+        }
+        assert!(triangle_around(80.0, 80.0, &outline).is_none());
     }
 }

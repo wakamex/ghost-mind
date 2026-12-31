@@ -1674,6 +1674,92 @@ tier = "hunter"
         assert!(!ways.is_empty(), "ship must compute a shade point behind the monolith slab");
     }
 
+    #[tokio::test]
+    async fn a_ship_in_the_sun_inside_a_large_structure_finds_its_shade_though_a_wreck_is_near() {
+        let mut client = MockClient::new();
+        client.set_default(
+            "list_landmarks",
+            json!({"landmarks": [{"kind": "Sun", "position": [0.0, 0.0, 0.0]}]}),
+        );
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_abilities", json!({"modules": [], "ship_powered": true}));
+        client.set_default(
+            "list_nearby",
+            json!({"objects": [{"ball_id": "31", "type_name": "Assembly Wreck", "group_name": "Wreck", "distance": 12.0}]}),
+        );
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default(
+            "list_collision_objects",
+            json!({"objects": [{"ball_id": "7", "type_name": "Creche 01", "pieces": 2, "gap": 0, "radius": 47_000}]}),
+        );
+        let ship = json!({"in_space": true, "ball_id": "self", "position": [1.0e10, 0.0, 0.0], "speed": 0.0});
+        client.set_default("get_ship_state", ship.clone());
+        client.set_default(
+            "get_direction",
+            json!({"distance": 0.0, "centre_distance": 1_000.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        // A wall 5 km sunward, 6 km wide, whose edge the ship looks past.
+        let past_the_edge = json!([[-5_000, 3_600, 0], [100, 0, 0], [0, 3_000, 0], [0, 0, 3_000]]);
+        client.set_default(
+            "get_collision_shapes",
+            json!({"objects": [
+                {"ball_id": "7", "type_name": "Creche 01", "spheres": [], "boxes": [past_the_edge], "faces": []}
+            ]}),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+        let snap = snapshot_from_values(
+            &ship,
+            &json!({"external": 464.8, "internal": 470.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 0.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 1_891.0, "hull_damage": 0.0}),
+            &json!({"ships": []}),
+            &SafetyLimits::default(),
+        );
+        let ws = build_live_world_state(&mut client, &snap, &[]).await;
+        let creche = ws.occluders.iter().find(|o| o.ball_id == "7").expect("the structure is a cover");
+        let shade = creche.exact_shade_point.expect("a place between its walls");
+        let (off_m, beside_m) = (shade[0] - 1.0e10, shade[1]);
+        assert!(off_m.hypot(beside_m).hypot(shade[2]) < 2_500.0, "{off_m} {beside_m} {}", shade[2]);
+        assert!(beside_m > 600.0 && off_m > -4_900.0, "behind the wall: {off_m} {beside_m}");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn the_list_of_solid_things_is_asked_again_only_later_or_elsewhere() {
+        let mut client = MockClient::new();
+        gmind_testgame::seed_safe_space(&mut client);
+        client.set_default("get_temperature", json!({"external": 464.8, "internal": 300.0, "overheat_at": 500.0}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("list_overview", json!({"objects": []}));
+        client.set_default("get_collision_shapes", json!({"objects": []}));
+        client.set_default(
+            "get_direction",
+            json!({"distance": 0.0, "centre_distance": 1_000.0, "direction": [1.0, 0.0, 0.0]}),
+        );
+        let ship_at = |x: f64| json!({"in_space": true, "ball_id": "self", "solar_system_id": 1, "position": [x, 0.0, 0.0], "speed": 0.0});
+        let creche = json!({"ball_id": "7", "type_name": "Creche 01", "pieces": 2, "gap": 0, "radius": 47_000});
+        let mut cache = StaggeredPollCache::new();
+        let overlay = LocalOverlay::default();
+        // The empty list right after a landing does not count.
+        for (listed, x, later_s, asked) in [
+            (json!([]), 1.0e10, 0, 1),
+            (json!([creche]), 1.0e10, 1, 2),
+            (json!([creche]), 1.0e10 + 400.0, 20, 2),
+            (json!([creche]), 1.0e10 + 600.0, 1, 3),
+            (json!([creche]), 1.0e10 + 600.0, 31, 4),
+        ] {
+            tokio::time::advance(Duration::from_secs(later_s)).await;
+            client.set_default("list_collision_objects", json!({"objects": listed}));
+            client.set_default("get_ship_state", ship_at(x));
+            cache.cached_nearby = None;
+            let (snap, extras) =
+                read_live_tick_batch(&mut client, &SafetyLimits::default(), &mut cache).await.unwrap();
+            build_live_world_state_from_tick(&mut client, &snap, &extras, &overlay, &mut cache).await;
+            let lists = client.history().iter().filter(|call| call.command == "list_collision_objects").count();
+            assert_eq!(lists, asked, "at {x} m, {later_s} s after the look before");
+        }
+    }
+
+
     #[test]
     fn sunlit_overheat_margin_ignores_sunlight_that_cannot_reach_overheat_limit() {
         let limits = SafetyLimits::default();

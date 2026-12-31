@@ -182,7 +182,7 @@ async fn nearby_collision_object_within(
     max_gap_m: f64,
 ) -> Option<String> {
     let listed = client
-        .call("list_collision_objects", json!({"max_distance": 500.0}))
+        .call("list_collision_objects", json!({"reach": 500.0}))
         .await
         .ok()?;
     parse_nearby_collision_object(&listed, max_gap_m)

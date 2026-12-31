@@ -31,6 +31,7 @@ pub mod shields;
 pub mod sightings;
 pub mod signature;
 pub mod slug_core;
+pub mod solids;
 pub mod spar;
 pub mod stack_file;
 pub mod step;

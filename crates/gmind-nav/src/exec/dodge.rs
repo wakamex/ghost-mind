@@ -17,7 +17,7 @@
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot};
 use crate::sightings::ActiveSlugMeta;
 use ghost_world::flight::{DodgeProfile, Flyer, dodge_displacement_m};
-use ghost_world::safety_filter::{LiveOccluder, WorldState};
+use ghost_world::safety_filter::{LiveOccluder, WorldState, is_inside_hollow};
 use ghost_world::shapes::{Vec3, add, cross, dot, norm, normalize, scale, sub};
 use ghost_world::steer::{IncomingSlug, SLUG_EVADE_MARGIN_M, evade_incoming_slugs};
 use serde_json::{Value, json};
@@ -424,6 +424,9 @@ fn coasting_miss_m(velocity: Vec3, tau_s: f64, slug: &IncomingSlug) -> f64 {
 fn heading_clears_rocks(pos: Vec3, dir: Vec3, occluders: &[LiveOccluder]) -> bool {
     for rock in occluders {
         let to_rock = sub(rock.pos, pos);
+        if is_inside_hollow(pos, rock.pos, rock.radius_m) {
+            continue;
+        }
         let proj = dot(to_rock, dir);
         if proj <= 0.0 || proj > ROCK_CHECK_LOOKAHEAD_M + rock.radius_m {
             continue;
@@ -729,5 +732,21 @@ mod tests {
         assert_eq!((rs10, fs10), (20, 20), "sublight inside cutoff at 10 km");
         assert!(r10 <= 2 && f10 <= 2, "10 km with Leap: rest={r10}/20 flight={f10}/20");
         assert!(rs20 <= 20);
+    }
+
+    #[test]
+    fn a_heading_is_free_inside_the_ball_of_a_hollow_structure() {
+        let of = |radius_m: f64| LiveOccluder {
+            ball_id: "7".into(),
+            name: "Creche 01".into(),
+            pos: [900.0, 0.0, 0.0],
+            radius_m,
+            despawnable: false,
+            is_decor: false,
+            exact_shade_point: None,
+        };
+        assert!(heading_clears_rocks([0.0; 3], [1.0, 0.0, 0.0], &[of(47_000.0)]));
+        assert!(!heading_clears_rocks([0.0; 3], [1.0, 0.0, 0.0], &[of(300.0)]));
+        assert!(!heading_clears_rocks([0.0; 3], [1.0, 0.0, 0.0], &[of(1_000.0)]), "a rock is solid also at its edge");
     }
 }

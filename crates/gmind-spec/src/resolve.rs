@@ -1,8 +1,10 @@
 //! Live resolution of spatial targets, ship modules, abilities, what is in the hold, and anti-sun shade geometry.
 
+use crate::solids::{Shape, shape};
 use crate::step::{ModuleTarget, Target};
 use anyhow::{Context, Result, bail};
-use ghost_world::shadow::{ShadowCandidate, ShadowOptions, shadow_candidates_multi_sun};
+use ghost_world::safety_filter::{HOLLOW_FROM_M, is_inside_hollow};
+use ghost_world::shadow::{ShadowCandidate, ShadowOptions, ShadowScene, shadow_candidates_multi_sun};
 use ghost_world::shapes::{Sphere, Vec3};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -856,9 +858,11 @@ pub const SHADE_GAP_M: f64 = 1.0;
 /// How far the shade reaches at least around a point in its deep umbra: past where the flight ends and what a
 /// place read in flight is off.
 const SHADE_MARGIN_M: f64 = 10.0;
+/// How far around the ship a hollow body is searched for shade.
+const HOLLOW_SEARCH_M: f64 = 30_000.0;
 
 /// The shades of a body by its real outline, each `point` from its centre and `clearance_m` behind it, the one
-/// nearest to the body first. `None` when the game has no outline of it. The ship is at `here`, slow or at rest.
+/// nearest to the body first. `None` when the game has no outline of it, or not all of it was read and what was has none. The ship is at `here`, slow or at rest.
 pub async fn shades_behind(
     client: &mut impl GhostClient,
     ball_id: &str,
@@ -867,9 +871,17 @@ pub async fn shades_behind(
     suns: &[Vec3],
     clearance_m: f64,
 ) -> Option<Vec<ShadowCandidate>> {
-    let args = json!({"ball_id": ball_id, "reach": 5_000.0});
-    let raw = client.call("get_collision_shapes", args).await.ok()?;
-    let hulls = ghost_world::shapes::parse_collision_shapes_world(&raw, here).ok()?;
+    let (hulls, known_m) = if radius_m < HOLLOW_FROM_M {
+        let args = json!({"ball_id": ball_id, "reach": 5_000.0});
+        let raw = client.call("get_collision_shapes", args).await.ok()?;
+        (ghost_world::shapes::parse_collision_shapes_world(&raw, here).ok()?, f64::INFINITY)
+    } else {
+        // One page at a time, so that who watches over the ship does not wait for all of a large structure.
+        match shape(client, ball_id, radius_m, &mut 1).await.ok()? {
+            Shape::Whole(hull) => (vec![(*hull).clone()], f64::INFINITY),
+            Shape::Near { hull, known_m } => (vec![hull], known_m),
+        }
+    };
     if hulls.is_empty() {
         return None;
     }
@@ -877,6 +889,25 @@ pub async fn shades_behind(
     let way = client.call("get_direction", json!({"ball_id": ball_id})).await.ok()?;
     let centre = place_told(&way, here)?.center;
     let sun = suns.iter().copied().min_by(|a, b| norm(sub(*a, centre)).total_cmp(&norm(sub(*b, centre))))?;
+    if is_inside_hollow(here, centre, radius_m) {
+        // The shade nearest to the ship is between the walls.
+        let suns: Vec<_> = suns.iter().map(|&sun| (sun, 1.0)).collect();
+        let scene = ShadowScene::build(here, &suns, &hulls);
+        let within_m = HOLLOW_SEARCH_M.min(known_m - clearance_m);
+        let shade = scene.nearest_shade(here, SHADE_MARGIN_M, clearance_m, within_m);
+        if shade.is_none() && known_m.is_finite() {
+            return None;
+        }
+        let shade = shade.map(|point| ShadowCandidate {
+            ball_id: ball_id.to_owned(),
+            type_name: hulls[0].type_name.clone(),
+            point: sub(point, centre),
+            distance_m: norm(sub(point, here)),
+            clearance_m,
+            deep_umbra: true,
+        });
+        return Some(shade.into_iter().collect());
+    }
     // Seen from the sunny side, the nearest shade is the one right behind the body.
     let before = add(centre, scale(normalize(sub(sun, centre))?, radius_m + 10_000.0));
     let options = ShadowOptions {
