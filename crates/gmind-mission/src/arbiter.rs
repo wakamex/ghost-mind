@@ -3898,7 +3898,14 @@ async fn execute_arbiter_command_other(
                 "distance": distance,
                 "go_around": go_around,
             });
-            order_flight(client, flight).await
+            match order_flight(client, flight.clone()).await {
+                Ok(res) => Ok(res),
+                Err(_) if options.has_pending_beam_stops() => {
+                    options.drain_pending_beam_stops(client).await;
+                    order_flight(client, flight).await
+                }
+                Err(err) => Err(err),
+            }
         }
         ShipCommand::DeactivateLeap => {
             let leap_id = crate::exec::leap::kept_online_leap_id(
@@ -3914,6 +3921,7 @@ async fn execute_arbiter_command_other(
         ShipCommand::EscapeCast => {
             let label = Box::pin(cast_away(client, &world.ws, options)).await?;
             let _ = client.call("stop", json!({})).await;
+            options.drain_pending_beam_stops(client).await;
             if let Some(ref sink) = options.log {
                 sink.write("decision", "escape_cast", json!({"action": label}));
             }

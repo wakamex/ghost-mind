@@ -489,18 +489,33 @@ pub async fn evaluate_guard_chain(
 }
 
 /// Executes a Cast hop to a concrete 3D point or `target_id` during emergency escape.
+/// If the server refuses while deferred mining beams are still lit, stops those beams and retries.
 async fn execute_escape_cast(
     client: &mut impl GhostClient,
     args: Value,
     options: &RunOptions,
 ) -> Result<()> {
-    Box::pin(crate::exec::cast::execute_cast_escape_sequence(
+    match Box::pin(crate::exec::cast::execute_cast_escape_sequence(
         client,
-        args,
+        args.clone(),
         "escape_cast",
         options,
     ))
     .await
+    {
+        Ok(()) => Ok(()),
+        Err(err) if options.has_pending_beam_stops() && !err.is::<Interrupted>() => {
+            options.drain_pending_beam_stops(client).await;
+            Box::pin(crate::exec::cast::execute_cast_escape_sequence(
+                client,
+                args,
+                "escape_cast",
+                options,
+            ))
+            .await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Checks whether a parsed cast quote is clean and safe to commit (ready verdict under

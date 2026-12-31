@@ -859,7 +859,9 @@ pub async fn run_arbiter_daemon_session(
             Session::begin(client, Some(config), stack, options, reconnects, signals, heartbeat)
         })
         .await;
-        gmind_spec::run_options::on_heap(|| session.run()).await
+        let res = gmind_spec::run_options::on_heap(|| session.run()).await;
+        session.options.drain_pending_beam_stops(session.client).await;
+        res
     };
     beats.beat_while(owner).await
 }
@@ -877,6 +879,7 @@ pub(crate) async fn fly(
     let mut session = Session::begin(client, None, stack, options, 0, signals, heartbeat).await;
     session.state.goals = goals;
     let ended = Box::pin(session.run()).await;
+    session.options.drain_pending_beam_stops(session.client).await;
     if session.state.goals.is_empty() && session.outcome.as_ref().is_some_and(|outcome| outcome.failed.is_empty()) {
         // The missions are done, but the ship may not be out of danger.
         ended.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
@@ -2091,6 +2094,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let mut options = options.clone();
         options.signals.get_or_insert_with(|| Arc::clone(&signals));
         options.stack_file = stack.path.clone();
+        options.defer_beam_stops_on_escape = options.auto_escape;
         let mut state = ArbiterState::default();
         let mut atlas = options.atlas.take();
         if let Some(daemon) = daemon {
@@ -7244,6 +7248,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     tick.base_hull = dmg;
                 }
                 self.end_escape(&tick.world, drop_foreground, &contact_label);
+                self.options.drain_pending_beam_stops(self.client).await;
             }
         }
     }
@@ -10880,6 +10885,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             self.escape_route = None;
         }
+        if !self.escape.active && self.options.has_pending_beam_stops() && self.client.holds_lease() {
+            self.options.drain_pending_beam_stops(self.client).await;
+        }
         // One mission alone keeps it to its end.
         let mut under_way = self.daemon.is_none()
             || !winners.is_empty()
@@ -11768,7 +11776,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     "distance": dist,
                     "go_around": false,
                 });
-                match crate::exec::nav::order_flight(self.client, flight).await {
+                let order = match crate::exec::nav::order_flight(self.client, flight.clone()).await {
+                    Ok(res) => Ok(res),
+                    Err(_) if self.options.has_pending_beam_stops() => {
+                        self.options.drain_pending_beam_stops(self.client).await;
+                        crate::exec::nav::order_flight(self.client, flight).await
+                    }
+                    Err(err) => Err(err),
+                };
+                match order {
                     Ok(_) => {
                         route.current = Some(next);
                         self.ordered_flight = Some((next_wp, false));
@@ -13140,7 +13156,13 @@ impl LeapUnderWay {
                 script_order_wake: false,
             };
         }
-        let state = self.leg.look(client).await;
+        let mut state = self.leg.look(client).await;
+        if (matches!(&state, Ok(LegState::Refused(_))) || state.is_err())
+            && options.has_pending_beam_stops()
+        {
+            options.drain_pending_beam_stops(client).await;
+            state = self.leg.look(client).await;
+        }
         self.coasts = matches!(state, Ok(LegState::Coasting(_)));
         match state {
             Ok(LegState::Flying(wait) | LegState::Coasting(wait)) => {

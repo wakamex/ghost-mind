@@ -847,6 +847,14 @@ pub struct RunOptions {
     pub reserved_cargo_fuel_kg: f64,
     /// Which running game client this is, by the id in its registry entry. One that starts again gets another.
     pub instance_id: Option<String>,
+    /// When true (set by `Session` when `auto_escape` is enabled), a multi-laser cut interrupted by
+    /// danger defers its `stop_mining` calls into `pending_beam_stops` so the escape's first order
+    /// goes out immediately instead of waiting behind sequential 3 s `stop_mining` settle windows.
+    pub defer_beam_stops_on_escape: bool,
+    /// Mining laser module IDs left lit when a multi-laser cut broke off for an emergency escape.
+    /// Drained once the ship has escaped, or immediately if the server refuses an escape order while
+    /// beams are lit.
+    pub pending_beam_stops: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl Default for RunOptions {
@@ -913,6 +921,8 @@ impl Default for RunOptions {
             gun_power: Arc::default(),
             reserved_cargo_fuel_kg: 0.0,
             instance_id: None,
+            defer_beam_stops_on_escape: false,
+            pending_beam_stops: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -942,6 +952,41 @@ impl RunOptions {
     pub fn stranger_escape_suppressed(&self) -> bool {
         self.policy_suppress_stranger_escape
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Queues lit mining laser IDs to be stopped after the escape's first order has gone out (or
+    /// immediately on escape refusal fallback).
+    pub fn defer_beam_stops(&self, module_ids: Vec<Value>) {
+        if module_ids.is_empty() {
+            return;
+        }
+        let Ok(mut pending) = self.pending_beam_stops.lock() else {
+            return;
+        };
+        for id in module_ids {
+            if !pending.contains(&id) {
+                pending.push(id);
+            }
+        }
+    }
+
+    /// True when one or more mining lasers are still awaiting deferred `stop_mining` cleanup.
+    pub fn has_pending_beam_stops(&self) -> bool {
+        self.pending_beam_stops
+            .lock()
+            .is_ok_and(|pending| !pending.is_empty())
+    }
+
+    /// Stops every deferred mining laser in `pending_beam_stops`, clearing the queue first so
+    /// the lock is never held across an `.await`.
+    pub async fn drain_pending_beam_stops(&self, client: &mut impl gmind_client::GhostClient) {
+        let ids: Vec<Value> = match self.pending_beam_stops.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => return,
+        };
+        for id in ids {
+            let _ = client.call("stop_mining", json!({"module_id": id})).await;
+        }
     }
 
     /// Re-evaluates the attached mission `on_stranger`/`on_escape` hook against `snap`, updating

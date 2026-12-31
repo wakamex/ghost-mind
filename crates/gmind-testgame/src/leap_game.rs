@@ -958,6 +958,11 @@ pub struct LeapGame {
     pub holds_back: bool,
     /// When it has answered the last order on the hold.
     hold_free_s: f64,
+    /// When the client's single command worker finishes settling the latest `stop_mining`.
+    stop_mining_free_s: f64,
+    /// When true, `fly_to`, `activate_module`, `cast_plot`, and `cast_commit` fail with `refused`
+    /// while any mining beam is still lit (tests escape refusal fallback).
+    pub refuse_leave_with_beams: bool,
     /// When the client loses the server.
     pub lost_s: f64,
     /// The phase shown while no cast is under way.
@@ -1351,6 +1356,8 @@ impl LeapGame {
             hold_slow_s: 0.0,
             holds_back: true,
             hold_free_s: 0.0,
+            stop_mining_free_s: 0.0,
+            refuse_leave_with_beams: false,
             lost_s: f64::INFINITY,
             phase: None,
             dud: false,
@@ -2450,8 +2457,17 @@ impl LeapGame {
         if let Some(reply) = reply {
             return Some(reply);
         }
-        let leaves = matches!(command, "fly_to" | "activate_module" | "cast_plot");
-        assert!(!leaves || self.beams.is_empty(), "{command} with the beam on");
+        let leaves = matches!(command, "fly_to" | "activate_module" | "cast_plot" | "cast_commit");
+        if leaves && !self.beams.is_empty() {
+            if self.refuse_leave_with_beams {
+                return Some(Err(anyhow!(GameError::new(
+                    -32000,
+                    "refused",
+                    format!("{command} refused while mining beams are active"),
+                ))));
+            }
+            assert!(self.lasers.len() > 1, "{command} with the beam on");
+        }
         let ship_speed = norm(self.velocity);
         let at = |axis: &str| args[axis].as_f64().unwrap();
         Some(Ok(match command {
@@ -3491,6 +3507,8 @@ fn is_batchable_read(command: &str) -> bool {
 async fn call_batch_on(link: &mut impl Reach, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
     // A batch counts as one request more than it has calls.
     take_requests(link, calls.len() + 1).await;
+    let held_s = link.on(|game, _| game.stop_mining_wait_s());
+    pass_on(link, held_s).await;
     hear(link).await?;
     // The replies tell how it was when the game got the question; the game accepts only read-only calls in a batch.
     let mut replies = Vec::new();
@@ -3653,15 +3671,28 @@ impl LeapGame {
         }
     }
 
-    /// How long the client holds back a command.
+    /// How long the client holds back a command. `stop_mining` runs inside the client's single
+    /// `Bridge.pump_one` worker and blocks every other command across all links until it settles.
     fn holds_back_s(&mut self, command: &str, args: &Value) -> f64 {
         let takes_s = self.takes_s(command, args);
-        if matches!(command, "loot" | "refuel" | "jettison" | "start_job" | "collect_output" | "stack_all") {
-            self.hold_free_s = self.time_s + takes_s;
-        } else if self.holds_back && takes_s != READ_S {
-            return (self.hold_free_s - self.time_s).max(0.0);
+        let stop_wait_s = self.stop_mining_wait_s();
+        if command == "stop_mining" {
+            self.stop_mining_free_s = self.time_s + stop_wait_s + takes_s;
+            return stop_wait_s;
         }
-        0.0
+        let hold_wait_s = if matches!(command, "loot" | "refuel" | "jettison" | "start_job" | "collect_output" | "stack_all") {
+            self.hold_free_s = self.time_s + takes_s;
+            0.0
+        } else if self.holds_back && takes_s != READ_S {
+            (self.hold_free_s - self.time_s).max(0.0)
+        } else {
+            0.0
+        };
+        stop_wait_s.max(hold_wait_s)
+    }
+
+    fn stop_mining_wait_s(&self) -> f64 {
+        (self.stop_mining_free_s - self.time_s).max(0.0)
     }
 
     fn answer(&mut self, command: &str, arguments: Value) -> Result<Value> {

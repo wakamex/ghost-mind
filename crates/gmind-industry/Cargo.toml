@@ -8,7 +8,6 @@ description = "Crafting, fitting, Creche, harvesting, mining beam, and pickup st
 
 [dependencies]
 anyhow.workspace = true
-futures-util.workspace = true
 ghost-world = { path = "../ghost-world" }
 gmind-client = { path = "../gmind-client" }
 gmind-nav = { path = "../gmind-nav" }

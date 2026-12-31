@@ -5,7 +5,7 @@
 pub use gmind_spec::run_options::{Faces, Rock};
 
 use crate::exec::ExecContext;
-use crate::exec::escape::break_off;
+use crate::exec::escape::{Interrupted, break_off};
 use crate::exec::gate::{check_signals, check_step_snapshot};
 use crate::exec::harvest::tell_parked_from_moving;
 use crate::exec::pace::{Patience, SOON, up_to, wait_for};
@@ -189,19 +189,27 @@ pub async fn cut_many(
         let zones = &options.overlay.avoid_zones;
         let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(aim), zones).await;
         ensure_certified("harvest", start)?;
-        if beam.turn_on(client, ctx).await? {
-            match beam.hold(client, length, ctx).await {
+        match beam.turn_on(client, ctx).await {
+            Ok(true) => match beam.hold(client, length, ctx).await {
                 Ok(held) => {
-                    beam.stop_all_normal(client, ctx).await?;
+                    if let Err(err) = beam.stop_all_normal(client, ctx).await {
+                        beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
+                        return Err(err);
+                    }
                     cut = held;
                 }
                 Err(err) => {
-                    beam.stop_all_urgent(client).await;
+                    beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
                     return Err(err);
                 }
+            },
+            Ok(false) => {
+                cut.used_up = true;
             }
-        } else {
-            cut.used_up = true;
+            Err(err) => {
+                beam.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
+                return Err(err);
+            }
         }
     }
     let lasers_fired = beam.ever_lit_count();
@@ -240,49 +248,44 @@ impl Beam<'_> {
         }
     }
 
-    /// Stops every lit laser concurrently over `client` and companion `beside()` connections so
-    /// escaping from danger waits for at most one `stop_mining` settle window instead of N
-    /// sequential stops. Falls back to sequential stops on single-connection clients.
+    /// Stops every lit laser sequentially on `client` (used for non-escape errors or when no outer
+    /// session owns deferred cleanup).
     async fn stop_all_urgent(&mut self, client: &mut impl GhostClient) {
-        let lit_indices: Vec<usize> = (0..self.lasers.len()).filter(|&i| self.lit[i]).collect();
-        if lit_indices.is_empty() {
-            return;
-        }
-        if lit_indices.len() == 1 {
-            self.stop_one(client, lit_indices[0]).await;
-            return;
-        }
-        let mut extras = Vec::with_capacity(lit_indices.len() - 1);
-        for _ in 1..lit_indices.len() {
-            match client.beside().await {
-                Ok(link) => extras.push(link),
-                Err(_) => break,
-            }
-        }
-        if extras.is_empty() {
-            for idx in lit_indices {
-                self.stop_one(client, idx).await;
-            }
-            return;
-        }
-        let wave_size = 1 + extras.len();
-        for chunk in lit_indices.chunks(wave_size) {
-            let primary_id = self.lasers[chunk[0]].clone();
-            let extra_ids: Vec<Value> = chunk[1..].iter().map(|&idx| self.lasers[idx].clone()).collect();
-            for &idx in chunk {
-                self.lit[idx] = false;
-                self.lit_since[idx] = None;
-            }
-            let primary = client.call("stop_mining", json!({"module_id": primary_id}));
-            let others = extras.iter_mut().zip(extra_ids).map(|(link, id)| async move {
-                let _ = link.call("stop_mining", json!({"module_id": id})).await;
-            });
-            let _ = futures_util::future::join(primary, futures_util::future::join_all(others)).await;
+        for idx in 0..self.lasers.len() {
+            self.stop_one(client, idx).await;
         }
     }
 
-    /// Stops every lit laser at a normal cut finish, running stops concurrently across `beside()`
-    /// links when available and checking danger/signals between sequential stops (and after stopping).
+    /// Handles lit lasers when an error aborts a cut.
+    ///
+    /// On a danger break-off (`Interrupted`) inside a session with `auto_escape` on a multi-laser
+    /// ship, defers `stop_mining` to `ctx.options.pending_beam_stops` so the escape's first order
+    /// goes out immediately instead of queueing behind sequential 3 s `stop_mining` settle windows
+    /// in the game client's single command worker. Single-laser fits stop their one beam as before,
+    /// and non-escape errors (or bare calls outside a session) stop every lit laser right away.
+    async fn stop_or_defer_for_escape(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &ExecContext<'_>,
+        is_interrupted: bool,
+    ) {
+        if is_interrupted && ctx.options.defer_beam_stops_on_escape && self.lasers.len() > 1 {
+            let mut deferred = Vec::new();
+            for idx in 0..self.lasers.len() {
+                if self.lit[idx] {
+                    deferred.push(self.lasers[idx].clone());
+                    self.lit[idx] = false;
+                    self.lit_since[idx] = None;
+                }
+            }
+            ctx.options.defer_beam_stops(deferred);
+        } else {
+            self.stop_all_urgent(client).await;
+        }
+    }
+
+    /// Stops every lit laser at a normal cut finish, checking danger/signals between sequential
+    /// stops and after stopping.
     async fn stop_all_normal(
         &mut self,
         client: &mut impl GhostClient,
@@ -296,44 +299,12 @@ impl Beam<'_> {
             self.stop_one(client, lit_indices[0]).await;
             return Ok(());
         }
-        let mut extras = Vec::with_capacity(lit_indices.len() - 1);
-        for _ in 1..lit_indices.len() {
-            match client.beside().await {
-                Ok(link) => extras.push(link),
-                Err(_) => break,
+        for (pos, idx) in lit_indices.into_iter().enumerate() {
+            if pos > 0 {
+                self.check_danger(client, ctx, true).await?;
             }
+            self.stop_one(client, idx).await;
         }
-        if extras.is_empty() {
-            for (pos, idx) in lit_indices.into_iter().enumerate() {
-                if pos > 0 {
-                    self.check_danger(client, ctx, true).await?;
-                }
-                self.stop_one(client, idx).await;
-            }
-            self.check_danger(client, ctx, true).await?;
-            return Ok(());
-        }
-        let wave_size = 1 + extras.len();
-        for (wave_idx, chunk) in lit_indices.chunks(wave_size).enumerate() {
-            if wave_idx > 0
-                && let Err(err) = self.check_danger(client, ctx, true).await
-            {
-                drop(extras);
-                return Err(err);
-            }
-            let primary_id = self.lasers[chunk[0]].clone();
-            let extra_ids: Vec<Value> = chunk[1..].iter().map(|&idx| self.lasers[idx].clone()).collect();
-            for &idx in chunk {
-                self.lit[idx] = false;
-                self.lit_since[idx] = None;
-            }
-            let primary = client.call("stop_mining", json!({"module_id": primary_id}));
-            let others = extras.iter_mut().zip(extra_ids).map(|(link, id)| async move {
-                let _ = link.call("stop_mining", json!({"module_id": id})).await;
-            });
-            let _ = futures_util::future::join(primary, futures_util::future::join_all(others)).await;
-        }
-        drop(extras);
         self.check_danger(client, ctx, true).await?;
         Ok(())
     }
@@ -673,7 +644,7 @@ impl Beam<'_> {
                 return Err(err).context("start_mining failed");
             }
             if let Err(err) = check_signals(client, ctx.options, &ctx.limits, "harvest", false).await {
-                self.stop_all_urgent(client).await;
+                self.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
                 return Err(err);
             }
         }
@@ -697,7 +668,7 @@ impl Beam<'_> {
 
     /// Checks signals and refreshes the safety snapshot when due or when a Pipe 1 combat hit/lock
     /// arrived while `stands_raiders` defers blind `check_signals` cuts to `check_step_snapshot`.
-    /// Stops every lit laser urgently before returning any abort error.
+    /// Stops or defers lit lasers before returning any abort error.
     async fn check_danger(
         &mut self,
         client: &mut impl GhostClient,
@@ -705,7 +676,7 @@ impl Beam<'_> {
         between_orders: bool,
     ) -> Result<()> {
         if let Err(err) = check_signals(client, ctx.options, &ctx.limits, "harvest", false).await {
-            self.stop_all_urgent(client).await;
+            self.stop_or_defer_for_escape(client, ctx, err.is::<Interrupted>()).await;
             return Err(err);
         }
         let combat_pending = ctx
@@ -725,7 +696,7 @@ impl Beam<'_> {
             &ctx.limits,
             ctx.options,
         ) {
-            self.stop_all_urgent(client).await;
+            self.stop_or_defer_for_escape(client, ctx, true).await;
             let label = "aborted during harvest";
             return Err(break_off(client, label, &reasons).await);
         }

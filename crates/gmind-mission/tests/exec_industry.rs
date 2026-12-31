@@ -267,8 +267,42 @@ mod beam_tests {
         )
         .unwrap();
 
-        // 1. With 3 s per start_mining and stop_mining, five lit lasers escape no later than one
-        //    laser because stop_all_urgent stops all five concurrently over beside() connections.
+        // 0. LeapGame models Bridge.pump_one's single command worker: five stop_mining calls sent
+        //    concurrently across five beside() links serialize to >= 15 s (5 x 3 s), not 3 s.
+        let mut serialized = asteroid(1_505.0);
+        serialized.fit_lasers(&lasers);
+        serialized.mining_order_s = Some(3.0);
+        let serialized_s = serialized
+            .share(async |mut l0| {
+                l0.try_claim("test", 60).await.unwrap();
+                for id in lasers {
+                    l0.call("start_mining", json!({"module_id": id, "ball_id": "rock-1", "x": 0.0, "y": 0.0, "z": 0.0}))
+                        .await
+                        .unwrap();
+                }
+                let mut l1 = l0.beside().await.unwrap();
+                let mut l2 = l0.beside().await.unwrap();
+                let mut l3 = l0.beside().await.unwrap();
+                let mut l4 = l0.beside().await.unwrap();
+                let started = tokio::time::Instant::now();
+                let _ = tokio::join!(
+                    l0.call("stop_mining", json!({"module_id": 106})),
+                    l1.call("stop_mining", json!({"module_id": 201})),
+                    l2.call("stop_mining", json!({"module_id": 202})),
+                    l3.call("stop_mining", json!({"module_id": 203})),
+                    l4.call("stop_mining", json!({"module_id": 204})),
+                );
+                started.elapsed().as_secs_f64()
+            })
+            .await;
+        assert!(
+            serialized_s >= 14.5,
+            "LeapGame must serialize stop_mining across links (single worker), took {serialized_s:.2} s"
+        );
+
+        // 1. With 3 s per start_mining and stop_mining and single-worker serialization, five lit
+        //    lasers send the escape's cast_plot BEFORE stopping the beams (strictly faster than
+        //    one laser waiting on its stop), then drain all five deferred stops once escaped.
         let mut one = asteroid(1_505.0);
         one.fit_cast_gear();
         one.mining_order_s = Some(3.0);
@@ -295,12 +329,31 @@ mod beam_tests {
         let five_escape_s = five.cast_plot_times_s[0];
 
         assert_eq!(five.peak_concurrent_beams, 5);
-        assert_eq!(five.active_beams(), 0, "all five lasers must be stopped before escape");
+        assert_eq!(five.active_beams(), 0, "all five deferred lasers must stop after escape");
         assert_eq!(five.beams_stopped.len(), 5);
+        assert_eq!(five.casts.len(), 1);
         assert!(
             five_escape_s <= one_escape_s + 0.1,
             "five-laser escape ({five_escape_s:.2} s) must not lag one-laser escape ({one_escape_s:.2} s)"
         );
+
+        // 1b. If the server refuses cast_plot while beams are lit, escape falls back to stopping
+        //     all deferred beams and retries cast_plot so the ship still escapes cleanly.
+        let mut refused = asteroid(1_505.0);
+        refused.fit_cast_gear();
+        refused.fit_lasers(&lasers);
+        refused.mining_order_s = Some(3.0);
+        refused.refuse_leave_with_beams = true;
+        refused.hits = vec![(20.0, 30.0)];
+        let ref_opts = RunOptions { signals: Some(refused.signals.clone()), ..RunOptions::default() };
+        let ref_err = refused
+            .share(async |mut link| Box::pin(gmind_mission::runner::run_mission(&mut link, &mission, &ref_opts)).await)
+            .await
+            .unwrap_err();
+        assert!(format!("{ref_err:#}").contains("displaced by escape Hit"), "{ref_err:#}");
+        assert_eq!(refused.casts.len(), 1, "fallback after beam-lit refusal must still escape");
+        assert_eq!(refused.active_beams(), 0);
+        assert_eq!(refused.beams_stopped.len(), 5);
 
         // 2. A hit arriving during the second of five 3 s starts is acted on before the third start.
         let mut mid_start = asteroid(1_505.0);
@@ -324,7 +377,7 @@ mod beam_tests {
         assert_eq!(mid_start.active_beams(), 0);
         assert_eq!(mid_start.casts.len(), 1);
 
-        // 3. Single-connection normal finish checks signals between sequential stops and stops all five.
+        // 3. Normal finish checks signals between sequential stops and stops all five.
         let mut seq_stop = asteroid(1_505.0);
         seq_stop.fit_lasers(&lasers);
         seq_stop.mining_order_s = Some(3.0);
