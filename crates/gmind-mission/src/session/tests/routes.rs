@@ -119,9 +119,15 @@ fn fly_all(leaps: &[FlownLeap]) -> Vec<Outcome> {
 fn losses(before: &[Outcome], now: &[Outcome]) -> Vec<String> {
     let mut losses = Vec::new();
     let (mut before_s, mut now_s) = (0.0, 0.0);
+    let injuries = |flown: &[Outcome]| flown.iter().map(|outcome| outcome.injuries).sum::<f64>();
+    let (injuries_before, injuries_now) = (injuries(before), injuries(now));
+    if injuries_now > injuries_before * SLOWER {
+        losses.push(format!("all routes cost {injuries_now:.0} injuries instead of {injuries_before:.0}"));
+    }
     for (number, (was, is)) in before.iter().zip(now).enumerate() {
         // Also where the ship did not get there: a refusal in shade is better than a try that burns the pilot.
-        if is.injuries > was.injuries {
+        // One more is no loss: macOS rounds a sine otherwise than Linux, which moves a flight by a moment.
+        if is.injuries > was.injuries + 1.0 {
             losses.push(format!("route {number} costs {:.0} injuries instead of {:.0}", is.injuries, was.injuries));
         }
         let Some(was_s) = was.trip_s else { continue };
@@ -165,8 +171,14 @@ fn a_lost_or_more_harmful_or_slower_route_counts_as_a_loss() {
     let outcome = |trip_s: Option<f64>, injuries: f64| Outcome { trip_s, injuries, peak_k: 400.0, refused: None };
     let before = [outcome(Some(100.0), 0.0), outcome(None, 0.0), outcome(Some(50.0), 2.0)];
     assert_eq!(losses(&before, &before), Vec::<String>::new());
-    let now = [outcome(None, 0.0), outcome(None, 9.0), outcome(Some(60.0), 3.0)];
+    let now = [outcome(None, 0.0), outcome(None, 9.0), outcome(Some(60.0), 4.0)];
     let told = losses(&before, &now);
-    let expected = ["route 0 is lost", "route 1 costs 9", "route 2 costs 3", "the routes that both reach take 60 s"];
-    assert!(told.len() == 4 && told.iter().zip(expected).all(|(told, start)| told.starts_with(start)), "{told:?}");
+    let expected = [
+        "all routes cost 13 injuries",
+        "route 0 is lost",
+        "route 1 costs 9",
+        "route 2 costs 4",
+        "the routes that both reach take 60 s",
+    ];
+    assert!(told.len() == expected.len() && told.iter().zip(expected).all(|(told, start)| told.starts_with(start)), "{told:?}");
 }
