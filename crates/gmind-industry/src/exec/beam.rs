@@ -190,9 +190,16 @@ pub async fn cut_many(
         let start = certify_start_mining_live(client, &beam.snap, ball_id, beam.target(aim), zones).await;
         ensure_certified("harvest", start)?;
         if beam.turn_on(client, ctx).await? {
-            let held = beam.hold(client, length, ctx).await;
-            beam.stop_all(client).await;
-            cut = held?;
+            match beam.hold(client, length, ctx).await {
+                Ok(held) => {
+                    beam.stop_all_normal(client, ctx).await?;
+                    cut = held;
+                }
+                Err(err) => {
+                    beam.stop_all_urgent(client).await;
+                    return Err(err);
+                }
+            }
         } else {
             cut.used_up = true;
         }
@@ -233,10 +240,102 @@ impl Beam<'_> {
         }
     }
 
-    async fn stop_all(&mut self, client: &mut impl GhostClient) {
-        for idx in 0..self.lasers.len() {
-            self.stop_one(client, idx).await;
+    /// Stops every lit laser concurrently over `client` and companion `beside()` connections so
+    /// escaping from danger waits for at most one `stop_mining` settle window instead of N
+    /// sequential stops. Falls back to sequential stops on single-connection clients.
+    async fn stop_all_urgent(&mut self, client: &mut impl GhostClient) {
+        let lit_indices: Vec<usize> = (0..self.lasers.len()).filter(|&i| self.lit[i]).collect();
+        if lit_indices.is_empty() {
+            return;
         }
+        if lit_indices.len() == 1 {
+            self.stop_one(client, lit_indices[0]).await;
+            return;
+        }
+        let mut extras = Vec::with_capacity(lit_indices.len() - 1);
+        for _ in 1..lit_indices.len() {
+            match client.beside().await {
+                Ok(link) => extras.push(link),
+                Err(_) => break,
+            }
+        }
+        if extras.is_empty() {
+            for idx in lit_indices {
+                self.stop_one(client, idx).await;
+            }
+            return;
+        }
+        let wave_size = 1 + extras.len();
+        for chunk in lit_indices.chunks(wave_size) {
+            let primary_id = self.lasers[chunk[0]].clone();
+            let extra_ids: Vec<Value> = chunk[1..].iter().map(|&idx| self.lasers[idx].clone()).collect();
+            for &idx in chunk {
+                self.lit[idx] = false;
+                self.lit_since[idx] = None;
+            }
+            let primary = client.call("stop_mining", json!({"module_id": primary_id}));
+            let others = extras.iter_mut().zip(extra_ids).map(|(link, id)| async move {
+                let _ = link.call("stop_mining", json!({"module_id": id})).await;
+            });
+            let _ = futures_util::future::join(primary, futures_util::future::join_all(others)).await;
+        }
+    }
+
+    /// Stops every lit laser at a normal cut finish, running stops concurrently across `beside()`
+    /// links when available and checking danger/signals between sequential stops (and after stopping).
+    async fn stop_all_normal(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<()> {
+        let lit_indices: Vec<usize> = (0..self.lasers.len()).filter(|&i| self.lit[i]).collect();
+        if lit_indices.is_empty() {
+            return Ok(());
+        }
+        if lit_indices.len() == 1 {
+            self.stop_one(client, lit_indices[0]).await;
+            return Ok(());
+        }
+        let mut extras = Vec::with_capacity(lit_indices.len() - 1);
+        for _ in 1..lit_indices.len() {
+            match client.beside().await {
+                Ok(link) => extras.push(link),
+                Err(_) => break,
+            }
+        }
+        if extras.is_empty() {
+            for (pos, idx) in lit_indices.into_iter().enumerate() {
+                if pos > 0 {
+                    self.check_danger(client, ctx, true).await?;
+                }
+                self.stop_one(client, idx).await;
+            }
+            self.check_danger(client, ctx, true).await?;
+            return Ok(());
+        }
+        let wave_size = 1 + extras.len();
+        for (wave_idx, chunk) in lit_indices.chunks(wave_size).enumerate() {
+            if wave_idx > 0
+                && let Err(err) = self.check_danger(client, ctx, true).await
+            {
+                drop(extras);
+                return Err(err);
+            }
+            let primary_id = self.lasers[chunk[0]].clone();
+            let extra_ids: Vec<Value> = chunk[1..].iter().map(|&idx| self.lasers[idx].clone()).collect();
+            for &idx in chunk {
+                self.lit[idx] = false;
+                self.lit_since[idx] = None;
+            }
+            let primary = client.call("stop_mining", json!({"module_id": primary_id}));
+            let others = extras.iter_mut().zip(extra_ids).map(|(link, id)| async move {
+                let _ = link.call("stop_mining", json!({"module_id": id})).await;
+            });
+            let _ = futures_util::future::join(primary, futures_util::future::join_all(others)).await;
+        }
+        drop(extras);
+        self.check_danger(client, ctx, true).await?;
+        Ok(())
     }
 
     /// Whether the beam hits nothing, or something in front of the asteroid or behind it. The far side of
@@ -280,7 +379,7 @@ impl Beam<'_> {
                     self.lit_since[idx] = None;
                     self.next_retry[idx] = Some(now + RETRY_COOLDOWN);
                 }
-                self.relight_dark(client, ctx).await;
+                self.relight_dark(client, ctx).await?;
             }
             if !look.all_miss {
                 cut.hit |= look.any_hitting;
@@ -331,7 +430,7 @@ impl Beam<'_> {
             return Ok(true);
         }
         let since = Instant::now();
-        self.stop_all(client).await;
+        self.stop_all_urgent(client).await;
         let is_free = self.has_free_line(client, ctx).await?;
         let resumed = if is_free {
             self.turn_on(client, ctx).await?
@@ -405,9 +504,9 @@ impl Beam<'_> {
     }
 
     /// Relights dark lasers during a multi-laser cut once off cooldown and with healthy capacitor.
-    async fn relight_dark(&mut self, client: &mut impl GhostClient, ctx: &ExecContext<'_>) {
+    async fn relight_dark(&mut self, client: &mut impl GhostClient, ctx: &mut ExecContext<'_>) -> Result<()> {
         if self.lasers.len() <= 1 {
-            return;
+            return Ok(());
         }
         let now = Instant::now();
         let due_active_check = self
@@ -448,15 +547,20 @@ impl Beam<'_> {
             })
             .collect();
         if candidates.is_empty() || !self.capacitor_ok() {
-            return;
+            return Ok(());
         }
 
         let cooling = self.cooling_set(client).await;
         let [x, y, z] = self.aim;
+        let mut attempted = 0usize;
         for idx in candidates {
             if cooling.contains(&idx) {
                 continue;
             }
+            if attempted > 0 {
+                self.check_danger(client, ctx, true).await?;
+            }
+            attempted += 1;
             let on = json!({"module_id": self.lasers[idx], "ball_id": self.ball_id, "x": x, "y": y, "z": z});
             match client.call("start_mining", on).await {
                 Ok(_) => {
@@ -485,6 +589,10 @@ impl Beam<'_> {
                 }
             }
         }
+        if attempted > 1 {
+            self.check_danger(client, ctx, true).await?;
+        }
+        Ok(())
     }
 
     /// Turns on every ready laser on the shared aim point. Returns `Ok(true)` once at least one laser
@@ -502,10 +610,15 @@ impl Beam<'_> {
         loop {
             let cooling = self.cooling_set(client).await;
             let now = Instant::now();
+            let mut attempted = 0usize;
             for idx in 0..self.lasers.len() {
                 if self.lit[idx] || self.refused[idx] || cooling.contains(&idx) {
                     continue;
                 }
+                if attempted > 0 {
+                    self.check_danger(client, ctx, true).await?;
+                }
+                attempted += 1;
                 let on = json!({"module_id": self.lasers[idx], "ball_id": self.ball_id, "x": x, "y": y, "z": z});
                 match client.call("start_mining", on).await {
                     Ok(_) => {
@@ -517,11 +630,11 @@ impl Beam<'_> {
                     Err(err) => {
                         let why = format!("{err:#}").to_ascii_lowercase();
                         if is_rock_vanished(&why) {
-                            self.stop_all(client).await;
+                            self.stop_all_urgent(client).await;
                             return Ok(false);
                         }
                         if is_shield_sealed(&why) {
-                            self.stop_all(client).await;
+                            self.stop_all_urgent(client).await;
                             return Err(err).context("start_mining failed");
                         }
                         if is_transient_laser_error(&why) {
@@ -541,6 +654,9 @@ impl Beam<'_> {
                     }
                 }
             }
+            if attempted > 1 {
+                self.check_danger(client, ctx, true).await?;
+            }
             if self.any_lit() {
                 return Ok(true);
             }
@@ -557,7 +673,7 @@ impl Beam<'_> {
                 return Err(err).context("start_mining failed");
             }
             if let Err(err) = check_signals(client, ctx.options, &ctx.limits, "harvest", false).await {
-                self.stop_all(client).await;
+                self.stop_all_urgent(client).await;
                 return Err(err);
             }
         }
@@ -579,20 +695,26 @@ impl Beam<'_> {
         out
     }
 
-    /// Looks after the ship during a cut, as often as in flight, and reads the state of every lit beam.
-    /// Turns every beam off before the step ends for a stop or a signal from the game, and before the
-    /// ship gets away from a danger.
-    async fn look(
+    /// Checks signals and refreshes the safety snapshot when due or when a Pipe 1 combat hit/lock
+    /// arrived while `stands_raiders` defers blind `check_signals` cuts to `check_step_snapshot`.
+    /// Stops every lit laser urgently before returning any abort error.
+    async fn check_danger(
         &mut self,
         client: &mut impl GhostClient,
-        _signal: Option<(bool, String)>,
         ctx: &mut ExecContext<'_>,
-    ) -> Result<BeamLook> {
+        between_orders: bool,
+    ) -> Result<()> {
         if let Err(err) = check_signals(client, ctx.options, &ctx.limits, "harvest", false).await {
-            self.stop_all(client).await;
+            self.stop_all_urgent(client).await;
             return Err(err);
         }
-        if ctx.look_due().is_zero() {
+        let combat_pending = ctx
+            .options
+            .signals
+            .as_ref()
+            .is_some_and(|s| s.tells_of_hit() || s.tells_of_lock());
+        let due = ctx.look_due().is_zero() && (!between_orders || !ctx.options.poll_interval.is_zero());
+        if due || combat_pending {
             (self.snap, self.is_checked) = (ctx.read(client).await?, false);
             tell_parked_from_moving(client, &mut self.snap, ctx).await;
         }
@@ -603,10 +725,23 @@ impl Beam<'_> {
             &ctx.limits,
             ctx.options,
         ) {
-            self.stop_all(client).await;
+            self.stop_all_urgent(client).await;
             let label = "aborted during harvest";
             return Err(break_off(client, label, &reasons).await);
         }
+        Ok(())
+    }
+
+    /// Looks after the ship during a cut, as often as in flight, and reads the state of every lit beam.
+    /// Turns every beam off before the step ends for a stop or a signal from the game, and before the
+    /// ship gets away from a danger.
+    async fn look(
+        &mut self,
+        client: &mut impl GhostClient,
+        _signal: Option<(bool, String)>,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<BeamLook> {
+        self.check_danger(client, ctx, false).await?;
         let lit_indices: Vec<usize> = (0..self.lasers.len()).filter(|&i| self.lit[i]).collect();
         if lit_indices.is_empty() {
             return Ok(BeamLook {

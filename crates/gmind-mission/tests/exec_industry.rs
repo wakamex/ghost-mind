@@ -260,6 +260,84 @@ mod beam_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn slow_starts_and_stops_escape_as_fast_as_one_laser_and_check_signals_between_starts() {
+        let lasers = [106, 201, 202, 203, 204];
+        let mission = parse_mission_str(
+            r#"[{"do": "harvest", "kind": "Silicate", "yields": {"Silicate Ore": 1}, "stock": 1000, "cut_s": 35}]"#,
+        )
+        .unwrap();
+
+        // 1. With 3 s per start_mining and stop_mining, five lit lasers escape no later than one
+        //    laser because stop_all_urgent stops all five concurrently over beside() connections.
+        let mut one = asteroid(1_505.0);
+        one.fit_cast_gear();
+        one.mining_order_s = Some(3.0);
+        one.hits = vec![(20.0, 30.0)];
+        let one_opts = RunOptions { signals: Some(one.signals.clone()), ..RunOptions::default() };
+        let one_err = one
+            .share(async |mut link| Box::pin(gmind_mission::runner::run_mission(&mut link, &mission, &one_opts)).await)
+            .await
+            .unwrap_err();
+        assert!(format!("{one_err:#}").contains("displaced by escape Hit"), "{one_err:#}");
+        let one_escape_s = one.cast_plot_times_s[0];
+
+        let mut five = asteroid(1_505.0);
+        five.fit_cast_gear();
+        five.fit_lasers(&lasers);
+        five.mining_order_s = Some(3.0);
+        five.hits = vec![(20.0, 30.0)];
+        let five_opts = RunOptions { signals: Some(five.signals.clone()), ..RunOptions::default() };
+        let five_err = five
+            .share(async |mut link| Box::pin(gmind_mission::runner::run_mission(&mut link, &mission, &five_opts)).await)
+            .await
+            .unwrap_err();
+        assert!(format!("{five_err:#}").contains("displaced by escape Hit"), "{five_err:#}");
+        let five_escape_s = five.cast_plot_times_s[0];
+
+        assert_eq!(five.peak_concurrent_beams, 5);
+        assert_eq!(five.active_beams(), 0, "all five lasers must be stopped before escape");
+        assert_eq!(five.beams_stopped.len(), 5);
+        assert!(
+            five_escape_s <= one_escape_s + 0.1,
+            "five-laser escape ({five_escape_s:.2} s) must not lag one-laser escape ({one_escape_s:.2} s)"
+        );
+
+        // 2. A hit arriving during the second of five 3 s starts is acted on before the third start.
+        let mut mid_start = asteroid(1_505.0);
+        mid_start.fit_cast_gear();
+        mid_start.fit_lasers(&lasers);
+        mid_start.mining_order_s = Some(3.0);
+        mid_start.hits = vec![(4.5, 30.0)];
+        let mid_opts = RunOptions { signals: Some(mid_start.signals.clone()), ..RunOptions::default() };
+        let mid_err = mid_start
+            .share(async |mut link| Box::pin(gmind_mission::runner::run_mission(&mut link, &mission, &mid_opts)).await)
+            .await
+            .unwrap_err();
+        assert!(format!("{mid_err:#}").contains("displaced by escape Hit"), "{mid_err:#}");
+        assert_eq!(
+            mid_start.beams_started.len(),
+            2,
+            "hit during 2nd start must stop before 3rd start: {:?}",
+            mid_start.beams_started
+        );
+        assert_eq!(mid_start.beams_stopped.len(), 2);
+        assert_eq!(mid_start.active_beams(), 0);
+        assert_eq!(mid_start.casts.len(), 1);
+
+        // 3. Single-connection normal finish checks signals between sequential stops and stops all five.
+        let mut seq_stop = asteroid(1_505.0);
+        seq_stop.fit_lasers(&lasers);
+        seq_stop.mining_order_s = Some(3.0);
+        // 5 starts (~15 s) + 2 s cut (~17 s), hit arrives during the 2nd sequential stop (~21 s).
+        seq_stop.hits = vec![(21.0, 30.0)];
+        let seq_opts = RunOptions { signals: Some(seq_stop.signals.clone()), ..RunOptions::default() };
+        let seq_err = harvest(&mut seq_stop, &seq_opts, 1, 2).await.unwrap_err();
+        assert!(format!("{seq_err:#}").contains("aborted while harvest"), "{seq_err:#}");
+        assert_eq!(seq_stop.active_beams(), 0);
+        assert_eq!(seq_stop.beams_stopped.len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rock_is_used_up_only_when_no_aim_hits_it() {
         for (gone, left) in [
             (([0.0; 3], 200.0), "a ring"),

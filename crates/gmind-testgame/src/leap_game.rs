@@ -845,6 +845,10 @@ pub struct LeapGame {
     pub laser_start_errors: BTreeMap<u64, (&'static str, &'static str)>,
     /// Laser IDs that report `TooHot` on `start_mining` until `time_s` reaches the given timestamp.
     pub laser_hot_until_s: BTreeMap<u64, f64>,
+    /// Optional explicit reply delay (s) for `start_mining` and `stop_mining` orders.
+    pub mining_order_s: Option<f64>,
+    /// Timestamps (`time_s`) when each `cast_plot` command executed.
+    pub cast_plot_times_s: Vec<f64>,
     /// How often the laser was told to fire while it cooled.
     pub fired_hot: usize,
     /// Loose pieces of ore, with their units and places, and how many a cut has broken off.
@@ -1286,6 +1290,8 @@ impl LeapGame {
             lensless_lasers: HashSet::new(),
             laser_start_errors: BTreeMap::new(),
             laser_hot_until_s: BTreeMap::new(),
+            mining_order_s: None,
+            cast_plot_times_s: Vec::new(),
             fired_hot: 0,
             ship,
             names: Vec::new(),
@@ -2973,6 +2979,7 @@ impl LeapGame {
                 return Some(Err(anyhow!(GameError::new(-32000, "held_still", why))));
             }
             "cast_plot" => {
+                self.cast_plot_times_s.push(self.time_s);
                 let to = self.cast_to(args);
                 let from = (args["target_id"] == 0).then_some(self.position);
                 self.plotted = Some(Plot { to, from });
@@ -3637,6 +3644,9 @@ impl LeapGame {
                     self.order_s
                 }
             }),
+            "start_mining" | "stop_mining" if self.mining_order_s.is_some() => {
+                self.mining_order_s.unwrap()
+            }
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
