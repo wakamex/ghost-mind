@@ -47,6 +47,8 @@ const DRIFT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const DRIFT_MIN_RECHECK: Duration = Duration::from_millis(750);
 /// Turning at a point any earlier cuts the corner, and a planned way keeps only some metres off the walls.
 const TURN_M: f64 = 18.0;
+/// Game `fly_to` begins braking once remaining distance drops below `speed * LIVE_BRAKE_LEAD_S`.
+const LIVE_BRAKE_LEAD_S: f64 = 1.8;
 /// Earlier waypoint switch on gentle bends (<= 25 deg) so sublight flight stays smooth instead of
 /// crawling down to a stop at every straight-corridor waypoint.
 const TURN_GENTLE_M: f64 = 100.0;
@@ -1393,6 +1395,115 @@ pub fn missed_m(near_m: f64) -> f64 {
     if near_m < TURN_M { TURN_M } else { near_m.max(MISSED_M) }
 }
 
+/// Live order reaction delay before a newly sent `fly_to` begins turning the ship.
+const CORNER_ORDER_DELAY_S: f64 = 0.4;
+
+/// Maximum lateral overshoot outside the planner-verified corner triangle `(sw, point, next)`.
+const CORNER_MAX_OUTER_M: f64 = 0.5;
+
+/// Corner-rounding parameters for an intermediate leg `leg_start -> point -> next_point`.
+///
+/// The ship follows its commanded velocity with time constant `tau_s` plus order delay, so it can
+/// round a corner at speed inside the planner's clear corner room `room_m` by placing `aim_point`
+/// so `fly_to` arrives at `room_m` within the safe cornering speed (aiming past `point` when full
+/// speed fits, or before `point` on the checked incoming leg when braking is needed) and switching
+/// once the remaining forward coast fits inside `room_m`.
+#[derive(Debug, Clone, Copy)]
+struct CornerPlan {
+    u1_leg: Vec3,
+    u1_here: Vec3,
+    aim_point: Vec3,
+    #[cfg(test)]
+    aim_offset_m: f64,
+    room_m: f64,
+    turn_sin: f64,
+    max_outer_m: f64,
+    #[cfg(test)]
+    safe_speed_mps: f64,
+}
+
+impl CornerPlan {
+    fn new(
+        leg_start: Vec3,
+        here: Option<Vec3>,
+        point: Vec3,
+        next_point: Vec3,
+        room_m: f64,
+        max_speed_mps: f64,
+        tau_s: f64,
+    ) -> Option<Self> {
+        if !room_m.is_finite() || room_m <= 0.0 || !max_speed_mps.is_finite() || max_speed_mps <= 1.0 {
+            return None;
+        }
+        let u1_leg = normalize(sub(point, leg_start))?;
+        let u1_here = here.and_then(|pos| normalize(sub(point, pos))).unwrap_or(u1_leg);
+        let u2 = normalize(sub(next_point, point))?;
+        let tau = tau_s.clamp(0.5, 15.0);
+        // Corners >= 90 deg carry full incoming momentum across the outgoing leg;
+        // shallower bends carry sin(theta) of it. Use the worst of the planned leg direction
+        // and the live approach direction so curving out of the previous corner never masks a turn.
+        let turn_sin_of = |u: Vec3| {
+            let cos_t = dot(u, u2).clamp(-1.0, 1.0);
+            if cos_t <= 0.0 { 1.0 } else { (1.0 - cos_t * cos_t).max(0.0).sqrt() }
+        };
+        let turn_sin = turn_sin_of(u1_leg).max(turn_sin_of(u1_here));
+        let max_outer_m = (room_m * 0.05).min(CORNER_MAX_OUTER_M);
+        let poll_cap_mps = room_m / (2.5 * SOON.as_secs_f64());
+        let t_entry = tau + CORNER_ORDER_DELAY_S + SOON.as_secs_f64();
+        let turn_speed_mps = if turn_sin < 1e-3 {
+            max_speed_mps
+        } else {
+            (room_m + max_outer_m / turn_sin) / t_entry
+        };
+        let safe_speed_mps = turn_speed_mps.min(poll_cap_mps).min(max_speed_mps);
+        let brake_lead_s = LIVE_BRAKE_LEAD_S.max(0.55 * tau);
+        let aim_offset_m = if safe_speed_mps >= max_speed_mps {
+            // Room allows full speed: aim past `point` along `here -> point` so fly_to never
+            // brakes and never cuts outside the previous corner's checked chord.
+            max_speed_mps * (brake_lead_s + 1.2)
+        } else {
+            // Tighter corner: place `aim_point` along the checked approach chord `here -> point`
+            // so `fly_to` slows to `<= safe_speed_mps` by the time the ship enters `room_m`.
+            let brake_lead = LIVE_BRAKE_LEAD_S.max(0.5 * tau);
+            let d_after_sw = 2.8 + safe_speed_mps * brake_lead;
+            (d_after_sw - room_m).clamp(-(room_m - 2.0).max(0.0), 0.0)
+        };
+        Some(Self {
+            u1_leg,
+            u1_here,
+            aim_point: add(point, scale(u1_here, aim_offset_m)),
+            #[cfg(test)]
+            aim_offset_m,
+            room_m,
+            turn_sin,
+            max_outer_m,
+            #[cfg(test)]
+            safe_speed_mps,
+        })
+    }
+
+    #[cfg(test)]
+    fn aim_past_m(&self) -> f64 {
+        self.aim_offset_m.max(0.0)
+    }
+
+    fn ready_to_turn(&self, point: Vec3, here: Option<Vec3>, left_m: f64, speed_mps: f64, tau_s: f64) -> bool {
+        if left_m > self.room_m {
+            return false;
+        }
+        if self.turn_sin < 1e-3 {
+            return true;
+        }
+        let along_m = here.map_or(left_m, |pos| {
+            let to = sub(point, pos);
+            dot(to, self.u1_leg).min(dot(to, self.u1_here)).max(0.0)
+        });
+        let t_coast = tau_s.clamp(0.5, 15.0) + CORNER_ORDER_DELAY_S;
+        let max_coast_m = along_m + self.max_outer_m / self.turn_sin;
+        speed_mps * t_coast <= max_coast_m || speed_mps <= AT_REST_MPS + 1.0
+    }
+}
+
 /// Continuous sunlight confirmation window before aborting a shaded route at the sun edge,
 /// so brief girder gaps/skylights inside a structure do not trigger false retreats.
 const SUN_EDGE_CONFIRM: Duration = Duration::from_secs(5);
@@ -2420,15 +2531,15 @@ async fn fly_way(
     mut obstacle_watch: Option<&mut ObstacleWatch<'_>>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<WayOutcome> {
-    let start_pos = match ctx.seen.as_ref().and_then(|s| s.position) {
-        Some(pos) => Some(pos),
-        None => client
-            .call("get_ship_state", json!({}))
-            .await
-            .ok()
-            .and_then(|s| parse_vec3(&s["position"])),
+    let (start_pos, mut max_speed_mps) = match ctx.seen.as_ref().and_then(|s| s.position) {
+        Some(pos) => (Some(pos), ctx.seen.as_ref().and_then(|s| s.max_speed)),
+        None => match client.call("get_ship_state", json!({})).await.ok() {
+            Some(s) => (parse_vec3(&s["position"]), s["max_speed"].as_f64()),
+            None => (None, None),
+        },
     };
     let chain = turns(start_pos, waypoints, radii_m);
+    let valid_radii = radii_m.filter(|radii| radii.len() == chain.len());
     let mut prev = start_pos;
     let mut flown_waypoints: Vec<Vec3> = start_pos.into_iter().collect();
     let mut last_shaded_wp_idx: usize = 0;
@@ -2449,6 +2560,22 @@ async fn fly_way(
         if last && i > 0 && ctx.seen.as_ref().and_then(|s| s.position).is_some_and(|at| norm(sub(point, at)) <= near_m) {
             break;
         }
+        // When the planner provided verified `turn_radii_m`, honor the full clear corner room up to
+        // 45% of the incoming leg so fast corners can turn early by `speed * tau` without braking.
+        let room_m = if last {
+            near_m
+        } else if let Some(radii) = valid_radii {
+            let leg_cap = prev.map_or(f64::INFINITY, |from| norm(sub(point, from)) * 0.45);
+            radii[i].max(0.0).min(leg_cap)
+        } else {
+            near_m
+        };
+        // If this corner is already within `gap_m` of the final goal, fly_way will finish here, so
+        // do not aim past it.
+        let end_within_gap = next_point
+            .is_some_and(|next| i + 2 == chain.len() && norm(sub(next, point)) <= gap_m.max(END_M));
+        let round_next = if end_within_gap { None } else { next_point };
+        max_speed_mps = ctx.seen.as_ref().and_then(|s| s.max_speed).or(max_speed_mps);
         let prev_shaded_pos = last_shaded_pos;
         let guard = SunEdgeGuard {
             way_after: chain[i..].iter().map(|turn| turn.point).collect(),
@@ -2459,13 +2586,15 @@ async fn fly_way(
             client,
             prev,
             point,
-            near_m,
+            room_m,
             // Well inside the gap, because a ship at rest just outside it has missed the end.
             if last { gap_m / 2.0 } else { 0.0 },
             !last,
             Some(guard),
             obstacle_watch.as_deref_mut(),
             next_point,
+            round_next,
+            max_speed_mps,
             i,
             chain.len(),
             ctx,
@@ -2476,7 +2605,7 @@ async fn fly_way(
         }
         match outcome {
             LegOutcome::Ended(left_m) => {
-                if left_m > missed_m(near_m) {
+                if left_m > missed_m(room_m) {
                     log_route_leg_hit(client, i, chain.len(), prev, point, left_m, ctx).await;
                     return Ok(WayOutcome::Missed);
                 }
@@ -2735,7 +2864,7 @@ pub(crate) async fn fly_straight(
     near_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<f64> {
-    match fly_straight_leg(client, None, point, near_m, 0.0, false, None, None, None, 0, 1, ctx).await? {
+    match fly_straight_leg(client, None, point, near_m, 0.0, false, None, None, None, None, None, 0, 1, ctx).await? {
         LegOutcome::Ended(left_m) => Ok(left_m),
         LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay(_) => {
             unreachable!("retreat leg runs without sun-edge guard or obstacle watch")
@@ -2755,16 +2884,31 @@ async fn fly_straight_leg(
     mut sun_guard: Option<SunEdgeGuard<'_>>,
     mut obstacle_watch: Option<&mut ObstacleWatch<'_>>,
     next_point: Option<Vec3>,
+    round_next: Option<Vec3>,
+    max_speed_mps: Option<f64>,
     leg_index: usize,
     leg_count: usize,
     ctx: &mut ExecContext<'_>,
 ) -> Result<LegOutcome> {
-    let [x, y, z] = point;
+    let tau_s = coast_tau_s(client).await;
+    let corner = leg_start
+        .zip(round_next)
+        .and_then(|(from, next)| {
+            CornerPlan::new(
+                from,
+                ctx.seen.as_ref().and_then(|s| s.position),
+                point,
+                next,
+                near_m,
+                max_speed_mps.unwrap_or(45.0),
+                tau_s,
+            )
+        });
+    let [x, y, z] = corner.map_or(point, |c| c.aim_point);
     let flight =
         json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": stop_m.max(1.0), "go_around": false});
     order_flight(client, flight).await.context("fly_to waypoint failed")?;
     let poll = ctx.options.poll_interval;
-    let tau_s = coast_tau_s(client).await;
     let mut patience = Patience::new(ctx.options.max_flight_polls, poll);
     let mut wait = SOON.min(poll);
     let mut prev_pos: Option<Vec3> = None;
@@ -2774,7 +2918,11 @@ async fn fly_straight_leg(
         let goes_on = patience.wait(client, &["came_to_rest", "collision"], wait).await;
         let snap = ctx.look(client, "flying a route").await?;
         let left_m = snap.position.map_or(f64::INFINITY, |here| norm(sub(point, here)));
-        if left_m <= near_m {
+        if let Some(corner) = corner {
+            if corner.ready_to_turn(point, snap.position, left_m, snap.speed, tau_s) {
+                return Ok(LegOutcome::Ended(left_m));
+            }
+        } else if left_m <= near_m {
             return Ok(LegOutcome::Ended(left_m));
         }
         if let (Some(watch), Some(here)) = (obstacle_watch.as_deref_mut(), snap.position)
@@ -2848,7 +2996,19 @@ async fn fly_straight_leg(
             let _ = client.call("stop", json!({})).await;
             return Ok(LegOutcome::Ended(left_m));
         }
-        wait = arrival_due(left_m, near_m, snap.speed, tau_s, poll);
+        wait = if let Some(corner) = corner {
+            if left_m <= corner.room_m {
+                SOON.min(poll)
+            } else {
+                let cruise_s = (left_m - corner.room_m) / snap.speed.max(1.0);
+                let dt = Duration::from_secs_f64(
+                    (cruise_s * 0.5).clamp(SOON.as_secs_f64(), poll.as_secs_f64().max(SOON.as_secs_f64())),
+                );
+                up_to(dt, poll)
+            }
+        } else {
+            arrival_due(left_m, near_m, snap.speed, tau_s, poll)
+        };
     }
 }
 
@@ -4639,6 +4799,231 @@ mod tests {
             game.time_s > 130.0,
             "ship must have waited in shade to cool before flying 8.2 km (elapsed {:.1} s)",
             game.time_s
+        );
+    }
+
+    #[test]
+    fn corner_plan_computes_aim_and_safe_speed_by_room_and_angle() {
+        let start = [0.0, 0.0, 0.0];
+        let corner = [400.0, 0.0, 0.0];
+        let right_turn = [400.0, 0.0, 400.0];
+        let gentle_turn = [800.0, 0.0, 230.94]; // 30 deg bend (sin = 0.5)
+
+        // Wide 90-deg corner (120 m room at 45 m/s with 2 s lag): full speed fits inside room_m,
+        // so aim_point extends past the corner to prevent premature braking.
+        let wide = CornerPlan::new(start, Some(start), corner, right_turn, 120.0, 45.0, 2.0).unwrap();
+        assert!((wide.safe_speed_mps - 45.0).abs() < 1e-6);
+        assert!(wide.aim_past_m() > 100.0, "wide corner must aim past to avoid braking: {}", wide.aim_past_m());
+        assert!(wide.ready_to_turn(corner, Some([281.0, 0.0, 0.0]), 119.0, 45.0, 2.0));
+        assert!(!wide.ready_to_turn(corner, Some([275.0, 0.0, 0.0]), 125.0, 45.0, 2.0));
+
+        // Medium 90-deg corner (90 m room at 45 m/s with 2 s lag): slows to ~34 m/s so coast fits
+        // inside 90 m, placing aim_point on the checked incoming leg before corner.
+        let medium = CornerPlan::new(start, Some(start), corner, right_turn, 90.0, 45.0, 2.0).unwrap();
+        assert!(medium.safe_speed_mps > 32.0 && medium.safe_speed_mps < 36.0, "got {}", medium.safe_speed_mps);
+        assert!(medium.aim_offset_m < 0.0, "medium corner must brake before switch: {}", medium.aim_offset_m);
+        assert!(!medium.ready_to_turn(corner, Some([311.0, 0.0, 0.0]), 89.0, 45.0, 2.0), "must not turn while coast exceeds room");
+        assert!(medium.ready_to_turn(corner, Some([311.0, 0.0, 0.0]), 89.0, 34.0, 2.0));
+
+        // Tight 90-deg corner (6 m room): slows to ~2.4 m/s, does not turn at 45 m/s.
+        let tight = CornerPlan::new(start, Some(start), corner, right_turn, 6.0, 45.0, 2.0).unwrap();
+        assert!(tight.safe_speed_mps <= 2.6, "tight corner safe speed must stay slow: {}", tight.safe_speed_mps);
+        assert_eq!(tight.aim_past_m(), 0.0);
+        assert!(!tight.ready_to_turn(corner, Some([392.0, 0.0, 0.0]), 8.0, 45.0, 2.0));
+        assert!(!tight.ready_to_turn(corner, Some([394.5, 0.0, 0.0]), 5.5, 20.0, 2.0));
+        assert!(tight.ready_to_turn(corner, Some([394.5, 0.0, 0.0]), 5.5, 2.0, 2.0));
+
+        // 30-deg bend with 119 m room: full 45 m/s fits within 0.5 m outer stray.
+        let gentle = CornerPlan::new(start, Some(start), corner, gentle_turn, 119.0, 45.0, 2.0).unwrap();
+        assert!((gentle.safe_speed_mps - 45.0).abs() < 1e-6);
+        assert!(gentle.aim_past_m() > 100.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn four_corner_walled_way_keeps_speed_on_wide_corners_and_slows_for_tight_corner() {
+        use ghost_world::shapes::OrientedBox;
+        use gmind_testgame::walls::WallWorld;
+
+        struct CornerTraceGame {
+            inner: CrecheGame,
+            corners: [Vec3; 4],
+            /// Minimum observed speed within 120 m of each corner once the ship has accelerated.
+            min_speed_near: [f64; 4],
+        }
+
+        impl CornerTraceGame {
+            fn sample(&mut self) {
+                let pos = self.inner.ship.position;
+                let spd = norm(self.inner.ship.velocity);
+                for (i, &c) in self.corners.iter().enumerate() {
+                    if norm(sub(pos, c)) <= 120.0 && self.inner.ship.time_s > 4.0 {
+                        self.min_speed_near[i] = self.min_speed_near[i].min(spd);
+                    }
+                }
+            }
+        }
+
+        impl GhostClient for CornerTraceGame {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+                self.inner.try_claim(holder, lease_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+                let reply = self.inner.call(command, args).await;
+                self.sample();
+                reply
+            }
+            async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                // Step in 0.1 s slices so corner speed minimums are captured at full physics cadence.
+                let step = Duration::from_millis(100);
+                let mut remaining = timeout;
+                while remaining > Duration::ZERO {
+                    let slice = remaining.min(step);
+                    remaining = remaining.saturating_sub(slice);
+                    let ev = self.inner.wait_event(names, slice).await?;
+                    self.sample();
+                    if ev.is_some() {
+                        return Ok(ev);
+                    }
+                }
+                Ok(None)
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+        }
+
+        // Four sharp (> 25 deg) corners in the X-Z plane:
+        // - c0 (35 deg), c1 (40 deg), c2 (45 deg): wide corners with 90 m clear corner room.
+        // - c3 (90 deg): tight girder corner with only 6 m clear corner room.
+        let at = |dx: f64, dz: f64| [START[0] + dx, 0.0, dz];
+        let start = START;
+        let c0 = at(0.0, 450.0);
+        let c1 = at(258.1, 818.6);
+        let c2 = at(218.9, 1_266.9);
+        let c3 = at(508.1, 1_611.6);
+        let goal = at(814.6, 1_354.5);
+        let corners = [c0, c1, c2, c3];
+        let waypoints = vec![c0, c1, c2, c3, goal];
+
+        // Build real 3D walls flanking every corner (LeapGame uses HULL_M = 28.3 m):
+        // outer wall placed past each corner along the incoming leg, and inner pillar placed along
+        // the corner bisector just clear of the planned turn chord.
+        let pillar = |cx: f64, cz: f64, half: f64| OrientedBox {
+            center: [START[0] + cx, 0.0, cz],
+            axes: [[half, 0.0, 0.0], [0.0, 120.0, 0.0], [0.0, 0.0, half]],
+        };
+        let walls = WallWorld::new(
+            "test-corridor",
+            "Test Structure",
+            vec![
+                // c0 outer (surface at HULL_M + 2.0 m from corner along outward bisector) and inner pillar
+                pillar(-34.7, 460.9, 5.0),
+                pillar(100.1, 418.4, 8.0),
+                // c1 outer (HULL_M + 2.08 m) and inner pillar
+                pillar(293.2, 809.2, 5.0),
+                pillar(156.7, 845.8, 8.0),
+                // c2 outer (HULL_M + 2.0 m) and inner pillar
+                pillar(184.2, 1_277.8, 5.0),
+                pillar(319.0, 1_235.3, 8.0),
+                // c3 tight outer (HULL_M + 2.06 m) and tight inner girder pillar
+                pillar(505.0, 1_647.0, 5.0),
+                pillar(513.5, 1_549.9, 5.0),
+            ],
+        );
+
+        let run_case = |radii: Vec<f64>| {
+            let waypoints = waypoints.clone();
+            let walls = walls.clone();
+            async move {
+                let mut ship = LeapGame::new(start, goal, 0.0);
+                ship.cruise_mps = 45.0;
+                ship.mass_kg = 2.0 / 2.1e-6; // exact 2.0 s velocity lag
+                ship.wall_world = Some(walls);
+                ship.may_wait_s = f64::INFINITY;
+                let inner = CrecheGame::new(ship, Vec::new());
+                let mut game = CornerTraceGame {
+                    inner,
+                    corners,
+                    min_speed_near: [f64::INFINITY; 4],
+                };
+                let reply = DetourReply::RockPath {
+                    waypoints,
+                    turn_radii_m: Some(radii),
+                };
+                let hook = WaypointDetourHook::in_process(move |_| Ok(reply.clone()));
+                let opts = RunOptions { detour_hook: Some(hook), ..RunOptions::default() };
+                if let Err(err) = fly_route(&mut game, goal, 40.0, &mut ExecContext::new(0.0, &opts)).await {
+                    panic!(
+                        "4-corner walled route failed: {err:#} (pos={:?}, wall_hits={}, locs={:?}, turns={:?})",
+                        game.inner.ship.position,
+                        game.inner.ship.wall_hits,
+                        game.inner.ship.wall_hit_locations,
+                        game.inner.ship.flown_from
+                    );
+                }
+                let turn_pts: Vec<Vec3> = game.inner.ship.flown_from.iter().map(|leg| leg.1).collect();
+                (
+                    game.inner.ship.time_s,
+                    game.inner.ship.wall_hits,
+                    game.min_speed_near,
+                    turn_pts,
+                    game.inner.ship.position,
+                )
+            }
+        };
+
+        // Run with wide radii (120 m) on the 3 open corners and tight radius (6 m) on corner 4.
+        let (fast_s, fast_hits, fast_mins, fast_turns, fast_pos) =
+            run_case(vec![120.0, 120.0, 120.0, 6.0, 0.0]).await;
+        assert_eq!(fast_hits, 0, "4-corner fast flight must not touch any wall");
+        assert!(norm(sub(fast_pos, goal)) <= 45.0, "ended at {fast_pos:?}");
+        assert_eq!(fast_turns.len(), 5, "expected 5 legs across 4 corners, got {fast_turns:?}");
+        for i in 0..3 {
+            assert!(
+                fast_mins[i] >= 22.5,
+                "wide corner {i} fell below half top speed (45/2 = 22.5 m/s): min={:.2} m/s (all={fast_mins:?})",
+                fast_mins[i]
+            );
+        }
+        assert!(
+            fast_mins[3] < 12.0,
+            "tight corner 3 (6 m radius) must still be taken slowly: min={:.2} m/s",
+            fast_mins[3]
+        );
+        assert!(
+            norm(sub(fast_turns[4], c3)) <= 6.0,
+            "tight corner 3 must turn within 6 m: turned {:.2} m from c3",
+            norm(sub(fast_turns[4], c3))
+        );
+
+        // Compare against taking all 4 corners slowly (6 m tight radii everywhere): wide corners must be faster.
+        let (slow_s, slow_hits, _, _, _) = run_case(vec![6.0, 6.0, 6.0, 6.0, 0.0]).await;
+        assert_eq!(slow_hits, 0, "slow baseline must also touch no wall");
+        assert!(
+            fast_s + 8.0 < slow_s,
+            "rounding 3 wide corners at speed must save > 8 s vs tight braking (fast={fast_s:.1}s slow={slow_s:.1}s)"
         );
     }
 }
