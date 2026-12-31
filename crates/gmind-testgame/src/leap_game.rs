@@ -999,18 +999,53 @@ pub struct LeapGame {
     clock: Instant,
 }
 
+/// Returns `(module_id, type_name)` booster entries whose `wire::parse_fitted_modules` estimated
+/// Leap speed matches `leap_mps`.
+fn boosters_for_leap_speed(leap_mps: f64) -> Vec<(u64, &'static str)> {
+    if leap_mps >= 5_500.0 {
+        vec![(103, "Leap Twin Booster"), (104, "Leap Twin Booster")]
+    } else if leap_mps >= 3_200.0 {
+        vec![(103, "Leap Twin Booster")]
+    } else if leap_mps >= 1_500.0 {
+        vec![(103, "Leap Booster"), (104, "Leap Booster")]
+    } else if leap_mps > 0.0 {
+        vec![(103, "Leap Booster")]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The modules of the ship, which are all online.
-fn fitted(more: &[(u64, &str)]) -> Vec<Value> {
-    let modules = [
-        (LEAP_ID, "Leap"),
-        (103, "Leap Twin Booster"),
-        (104, "Leap Twin Booster"),
+fn fitted_with_boosters(leap_mps: f64, more: &[(u64, &str)]) -> Vec<Value> {
+    let mut modules: Vec<(u64, &str)> = vec![(LEAP_ID, "Leap")];
+    modules.extend(boosters_for_leap_speed(leap_mps));
+    modules.extend([
         (SCANNER_ID, "Directional Scanner"),
         (110, "Gravity Sensor"),
         (LASER_ID, "Cutting Laser"),
-    ];
+    ]);
     let online = |(id, name)| json!({"module_id": id, "type_name": name, "online": true, "slot_online": true});
     modules.iter().chain(more).copied().map(online).collect()
+}
+
+/// The modules of the ship, which are all online.
+fn fitted(more: &[(u64, &str)]) -> Vec<Value> {
+    fitted_with_boosters(6_996.0, more)
+}
+
+fn abilities_for_leap_speed(leap_mps: f64) -> Value {
+    let mut mods = vec![json!({
+        "module_id": LEAP_ID,
+        "name": "Leap",
+        "online": true,
+        "abilities": [
+            {"ability": "activate_effect", "commands": ["activate_module"], "usable": leap_mps > 0.0}
+        ]
+    })];
+    for (id, name) in boosters_for_leap_speed(leap_mps) {
+        mods.push(json!({"module_id": id, "name": name, "online": true, "abilities": []}));
+    }
+    json!({"ship_powered": true, "modules": mods})
 }
 
 /// How long a cast over so many metres charges.
@@ -1314,6 +1349,14 @@ impl LeapGame {
         }
     }
 
+    /// Sets the ship's Leap speed and updates `list_modules` and `list_abilities` so the fitted
+    /// Leap Boosters match the speed the simulator flies at from the very first Leap.
+    pub fn set_leap_speed(&mut self, leap_mps: f64) {
+        self.leap_mps = leap_mps;
+        self.mock.set_default("list_modules", json!({"modules": self.fitted()}));
+        self.mock.set_default("list_abilities", abilities_for_leap_speed(leap_mps));
+    }
+
     /// A ship at rest in the sun, hot and without a cast drive, with a rock 2 km off that gives shade 30 m wide.
     pub fn with_small_rock() -> Self {
         let mut game = Self::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 9e4], 0.0);
@@ -1358,7 +1401,7 @@ impl LeapGame {
     }
 
     pub fn fitted(&self) -> Vec<Value> {
-        fitted(&self.gear)
+        fitted_with_boosters(self.leap_mps, &self.gear)
     }
 
     pub fn leaping(&self) -> bool {

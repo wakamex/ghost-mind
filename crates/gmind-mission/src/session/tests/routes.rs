@@ -70,7 +70,8 @@ async fn fly(number: usize, leap: &FlownLeap) -> Outcome {
     atlas.save(&dir.join("atlas.json")).unwrap();
 
     let mut game = LeapGame::new(start, goal, 0.0);
-    (game.leap_mps, game.ship.internal_k, game.sunlight) = (leap.leap_mps, leap.internal_k, Some(sunlight));
+    game.set_leap_speed(leap.leap_mps);
+    (game.ship.internal_k, game.sunlight) = (leap.internal_k, Some(sunlight));
     // Waits for room make the trip longer, which is what counts here.
     game.may_wait_s = f64::INFINITY;
     put_on_stack(&dir, &json!([{"do": "travel", "point": goal, "shade": leap.goal_in_shade}]).to_string());
@@ -181,4 +182,41 @@ fn a_lost_or_more_harmful_or_slower_route_counts_as_a_loss() {
         "the routes that both reach take 60 s",
     ];
     assert!(told.len() == expected.len() && told.iter().zip(expected).all(|(told, start)| told.starts_with(start)), "{told:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_route_lists_boosters_matching_its_leap_speed_for_planner_and_sim() {
+    let leaps: Vec<FlownLeap> = serde_json::from_str(include_str!("flown_leaps.json")).unwrap();
+    for (idx, leap) in leaps.iter().enumerate() {
+        let mut game = LeapGame::new([STAR_AWAY_M, 0.0, 0.0], add([STAR_AWAY_M, 0.0, 0.0], leap.goal), 0.0);
+        game.set_leap_speed(leap.leap_mps);
+        let mods = game.call("list_modules", json!({})).await.unwrap();
+        let parsed = ghost_world::wire::parse_fitted_modules(&mods);
+        assert!(parsed.has_online_leap, "route {idx} must list an online Leap");
+        let rel_err = (parsed.estimated_leap_speed_mps - leap.leap_mps).abs() / leap.leap_mps.max(1.0);
+        assert!(
+            rel_err <= 0.15,
+            "route {idx}: listed boosters estimate {:.0} m/s but sim flies at {:.0} m/s (rel_err={rel_err:.2})",
+            parsed.estimated_leap_speed_mps,
+            leap.leap_mps
+        );
+        let abilities = game.call("list_abilities", json!({})).await.unwrap();
+        let parsed_ab = ghost_world::wire::parse_abilities(&abilities);
+        assert!(parsed_ab.leap_usable, "route {idx} must list Leap as usable in list_abilities");
+        assert!(
+            (ghost_world::wire::parse_fitted_modules(&abilities).estimated_leap_speed_mps
+                - parsed.estimated_leap_speed_mps)
+                .abs()
+                < 1.0,
+            "route {idx}: list_abilities boosters differ from list_modules"
+        );
+        let snap = crate::safety::read_safety_snapshot(&mut game, &SafetyLimits::default()).await.unwrap();
+        let ship_params = crate::safety::read_leap_ship_params(&mut game, &snap).await;
+        assert!(
+            (ship_params.leap_speed_mps - parsed.estimated_leap_speed_mps).abs() < 1.0,
+            "route {idx}: planner speed {:.0} m/s differs from listed module speed {:.0} m/s",
+            ship_params.leap_speed_mps,
+            parsed.estimated_leap_speed_mps
+        );
+    }
 }
