@@ -4708,4 +4708,383 @@ mod jump_tests {
         assert_eq!(mv.arguments["container_id"], json!(11));
         assert_eq!(mv.arguments["quantity"], json!(1.0));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn mission_fuel_overrides_apply_to_cast_laid_cast_and_split_cast_with_tank_guard_and_fuel_report() {
+        use gmind_mission::exec::ExecContext;
+        use gmind_mission::exec::cast::execute_cast;
+        use gmind_mission::exec::laid_cast::execute_laid_cast;
+        use gmind_mission::fuel::BINGO_FUEL;
+        use gmind_mission::overlay::LocalOverlay;
+        use gmind_mission::runner::RunOptions;
+        use gmind_mission::telemetry::LogSink;
+        use gmind_testgame::leap_game::{LeapGame, SYS_A, SYS_B};
+        const CAST_KG: f64 = 165.0;
+
+        // Shared overlay: home is away (30000099), default 4 return casts * 165 + 200 = 860 kg floor.
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_099);
+        overlay.fuel.return_casts_from_away = Some(4);
+        overlay.fuel.escape_reserve_kg = Some(200.0);
+        overlay.fuel.per_cast_fuel_kg = Some(CAST_KG);
+        overlay.fuel.bingo_enforce = Some(true);
+
+        let read_decisions = |path: &std::path::Path| -> Vec<Value> {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|v| v["kind"] == "decision" && v["name"] == "cast_fuel_plan")
+                .collect()
+        };
+
+        // --- 1. Normal cast ---
+        let here = [500_000.0, 0.0, 0.0];
+        let dest = [500_000.0, 0.0, 50_000_000.0];
+        let make_cast_game = |fuel_kg: f64, hold_kg: f64| {
+            let mut g = LeapGame::new(here, dest, 0.0);
+            g.fuel_kg = fuel_kg;
+            g.hold_kg = hold_kg;
+            g
+        };
+
+        // 1a. Default mission (no overrides) with 250 kg in bays: refused against 860 kg floor.
+        let default_opts = RunOptions { poll_interval: Duration::from_secs(1), ..RunOptions::by(overlay.clone()) };
+        let mut g_def = make_cast_game(250.0, 0.0);
+        let err_def = execute_cast(&mut g_def, None, Some(dest), None, false, 0.0, &default_opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_def:#}").contains(BINGO_FUEL), "{err_def:#}");
+
+        // 1b. Custom override (fuel_reserve_kg=100, return_casts=0): 250 - 165 = 85 < 100 -> refused.
+        let mut custom_opts = default_opts.clone();
+        custom_opts.fuel_reserve_kg = Some(100.0);
+        custom_opts.return_casts = Some(0);
+        let mut g_cust = make_cast_game(250.0, 0.0);
+        let err_cust = execute_cast(&mut g_cust, None, Some(dest), None, false, 0.0, &custom_opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_cust:#}").contains(BINGO_FUEL), "{err_cust:#}");
+        assert!(format!("{err_cust:#}").contains("100 kg"), "{err_cust:#}");
+
+        // 1c. Zero override (fuel_reserve_kg=0, return_casts=0): 250 kg succeeds and reports 85 kg left before leaving.
+        let dir_cast = tempfile::tempdir().unwrap();
+        let cast_log_path = dir_cast.path().join("cast.ndjson");
+        let cast_sink = LogSink::spawn(&cast_log_path, "test").unwrap();
+        {
+            let mut zero_opts = default_opts.clone();
+            zero_opts.fuel_reserve_kg = Some(0.0);
+            zero_opts.return_casts = Some(0);
+            zero_opts.log = Some(cast_sink.clone());
+            let mut g_zero = make_cast_game(250.0, 0.0);
+            execute_cast(&mut g_zero, None, Some(dest), None, false, 0.0, &zero_opts)
+                .await
+                .expect("zero override must allow cast with 250 kg in bays");
+        }
+        cast_sink.flush();
+        let cast_plans = read_decisions(&cast_log_path);
+        assert!(!cast_plans.is_empty(), "cast must report expected fuel left before leaving");
+        let plan = &cast_plans[0]["payload"];
+        assert_eq!(plan["kind"], "cast");
+        assert!((plan["expected_bay_left_kg"].as_f64().unwrap() - (250.0 - CAST_KG)).abs() < 1e-3, "{plan}");
+        assert!((plan["expected_total_left_kg"].as_f64().unwrap() - (250.0 - CAST_KG)).abs() < 1e-3, "{plan}");
+
+        // 1d. Tank cannot cover the cast (120 kg in bays < 165 kg cast), EVEN with zero overrides and 500 kg in cargo!
+        let mut zero_opts_tank = default_opts.clone();
+        zero_opts_tank.fuel_reserve_kg = Some(0.0);
+        zero_opts_tank.return_casts = Some(0);
+        let mut g_short = make_cast_game(120.0, 500.0);
+        let err_short = execute_cast(&mut g_short, None, Some(dest), None, false, 0.0, &zero_opts_tank)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_short:#}").contains("fuel bays only hold 120 kg"), "{err_short:#}");
+
+        // 1e. Way-home mission (`is_way_home = true`): without overrides keeps 0 return casts +
+        //     200 kg escape reserve; with explicit overrides, mission values win over way-home.
+        let mut way_home_opts = default_opts.clone();
+        way_home_opts.is_way_home = true;
+        let mut g_wh_refused = make_cast_game(250.0, 0.0);
+        let err_wh = execute_cast(&mut g_wh_refused, None, Some(dest), None, false, 0.0, &way_home_opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_wh:#}").contains(BINGO_FUEL) && format!("{err_wh:#}").contains("200 kg"), "{err_wh:#}");
+        let mut g_wh_ok = make_cast_game(400.0, 0.0);
+        execute_cast(&mut g_wh_ok, None, Some(dest), None, false, 0.0, &way_home_opts)
+            .await
+            .expect("way-home without overrides keeps only 200 kg escape reserve (400 - 165 = 235 >= 200)");
+        let mut way_home_zero = way_home_opts.clone();
+        way_home_zero.fuel_reserve_kg = Some(0.0);
+        let mut g_wh_zero = make_cast_game(250.0, 0.0);
+        execute_cast(&mut g_wh_zero, None, Some(dest), None, false, 0.0, &way_home_zero)
+            .await
+            .expect("way-home with mission fuel_reserve_kg=0 allows 250 kg");
+        let mut way_home_casts = way_home_opts.clone();
+        way_home_casts.return_casts = Some(2);
+        let mut g_wh_casts = make_cast_game(400.0, 0.0);
+        let err_wh_casts = execute_cast(&mut g_wh_casts, None, Some(dest), None, false, 0.0, &way_home_casts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_wh_casts:#}").contains(BINGO_FUEL), "mission return_casts=2 must override is_way_home=true: {err_wh_casts:#}");
+
+        // --- 2. Laid cast ---
+        let make_laid_game = |fuel_kg: f64| {
+            let mut g = LeapGame::new([2.0e12, 0.0, 0.0], [0.0; 3], 0.0);
+            g.fuel_kg = fuel_kg;
+            g.laid.torches = 6;
+            g.laid.by_gates = true;
+            g
+        };
+        let mut laid_atlas = ghost_world::Atlas::default();
+        laid_atlas.record_gate_link(SYS_B, Some("SYS-B"), 30_000_099, Some("HOME"), 1_000);
+        let mut laid_base_opts = default_opts.clone();
+        laid_base_opts.poll_interval = Duration::from_secs(1);
+        laid_base_opts.atlas = Some(laid_atlas);
+
+        // 2a. Default mission with 100 kg fuel: refused against 880 kg floor.
+        let mut g_laid_def = make_laid_game(100.0);
+        let mut ctx_def = ExecContext::new(0.0, &laid_base_opts);
+        let err_laid_def = execute_laid_cast(&mut g_laid_def, Some("SYS-B"), None, None, &[], false, None, &mut ctx_def)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_laid_def:#}").contains(BINGO_FUEL), "{err_laid_def:#}");
+
+        // 2b. Custom override (fuel_reserve_kg=150, return_casts=0): 100 < 150 -> refused.
+        let mut laid_cust_opts = laid_base_opts.clone();
+        laid_cust_opts.fuel_reserve_kg = Some(150.0);
+        laid_cust_opts.return_casts = Some(0);
+        let mut g_laid_cust = make_laid_game(100.0);
+        let mut ctx_cust = ExecContext::new(0.0, &laid_cust_opts);
+        let err_laid_cust = execute_laid_cast(&mut g_laid_cust, Some("SYS-B"), None, None, &[], false, None, &mut ctx_cust)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_laid_cust:#}").contains(BINGO_FUEL), "{err_laid_cust:#}");
+
+        // 2c. Zero override (fuel_reserve_kg=0, return_casts=0): succeeds and reports 100 kg left before leaving.
+        let dir_laid = tempfile::tempdir().unwrap();
+        let laid_log_path = dir_laid.path().join("laid.ndjson");
+        let laid_sink = LogSink::spawn(&laid_log_path, "test").unwrap();
+        {
+            let mut laid_zero_opts = laid_base_opts.clone();
+            laid_zero_opts.fuel_reserve_kg = Some(0.0);
+            laid_zero_opts.return_casts = Some(0);
+            laid_zero_opts.log = Some(laid_sink.clone());
+            let mut g_laid_zero = make_laid_game(100.0);
+            let mut ctx_zero = ExecContext::new(0.0, &laid_zero_opts);
+            execute_laid_cast(&mut g_laid_zero, Some("SYS-B"), None, None, &[], false, None, &mut ctx_zero)
+                .await
+                .expect("zero override must allow laid_cast with 100 kg fuel");
+            assert_eq!((g_laid_zero.system_id(), g_laid_zero.laid.torches), (SYS_B, 3));
+        }
+        laid_sink.flush();
+        let laid_plans = read_decisions(&laid_log_path);
+        assert!(!laid_plans.is_empty(), "laid_cast must report expected fuel left before leaving");
+        assert_eq!(laid_plans[0]["payload"]["kind"], "laid_cast");
+        assert!((laid_plans[0]["payload"]["expected_bay_left_kg"].as_f64().unwrap() - 100.0).abs() < 1e-3);
+
+        // --- 3. Split cast ---
+        struct SplitFuelState {
+            pos: Vec3,
+            fuel_kg: f64,
+            hold_kg: f64,
+            leg_kg: f64,
+            plotted_to: Option<Vec3>,
+            casts: usize,
+        }
+        #[derive(Clone)]
+        struct SplitFuelClient(Arc<std::sync::Mutex<SplitFuelState>>);
+        impl SplitFuelClient {
+            fn new(pos: Vec3, fuel_kg: f64, hold_kg: f64, leg_kg: f64) -> Self {
+                Self(Arc::new(std::sync::Mutex::new(SplitFuelState {
+                    pos,
+                    fuel_kg,
+                    hold_kg,
+                    leg_kg,
+                    plotted_to: None,
+                    casts: 0,
+                })))
+            }
+            fn casts(&self) -> usize {
+                self.0.lock().unwrap().casts
+            }
+            fn fuel_kg(&self) -> f64 {
+                self.0.lock().unwrap().fuel_kg
+            }
+            fn quote_for(st: &SplitFuelState, to: Vec3) -> Value {
+                let d = ghost_world::shapes::norm(ghost_world::shapes::sub(to, st.pos));
+                let arrival = if d > 150.0e9 { 0.40 } else { 1.0 };
+                json!({
+                    "arrival": arrival, "castable": true, "cooldown_s": 0.0, "distance": d,
+                    "fuel_kg": st.leg_kg, "fuel_held_kg": st.fuel_kg, "fuel_short": false,
+                    "heat_k": 0.1, "heat_limit_k": 800.0, "landing_spread": 2_000.0,
+                    "limit": "charge", "reaches": {"charge": 3.0e17, "fathom": 348_000_000.0},
+                    "temperature_k": 40.0, "external_k": 2.7
+                })
+            }
+        }
+        impl gmind_client::GhostClient for SplitFuelClient {
+            type Beside = Self;
+            async fn beside(&self) -> anyhow::Result<Self> { Ok(self.clone()) }
+            fn holds_lease(&self) -> bool { true }
+            async fn try_claim(&mut self, _controller_id: &str, _ttl_seconds: u32) -> anyhow::Result<Value> {
+                Ok(json!({"claimed": true}))
+            }
+            async fn release(&mut self) -> anyhow::Result<()> { Ok(()) }
+            async fn wait_event(&mut self, _names: &[&str], _timeout: Duration) -> anyhow::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> { None }
+            fn since_landing(&self) -> Option<Duration> { None }
+            fn recent_events(&self, _name: &str, _within: Duration) -> Option<Vec<Value>> { None }
+            fn set_harmless(&self, _ids: std::collections::HashSet<String>) {}
+            fn is_in_front(&self) -> Option<bool> { Some(true) }
+            async fn call(&mut self, command: &str, args: Value) -> anyhow::Result<Value> {
+                let mut st = self.0.lock().unwrap();
+                match command {
+                    "get_ship_state" => Ok(json!({
+                        "in_space": true, "solar_system_id": SYS_A, "position": st.pos,
+                        "velocity": [0.0, 0.0, 0.0], "speed": 0.0, "ball_id": "100", "radius": 28.0
+                    })),
+                    "get_vitals" => Ok(json!({
+                        "hull_hp": 5000.0, "hull_damage": 0.0,
+                        "capacitor": 600.0, "capacitor_capacity": 600.0,
+                        "fuel": st.fuel_kg, "fuel_capacity": 1400.0
+                    })),
+                    "get_temperature" => Ok(json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0})),
+                    "get_shell_status" => Ok(json!({"condition": "Nominal", "effects": []})),
+                    "list_ships" => Ok(json!({"ships": []})),
+                    "list_cargo" => {
+                        let mut items = vec![json!({"type_name": "Thermal Salve", "quantity": 6.0})];
+                        if st.hold_kg >= 1.0 {
+                            items.push(json!({
+                                "item_id": 77, "type_id": 98667, "type_name": "D-Fuel",
+                                "is_fuel": true, "quantity": st.hold_kg, "container_id": 1
+                            }));
+                        }
+                        Ok(json!({"items": items}))
+                    }
+                    "refuel" => {
+                        let room = (1400.0 - st.fuel_kg).max(0.0);
+                        let req = args["amount"].as_f64().filter(|&a| a > 0.0).unwrap_or(room);
+                        let take = st.hold_kg.min(room).min(req);
+                        st.fuel_kg += take;
+                        st.hold_kg -= take;
+                        Ok(json!({"loaded_kg": take, "fuel": st.fuel_kg, "pending": false}))
+                    }
+                    "get_ship_stats" => Ok(json!({"mass": 3_000_000.0, "max_speed": 80.0, "agility": 1.0})),
+                    "list_abilities" => Ok(json!({"ship_powered": true, "modules": []})),
+                    "get_cast_quote" => {
+                        let to = [args["x"].as_f64().unwrap_or(0.0), args["y"].as_f64().unwrap_or(0.0), args["z"].as_f64().unwrap_or(0.0)];
+                        Ok(Self::quote_for(&st, to))
+                    }
+                    "cast_plot" => {
+                        let to = [args["x"].as_f64().unwrap_or(0.0), args["y"].as_f64().unwrap_or(0.0), args["z"].as_f64().unwrap_or(0.0)];
+                        st.plotted_to = Some(to);
+                        let q = Self::quote_for(&st, to);
+                        let dir = ghost_world::shapes::normalize(ghost_world::shapes::sub(to, st.pos)).unwrap_or([1.0, 0.0, 0.0]);
+                        Ok(json!({"plotted": true, "aligning": true, "plot": {"direction": dir, "circle_rad": 0.26, "quote": q}}))
+                    }
+                    "cast_abort" => { st.plotted_to = None; Ok(json!({"aborted": true})) }
+                    "get_cast_status" => {
+                        if let Some(to) = st.plotted_to {
+                            let q = Self::quote_for(&st, to);
+                            let dir = ghost_world::shapes::normalize(ghost_world::shapes::sub(to, st.pos)).unwrap_or([1.0, 0.0, 0.0]);
+                            Ok(json!({"plotted": true, "charging": false, "plot": {"aligned": true, "off_rad": 0.0, "direction": dir, "quote": q}, "arrival": null}))
+                        } else {
+                            Ok(json!({"plotted": false, "charging": false, "plot": null, "arrival": {"outcome": "arrived", "off_m": 0.0}}))
+                        }
+                    }
+                    "cast_commit" => {
+                        let to = st.plotted_to.take().expect("commit without plot");
+                        st.pos = to;
+                        st.fuel_kg = (st.fuel_kg - st.leg_kg).max(0.0);
+                        st.casts += 1;
+                        Ok(json!({"committed": true, "pending": false, "charge_s": 1.0}))
+                    }
+                    other => anyhow::bail!("unexpected command {other}"),
+                }
+            }
+        }
+        let split_start = [0.0, 0.0, 0.0];
+        let split_dest = [200.0e9, 0.0, 0.0];
+
+        // 3a. Default mission with 400 kg: refused by default 200 kg split escape reserve (400 - 330 = 70 < 200).
+        let mut sc_def = SplitFuelClient::new(split_start, 400.0, 0.0, CAST_KG);
+        let err_sc_def = execute_cast(&mut sc_def, None, Some(split_dest), None, false, 0.0, &default_opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_sc_def:#}").contains("200 kg escape reserve"), "{err_sc_def:#}");
+        assert_eq!(sc_def.casts(), 0);
+
+        // 3b. Custom override (fuel_reserve_kg=100, return_casts=0): 400 - 330 = 70 < 100 -> refused.
+        let mut sc_cust_res = SplitFuelClient::new(split_start, 400.0, 0.0, CAST_KG);
+        let err_sc_res = execute_cast(&mut sc_cust_res, None, Some(split_dest), None, false, 0.0, &custom_opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_sc_res:#}").contains("100 kg escape reserve"), "{err_sc_res:#}");
+        assert_eq!(sc_cust_res.casts(), 0);
+
+        // 3c. Custom return_casts=1 with fuel_reserve_kg=0: 400 - 330 = 70 < 165 -> refused before leg 1 leaves!
+        let mut rc1_opts = default_opts.clone();
+        rc1_opts.fuel_reserve_kg = Some(0.0);
+        rc1_opts.return_casts = Some(1);
+        let mut sc_rc1 = SplitFuelClient::new(split_start, 400.0, 0.0, CAST_KG);
+        let err_sc_rc1 = execute_cast(&mut sc_rc1, None, Some(split_dest), None, false, 0.0, &rc1_opts)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_sc_rc1:#}").contains(BINGO_FUEL), "{err_sc_rc1:#}");
+        assert_eq!(sc_rc1.casts(), 0);
+
+        // 3d. Tank cannot cover 2 legs (300 kg < 330 kg), even with zero overrides: refused!
+        let mut sc_short = SplitFuelClient::new(split_start, 300.0, 0.0, CAST_KG);
+        let err_sc_short = execute_cast(&mut sc_short, None, Some(split_dest), None, false, 0.0, &zero_opts_tank)
+            .await
+            .unwrap_err();
+        assert!(format!("{err_sc_short:#}").contains("exceeds held 300 kg"), "{err_sc_short:#}");
+        assert_eq!(sc_short.casts(), 0);
+
+        // 3e. Zero overrides (fuel_reserve_kg=0, return_casts=0) with 400 kg: completes both legs and reports 70 kg left before leaving!
+        let dir_split = tempfile::tempdir().unwrap();
+        let split_log_path = dir_split.path().join("split.ndjson");
+        let split_sink = LogSink::spawn(&split_log_path, "test").unwrap();
+        {
+            let mut split_zero_opts = default_opts.clone();
+            split_zero_opts.fuel_reserve_kg = Some(0.0);
+            split_zero_opts.return_casts = Some(0);
+            split_zero_opts.log = Some(split_sink.clone());
+            let mut sc_ok = SplitFuelClient::new(split_start, 400.0, 0.0, CAST_KG);
+            execute_cast(&mut sc_ok, None, Some(split_dest), None, false, 0.0, &split_zero_opts)
+                .await
+                .expect("zero overrides must allow 2-leg split cast with 400 kg in bays");
+            assert_eq!(sc_ok.casts(), 2);
+            assert!((sc_ok.fuel_kg() - (400.0 - 2.0 * CAST_KG)).abs() < 1e-3);
+        }
+        split_sink.flush();
+        let split_plans = read_decisions(&split_log_path);
+        assert!(
+            split_plans.iter().any(|d| {
+                d["payload"]["kind"] == "split_cast"
+                    && (d["payload"]["expected_bay_left_kg"].as_f64().unwrap_or(-1.0)
+                        - (400.0 - 2.0 * CAST_KG))
+                        .abs()
+                        < 1e-3
+            }),
+            "split cast must report expected 70 kg left before leaving: {split_plans:?}"
+        );
+
+        // 3f. Default mission with cheaper quoted legs (100 kg each < policy 165 kg) and 1,000 kg in bays:
+        //     quoted live_per_cast gives floor 4*100+200=600 kg (1000 - 200 = 800 >= 600), matching base behavior.
+        let mut sc_cheap = SplitFuelClient::new(split_start, 1_000.0, 0.0, 100.0);
+        execute_cast(&mut sc_cheap, None, Some(split_dest), None, false, 0.0, &default_opts)
+            .await
+            .expect("default mission split cast with 100 kg legs and 1,000 kg in bays must land both legs");
+        assert_eq!(sc_cheap.casts(), 2);
+
+        // 3g. Override mission (reserve=0, return_casts=0) with 300 kg in bays and 1,100 kg D-Fuel in hold,
+        //     do_refuel=true: pre-cast refuel tops up to >= 2*leg+reserve so the split succeeds.
+        let mut sc_refuel = SplitFuelClient::new(split_start, 300.0, 1_100.0, CAST_KG);
+        execute_cast(&mut sc_refuel, None, Some(split_dest), None, true, 0.0, &zero_opts_tank)
+            .await
+            .expect("override mission with hold fuel and do_refuel=true must top up and land both split legs");
+        assert_eq!(sc_refuel.casts(), 2);
+    }
 }

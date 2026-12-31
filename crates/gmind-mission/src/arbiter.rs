@@ -540,6 +540,12 @@ pub struct ActiveGoal {
     /// to manual `owner_held` control and hard anti-star safety).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub override_escape: bool,
+    /// Optional mission-level fuel reserve (kg, >= 0.0) replacing `overlay.fuel.escape_reserve_kg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel_reserve_kg: Option<f64>,
+    /// Optional mission-level return-cast count (including 0) replacing `overlay.fuel.estimate_return_casts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_casts: Option<u32>,
     /// True while a script cancellation is waiting for an already-committed cast of this goal to
     /// abort or finish landing before recording its terminal `"cancelled"` outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -551,6 +557,11 @@ pub struct ActiveGoal {
 }
 
 impl ActiveGoal {
+    /// True when this goal explicitly sets a mission-level fuel reserve or return-cast count.
+    pub fn has_fuel_override(&self) -> bool {
+        self.fuel_reserve_kg.is_some() || self.return_casts.is_some()
+    }
+
     /// Non-blocking per-tick evaluation of this goal against live `ArbiterWorld`.
     pub fn tick(&mut self, world: &ArbiterWorld) -> GoalTick {
         if self.cancelling {
@@ -2818,6 +2829,8 @@ pub fn mission_to_active_goal(
         max_death_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
+        fuel_reserve_kg: None,
+        return_casts: None,
         cancelling: false,
         was_home: false,
         goal,
@@ -2842,6 +2855,8 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         max_death_chance: sm.mission.max_death_chance,
         avoid_zones: sm.mission.avoid_zones.clone(),
         override_escape: sm.mission.override_escape,
+        fuel_reserve_kg: sm.mission.fuel_reserve_kg,
+        return_casts: sm.mission.return_casts,
         ..goal
     })
 }
@@ -3734,6 +3749,8 @@ impl StackWatch {
                 goal.max_death_chance = sm.mission.max_death_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
+                goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
+                goal.return_casts = sm.mission.return_casts;
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
                     || goal.override_escape
@@ -3815,6 +3832,8 @@ impl StackWatch {
                 goal.max_death_chance = sm.mission.max_death_chance;
                 goal.avoid_zones = sm.mission.avoid_zones.clone();
                 goal.override_escape = sm.mission.override_escape;
+                goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
+                goal.return_casts = sm.mission.return_casts;
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
                     || goal.override_escape
@@ -4425,6 +4444,8 @@ pub(crate) mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
             cancelling: false,
             was_home: false,
             goal: GoalKind::CraftOrder {

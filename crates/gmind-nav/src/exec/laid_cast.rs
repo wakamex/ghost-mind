@@ -10,7 +10,7 @@ use crate::daemon::LIGHT_SECOND_M;
 use crate::exec::ExecContext;
 use crate::exec::cast::{
     emit_cast_completed_decision, ensure_fuel_for_return, fly_instead_of_cast, landing_failure, leave_behind,
-    surroundings_listed, watch_cast,
+    report_cast_fuel_before_leaving, surroundings_listed, watch_cast,
 };
 use crate::exec::leap::LONGEST_LOOK_M;
 use crate::exec::nav::{FLIGHTS_ASIDE, MULTIHOP_LEAP_MIN_M, fly_aside};
@@ -548,6 +548,18 @@ async fn ready_to_lay(
     };
     if !stays {
         check_way_back(client, goal, from, quoted_m, way_back_torches, one_way, ctx.options).await?;
+    } else if let Some(bay_kg) = from.fuel {
+        report_cast_fuel_before_leaving(
+            label,
+            "laid_cast",
+            0.0,
+            bay_kg,
+            None,
+            0,
+            ctx.options.effective_fuel_reserve_kg(),
+            0.0,
+            ctx.options,
+        );
     }
     let all_berthed = check_company(client, label, along, &ctx.limits).await?;
     if is_clear && let Some(ref sink) = ctx.options.log {
@@ -611,6 +623,19 @@ async fn check_way_back(
 ) -> Result<()> {
     let (label, policy, system_id) = (&goal.label, &options.overlay.fuel, goal.system_id());
     if one_way || options.exempt_from_bingo || (system_id.is_some() && system_id == policy.home_system_id) {
+        if let Some(bay_kg) = from.fuel {
+            report_cast_fuel_before_leaving(
+                label,
+                "laid_cast",
+                0.0,
+                bay_kg,
+                None,
+                0,
+                options.effective_fuel_reserve_kg(),
+                0.0,
+                options,
+            );
+        }
         return Ok(());
     }
     let has_torches = torches_left >= TORCHES as f64;
@@ -645,13 +670,26 @@ async fn check_way_back(
              another laid cast leads back. That takes {TORCHES} Torches, and {torches_left:.0} would be left"
         );
     }
-    let casts = if options.is_way_home {
-        0
-    } else {
-        policy.estimate_return_casts(system_id.unwrap_or(0), None, system_id.is_none())
-    };
+    let casts = options.effective_return_casts(system_id.unwrap_or(0), None, system_id.is_none());
     let per_cast_kg = policy.effective_per_cast_kg();
-    ensure_fuel_for_return(client, label, 0.0, per_cast_kg, casts, from.fuel, options).await
+    if options.overlay.fuel.bingo_enforced() || options.has_fuel_override() {
+        ensure_fuel_for_return(client, label, 0.0, per_cast_kg, casts, from.fuel, options).await
+    } else {
+        if let Some(bay_kg) = from.fuel {
+            report_cast_fuel_before_leaving(
+                label,
+                "laid_cast",
+                0.0,
+                bay_kg,
+                None,
+                casts,
+                options.effective_fuel_reserve_kg(),
+                0.0,
+                options,
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The ships nearer than `within_m`, the nearest first.

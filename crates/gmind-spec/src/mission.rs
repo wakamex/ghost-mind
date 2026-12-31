@@ -64,6 +64,14 @@ pub struct Mission {
     /// to manual `owner_held` control and hard anti-star safety).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub override_escape: bool,
+    /// Optional fuel reserve (kg, finite >= 0.0, including 0.0) replacing `overlay.fuel.escape_reserve_kg`
+    /// everywhere gmind checks fuel for this mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel_reserve_kg: Option<f64>,
+    /// Optional return-cast count (including 0) replacing `overlay.fuel.estimate_return_casts`
+    /// everywhere gmind checks fuel for this mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_casts: Option<u32>,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -81,6 +89,8 @@ impl Mission {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
             steps,
         }
     }
@@ -186,6 +196,10 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             avoid_zones: Vec<AvoidZone>,
             #[serde(default)]
             override_escape: bool,
+            #[serde(default)]
+            fuel_reserve_kg: Option<f64>,
+            #[serde(default)]
+            return_casts: Option<u32>,
             steps: Vec<Value>,
         }
 
@@ -202,6 +216,11 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
                 MAX_ORDER_DEATH_CHANCE
             );
         }
+        if let Some(kg) = raw.fuel_reserve_kg
+            && (!kg.is_finite() || kg < 0.0)
+        {
+            bail!("mission fuel_reserve_kg must be finite and >= 0.0, got {kg}");
+        }
         let steps = parse_mission_values(&raw.steps)?;
         return Ok(Mission {
             format: raw.format,
@@ -212,6 +231,8 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             max_death_chance: raw.max_death_chance,
             avoid_zones: raw.avoid_zones,
             override_escape: raw.override_escape,
+            fuel_reserve_kg: raw.fuel_reserve_kg,
+            return_casts: raw.return_casts,
             steps,
         });
     }

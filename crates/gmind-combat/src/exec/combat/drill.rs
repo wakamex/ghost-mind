@@ -1760,19 +1760,19 @@ async fn hunt_stop_condition(
             return Some(format!("hull damaged ({hull_dmg:.0} > baseline {:.0})", ctx.baseline_hull_damage));
         }
         let policy = &ctx.options.overlay.fuel;
-        if policy.bingo_enforced()
+        if (policy.bingo_enforced() || ctx.options.has_fuel_override())
             && let Some(fuel_kg) = crate::fuel::tank_fuel_kg(v)
         {
             let sys = ship_state.as_ref().and_then(|s| s["solar_system_id"].as_u64()).unwrap_or(0);
             let pos = ship_state.as_ref().and_then(|s| parse_vec3(&s["position"]));
             let cargo = client.call("list_cargo", json!({})).await.ok();
-            let casts = policy.estimate_return_casts(sys, pos, false);
+            let casts = ctx.options.effective_return_casts(sys, pos, false);
             let hr = crate::fuel::compute_fuel_headroom(
                 fuel_kg,
                 cargo.as_ref(),
                 policy.effective_per_cast_kg(),
                 casts,
-                policy.effective_escape_reserve_kg(),
+                ctx.options.effective_fuel_reserve_kg(),
             );
             if hr.below_bingo {
                 return Some(format!(
@@ -5981,4 +5981,56 @@ pub fn on_way(pending: &[Shot]) -> Vec<(Value, usize)> {
         .filter(|shot| shot.outcome.is_none())
         .map(|shot| (shot.target["ball_id"].clone(), shot.spot))
         .collect()
+}
+
+#[cfg(test)]
+mod fuel_override_tests {
+    use super::*;
+    use crate::overlay::LocalOverlay;
+    use gmind_client::MockClient;
+
+    #[tokio::test]
+    async fn hunt_stop_condition_honors_mission_fuel_overrides() {
+        let mut overlay = LocalOverlay::default();
+        overlay.fuel.home_system_id = Some(30_000_099);
+        overlay.fuel.return_casts_from_away = Some(4);
+        overlay.fuel.escape_reserve_kg = Some(200.0);
+        overlay.fuel.per_cast_fuel_kg = Some(170.0);
+        overlay.fuel.bingo_enforce = Some(true);
+
+        let mut client = MockClient::new();
+        client.set_default("get_vitals", json!({"hull_damage": 0.0, "fuel": 300.0}));
+        client.set_default(
+            "get_ship_state",
+            json!({"solar_system_id": 30_000_001, "position": [0.0, 0.0, 0.0]}),
+        );
+        client.set_default("list_cargo", json!({"items": []}));
+
+        // Default mission (floor = 4*170 + 200 = 880 kg): stops at 300 kg.
+        let default_opts = RunOptions::by(overlay.clone());
+        let ctx_def = ExecContext::new(0.0, &default_opts);
+        let stop_def = hunt_stop_condition(&mut client, &ctx_def, &[]).await;
+        assert!(
+            stop_def.as_deref().is_some_and(|s| s.contains("880 kg")),
+            "default hunt must stop below 880 kg floor: {stop_def:?}"
+        );
+
+        // Zero overrides (floor = 0 kg): does not stop at 300 kg.
+        let mut zero_opts = default_opts.clone();
+        zero_opts.fuel_reserve_kg = Some(0.0);
+        zero_opts.return_casts = Some(0);
+        let ctx_zero = ExecContext::new(0.0, &zero_opts);
+        assert_eq!(hunt_stop_condition(&mut client, &ctx_zero, &[]).await, None);
+
+        // Custom override (return_casts=1, fuel_reserve_kg=200 -> floor 370 kg): stops at 300 kg.
+        let mut custom_opts = default_opts.clone();
+        custom_opts.fuel_reserve_kg = Some(200.0);
+        custom_opts.return_casts = Some(1);
+        let ctx_custom = ExecContext::new(0.0, &custom_opts);
+        let stop_custom = hunt_stop_condition(&mut client, &ctx_custom, &[]).await;
+        assert!(
+            stop_custom.as_deref().is_some_and(|s| s.contains("370 kg")),
+            "custom hunt must stop below 370 kg floor: {stop_custom:?}"
+        );
+    }
 }

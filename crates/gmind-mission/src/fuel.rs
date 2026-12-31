@@ -6,12 +6,24 @@ use crate::step::Step;
 use ghost_world::Atlas;
 
 /// Estimates the total D-Fuel (kg) required for `goal` to complete its remaining outbound casts,
-/// return home, and keep `headroom.escape_reserve_kg`. Returns `0.0` for non-outbound goals
-/// (such as `bingo-home`, fuel resupply missions, or craft/wait/go_home-only goals).
+/// return home, and keep `headroom.escape_reserve_kg` (or mission-level overrides when set).
+/// Returns `0.0` for non-outbound goals (such as `bingo-home`, fuel resupply missions, or
+/// craft/wait/go_home-only goals).
 pub fn estimate_goal_trip_fuel_kg(
     goal: &ActiveGoal,
     policy: &FuelPolicy,
     headroom: &FuelHeadroom,
+) -> f64 {
+    estimate_goal_trip_fuel_kg_with_way_home(goal, policy, headroom, false)
+}
+
+/// Like [`estimate_goal_trip_fuel_kg`], honoring `way_home` (0 return casts unless the mission
+/// explicitly sets `goal.return_casts`).
+pub fn estimate_goal_trip_fuel_kg_with_way_home(
+    goal: &ActiveGoal,
+    policy: &FuelPolicy,
+    headroom: &FuelHeadroom,
+    way_home: bool,
 ) -> f64 {
     if is_fuel_management_goal(&goal.id) {
         return 0.0;
@@ -45,13 +57,20 @@ pub fn estimate_goal_trip_fuel_kg(
     }
     let in_home = policy.effective_return_casts_in_home();
     let away = policy.return_casts_from_away.unwrap_or(DEFAULT_HOME_RETURN_CASTS_AWAY);
-    let return_casts = if leaves_system {
-        away.max(headroom.return_casts)
-    } else {
-        headroom.return_casts.max(in_home)
-    };
-    f64::from(outbound_casts.saturating_add(return_casts)) * headroom.per_cast_kg
-        + headroom.escape_reserve_kg
+    let return_casts = goal.return_casts.unwrap_or_else(|| {
+        if way_home {
+            0
+        } else if leaves_system {
+            away.max(headroom.return_casts)
+        } else {
+            headroom.return_casts.max(in_home)
+        }
+    });
+    let reserve_kg = goal
+        .fuel_reserve_kg
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(headroom.escape_reserve_kg);
+    f64::from(outbound_casts.saturating_add(return_casts)) * headroom.per_cast_kg + reserve_kg
 }
 
 /// Whether the steps that `goal` has left bring the ship home from the system it is in, so that no fuel has to be

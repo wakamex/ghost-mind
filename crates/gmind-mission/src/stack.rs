@@ -135,6 +135,10 @@ pub struct StackedMissionSummary {
     pub max_death_chance: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoid_zones: Vec<crate::overlay::AvoidZone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel_reserve_kg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_casts: Option<u32>,
     pub step_count: usize,
 }
 
@@ -498,6 +502,8 @@ pub(crate) fn merge_mission_stack(
             when_attacked: sm.mission.when_attacked,
             max_death_chance: sm.mission.max_death_chance,
             avoid_zones: sm.mission.avoid_zones.clone(),
+            fuel_reserve_kg: sm.mission.fuel_reserve_kg,
+            return_casts: sm.mission.return_casts,
             step_count: sm.mission.steps.len(),
         });
     }

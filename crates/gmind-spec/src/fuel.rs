@@ -873,18 +873,26 @@ pub fn is_fuel_management_goal(goal_id: &str) -> bool {
 /// How the reason begins why a cast is refused that would leave too little fuel for the way home.
 pub const BINGO_FUEL: &str = "bingo_fuel:";
 
-/// Checks whether committing an outbound cast costing `this_cast_kg` violates bingo fuel.
-/// Returns `Ok(())` if safe, or `Err(reason)` that begins with [`BINGO_FUEL`] if committing the
-/// cast would leave `total_fuel_kg - this_cast_kg < bingo_floor_kg`.
+/// Checks whether committing an outbound cast costing `this_cast_kg` violates tank capacity or bingo fuel.
+/// Returns `Ok(())` if safe, or `Err(reason)` that begins with [`BINGO_FUEL`] if the fuel bays
+/// cannot cover `this_cast_kg` or if committing the cast would leave `total_fuel_kg - this_cast_kg < bingo_floor_kg`.
 pub fn check_bingo_fuel_for_cast(
     headroom: &FuelHeadroom,
     this_cast_kg: f64,
     destination_label: &str,
 ) -> Result<(), String> {
-    let post_cast_total = (headroom.total_fuel_kg - this_cast_kg.max(0.0)).max(0.0);
+    let cast_kg = this_cast_kg.max(0.0);
+    if cast_kg > 0.0 && headroom.bay_fuel_kg < cast_kg {
+        return Err(format!(
+            "{BINGO_FUEL} cast to {destination_label} needs {cast_kg:.0} kg, but fuel bays only hold {:.0} kg",
+            headroom.bay_fuel_kg,
+        ));
+    }
+    let post_cast_total = headroom.total_fuel_kg - cast_kg;
     if post_cast_total < headroom.bingo_floor_kg {
         return Err(format!(
-            "{BINGO_FUEL} cast to {destination_label} needs {this_cast_kg:.0} kg, leaving {post_cast_total:.0} kg total (bays {:.0} + cargo {:.0} + producible {:.0} kg) below bingo floor {:.0} kg ({} return cast(s) = {:.0} kg + {:.0} kg escape reserve)",
+            "{BINGO_FUEL} cast to {destination_label} needs {cast_kg:.0} kg, leaving {:.0} kg total (bays {:.0} + cargo {:.0} + producible {:.0} kg) below bingo floor {:.0} kg ({} return cast(s) = {:.0} kg + {:.0} kg escape reserve)",
+            post_cast_total.max(0.0),
             headroom.bay_fuel_kg,
             headroom.cargo_dfuel_kg,
             headroom.producible_dfuel_kg,
@@ -1029,6 +1037,14 @@ mod tests {
         let cargo_ok = json!({"items": [{"type_name": "D-Fuel", "quantity": 650.0, "is_fuel": true}]});
         let hr_ok = compute_fuel_headroom(550.0, Some(&cargo_ok), 170.0, 4, 200.0);
         assert!(check_bingo_fuel_for_cast(&hr_ok, 170.0, "site-12").is_ok());
+
+        // Zero reserve + zero return casts: allowed down to exact tank coverage, but a cast the
+        // tank cannot cover is still refused even when cargo holds extra fuel.
+        let hr_zero_ok = compute_fuel_headroom(170.0, None, 170.0, 0, 0.0);
+        assert!(check_bingo_fuel_for_cast(&hr_zero_ok, 170.0, "site-12").is_ok());
+        let hr_tank_short = compute_fuel_headroom(120.0, Some(&cargo_ok), 170.0, 0, 0.0);
+        let err_tank = check_bingo_fuel_for_cast(&hr_tank_short, 170.0, "site-12").unwrap_err();
+        assert!(err_tank.starts_with(BINGO_FUEL) && err_tank.contains("fuel bays only hold 120 kg"), "{err_tank}");
     }
 
     #[test]

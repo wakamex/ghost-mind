@@ -504,7 +504,7 @@ async fn cast_to_equidistant_stop(
             .fuel_kg
             .filter(|k| k.is_finite() && *k > 0.0)
             .unwrap_or_else(|| fuel.effective_per_cast_kg());
-        let reserve_kg = fuel.effective_escape_reserve_kg();
+        let reserve_kg = options.effective_fuel_reserve_kg();
         let vitals = client.call("get_vitals", json!({})).await.ok();
         let tank_kg = vitals
             .as_ref()
@@ -731,7 +731,7 @@ pub async fn lose_others(
                 continue;
             }
             let cargo = client.call("list_cargo", json!({})).await.ok();
-            let (cast_kg, reserve_kg) = (fuel.effective_per_cast_kg(), fuel.effective_escape_reserve_kg());
+            let (cast_kg, reserve_kg) = (fuel.effective_per_cast_kg(), options.effective_fuel_reserve_kg());
             let has = compute_fuel_headroom(snap.fuel.unwrap_or(0.0), cargo.as_ref(), cast_kg, 1, reserve_kg);
             let (ready_kg, needs_kg) = (has.ready_fuel_kg, cast_kg + has.bingo_floor_kg);
             if ready_kg < needs_kg {

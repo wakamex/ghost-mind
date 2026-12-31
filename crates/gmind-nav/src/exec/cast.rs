@@ -23,7 +23,7 @@ use crate::exec::unseen::{
 };
 use crate::exec::own_objects;
 use gmind_spec::run_options::DEFAULT_CAST_OVER_M;
-use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
+use crate::fuel::{BINGO_FUEL, check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::group_fire::chance_to_die_by;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
 use crate::resolve::{add, count_cargo_qty, norm, normalize_gate_name, parse_vec3, resolve_stargate, scale, sub};
@@ -470,7 +470,13 @@ async fn execute_cast_depth(
         // second one in case it has to be split, and an escape from where it lands.
         let quote = client.call("get_cast_quote", args.clone()).await?;
         let cast_kg = parse_cast_quote(&quote).and_then(|quote| quote.fuel_kg);
-        let floor_kg = cast_kg.map(|kg| 2.0 * kg + kg.max(SPLIT_FUEL_RESERVE_KG));
+        let floor_kg = cast_kg.map(|kg| {
+            if options.has_fuel_override() {
+                2.0 * kg + options.effective_fuel_reserve_kg()
+            } else {
+                2.0 * kg + kg.max(SPLIT_FUEL_RESERVE_KG)
+            }
+        });
         let soft_cap_kg = (options.reserved_cargo_fuel_kg > 0.0).then_some(floor_kg).flatten();
         let wanted = FuelWanted { floor_kg, soft_cap_kg, ..FuelWanted::default() };
         on_heap(|| execute_refuel(client, wanted, options, Some(&mut ctx))).await?;
@@ -769,28 +775,53 @@ async fn execute_cast_depth(
     let mut dest_k = predicted_dest_k.unwrap_or(snap.external_k);
     let mut dest_k_known = predicted_dest_k.is_some();
 
-    // Bingo fuel check: before committing any non-home outbound cast, verify bays + cargo D-Fuel
-    // + producible D-Fuel can cover this cast plus trip home from the landing point plus one
-    // escape-cast reserve. Never blocks `go_home`, the automatic `bingo-home` mission, or direct
-    // casts to home (including intermediate split waypoints on a cast to home).
-    if options.overlay.fuel.bingo_enforced() && !going_home {
+    // Fuel check & pre-departure report: verify tank coverage (always on non-home casts, even at
+    // zero reserve/return casts) and, before committing any non-home outbound cast with bingo
+    // enforced or mission fuel overrides set, verify bays + cargo + producible fuel cover this
+    // cast plus return casts plus fuel reserve. Never blocks `go_home`, the automatic
+    // `bingo-home` mission, or direct casts to home.
+    {
         let live_per_cast = parsed_fuel_kg
             .filter(|&k| k > 10.0)
             .unwrap_or_else(|| options.overlay.fuel.effective_per_cast_kg());
         let this_cast_kg = parsed_fuel_kg.unwrap_or(live_per_cast);
-        let return_casts = if options.is_way_home {
-            0
+        let return_casts = options.effective_return_casts(
+            snap.solar_system_id,
+            arrival_pos.or(snap.position),
+            gate_to.is_some(),
+        );
+        if (options.overlay.fuel.bingo_enforced() || options.has_fuel_override()) && !going_home {
+            let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
+            let held_kg = cur_snap.fuel.or(quote["fuel_held_kg"].as_f64());
+            ensure_fuel_for_return(client, &label, this_cast_kg, live_per_cast, return_casts, held_kg, options)
+                .await?;
         } else {
-            options.overlay.fuel.estimate_return_casts(
-                snap.solar_system_id,
-                arrival_pos.or(snap.position),
-                gate_to.is_some(),
-            )
-        };
-        let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
-        let held_kg = cur_snap.fuel.or(quote["fuel_held_kg"].as_f64());
-        ensure_fuel_for_return(client, &label, this_cast_kg, live_per_cast, return_casts, held_kg, options)
-            .await?;
+            // Prefer quote["fuel_held_kg"] (fetched after pre-cast refuel) over pre-refuel snap.fuel.
+            let held_kg = quote["fuel_held_kg"].as_f64().or(snap.fuel);
+            if !going_home
+                && let Some(bay_kg) = held_kg
+                && parsed_fuel_kg.is_some_and(|k| k > 0.0)
+                && bay_kg < this_cast_kg
+            {
+                bail!(
+                    "{BINGO_FUEL} cast to {label} needs {this_cast_kg:.0} kg, but fuel bays only hold {bay_kg:.0} kg"
+                );
+            }
+            if let Some(bay_kg) = held_kg {
+                let cast_cost_kg = parsed_fuel_kg.unwrap_or(0.0);
+                report_cast_fuel_before_leaving(
+                    &label,
+                    "cast",
+                    cast_cost_kg,
+                    bay_kg,
+                    None,
+                    if going_home { 0 } else { return_casts },
+                    options.effective_fuel_reserve_kg(),
+                    0.0,
+                    options,
+                );
+            }
+        }
     }
 
     let salves = count_cargo_qty(client, "Thermal Salve")
@@ -1025,7 +1056,50 @@ async fn execute_cast_depth(
     }))
 }
 
-/// Refuses a cast that would leave less fuel aboard than the `return_casts` home take and an escape cast.
+/// Records and announces expected fuel remaining before committing a cast, laid cast, or split cast.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report_cast_fuel_before_leaving(
+    label: &str,
+    kind: &str,
+    cast_kg: f64,
+    bay_kg: f64,
+    total_kg: Option<f64>,
+    return_casts: u32,
+    reserve_kg: f64,
+    bingo_floor_kg: f64,
+    options: &RunOptions,
+) {
+    let cast_kg = cast_kg.max(0.0);
+    let bay_kg = bay_kg.max(0.0);
+    let expected_bay_left_kg = (bay_kg - cast_kg).max(0.0);
+    let expected_total_left_kg = total_kg.map(|t| (t - cast_kg).max(0.0));
+    options.log_decision(
+        "cast_fuel_plan",
+        json!({
+            "destination": label,
+            "kind": kind,
+            "cast_fuel_kg": cast_kg,
+            "bay_fuel_kg": bay_kg,
+            "expected_bay_left_kg": expected_bay_left_kg,
+            "total_fuel_kg": total_kg,
+            "expected_total_left_kg": expected_total_left_kg,
+            "return_casts": return_casts,
+            "fuel_reserve_kg": reserve_kg,
+            "bingo_floor_kg": bingo_floor_kg,
+        }),
+    );
+    let line = match expected_total_left_kg {
+        Some(total_left) => format!(
+            "Fuel plan before {kind} to {label}: uses {cast_kg:.0} kg, expected fuel left {expected_bay_left_kg:.0} kg in bays ({total_left:.0} kg total, floor {bingo_floor_kg:.0} kg)."
+        ),
+        None => format!(
+            "Fuel plan before {kind} to {label}: uses {cast_kg:.0} kg, expected fuel left {expected_bay_left_kg:.0} kg in bays (reserve {reserve_kg:.0} kg)."
+        ),
+    };
+    options.say(&line);
+}
+
+/// Refuses a cast that would leave less fuel aboard than the `return_casts` home take and the fuel reserve.
 pub async fn ensure_fuel_for_return(
     client: &mut impl GhostClient,
     label: &str,
@@ -1035,47 +1109,85 @@ pub async fn ensure_fuel_for_return(
     held_kg: Option<f64>,
     options: &RunOptions,
 ) -> Result<()> {
-    if !options.overlay.fuel.bingo_enforced() {
+    if !options.overlay.fuel.bingo_enforced() && !options.has_fuel_override() {
         return Ok(());
     }
     let cargo = client.call("list_cargo", json!({})).await.ok();
-    let reserve_kg = options.overlay.fuel.effective_escape_reserve_kg();
+    let reserve_kg = options.effective_fuel_reserve_kg();
     let headroom =
         compute_fuel_headroom(held_kg.unwrap_or(0.0), cargo.as_ref(), per_cast_kg, return_casts, reserve_kg);
-    let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, label) else {
-        return Ok(());
-    };
-    if let Some(ref sink) = options.log {
-        sink.write(
-            "decision",
-            "bingo_fuel",
-            json!({
-                "destination": label,
-                "this_cast_kg": this_cast_kg,
-                "post_cast_total_kg": (headroom.total_fuel_kg - this_cast_kg).max(0.0),
-                "headroom": headroom,
-                "reason": reason,
-            }),
-        );
+    if let Err(reason) = check_bingo_fuel_for_cast(&headroom, this_cast_kg, label) {
+        if let Some(ref sink) = options.log {
+            sink.write(
+                "decision",
+                "bingo_fuel",
+                json!({
+                    "destination": label,
+                    "this_cast_kg": this_cast_kg,
+                    "post_cast_total_kg": (headroom.total_fuel_kg - this_cast_kg).max(0.0),
+                    "headroom": headroom,
+                    "reason": reason,
+                }),
+            );
+        }
+        bail!("{reason}");
     }
-    bail!("{reason}")
+    report_cast_fuel_before_leaving(
+        label,
+        if this_cast_kg <= 0.0 { "laid_cast" } else { "cast" },
+        this_cast_kg,
+        headroom.bay_fuel_kg,
+        Some(headroom.total_fuel_kg),
+        return_casts,
+        reserve_kg,
+        headroom.bingo_floor_kg,
+        options,
+    );
+    Ok(())
 }
 
-/// Keeps two casts in place of one from draining the bays below what an escape takes.
-fn ensure_fuel_for_two_legs(label: &str, leg_kg: f64, held_kg: Option<f64>) -> Result<()> {
+/// Keeps two casts in place of one from draining the bays below the mission or default escape reserve.
+fn ensure_fuel_for_two_legs(
+    label: &str,
+    leg_kg: f64,
+    held_kg: Option<f64>,
+    options: &RunOptions,
+) -> Result<()> {
     let total_kg = leg_kg * 2.0;
     if total_kg > MAX_SPLIT_TOTAL_FUEL_KG {
         bail!(
             "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg exceeds {MAX_SPLIT_TOTAL_FUEL_KG:.0} kg split budget"
         );
     }
+    let reserve_kg = if options.fuel_reserve_kg.is_some() {
+        options.effective_fuel_reserve_kg()
+    } else {
+        SPLIT_FUEL_RESERVE_KG
+    };
     if let Some(held_kg) = held_kg
         && total_kg > 0.0
-        && held_kg - total_kg < SPLIT_FUEL_RESERVE_KG
     {
-        bail!(
-            "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg would leave {:.0} kg (< {SPLIT_FUEL_RESERVE_KG:.0} kg escape reserve)",
-            (held_kg - total_kg).max(0.0)
+        if held_kg < total_kg {
+            bail!(
+                "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg exceeds held {held_kg:.0} kg"
+            );
+        }
+        if held_kg - total_kg < reserve_kg {
+            bail!(
+                "cast split refused for {label}: 2-leg fuel cost {total_kg:.0} kg would leave {:.0} kg (< {reserve_kg:.0} kg escape reserve)",
+                (held_kg - total_kg).max(0.0)
+            );
+        }
+        report_cast_fuel_before_leaving(
+            label,
+            "split_cast",
+            total_kg,
+            held_kg,
+            None,
+            options.return_casts.unwrap_or(0),
+            reserve_kg,
+            reserve_kg,
+            options,
         );
     }
     Ok(())
@@ -1610,7 +1722,29 @@ async fn execute_split_point_hop(
     let leg_fuel_kg = via_parsed.fuel_kg.or(orig_quote.fuel_kg).unwrap_or(0.0);
     let held_fuel_kg = via_parsed.fuel_held_kg.or(orig_quote.fuel_held_kg).or(snap.fuel);
     if !going_home {
-        ensure_fuel_for_two_legs(label, leg_fuel_kg, held_fuel_kg)?;
+        ensure_fuel_for_two_legs(label, leg_fuel_kg, held_fuel_kg, options)?;
+        if leg_fuel_kg > 0.0 && (options.overlay.fuel.bingo_enforced() || options.has_fuel_override()) {
+            let return_casts = options.effective_return_casts(
+                snap.solar_system_id,
+                Some(to),
+                final_gate_to.is_some(),
+            );
+            let live_per_cast = if leg_fuel_kg > 10.0 {
+                leg_fuel_kg
+            } else {
+                options.overlay.fuel.effective_per_cast_kg()
+            };
+            ensure_fuel_for_return(
+                client,
+                label,
+                leg_fuel_kg * 2.0,
+                live_per_cast,
+                return_casts,
+                held_fuel_kg,
+                options,
+            )
+            .await?;
+        }
     } else if let Some(held) = held_fuel_kg
         && leg_fuel_kg > 0.0
         && held < leg_fuel_kg * 2.0
@@ -2003,7 +2137,7 @@ async fn go_round(
         options.exempt_from_bingo || options.overlay.fuel.is_at_home_point(snap.solar_system_id, to);
     if !going_home {
         let per_cast_kg = options.overlay.fuel.effective_per_cast_kg();
-        ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel)
+        ensure_fuel_for_two_legs("a blocked way", per_cast_kg, snap.fuel, options)
             .map_err(|refused| NoWay(format!("{CAST_WAY_BLOCKED}: {refused}")))?;
     }
     let via = cast_to_cold_space(client, world, options)

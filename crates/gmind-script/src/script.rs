@@ -52,6 +52,8 @@ pub struct FlyOptions {
     pub max_death_chance: Option<f64>,
     pub avoid_zones: Vec<AvoidZone>,
     pub override_escape: bool,
+    pub fuel_reserve_kg: Option<f64>,
+    pub return_casts: Option<u32>,
 }
 
 /// Result of a heartbeat sent by a sleeping or active script.
@@ -140,6 +142,8 @@ impl ScriptTransport for LocalDaemonTransport {
                 max_death_chance: opts.max_death_chance,
                 avoid_zones: opts.avoid_zones.clone(),
                 override_escape: opts.override_escape,
+                fuel_reserve_kg: opts.fuel_reserve_kg,
+                return_casts: opts.return_casts,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -1065,11 +1069,28 @@ fn parse_fly_payload(raw: &str) -> std::result::Result<(Vec<MissionStep>, FlyOpt
                 opts.override_escape = serde_json::from_value(value.clone())
                     .map_err(|e| ("invalid_step", format!("invalid override_escape: {e}")))?;
             }
+            "fuel_reserve_kg" => {
+                let kg: Option<f64> = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid fuel_reserve_kg: {e}")))?;
+                if let Some(v) = kg
+                    && (!v.is_finite() || v < 0.0)
+                {
+                    return Err((
+                        "invalid_step",
+                        format!("invalid fuel_reserve_kg: expected finite >= 0.0, got {v}"),
+                    ));
+                }
+                opts.fuel_reserve_kg = kg;
+            }
+            "return_casts" => {
+                opts.return_casts = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid return_casts: {e}")))?;
+            }
             other => {
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts"
                     ),
                 ));
             }
@@ -1090,9 +1111,20 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
     if ext.as_deref() == Some("json") {
         let val: Value = serde_json::from_str(&raw)
             .with_context(|| format!("parsing JSON mission {}", path.display()))?;
-        let (steps, requires, when_attacked, max_death_chance, avoid_zones, override_escape) = match val {
+        let (
+            steps,
+            requires,
+            when_attacked,
+            max_death_chance,
+            avoid_zones,
+            override_escape,
+            fuel_reserve_kg,
+            return_casts,
+        ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1120,7 +1152,18 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let max_death_chance = map.remove("max_death_chance").unwrap_or(Value::Null);
                 let avoid_zones = map.remove("avoid_zones").unwrap_or(Value::Null);
                 let override_escape = map.remove("override_escape").unwrap_or(Value::Null);
-                (steps, requires, when_attacked, max_death_chance, avoid_zones, override_escape)
+                let fuel_reserve_kg = map.remove("fuel_reserve_kg").unwrap_or(Value::Null);
+                let return_casts = map.remove("return_casts").unwrap_or(Value::Null);
+                (
+                    steps,
+                    requires,
+                    when_attacked,
+                    max_death_chance,
+                    avoid_zones,
+                    override_escape,
+                    fuel_reserve_kg,
+                    return_casts,
+                )
             }
             _ => bail!("{} must be a JSON step list or object with `steps`", path.display()),
         };
@@ -1133,6 +1176,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("max_death_chance", max_death_chance),
             ("avoid_zones", avoid_zones),
             ("override_escape", override_escape),
+            ("fuel_reserve_kg", fuel_reserve_kg),
+            ("return_casts", return_casts),
         ] {
             if !val.is_null() {
                 args.insert(key.to_owned(), val);

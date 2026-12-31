@@ -196,6 +196,8 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         when_attacked: mission.when_attacked,
         max_death_chance: mission.max_death_chance,
         avoid_zones: mission.avoid_zones.clone(),
+        fuel_reserve_kg: mission.fuel_reserve_kg,
+        return_casts: mission.return_casts,
         ..goal
     })
 }

@@ -24,6 +24,71 @@ mod tests {
         let mut resupply = away.clone();
         resupply.id = FuelMaterialKind::Electrolysis.goal_id().into();
         assert_eq!(estimate_goal_trip_fuel_kg(&resupply, &pol, &hr), 0.0);
+
+        // Mission overrides replace return_casts and fuel_reserve_kg, including zero.
+        let mut zero_override = away.clone();
+        zero_override.fuel_reserve_kg = Some(0.0);
+        zero_override.return_casts = Some(0);
+        assert_eq!(estimate_goal_trip_fuel_kg(&zero_override, &pol, &hr), 340.0);
+
+        let mut custom_override = away.clone();
+        custom_override.fuel_reserve_kg = Some(50.0);
+        custom_override.return_casts = Some(1);
+        assert_eq!(estimate_goal_trip_fuel_kg(&custom_override, &pol, &hr), 560.0);
+
+        // Partial override: only fuel_reserve_kg set keeps policy return casts; only return_casts set keeps policy reserve.
+        let mut only_reserve = away.clone();
+        only_reserve.fuel_reserve_kg = Some(0.0);
+        assert_eq!(estimate_goal_trip_fuel_kg(&only_reserve, &pol, &hr), 1_020.0);
+
+        let mut only_casts = away.clone();
+        only_casts.return_casts = Some(0);
+        assert_eq!(estimate_goal_trip_fuel_kg(&only_casts, &pol, &hr), 540.0);
+
+        // Way-home mission: default drops return casts to 0 while keeping escape reserve,
+        // while explicit mission overrides win over way-home defaults.
+        assert_eq!(estimate_goal_trip_fuel_kg_with_way_home(&away, &pol, &hr, true), 540.0);
+        assert_eq!(estimate_goal_trip_fuel_kg_with_way_home(&zero_override, &pol, &hr, true), 340.0);
+        let mut way_home_explicit = away.clone();
+        way_home_explicit.return_casts = Some(2);
+        way_home_explicit.fuel_reserve_kg = Some(50.0);
+        assert_eq!(estimate_goal_trip_fuel_kg_with_way_home(&way_home_explicit, &pol, &hr, true), 730.0);
+    }
+
+    #[test]
+    fn mission_json_and_script_loader_parse_validate_and_forward_fuel_overrides() {
+        let doc = crate::mission::parse_mission_doc_str(
+            r#"{"format": 1, "fuel_reserve_kg": 0.0, "return_casts": 0, "steps": [{"do": "cast", "point": [1000000.0, 0.0, 0.0]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.fuel_reserve_kg, Some(0.0));
+        assert_eq!(doc.return_casts, Some(0));
+
+        let err = crate::mission::parse_mission_doc_str(
+            r#"{"format": 1, "fuel_reserve_kg": -10.0, "steps": [{"do": "cast", "point": [1000000.0, 0.0, 0.0]}]}"#,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("fuel_reserve_kg"), "{err:#}");
+
+        let default_doc = crate::mission::parse_mission_doc_str(
+            r#"{"format": 1, "steps": [{"do": "cast", "point": [1000000.0, 0.0, 0.0]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(default_doc.fuel_reserve_kg, None);
+        assert_eq!(default_doc.return_casts, None);
+
+        let tmp = std::env::temp_dir().join(format!("gmind-fuel-override-{}.json", std::process::id()));
+        std::fs::write(
+            &tmp,
+            r#"{"format": 1, "fuel_reserve_kg": 25.0, "return_casts": 0, "steps": [{"do": "cast", "point": [1000000.0, 0.0, 0.0]}]}"#,
+        )
+        .unwrap();
+        let (src, args) = crate::script::load_script_or_json(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(src.contains("fuel_reserve_kg=args[\"fuel_reserve_kg\"]"), "{src}");
+        assert!(src.contains("return_casts=args[\"return_casts\"]"), "{src}");
+        assert_eq!(args["fuel_reserve_kg"], serde_json::json!(25.0));
+        assert_eq!(args["return_casts"], serde_json::json!(0));
     }
 
     #[test]

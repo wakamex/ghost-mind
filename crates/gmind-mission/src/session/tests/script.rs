@@ -258,6 +258,8 @@ async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishe
         max_death_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -334,6 +336,8 @@ async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew(
         max_death_chance: None,
         avoid_zones: Vec::new(),
         override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -577,6 +581,8 @@ impl ScriptTransport for FlakyCommsTransport {
             max_death_chance: opts.max_death_chance,
             avoid_zones: opts.avoid_zones.clone(),
             override_escape: opts.override_escape,
+            fuel_reserve_kg: opts.fuel_reserve_kg,
+            return_casts: opts.return_casts,
             allow_rights: self.inner.allow_rights.clone(),
             mode: self.inner.mode,
         };
@@ -1342,6 +1348,8 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
                     override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1428,6 +1436,8 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
                     override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1516,6 +1526,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
                     override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1542,6 +1554,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
                     override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1579,6 +1593,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     max_death_chance: None,
                     avoid_zones: Vec::new(),
                     override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1718,6 +1734,8 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
             max_death_chance: None,
             avoid_zones: vec![],
             override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -1883,6 +1901,8 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
             max_death_chance: None,
             avoid_zones: vec![],
             override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -2087,6 +2107,8 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 max_death_chance: None,
                 avoid_zones: vec![],
                 override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2149,6 +2171,8 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 max_death_chance: None,
                 avoid_zones: vec![],
                 override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2400,6 +2424,8 @@ async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
                         max_death_chance: None,
                         avoid_zones: vec![],
                         override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
                         allow_rights: vec![],
                         mode: ClaimMode::Normal,
                     },
@@ -2479,11 +2505,190 @@ async fn script_see_sections_and_call_trip_detail_preserve_json_payload() {
         max_death_chance: None,
         avoid_zones: vec![],
         override_escape: true,
+        fuel_reserve_kg: Some(0.0),
+        return_casts: Some(0),
         allow_rights: vec![],
         mode: ClaimMode::Normal,
     };
     let wire = serde_json::to_string(&fly).unwrap();
     let back: ScriptRequest = serde_json::from_str(&wire).unwrap();
     assert_eq!(back, fly);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
+    use crate::script_ipc::{ClaimMode, OrderState, ScriptRequest, ScriptResponse};
+
+    let (dir, config) = in_folder("session_fuel_overrides");
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
+    // 350 kg in fuel bays + 400 kg Organics + 45 Oxidiser (producible ~754 kg D-Fuel, total ~1,104 kg).
+    // Default overlay floor (away): 4 return casts * 170 + 200 = 880 kg; 1 outbound cast trip = 1,050 kg.
+    game.fuel_kg = 350.0;
+    game.mock.set_default(
+        "list_cargo",
+        json!({
+            "items": [
+                {"type_name": "Organics", "quantity": 400.0},
+                {"type_name": "Oxidiser", "quantity": 45.0}
+            ]
+        }),
+    );
+    let mut overlay = LocalOverlay::default();
+    overlay.fuel.home_system_id = Some(30_000_099);
+    overlay.fuel.return_casts_from_away = Some(4);
+    overlay.fuel.escape_reserve_kg = Some(200.0);
+    overlay.fuel.per_cast_fuel_kg = Some(170.0);
+    overlay.fuel.bingo_enforce = Some(true);
+
+    let mut session = begin(&mut game, &config, &overlay).await;
+    let cast_steps = parse_mission_str(r#"[{"do": "cast", "point": [1000000.0, 0.0, 0.0]}]"#).unwrap();
+
+    // 1. Negative fuel_reserve_kg is refused with invalid_step.
+    let tick = session.observe().await.unwrap().expect("tick");
+    let (bad_resp, _) = session
+        .handle_script_request(
+            ScriptRequest::Fly {
+                script_id: "s-bad".into(),
+                claim_seq: None,
+                order_id: "ord-bad".into(),
+                steps: cast_steps.clone(),
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: Some(-1.0),
+                return_casts: Some(0),
+                allow_rights: vec![],
+                mode: ClaimMode::Normal,
+            },
+            &tick.world,
+        )
+        .await;
+    assert!(
+        matches!(bad_resp, ScriptResponse::Outcome { ref outcome, .. } if outcome.state == OrderState::Refused && outcome.reason == "invalid_step"),
+        "negative fuel_reserve_kg must be refused: {bad_resp:?}"
+    );
+
+    // 2. Default mission (no overrides): gets the 880 kg fuel advisory and watch_fuel holds departure
+    //    to print up to 1,050 kg (1 outbound + 4 return casts + 200 kg reserve).
+    let (def_resp, _) = session
+        .handle_script_request(
+            ScriptRequest::Fly {
+                script_id: "s-default".into(),
+                claim_seq: None,
+                order_id: "ord-default".into(),
+                steps: cast_steps.clone(),
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: None,
+                return_casts: None,
+                allow_rights: vec![],
+                mode: ClaimMode::Normal,
+            },
+            &tick.world,
+        )
+        .await;
+    let ScriptResponse::Accepted { advisory: def_adv, .. } = def_resp else {
+        panic!("expected Accepted for default mission, got {def_resp:?}");
+    };
+    assert!(
+        def_adv.as_deref().is_some_and(|a| a.contains("880 kg")),
+        "default mission must warn against 880 kg overlay floor, got {def_adv:?}"
+    );
+    let mut tick_def = session.observe().await.unwrap().expect("tick_def");
+    let hr_def = tick_def.headroom.clone().expect("headroom");
+    assert_eq!(session.pre_departure_fuel_target(&tick_def.world.snap, &hr_def), Some(1_050.0));
+    session.watch_fuel(&mut tick_def, false);
+    assert!(
+        tick_def.fuel_hold_goal.is_some(),
+        "default mission with 350 kg ready (< 1,050 kg trip) must be held for pre-departure print"
+    );
+
+    // Clear default goal and release script claim so we can test zero-override and custom-override missions.
+    session.state.goals.clear();
+    session.state.script_claim = None;
+
+    // 3. Zero overrides (fuel_reserve_kg=0, return_casts=0): NO fuel advisory (floor = 0 kg),
+    //    pre_departure_fuel_target = 170 kg (just the outbound cast), and watch_fuel does NOT hold at 350 kg.
+    let tick2 = session.observe().await.unwrap().expect("tick2");
+    let (zero_resp, _) = session
+        .handle_script_request(
+            ScriptRequest::Fly {
+                script_id: "s-zero".into(),
+                claim_seq: None,
+                order_id: "ord-zero".into(),
+                steps: cast_steps.clone(),
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: Some(0.0),
+                return_casts: Some(0),
+                allow_rights: vec![],
+                mode: ClaimMode::Normal,
+            },
+            &tick2.world,
+        )
+        .await;
+    let ScriptResponse::Accepted { advisory: zero_adv, .. } = zero_resp else {
+        panic!("expected Accepted for zero-override mission, got {zero_resp:?}");
+    };
+    assert_eq!(zero_adv, None, "zero-override mission must not emit an 880 kg fuel advisory");
+    let mut tick_zero = session.observe().await.unwrap().expect("tick_zero");
+    let hr_zero = tick_zero.headroom.clone().expect("headroom");
+    assert_eq!(session.pre_departure_fuel_target(&tick_zero.world.snap, &hr_zero), Some(170.0));
+    session.watch_fuel(&mut tick_zero, false);
+    assert_eq!(
+        tick_zero.fuel_hold_goal, None,
+        "zero-override mission with 350 kg ready (>= 170 kg trip) must not be held by watch_fuel"
+    );
+
+    // 4. Custom override (fuel_reserve_kg=300, return_casts=1): advisory uses 470 kg floor,
+    //    pre_departure_fuel_target = 640 kg, and watch_fuel holds departure at 350 kg ready.
+    session.state.goals.clear();
+    session.state.script_claim = None;
+    let tick3 = session.observe().await.unwrap().expect("tick3");
+    let (custom_resp, _) = session
+        .handle_script_request(
+            ScriptRequest::Fly {
+                script_id: "s-custom".into(),
+                claim_seq: None,
+                order_id: "ord-custom".into(),
+                steps: cast_steps,
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: Some(300.0),
+                return_casts: Some(1),
+                allow_rights: vec![],
+                mode: ClaimMode::Normal,
+            },
+            &tick3.world,
+        )
+        .await;
+    let ScriptResponse::Accepted { advisory: custom_adv, .. } = custom_resp else {
+        panic!("expected Accepted for custom-override mission, got {custom_resp:?}");
+    };
+    assert!(
+        custom_adv.as_deref().is_some_and(|a| a.contains("470 kg")),
+        "custom mission must warn against its 470 kg floor (1*170 + 300), got {custom_adv:?}"
+    );
+    let mut tick_custom = session.observe().await.unwrap().expect("tick_custom");
+    let hr_custom = tick_custom.headroom.clone().expect("headroom");
+    assert_eq!(session.pre_departure_fuel_target(&tick_custom.world.snap, &hr_custom), Some(640.0));
+    session.watch_fuel(&mut tick_custom, false);
+    assert!(
+        tick_custom.fuel_hold_goal.is_some(),
+        "custom mission with 350 kg ready (< 640 kg trip) must be held for pre-departure print"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

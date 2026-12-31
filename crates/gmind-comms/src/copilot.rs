@@ -46,6 +46,7 @@ const ANSWER: &str = "copilot_order";
 /// What a co-pilot wants the ship to do.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Order {
     /// To fly the mission in this text.
     Fly(String),
@@ -1262,6 +1263,8 @@ impl ScriptTransport for CommsScriptTransport {
                 max_death_chance: opts.max_death_chance,
                 avoid_zones: opts.avoid_zones.clone(),
                 override_escape: opts.override_escape,
+                fuel_reserve_kg: opts.fuel_reserve_kg,
+                return_casts: opts.return_casts,
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -2078,6 +2081,8 @@ mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
             // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
             allow_rights: vec![Right::AttackPlayer],
             mode: ClaimMode::Normal,
@@ -2100,6 +2105,8 @@ mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2220,6 +2227,8 @@ mod tests {
             max_death_chance: None,
             avoid_zones: Vec::new(),
             override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };

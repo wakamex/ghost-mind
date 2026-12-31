@@ -103,6 +103,8 @@ pub(crate) fn accept_script_fly_state(
     max_death_chance: Option<f64>,
     avoid_zones: Vec<crate::overlay::AvoidZone>,
     override_escape: bool,
+    fuel_reserve_kg: Option<f64>,
+    return_casts: Option<u32>,
     allow_rights: Vec<crate::step::Right>,
     mode: crate::script_ipc::ClaimMode,
 ) -> (crate::script_ipc::ScriptResponse, bool) {
@@ -164,6 +166,19 @@ pub(crate) fn accept_script_fly_state(
             },
             false,
         );
+    }
+
+    if let Some(kg) = fuel_reserve_kg
+        && (!kg.is_finite() || kg < 0.0)
+    {
+        let outcome = OrderOutcome::refused(
+            &order_id,
+            "invalid_step",
+            format!("invalid fuel_reserve_kg: expected finite >= 0.0, got {kg}"),
+            0,
+        );
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq }, true);
     }
 
     let lint = crate::lint::lint_steps(steps.clone(), crate::lint::LintOptions::default());
@@ -357,6 +372,8 @@ pub(crate) fn accept_script_fly_state(
     goal.max_death_chance = max_death_chance;
     goal.avoid_zones = avoid_zones;
     goal.override_escape = override_escape;
+    goal.fuel_reserve_kg = fuel_reserve_kg;
+    goal.return_casts = return_casts;
     if options.log.is_some() {
         goal.execution_id = Some(crate::telemetry::unique_id());
     }
@@ -455,6 +472,8 @@ pub(crate) fn service_beside_script_ipc(
                 max_death_chance,
                 avoid_zones,
                 override_escape,
+                fuel_reserve_kg,
+                return_casts,
                 allow_rights,
                 mode,
             } => {
@@ -473,6 +492,8 @@ pub(crate) fn service_beside_script_ipc(
                     max_death_chance,
                     avoid_zones,
                     override_escape,
+                    fuel_reserve_kg,
+                    return_casts,
                     allow_rights,
                     mode,
                 );

@@ -61,7 +61,7 @@ use crate::friends::Partner;
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelMaterialKind, MIN_LOADABLE_FUEL_STACK_KG, ReactorFlip,
     TANK_FULL_FRAC, compute_fuel_headroom_for_family, dual_reactor_step, emergency_generator_c_fuel_conflict,
-    estimate_goal_trip_fuel_kg, has_d_reactor, is_way_home,
+    estimate_goal_trip_fuel_kg_with_way_home, has_d_reactor, is_way_home,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
 use crate::slug_print::{
@@ -3097,6 +3097,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 max_death_chance,
                 avoid_zones,
                 override_escape,
+                fuel_reserve_kg,
+                return_casts,
                 allow_rights,
                 mode,
             } => {
@@ -3165,6 +3167,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         },
                         false,
                     );
+                }
+
+                if let Some(kg) = fuel_reserve_kg
+                    && (!kg.is_finite() || kg < 0.0)
+                {
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "invalid_step",
+                        format!("invalid fuel_reserve_kg: expected finite >= 0.0, got {kg}"),
+                        0,
+                    );
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
+                    return (ScriptResponse::Outcome { outcome, claim_seq }, true);
                 }
 
                 let lint = crate::lint::lint_steps(steps.clone(), crate::lint::LintOptions::default());
@@ -3251,7 +3270,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         )
                     });
                 let advisory = (!suppress_fuel_advisory)
-                    .then(|| self.fuel_headroom(&world.snap))
+                    .then(|| self.fuel_headroom_with_overrides(&world.snap, fuel_reserve_kg, return_casts))
                     .flatten()
                     .and_then(|headroom| {
                         (headroom.ready_fuel_kg < headroom.bingo_floor_kg).then(|| {
@@ -3426,6 +3445,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.max_death_chance = max_death_chance;
                 goal.avoid_zones = avoid_zones;
                 goal.override_escape = override_escape;
+                goal.fuel_reserve_kg = fuel_reserve_kg;
+                goal.return_casts = return_casts;
                 if self.options.log.is_some() {
                     goal.execution_id = Some(crate::telemetry::unique_id());
                 }
@@ -5412,10 +5433,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// The fuel aboard and what can be made of the hold, against what the way home takes.
     fn fuel_headroom(&self, snap: &SafetySnapshot) -> Option<FuelHeadroom> {
+        self.fuel_headroom_with_overrides(snap, None, None)
+    }
+
+    fn fuel_headroom_with_overrides(
+        &self,
+        snap: &SafetySnapshot,
+        fuel_reserve_kg: Option<f64>,
+        return_casts: Option<u32>,
+    ) -> Option<FuelHeadroom> {
         let policy = &self.options.overlay.fuel;
         let (fuel_kg, cargo) = snap.fuel.zip(self.polls.cached_cargo())?;
-        let casts = policy.estimate_return_casts(snap.solar_system_id, snap.position, false);
-        let (per_cast_kg, reserve_kg) = (policy.effective_per_cast_kg(), policy.effective_escape_reserve_kg());
+        let casts = return_casts
+            .unwrap_or_else(|| policy.estimate_return_casts(snap.solar_system_id, snap.position, false));
+        let per_cast_kg = policy.effective_per_cast_kg();
+        let reserve_kg = fuel_reserve_kg
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| policy.effective_escape_reserve_kg());
         let c_fuel_only = policy.uses_c_fuel()
             && !self.polls.cached_modules().is_some_and(has_d_reactor);
         Some(compute_fuel_headroom_for_family(
@@ -6506,13 +6540,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// when bingo fuel is enforced, or `None` if no such outbound mission is queued.
     fn pre_departure_fuel_target(&self, snap: &SafetySnapshot, headroom: &FuelHeadroom) -> Option<f64> {
         let policy = &self.options.overlay.fuel;
-        if !policy.bingo_enforced() {
-            return None;
-        }
         let first = want_ship(&self.state.goals, snap.solar_system_id)
             .next()
-            .filter(|g| g.steps_done() == 0 && !self.is_way_home(g, snap.solar_system_id))?;
-        let trip_kg = estimate_goal_trip_fuel_kg(first, policy, headroom);
+            .filter(|g| {
+                g.steps_done() == 0
+                    && (policy.bingo_enforced() || g.has_fuel_override())
+                    && (!self.is_way_home(g, snap.solar_system_id) || g.has_fuel_override())
+            })?;
+        let way_home = self.is_way_home(first, snap.solar_system_id);
+        let trip_kg = estimate_goal_trip_fuel_kg_with_way_home(first, policy, headroom, way_home);
         (trip_kg > 0.0).then_some(trip_kg)
     }
 
@@ -6651,12 +6687,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let policy = self.options.overlay.fuel.clone();
 
             // 1. Pre-departure whole-trip fuel check for the first not-yet-started outbound mission.
-            let first_outbound = (!tick.world.ws.docked && policy.bingo_enforced())
+            let first_outbound = (!tick.world.ws.docked)
                 .then(|| {
                     want_ship(&self.state.goals, system)
                         .next()
-                        .filter(|g| g.steps_done() == 0 && !self.is_way_home(g, system))
-                        .map(|g| (g.id.clone(), g.priority, estimate_goal_trip_fuel_kg(g, &policy, &headroom)))
+                        .filter(|g| {
+                            g.steps_done() == 0
+                                && (policy.bingo_enforced() || g.has_fuel_override())
+                                && (!self.is_way_home(g, system) || g.has_fuel_override())
+                        })
+                        .map(|g| {
+                            let way_home = self.is_way_home(g, system);
+                            (
+                                g.id.clone(),
+                                g.priority,
+                                estimate_goal_trip_fuel_kg_with_way_home(g, &policy, &headroom, way_home),
+                            )
+                        })
                         .filter(|(_, _, kg)| *kg > 0.0)
                 })
                 .flatten();
@@ -8933,6 +8980,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.is_script_order = goal.is_some_and(|g| g.order_id.is_some());
         options.override_escape = goal.is_some_and(|g| g.override_escape);
+        options.fuel_reserve_kg = goal.and_then(|g| g.fuel_reserve_kg);
+        options.return_casts = goal.and_then(|g| g.return_casts);
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
             options.active_goal_id = Some(win.goal_id.clone());
         }

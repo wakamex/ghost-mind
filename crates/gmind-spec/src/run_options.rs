@@ -581,6 +581,12 @@ pub struct RunOptions {
     /// Optional fight-back policy override scoped to the currently active mission (`None` = use
     /// `overlay.when_attacked`). Never persisted; reverts automatically when the mission ends.
     pub when_attacked_override: Option<crate::duel::WhenAttacked>,
+    /// Optional mission-level fuel reserve (kg, finite >= 0.0, including 0.0) replacing
+    /// `overlay.fuel.escape_reserve_kg` for the active mission.
+    pub fuel_reserve_kg: Option<f64>,
+    /// Optional mission-level return-cast count (including 0) replacing
+    /// `overlay.fuel.estimate_return_casts` for the active mission.
+    pub return_casts: Option<u32>,
     /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
     pub exempt_from_bingo: bool,
     /// The mission itself brings the ship home, so its casts keep only the escape reserve and no fuel for a way back.
@@ -661,6 +667,8 @@ impl Default for RunOptions {
             loss_forecast: Arc::default(),
             allowed_scopes: Vec::new(),
             when_attacked_override: None,
+            fuel_reserve_kg: None,
+            return_casts: None,
             exempt_from_bingo: false,
             is_way_home: false,
             is_fleeing: false,
@@ -699,6 +707,37 @@ impl RunOptions {
     /// Effective `when_attacked` rule: active mission override when present, else `overlay.when_attacked`.
     pub fn when_attacked(&self) -> crate::duel::WhenAttacked {
         self.when_attacked_override.unwrap_or(self.overlay.when_attacked)
+    }
+
+    /// True when the active mission explicitly replaces either `fuel_reserve_kg` or `return_casts`.
+    pub fn has_fuel_override(&self) -> bool {
+        self.fuel_reserve_kg.is_some() || self.return_casts.is_some()
+    }
+
+    /// Effective fuel reserve (kg): mission override when set, else `overlay.fuel.effective_escape_reserve_kg()`.
+    pub fn effective_fuel_reserve_kg(&self) -> f64 {
+        self.fuel_reserve_kg
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| self.overlay.fuel.effective_escape_reserve_kg())
+    }
+
+    /// Effective return casts: mission override when set, else 0 on a mission that brings the ship
+    /// home (`is_way_home`), else `overlay.fuel.estimate_return_casts(...)`.
+    pub fn effective_return_casts(
+        &self,
+        solar_system_id: u64,
+        pos: Option<ghost_world::shapes::Vec3>,
+        leaving_via_gate: bool,
+    ) -> u32 {
+        if let Some(casts) = self.return_casts {
+            return casts;
+        }
+        if self.is_way_home {
+            return 0;
+        }
+        self.overlay
+            .fuel
+            .estimate_return_casts(solar_system_id, pos, leaving_via_gate)
     }
 
     /// Records the latest observed sunlit external temperature at `position` in `solar_system_id`.

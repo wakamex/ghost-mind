@@ -620,6 +620,8 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         script_id: None,
         order_id: None,
         override_escape: false,
+        fuel_reserve_kg: None,
+        return_casts: None,
         cancelling: false,
         was_home: false,
     };
