@@ -82,6 +82,7 @@ pub fn is_in_shadow_all_suns(suns: &[Vec3], point: [f64; 3], hulls: &[Hull]) -> 
 pub struct ShadowScene {
     origin: Vec3,
     suns: Vec<SunScene>,
+    hulls: Vec<Hull>,
 }
 
 struct SunScene {
@@ -102,7 +103,23 @@ impl ShadowScene {
                 Some(SunScene { star, frostline_m, basis, scene })
             })
             .collect();
-        Self { origin, suns }
+        Self { origin, suns, hulls: hulls.to_vec() }
+    }
+
+    /// Whether a ship that reaches `beside_m` to each side gets from one point straight to the other without touching
+    /// anything solid.
+    pub fn is_way_open(&self, from: Vec3, to: Vec3, beside_m: f64) -> bool {
+        let Some(basis) = SunBasis::from_sun_and_origin(from, to) else {
+            return true;
+        };
+        let scene = PreparedScene::build(&self.hulls, to, &basis, &[], false);
+        let far_m = norm(sub(to, from));
+        let is_open = |(u, v): (f64, f64)| {
+            let origin = scene.ray_origin(u, v);
+            let mut met = scene.prims.iter().filter_map(|piece| scene.prim_interval(origin, u, v, piece));
+            !met.any(|(enters_w, leaves_w)| enters_w < 0.0 && leaves_w > -far_m)
+        };
+        [(0.0, 0.0), (beside_m, 0.0), (-beside_m, 0.0), (0.0, beside_m), (0.0, -beside_m)].into_iter().all(is_open)
     }
 
     /// Whether solid matter stands between `pos` and every star. A hull around `pos` shades it only
@@ -1321,6 +1338,18 @@ mod tests {
         assert!(!scene.is_point_shaded([1_980.0, 0.0, 500.0]), "a piece around the point is no shade");
         assert!(!scene.is_point_shaded([2_100.0, 600.0, 500.0]), "beside the wall");
         assert!(is_in_shadow([-1.0e10, 0.0, 500.0], [2_100.0, 0.0, 500.0], &wall));
+    }
+
+    #[test]
+    fn a_way_is_open_up_to_a_wall_and_past_its_edge_but_not_through_it() {
+        // Along x at height 500 the wall lies between 1,960 m and 2,000 m, and from -500 to 500 m along y.
+        let scene = ShadowScene::build([0.0; 3], &[], &[leaning_wall()]);
+        let is_open = |from: f64, to: f64, y: f64| scene.is_way_open([from, y, 500.0], [to, y, 500.0], 25.0);
+        assert!(is_open(0.0, 1_850.0, 0.0), "it ends before the wall");
+        assert!(is_open(2_100.0, 4_000.0, 0.0), "it begins behind the wall");
+        assert!(!is_open(0.0, 4_000.0, 0.0) && !is_open(4_000.0, 0.0, 0.0));
+        assert!(!is_open(0.0, 4_000.0, 515.0), "the ship's side meets the edge");
+        assert!(is_open(0.0, 4_000.0, 530.0));
     }
 
     #[test]

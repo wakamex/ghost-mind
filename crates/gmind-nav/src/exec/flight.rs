@@ -10,7 +10,7 @@ use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near, travel_near_for_drill};
 use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
-use crate::exec::route::{Flight, fly_round_walls};
+use crate::exec::route::{Flight, Way, fly_round_walls};
 use crate::exec::shell::look_after;
 use crate::resolve::{add, norm, object_ball_id, parse_vec3, resolve_ability, scale, sub};
 use crate::runner::RunOptions;
@@ -1418,13 +1418,14 @@ async fn monitor_guided_flight_outcome(
         if flight["guided"]["flight"].is_null() {
             return Ok(GuidedOutcome::Finished(snap));
         }
-        let distance_m = match to {
-            Destination::Point(point) => snap.position.map(|pos| norm(sub(point, pos))),
-            Destination::Object(ball_id) => client
-                .call("get_direction", json!({"ball_id": ball_id}))
-                .await
-                .ok()
-                .and_then(|direction| direction["distance"].as_f64()),
+        let (distance_m, end) = match to {
+            Destination::Point(point) => (snap.position.map(|pos| norm(sub(point, pos))), Some(point)),
+            Destination::Object(ball_id) => {
+                let told = client.call("get_direction", json!({"ball_id": ball_id})).await.unwrap_or_default();
+                let distance_m = told["distance"].as_f64();
+                let line = snap.position.zip(parse_vec3(&told["direction"])).zip(distance_m);
+                (distance_m, line.map(|((here, line), far_m)| add(here, scale(line, far_m))))
+            }
         };
         // Look-back 656 Fix 1: in-flight SunEdgeGuard for guided flights (points, objects, docks).
         // Remembers the last shaded position; after 5 s in overheating sun checks whether the
@@ -1454,11 +1455,13 @@ async fn monitor_guided_flight_outcome(
                 let confirmed = entered.elapsed() >= Duration::from_secs(5)
                     || snap.internal_k >= (snap.overheat_at_k - 100.0).max(100.0);
                 if confirmed {
+                    let way = snap.position.zip(end).map_or(Way::Unknown, |(here, end)| Way::Straight(here, end));
                     if let Some(refusal) = crate::exec::route::check_sun_edge_infeasible_opts(
                         client,
                         &snap,
                         shade_pt,
                         rem_m,
+                        way,
                         options,
                         &options.limits,
                     )

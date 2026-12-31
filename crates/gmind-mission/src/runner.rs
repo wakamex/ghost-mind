@@ -359,13 +359,15 @@ async fn execute_step_inner(
                                 .ok()
                                 .and_then(|w| crate::resolve::place_told(&w, here))
                                 .map(|b| b.center);
-                            let dest_est = real_dest
-                                .unwrap_or([here[0] + resolved.distance_m, here[1], here[2]]);
+                            let dist_m = real_dest.map_or(resolved.distance_m, |dest| {
+                                ghost_world::shapes::norm(ghost_world::shapes::sub(dest, here))
+                            });
                             if let Err(heat_err) =
-                                crate::exec::route::check_short_sunlit_flight_heat_with_leap_hint(
+                                crate::exec::route::check_sunlit_flight_heat_over(
                                     client,
                                     here,
-                                    dest_est,
+                                    real_dest,
+                                    dist_m,
                                     "sunlit object travel",
                                     false,
                                     &mut ctx,

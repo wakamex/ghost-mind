@@ -29,21 +29,41 @@ pub(crate) enum Shape {
     Near { hull: Hull, known_m: f64 },
 }
 
-/// The shade around a ship at rest, for `suns` with their frostlines. `None` when nothing solid is near. A shape that
-/// cannot be read whole gives no shade.
-pub async fn shadow_scene(client: &mut impl GhostClient, suns: &[(Vec3, f64)]) -> Result<Option<ShadowScene>> {
-    let here = place(client).await?.here;
+/// The shade around a ship, for `suns` with their frostlines. `None` when nothing solid is near. A shape that cannot be
+/// read whole gives no shade. New shapes are read only when the caller has the time for it (`may_read`) and the ship is at
+/// rest. Otherwise those kept from before are all there is.
+pub async fn shadow_scene(
+    client: &mut impl GhostClient,
+    suns: &[(Vec3, f64)],
+    may_read: bool,
+) -> Result<Option<ShadowScene>> {
+    if !may_read && client.kept().is_none_or(|kept| kept.solids.is_empty()) {
+        return Ok(None);
+    }
+    let Place { system, here, speed_mps } = place(client).await?;
+    let mut pages = if may_read && speed_mps <= STANDS_WITHIN_M { PAGES } else { 0 };
     let listed = client.call("list_collision_objects", json!({"reach": REACH_M})).await?;
-    let mut pages = PAGES;
     let mut hulls: Vec<Hull> = Vec::new();
     for object in listed["objects"].as_array().into_iter().flatten().filter(|object| gives_shade(object)) {
         let Some(ball_id) = parse_id_string(&object["ball_id"]) else { continue };
         let radius_m = object["radius"].as_f64().unwrap_or(0.0);
-        if let Ok(Shape::Whole(hull)) = shape(client, &ball_id, radius_m, &mut pages).await {
+        if let Some(hull) = kept_whole(client, &solid_key(system, &ball_id, radius_m)) {
+            hulls.push((*hull).clone());
+        } else if pages > 0
+            && let Ok(Shape::Whole(hull)) = shape(client, &ball_id, radius_m, &mut pages).await
+        {
             hulls.push((*hull).clone());
         }
     }
     Ok((!hulls.is_empty()).then(|| ShadowScene::build(here, suns, &hulls)))
+}
+
+fn solid_key(system: u64, ball_id: &str, radius_m: f64) -> SolidKey {
+    SolidKey { system, ball_id: ball_id.to_owned(), radius_m: radius_m.round() as u64 }
+}
+
+fn kept_whole(client: &mut impl GhostClient, key: &SolidKey) -> Option<Arc<Hull>> {
+    client.kept().and_then(|kept| kept.solids.get(key).cloned())
 }
 
 /// The shape of an object, kept from before or read with as many pages as are left in `pages`. A shape begun is read on
@@ -55,8 +75,8 @@ pub(crate) async fn shape(
     pages: &mut usize,
 ) -> Result<Shape> {
     let Place { system, here, speed_mps } = place(client).await?;
-    let key = SolidKey { system, ball_id: ball_id.to_owned(), radius_m: radius_m.round() as u64 };
-    if let Some(hull) = client.kept().and_then(|kept| kept.solids.get(&key).cloned()) {
+    let key = solid_key(system, ball_id, radius_m);
+    if let Some(hull) = kept_whole(client, &key) {
         return Ok(Shape::Whole(hull));
     }
     let begun = client.kept().and_then(|mut kept| kept.solid_parts.remove(&key));
@@ -242,7 +262,7 @@ mod tests {
         let mut game = game(json!([creche()]));
         game.push_reply("get_collision_shapes", page(vec![piece(500, -1_000)], Some(6)));
         game.push_reply("get_collision_shapes", page(vec![piece(500, 0)], None));
-        let scene = shadow_scene(&mut game, &SUN).await.unwrap().unwrap();
+        let scene = shadow_scene(&mut game, &SUN, true).await.unwrap().unwrap();
         for y in [-500.0, 500.0] {
             assert!(scene.is_point_shaded([1.0e10 + 2_000.0, y, 0.0]), "behind the piece at {y}");
         }
@@ -261,7 +281,7 @@ mod tests {
         game.push_reply("get_ship_state", json!({"position": [1.0e10 + 40.0, 0.0, 0.0], "solar_system_id": 5}));
         game.push_reply("get_collision_shapes", page(vec![piece(500, -1_000)], Some(6)));
         game.push_reply("get_collision_shapes", page(vec![piece(500, 0)], None));
-        assert!(shadow_scene(&mut game, &SUN).await.unwrap().is_none());
+        assert!(shadow_scene(&mut game, &SUN, true).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -279,7 +299,7 @@ mod tests {
         let of = |type_name: &str, radius: u64| json!({"ball_id": "9", "type_name": type_name, "radius": radius, "pieces": 3});
         let objects = json!([of("Assembly", 90), of("Dungeon Decor", 276_077), of("Salvageable Debris", 40)]);
         let mut game = game(objects);
-        assert!(shadow_scene(&mut game, &SUN).await.unwrap().is_none());
+        assert!(shadow_scene(&mut game, &SUN, true).await.unwrap().is_none());
         assert!(shapes_asked(&game).is_empty());
     }
 
@@ -314,11 +334,24 @@ mod tests {
         game.push_reply("get_collision_shapes", first);
         game.push_reply("get_collision_shapes", page(vec![piece(500, 0)], Some(12)));
         game.push_reply("get_collision_shapes", page(vec![piece(500, 1_000)], None));
-        let scene = shadow_scene(&mut game, &SUN).await.unwrap().unwrap();
+        let scene = shadow_scene(&mut game, &SUN, true).await.unwrap().unwrap();
         for (y, by) in [(-500.0, "first piece"), (500.0, "second"), (1_500.0, "third"), (3_500.0, "box"), (6_000.0, "sphere")] {
             assert!(scene.is_point_shaded([1.0e10 + 2_000.0, y, 0.0]), "behind the {by}");
         }
         assert!(!scene.is_point_shaded([1.0e10 + 2_000.0, 2_500.0, 0.0]));
+    }
+
+    #[tokio::test]
+    async fn without_time_to_read_only_the_shapes_kept_from_before_give_shade() {
+        let mut mock = game(json!([creche()]));
+        mock.push_reply("get_collision_shapes", page(vec![piece(500, -1_000)], None));
+        let mut game = Keeping(mock, Kept::default());
+        assert!(shadow_scene(&mut game, &SUN, false).await.unwrap().is_none());
+        assert!(game.0.history().is_empty(), "with nothing kept there is nothing to ask");
+        assert!(shadow_scene(&mut game, &SUN, true).await.unwrap().is_some());
+        let scene = shadow_scene(&mut game, &SUN, false).await.unwrap().unwrap();
+        assert!(scene.is_point_shaded([1.0e10 + 2_000.0, -500.0, 0.0]));
+        assert_eq!(shapes_asked(&game.0).len(), 1);
     }
 
     #[tokio::test]

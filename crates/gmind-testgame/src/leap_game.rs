@@ -2748,6 +2748,11 @@ impl LeapGame {
                 }
                 json!({"looks": rows})
             }
+            "list_collision_objects" if self.rock_hull.is_some_and(|(_, hull_m)| hull_m >= 2_000.0) => {
+                let ((centre, _), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
+                let gap_m = norm(sub(add(centre, off), self.position)) - hull_m;
+                json!({"objects": [{"ball_id": "rock-1", "type_name": "Rock", "spheres": 1, "gap": gap_m, "radius": hull_m}]})
+            }
             "get_collision_shapes" if self.rock_hull.is_some() => {
                 let ((centre, _), (off, hull_m)) = (self.rock.unwrap(), self.rock_hull.unwrap());
                 let [x, y, z] = sub(add(centre, off), self.position);
