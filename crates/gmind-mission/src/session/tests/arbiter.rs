@@ -3540,3 +3540,34 @@ async fn laid_cast_in_caustic_and_same_system_miss_stop_without_burning_torches(
     );
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_mission_that_brings_the_ship_home_keeps_only_the_escape_reserve() {
+    let out = json!({"do": "laid_cast", "system": "SYS-B", "size_ls": 9_000, "min_chance": 0.1});
+    let to_gate = json!({"do": "cast", "gate_to": "SYS-B"});
+    let [home, there, back] = ["SYS-HOME", "SYS-B", "SYS-A"].map(|name| json!({"do": "jump", "gate_to": name}));
+    // A cast takes 170 kg and four of them are kept for the way back, with 200 kg for an escape.
+    for (tag, steps, fuel_kg, goes) in [
+        ("way home by Torches", vec![&out, &home], 800.0, true),
+        ("no fuel for an escape", vec![&out, &home], 150.0, false),
+        ("round trip by Torches", vec![&out, &back, &home], 800.0, false),
+        ("way home by a Stargate", vec![&to_gate, &there, &home], 800.0, true),
+        ("round trip by a Stargate", vec![&to_gate, &there, &back, &home], 800.0, false),
+    ] {
+        let (dir, (mut game, _)) = (temp_dir("way_home"), game_at_rest());
+        let overlay = dir.join("overlay.toml");
+        let policy = "home_system_id = 30000009\nhome_system_name = \"SYS-HOME\"\nreturn_casts_from_away = 4\n\
+                      per_cast_fuel_kg = 170.0\nescape_reserve_kg = 200.0\n";
+        std::fs::write(&overlay, format!("[fuel]\n{policy}")).unwrap();
+        let mut atlas = Atlas::default();
+        atlas.record_gate_link(30_000_001, Some("SYS-A"), 30_000_002, Some("SYS-B"), 1_000);
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        (game.fuel_kg, game.laid.torches) = (fuel_kg, 6);
+        game.gate = Some((add(game.position, [5.0e10, 0.0, 0.0]), 18_200.0));
+        put_on_stack(&dir, &json!(steps).to_string());
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, Some(overlay))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let went = !game.laid.laid.is_empty() || !game.casts.is_empty();
+        assert_eq!(went, goes, "{tag}: {:?}", named(&log, "goal_error"));
+    }
+}

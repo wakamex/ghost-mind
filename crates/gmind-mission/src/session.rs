@@ -61,7 +61,7 @@ use crate::friends::Partner;
 use crate::fuel::{
     BINGO_FUEL, FUEL_HEADROOM_LOG_INTERVAL, FuelHeadroom, FuelMaterialKind, MIN_LOADABLE_FUEL_STACK_KG, ReactorFlip,
     TANK_FULL_FRAC, compute_fuel_headroom_for_family, dual_reactor_step, emergency_generator_c_fuel_conflict,
-    estimate_goal_trip_fuel_kg, has_d_reactor,
+    estimate_goal_trip_fuel_kg, has_d_reactor, is_way_home,
 };
 use crate::fuel_print::{FUEL_PRINT, RecipeCache, ensure_mission_recipes, fuel_printing, is_own_print};
 use crate::slug_print::{
@@ -6511,9 +6511,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let first = want_ship(&self.state.goals, snap.solar_system_id)
             .next()
-            .filter(|g| g.steps_done() == 0)?;
+            .filter(|g| g.steps_done() == 0 && !self.is_way_home(g, snap.solar_system_id))?;
         let trip_kg = estimate_goal_trip_fuel_kg(first, policy, headroom);
         (trip_kg > 0.0).then_some(trip_kg)
+    }
+
+    fn is_way_home(&self, goal: &ActiveGoal, system_id: u64) -> bool {
+        is_way_home(goal, system_id, &self.options.overlay.fuel, &self.atlas)
     }
 
     fn has_fuel_resupply_or_home_goal(&self) -> bool {
@@ -6651,7 +6655,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 .then(|| {
                     want_ship(&self.state.goals, system)
                         .next()
-                        .filter(|g| g.steps_done() == 0)
+                        .filter(|g| g.steps_done() == 0 && !self.is_way_home(g, system))
                         .map(|g| (g.id.clone(), g.priority, estimate_goal_trip_fuel_kg(g, &policy, &headroom)))
                         .filter(|(_, _, kg)| *kg > 0.0)
                 })
@@ -8896,6 +8900,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         log_order(&self.state.goals, &win, &self.options);
         self.log_first_order(&win);
+        let system_id = tick.world.snap.solar_system_id;
+        let is_way_home = self.state.goals.iter().any(|g| g.id == win.goal_id && self.is_way_home(g, system_id));
+        if self.options.overlay.fuel.home_system_id == Some(system_id)
+            && let Some(goal) = self.state.goals.iter_mut().find(|goal| goal.id == win.goal_id)
+        {
+            goal.was_home = true;
+        }
         mark_goal_in_flight(&mut self.state.goals, &win);
         // A daemon that is killed before the answer goes on from here.
         self.save();
@@ -8908,6 +8919,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // Script orders still carry `active_goal_id` so `MachineWork::beside` runs alongside them,
         // while `is_script_order = true` keeps `stop_asked` from treating them as removed from `stack.toml`.
         options.exempt_from_bingo |= win.goal_id == "bingo-home";
+        options.is_way_home = is_way_home;
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.is_script_order = goal.is_some_and(|g| g.order_id.is_some());
         options.override_escape = goal.is_some_and(|g| g.override_escape);

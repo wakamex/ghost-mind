@@ -621,6 +621,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         order_id: None,
         override_escape: false,
         cancelling: false,
+        was_home: false,
     };
 
     let travel_goal = make_goal(

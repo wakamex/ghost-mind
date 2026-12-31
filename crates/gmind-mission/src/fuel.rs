@@ -3,6 +3,7 @@
 pub use gmind_spec::fuel::*;
 use crate::arbiter::{ActiveGoal, GoalKind};
 use crate::step::Step;
+use ghost_world::Atlas;
 
 /// Estimates the total D-Fuel (kg) required for `goal` to complete its remaining outbound casts,
 /// return home, and keep `headroom.escape_reserve_kg`. Returns `0.0` for non-outbound goals
@@ -51,4 +52,35 @@ pub fn estimate_goal_trip_fuel_kg(
     };
     f64::from(outbound_casts.saturating_add(return_casts)) * headroom.per_cast_kg
         + headroom.escape_reserve_kg
+}
+
+/// Whether the steps that `goal` has left bring the ship home from the system it is in, so that no fuel has to be
+/// kept for another way back. They do when they name each system on the way and end in the home system. A mission that
+/// has been in the home system, or comes back through this one first, is a round trip and keeps the reserve.
+pub fn is_way_home(goal: &ActiveGoal, system_id: u64, policy: &FuelPolicy, atlas: &Atlas) -> bool {
+    let id_of = |name: &str| {
+        let is_home = policy.home_system_name.as_deref().is_some_and(|home| home.eq_ignore_ascii_case(name.trim()));
+        policy.home_system_id.filter(|_| is_home).or_else(|| atlas.system_id_by_name(name))
+    };
+    let home_id = policy.home_system_id.or_else(|| id_of(policy.home_system_name.as_deref()?));
+    if home_id.is_none() || home_id == Some(system_id) || goal.was_home {
+        return false;
+    }
+    for step in goal.steps().iter().skip(goal.steps_done()) {
+        let GoalKind::DelegatedStep { step, .. } = step else { continue };
+        // The atlas has every system the ship has been in, so a name it does not have is not this one.
+        let next_id = match step.as_ref() {
+            Step::Jump { gate_to: Some(name), .. } | Step::LaidCast { system: Some(name), .. } => id_of(name),
+            Step::Cast { target_id: Some(id), .. } => Some(*id),
+            Step::Jump { .. } | Step::GoHome { .. } | Step::ScoutSystem { .. } | Step::Backtrack { .. } => return false,
+            _ => continue,
+        };
+        if next_id == home_id {
+            return true;
+        }
+        if next_id == Some(system_id) {
+            return false;
+        }
+    }
+    false
 }

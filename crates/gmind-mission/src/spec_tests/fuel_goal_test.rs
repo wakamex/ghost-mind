@@ -25,4 +25,39 @@ mod tests {
         resupply.id = FuelMaterialKind::Electrolysis.goal_id().into();
         assert_eq!(estimate_goal_trip_fuel_kg(&resupply, &pol, &hr), 0.0);
     }
+
+    #[test]
+    fn only_a_mission_whose_own_steps_lead_on_into_the_home_system_is_the_way_home() {
+        use crate::arbiter::tests::goal_of;
+        const HOME: u64 = 30_000_001;
+        const MID: u64 = 30_000_002;
+        const FAR: u64 = 30_000_003;
+        let mut atlas = ghost_world::Atlas::default();
+        atlas.record_gate_link(FAR, Some("FAR"), 30_000_004, Some("EDGE"), 1_000);
+        atlas.record_gate_link(MID, Some("MID"), HOME, Some("HOME"), 1_000);
+        let policy = FuelPolicy {
+            home_system_id: Some(HOME),
+            home_system_name: Some("HOME".into()),
+            ..FuelPolicy::default()
+        };
+        let over_the_gap = r#"[{"do": "cast", "gate_to": "EDGE"}, {"do": "jump", "gate_to": "EDGE"},
+            {"do": "laid_cast", "point": [0.0, 0.0, 9e12]}, {"do": "laid_cast", "system": "MID", "size_ls": 900},
+            {"do": "jump", "gate_to": "HOME"}, {"do": "go_home"}]"#;
+        let there_and_back = r#"[{"do": "jump", "gate_to": "EDGE"}, {"do": "jump", "gate_to": "FAR"},
+            {"do": "laid_cast", "system": "HOME", "size_ls": 900}]"#;
+        let unnamed = r#"[{"do": "jump", "target": {"type": "Stargate"}}, {"do": "jump", "gate_to": "HOME"}]"#;
+        let no_named_way = r#"[{"do": "jump", "gate_to": "EDGE"}, {"do": "go_home"}]"#;
+        for (steps, from, is_home) in [
+            (over_the_gap, FAR, true),
+            (over_the_gap, HOME, false),
+            (there_and_back, FAR, false),
+            (unnamed, FAR, false),
+            (no_named_way, FAR, false),
+        ] {
+            let mut goal = goal_of(steps);
+            assert_eq!(is_way_home(&goal, from, &policy, &atlas), is_home, "from {from}: {steps}");
+            goal.was_home = true;
+            assert!(!is_way_home(&goal, from, &policy, &atlas), "a round trip from home: {steps}");
+        }
+    }
 }

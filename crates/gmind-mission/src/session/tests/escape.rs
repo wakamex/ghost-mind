@@ -2700,6 +2700,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         avoid_zones: Vec::new(),
         override_escape: false,
         cancelling: false,
+        was_home: false,
         goal: crate::arbiter::GoalKind::Sequence {
             steps: vec![crate::arbiter::GoalKind::DelegatedStep {
                 step: Box::new(crate::step::Step::GoHome {

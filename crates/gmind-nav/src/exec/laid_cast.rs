@@ -645,7 +645,11 @@ async fn check_way_back(
              another laid cast leads back. That takes {TORCHES} Torches, and {torches_left:.0} would be left"
         );
     }
-    let casts = policy.estimate_return_casts(system_id.unwrap_or(0), None, system_id.is_none());
+    let casts = if options.is_way_home {
+        0
+    } else {
+        policy.estimate_return_casts(system_id.unwrap_or(0), None, system_id.is_none())
+    };
     let per_cast_kg = policy.effective_per_cast_kg();
     ensure_fuel_for_return(client, label, 0.0, per_cast_kg, casts, from.fuel, options).await
 }

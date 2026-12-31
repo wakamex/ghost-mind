@@ -583,6 +583,8 @@ pub struct RunOptions {
     pub when_attacked_override: Option<crate::duel::WhenAttacked>,
     /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
     pub exempt_from_bingo: bool,
+    /// The mission itself brings the ship home, so its casts keep only the escape reserve and no fuel for a way back.
+    pub is_way_home: bool,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
     pub is_fleeing: bool,
     /// Keeps the ship from breaking its cast off for a Leap, because it casts for want of the charge for one.
@@ -660,6 +662,7 @@ impl Default for RunOptions {
             allowed_scopes: Vec::new(),
             when_attacked_override: None,
             exempt_from_bingo: false,
+            is_way_home: false,
             is_fleeing: false,
             casts_anyway: false,
             goes_straight: false,

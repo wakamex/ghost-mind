@@ -544,6 +544,9 @@ pub struct ActiveGoal {
     /// abort or finish landing before recording its terminal `"cancelled"` outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelling: bool,
+    /// Whether a step of this mission has run in the home system, as on a round trip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_home: bool,
     pub goal: GoalKind,
 }
 
@@ -2816,6 +2819,7 @@ pub fn mission_to_active_goal(
         avoid_zones: Vec::new(),
         override_escape: false,
         cancelling: false,
+        was_home: false,
         goal,
     })
 }
@@ -4422,6 +4426,7 @@ pub(crate) mod tests {
             avoid_zones: Vec::new(),
             override_escape: false,
             cancelling: false,
+            was_home: false,
             goal: GoalKind::CraftOrder {
                 machine_key: "type:emergency printer".into(),
                 recipe_id: 77,

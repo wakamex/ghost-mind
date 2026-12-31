@@ -778,11 +778,15 @@ async fn execute_cast_depth(
             .filter(|&k| k > 10.0)
             .unwrap_or_else(|| options.overlay.fuel.effective_per_cast_kg());
         let this_cast_kg = parsed_fuel_kg.unwrap_or(live_per_cast);
-        let return_casts = options.overlay.fuel.estimate_return_casts(
-            snap.solar_system_id,
-            arrival_pos.or(snap.position),
-            gate_to.is_some(),
-        );
+        let return_casts = if options.is_way_home {
+            0
+        } else {
+            options.overlay.fuel.estimate_return_casts(
+                snap.solar_system_id,
+                arrival_pos.or(snap.position),
+                gate_to.is_some(),
+            )
+        };
         let cur_snap = read_safety_snapshot(client, &options.limits).await.unwrap_or_else(|_| snap.clone());
         let held_kg = cur_snap.fuel.or(quote["fuel_held_kg"].as_f64());
         ensure_fuel_for_return(client, &label, this_cast_kg, live_per_cast, return_casts, held_kg, options)
