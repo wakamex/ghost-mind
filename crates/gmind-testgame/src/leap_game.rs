@@ -1011,9 +1011,17 @@ pub struct LeapGame {
     /// Leftover 0-block zones `(centre_offset, radius_m, leftover_ball_id)` where `get_beam_state`
     /// reports `hitting: true` on `leftover_ball_id` instead of cutting the main rock.
     pub leftover_zones: Vec<(Vec3, f64, String)>,
+    /// Adjacent composite fragment zones `(centre_offset, radius_m, fragment_ball_id)` where
+    /// `get_beam_state` reports `hit_ball_id = fragment_ball_id` and cuts decrement that ball's
+    /// `rock_solid` instead of `"rock-1"`.
+    pub fragment_zones: Vec<(Vec3, f64, String)>,
     /// Aim offsets (within 10 m) where beams report `hitting: true` on the rock but `rock_solid`
     /// does not decrease (simulates a stalled cut that needs stop + relight on a fresh point).
     pub stall_aims: Vec<Vec3>,
+    /// Seconds after `stop_mining` during which `get_beam_state` reports `firing: true, stopping: true`
+    /// and `start_mining` refuses with `"stopping"`.
+    pub beam_stopping_s: f64,
+    stopping_until_s: BTreeMap<u64, f64>,
     /// Seconds of cutting on rock per solid block broken when `rock_solid` is populated.
     pub block_s: f64,
     block_progress_s: f64,
@@ -1420,7 +1428,10 @@ impl LeapGame {
             cut_s: BTreeMap::new(),
             rock_solid: BTreeMap::new(),
             leftover_zones: Vec::new(),
+            fragment_zones: Vec::new(),
             stall_aims: Vec::new(),
+            beam_stopping_s: 0.0,
+            stopping_until_s: BTreeMap::new(),
             block_s: 4.0,
             block_progress_s: 0.0,
             scan_since_s: f64::NEG_INFINITY,
@@ -1936,6 +1947,21 @@ impl LeapGame {
             .map(|(_, _, id)| id.as_str())
     }
 
+    /// Returns the adjacent fragment `ball_id` if `beam` aims into a configured fragment zone.
+    fn beam_fragment_hit(&self, beam: Beam) -> Option<&str> {
+        if self.fragment_zones.is_empty() {
+            return None;
+        }
+        let (centre, _) = beam.rock;
+        let sight = normalize(sub(centre, self.position)).unwrap();
+        let across = |point: Vec3| sub(point, scale(sight, dot(point, sight)));
+        let at = across(beam.aim(self.time_s));
+        self.fragment_zones
+            .iter()
+            .find(|(zone, wide, _)| norm(sub(at, across(*zone))) < *wide)
+            .map(|(_, _, id)| id.as_str())
+    }
+
     fn beam_is_stalled(&self, beam: Beam) -> bool {
         let aim = beam.aim(self.time_s);
         self.stall_aims.iter().any(|s| norm(sub(aim, *s)) < 10.0)
@@ -1949,6 +1975,10 @@ impl LeapGame {
             let hits = self.beam_hits_for(beam_snap);
             self.see_who_is_spared(beam_snap, hits);
             let leftover = self.beam_leftover_hit(beam_snap).is_some();
+            let struck_ball = self
+                .beam_fragment_hit(beam_snap)
+                .unwrap_or("rock-1")
+                .to_owned();
             let stalled = self.beam_is_stalled(beam_snap);
             let Some(beam) = self.beams.get_mut(&id) else { continue };
             if std::mem::replace(&mut beam.hit, hits) != hits {
@@ -1970,7 +2000,7 @@ impl LeapGame {
                     self.block_progress_s += STEP_S;
                     let next = (self.block_progress_s / self.block_s).floor();
                     if next > prev
-                        && let Some(solid) = self.rock_solid.get_mut("rock-1")
+                        && let Some(solid) = self.rock_solid.get_mut(&struck_ball)
                     {
                         *solid = solid.saturating_sub(1);
                     }
@@ -3288,6 +3318,9 @@ impl LeapGame {
                 if let Some(&(code, msg)) = self.laser_start_errors.get(&laser_id) {
                     return Some(Err(anyhow!(GameError::new(-32000, code, msg))));
                 }
+                if self.stopping_until_s.get(&laser_id).is_some_and(|&until| self.time_s < until) {
+                    return Some(Err(anyhow!(GameError::new(-32000, "stopping", "Beam is still stopping"))));
+                }
                 if self.laser_hot_until_s.get(&laser_id).is_some_and(|&until| self.time_s < until) {
                     return Some(Err(anyhow!(GameError::new(-32000, "TooHot", "laser is too hot"))));
                 }
@@ -3333,6 +3366,9 @@ impl LeapGame {
                 self.beams_stopped.push(laser_id);
                 self.cuts_s.push(self.time_s - beam.since_s);
                 self.cut_s.insert(laser_id, self.time_s);
+                if self.beam_stopping_s > 0.0 {
+                    self.stopping_until_s.insert(laser_id, self.time_s + self.beam_stopping_s);
+                }
                 json!({"issued": true})
             }
             "get_beam_state" if self.other_ship.is_some() && self.ship.item_id != 1 => {
@@ -3367,15 +3403,30 @@ impl LeapGame {
             "get_beam_state" => {
                 let laser_id = args["module_id"].as_u64().unwrap_or(LASER_ID);
                 let beam = self.beams.get(&laser_id).copied();
+                let stopping = self
+                    .stopping_until_s
+                    .get(&laser_id)
+                    .is_some_and(|&until| self.time_s < until);
                 let rock_m = beam.map(|beam| norm(sub(beam.rock.0, self.position)));
-                let leftover_id = beam.and_then(|b| self.beam_leftover_hit(b).map(str::to_owned));
-                let (hits, reach, hit_ball_id) = match (beam.and_then(|b| self.beam_hits_for(b)), leftover_id) {
-                    (Some(true), Some(lid)) => (Some(true), rock_m, Some(lid)),
+                let hit_id = beam.map(|b| {
+                    self.beam_leftover_hit(b)
+                        .or_else(|| self.beam_fragment_hit(b))
+                        .unwrap_or("rock-1")
+                        .to_owned()
+                });
+                let (hits, reach, hit_ball_id) = match (beam.and_then(|b| self.beam_hits_for(b)), hit_id) {
+                    (Some(true), Some(id)) => (Some(true), rock_m, Some(id)),
                     (Some(true), None) => (Some(true), rock_m, Some("rock-1".to_owned())),
                     (Some(false), _) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(BEAM_RANGE_M)), None),
                     (None, _) => (None, None, None),
                 };
-                json!({"firing": beam.is_some(), "hitting": hits, "reach": reach, "hit_ball_id": hit_ball_id})
+                json!({
+                    "firing": beam.is_some() || stopping,
+                    "stopping": stopping,
+                    "hitting": hits,
+                    "reach": reach,
+                    "hit_ball_id": hit_ball_id
+                })
             }
             "take" => {
                 let id = args["ball_id"].as_str().unwrap();

@@ -521,17 +521,19 @@ mod beam_tests {
             leftover.rock_solid
         );
 
-        // 2. 20 s without a new block breaking in get_rock_analysis.solid lets go (stop_mining)
-        //    and relights (start_mining) on fresh solid points.
+        // 2. 20 s without a new block breaking in get_rock_analysis.solid lets go (stop_mining),
+        //    waits out a 12 s server stopping window (longer than turn_on's 6 s retry patience)
+        //    until get_beam_state reads !firing && !stopping, and relights on fresh solid points.
         let mut stalled = asteroid(1_505.0);
         stalled.fit_lasers(&lasers);
         stalled.rock_solid.insert("rock-1".into(), 500);
         stalled.stall_aims.push([0.0; 3]);
+        stalled.beam_stopping_s = 12.0;
         let out = harvest(&mut stalled, &RunOptions::default(), 1, 35).await.unwrap();
         assert_eq!(out["cuts"], 1);
         assert!(
             stalled.beams_started.len() >= 10,
-            "20 s stall must stop and relight all five lasers on fresh aim: starts={:?}",
+            "20 s stall must stop, wait out stopping window, and relight all five lasers: starts={:?}",
             stalled.beams_started
         );
         assert!(
@@ -568,6 +570,55 @@ mod beam_tests {
             hold_aim.rock_solid["rock-1"] < 495,
             "beam must keep breaking blocks on its held aim: {:?}",
             hold_aim.rock_solid
+        );
+
+        // 4. Struck-rock solid tracking (sweep.py line 15 case): when target ball_id ("rock-1")
+        //    is a 0-block leftover beside a real composite fragment ("rock-2", solid 500), moving
+        //    onto "rock-2" tracks "rock-2"'s solid, breaks blocks, and enforces the 10 s aim hold.
+        let mut zero_target = asteroid(1_505.0);
+        zero_target.rock_solid.insert("rock-1".into(), 0);
+        zero_target.rock_solid.insert("rock-2".into(), 500);
+        zero_target.leftover_zones.push(([0.0; 3], 15.0, "rock-1".into()));
+        zero_target.fragment_zones.push(([0.0; 3], 1_000.0, "rock-2".into()));
+        zero_target.block_s = 2.0;
+        // After moving off 0-block rock-1 onto rock-2 (~2 s), a brief miss at 6..8 s (< 10 s hold)
+        // must NOT trigger another re-aim because rock-2 has positive solid and is breaking blocks.
+        zero_target.beam_misses_s = (6.0, 8.0);
+        let out = harvest(&mut zero_target, &RunOptions::default(), 1, 20).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(
+            zero_target.aims.len(),
+            1,
+            "must move off 0-block rock-1 once onto rock-2 and hold >= 10 s through brief miss: {:?}",
+            zero_target.aims
+        );
+        assert!(
+            zero_target.rock_solid["rock-2"] < 495,
+            "must break blocks on neighbor fragment rock-2: {:?}",
+            zero_target.rock_solid
+        );
+
+        // 5. Conversely, when target ball_id ("rock-1") stays constant at solid 500 while beams
+        //    actively cut an adjacent composite fragment ("rock-2"), rock-2's decreasing solid
+        //    resets the stall clock so 20 s stall relight does NOT pull beams off a working rock.
+        let mut working_neighbor = asteroid(1_505.0);
+        working_neighbor.fit_lasers(&lasers);
+        working_neighbor.rock_solid.insert("rock-1".into(), 500);
+        working_neighbor.rock_solid.insert("rock-2".into(), 500);
+        working_neighbor.fragment_zones.push(([0.0; 3], 1_000.0, "rock-2".into()));
+        let out = harvest(&mut working_neighbor, &RunOptions::default(), 1, 35).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert_eq!(working_neighbor.rock_solid["rock-1"], 500);
+        assert!(
+            working_neighbor.rock_solid["rock-2"] < 490,
+            "must break blocks on neighbor fragment rock-2: {:?}",
+            working_neighbor.rock_solid
+        );
+        assert_eq!(
+            working_neighbor.beams_started.len(),
+            5,
+            "working neighbor fragment must not trigger a 20 s stall relight: starts={:?}",
+            working_neighbor.beams_started
         );
     }
 

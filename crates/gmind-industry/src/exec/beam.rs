@@ -59,6 +59,9 @@ const MIN_AIM_HOLD: Duration = Duration::from_secs(10);
 const STALL_RELIGHT_AFTER: Duration = Duration::from_secs(20);
 /// Consecutive stall relights without any block breaking before stopping the cut.
 const MAX_STALL_RELIGHTS: usize = 3;
+/// Poll cadence and maximum wait for beams to finish `stopping: true` before relighting.
+const STOP_DARK_LOOK: Duration = Duration::from_secs(1);
+const STOP_DARK_LOOKS: usize = 60;
 
 /// Ore filter and missed-piece state shared between `harvest` and `beam::cut_many_with_pickup`
 /// so freed loose pieces within reach are reeled in while the mining beams stay lit.
@@ -104,6 +107,7 @@ struct BeamLook {
     any_hitting: bool,
     all_miss: bool,
     hit_empty_leftover: bool,
+    hitting_positive_solid: bool,
     dark_lit: Vec<usize>,
 }
 
@@ -133,9 +137,10 @@ struct Beam<'a> {
     moves: usize,
     /// Whether `get_rock_analysis` is supported on this target/client (cached `false` if unsupported).
     rock_analysis_supported: bool,
-    /// Latest `get_rock_analysis.solid` observed on `ball_id`.
-    last_solid: Option<u64>,
-    /// When `last_solid` last decreased (or was first observed).
+    /// Latest `get_rock_analysis.solid` observed per composite rock `ball_id` (both `ball_id`
+    /// and any adjacent struck `hit_ball_id`).
+    solid_by_ball: BTreeMap<String, u64>,
+    /// When `solid` last decreased on any tracked rock (or was first seen positive).
     last_block_at: Option<Instant>,
     /// Ball IDs confirmed via `get_rock_analysis` to have `solid == 0` (empty leftover fragments).
     empty_leftovers: HashSet<String>,
@@ -255,7 +260,7 @@ pub async fn cut_many_with_pickup(
         aim_hit_solid: false,
         moves: 0,
         rock_analysis_supported: true,
-        last_solid: None,
+        solid_by_ball: BTreeMap::new(),
         last_block_at: None,
         empty_leftovers: HashSet::new(),
         tried_aims: Vec::new(),
@@ -314,13 +319,31 @@ pub async fn cut_many_with_pickup(
     })
 }
 
-async fn read_rock_solid(client: &mut impl GhostClient, ball_id: &str) -> Option<u64> {
+enum RockSolid {
+    Solid(u64),
+    NotARock,
+    Unsupported,
+}
+
+async fn read_rock_solid(client: &mut impl GhostClient, ball_id: &str) -> RockSolid {
     let id_val = ball_id.parse::<u64>().map_or_else(|_| json!(ball_id), |n| json!(n));
-    let res = client
+    match client
         .call("get_rock_analysis", json!({"ball_id": id_val}))
         .await
-        .ok()?;
-    res["solid"].as_u64()
+    {
+        Ok(res) => match res["solid"].as_u64() {
+            Some(solid) => RockSolid::Solid(solid),
+            None => RockSolid::Unsupported,
+        },
+        Err(err) => {
+            let why = format!("{err:#}").to_ascii_lowercase();
+            if why.contains("not_a_rock") || why.contains("no composite rock") {
+                RockSolid::NotARock
+            } else {
+                RockSolid::Unsupported
+            }
+        }
+    }
 }
 
 /// Returns true when `cargo` reports bounded free space across holds accepting `item_type` and
@@ -499,6 +522,113 @@ impl Beam<'_> {
             || self.snap.capacitor / self.snap.capacitor_capacity >= MIN_RELIGHT_CAP_RATIO
     }
 
+    fn has_positive_solid(&self) -> bool {
+        self.solid_by_ball.values().any(|&s| s > 0)
+    }
+
+    fn record_rock_solid(&mut self, ball_id: &str, solid: u64, now: Instant) {
+        if solid == 0 {
+            self.empty_leftovers.insert(ball_id.to_owned());
+        }
+        match self.solid_by_ball.get(ball_id).copied() {
+            None => {
+                self.solid_by_ball.insert(ball_id.to_owned(), solid);
+                if solid > 0 && self.last_block_at.is_none() {
+                    self.last_block_at = Some(now);
+                }
+            }
+            Some(prev) if solid < prev => {
+                self.solid_by_ball.insert(ball_id.to_owned(), solid);
+                self.last_block_at = Some(now);
+                self.aim_hit_solid = true;
+                self.stall_relights = 0;
+            }
+            Some(prev) if solid != prev => {
+                self.solid_by_ball.insert(ball_id.to_owned(), solid);
+            }
+            Some(_) => {}
+        }
+    }
+
+    async fn poll_rock_solid(&mut self, client: &mut impl GhostClient, ball_id: &str) {
+        match read_rock_solid(client, ball_id).await {
+            RockSolid::Solid(solid) => {
+                self.record_rock_solid(ball_id, solid, Instant::now());
+            }
+            RockSolid::NotARock => {}
+            RockSolid::Unsupported if self.solid_by_ball.is_empty() => {
+                self.rock_analysis_supported = false;
+            }
+            RockSolid::Unsupported => {}
+        }
+    }
+
+    async fn read_beam_states(
+        &self,
+        client: &mut impl GhostClient,
+        indices: &[usize],
+    ) -> Vec<(usize, Value)> {
+        let mut states = Vec::with_capacity(indices.len());
+        if indices.len() == 1 {
+            let idx = indices[0];
+            let state = client
+                .call("get_beam_state", json!({"module_id": self.lasers[idx]}))
+                .await
+                .unwrap_or_default();
+            states.push((idx, state));
+            return states;
+        }
+        for chunk in indices.chunks(MAX_BATCH_CALLS) {
+            let asks: Vec<(&str, Value)> = chunk
+                .iter()
+                .map(|&idx| ("get_beam_state", json!({"module_id": self.lasers[idx]})))
+                .collect();
+            match client.call_batch(&asks).await {
+                Ok(replies) => {
+                    for (&idx, reply) in chunk.iter().zip(replies) {
+                        states.push((idx, reply.unwrap_or_default()));
+                    }
+                }
+                Err(_) => {
+                    for &idx in chunk {
+                        let state = client
+                            .call("get_beam_state", json!({"module_id": self.lasers[idx]}))
+                            .await
+                            .unwrap_or_default();
+                        states.push((idx, state));
+                    }
+                }
+            }
+        }
+        states
+    }
+
+    /// Waits until `get_beam_state` reports `!firing && !stopping` across all lasers (bounded to
+    /// 60 s at 1 s polls, checking danger/signals while waiting) before sending `start_mining`.
+    async fn wait_until_dark(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<bool> {
+        let all_indices: Vec<usize> = (0..self.lasers.len()).collect();
+        let look = up_to(STOP_DARK_LOOK, ctx.options.poll_interval);
+        let mut patience = Patience::new(STOP_DARK_LOOKS, look);
+        loop {
+            let states = self.read_beam_states(client, &all_indices).await;
+            let still_busy = states
+                .iter()
+                .any(|(_, state)| state["firing"] == true || state["stopping"] == true);
+            if !still_busy {
+                return Ok(true);
+            }
+            self.check_danger(client, ctx, true).await?;
+            if !patience.wait(client, &[], look).await {
+                return Ok(false);
+            }
+            self.check_danger(client, ctx, true).await?;
+        }
+    }
+
     async fn stop_one(&mut self, client: &mut impl GhostClient, idx: usize) {
         if self.lit[idx] {
             let _ = client.call("stop_mining", json!({"module_id": self.lasers[idx]})).await;
@@ -627,7 +757,7 @@ impl Beam<'_> {
             }
             if !look.all_miss {
                 cut.hit |= look.any_hitting;
-                if self.last_solid.is_some_and(|s| s > 0)
+                if self.has_positive_solid()
                     && self
                         .last_block_at
                         .is_some_and(|at| at.elapsed() >= STALL_RELIGHT_AFTER)
@@ -649,7 +779,7 @@ impl Beam<'_> {
             }
             // Hold a working aim on a composite rock for at least 10 s before re-aiming, unless
             // the beam is hitting a 0-block leftover (which must move immediately).
-            if self.last_solid.is_some()
+            if self.has_positive_solid()
                 && self.aim_hit_solid
                 && !look.hit_empty_leftover
                 && self.aim_since.elapsed() < MIN_AIM_HOLD
@@ -891,12 +1021,8 @@ impl Beam<'_> {
                 if let Some((rock, face)) = self.rock.zip(self.target(self.aim)) {
                     options.faces.keep(rock, face);
                 }
-                let now = Instant::now();
-                self.aim_since = now;
-                self.aim_hit_solid = true;
-                if self.last_solid.is_some() {
-                    self.last_block_at = Some(now);
-                }
+                self.aim_since = Instant::now();
+                self.aim_hit_solid = look.hitting_positive_solid;
                 return Ok(true);
             }
         }
@@ -917,6 +1043,9 @@ impl Beam<'_> {
         }
         self.tried_aims.push(self.aim);
         self.stop_all_normal(client, ctx).await?;
+        if !self.wait_until_dark(client, ctx).await? {
+            return Ok(false);
+        }
 
         let options = ctx.options;
         let seen = self.rock.zip(self.snap.position);
@@ -1209,74 +1338,43 @@ impl Beam<'_> {
                 any_hitting: false,
                 all_miss: true,
                 hit_empty_leftover: false,
+                hitting_positive_solid: false,
                 dark_lit: Vec::new(),
             });
         }
+        let states = self.read_beam_states(client, &lit_indices).await;
         if self.rock_analysis_supported {
-            match read_rock_solid(client, self.ball_id).await {
-                Some(solid) => {
-                    let now = Instant::now();
-                    if solid == 0 {
-                        self.empty_leftovers.insert(self.ball_id.to_owned());
-                    }
-                    match self.last_solid {
-                        None => {
-                            self.last_solid = Some(solid);
-                            self.last_block_at = Some(now);
-                        }
-                        Some(prev) if solid < prev => {
-                            self.last_solid = Some(solid);
-                            self.last_block_at = Some(now);
-                            self.aim_hit_solid = true;
-                            self.stall_relights = 0;
-                        }
-                        Some(_) => {}
-                    }
+            let mut to_check: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (_, state) in &states {
+                if state["firing"] == false || state["hitting"] != true {
+                    continue;
                 }
-                None if self.last_solid.is_none() => {
-                    self.rock_analysis_supported = false;
+                let struck = parse_id_string(&state["hit_ball_id"])
+                    .unwrap_or_else(|| self.ball_id.to_owned());
+                if !self.empty_leftovers.contains(&struck) && seen.insert(struck.clone()) {
+                    to_check.push(struck);
                 }
-                None => {}
             }
-        }
-        let mut states: Vec<(usize, Value)> = Vec::with_capacity(lit_indices.len());
-        if lit_indices.len() == 1 {
-            let idx = lit_indices[0];
-            let state = client
-                .call("get_beam_state", json!({"module_id": self.lasers[idx]}))
-                .await
-                .unwrap_or_default();
-            states.push((idx, state));
-        } else {
-            for chunk in lit_indices.chunks(MAX_BATCH_CALLS) {
-                let asks: Vec<(&str, Value)> = chunk
-                    .iter()
-                    .map(|&idx| ("get_beam_state", json!({"module_id": self.lasers[idx]})))
-                    .collect();
-                match client.call_batch(&asks).await {
-                    Ok(replies) => {
-                        for (&idx, reply) in chunk.iter().zip(replies) {
-                            states.push((idx, reply.unwrap_or_default()));
-                        }
-                    }
-                    Err(_) => {
-                        for &idx in chunk {
-                            let state = client
-                                .call("get_beam_state", json!({"module_id": self.lasers[idx]}))
-                                .await
-                                .unwrap_or_default();
-                            states.push((idx, state));
-                        }
-                    }
+            if to_check.is_empty()
+                && self.solid_by_ball.is_empty()
+                && !self.empty_leftovers.contains(self.ball_id)
+            {
+                to_check.push(self.ball_id.to_owned());
+            }
+            for id in to_check {
+                if !self.rock_analysis_supported {
+                    break;
                 }
+                self.poll_rock_solid(client, &id).await;
             }
         }
         let mut any_firing = false;
         let mut any_hitting = false;
         let mut all_miss = true;
         let mut hit_empty_leftover = false;
+        let mut hitting_positive_solid = false;
         let mut dark_lit = Vec::new();
-        let mut checked_struck: HashSet<String> = HashSet::new();
         for (idx, state) in states {
             if state["firing"] == false {
                 dark_lit.push(idx);
@@ -1284,30 +1382,32 @@ impl Beam<'_> {
             }
             any_firing = true;
             if state["hitting"] == true {
-                let hit_id = parse_id_string(&state["hit_ball_id"]);
-                let struck = hit_id.as_deref().unwrap_or(self.ball_id);
-                if self.rock_analysis_supported
-                    && struck != self.ball_id
-                    && !self.empty_leftovers.contains(struck)
-                    && checked_struck.insert(struck.to_owned())
-                    && read_rock_solid(client, struck).await == Some(0)
-                {
-                    self.empty_leftovers.insert(struck.to_owned());
-                }
-                if self.empty_leftovers.contains(struck) {
+                let struck = parse_id_string(&state["hit_ball_id"])
+                    .unwrap_or_else(|| self.ball_id.to_owned());
+                if self.empty_leftovers.contains(&struck) {
                     hit_empty_leftover = true;
                     continue;
                 }
-            }
-            if !self.misses(&state) {
-                all_miss = false;
-                any_hitting |= state["hitting"] == true;
-                if state["hitting"] == true && self.last_solid.is_some_and(|s| s > 0) {
-                    self.aim_hit_solid = true;
+                if !self.misses(&state) {
+                    all_miss = false;
+                    any_hitting = true;
+                    if self.solid_by_ball.get(&struck).is_some_and(|&s| s > 0) {
+                        hitting_positive_solid = true;
+                        self.aim_hit_solid = true;
+                    }
                 }
+            } else if !self.misses(&state) {
+                all_miss = false;
             }
         }
-        Ok(BeamLook { any_firing, any_hitting, all_miss, hit_empty_leftover, dark_lit })
+        Ok(BeamLook {
+            any_firing,
+            any_hitting,
+            all_miss,
+            hit_empty_leftover,
+            hitting_positive_solid,
+            dark_lit,
+        })
     }
 }
 
