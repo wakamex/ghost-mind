@@ -767,6 +767,149 @@ async fn attack_player_refused_without_right_and_json_wrapper_fuel_advisory_unkn
 }
 
 #[tokio::test(start_paused = true)]
+async fn leave_only_higher_death_chance_and_fight_risk_rights_threshold_on_local_path() {
+    use crate::step::Right;
+
+    // Part 1: default overlay (fight_risk_rights_above unset -> 0.10), sender without Fire or AttackPlayer.
+    {
+        let (dir, config) = in_folder("leave_only_risk_local_default");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let overlay = LocalOverlay::default();
+        let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 40.0);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+        let checks = async {
+            let no_combat = vec![Right::LeaveSystem, Right::Shield];
+            let mut t = fast_transport(ipc.clone(), "leave-15", ClaimMode::Normal, no_combat);
+            let cfg = ScriptRunConfig { script_id: "leave-15".into(), ..Default::default() };
+            let rep = run_script(
+                r#"
+r1 = fly(wait(seconds=1, reason="hold_in_shade", until="timer_elapsed"), when_attacked="leave", max_death_chance=0.15)
+assert r1.state == "done", f"leave-only 0.15 must succeed: {r1.state}:{r1.reason}:{r1.text}"
+
+r2 = fly(wait(seconds=1, reason="hold_in_shade", until="timer_elapsed"), when_attacked="defend", max_death_chance=0.15)
+assert r2.state == "refused" and r2.reason == "missing_right", f"defend 0.15 must be refused: {r2.state}:{r2.reason}"
+
+r3 = fly(kite_drill(), when_attacked="leave", max_death_chance=0.15)
+assert r3.state == "refused" and r3.reason == "missing_right", f"attack step 0.15 must be refused: {r3.state}:{r3.reason}"
+"#,
+                &cfg,
+                &mut t,
+            )
+            .await
+            .unwrap();
+            assert!(rep.completed, "default-threshold checks failed: {rep:?}");
+            let _ = stop_tx.send(());
+        };
+        let (_state, ()) = tokio::join!(daemon, checks);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part 2: owner raises fight_risk_rights_above = 0.25 on overlay -> NPC kite_drill at 0.15
+    // passes without AttackPlayer, while 0.30 is still refused with missing_right.
+    {
+        let (dir, config) = in_folder("leave_only_risk_local_threshold");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let overlay = LocalOverlay {
+            fight_risk_rights_above: Some(0.25),
+            ..LocalOverlay::default()
+        };
+        let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 40.0);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+        let checks = async {
+            let mut t = fast_transport(ipc.clone(), "thr-25", ClaimMode::Normal, routine_rights());
+            let cfg = ScriptRunConfig { script_id: "thr-25".into(), ..Default::default() };
+            let rep = run_script(
+                r#"
+r_ok = fly(kite_drill(watch_s=1), when_attacked="leave", max_death_chance=0.15)
+assert r_ok.reason != "missing_right", f"0.15 <= 0.25 must not be refused for missing_right: {r_ok.state}:{r_ok.reason}:{r_ok.text}"
+
+r_over = fly(kite_drill(watch_s=1), when_attacked="leave", max_death_chance=0.30)
+assert r_over.state == "refused" and r_over.reason == "missing_right", f"0.30 > 0.25 must be refused: {r_over.state}:{r_over.reason}"
+"#,
+                &cfg,
+                &mut t,
+            )
+            .await
+            .unwrap();
+            assert!(rep.completed, "raised-threshold checks failed: {rep:?}");
+            let _ = stop_tx.send(());
+        };
+        let (_state, ()) = tokio::join!(daemon, checks);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part 3: under an accepted leave-only order (when_attacked="leave", max_death_chance=0.15)
+    // without Fire or AttackPlayer, even on a ship with a fitted Railgun and standing
+    // overlay.when_attacked = Defend, when a hostile player attacks the ship it never fires on
+    // or targets a player.
+    {
+        let (dir, config) = in_folder("leave_only_risk_never_fires");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let overlay = LocalOverlay {
+            when_attacked: crate::duel::WhenAttacked::Defend,
+            ..LocalOverlay::default()
+        };
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [600_000.0, 0.0, 0.0], 0.0);
+        game.fit_railgun("activate_module");
+        game.players = vec![("Raider", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        game.later = vec![(1.0, |game| {
+            game.attackers = vec!["Raider"];
+            game.ship.hull_damage += 26.0;
+            game.tell_of_hit("26 from Raider [TAG] - Cutting Laser - Hits");
+        })];
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+        let checks = async {
+            let no_combat = vec![Right::LeaveSystem, Right::Shield];
+            let mut t = fast_transport(ipc.clone(), "leave-never-fire", ClaimMode::Normal, no_combat);
+            let cfg = ScriptRunConfig { script_id: "leave-never-fire".into(), ..Default::default() };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_script(
+                    r#"
+r = fly(flight(to="point", point=[520000.0, 0.0, 0.0], gap=100), when_attacked="leave", max_death_chance=0.15)
+assert r.reason != "missing_right", f"leave-only order must not be refused: {r.state}:{r.reason}"
+"#,
+                    &cfg,
+                    &mut t,
+                ),
+            )
+            .await;
+            let _ = stop_tx.send(());
+        };
+        let (_state, ()) = tokio::join!(daemon, checks);
+        assert_eq!(
+            game.calls.get("fire_weapon").copied().unwrap_or(0),
+            0,
+            "leave-only order must never fire on a player: {:?}",
+            game.calls
+        );
+        assert_eq!(
+            game.calls.get("lock_target").copied().unwrap_or(0),
+            0,
+            "leave-only order must never lock a player: {:?}",
+            game.calls
+        );
+        let railgun_shots = game
+            .calls
+            .get("activate_module")
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(game.engaged.len());
+        assert_eq!(
+            railgun_shots,
+            0,
+            "leave-only order must never activate a weapon on a player: calls={:?} leap_engaged={}",
+            game.calls,
+            game.engaged.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn harvest_zero_gain_fails_with_nothing_to_harvest() {
     let (dir, config) = in_folder("script_harvest_zero");
     let ipc = ScriptIpcPaths::from_status_file(&config.status_file);

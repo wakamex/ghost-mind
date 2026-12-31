@@ -3544,7 +3544,7 @@ fn is_copilot_mission_source(source: Option<&str>) -> bool {
 }
 
 /// The goal of a mission that a stack lists.
-pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal> {
+pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str, overlay: &crate::overlay::LocalOverlay) -> Option<ActiveGoal> {
     let steps = sm.mission.steps_with_system();
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &steps)?;
     let has_fight_opts = sm.mission.when_attacked.is_some()
@@ -3554,7 +3554,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         || sm.mission.on_escape.is_some();
     let allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
         || sm.mission
-            .needed_rights()
+            .needed_rights_for_overlay(overlay)
             .contains(&crate::step::Right::AttackPlayer);
     Some(ActiveGoal {
         assignment_id: sm.assignment_id.clone(),
@@ -4578,7 +4578,7 @@ impl StackWatch {
                 goal.on_escape = sm.mission.on_escape.clone();
                 goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
                     || sm.mission
-                        .needed_rights()
+                        .needed_rights_for_overlay(&options.overlay)
                         .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
@@ -4589,7 +4589,7 @@ impl StackWatch {
                     goal.background = false;
                 }
             } else {
-                if let Some(mut goal) = stacked_goal(&sm, sha) {
+                if let Some(mut goal) = stacked_goal(&sm, sha, &options.overlay) {
                     if !goal.background {
                         let is_copilot = is_copilot_mission_source(sm.source.as_deref());
                         if is_copilot {
@@ -4664,7 +4664,7 @@ impl StackWatch {
                 goal.on_escape = sm.mission.on_escape.clone();
                 goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
                     || sm.mission
-                        .needed_rights()
+                        .needed_rights_for_overlay(&options.overlay)
                         .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
@@ -4675,7 +4675,7 @@ impl StackWatch {
                     goal.background = false;
                 }
             } else {
-                goals.extend(stacked_goal(&sm, sha));
+                goals.extend(stacked_goal(&sm, sha, &options.overlay));
             }
         }
         goals.sort_by_key(|goal| goal.priority);

@@ -802,7 +802,7 @@ mod tests {
 
         let loaded = load_stacked_missions_from_file(&stack_path).unwrap();
         let sha = mission_sha256(&loaded[0].mission).unwrap();
-        let mut goal = crate::arbiter::stacked_goal(&loaded[0], &sha).unwrap();
+        let mut goal = crate::arbiter::stacked_goal(&loaded[0], &sha, &crate::overlay::LocalOverlay::default()).unwrap();
         goal.mission_sha256 = Some(sha.clone());
 
         let mut state = ArbiterState::default();
@@ -863,7 +863,7 @@ mod tests {
 
         let loaded = load_stacked_missions_from_file(&stack_path).unwrap();
         let old_sha = mission_sha256(&loaded[0].mission).unwrap();
-        let mut goal = crate::arbiter::stacked_goal(&loaded[0], &old_sha).unwrap();
+        let mut goal = crate::arbiter::stacked_goal(&loaded[0], &old_sha, &crate::overlay::LocalOverlay::default()).unwrap();
         goal.mission_sha256 = Some(old_sha.clone());
 
         let mut state = ArbiterState::default();

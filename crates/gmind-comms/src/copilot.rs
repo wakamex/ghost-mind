@@ -155,22 +155,29 @@ fn format_lint_warnings(report: &gmind_mission::LintReport) -> Vec<String> {
 
 #[cfg(test)]
 fn rights_for(text: &str) -> Result<Vec<Right>> {
-    Ok(rights_and_warnings_for(text)?.0)
+    Ok(rights_and_warnings_for(text, &gmind_mission::LocalOverlay::default())?.0)
 }
 
 /// What the mission in this text needs of the ship's owner besides leave to fly, plus any lint
 /// warnings (such as `unshaded_end`). One that no co-pilot can fly is an error.
-fn rights_and_warnings_for(text: &str) -> Result<(Vec<Right>, Vec<String>)> {
+fn rights_and_warnings_for(
+    text: &str,
+    overlay: &gmind_mission::LocalOverlay,
+) -> Result<(Vec<Right>, Vec<String>)> {
     let mission = parse_mission_doc_str(text)?;
     let report = lint_mission(&mission, LintOptions { strict: true });
     let warnings = format_lint_warnings(&report);
     report.refuse_errors()?;
-    Ok((mission.needed_rights(), warnings))
+    Ok((mission.needed_rights_for_overlay(overlay), warnings))
 }
 
 /// Validates one single-step order and returns its canonical mission JSON, required rights,
 /// whether it passes full strict mission lint, and any non-blocking lint warnings.
-fn prepare_step_order(step_input: &str, at_ms: u64) -> Result<(String, Vec<Right>, bool, Vec<String>)> {
+fn prepare_step_order(
+    step_input: &str,
+    at_ms: u64,
+    overlay: &gmind_mission::LocalOverlay,
+) -> Result<(String, Vec<Right>, bool, Vec<String>)> {
     let (preview_json, _) = single_step_mission_json(step_input, None)?;
     let preview = parse_mission_doc_str(&preview_json)?;
     let action = preview.steps[0].step.action().to_owned();
@@ -179,7 +186,7 @@ fn prepare_step_order(step_input: &str, at_ms: u64) -> Result<(String, Vec<Right
     let mission = parse_mission_doc_str(&mission_json)?;
     let report = lint_mission(&mission, LintOptions { strict: true });
     let warnings = format_lint_warnings(&report);
-    Ok((mission_json, mission.needed_rights(), passes_strict, warnings))
+    Ok((mission_json, mission.needed_rights_for_overlay(overlay), passes_strict, warnings))
 }
 
 /// Gives an order to the ship of somebody who lets us fly it, and returns what came of it.
@@ -197,9 +204,10 @@ pub async fn order_ship_waiting(
     wait: Option<Duration>,
 ) -> Result<(Answer, Option<StepResult>)> {
     let at_ms = now_unix_ms();
+    let default_overlay = gmind_mission::LocalOverlay::default();
     let pre_warnings = match &order {
-        Order::Fly(text) | Order::FlyNext(text) => rights_and_warnings_for(text)?.1,
-        Order::Step(step_input) => prepare_step_order(step_input, at_ms)?.3,
+        Order::Fly(text) | Order::FlyNext(text) => rights_and_warnings_for(text, &default_overlay)?.1,
+        Order::Step(step_input) => prepare_step_order(step_input, at_ms, &default_overlay)?.3,
         Order::Stop(_) => Vec::new(),
         Order::Script(req) => {
             validate_remote_script_request(req)?;
@@ -223,7 +231,8 @@ pub async fn order_step(
     wait: Option<Duration>,
 ) -> Result<(Answer, Option<StepResult>)> {
     let at_ms = now_unix_ms();
-    let (mission_json, _rights, passes_strict, pre_warnings) = prepare_step_order(step_input, at_ms)?;
+    let (mission_json, _rights, passes_strict, pre_warnings) =
+        prepare_step_order(step_input, at_ms, &gmind_mission::LocalOverlay::default())?;
     for warn in &pre_warnings {
         eprintln!("warning: {}", printable(warn));
     }
@@ -375,6 +384,28 @@ fn outcome_in_records(records: &str, goal_id: &str, at_ms: u64) -> Option<StepRe
     })
 }
 
+/// Last successfully loaded [`gmind_mission::LocalOverlay`] shared by [`Cockpit`] across checks so
+/// a corrupt `overlay.toml` keeps the same last-good settings as the daemon instead of revoking
+/// accepted missions.
+#[derive(Debug, Clone, Default)]
+pub struct OverlayCache(std::sync::Arc<std::sync::Mutex<Option<gmind_mission::LocalOverlay>>>);
+
+impl OverlayCache {
+    pub fn seeded(overlay: gmind_mission::LocalOverlay) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(overlay))))
+    }
+
+    fn get(&self) -> Option<gmind_mission::LocalOverlay> {
+        self.0.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn store(&self, overlay: gmind_mission::LocalOverlay) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(overlay);
+        }
+    }
+}
+
 /// Where the orders of co-pilots go on the owner's side.
 #[derive(Debug, Clone)]
 pub struct Cockpit {
@@ -385,6 +416,13 @@ pub struct Cockpit {
     pub status: PathBuf,
     /// The folder of the owner's missions.
     pub missions: PathBuf,
+    /// Optional path to the owner's local `overlay.toml` (supplies standing `when_attacked` and
+    /// `fight_risk_rights_above` for rights checks; falls back to `LocalOverlay::default()` when
+    /// `None` or absent).
+    pub overlay: Option<PathBuf>,
+    /// Last successfully loaded overlay kept in sync with the daemon so a broken `overlay.toml`
+    /// keeps judging by the last good settings instead of taking accepted missions off the stack.
+    pub overlay_cache: OverlayCache,
     /// Where validated `ghost.shields.v1` readings pushed by co-pilots are atomically written.
     pub shields_out: Option<PathBuf>,
     /// Whether the daemon writes a log. Without one nobody sees the ship, and nobody flies one that they cannot see.
@@ -392,6 +430,37 @@ pub struct Cockpit {
 }
 
 impl Cockpit {
+    /// Loads the owner's local overlay using the same sibling-preserving parser and fuel mission
+    /// validation as the daemon's `reload_files`. Updates `overlay_cache` on every good read (and
+    /// when the file is absent); when `overlay.toml` fails to parse or validate, keeps the last
+    /// good overlay if one was ever loaded, and propagates the error only when no good overlay has
+    /// been seen yet.
+    fn resolve_overlay(&self) -> Result<gmind_mission::LocalOverlay> {
+        let Some(path) = self.overlay.as_deref() else {
+            return Ok(gmind_mission::LocalOverlay::default());
+        };
+        if !path.exists() {
+            let default = gmind_mission::LocalOverlay::default();
+            self.overlay_cache.store(default.clone());
+            return Ok(default);
+        }
+        match gmind_mission::overlay::load_overlay_preserving_never_attack(path, &[])
+            .and_then(|(ov, _never_err)| ov.fuel.validate_missions().map(|()| ov))
+        {
+            Ok(ov) => {
+                self.overlay_cache.store(ov.clone());
+                Ok(ov)
+            }
+            Err(err) => {
+                if let Some(cached) = self.overlay_cache.get() {
+                    Ok(cached)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Who may fly now, propagating read/parse errors from comms settings or roster.
     fn try_crew(&self) -> Result<Vec<Viewer>> {
         let mut crew = ship_viewers(&self.config, &self.roster)?;
@@ -415,13 +484,16 @@ impl Cockpit {
         if stack_opt.is_none() && state_opt.is_none() {
             return Ok(());
         }
-        let check_stack = |stack: Option<&StackFile>, viewers: &Result<Vec<Viewer>>| -> Vec<(String, String)> {
+        let check_stack = |stack: Option<&StackFile>,
+                           viewers: &Result<Vec<Viewer>>,
+                           overlay: &Result<gmind_mission::LocalOverlay>|
+         -> Vec<(String, String)> {
             stack
                 .map(|s| {
                     s.missions
                         .iter()
                         .filter_map(|entry| {
-                            lapse_reason(&self.stack, entry, self.is_seen, viewers)
+                            lapse_reason(&self.stack, entry, self.is_seen, viewers, overlay)
                                 .map(|why| (entry.id.clone(), why))
                         })
                         .collect()
@@ -435,7 +507,8 @@ impl Cockpit {
                     .unwrap_or_default()
             };
         let initial_viewers = ship_viewers(&self.config, &self.roster);
-        if check_stack(stack_opt.as_ref(), &initial_viewers).is_empty()
+        let initial_overlay = self.resolve_overlay();
+        if check_stack(stack_opt.as_ref(), &initial_viewers, &initial_overlay).is_empty()
             && check_scripts(state_opt.as_ref(), &initial_viewers).is_empty()
         {
             return Ok(());
@@ -444,12 +517,14 @@ impl Cockpit {
         // empty or unreadable. Wait briefly once on any apparent revocation, and retry up to
         // ERROR_RETRIES times when settings/files hit read/parse errors before failing closed.
         let mut viewers = initial_viewers;
+        let mut overlay = initial_overlay;
         for attempt in 0..ERROR_RETRIES {
             tokio::time::sleep(WRITTEN_WITHIN).await;
             viewers = ship_viewers(&self.config, &self.roster);
+            overlay = self.resolve_overlay();
             let latest_stack = load_stack_file(&self.stack).ok();
             let latest_state = gmind_mission::ArbiterState::load(&state_path).ok();
-            let stack_reasons = check_stack(latest_stack.as_ref(), &viewers);
+            let stack_reasons = check_stack(latest_stack.as_ref(), &viewers, &overlay);
             let script_reasons = check_scripts(latest_state.as_ref(), &viewers);
             if stack_reasons.is_empty() && script_reasons.is_empty() {
                 return Ok(());
@@ -465,7 +540,7 @@ impl Cockpit {
         if self.stack.exists() {
             let reason_cell = std::cell::RefCell::new(BTreeMap::<String, String>::new());
             let stack_gone = take_off_stack(&self.stack, |entry| {
-                if let Some(why) = lapse_reason(&self.stack, entry, self.is_seen, &viewers) {
+                if let Some(why) = lapse_reason(&self.stack, entry, self.is_seen, &viewers, &overlay) {
                     reason_cell.borrow_mut().insert(entry.id.clone(), why);
                     true
                 } else {
@@ -770,16 +845,13 @@ impl Cockpit {
             ..
         } = req
         {
-            let mut needed = Right::needed_by(steps);
-            let widens_fight = when_attacked.is_some_and(|w| w != gmind_mission::WhenAttacked::Leave)
-                || max_death_chance.is_some_and(|v| v > gmind_mission::group_fire::MAX_DEATH_CHANCE);
-            if widens_fight {
-                for extra in [Right::Fire, Right::AttackPlayer] {
-                    if !needed.contains(&extra) {
-                        needed.push(extra);
-                    }
-                }
-            }
+            let overlay = self.resolve_overlay()?;
+            let needed = gmind_mission::mission::needed_rights_for(
+                steps,
+                when_attacked,
+                max_death_chance,
+                &overlay,
+            );
             let lacks: Vec<&str> = needed
                 .iter()
                 .filter(|r| !pilot.has(**r))
@@ -826,25 +898,27 @@ impl Cockpit {
         npub: &str,
         given: Given,
     ) -> Result<(Option<String>, Vec<String>, Vec<String>)> {
+        if let Order::Stop(id) = given.order {
+            let gone = take_off_stack(&self.stack, |entry| id.as_ref().is_none_or(|id| *id == entry.id))?;
+            ensure!(id.is_none() || !gone.is_empty(), "no mission on the stack has this id");
+            return Ok((None, gone, Vec::new()));
+        }
+        let overlay = self.resolve_overlay()?;
         let (text, needed, queue_next, warnings) = match given.order {
             Order::Fly(text) => {
-                let (needed, warnings) = rights_and_warnings_for(&text)?;
+                let (needed, warnings) = rights_and_warnings_for(&text, &overlay)?;
                 (text, needed, false, warnings)
             }
             Order::FlyNext(text) => {
-                let (needed, warnings) = rights_and_warnings_for(&text)?;
+                let (needed, warnings) = rights_and_warnings_for(&text, &overlay)?;
                 (text, needed, true, warnings)
             }
             Order::Step(step_input) => {
                 let (mission_json, needed, _strict, warnings) =
-                    prepare_step_order(&step_input, given.at_ms)?;
+                    prepare_step_order(&step_input, given.at_ms, &overlay)?;
                 (mission_json, needed, false, warnings)
             }
-            Order::Stop(id) => {
-                let gone = take_off_stack(&self.stack, |entry| id.as_ref().is_none_or(|id| *id == entry.id))?;
-                ensure!(id.is_none() || !gone.is_empty(), "no mission on the stack has this id");
-                return Ok((None, gone, Vec::new()));
-            }
+            Order::Stop(_) => unreachable!(),
             Order::Script(_) => bail!("script orders are handled asynchronously"),
         };
         let lacks: Vec<&str> = needed.iter().filter(|r| !pilot.has(**r)).map(|r| r.as_str()).collect();
@@ -874,6 +948,7 @@ fn lapse_reason(
     entry: &StackFileEntry,
     is_seen: bool,
     viewers: &Result<Vec<Viewer>>,
+    overlay: &Result<gmind_mission::LocalOverlay>,
 ) -> Option<String> {
     let npub = co_pilot_of(&entry.path)?;
     if !is_seen {
@@ -894,8 +969,14 @@ fn lapse_reason(
         Ok(doc) => doc,
         Err(err) => return Some(format!("mission_unreadable: {err:#}")),
     };
-    let missing: Vec<&str> = mission
-        .needed_rights()
+    let needed = match overlay {
+        Ok(ov) => mission.needed_rights_for_overlay(ov),
+        // Only reachable when no good overlay has ever been loaded and overlay.toml is currently
+        // unreadable: still enforce step-level and share revocations without stripping accepted
+        // missions because of an overlay parse error.
+        Err(_) => Right::needed_by(&mission.steps),
+    };
+    let missing: Vec<&str> = needed
         .into_iter()
         .filter(|right| !pilot.has(*right))
         .map(Right::as_str)
@@ -1560,6 +1641,8 @@ mod tests {
                 stack: folder.join("stack.toml"),
                 status: folder.join("status.json"),
                 missions: folder.join("missions"),
+                overlay: Some(folder.join("overlay.toml")),
+                overlay_cache: OverlayCache::default(),
                 shields_out: Some(folder.join("shields.json")),
                 is_seen: true,
             };
@@ -2024,6 +2107,8 @@ mod tests {
             stack: stack.clone(),
             status,
             missions,
+            overlay: None,
+            overlay_cache: OverlayCache::default(),
             shields_out: None,
             is_seen: true,
         };
@@ -2036,9 +2121,10 @@ mod tests {
             fly: Some(rights),
         };
 
+        let default_overlay = gmind_mission::LocalOverlay::default();
         // 1. Live numeric module_id on set_module_online is accepted via Order::Step with no extra rights.
         let step_id = r#"{"do": "set_module_online", "module": 700001, "online": false}"#;
-        let (_, _, strict, _) = prepare_step_order(step_id, 100).unwrap();
+        let (_, _, strict, _) = prepare_step_order(step_id, 100, &default_overlay).unwrap();
         assert!(!strict, "numeric module_id should route via Order::Step");
         let (flies, _, _) = cockpit
             .carry_out(&pilot(vec![]), &npub, Given { at_ms: 100, order: Order::Step(step_id.into()) })
@@ -2047,7 +2133,7 @@ mod tests {
 
         // 2. can_put requires Right::Jettison: refused without it, accepted with it (and passes strict lint).
         let can_put = r#"{"do": "can_put", "items": {"Water": 500}}"#;
-        let (_, _, strict, _) = prepare_step_order(can_put, 200).unwrap();
+        let (_, _, strict, _) = prepare_step_order(can_put, 200, &default_overlay).unwrap();
         assert!(strict, "portable can_put should route via Order::Fly for backwards compatibility");
         let denied = cockpit
             .carry_out(&pilot(vec![]), &npub, Given { at_ms: 200, order: Order::Step(can_put.into()) })
@@ -2102,9 +2188,9 @@ mod tests {
 
         // 4. Raw call steps and multi-step payloads are still strictly refused.
         let raw = r#"{"do": "call", "command": "jettison", "arguments": {}}"#;
-        assert!(prepare_step_order(raw, 400).is_err());
+        assert!(prepare_step_order(raw, 400, &default_overlay).is_err());
         let two = r#"[{"do": "undock"}, {"do": "refuel"}]"#;
-        assert!(prepare_step_order(two, 401).is_err());
+        assert!(prepare_step_order(two, 401, &default_overlay).is_err());
     }
 
     #[test]
@@ -2140,6 +2226,8 @@ mod tests {
             stack: folder.join("stack.toml"),
             status: folder.join("status.json"),
             missions: folder.join("missions"),
+            overlay: None,
+            overlay_cache: OverlayCache::default(),
             shields_out: None,
             is_seen: true,
         };
@@ -2531,9 +2619,12 @@ mod tests {
 
     #[test]
     fn step_order_surfaces_unshaded_end_warning_in_prepare_and_answer_display() {
-        let (_json, _rights, _strict, warnings) =
-            prepare_step_order(r#"{"do":"flight", "to":"point","point":[1000.0,0.0,0.0]}"#, 1_800_000_000_000)
-                .unwrap();
+        let (_json, _rights, _strict, warnings) = prepare_step_order(
+            r#"{"do":"flight", "to":"point","point":[1000.0,0.0,0.0]}"#,
+            1_800_000_000_000,
+            &gmind_mission::LocalOverlay::default(),
+        )
+        .unwrap();
         assert!(
             warnings.iter().any(|w| w.contains("unshaded_end")),
             "expected unshaded_end warning, got {warnings:?}"
@@ -2547,5 +2638,319 @@ mod tests {
         };
         let rendered = ans.to_string();
         assert!(rendered.contains("warnings:") && rendered.contains("unshaded_end"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn copilot_allows_higher_death_chance_on_leave_only_and_honors_fight_risk_threshold() {
+        let crew = Crew::new().await;
+        // Bob has LeaveSystem + Shield only (no Fire, no AttackPlayer).
+        crew.grants(&[Right::LeaveSystem, Right::Shield]);
+        let overlay_path = crew.cockpit.overlay.clone().unwrap();
+
+        let ipc = ScriptIpcPaths::from_status_file(&crew.cockpit.status);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let ipc_bg = ipc.clone();
+        let daemon_loop = tokio::spawn(async move {
+            let mut seq = 0u64;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                for env in ipc_bg.drain_requests() {
+                    let resp = match env.request {
+                        ScriptRequest::Fly { order_id, .. } => {
+                            seq += 1;
+                            ScriptResponse::Accepted { order_id, claim_seq: Some(seq), advisory: None }
+                        }
+                        _ => ScriptResponse::Released,
+                    };
+                    let _ = ipc_bg.write_response(&env.req_id, &resp);
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let mut ts = now_unix_ms();
+        let mut next_ts = || {
+            ts += 1_000;
+            ts
+        };
+
+        // 1. Flight-only order with when_attacked = leave and max_death_chance = 0.15 is accepted
+        //    on both Order::Fly and ScriptRequest::Fly without Fire or AttackPlayer.
+        let leave_home_json = serde_json::json!({
+            "format": 1,
+            "name": "Leave Home 15",
+            "when_attacked": "leave",
+            "max_death_chance": 0.15,
+            "steps": [
+                {"do": "shield", "up": false},
+                {"do": "flight", "to": "home"},
+                {"do": "shield", "up": true}
+            ]
+        })
+        .to_string();
+        let ans_fly = crew.gets(Order::Fly(leave_home_json), next_ts()).await.unwrap();
+        assert_eq!((ans_fly.flies.as_deref(), ans_fly.refused.as_deref()), (Some("Leave Home 15"), None));
+
+        let leave_steps = gmind_mission::parse_mission_str(
+            r#"[{"do": "shield", "up": false}, {"do": "flight", "to": "home"}, {"do": "shield", "up": true}]"#,
+        )
+        .unwrap();
+        let mk_req = |order_id: &str,
+                      steps: Vec<gmind_mission::MissionStep>,
+                      when_attacked: Option<gmind_mission::WhenAttacked>,
+                      max_death_chance: Option<f64>| ScriptRequest::Fly {
+            script_id: "risk-script".into(),
+            claim_seq: None,
+            order_id: order_id.into(),
+            steps,
+            requires: Default::default(),
+            when_attacked,
+            max_death_chance,
+            avoid_zones: Vec::new(),
+            override_escape: false,
+            fuel_reserve_kg: None,
+            return_casts: None,
+            max_shell_injuries: None,
+            on_stranger: None,
+            on_escape: None,
+            check_in_every_s: None,
+            stuck_after_check_ins: None,
+            switch_wait_s: None,
+            allow_rights: Vec::new(),
+            mode: ClaimMode::Normal,
+        };
+        let ans_script = crew
+            .gets(
+                Order::Script(mk_req(
+                    "risk-script:1",
+                    leave_steps.clone(),
+                    Some(gmind_mission::WhenAttacked::Leave),
+                    Some(0.15),
+                )),
+                next_ts(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(ans_script.script_response, Some(ScriptResponse::Accepted { .. })),
+            "leave-only script order with 0.15 must be accepted: {ans_script:?}"
+        );
+
+        // 2. Same 0.15 limit with when_attacked = defend or an attack step is refused without
+        //    Fire and AttackPlayer (even when Fire alone is granted for the NPC drill).
+        let ans_defend = crew
+            .gets(
+                Order::Script(mk_req(
+                    "risk-script:2",
+                    leave_steps,
+                    Some(gmind_mission::WhenAttacked::Defend),
+                    Some(0.15),
+                )),
+                next_ts(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ans_defend.script_response,
+                Some(ScriptResponse::Outcome { ref outcome, .. }) if outcome.reason == "missing_right"
+            ),
+            "when_attacked=defend with 0.15 must be refused: {ans_defend:?}"
+        );
+
+        crew.grants(&[Right::Fire]);
+        let drill_steps = gmind_mission::parse_mission_str(r#"[{"do": "kite_drill"}]"#).unwrap();
+        let ans_drill_default = crew
+            .gets(
+                Order::Script(mk_req(
+                    "risk-script:3",
+                    drill_steps.clone(),
+                    Some(gmind_mission::WhenAttacked::Leave),
+                    Some(0.15),
+                )),
+                next_ts(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ans_drill_default.script_response,
+                Some(ScriptResponse::Outcome { ref outcome, .. }) if outcome.reason == "missing_right"
+            ),
+            "NPC drill with 0.15 must be refused under default 0.10 threshold: {ans_drill_default:?}"
+        );
+
+        // 3. Raising fight_risk_rights_above = 0.25 in owner overlay.toml lets 0.15 pass with Fire
+        //    alone, while 0.30 still requires AttackPlayer.
+        std::fs::write(&overlay_path, "fight_risk_rights_above = 0.25\n").unwrap();
+        let ans_drill_raised = crew
+            .gets(
+                Order::Script(mk_req(
+                    "risk-script:4",
+                    drill_steps.clone(),
+                    Some(gmind_mission::WhenAttacked::Leave),
+                    Some(0.15),
+                )),
+                next_ts(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(ans_drill_raised.script_response, Some(ScriptResponse::Accepted { .. })),
+            "NPC drill with 0.15 must pass when fight_risk_rights_above=0.25: {ans_drill_raised:?}"
+        );
+        let ans_drill_over = crew
+            .gets(
+                Order::Script(mk_req(
+                    "risk-script:5",
+                    drill_steps.clone(),
+                    Some(gmind_mission::WhenAttacked::Leave),
+                    Some(0.30),
+                )),
+                next_ts(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ans_drill_over.script_response,
+                Some(ScriptResponse::Outcome { ref outcome, .. }) if outcome.reason == "missing_right"
+            ),
+            "NPC drill with 0.30 must be refused when fight_risk_rights_above=0.25: {ans_drill_over:?}"
+        );
+
+        // 4. Lowering fight_risk_rights_above = 0.05 refuses 0.08 without AttackPlayer.
+        std::fs::write(&overlay_path, "fight_risk_rights_above = 0.05\n").unwrap();
+        let ans_drill_low = crew
+            .gets(
+                Order::Script(mk_req(
+                    "risk-script:6",
+                    drill_steps,
+                    Some(gmind_mission::WhenAttacked::Leave),
+                    Some(0.08),
+                )),
+                next_ts(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ans_drill_low.script_response,
+                Some(ScriptResponse::Outcome { ref outcome, .. }) if outcome.reason == "missing_right"
+            ),
+            "NPC drill with 0.08 must be refused when fight_risk_rights_above=0.05: {ans_drill_low:?}"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = daemon_loop.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broken_overlay_or_never_attack_keeps_accepted_missions_and_stop_and_uses_last_good_overlay() {
+        // 1. Corrupt overlay.toml or corrupt sibling never-attack.json takes no accepted routine
+        //    mission off the stack in take_off_lapsed.
+        for (tag, file, text) in [
+            ("overlay.toml", "overlay.toml", "[fuel]\n[fuel]\n"),
+            ("never-attack.json", "never-attack.json", "{\"never_"),
+        ] {
+            let crew = Crew::new().await;
+            let overlay = crew.cockpit.overlay.clone().unwrap();
+            std::fs::write(&overlay, "min_player_clearance_m = 1000.0\n").unwrap();
+            crew.gets(Order::Fly(mission("his", wait())), now_unix_ms()).await.unwrap();
+            assert_eq!(crew.stack(), ["his"], "{tag}: before");
+            std::fs::write(overlay.with_file_name(file), text).unwrap();
+            let told = std::cell::RefCell::new(Vec::new());
+            let tell = |_: &str, _: Value, words: &str| told.borrow_mut().push(words.to_owned());
+            crew.cockpit.take_off_lapsed(&tell).await.unwrap();
+            assert_eq!(crew.stack(), ["his"], "{tag}: accepted mission must stay on stack");
+            assert!(told.borrow().is_empty(), "{tag}: expected no lapse notice, got {:?}", told.borrow());
+        }
+
+        // 2. Corrupt overlay.toml leaves Order::Stop working and keeps judging new orders by the
+        //    last good overlay (same as the daemon).
+        {
+            let crew = Crew::new().await;
+            let overlay = crew.cockpit.overlay.clone().unwrap();
+            crew.gets(Order::Fly(mission("his", wait())), now_unix_ms()).await.unwrap();
+            std::fs::write(&overlay, "[fuel]\n[fuel]\n").unwrap();
+            let stop_ans = crew.gets(Order::Stop(Some("his".into())), now_unix_ms() + 1_000).await.unwrap();
+            assert!(stop_ans.refused.is_none(), "Stop must succeed with broken overlay: {stop_ans:?}");
+            assert_eq!(stop_ans.took_off, vec!["his".to_owned()]);
+            assert!(crew.stack().is_empty(), "Stop must remove mission from stack");
+
+            let fly_ans = crew.gets(Order::Fly(mission("next", wait())), now_unix_ms() + 2_000).await.unwrap();
+            assert!(fly_ans.refused.is_none(), "routine Fly should use last-good overlay: {fly_ans:?}");
+            assert_eq!(fly_ans.flies.as_deref(), Some("next"));
+        }
+
+        // 3. Last-good overlay rights threshold stays enforced while overlay.toml is broken, and
+        //    refreshes once overlay.toml is repaired.
+        {
+            let crew = Crew::new().await;
+            crew.grants(&[Right::Fire]);
+            let overlay = crew.cockpit.overlay.clone().unwrap();
+            std::fs::write(&overlay, "fight_risk_rights_above = 0.05\n").unwrap();
+            let drill_08 = json!({
+                "format": 1,
+                "name": "Drill 08",
+                "when_attacked": "leave",
+                "max_death_chance": 0.08,
+                "steps": [{"do": "kite_drill", "types": ["Raider"]}]
+            })
+            .to_string();
+            let first = crew.gets(Order::Fly(drill_08.clone()), now_unix_ms()).await.unwrap();
+            assert!(first.refused.as_deref().is_some_and(|r| r.contains("attack-player")), "{first:?}");
+
+            // Break overlay.toml: last-good threshold 0.05 still refuses 0.08 without AttackPlayer,
+            // while a leave-only mission with 0.15 still passes.
+            std::fs::write(&overlay, "[fuel]\n[fuel]\n").unwrap();
+            let still_refused = crew.gets(Order::Fly(drill_08.clone()), now_unix_ms() + 1_000).await.unwrap();
+            assert!(still_refused.refused.as_deref().is_some_and(|r| r.contains("attack-player")), "{still_refused:?}");
+            let leave_15 = json!({
+                "format": 1,
+                "name": "Leave 15",
+                "when_attacked": "leave",
+                "max_death_chance": 0.15,
+                "steps": [{"do": "wait", "seconds": 10, "reason": "hold_in_shade", "until": "timer_elapsed"}]
+            })
+            .to_string();
+            let leave_ok = crew.gets(Order::Fly(leave_15), now_unix_ms() + 2_000).await.unwrap();
+            assert!(leave_ok.refused.is_none(), "leave-only 0.15 must still pass: {leave_ok:?}");
+
+            // Repair overlay.toml to 0.25: 0.08 drill is now accepted.
+            std::fs::write(&overlay, "fight_risk_rights_above = 0.25\n").unwrap();
+            let after_fix = crew.gets(Order::Fly(drill_08), now_unix_ms() + 3_000).await.unwrap();
+            assert!(after_fix.refused.is_none(), "repaired overlay must refresh cache: {after_fix:?}");
+        }
+
+        // 4. Even if overlay.toml was broken before any good read (empty cache), Stop still works,
+        //    take_off_lapsed strips no accepted routine mission, and a new Fly fails closed.
+        {
+            let crew = Crew::new().await;
+            let overlay = crew.cockpit.overlay.clone().unwrap();
+            crew.gets(Order::Fly(mission("pre", wait())), now_unix_ms()).await.unwrap();
+            std::fs::write(&overlay, "[fuel]\n[fuel]\n").unwrap();
+            // Simulate a fresh Cockpit with an empty overlay_cache.
+            let fresh = Cockpit {
+                overlay_cache: OverlayCache::default(),
+                ..crew.cockpit.clone()
+            };
+            let told = std::cell::RefCell::new(Vec::new());
+            let tell = |_: &str, _: Value, words: &str| told.borrow_mut().push(words.to_owned());
+            fresh.take_off_lapsed(&tell).await.unwrap();
+            assert_eq!(crew.stack(), ["pre"], "fresh cockpit with broken overlay must not drop accepted mission");
+            assert!(told.borrow().is_empty(), "{:?}", told.borrow());
+
+            let cfg = CommsConfig::load(&crew.alice.config).unwrap();
+            let fly_ev = crew.gives(Order::Fly(mission("blocked", wait())), now_unix_ms() + 1_000);
+            let fly_ans = fresh.take(&cfg, &crew.alice.keys(), &fly_ev).await.unwrap();
+            assert!(fly_ans.refused.is_some(), "new Fly with no cached overlay and broken overlay.toml should fail closed: {fly_ans:?}");
+
+            let stop_ev = crew.gives(Order::Stop(Some("pre".into())), now_unix_ms() + 2_000);
+            let stop_ans = fresh.take(&cfg, &crew.alice.keys(), &stop_ev).await.unwrap();
+            assert!(stop_ans.refused.is_none(), "Stop must work even with empty overlay cache: {stop_ans:?}");
+            assert_eq!(stop_ans.took_off, vec!["pre".to_owned()]);
+            assert!(crew.stack().is_empty());
+        }
     }
 }

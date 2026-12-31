@@ -45,7 +45,7 @@ pub use relay_health::{
     set_auto_relays,
 };
 pub use copilot::{
-    Answer, Cockpit, CommsScriptTransport, Order, ShieldSender, StepResult, order_ship,
+    Answer, Cockpit, CommsScriptTransport, Order, OverlayCache, ShieldSender, StepResult, order_ship,
     order_ship_waiting, order_step, send_shields, stream_shields_stdin,
     validate_remote_script_request, watch_shields_file,
 };

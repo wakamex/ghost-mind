@@ -151,24 +151,55 @@ impl Mission {
             .collect()
     }
 
-    /// Special rights required by this mission when shared via comms: the union of step rights,
-    /// plus `Fire` and `AttackPlayer` whenever mission-level fight settings widen combat posture.
+    /// Special rights required by this mission when shared via comms under the default overlay.
     pub fn needed_rights(&self) -> Vec<Right> {
-        let mut rights = Right::needed_by(&self.steps);
-        let widens_fight = self.when_attacked.is_some_and(|w| w != WhenAttacked::Leave)
-            || self
-                .max_death_chance
-                .is_some_and(|v| v > crate::group_fire::MAX_DEATH_CHANCE);
-        if widens_fight {
-            for extra in [Right::Fire, Right::AttackPlayer] {
-                if !rights.contains(&extra) {
-                    rights.push(extra);
-                }
-            }
-            rights.sort_by_key(|r| Right::ALL.iter().position(|a| a == r).unwrap_or(usize::MAX));
-        }
-        rights
+        self.needed_rights_for_overlay(&LocalOverlay::default())
     }
+
+    /// Special rights required by this mission under the owner's `overlay` settings.
+    pub fn needed_rights_for_overlay(&self, overlay: &LocalOverlay) -> Vec<Right> {
+        needed_rights_for(&self.steps, self.when_attacked, self.max_death_chance, overlay)
+    }
+}
+
+/// Special rights required by an order's steps and mission-level fight settings under the owner's
+/// `overlay` (`overlay.when_attacked` and `overlay.fight_risk_rights_above()`).
+///
+/// - A mission that only leaves (effective `when_attacked == Leave` and no attack step requiring
+///   `Fire` or `AttackPlayer`) needs neither `Fire` nor `AttackPlayer` at any `max_death_chance`.
+/// - Explicitly setting `when_attacked` to anything other than `Leave` always requires `Fire` and
+///   `AttackPlayer`.
+/// - Raising `max_death_chance` (at the mission level or on a step) above
+///   `overlay.fight_risk_rights_above()` (default 0.10) on a fighting mission (one with an attack
+///   step or effective non-`Leave` `when_attacked`) requires `Fire` and `AttackPlayer`.
+pub fn needed_rights_for(
+    steps: &[MissionStep],
+    when_attacked: Option<WhenAttacked>,
+    max_death_chance: Option<f64>,
+    overlay: &LocalOverlay,
+) -> Vec<Right> {
+    let mut rights = Right::needed_by(steps);
+    let explicit_fights = when_attacked.is_some_and(|w| w != WhenAttacked::Leave);
+    let effective_fights = when_attacked.unwrap_or(overlay.when_attacked) != WhenAttacked::Leave;
+    let has_attack_step =
+        rights.contains(&Right::Fire) || rights.contains(&Right::AttackPlayer);
+    let max_risk = steps
+        .iter()
+        .filter_map(|ms| ms.step.max_death_chance())
+        .chain(max_death_chance.filter(|v| v.is_finite()))
+        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+    let threshold = overlay.fight_risk_rights_above();
+    let widens_fight = explicit_fights
+        || ((has_attack_step || effective_fights) && max_risk.is_some_and(|v| v > threshold));
+    if widens_fight {
+        for extra in [Right::Fire, Right::AttackPlayer] {
+            if !rights.contains(&extra) {
+                rights.push(extra);
+            }
+        }
+        rights.sort_by_key(|r| Right::ALL.iter().position(|a| a == r).unwrap_or(usize::MAX));
+    }
+    rights
 }
 
 fn default_format() -> u32 {
@@ -1208,5 +1239,88 @@ mod tests {
         let rights = m.needed_rights();
         assert!(rights.contains(&Right::Fire));
         assert!(rights.contains(&Right::AttackPlayer));
+    }
+
+    #[test]
+    fn needed_rights_allows_higher_death_chance_on_leave_only_and_parameterizes_fight_threshold() {
+        let leave_only = parse_mission_doc_str(
+            r#"{
+                "when_attacked": "leave",
+                "max_death_chance": 0.15,
+                "steps": [{"do": "flight", "to": "home"}]
+            }"#,
+        )
+        .unwrap();
+        let default_ov = LocalOverlay::default();
+        assert_eq!(leave_only.needed_rights_for_overlay(&default_ov), vec![Right::LeaveSystem]);
+
+        // Even with a standing defend overlay and high risk, an explicit leave-only mission needs
+        // neither Fire nor AttackPlayer.
+        let defend_ov = LocalOverlay {
+            when_attacked: WhenAttacked::Defend,
+            fight_risk_rights_above: Some(0.05),
+            ..LocalOverlay::default()
+        };
+        assert_eq!(leave_only.needed_rights_for_overlay(&defend_ov), vec![Right::LeaveSystem]);
+
+        // Omitting when_attacked on a leave-default overlay also needs neither Fire nor AttackPlayer.
+        let omitted_leave = parse_mission_doc_str(
+            r#"{"max_death_chance": 0.50, "steps": [{"do": "flight", "to": "shade"}]}"#,
+        )
+        .unwrap();
+        assert!(omitted_leave.needed_rights_for_overlay(&default_ov).is_empty());
+
+        // On a standing defend overlay, omitting when_attacked with risk above the threshold needs
+        // Fire and AttackPlayer (unless the owner raises the threshold).
+        let defend_default_thr = LocalOverlay {
+            when_attacked: WhenAttacked::Defend,
+            ..LocalOverlay::default()
+        };
+        let r = omitted_leave.needed_rights_for_overlay(&defend_default_thr);
+        assert!(r.contains(&Right::Fire) && r.contains(&Right::AttackPlayer), "{r:?}");
+
+        // Explicit when_attacked != leave always needs Fire and AttackPlayer.
+        let defend_mission = parse_mission_doc_str(
+            r#"{"when_attacked": "defend", "max_death_chance": 0.15, "steps": [{"do": "flight", "to": "shade"}]}"#,
+        )
+        .unwrap();
+        let high_thr = LocalOverlay {
+            fight_risk_rights_above: Some(0.50),
+            ..LocalOverlay::default()
+        };
+        let r = defend_mission.needed_rights_for_overlay(&high_thr);
+        assert!(r.contains(&Right::Fire) && r.contains(&Right::AttackPlayer), "{r:?}");
+
+        // Attack step (NPC kite_drill) honors fight_risk_rights_above:
+        // default 0.10 -> 0.15 needs Fire + AttackPlayer; 0.08 needs only Fire.
+        let drill_15 = parse_mission_doc_str(
+            r#"{"when_attacked": "leave", "max_death_chance": 0.15, "steps": [{"do": "kite_drill"}]}"#,
+        )
+        .unwrap();
+        let drill_08 = parse_mission_doc_str(
+            r#"{"when_attacked": "leave", "max_death_chance": 0.08, "steps": [{"do": "kite_drill"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(drill_15.needed_rights_for_overlay(&default_ov), vec![Right::Fire, Right::AttackPlayer]);
+        assert_eq!(drill_08.needed_rights_for_overlay(&default_ov), vec![Right::Fire]);
+
+        // Raising threshold to 0.25 lets 0.15 need only Fire, while 0.30 still needs AttackPlayer.
+        let raised_ov = LocalOverlay {
+            fight_risk_rights_above: Some(0.25),
+            ..LocalOverlay::default()
+        };
+        assert_eq!(drill_15.needed_rights_for_overlay(&raised_ov), vec![Right::Fire]);
+        let drill_30 = parse_mission_doc_str(
+            r#"{"when_attacked": "leave", "max_death_chance": 0.30, "steps": [{"do": "kite_drill"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(drill_30.needed_rights_for_overlay(&raised_ov), vec![Right::Fire, Right::AttackPlayer]);
+
+        // Lowering threshold to 0.05 pushes 0.08 over the threshold.
+        let lowered_ov = LocalOverlay {
+            fight_risk_rights_above: Some(0.05),
+            ..LocalOverlay::default()
+        };
+        assert_eq!(drill_08.needed_rights_for_overlay(&lowered_ov), vec![Right::Fire, Right::AttackPlayer]);
     }
 }

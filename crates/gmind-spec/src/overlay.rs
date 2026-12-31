@@ -339,6 +339,12 @@ pub struct LocalOverlay {
     /// off the `group_fire` leave (and `stronger` on-sight leave) for hunts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_death_chance: Option<f64>,
+    /// `max_death_chance` threshold above which a fighting mission (one with an attack step or
+    /// effective non-`leave` `when_attacked`) requires `fire` and `attack-player` rights: 0.10 by
+    /// default. A mission that only leaves (`when_attacked = "leave"`, or omitted while the ship's
+    /// standing `when_attacked` is `"leave"`, and no attack step) needs neither right at any value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fight_risk_rights_above: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shell_injuries: Option<f64>,
     /// Deprecated and ignored: thermal safety now uses the coupled Shell heat-grace budget
@@ -494,6 +500,15 @@ pub fn avoided(zones: &[AvoidZone], solar_system_id: u64, point: [f64; 3]) -> Op
 }
 
 impl LocalOverlay {
+    /// Returns the configured `max_death_chance` threshold above which a fighting mission requires
+    /// `fire` and `attack-player` rights (default `MAX_DEATH_CHANCE`, 0.10, clamped to `[0.0, 1.0]`).
+    pub fn fight_risk_rights_above(&self) -> f64 {
+        self.fight_risk_rights_above
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, crate::group_fire::MAX_ORDER_DEATH_CHANCE))
+            .unwrap_or(crate::group_fire::MAX_DEATH_CHANCE)
+    }
+
     /// Whether any hidden base is configured (either `[fuel] hidden_base = true` with `home_point`
     /// or at least one `[[hidden_bases]]` entry).
     pub fn has_hidden_bases(&self) -> bool {
@@ -1060,6 +1075,7 @@ pub fn starter_overlay_toml() -> &'static str {
      # min_weapon_reach_m = 100000.0\n\
      # leave_on_sight_above = 0.1\n\
      # max_death_chance = 0.1\n\
+     # fight_risk_rights_above = 0.1\n\
      # max_shell_injuries = 30.0\n\
      # min_overheat_margin_k = 50.0\n\
      \n\

@@ -484,6 +484,7 @@ pub(crate) async fn cmd_daemon_shadow(
 #[cfg(feature = "comms")]
 async fn serve_shares(
     cfg: &DaemonConfig,
+    overlay: &gmind_mission::LocalOverlay,
     shields_out: Option<PathBuf>,
     log: Option<(&Path, &LogSink)>,
 ) -> Result<()> {
@@ -494,6 +495,8 @@ async fn serve_shares(
         stack: cfg.stack_file.clone(),
         status: cfg.status_file.clone(),
         missions: default_missions_dir()?,
+        overlay: cfg.overlay_path.clone(),
+        overlay_cache: gmind_comms::OverlayCache::seeded(overlay.clone()),
         shields_out,
         is_seen: log.is_some(),
     };
@@ -694,7 +697,7 @@ pub(crate) async fn cmd_daemon_run(
             overlay.shields_path.as_deref(),
             cfg.overlay_path.as_deref(),
         );
-        serve_shares(&cfg, resolved_shields, log_path.zip(sink.as_ref())).await?;
+        serve_shares(&cfg, &overlay, resolved_shields, log_path.zip(sink.as_ref())).await?;
         if let Some(overlay_file) = cfg.overlay_path.clone()
             && let Ok((comms_cfg, _)) = comms_files(None, None)
         {

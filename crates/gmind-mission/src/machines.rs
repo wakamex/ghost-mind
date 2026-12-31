@@ -234,12 +234,12 @@ pub(crate) fn accept_script_fly_state(
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
         return (ScriptResponse::Outcome { outcome, claim_seq }, true);
     }
-    let mut needed_rights = crate::step::Right::needed_by(&steps);
-    let widens_fight = when_attacked.is_some_and(|w| w != crate::duel::WhenAttacked::Leave)
-        || max_death_chance.is_some_and(|v| v > crate::group_fire::MAX_DEATH_CHANCE);
-    if widens_fight && !needed_rights.contains(&crate::step::Right::AttackPlayer) {
-        needed_rights.push(crate::step::Right::AttackPlayer);
-    }
+    let needed_rights = crate::mission::needed_rights_for(
+        &steps,
+        when_attacked,
+        max_death_chance,
+        &options.overlay,
+    );
     if needed_rights.contains(&crate::step::Right::AttackPlayer)
         && !allow_rights.contains(&crate::step::Right::AttackPlayer)
     {
