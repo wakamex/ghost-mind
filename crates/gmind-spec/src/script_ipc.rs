@@ -81,6 +81,7 @@ pub const REASON_CODES: &[&str] = &[
     "claim_lost",
     "owner_stopped",
     "cancelled",
+    "stuck",
     "order_unknown",
     "order_pruned",
     "outcome_unknown",
@@ -135,6 +136,9 @@ pub fn classify_reason(error: &str) -> &'static str {
     }
     if lower.contains("owner_stopped") || lower.contains("stopped by owner") || lower.contains("removed from stack manifest") {
         return "owner_stopped";
+    }
+    if lower == "stuck" || lower.starts_with("stuck:") || lower.contains("script_stuck") {
+        return "stuck";
     }
     if lower.contains("missing_right")
         || lower.contains("has not granted")
@@ -492,6 +496,21 @@ pub enum ScriptRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sleep: Option<ScriptSleepInfo>,
     },
+    /// Records mission-owned progress counts (e.g. mined, crafted, left) in daemon telemetry.
+    Progress {
+        script_id: String,
+        #[serde(default)]
+        claim_seq: Option<u64>,
+        counts: BTreeMap<String, f64>,
+    },
+    /// Ends the script as stuck with its own reason, instructs the daemon to get the ship safe,
+    /// and emits one failure message with that reason for the dispatcher.
+    Stuck {
+        script_id: String,
+        #[serde(default)]
+        claim_seq: Option<u64>,
+        reason: String,
+    },
     Release {
         script_id: String,
         #[serde(default)]
@@ -537,6 +556,13 @@ pub enum ScriptResponse {
     },
     HeartbeatOk {
         claim_seq: Option<u64>,
+    },
+    ProgressOk {
+        claim_seq: Option<u64>,
+    },
+    StuckAck {
+        reason: String,
+        safe_action: String,
     },
     Released,
     Evicted {
@@ -663,11 +689,14 @@ impl ScriptIpcPaths {
                         actionable = true;
                     }
                 }
-                ScriptRequest::CancelOrder { .. } | ScriptRequest::EvictPrefix { .. } => {
+                ScriptRequest::CancelOrder { .. }
+                | ScriptRequest::Stuck { .. }
+                | ScriptRequest::EvictPrefix { .. } => {
                     actionable = true;
                 }
                 ScriptRequest::Release { .. }
                 | ScriptRequest::Heartbeat { .. }
+                | ScriptRequest::Progress { .. }
                 | ScriptRequest::Poll { .. } => {
                     state_only = true;
                 }
@@ -698,6 +727,7 @@ impl ScriptIpcPaths {
                     env.request,
                     ScriptRequest::Release { .. }
                         | ScriptRequest::Heartbeat { .. }
+                        | ScriptRequest::Progress { .. }
                         | ScriptRequest::Poll { .. }
                 )
             {
@@ -791,10 +821,12 @@ impl ScriptIpcPaths {
                 && match &env.request {
                     ScriptRequest::CancelOrder { .. }
                     | ScriptRequest::Heartbeat { .. }
+                    | ScriptRequest::Progress { .. }
                     | ScriptRequest::Poll { .. }
                     | ScriptRequest::Release { .. }
                     | ScriptRequest::Fly { .. }
                     | ScriptRequest::EvictPrefix { .. } => true,
+                    ScriptRequest::Stuck { .. } => false,
                     ScriptRequest::See { what } => what == "ship",
                 }
             {

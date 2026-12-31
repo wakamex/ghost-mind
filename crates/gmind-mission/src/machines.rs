@@ -473,6 +473,51 @@ pub(crate) fn service_beside_script_ipc(
                     ScriptResponse::HeartbeatOk { claim_seq: None }
                 }
             }
+            ScriptRequest::Progress { script_id, claim_seq, counts } => {
+                use crate::script_ipc::{CLAIM_LAPSE_MS, remember_evicted};
+                if state.evicted_scripts.contains(&script_id) {
+                    ScriptResponse::Evicted {
+                        reason: "script claim was taken over".to_owned(),
+                    }
+                } else {
+                    let mut resp_seq = claim_seq;
+                    if let Some(claim) = state.script_claim.as_mut() {
+                        if claim.script_id == script_id {
+                            claim.last_seen_ms = current_ms;
+                            resp_seq = Some(claim.claim_seq);
+                            dirty = true;
+                        } else if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS)
+                            && claim_seq.is_some()
+                        {
+                            remember_evicted(&mut state.evicted_scripts, script_id);
+                            dirty = true;
+                            let _ = ipc.write_response(
+                                &env.req_id,
+                                &ScriptResponse::Evicted {
+                                    reason: "another script holds the ship".to_owned(),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    if let Some(log) = &eff_opts.log {
+                        log.write(
+                            "operation",
+                            "progress_changed",
+                            json!({
+                                "scope": "script",
+                                "script_id": script_id,
+                                "counts": counts,
+                            }),
+                        );
+                    }
+                    ScriptResponse::ProgressOk { claim_seq: resp_seq }
+                }
+            }
+            ScriptRequest::Stuck { reason, .. } => ScriptResponse::Error {
+                reason: "busy".to_owned(),
+                text: format!("stuck({reason}) deferred to main daemon tick"),
+            },
             ScriptRequest::Release { script_id, claim_seq } => {
                 if let Some(claim) = &state.script_claim
                     && claim.script_id == script_id
@@ -737,6 +782,29 @@ pub(crate) fn service_dead_ship_script_ipc(
                     }
                 } else {
                     ScriptResponse::HeartbeatOk { claim_seq: None }
+                }
+            }
+            ScriptRequest::Progress { claim_seq, .. } => {
+                if claim_seq.is_some() {
+                    ScriptResponse::Evicted {
+                        reason: format!("ship_lost: ship lost (respawn phase: {phase})"),
+                    }
+                } else {
+                    ScriptResponse::ProgressOk { claim_seq: None }
+                }
+            }
+            ScriptRequest::Stuck { script_id, reason, .. } => {
+                if state
+                    .script_claim
+                    .as_ref()
+                    .is_some_and(|c| c.script_id == script_id)
+                {
+                    state.script_claim = None;
+                    dirty = true;
+                }
+                ScriptResponse::StuckAck {
+                    reason,
+                    safe_action: "ship_lost".to_owned(),
                 }
             }
             ScriptRequest::Release { script_id, .. } => {

@@ -5,4 +5,4 @@ r = fly(
     requires={"modules": ["Emergency Printer"]},
 )
 if not r.done:
-    raise RuntimeError(f"{r.reason}: {r.text}")
+    stuck(f"{r.reason}: {r.text}")

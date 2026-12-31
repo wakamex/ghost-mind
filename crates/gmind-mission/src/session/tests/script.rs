@@ -108,6 +108,7 @@ fn reason_codes_classification_covers_every_canonical_code() {
         ("script claim has lapsed", "claim_lost"),
         ("stopped by owner", "owner_stopped"),
         ("order cancelled by script", "cancelled"),
+        ("stuck: not moving or casting", "stuck"),
         ("order_unknown: daemon has never seen this order_id", "order_unknown"),
         ("order_pruned: outcome was pruned", "order_pruned"),
         ("outcome_unknown: daemon restarted while non-idempotent step was in flight", "outcome_unknown"),
@@ -3941,4 +3942,325 @@ r = fly(travel(point=[15000000000.0, -6000.0, 0.0]), on_escape=stay_until_hot)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn script_reads_stuck_facts_reports_progress_ends_stuck_gets_ship_safe_and_sends_one_message() {
+    let (dir, mut config) = in_folder("script_stuck_end_to_end");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let log_path = dir.join("ship.ndjson");
+    let overlay = LocalOverlay::default();
+    let here = [100_000.0, 0.0, 0.0];
+    let shade = [100_000.0, 2_000.0, 0.0];
+    let mut game = LeapGame::new(here, shade, 40.0);
+    // Start in sunlight (420 K >= sunlit_k, below 500 K overheat so P0 escape does not race
+    // the script) with partially depleted capacitor so cooling=false, recharging=true, and
+    // calling stuck(...) must fly the ship into the known shade 2 km away.
+    game.sun_k = 420.0;
+    let mut sunlight = gmind_testgame::Sunlight::of(420.0, here, 320.0);
+    sunlight.shades = vec![(shade, 700.0)];
+    let mut atlas = ghost_world::Atlas::default();
+    let sys = atlas.system_mut(game.system_id());
+    sys.record_stars(&[[0.0; 3]], 1_000);
+    sys.frostline_m = Some(sunlight.frostline_m);
+    sys.shades.push(ghost_world::atlas::AtlasShade {
+        point: shade,
+        occluder_ball_id: "rock-shade".into(),
+        occluder_type_name: "Asteroid".into(),
+        external_k: 2.7,
+        verified_ms: 1_000,
+        notes: String::new(),
+    });
+    let atlas_path = dir.join("atlas.json");
+    atlas.save(&atlas_path).unwrap();
+    config.atlas_path = Some(atlas_path);
+    game.sunlight = Some(sunlight);
+    game.capacitor_mj = 120.0;
+
+    let source = r#"
+s = see("ship")
+assert isinstance(s["moving"], bool), f"missing moving: {s}"
+assert isinstance(s["casting"], bool), f"missing casting: {s}"
+assert isinstance(s["cooling"], bool), f"missing cooling: {s}"
+assert isinstance(s["recharging"], bool), f"missing recharging: {s}"
+assert "hold" in s, f"missing hold summary in see('ship'): {s}"
+assert s["moving"] is False, f"expected stationary ship: {s}"
+assert s["casting"] is False, f"expected not casting: {s}"
+assert s["cooling"] is False, f"sunlit ship must not report cooling: {s}"
+assert s["recharging"] is True, f"partially depleted cap must report recharging: {s}"
+h = see("hold")
+assert "free_m3" in h and "capacity_m3" in h, f"missing hold room: {h}"
+progress(mined=2, left=8)
+progress({"mined": 2, "left": 8})
+if not s["moving"] and not s["casting"]:
+    stuck("not moving or casting for 3 checks")
+fly(wait(seconds=5, reason="never_reached", until="timer_elapsed"))
+"#;
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let daemon_log = log_sink.clone();
+    let daemon_atlas = atlas;
+    let daemon = async {
+        let mut options = RunOptions::by(overlay.clone());
+        options.log = Some(daemon_log);
+        options.atlas = Some(daemon_atlas);
+        let signals = Arc::clone(&game.signals);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+        session.state.save().unwrap();
+        game.sunlight
+            .as_ref()
+            .is_some_and(|s| s.shaded(game.position))
+    };
+
+    let script_side = async {
+        let mut transport = LocalDaemonTransport::new(
+            ipc.clone(),
+            "scr-stuck-1".to_owned(),
+            ClaimMode::Normal,
+            routine_rights(),
+        );
+        let cfg = ScriptRunConfig {
+            script_id: "scr-stuck-1".to_owned(),
+            ..Default::default()
+        };
+        let report = run_script(source, &cfg, &mut transport).await.unwrap();
+        // Give the daemon time to fly the ship into the known shade 2 km away.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let _ = stop_tx.send(());
+        report
+    };
+
+    let (ended_in_shade, report) = tokio::join!(daemon, script_side);
+    assert!(!report.completed, "stuck script must not report completed: {report:?}");
+    assert_eq!(
+        report.stuck_reason.as_deref(),
+        Some("not moving or casting for 3 checks")
+    );
+    assert_eq!(report.orders_sent, 0, "steps after stuck() must never run");
+    assert_eq!(report.progress.len(), 2);
+    assert!(
+        matches!(
+            report.safe_action.as_deref(),
+            Some("seek_shade" | "escape_sunlight")
+        ),
+        "sunlit stuck ship must get safe: {report:?}"
+    );
+    assert!(
+        ended_in_shade,
+        "daemon must actually move the sunlit stuck ship into shade"
+    );
+
+    log_sink.flush();
+    let raw = std::fs::read_to_string(&log_path).unwrap();
+    let records: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    let progress_events: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["kind"] == "operation" && r["name"] == "progress_changed")
+        .filter(|r| r["payload"]["scope"] == "script")
+        .collect();
+    assert_eq!(
+        progress_events.len(),
+        2,
+        "expected 2 script progress_changed records, got {progress_events:?}"
+    );
+    assert_eq!(progress_events[0]["payload"]["counts"]["mined"], json!(2.0));
+    assert_eq!(progress_events[0]["payload"]["counts"]["left"], json!(8.0));
+
+    let failed_msgs: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+        .collect();
+    assert_eq!(
+        failed_msgs.len(),
+        1,
+        "dispatcher must get exactly one failure message with the stuck reason: {failed_msgs:?}"
+    );
+    assert_eq!(failed_msgs[0]["payload"]["reason"], json!("stuck"));
+    assert_eq!(
+        failed_msgs[0]["payload"]["error"],
+        json!("not moving or casting for 3 checks")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_script_order_followed_by_stuck_emits_single_goal_failed_with_both_reasons() {
+    // Case 1: failed fly() followed by stuck() emits EXACTLY ONE goal_failed holding BOTH the
+    // failed order's reason code (way_blocked) and the script's own stuck reason text.
+    let (dir, config) = in_folder("script_failed_order_then_stuck");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let log_path = dir.join("ship.ndjson");
+    let overlay = LocalOverlay::default();
+    let here = [100_000.0, 0.0, 0.0];
+    let target = [102_000.0, 0.0, 0.0];
+    let mut game = LeapGame::new(here, target, 40.0);
+
+    let source = r#"
+r = fly(travel(point=[500000000.0, 0.0, 0.0]))
+assert not r.done, f"expected range refusal/failure: {r.state} {r.reason}"
+stuck(f"cannot reach target: {r.reason}: {r.text}")
+"#;
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let log_sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+    let daemon_log = log_sink.clone();
+    let daemon = async {
+        let mut options = RunOptions::by(overlay.clone());
+        options.log = Some(daemon_log);
+        let signals = Arc::clone(&game.signals);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx => {}
+        }
+        session.state.save().unwrap();
+    };
+    let script_side = async {
+        let mut transport = LocalDaemonTransport::new(
+            ipc.clone(),
+            "scr-fail-stuck".to_owned(),
+            ClaimMode::Normal,
+            routine_rights(),
+        );
+        let cfg = ScriptRunConfig {
+            script_id: "scr-fail-stuck".to_owned(),
+            ..Default::default()
+        };
+        let report = run_script(source, &cfg, &mut transport).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = stop_tx.send(());
+        report
+    };
+    let (_, report) = tokio::join!(daemon, script_side);
+    assert!(!report.completed);
+    assert!(
+        report
+            .stuck_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("cannot reach target:") && s.contains("way_blocked")),
+        "{report:?}"
+    );
+    log_sink.flush();
+    let raw = std::fs::read_to_string(&log_path).unwrap();
+    let failed_msgs: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+        .collect();
+    assert_eq!(
+        failed_msgs.len(),
+        1,
+        "failed order + stuck() must emit exactly 1 goal_failed (not 2): {failed_msgs:?}"
+    );
+    assert_eq!(failed_msgs[0]["payload"]["reason"], json!("way_blocked"));
+    assert_eq!(failed_msgs[0]["payload"]["stuck"], json!(true));
+    assert!(
+        failed_msgs[0]["payload"]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("cannot reach target:")),
+        "{failed_msgs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Case 2: failed fly() followed by raise RuntimeError (no stuck()) still flushes 1 goal_failed
+    // on Release so existing scripts keep reporting failure once.
+    let (dir2, config2) = in_folder("script_failed_order_then_raise");
+    let ipc2 = ScriptIpcPaths::from_status_file(&config2.status_file);
+    let log_path2 = dir2.join("ship.ndjson");
+    let mut game2 = LeapGame::new(here, target, 40.0);
+    // Also verify zero-fuel ship reports recharging=False even when capacitor is below capacity.
+    game2.capacitor_mj = 120.0;
+    game2.fuel_kg = 0.0;
+
+    let source2 = r#"
+s = see("ship")
+assert s["recharging"] is False, f"zero-fuel ship must not report recharging: {s}"
+r = fly(travel(point=[500000000.0, 0.0, 0.0]))
+if not r.done:
+    raise RuntimeError(f"{r.reason}: {r.text}")
+"#;
+    let (stop_tx2, stop_rx2) = oneshot::channel::<()>();
+    let log_sink2 = crate::telemetry::LogSink::spawn(&log_path2, "test").unwrap();
+    let daemon_log2 = log_sink2.clone();
+    let daemon2 = async {
+        let mut options = RunOptions::by(overlay.clone());
+        options.log = Some(daemon_log2);
+        let signals = Arc::clone(&game2.signals);
+        let stack = StackWatch::new(config2.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game2,
+            Some(&config2),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        tokio::select! {
+            _ = session.run() => {}
+            _ = stop_rx2 => {}
+        }
+        session.state.save().unwrap();
+    };
+    let script_side2 = async {
+        let mut transport = LocalDaemonTransport::new(
+            ipc2.clone(),
+            "scr-fail-raise".to_owned(),
+            ClaimMode::Normal,
+            routine_rights(),
+        );
+        let cfg = ScriptRunConfig {
+            script_id: "scr-fail-raise".to_owned(),
+            ..Default::default()
+        };
+        let report = run_script(source2, &cfg, &mut transport).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = stop_tx2.send(());
+        report
+    };
+    let (_, report2) = tokio::join!(daemon2, script_side2);
+    assert!(report2.error.is_some(), "{report2:?}");
+    log_sink2.flush();
+    let raw2 = std::fs::read_to_string(&log_path2).unwrap();
+    let failed_msgs2: Vec<Value> = raw2
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "decision" && r["name"] == "goal_failed")
+        .collect();
+    assert_eq!(
+        failed_msgs2.len(),
+        1,
+        "failed order + raise RuntimeError must still emit 1 goal_failed on Release: {failed_msgs2:?}"
+    );
+    assert_eq!(failed_msgs2[0]["payload"]["reason"], json!("way_blocked"));
+    let _ = std::fs::remove_dir_all(&dir2);
 }

@@ -6,4 +6,4 @@ r = fly(
     craft(module=printer, recipe_id=300, runs=runs),
 )
 if not r.done:
-    raise RuntimeError(f"{r.reason}: {r.text}")
+    stuck(f"{r.reason}: {r.text}")

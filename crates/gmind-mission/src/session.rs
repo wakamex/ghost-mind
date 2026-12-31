@@ -1032,6 +1032,12 @@ struct Session<'a, G: GhostClient> {
     /// Active script `sleep(seconds, reason=..., until=...)` currently logged via `wait_entered`
     /// so repeated keepalive heartbeats do not duplicate `wait_entered` and end cleanly with `wait_exited`.
     active_script_sleep: Option<(String, Option<String>, Option<String>)>,
+    /// Deferred `goal_failed` for a script's most recent failed order (`script_id -> (goal_id,
+    /// reason_code, error_text, payload)`). Held until the script either calls `stuck(...)`
+    /// (merging into one message carrying both the order reason code and the script's own reason),
+    /// exits via `Release` (emitting the deferred `goal_failed`), or issues a new `fly(...)` order
+    /// (recovering without a spurious failure notice).
+    pending_script_failure: HashMap<String, (String, String, String, Value)>,
     /// True after a disconnect/reconnect until the first live in-space `list_modules` poll checks
     /// and restores any pre-drop online modules that came back offline.
     rejoin_modules_pending: bool,
@@ -2162,6 +2168,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             step_mismatch: StepMismatchTracker::default(),
             last_see_ship: None,
             active_script_sleep: None,
+            pending_script_failure: HashMap::new(),
             rejoin_modules_pending: rejoin_after_drop,
             rejoin_shield_pending: rejoin_after_drop,
             policy_cache: HashMap::new(),
@@ -2858,6 +2865,45 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
                 Ok((ScriptResponse::HeartbeatOk { claim_seq: None }, false))
             }
+            ScriptRequest::Progress { script_id, claim_seq, counts } => {
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return Ok((
+                        ScriptResponse::Evicted {
+                            reason: "script claim was taken over".to_owned(),
+                        },
+                        false,
+                    ));
+                }
+                let mut changed = false;
+                let mut resp_seq = claim_seq;
+                if let Some(claim) = &mut self.state.script_claim {
+                    if claim.script_id == script_id {
+                        claim.last_seen_ms = current_ms;
+                        resp_seq = Some(claim.claim_seq);
+                        changed = true;
+                    } else if !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS) && claim_seq.is_some() {
+                        remember_evicted(&mut self.state.evicted_scripts, script_id);
+                        return Ok((
+                            ScriptResponse::Evicted {
+                                reason: "another script holds the ship".to_owned(),
+                            },
+                            true,
+                        ));
+                    }
+                }
+                if let Some(log) = &self.options.log {
+                    log.write(
+                        "operation",
+                        "progress_changed",
+                        json!({
+                            "scope": "script",
+                            "script_id": script_id,
+                            "counts": counts,
+                        }),
+                    );
+                }
+                Ok((ScriptResponse::ProgressOk { claim_seq: resp_seq }, changed))
+            }
             ScriptRequest::Release { script_id, claim_seq } => {
                 if let Some((prev_sid, prev_r, _)) =
                     self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
@@ -2868,6 +2914,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         exit["reason"] = json!(r);
                     }
                     log.write("operation", "wait_exited", exit);
+                }
+                if let Some((goal_id, _, _, payload)) = self.pending_script_failure.remove(&script_id) {
+                    self.status.last_event = Some(format!("goal_failed: {goal_id}"));
+                    self.options.log_decision("goal_failed", payload.clone());
+                    self.tell_hooks("goal_failed", &payload);
                 }
                 let mut changed = false;
                 if let Some(claim) = &self.state.script_claim
@@ -2981,8 +3032,151 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let current_ms = now_ms();
         match request {
             ScriptRequest::Heartbeat { .. }
+            | ScriptRequest::Progress { .. }
             | ScriptRequest::Release { .. }
             | ScriptRequest::Poll { .. } => unreachable!("handled by handle_state_only_script_request"),
+            ScriptRequest::Stuck { script_id, claim_seq, reason } => {
+                if self.state.evicted_scripts.contains(&script_id) {
+                    return (
+                        ScriptResponse::Evicted {
+                            reason: "script claim was taken over".to_owned(),
+                        },
+                        false,
+                    );
+                }
+                if let Some(claim) = &self.state.script_claim
+                    && claim.script_id != script_id
+                    && !claim.is_lapsed(current_ms, CLAIM_LAPSE_MS)
+                {
+                    if claim_seq.is_some() {
+                        remember_evicted(&mut self.state.evicted_scripts, script_id);
+                        return (
+                            ScriptResponse::Evicted {
+                                reason: "another script holds the ship".to_owned(),
+                            },
+                            true,
+                        );
+                    }
+                    return (
+                        ScriptResponse::Error {
+                            reason: "ship_claimed".to_owned(),
+                            text: format!("another script holds the ship ({})", claim.script_id),
+                        },
+                        false,
+                    );
+                }
+                if let Some((prev_sid, prev_r, _)) =
+                    self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
+                    && let Some(log) = &self.options.log
+                {
+                    let mut exit = json!({"scope": "script", "script_id": prev_sid});
+                    if let Some(r) = prev_r {
+                        exit["reason"] = json!(r);
+                    }
+                    log.write("operation", "wait_exited", exit);
+                }
+                let mut stuck_goals = Vec::new();
+                self.state.goals.retain(|g| {
+                    if g.script_id.as_deref() == Some(script_id.as_str()) {
+                        stuck_goals.push(g.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let mut lowered_shield = false;
+                let mut stuck_goal_id = script_id.clone();
+                for (idx, g) in stuck_goals.into_iter().enumerate() {
+                    if idx == 0 {
+                        stuck_goal_id = g.id.clone();
+                    }
+                    lowered_shield |= goal_lowered_shield(&g);
+                    self.operations.fail(&g.id, &format!("stuck: {reason}"));
+                    self.failures.remove(&g.id);
+                    if !g.background {
+                        self.check_orphan_cast = true;
+                        self.orphan_cast_from_cancel = true;
+                    }
+                    if let Some(oid) = g.order_id.as_deref() {
+                        let outcome = OrderOutcome::failed(
+                            oid,
+                            &format!("stuck: {reason}"),
+                            g.steps_done() as i64,
+                        );
+                        record_outcome_tracked(
+                            &mut self.state.order_outcomes,
+                            &mut self.state.pruned_order_ids,
+                            outcome,
+                        );
+                    }
+                }
+                if let Some(claim) = &self.state.script_claim
+                    && claim.script_id == script_id
+                    && claim_seq.is_none_or(|seq| seq == claim.claim_seq)
+                {
+                    self.state.script_claim = None;
+                }
+                // Get the ship safe when ending a stuck mission.
+                let shaded = world.snap.is_shaded(self.options.limits.sunlit_k);
+                let shield_down = self
+                    .polls
+                    .cached_abilities()
+                    .is_some_and(|ab| shield::has_shield(ab) && !shield::is_up(ab));
+                let safe_action = if world.snap.in_space && !world.ws.docked && !shaded {
+                    self.seek_shade = Some(format!("script stuck ({script_id}): {reason}"));
+                    if world.snap.overheat_at_k > 0.0
+                        && world.snap.external_k >= world.snap.overheat_at_k
+                    {
+                        self.escape.leave_sunlight = true;
+                        "escape_sunlight"
+                    } else {
+                        "seek_shade"
+                    }
+                } else if (lowered_shield || self.options.overlay.shield_at_rest) && shield_down {
+                    self.set_raise_shield(format!("script stuck ({script_id}): {reason}"));
+                    "raise_shield"
+                } else if world.snap.in_space && !world.ws.docked && world.snap.speed >= 0.5 {
+                    let _ = self.client.call("stop", json!({})).await;
+                    "stop"
+                } else {
+                    "already_safe"
+                };
+                // Emit exactly one failure message with the script's own reason for the dispatcher.
+                // If an order of this script just failed before stuck() ran, merge its reason code
+                // into this single message instead of emitting two goal_failed notices.
+                let prior = self.pending_script_failure.remove(&script_id);
+                let final_goal_id = prior
+                    .as_ref()
+                    .map(|(gid, _, _, _)| gid.clone())
+                    .unwrap_or(stuck_goal_id);
+                let final_reason = prior
+                    .as_ref()
+                    .map(|(_, code, _, _)| code.clone())
+                    .filter(|code| !code.is_empty() && code != "execution_error")
+                    .unwrap_or_else(|| "stuck".to_owned());
+                let mut payload = json!({
+                    "goal_id": final_goal_id,
+                    "script_id": script_id,
+                    "reason": final_reason,
+                    "error": reason,
+                    "stuck": true,
+                    "safe_action": safe_action,
+                });
+                if let Some((_, order_reason, order_error, _)) = prior {
+                    payload["order_reason"] = json!(order_reason);
+                    payload["order_error"] = json!(order_error);
+                }
+                self.status.last_event = Some(format!("goal_failed: {final_goal_id}"));
+                self.options.log_decision("goal_failed", payload.clone());
+                self.tell_hooks("goal_failed", &payload);
+                (
+                    ScriptResponse::StuckAck {
+                        reason,
+                        safe_action: safe_action.to_owned(),
+                    },
+                    true,
+                )
+            }
             ScriptRequest::See { what } => {
                 let resp = self.answer_script_see(&what, world).await;
                 (resp, false)
@@ -3007,6 +3201,19 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         exit["reason"] = json!(r);
                     }
                     log.write("operation", "wait_exited", exit);
+                }
+                let evicted_pending: Vec<_> = self
+                    .pending_script_failure
+                    .keys()
+                    .filter(|sid| sid.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for sid in evicted_pending {
+                    if let Some((goal_id, _, _, payload)) = self.pending_script_failure.remove(&sid) {
+                        self.status.last_event = Some(format!("goal_failed: {goal_id}"));
+                        self.options.log_decision("goal_failed", payload.clone());
+                        self.tell_hooks("goal_failed", &payload);
+                    }
                 }
                 let mut evicted_goals = Vec::new();
                 self.state.goals.retain(|g| {
@@ -3181,6 +3388,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 allow_rights,
                 mode,
             } => {
+                // Starting a new order supersedes any prior failed order of this script.
+                self.pending_script_failure.remove(&script_id);
                 if let Some((prev_sid, prev_r, _)) =
                     self.active_script_sleep.take_if(|(sid, _, _)| sid == &script_id)
                     && let Some(log) = &self.options.log
@@ -3615,11 +3824,65 @@ impl<'a, G: GhostClient> Session<'a, G> {
         } else {
             0.0
         };
+        let shaded = snap.is_shaded(self.options.limits.sunlit_k);
+        let moving = snap.speed >= 0.5 || world.ws.leaping;
+        let casting = self.cast_plotted
+            || self.state.own_cast_active
+            || self
+                .options
+                .log
+                .as_ref()
+                .is_some_and(|l| world.now_ms < l.flight_watch().cast_busy_until_ms);
+        let cool_floor_k = (snap.external_k + 25.0)
+            .max(50.0)
+            .min((snap.overheat_at_k - 100.0).max(50.0));
+        let cooling = shaded
+            && (snap.internal_k > cool_floor_k
+                || snap.heat_grace > 0.0
+                || snap.heat_triggered
+                || self.escape.active
+                || self.seek_shade.is_some());
+        let recharging = (snap.capacitor_capacity > 0.0
+            && snap.capacitor + 1.0 < snap.capacitor_capacity
+            && snap.fuel.is_none_or(|f| f > 0.0))
+            || self
+                .state
+                .goals
+                .iter()
+                .any(|g| matches!(g.steps().get(g.steps_done()), Some(GoalKind::RechargeCap { .. })));
+        let hold = self.polls.cached_cargo().map(|cargo| {
+            let containers = cargo["containers"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let free_m3: f64 = containers
+                .iter()
+                .filter_map(|c| c["free"].as_f64())
+                .map(|f| f.max(0.0))
+                .sum();
+            let capacity_m3: f64 = containers
+                .iter()
+                .filter_map(|c| c["capacity"].as_f64())
+                .sum();
+            let used_m3 = (capacity_m3 - free_m3).max(0.0);
+            let item_count = cargo["items"].as_array().map_or(0, Vec::len);
+            json!({
+                "used_m3": (used_m3 * 100.0).round() / 100.0,
+                "free_m3": (free_m3 * 100.0).round() / 100.0,
+                "capacity_m3": (capacity_m3 * 100.0).round() / 100.0,
+                "items": item_count,
+            })
+        });
         json!({
             "solar_system_id": snap.solar_system_id,
             "position": snap.position,
             "speed": snap.speed,
             "max_speed_mps": snap.max_speed,
+            "moving": moving,
+            "casting": casting,
+            "cooling": cooling,
+            "recharging": recharging,
+            "hold": hold,
             "has_online_leap": has_online_leap,
             "leap_max_speed_mps": leap_max_speed_mps,
             "in_space": snap.in_space,
@@ -3629,7 +3892,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "external_k": snap.external_k,
             "internal_k": snap.internal_k,
             "overheat_at_k": snap.overheat_at_k,
-            "shaded": snap.is_shaded(self.options.limits.sunlit_k),
+            "shaded": shaded,
             "hull_hp": snap.hull_hp,
             "hull_damage": snap.hull_damage,
             "capacitor": snap.capacitor,
@@ -7425,12 +7688,20 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 {
                     self.set_raise_shield(format!("post-escape shield raise ({})", goal.id));
                 }
+                let goal_script_id = goal.script_id.clone();
+                let goal_id_str = goal.id.clone();
+                let reason_code = crate::script_ipc::classify_reason(&why).to_owned();
                 if let Some(outcome) = &mut self.outcome {
                     outcome.give_up(&goal, &why);
                 }
                 self.state.remember_failed(goal, &why);
-                self.options.log_decision("goal_failed", payload.clone());
-                self.tell_hooks("goal_failed", &payload);
+                if let Some(sid) = goal_script_id {
+                    self.pending_script_failure
+                        .insert(sid, (goal_id_str, reason_code, why.clone(), payload));
+                } else {
+                    self.options.log_decision("goal_failed", payload.clone());
+                    self.tell_hooks("goal_failed", &payload);
+                }
             }
             // A round that comes back is not given up, but one that this has interrupted does not go on.
             let flies_out = |goal: &&ActiveGoal| goal.repeats() && goal.way_home().is_none();
@@ -11454,11 +11725,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.failures.remove(goal_id);
         let mut dropped_lowered_shield = false;
         let mut dropped_was_background = false;
+        let mut dropped_script_id: Option<String> = None;
         if !comes_back && let Some(at) = self.state.goals.iter().position(|goal| goal.id == goal_id) {
             self.operations.fail(goal_id, error);
             let dropped = self.state.goals.remove(at);
             dropped_lowered_shield = goal_lowered_shield(&dropped);
             dropped_was_background = dropped.background;
+            dropped_script_id = dropped.script_id.clone();
             if let Some(outcome) = &mut self.outcome {
                 outcome.give_up(&dropped, error);
             }
@@ -11468,12 +11741,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if way_home(&self.state.goals).is_some() {
             return;
         }
+        let reason_code = crate::script_ipc::classify_reason(error);
         let mut payload = json!({
             "goal_id": goal_id,
             "attempts": attempts,
             "fatal_invalid_params": is_fatal,
             "same_failure_again": repeats,
-            "reason": crate::script_ipc::classify_reason(error),
+            "reason": reason_code,
             "error": error,
         });
         if let Some(home) = home {
@@ -11481,8 +11755,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.options.say(&format!("{goal_id}: the ship did not get home: {error}"));
         }
         if home.is_some() || !comes_back {
-            self.options.log_decision(what, payload.clone());
-            self.tell_hooks(what, &payload);
+            if what == "goal_failed"
+                && let Some(sid) = dropped_script_id
+            {
+                self.pending_script_failure.insert(
+                    sid,
+                    (
+                        goal_id.to_owned(),
+                        reason_code.to_owned(),
+                        error.to_owned(),
+                        payload.clone(),
+                    ),
+                );
+            } else {
+                self.options.log_decision(what, payload.clone());
+                self.tell_hooks(what, &payload);
+            }
         }
         if self.daemon.is_none() {
             return;

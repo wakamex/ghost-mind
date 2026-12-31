@@ -14,4 +14,4 @@ r = fly(
     requires={"modules": ["Cutting Laser"]},
 )
 if not r.done:
-    raise RuntimeError(f"{r.reason}: {r.text}")
+    stuck(f"{r.reason}: {r.text}")

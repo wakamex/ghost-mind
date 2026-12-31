@@ -872,19 +872,22 @@ pub(crate) async fn cmd_run_script(
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if let Some(stuck) = &report.stuck_reason {
+        eprintln!("script {} stuck: {stuck}", report.script_id);
+    } else if let Some(evicted) = &report.evicted_reason {
+        eprintln!("script {} stopped: {evicted}", report.script_id);
+    } else if let Some(err) = &report.error {
+        eprintln!("script {} error: {err}", report.script_id);
     } else {
-        if let Some(evicted) = &report.evicted_reason {
-            eprintln!("script {} stopped: {evicted}", report.script_id);
-        } else if let Some(err) = &report.error {
-            eprintln!("script {} error: {err}", report.script_id);
-        } else {
-            println!(
-                "script {} completed ({} order(s))",
-                report.script_id, report.orders_sent
-            );
-        }
+        println!(
+            "script {} completed ({} order(s))",
+            report.script_id, report.orders_sent
+        );
     }
 
+    if let Some(stuck) = report.stuck_reason {
+        bail!("stuck: {stuck}");
+    }
     if let Some(evicted) = report.evicted_reason {
         bail!("{evicted}");
     }

@@ -5,4 +5,4 @@ r = fly(
     wait(seconds=wait_s, reason="hold_in_shade", until="timer_elapsed"),
 )
 if not r.done:
-    raise RuntimeError(f"{r.reason}: {r.text}")
+    stuck(f"{r.reason}: {r.text}")

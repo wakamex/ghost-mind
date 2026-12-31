@@ -117,6 +117,10 @@ impl fmt::Display for Answer {
                 format!("script order \"{}\" {}", outcome.order_id, outcome.state.as_str())
             }
             ScriptResponse::HeartbeatOk { .. } => "script heartbeat ok".to_owned(),
+            ScriptResponse::ProgressOk { .. } => "script progress recorded".to_owned(),
+            ScriptResponse::StuckAck { reason, safe_action } => {
+                format!("script stuck ({safe_action}): {reason}")
+            }
             ScriptResponse::Released => "script claim released".to_owned(),
             ScriptResponse::Seen { .. } => "script see answered".to_owned(),
             ScriptResponse::Evicted { reason } => format!("script evicted: {reason}"),
@@ -1063,6 +1067,20 @@ pub fn validate_remote_script_request(req: &ScriptRequest) -> Result<()> {
             );
             Ok(())
         }
+        ScriptRequest::Progress { counts, .. } => {
+            ensure!(!counts.is_empty(), "progress() requires at least one numeric count");
+            for (k, v) in counts {
+                ensure!(!k.trim().is_empty(), "progress() count names must not be empty");
+                ensure!(v.is_finite(), "progress() count `{k}` must be finite");
+            }
+            Ok(())
+        }
+        ScriptRequest::Stuck { reason, .. } => {
+            let trimmed = reason.trim();
+            ensure!(!trimmed.is_empty(), "stuck() reason must not be empty");
+            ensure!(!trimmed.eq_ignore_ascii_case("unknown"), "stuck() reason must not be \"unknown\"");
+            Ok(())
+        }
         ScriptRequest::Poll { .. }
         | ScriptRequest::CancelOrder { .. }
         | ScriptRequest::Heartbeat { .. }
@@ -1092,6 +1110,8 @@ fn namespace_script_request(prefix: &str, req: &mut ScriptRequest) {
             *order_id = format!("{prefix}{order_id}");
         }
         ScriptRequest::Heartbeat { script_id, .. }
+        | ScriptRequest::Progress { script_id, .. }
+        | ScriptRequest::Stuck { script_id, .. }
         | ScriptRequest::Release { script_id, .. } => {
             *script_id = format!("{prefix}{script_id}");
         }
@@ -1376,6 +1396,48 @@ impl ScriptTransport for CommsScriptTransport {
             ScriptResponse::Evicted { reason } => Ok(HeartbeatStatus::Evicted(reason)),
             ScriptResponse::Error { text, .. } => bail!("{text}"),
             other => bail!("unexpected remote response to heartbeat: {other:?}"),
+        }
+    }
+
+    async fn progress(
+        &mut self,
+        counts: std::collections::BTreeMap<String, f64>,
+    ) -> Result<HeartbeatStatus> {
+        let req = ScriptRequest::Progress {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+            counts,
+        };
+        match self.round_trip(req).await? {
+            ScriptResponse::ProgressOk { claim_seq } => {
+                if claim_seq.is_some() {
+                    self.claim_seq = claim_seq;
+                }
+                Ok(HeartbeatStatus::Alive)
+            }
+            ScriptResponse::Evicted { reason } => Ok(HeartbeatStatus::Evicted(reason)),
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected remote response to progress: {other:?}"),
+        }
+    }
+
+    async fn stuck(&mut self, reason: &str) -> Result<gmind_mission::StuckOutcome> {
+        let req = ScriptRequest::Stuck {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+            reason: reason.to_owned(),
+        };
+        match self.round_trip(req).await? {
+            ScriptResponse::StuckAck { reason, safe_action } => {
+                self.claim_seq = None;
+                Ok(gmind_mission::StuckOutcome::Accepted { reason, safe_action })
+            }
+            ScriptResponse::Evicted { reason } => {
+                self.claim_seq = None;
+                Ok(gmind_mission::StuckOutcome::Evicted(reason))
+            }
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected remote response to stuck: {other:?}"),
         }
     }
 

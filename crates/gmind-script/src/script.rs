@@ -3,7 +3,9 @@
 //!
 //! Exposes host bindings to scripts:
 //! - `fly(*steps, requires=..., when_attacked=..., max_death_chance=..., avoid_zones=...)`
-//! - `see(what)` for `"ship"`, `"hold"`, `"surroundings"`, or `"machines"`
+//! - `see(what)` for `"ship"`, `"hold"`, `"surroundings"`, `"machines"`, or `"sections"`
+//! - `progress(counts=None, **kw)` (reports script-owned progress counts to daemon telemetry)
+//! - `stuck(reason)` (ends the script as stuck with its own reason and asks gmind to get the ship safe)
 //! - `sleep(seconds)` (sends daemon heartbeats while sleeping so a long sleep keeps the claim)
 //! - `plan_tour(targets, start=None, return_home=False, edges=None)` (Graph TSP over Stargate links)
 //! - `plan_sweep(sites, entry=None, exit=None, star=None, min_standoff_m=None)` (1-cone standoff set-cover)
@@ -28,6 +30,7 @@ use monty_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -66,6 +69,13 @@ pub enum HeartbeatStatus {
     Evicted(String),
 }
 
+/// Daemon acknowledgement after a script ends itself via `stuck(reason)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StuckOutcome {
+    Accepted { reason: String, safe_action: String },
+    Evicted(String),
+}
+
 /// Transport backing a running script (local daemon IPC spool or remote `comms` relay).
 #[allow(async_fn_in_trait)]
 pub trait ScriptTransport {
@@ -82,6 +92,16 @@ pub trait ScriptTransport {
         _sleep: Option<gmind_spec::script_ipc::ScriptSleepInfo>,
     ) -> Result<HeartbeatStatus> {
         self.heartbeat().await
+    }
+    async fn progress(&mut self, _counts: BTreeMap<String, f64>) -> Result<HeartbeatStatus> {
+        self.heartbeat().await
+    }
+    async fn stuck(&mut self, reason: &str) -> Result<StuckOutcome> {
+        let _ = self.release().await;
+        Ok(StuckOutcome::Accepted {
+            reason: reason.to_owned(),
+            safe_action: "already_safe".to_owned(),
+        })
     }
     async fn release(&mut self) -> Result<()>;
     /// True when the daemon has granted this transport an active ship claim (`claim_seq.is_some()`).
@@ -287,6 +307,47 @@ impl ScriptTransport for LocalDaemonTransport {
         }
     }
 
+    async fn progress(&mut self, counts: BTreeMap<String, f64>) -> Result<HeartbeatStatus> {
+        let req_id = self.next_req_id();
+        let req = ScriptRequest::Progress {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+            counts,
+        };
+        match self.ipc.round_trip(&req_id, req, self.ipc_timeout).await? {
+            ScriptResponse::ProgressOk { claim_seq } => {
+                if claim_seq.is_some() {
+                    self.claim_seq = claim_seq;
+                }
+                Ok(HeartbeatStatus::Alive)
+            }
+            ScriptResponse::Evicted { reason } => Ok(HeartbeatStatus::Evicted(reason)),
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected daemon response to progress: {other:?}"),
+        }
+    }
+
+    async fn stuck(&mut self, reason: &str) -> Result<StuckOutcome> {
+        let req_id = self.next_req_id();
+        let req = ScriptRequest::Stuck {
+            script_id: self.script_id.clone(),
+            claim_seq: self.claim_seq,
+            reason: reason.to_owned(),
+        };
+        match self.ipc.round_trip(&req_id, req, self.ipc_timeout).await? {
+            ScriptResponse::StuckAck { reason, safe_action } => {
+                self.claim_seq = None;
+                Ok(StuckOutcome::Accepted { reason, safe_action })
+            }
+            ScriptResponse::Evicted { reason } => {
+                self.claim_seq = None;
+                Ok(StuckOutcome::Evicted(reason))
+            }
+            ScriptResponse::Error { text, .. } => bail!("{text}"),
+            other => bail!("unexpected daemon response to stuck: {other:?}"),
+        }
+    }
+
     async fn release(&mut self) -> Result<()> {
         let req_id = self.next_req_id();
         let req = ScriptRequest::Release {
@@ -358,7 +419,13 @@ pub struct ScriptReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evicted_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress: Vec<BTreeMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<OrderOutcome>,
 }
@@ -429,6 +496,24 @@ def see(what):
     if isinstance(res, dict) and "__gmind_error__" in res:
         raise ValueError(res["__gmind_error__"])
     return res
+
+def progress(counts=None, **kw):
+    merged = {}
+    if counts is not None:
+        if not isinstance(counts, dict):
+            raise ValueError("progress() counts must be a dict of name -> number")
+        merged.update(counts)
+    merged.update(kw)
+    res = json.loads(_progress(json.dumps(merged)))
+    if isinstance(res, dict) and "__gmind_error__" in res:
+        raise ValueError(res["__gmind_error__"])
+    return res
+
+def stuck(reason):
+    res = json.loads(_stuck(json.dumps({"reason": reason})))
+    if isinstance(res, dict) and "__gmind_error__" in res:
+        raise ValueError(res["__gmind_error__"])
+    return None
 
 def sleep(seconds, reason=None, until=None):
     res = json.loads(_sleep(json.dumps({
@@ -501,6 +586,8 @@ pub fn validate_step_call(kind: &str, fields_json: &str) -> Value {
 const HOST_FUNCTIONS: &[&str] = &[
     "_fly",
     "_see",
+    "_progress",
+    "_stuck",
     "_sleep",
     "_args",
     "_check_step",
@@ -519,11 +606,75 @@ pub fn check_script_syntax(source: &str, filename: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verifies Python syntax and checks `sleep(...)` / `wait(...)` calls for explicit `reason` and
-/// `until` wait metadata.
+/// Verifies Python syntax, checks `sleep(...)` / `wait(...)` calls for explicit `reason` and
+/// `until` wait metadata, and points out scripts that have no `stuck(...)` check without judging
+/// the check's condition or thresholds.
 pub fn lint_script(source: &str, filename: &str) -> Result<Vec<gmind_spec::lint::Diagnostic>> {
     check_script_syntax(source, filename)?;
-    Ok(lint_script_waits(source))
+    let mut diagnostics = lint_script_waits(source);
+    if !script_has_stuck_call(source) {
+        diagnostics.push(gmind_spec::lint::Diagnostic {
+            severity: gmind_spec::lint::Severity::Warning,
+            step: None,
+            code: "missing_stuck_check".into(),
+            message: "script has no stuck() check; check ship/hold facts and call stuck(reason) if progress stops".into(),
+        });
+    }
+    Ok(diagnostics)
+}
+
+/// Returns true when `source` contains at least one direct `stuck(...)` call outside comments,
+/// string literals, attribute accesses (`.stuck(`), and function definitions (`def stuck(`).
+fn script_has_stuck_call(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        match bytes[i] {
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let (next, _) = skip_py_string(bytes, i);
+                i = next;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < len && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                if &source[start..i] != "stuck" {
+                    continue;
+                }
+                let mut prev = start;
+                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                if prev > 0 && bytes[prev - 1] == b'.' {
+                    continue;
+                }
+                if prev >= 3
+                    && &source[prev - 3..prev] == "def"
+                    && (prev == 3 || !is_ident_char(bytes[prev - 4]))
+                {
+                    continue;
+                }
+                let mut j = i;
+                while j < len && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'(' {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Scans Python script source for bare `sleep(...)` and `wait(...)` calls missing `reason` or
@@ -844,8 +995,47 @@ fn parse_sleep_payload(
     Ok((secs, None))
 }
 
+fn parse_progress_payload(raw: &str) -> std::result::Result<BTreeMap<String, f64>, String> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("progress() invalid JSON counts: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("progress() requires a dict or keyword counts of name -> number".into());
+    };
+    if obj.is_empty() {
+        return Err("progress() requires at least one numeric count".into());
+    }
+    let mut counts = BTreeMap::new();
+    for (k, v) in obj {
+        let key = k.trim();
+        if key.is_empty() {
+            return Err("progress() count names must not be empty".into());
+        }
+        let Some(num) = v.as_f64().filter(|n| n.is_finite()) else {
+            return Err(format!("progress() count `{key}` must be a finite number, got `{v}`"));
+        };
+        counts.insert(key.to_owned(), num);
+    }
+    Ok(counts)
+}
+
+fn parse_stuck_payload(raw: &str) -> std::result::Result<String, String> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("stuck() invalid JSON payload: {e}"))?;
+    let Some(reason) = val.get("reason").and_then(Value::as_str) else {
+        return Err("stuck() requires a non-empty string reason".into());
+    };
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err("stuck() reason must not be empty".into());
+    }
+    if trimmed.eq_ignore_ascii_case("unknown") {
+        return Err("stuck() reason must not be `unknown`".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Runs a Python script source under `monty` 1.7.0 with strict resource limits, dispatching host
-/// calls (`fly`, `see`, `sleep`, `plan_tour`, `plan_sweep`, `args`) through `transport`.
+/// calls (`fly`, `see`, `progress`, `stuck`, `sleep`, `plan_tour`, `plan_sweep`, `args`) through `transport`.
 pub async fn run_script<T: ScriptTransport>(
     source: &str,
     config: &ScriptRunConfig,
@@ -879,7 +1069,10 @@ pub async fn run_script<T: ScriptTransport>(
         orders_sent: 0,
         completed: false,
         evicted_reason: None,
+        stuck_reason: None,
+        safe_action: None,
         error: None,
+        progress: Vec::new(),
         outcomes: Vec::new(),
     };
 
@@ -943,6 +1136,34 @@ pub async fn run_script<T: ScriptTransport>(
                     }
                 }
             }
+            "_progress" => match parse_progress_payload(&arg0) {
+                Err(msg) => json!({"__gmind_error__": msg}).to_string(),
+                Ok(counts) => match transport.progress(counts.clone()).await {
+                    Ok(HeartbeatStatus::Alive) => {
+                        report.progress.push(counts.clone());
+                        serde_json::to_string(&counts)?
+                    }
+                    Ok(HeartbeatStatus::Evicted(why)) => {
+                        report.evicted_reason = Some(why);
+                        break;
+                    }
+                    Err(err) => json!({"__gmind_error__": format!("{err:#}")}).to_string(),
+                },
+            },
+            "_stuck" => match parse_stuck_payload(&arg0) {
+                Err(msg) => json!({"__gmind_error__": msg}).to_string(),
+                Ok(reason) => match transport.stuck(&reason).await? {
+                    StuckOutcome::Accepted { reason, safe_action } => {
+                        report.stuck_reason = Some(reason);
+                        report.safe_action = Some(safe_action);
+                        break;
+                    }
+                    StuckOutcome::Evicted(why) => {
+                        report.evicted_reason = Some(why);
+                        break;
+                    }
+                },
+            },
             "_sleep" => {
                 let (secs, sleep_info) = match parse_sleep_payload(&arg0) {
                     Ok(parsed) => parsed,
@@ -1043,7 +1264,7 @@ pub async fn run_script<T: ScriptTransport>(
         );
     }
 
-    if transport.has_claim() && report.evicted_reason.is_none() {
+    if transport.has_claim() && report.evicted_reason.is_none() && report.stuck_reason.is_none() {
         let _ = transport.release().await;
     }
     Ok(report)
@@ -1582,11 +1803,15 @@ sleep(15)
 fly(wait(seconds=30))
 "#;
         let diags = lint_script(bare, "bare.py").unwrap();
-        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
-        assert_eq!(codes, vec!["bare_sleep", "bare_wait"], "{diags:?}");
+        let error_codes: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.severity == gmind_spec::lint::Severity::Error)
+            .map(|d| d.code.as_str())
+            .collect();
+        assert_eq!(error_codes, vec!["bare_sleep", "bare_wait"], "{diags:?}");
         assert!(
-            diags.iter().all(|d| d.severity == gmind_spec::lint::Severity::Error),
-            "bare_sleep and bare_wait must be errors: {diags:?}"
+            diags.iter().any(|d| d.code == "missing_stuck_check" && d.severity == gmind_spec::lint::Severity::Warning),
+            "script without stuck() must warn missing_stuck_check: {diags:?}"
         );
 
         let blank = r#"
@@ -1615,6 +1840,8 @@ sleep(5, reason="unknown", until="timer_elapsed")
 sleep(15, reason="cool_in_shade", until="timer_elapsed")
 fly(wait(seconds=30, reason="hold_in_shade", until="timer_elapsed"))
 obj.sleep(5)
+if False:
+    stuck("no progress")
 "#;
         let diags_clean = lint_script(clean, "clean.py").unwrap();
         assert!(diags_clean.is_empty(), "expected 0 diagnostics, got {diags_clean:?}");
@@ -1631,5 +1858,65 @@ obj.sleep(5)
         assert!(parse_sleep_payload(r#"{"seconds": 5, "reason": "   ", "until": "done"}"#).is_err());
         assert!(parse_sleep_payload(r#"{"seconds": 5, "reason": "unknown", "until": "done"}"#).is_err());
         assert_eq!(parse_sleep_payload("7.5").unwrap(), (7.5, None));
+    }
+
+    #[test]
+    fn lint_script_points_out_missing_stuck_check_without_judging_content() {
+        let missing = r#"
+# stuck("comment does not count")
+s = "stuck('string does not count')"
+def stuck(why):
+    return why
+obj.stuck("attr does not count")
+r = fly(wait(seconds=5, reason="hold_in_shade", until="timer_elapsed"))
+"#;
+        let diags = lint_script(missing, "missing.py").unwrap();
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, "missing_stuck_check");
+        assert_eq!(diags[0].severity, gmind_spec::lint::Severity::Warning);
+
+        // Any script calling stuck(...) passes regardless of its condition or helper shape.
+        let custom = r#"
+def warn():
+    s = see("ship")
+    if not s["moving"] and not s["casting"]:
+        stuck("custom reason")
+r = fly(wait(seconds=5, reason="hold_in_shade", until="timer_elapsed"))
+warn()
+"#;
+        let diags_ok = lint_script(custom, "custom.py").unwrap();
+        assert!(diags_ok.is_empty(), "expected no diagnostics with stuck() check: {diags_ok:?}");
+    }
+
+    #[tokio::test]
+    async fn script_progress_and_stuck_end_execution_immediately() {
+        let src = r#"
+progress(mined=2, left=8)
+progress({"mined": 5, "left": 5})
+stuck("not moving or casting for 3 checks")
+fly(wait(seconds=5, reason="never_reached", until="timer_elapsed"))
+"#;
+        let cfg = ScriptRunConfig {
+            script_id: "stuck-unit".into(),
+            ..Default::default()
+        };
+        let mut transport = StubTransport {
+            ship: json!({"solar_system_id": 100}),
+            flown: Vec::new(),
+        };
+        let rep = run_script(src, &cfg, &mut transport).await.unwrap();
+        assert!(!rep.completed);
+        assert_eq!(
+            rep.stuck_reason.as_deref(),
+            Some("not moving or casting for 3 checks")
+        );
+        assert_eq!(rep.progress.len(), 2);
+        assert_eq!(rep.progress[0].get("mined"), Some(&2.0));
+        assert_eq!(rep.progress[0].get("left"), Some(&8.0));
+        assert_eq!(rep.progress[1].get("mined"), Some(&5.0));
+        assert!(
+            transport.flown.is_empty(),
+            "steps after stuck() must never execute"
+        );
     }
 }

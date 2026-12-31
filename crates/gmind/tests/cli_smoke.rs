@@ -164,6 +164,53 @@ fn mission_json_and_python_script_lint_hash_and_explain() {
         .output()
         .unwrap();
     assert!(!loop_out.status.success(), "endless loop subprocess must exit non-zero");
+
+    // `gmind lint` points out a script with no stuck() check without judging its content.
+    let no_stuck = tmp.join("no_stuck.py");
+    std::fs::write(
+        &no_stuck,
+        "r = fly(wait(seconds=5, reason=\"hold_in_shade\", until=\"timer_elapsed\"))\n",
+    )
+    .unwrap();
+    let warn_out = Command::new(gmind_bin())
+        .args(["lint", "--json"])
+        .arg(&no_stuck)
+        .output()
+        .unwrap();
+    assert!(warn_out.status.success(), "non-strict lint warns without failing");
+    let warn_json: serde_json::Value = serde_json::from_slice(&warn_out.stdout).unwrap();
+    assert_eq!(warn_json["warnings"], serde_json::json!(1), "{warn_json}");
+    assert_eq!(
+        warn_json["diagnostics"][0]["code"],
+        serde_json::json!("missing_stuck_check"),
+        "{warn_json}"
+    );
+    let strict_fail = Command::new(gmind_bin())
+        .args(["lint", "--strict"])
+        .arg(&no_stuck)
+        .output()
+        .unwrap();
+    assert!(
+        !strict_fail.status.success(),
+        "strict lint must flag script missing stuck() check"
+    );
+
+    let with_stuck = tmp.join("with_stuck.py");
+    std::fs::write(
+        &with_stuck,
+        "s = see(\"ship\")\nif not s[\"moving\"]:\n    stuck(\"idle\")\n",
+    )
+    .unwrap();
+    let strict_ok = Command::new(gmind_bin())
+        .args(["lint", "--strict"])
+        .arg(&with_stuck)
+        .output()
+        .unwrap();
+    assert!(
+        strict_ok.status.success(),
+        "strict lint must accept any script with a stuck() check: {}",
+        String::from_utf8_lossy(&strict_ok.stderr)
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
