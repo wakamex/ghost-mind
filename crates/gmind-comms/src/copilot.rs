@@ -781,8 +781,12 @@ impl Cockpit {
                 return Ok(ScriptResponse::Outcome { outcome, claim_seq: None });
             }
             // Clamp allow_rights strictly to the intersection of what the caller requested and what
-            // the owner granted in [[shares]].
+            // the owner granted in [[shares]]. Require Right::Fire alongside Right::AttackPlayer so
+            // a remote co-pilot without both rights cannot engage players via on_stranger/on_escape.
             allow_rights.retain(|r| pilot.has(*r));
+            if !pilot.has(Right::Fire) {
+                allow_rights.retain(|r| *r != Right::AttackPlayer);
+            }
         }
 
         let prefix = remote_script_prefix(npub);
@@ -1265,6 +1269,8 @@ impl ScriptTransport for CommsScriptTransport {
                 override_escape: opts.override_escape,
                 fuel_reserve_kg: opts.fuel_reserve_kg,
                 return_casts: opts.return_casts,
+                on_stranger: opts.on_stranger.clone().map(Box::new),
+                on_escape: opts.on_escape.clone().map(Box::new),
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -2083,6 +2089,8 @@ mod tests {
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
             // Even if caller claims AttackPlayer, owner Cockpit refuses because [[shares]] lacks it.
             allow_rights: vec![Right::AttackPlayer],
             mode: ClaimMode::Normal,
@@ -2107,6 +2115,8 @@ mod tests {
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };
@@ -2229,6 +2239,8 @@ mod tests {
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
             allow_rights: Vec::new(),
             mode: ClaimMode::Normal,
         };

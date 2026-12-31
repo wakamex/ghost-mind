@@ -14,6 +14,7 @@
 use gmind_spec::duel::WhenAttacked;
 use gmind_spec::mission::Requirements;
 use gmind_spec::overlay::AvoidZone;
+use gmind_spec::policy_fn::PolicyFn;
 use gmind_spec::resolve::parse_vec3;
 use gmind_spec::script_ipc::{
     ClaimMode, OrderOutcome, ScriptIpcPaths, ScriptRequest, ScriptResponse,
@@ -54,6 +55,8 @@ pub struct FlyOptions {
     pub override_escape: bool,
     pub fuel_reserve_kg: Option<f64>,
     pub return_casts: Option<u32>,
+    pub on_stranger: Option<PolicyFn>,
+    pub on_escape: Option<PolicyFn>,
 }
 
 /// Result of a heartbeat sent by a sleeping or active script.
@@ -144,6 +147,8 @@ impl ScriptTransport for LocalDaemonTransport {
                 override_escape: opts.override_escape,
                 fuel_reserve_kg: opts.fuel_reserve_kg,
                 return_casts: opts.return_casts,
+                on_stranger: opts.on_stranger.clone().map(Box::new),
+                on_escape: opts.on_escape.clone().map(Box::new),
                 allow_rights: self.allow_rights.clone(),
                 mode: self.mode,
             };
@@ -389,6 +394,21 @@ def _make_step(_name, **fields):
         raise ValueError(res["error"])
     return res["step"]
 
+def _encode_policy(fn, kind):
+    if fn is None:
+        return None
+    if isinstance(fn, str):
+        return {"kind": "source", "value": fn}
+    if isinstance(fn, dict):
+        return {"kind": "object", "value": fn}
+    r = repr(fn)
+    if r.startswith("<function ") and " at 0x" in r:
+        name = r[len("<function "):r.index(" at 0x")]
+        if name == "<lambda>":
+            raise ValueError(f"{kind} must be a named def function or Python source string, not a lambda")
+        return {"kind": "name", "value": name}
+    raise ValueError(f"{kind} must be a named def function, Python source string, or None")
+
 def fly(*steps, **options):
     flat = []
     for s in steps:
@@ -397,6 +417,10 @@ def fly(*steps, **options):
                 flat.append(item)
         else:
             flat.append(s)
+    if "on_stranger" in options:
+        options["on_stranger"] = _encode_policy(options["on_stranger"], "on_stranger")
+    if "on_escape" in options:
+        options["on_escape"] = _encode_policy(options["on_escape"], "on_escape")
     o = json.loads(_fly(json.dumps({"steps": flat, **options})))
     return Trip(o["state"], o.get("reason", ""), o.get("text", ""), o.get("step", -1), o.get("order_id", ""), o.get("detail"))
 
@@ -979,7 +1003,7 @@ pub async fn run_script<T: ScriptTransport>(
             "_fly" => {
                 report.orders_sent += 1;
                 let order_id = format!("{}:{}", config.script_id, report.orders_sent);
-                match parse_fly_payload(&arg0) {
+                match parse_fly_payload(&arg0, source, &config.args) {
                     Err((reason, text)) => {
                         let outcome = OrderOutcome::refused(&order_id, reason, text, -1);
                         report.outcomes.push(outcome.clone());
@@ -1025,7 +1049,11 @@ pub async fn run_script<T: ScriptTransport>(
     Ok(report)
 }
 
-fn parse_fly_payload(raw: &str) -> std::result::Result<(Vec<MissionStep>, FlyOptions), (&'static str, String)> {
+fn parse_fly_payload(
+    raw: &str,
+    script_source: &str,
+    script_args: &Value,
+) -> std::result::Result<(Vec<MissionStep>, FlyOptions), (&'static str, String)> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|e| ("invalid_step", format!("invalid fly() payload: {e}")))?;
     let Some(obj) = val.as_object() else {
@@ -1105,17 +1133,77 @@ fn parse_fly_payload(raw: &str) -> std::result::Result<(Vec<MissionStep>, FlyOpt
                 opts.return_casts = serde_json::from_value(value.clone())
                     .map_err(|e| ("invalid_step", format!("invalid return_casts: {e}")))?;
             }
+            "on_stranger" => {
+                opts.on_stranger = resolve_policy_option("on_stranger", value, script_source, script_args)
+                    .map_err(|msg| ("invalid_step", msg))?;
+            }
+            "on_escape" => {
+                opts.on_escape = resolve_policy_option("on_escape", value, script_source, script_args)
+                    .map_err(|msg| ("invalid_step", msg))?;
+            }
             other => {
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, on_stranger, on_escape"
                     ),
                 ));
             }
         }
     }
     Ok((steps, opts))
+}
+
+fn resolve_policy_option(
+    option_name: &str,
+    value: &Value,
+    script_source: &str,
+    script_args: &Value,
+) -> std::result::Result<Option<PolicyFn>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let policy = match value {
+        Value::String(src) => PolicyFn::from_source(src.clone(), script_args.clone())?,
+        Value::Object(map) => match map.get("kind").and_then(Value::as_str) {
+            Some("name") => {
+                let name = map
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("invalid {option_name}: missing function name"))?;
+                let extracted = crate::policy_eval::extract_script_definitions(script_source);
+                PolicyFn {
+                    source: extracted,
+                    entry: name.to_owned(),
+                    args: script_args.clone(),
+                }
+            }
+            Some("source") => {
+                let src = map
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("invalid {option_name}: missing Python source"))?;
+                PolicyFn::from_source(src.to_owned(), script_args.clone())?
+            }
+            Some("object") => {
+                let obj = map
+                    .get("value")
+                    .ok_or_else(|| format!("invalid {option_name}: missing policy object"))?;
+                serde_json::from_value::<PolicyFn>(obj.clone())
+                    .map_err(|e| format!("invalid {option_name}: {e}"))?
+            }
+            _ => serde_json::from_value::<PolicyFn>(value.clone())
+                .map_err(|e| format!("invalid {option_name}: {e}"))?,
+        },
+        other => {
+            return Err(format!(
+                "invalid {option_name}: expected a named def function, Python source string, or None; got {other}"
+            ));
+        }
+    };
+    crate::policy_eval::CompiledPolicyFn::compile(&policy)
+        .map_err(|e| format!("invalid {option_name}: {e}"))?;
+    Ok(Some(policy))
 }
 
 /// Loads a script file from disk (`.py`) or wraps a `.json` step list / mission file in a one-line
@@ -1139,9 +1227,13 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             override_escape,
             fuel_reserve_kg,
             return_casts,
+            on_stranger,
+            on_escape,
         ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1173,6 +1265,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let override_escape = map.remove("override_escape").unwrap_or(Value::Null);
                 let fuel_reserve_kg = map.remove("fuel_reserve_kg").unwrap_or(Value::Null);
                 let return_casts = map.remove("return_casts").unwrap_or(Value::Null);
+                let on_stranger = map.remove("on_stranger").unwrap_or(Value::Null);
+                let on_escape = map.remove("on_escape").unwrap_or(Value::Null);
                 (
                     steps,
                     requires,
@@ -1182,6 +1276,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                     override_escape,
                     fuel_reserve_kg,
                     return_casts,
+                    on_stranger,
+                    on_escape,
                 )
             }
             _ => bail!("{} must be a JSON step list or object with `steps`", path.display()),
@@ -1197,6 +1293,8 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("override_escape", override_escape),
             ("fuel_reserve_kg", fuel_reserve_kg),
             ("return_casts", return_casts),
+            ("on_stranger", on_stranger),
+            ("on_escape", on_escape),
         ] {
             if !val.is_null() {
                 args.insert(key.to_owned(), val);

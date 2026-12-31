@@ -9,6 +9,7 @@ use crate::daemon_core::now_ms;
 use crate::duel::WhenAttacked;
 use crate::mission::Requirements;
 use crate::overlay::AvoidZone;
+use crate::policy_fn::PolicyFn;
 use crate::step::{MissionStep, Right};
 use anyhow::{Context, Result, bail};
 use ghost_world::atomic_write_file;
@@ -460,6 +461,10 @@ pub enum ScriptRequest {
         fuel_reserve_kg: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         return_casts: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_stranger: Option<Box<PolicyFn>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_escape: Option<Box<PolicyFn>>,
         #[serde(default)]
         allow_rights: Vec<Right>,
         #[serde(default)]

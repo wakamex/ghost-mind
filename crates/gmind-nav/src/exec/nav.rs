@@ -841,7 +841,7 @@ pub async fn fly_point_with_leap(
             let legs = travel_point_multihop(client, point, gap_m, ctx).await?;
             return Ok(json!({"point": point, "multihop": legs}));
         }
-        if !ctx.options.override_escape && !ctx.options.is_fleeing {
+        if !ctx.options.escape_overridden() && !ctx.options.is_fleeing {
             // For 4-12 km hops in overheating sunlight, prefer Leap immediately when an online
             // Leap + booster is fitted (faster and cooler than crawling 4-12 km on engines).
             if dist_m >= DRILL_LEAP_MIN_M && ctx.lookout.is_none() {
@@ -2673,7 +2673,7 @@ impl TravelLeg {
                     self.min_left_m = left_m;
                 }
                 if !snap.heat_immune
-                    && !options.override_escape
+                    && !options.escape_overridden()
                     && !options.is_fleeing
                     && snap.overheat_at_k > 0.0
                     && snap.external_k >= snap.overheat_at_k
@@ -2754,7 +2754,7 @@ impl TravelLeg {
             }
             let flight = client.call("get_flight_input", json!({})).await?;
             if !snap.heat_immune
-                && !options.override_escape
+                && !options.escape_overridden()
                 && !options.is_fleeing
                 && snap.overheat_at_k > 0.0
                 && snap.external_k >= snap.overheat_at_k

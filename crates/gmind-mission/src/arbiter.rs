@@ -28,6 +28,7 @@ use crate::guard::{
     leaps_from_a_player, open_range_escape_point, place_aside, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::{Requirements, mission_sha256};
+use crate::policy_fn::PolicyFn;
 use crate::raid::cast_away_s;
 use crate::resolve::SHADE_GAP_M;
 use crate::runner::{FailedMission, RunOptions, StepOutcome, execute_step};
@@ -547,6 +548,17 @@ pub struct ActiveGoal {
     /// Optional mission-level return-cast count (including 0) replacing `overlay.fuel.estimate_return_casts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_casts: Option<u32>,
+    /// Optional mission-supplied Python override function run on the ship when strangers are present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_stranger: Option<PolicyFn>,
+    /// Optional mission-supplied Python override function run on the ship to decide escapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_escape: Option<PolicyFn>,
+    /// True when this goal holds permission to engage players (`Right::AttackPlayer`, plus
+    /// `Right::Fire` for remote co-pilots, or an owner-authored local stack mission). Governs
+    /// whether `on_stranger`/`on_escape` may execute `PolicyDecision::Fight`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_attack_player: bool,
     /// True while a script cancellation is waiting for an already-committed cast of this goal to
     /// abort or finish landing before recording its terminal `"cancelled"` outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1235,6 +1247,10 @@ pub struct EscapeMode {
     /// Previous `(heat_grace, now_ms)` sample while cooling below overheat in shade with
     /// `heat_triggered == false`, so a frozen/static grace reading cannot hold cooldown forever.
     pub grace_sample: Option<(f64, u64)>,
+    /// True when this active escape/engagement entered combat via a mission policy's
+    /// `PolicyDecision::Fight`, so residual hull damage once the attacker leaves resolves
+    /// cleanly as recoverable instead of escalating to a mission-dropping `Hit` escape.
+    pub from_policy_fight: bool,
     /// True on ticks where a heat-only escape above the 800 K cast limit has no shade or motion
     /// escape available and can only wrap Thermal Salves, so helpful steps (Thermal Salve craft,
     /// jettison, short flights) are not blocked.
@@ -1422,6 +1438,23 @@ pub enum EscapeTick {
     },
 }
 
+/// Per-tick override produced by a mission's `on_stranger` and/or `on_escape` Python functions.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyTickOverride {
+    /// True when `on_escape` explicitly chose `stay`: suppresses all built-in escapes (including
+    /// heat/sunlight and combat) and clears any active escape without dropping foreground goals.
+    pub suppress_all_escape: bool,
+    /// True when `on_stranger` explicitly chose `stay` (without `on_escape` suppressing all):
+    /// suppresses stranger/combat escapes while keeping non-stranger thermal escapes active.
+    pub suppress_stranger_escape: bool,
+    /// When `Some((reason, drops_mission))`, forces an escape immediately even when built-in
+    /// `escape_needed` is false.
+    pub force_escape: Option<(String, bool)>,
+    /// True when `on_stranger` or `on_escape` explicitly chose `fight`: forces fight-back
+    /// posture (and suppresses flee) against the active attacker or nearest non-friend stranger.
+    pub force_fight: bool,
+}
+
 impl EscapeMode {
     /// Evaluates `world.chain_state` on every tick. Because this is non-blocking, a new threat
     /// arriving while cooling from heat immediately re-plans and downgrades `recoverable = false`.
@@ -1436,10 +1469,92 @@ impl EscapeMode {
         base_hull: f64,
         options: &RunOptions,
     ) -> EscapeTick {
+        self.tick_with_policy(world, base_hull, options, &PolicyTickOverride::default())
+    }
+
+    /// Like [`EscapeMode::tick`], applying an optional mission-supplied [`PolicyTickOverride`].
+    pub fn tick_with_policy(
+        &mut self,
+        world: &ArbiterWorld,
+        base_hull: f64,
+        options: &RunOptions,
+        policy: &PolicyTickOverride,
+    ) -> EscapeTick {
+        if policy.suppress_all_escape {
+            self.active = false;
+            self.recoverable = false;
+            self.clear_escape_fly();
+            self.from_heat = false;
+            self.from_someone = false;
+            self.from_a_player = false;
+            self.from_policy_fight = false;
+            self.stepped_aside = false;
+            self.leave_sunlight = false;
+            self.off_target_sunlight = false;
+            self.salves_only = false;
+            self.grace_sample = None;
+            self.stalled_shade_point = None;
+            self.fleeing_balls.clear();
+            return EscapeTick::Nominal;
+        }
+        if policy.suppress_stranger_escape && !policy.force_fight && policy.force_escape.is_none() {
+            let non_stranger_hot = is_hot(&world.snap, &options.limits)
+                || self.leave_sunlight
+                || matches!(
+                    world.chain_state,
+                    ChainState::Open {
+                        contact: SafetyContact::Heat | SafetyContact::StrainAndCorruption,
+                        ..
+                    }
+                );
+            let non_stranger_raiders = world.feral_must_escape
+                || (world.ws.threats.npc_fire_only && !world.snap.aggressors.is_empty());
+            if !non_stranger_hot && !non_stranger_raiders {
+                self.active = false;
+                self.clear_escape_fly();
+                self.from_someone = false;
+                self.from_a_player = false;
+                self.from_policy_fight = false;
+                self.stepped_aside = false;
+                self.fleeing_balls.clear();
+                return EscapeTick::Nominal;
+            }
+        }
         self.salves_only = false;
         let leapt_on = std::mem::take(&mut self.leaps_on);
-        let is_hunted = self.is_hunted(world);
-        let is_needed = self.is_needed(world, base_hull, &options.limits);
+        let is_hunted = !policy.suppress_stranger_escape && self.is_hunted(world);
+        let forced_escape = policy.force_escape.as_ref();
+        if policy.force_fight {
+            self.from_policy_fight = true;
+        }
+        let post_policy_fight_residual = self.from_policy_fight
+            && !policy.force_fight
+            && forced_escape.is_none()
+            && world.snap.aggressors.is_empty()
+            && !world.ws.threats.under_active_fire
+            && !world.ws.threats.targeting_me
+            && world
+                .snap
+                .all_players
+                .iter()
+                .all(|s| s.friend || s.tribe_member || s.empty_hull || s.npc);
+        let non_combat_hot = is_hot(&world.snap, &options.limits)
+            || self.leave_sunlight
+            || world.feral_must_escape
+            || matches!(
+                world.chain_state,
+                ChainState::Open {
+                    contact: SafetyContact::Heat | SafetyContact::StrainAndCorruption,
+                    ..
+                }
+            );
+        let is_needed = if post_policy_fight_residual && !non_combat_hot {
+            false
+        } else {
+            forced_escape.is_some()
+                || policy.force_fight
+                || self.is_needed(world, base_hull, &options.limits)
+        };
         // Getting away from players who did nothing needs no shade when a goal flies on.
         let ends_anywhere = self.stepped_aside && self.recoverable && self.goal_flies_on;
         // A ship at rest in shade has got there, and cools down where it is.
@@ -1447,37 +1562,48 @@ impl EscapeMode {
             world.snap.is_shaded(options.limits.sunlit_k) && world.snap.speed < AT_REST_MPS && !world.ws.leaping;
         let goes_on = self.active && !ends_anywhere && !rests_in_shade && !world.is_held_still();
         if is_needed || (goes_on && leads_to_shade(&world.chain_state)) {
-            let has_aggressors = is_hunted || !world.snap.aggressors.is_empty();
+            let forced_player_escape = forced_escape.is_some_and(|(_, drops)| *drops);
+            let has_aggressors =
+                is_hunted || !world.snap.aggressors.is_empty() || forced_player_escape;
             let is_attacked = has_aggressors
                 || world.ws.threats.under_active_fire
                 || world.ws.threats.targeting_me
                 || world.snap.hull_damage > base_hull + 0.5;
-            let (contact_label, reason, plan, drops_mission) = match &world.chain_state {
-                ChainState::Open {
-                    contact,
-                    plan,
-                    reason,
-                } => (
-                    format!("{contact:?}"),
-                    reason.clone(),
-                    plan.clone(),
-                    contact.drops_mission(),
-                ),
-                ChainState::Closed { best_backup, .. } if is_needed => (
-                    "Inflight".into(),
-                    match is_attacked {
-                        true => "it has been attacked".into(),
-                        false => format!("it is {:.0} K hot inside, in the sun", world.snap.internal_k),
-                    },
-                    Some(best_backup.clone()),
-                    is_attacked,
-                ),
-                ChainState::Closed { best_backup, .. } => (
-                    self.last_contact.clone().unwrap_or_default(),
-                    "safe but for the sun".into(),
-                    Some(best_backup.clone()),
-                    false,
-                ),
+            let (contact_label, reason, plan, drops_mission) = if let Some((why, drops)) = forced_escape {
+                let plan = match &world.chain_state {
+                    ChainState::Open { plan, .. } => plan.clone(),
+                    ChainState::Closed { best_backup, .. } => Some(best_backup.clone()),
+                };
+                ("MissionPolicy".into(), why.clone(), plan, *drops)
+            } else {
+                match &world.chain_state {
+                    ChainState::Open {
+                        contact,
+                        plan,
+                        reason,
+                    } => (
+                        format!("{contact:?}"),
+                        reason.clone(),
+                        plan.clone(),
+                        contact.drops_mission() && !policy.force_fight,
+                    ),
+                    ChainState::Closed { best_backup, .. } if is_needed => (
+                        if policy.force_fight { "MissionPolicy".into() } else { "Inflight".into() },
+                        match is_attacked {
+                            true => "it has been attacked".into(),
+                            false if policy.force_fight => "mission policy chose fight".into(),
+                            false => format!("it is {:.0} K hot inside, in the sun", world.snap.internal_k),
+                        },
+                        Some(best_backup.clone()),
+                        is_attacked && !policy.force_fight,
+                    ),
+                    ChainState::Closed { best_backup, .. } => (
+                        self.last_contact.clone().unwrap_or_default(),
+                        "safe but for the sun".into(),
+                        Some(best_backup.clone()),
+                        false,
+                    ),
+                }
             };
             // Players who do nothing only interrupt a goal, unless one of them would win a fight. A ship that cannot move
             // never leaves its place, so nothing displaces its missions either.
@@ -1554,9 +1680,9 @@ impl EscapeMode {
                     ..
                 }
             );
-            let thermal_safe_for_duel =
-                world.ws.internal_k < world.snap.overheat_at_k - 60.0 && !strain_contact;
-            let fights_back = options.when_attacked() != WhenAttacked::Leave;
+            let thermal_safe_for_duel = policy.force_fight
+                || (world.ws.internal_k < world.snap.overheat_at_k - 60.0 && !strain_contact);
+            let fights_back = policy.force_fight || options.when_attacked() != WhenAttacked::Leave;
             let has_never = options.overlay.has_any_never_attack();
             let blocked_target = |ball_id: &str| {
                 let mut ships = world.snap.all_players.iter().chain(&world.snap.aggressors);
@@ -1569,19 +1695,76 @@ impl EscapeMode {
                     None => has_never,
                 }
             };
-            let certified_duel = if fights_back && thermal_safe_for_duel {
-                world.active_duel_assessment.as_ref().and_then(|duel| {
-                    let weapon_id = world.fitted_weapon_id.as_ref()?;
-                    let target_ball_id = duel.attacker_ball_id.as_ref()?;
-                    if duel.gate_pass && world.fitted_weapon_range_m > 0.0 && !blocked_target(target_ball_id) {
-                        Some((duel, target_ball_id.clone(), weapon_id.clone()))
+            let forced_duel_assessment: Option<DuelAssessment> = if policy.force_fight {
+                let candidate = world
+                    .snap
+                    .aggressors
+                    .iter()
+                    .find(|s| !s.npc && !s.empty_hull && !s.tribe_member && !blocked_target(&s.ball_id))
+                    .or_else(|| {
+                        world
+                            .snap
+                            .all_players
+                            .iter()
+                            .filter(|s| !s.npc && !s.friend && !s.empty_hull && !s.tribe_member && !blocked_target(&s.ball_id))
+                            .min_by(|a, b| a.distance_m.total_cmp(&b.distance_m))
+                    });
+                candidate.map(|target| {
+                    let hull_frac = if world.snap.hull_hp > 0.0 {
+                        ((world.snap.hull_hp - world.snap.hull_damage) / world.snap.hull_hp).clamp(0.0, 1.0)
                     } else {
-                        None
-                    }
+                        1.0
+                    };
+                    evaluate_duel_gate(
+                        None,
+                        WhenAttacked::Fight,
+                        world.now_ms,
+                        Some(&target.name),
+                        Some(target.ball_id.clone()),
+                        &[],
+                        target.distance_m,
+                        hull_frac,
+                    )
                 })
             } else {
                 None
             };
+            let certified_duel = if fights_back && thermal_safe_for_duel {
+                world
+                    .active_duel_assessment
+                    .as_ref()
+                    .and_then(|duel| {
+                        let weapon_id = world.fitted_weapon_id.as_ref()?;
+                        let target_ball_id = duel.attacker_ball_id.as_ref()?;
+                        if (duel.gate_pass || policy.force_fight)
+                            && world.fitted_weapon_range_m > 0.0
+                            && !blocked_target(target_ball_id)
+                        {
+                            Some((duel, target_ball_id.clone(), weapon_id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        let duel = forced_duel_assessment.as_ref()?;
+                        let weapon_id = world.fitted_weapon_id.as_ref()?;
+                        let target_ball_id = duel.attacker_ball_id.as_ref()?;
+                        if world.fitted_weapon_range_m > 0.0 && !blocked_target(target_ball_id) {
+                            Some((duel, target_ball_id.clone(), weapon_id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            if policy.force_fight && certified_duel.is_none() && forced_escape.is_none() {
+                // Mission policy explicitly chose to stand and fight, and either no weapon is fitted
+                // or the mission itself handles combat: never overrule by fleeing.
+                self.active = false;
+                self.clear_escape_fly();
+                return EscapeTick::Nominal;
+            }
             // A shot of an aimed gun takes 30 MJ, which has to leave enough for the Leap that gets the ship away. Once
             // the gun cannot fire, the ship gets away for good.
             let aimed = world.fitted_weapon_aimed;
@@ -1637,7 +1820,8 @@ impl EscapeMode {
                     self.fleeing_balls.insert(left.clone());
                 }
             }
-            let stays_in_shade = !is_hunted && stays_in_shade(&world.chain_state, &world.snap, &options.limits);
+            let stays_in_shade =
+                !is_hunted && forced_escape.is_none() && stays_in_shade(&world.chain_state, &world.snap, &options.limits);
             // From its order until it takes the ship away, a cast holds it nearly still. So the ship Leaps on for as long
             // as a player could have it in reach by then, unless the sun would hurt it meanwhile.
             self.leaps_on = !stand_and_fight
@@ -1710,6 +1894,7 @@ impl EscapeMode {
             } else {
                 opens_range
                     || self.leaps_on
+                    || forced_player_escape
                     || matches!(
                         backup.as_ref().map(|b| &b.primitive),
                         Some(BackupPrimitive::Shade { .. } | BackupPrimitive::AwayThenShade { .. })
@@ -1903,7 +2088,7 @@ impl EscapeMode {
                 self.clear_escape_fly();
             } else if (self.rests_here && !self.leaps_on && !is_hot(&world.snap, &options.limits)) || stays_in_shade {
                 // Nothing to do until the fight counts as over, or the ship has cooled down.
-            } else if backup.is_some() || opens_range {
+            } else if backup.is_some() || opens_range || forced_player_escape {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
                 let to_open_space = matches!(
                     backup.as_ref().map(|b| &b.primitive),
@@ -1935,14 +2120,21 @@ impl EscapeMode {
                             if norm(sub(*escape_point, here)) > 2_000.0
                                 && (world.ws.threats.under_active_fire
                                     || world.ws.threats.attacking_me
-                                    || !world.snap.aggressors.is_empty())
+                                    || !world.snap.aggressors.is_empty()
+                                    || forced_player_escape)
                             {
                                 (Some(*escape_point), true)
                             } else {
                                 (Some(*shade_point), false)
                             }
                         }
-                        Some(BackupPrimitive::Hold) | None => (world.nearest_shade_point(), false),
+                        Some(BackupPrimitive::Hold) | None => {
+                            if forced_player_escape {
+                                (Some(far_escape_point(&world.ws, here)), true)
+                            } else {
+                                (world.nearest_shade_point(), false)
+                            }
+                        }
                     }
                 };
                 // Keep a sublight shade latch alive past 15 s as long as the ship keeps closing
@@ -2167,6 +2359,7 @@ impl EscapeMode {
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.from_heat = false;
+                self.from_policy_fight = false;
                 self.grace_sample = None;
                 self.fleeing_balls.clear();
                 (self.gun_out, self.stepped_aside) = (false, false);
@@ -2301,6 +2494,7 @@ impl EscapeMode {
                 self.has_fled = false;
                 (self.from_someone, self.from_a_player) = (false, false);
                 self.from_heat = false;
+                self.from_policy_fight = false;
                 self.grace_sample = None;
                 self.fleeing_balls.clear();
                 (self.gun_out, self.stepped_aside) = (false, false);
@@ -2961,9 +3155,25 @@ pub fn mission_to_active_goal(
         override_escape: false,
         fuel_reserve_kg: None,
         return_casts: None,
+        on_stranger: None,
+        on_escape: None,
+        allow_attack_player: false,
         cancelling: false,
         was_home: false,
         goal,
+    })
+}
+
+/// True when a stacked mission file path comes from a remote co-pilot (`.../copilot/npub1...`).
+fn is_copilot_mission_source(source: Option<&str>) -> bool {
+    source.is_some_and(|src| {
+        let comps: Vec<_> = Path::new(src)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        comps
+            .windows(2)
+            .any(|w| w[0] == "copilot" && w[1].starts_with("npub1"))
     })
 }
 
@@ -2973,7 +3183,13 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
     let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &steps)?;
     let has_fight_opts = sm.mission.when_attacked.is_some()
         || sm.mission.max_death_chance.is_some()
-        || sm.mission.override_escape;
+        || sm.mission.override_escape
+        || sm.mission.on_stranger.is_some()
+        || sm.mission.on_escape.is_some();
+    let allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
+        || sm.mission
+            .needed_rights()
+            .contains(&crate::step::Right::AttackPlayer);
     Some(ActiveGoal {
         assignment_id: sm.assignment_id.clone(),
         background: goal.background && !has_fight_opts,
@@ -2988,6 +3204,9 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         override_escape: sm.mission.override_escape,
         fuel_reserve_kg: sm.mission.fuel_reserve_kg,
         return_casts: sm.mission.return_casts,
+        on_stranger: sm.mission.on_stranger.clone(),
+        on_escape: sm.mission.on_escape.clone(),
+        allow_attack_player,
         ..goal
     })
 }
@@ -3902,22 +4121,24 @@ impl StackWatch {
                 goal.override_escape = sm.mission.override_escape;
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
+                goal.on_stranger = sm.mission.on_stranger.clone();
+                goal.on_escape = sm.mission.on_escape.clone();
+                goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
+                    || sm.mission
+                        .needed_rights()
+                        .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
                     || goal.override_escape
+                    || goal.on_stranger.is_some()
+                    || goal.on_escape.is_some()
                 {
                     goal.background = false;
                 }
             } else {
                 if let Some(mut goal) = stacked_goal(&sm, sha) {
                     if !goal.background {
-                        let is_copilot = sm.source.as_deref().is_some_and(|src| {
-                            let comps: Vec<_> = Path::new(src)
-                                .components()
-                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                .collect();
-                            comps.windows(2).any(|w| w[0] == "copilot" && w[1].starts_with("npub1"))
-                        });
+                        let is_copilot = is_copilot_mission_source(sm.source.as_deref());
                         if is_copilot {
                             state.evict_script_claim(
                                 "owner_stopped",
@@ -3985,9 +4206,17 @@ impl StackWatch {
                 goal.override_escape = sm.mission.override_escape;
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
+                goal.on_stranger = sm.mission.on_stranger.clone();
+                goal.on_escape = sm.mission.on_escape.clone();
+                goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
+                    || sm.mission
+                        .needed_rights()
+                        .contains(&crate::step::Right::AttackPlayer);
                 if goal.when_attacked.is_some()
                     || goal.max_death_chance.is_some()
                     || goal.override_escape
+                    || goal.on_stranger.is_some()
+                    || goal.on_escape.is_some()
                 {
                     goal.background = false;
                 }
@@ -4600,6 +4829,9 @@ pub(crate) mod tests {
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
+            allow_attack_player: false,
             cancelling: false,
             was_home: false,
             goal: GoalKind::CraftOrder {

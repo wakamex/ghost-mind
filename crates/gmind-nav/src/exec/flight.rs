@@ -1477,7 +1477,7 @@ async fn monitor_guided_flight_outcome(
         // Remembers the last shaded position; after 5 s in overheating sun checks whether the
         // remaining leg is feasible via check_sun_edge_infeasible_opts, emits loss_forecast ONLY
         // when infeasible, retreats back to shade at once, and fails with too_hot.
-        if !options.override_escape
+        if !options.escape_overridden()
             && !options.is_fleeing
             && !options.limits.allow_hot_salved_step
             && !snap.heat_immune

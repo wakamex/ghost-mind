@@ -2841,6 +2841,9 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         override_escape: false,
         fuel_reserve_kg: None,
         return_casts: None,
+        on_stranger: None,
+        on_escape: None,
+        allow_attack_player: false,
         cancelling: false,
         was_home: false,
         goal: crate::arbiter::GoalKind::Sequence {

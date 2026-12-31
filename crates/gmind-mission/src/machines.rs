@@ -105,6 +105,8 @@ pub(crate) fn accept_script_fly_state(
     override_escape: bool,
     fuel_reserve_kg: Option<f64>,
     return_casts: Option<u32>,
+    on_stranger: Option<crate::policy_fn::PolicyFn>,
+    on_escape: Option<crate::policy_fn::PolicyFn>,
     allow_rights: Vec<crate::step::Right>,
     mode: crate::script_ipc::ClaimMode,
 ) -> (crate::script_ipc::ScriptResponse, bool) {
@@ -180,6 +182,20 @@ pub(crate) fn accept_script_fly_state(
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
         return (ScriptResponse::Outcome { outcome, claim_seq }, true);
     }
+    for (label, policy) in [("on_stranger", &on_stranger), ("on_escape", &on_escape)] {
+        if let Some(p) = policy
+            && let Err(err) = crate::policy_eval::CompiledPolicyFn::compile(p)
+        {
+            let outcome = OrderOutcome::refused(
+                &order_id,
+                "invalid_step",
+                format!("invalid {label} function: {err}"),
+                -1,
+            );
+            record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+            return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+        }
+    }
 
     let lint = crate::lint::lint_steps(steps.clone(), crate::lint::LintOptions::default());
     if let Err(err) = lint.refuse_errors() {
@@ -232,7 +248,9 @@ pub(crate) fn accept_script_fly_state(
     let background = steps.iter().all(|ms| ms.step.is_background())
         && when_attacked.is_none()
         && max_death_chance.is_none()
-        && !override_escape;
+        && !override_escape
+        && on_stranger.is_none()
+        && on_escape.is_none();
 
     let mut granted_seq = claim_seq;
     if !background && state.owner_held {
@@ -374,6 +392,9 @@ pub(crate) fn accept_script_fly_state(
     goal.override_escape = override_escape;
     goal.fuel_reserve_kg = fuel_reserve_kg;
     goal.return_casts = return_casts;
+    goal.on_stranger = on_stranger;
+    goal.on_escape = on_escape;
+    goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
     if options.log.is_some() {
         goal.execution_id = Some(crate::telemetry::unique_id());
     }
@@ -474,6 +495,8 @@ pub(crate) fn service_beside_script_ipc(
                 override_escape,
                 fuel_reserve_kg,
                 return_casts,
+                on_stranger,
+                on_escape,
                 allow_rights,
                 mode,
             } => {
@@ -494,6 +517,8 @@ pub(crate) fn service_beside_script_ipc(
                     override_escape,
                     fuel_reserve_kg,
                     return_casts,
+                    on_stranger.map(|b| *b),
+                    on_escape.map(|b| *b),
                     allow_rights,
                     mode,
                 );

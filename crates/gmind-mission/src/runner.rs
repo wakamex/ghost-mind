@@ -187,7 +187,10 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
     let own = steps.iter().filter(|merged| merged.mission_id == mission.id);
     let own: Vec<_> = own.map(|merged| MissionStep::new(merged.step.clone())).collect();
     let goal = mission_to_active_goal(&mission.id, mission.priority, &mission.mission_sha256, &own)?;
-    let has_fight_opts = mission.when_attacked.is_some() || mission.max_death_chance.is_some();
+    let has_fight_opts = mission.when_attacked.is_some()
+        || mission.max_death_chance.is_some()
+        || mission.on_stranger.is_some()
+        || mission.on_escape.is_some();
     Some(ActiveGoal {
         assignment_id: mission.assignment_id.clone(),
         background: goal.background && !has_fight_opts,
@@ -198,6 +201,8 @@ fn goal_of(mission: &StackedMissionSummary, steps: &[MergedStep]) -> Option<Acti
         avoid_zones: mission.avoid_zones.clone(),
         fuel_reserve_kg: mission.fuel_reserve_kg,
         return_casts: mission.return_casts,
+        on_stranger: mission.on_stranger.clone(),
+        on_escape: mission.on_escape.clone(),
         ..goal
     })
 }
@@ -359,7 +364,7 @@ async fn execute_step_inner(
                             )
                             .await?;
                             leapt_hot_object = true;
-                        } else if !options.override_escape
+                        } else if !options.escape_overridden()
                             && !options.is_fleeing
                             && !ctx.limits.allow_hot_salved_step
                             && resolved.distance_m.is_finite()

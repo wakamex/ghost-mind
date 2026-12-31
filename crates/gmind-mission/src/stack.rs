@@ -139,6 +139,10 @@ pub struct StackedMissionSummary {
     pub fuel_reserve_kg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_casts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_stranger: Option<crate::policy_fn::PolicyFn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_escape: Option<crate::policy_fn::PolicyFn>,
     pub step_count: usize,
 }
 
@@ -505,6 +509,8 @@ pub(crate) fn merge_mission_stack(
             avoid_zones: sm.mission.avoid_zones.clone(),
             fuel_reserve_kg: sm.mission.fuel_reserve_kg,
             return_casts: sm.mission.return_casts,
+            on_stranger: sm.mission.on_stranger.clone(),
+            on_escape: sm.mission.on_escape.clone(),
             step_count: sm.mission.steps.len(),
         });
     }

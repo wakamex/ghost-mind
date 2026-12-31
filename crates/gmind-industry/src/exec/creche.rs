@@ -1677,7 +1677,7 @@ pub async fn leave(
     // explanation of max safe sunlit distance, salves needed, or fitting a Leap.
     if ways.unknown.is_none()
         && ways.out.len() >= 2
-        && !ctx.options.override_escape
+        && !ctx.options.escape_overridden()
         && !ctx.options.is_fleeing
     {
         let mouth = ways.out[ways.out.len() - 2];

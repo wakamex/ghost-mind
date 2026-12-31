@@ -405,7 +405,7 @@ async fn fly_planned_excluding(
         // Pre-departure heat check over the full planned polyline when already in sunlight (or
         // outside an enclosing structure where the route is known sunlit) so infeasible routes
         // fail immediately instead of flying several minutes before SunEdgeGuard turns them back.
-        if !ctx.options.override_escape
+        if !ctx.options.escape_overridden()
             && !ctx.options.is_fleeing
             && !ctx.limits.allow_hot_salved_step
             && let Ok(snap) = ctx.read(client).await
@@ -1798,7 +1798,7 @@ pub async fn check_sunlit_object_approach(
     label: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
-    if ctx.options.override_escape
+    if ctx.options.escape_overridden()
         || ctx.options.is_fleeing
         || ctx.limits.allow_hot_salved_step
     {
@@ -1855,7 +1855,7 @@ pub async fn check_sunlit_flight_heat_over(
     has_online_leap: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<()> {
-    if ctx.options.override_escape
+    if ctx.options.escape_overridden()
         || ctx.options.is_fleeing
         || ctx.limits.allow_hot_salved_step
     {

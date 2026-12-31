@@ -22,6 +22,7 @@ pub mod lint;
 pub mod mission;
 pub mod overlay;
 pub mod pace;
+pub mod policy_fn;
 pub mod raid;
 pub mod resolve;
 pub mod run_options;

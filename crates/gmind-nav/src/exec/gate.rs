@@ -666,6 +666,9 @@ impl GatePolicy {
         }
         if !self.defer_combat_signal
             && !self.is_cast_committed()
+            && !self.options.escape_overridden()
+            && !self.options.stranger_escape_suppressed()
+            && !self.options.policy_defers_combat_signal
             && let Some(reason) = combat_signal(&self.options, &self.options.limits)
         {
             return Some(CutReason::Safety(format!("aborted at client gate: {reason}")));
@@ -1046,6 +1049,12 @@ pub fn pending_signal(options: &RunOptions, limits: &SafetyLimits) -> Option<(bo
     if let Some(reason) = stop_asked(options) {
         return Some((true, reason));
     }
+    if options.escape_overridden()
+        || options.stranger_escape_suppressed()
+        || options.policy_defers_combat_signal
+    {
+        return None;
+    }
     combat_signal(options, limits).map(|reason| (false, reason))
 }
 
@@ -1064,7 +1073,11 @@ pub async fn check_signals(
         }
         bail!("{doing} stopped cleanly: {reason}");
     }
-    if let Some(reason) = combat_signal(options, limits) {
+    if !options.escape_overridden()
+        && !options.stranger_escape_suppressed()
+        && !options.policy_defers_combat_signal
+        && let Some(reason) = combat_signal(options, limits)
+    {
         return Err(break_off(client, &format!("aborted while {doing}"), &[reason]).await);
     }
     Ok(())
@@ -1127,16 +1140,40 @@ pub fn check_step_snapshot<G: GhostClient>(
     limits: &SafetyLimits,
     options: &RunOptions,
 ) -> std::result::Result<(), Vec<String>> {
+    if let Some(reason) = options.evaluate_live_policy(snap) {
+        return Err(vec![reason]);
+    }
+    if options.escape_overridden() {
+        return Ok(());
+    }
+    let suppress_stranger = options.stranger_escape_suppressed();
+    let suppressed_stranger_snap = suppress_stranger.then(|| {
+        let mut calm = snap.clone();
+        calm.aggressors.retain(|a| a.npc);
+        calm.all_players.clear();
+        calm.nearby_players.clear();
+        calm.stronger.clear();
+        calm.hit_by_another = false;
+        calm.danger = None;
+        calm
+    });
+    let snap = suppressed_stranger_snap.as_ref().unwrap_or(snap);
+    let effective_baseline_input = if suppress_stranger {
+        snap.hull_damage
+    } else {
+        baseline_hull_damage
+    };
     let use_hull_base = limits.spars_with.is_none();
     let mut state = if use_hull_base {
-        kept_hull_base(client, snap, baseline_hull_damage).or(Some((baseline_hull_damage, baseline_hull_damage)))
+        kept_hull_base(client, snap, effective_baseline_input)
+            .or(Some((effective_baseline_input, effective_baseline_input)))
     } else {
         None
     };
     let effective_baseline = if use_hull_base {
         crate::safety::hull_base(&mut state, snap.hull_damage, false)
     } else {
-        baseline_hull_damage
+        effective_baseline_input
     };
     let save_hull_base = |client: &mut G, state: Option<(f64, f64)>| {
         if use_hull_base
@@ -1207,7 +1244,10 @@ pub fn check_step_snapshot<G: GhostClient>(
         save_hull_base(client, state);
         return Err(reasons);
     }
-    if use_hull_base && let Some(signals) = &options.signals {
+    if use_hull_base
+        && !suppress_stranger
+        && let Some(signals) = &options.signals
+    {
         if !snap.stands_raiders {
             if let Some(reason) =
                 combat_signal(options, &SafetyLimits { stands_raiders: false, ..limits.clone() })

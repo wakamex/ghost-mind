@@ -262,6 +262,8 @@ async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishe
         override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -340,6 +342,8 @@ async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew(
         override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
         allow_rights: routine_rights(),
         mode: ClaimMode::Normal,
     };
@@ -585,6 +589,8 @@ impl ScriptTransport for FlakyCommsTransport {
             override_escape: opts.override_escape,
             fuel_reserve_kg: opts.fuel_reserve_kg,
             return_casts: opts.return_casts,
+            on_stranger: opts.on_stranger.clone().map(Box::new),
+            on_escape: opts.on_escape.clone().map(Box::new),
             allow_rights: self.inner.allow_rights.clone(),
             mode: self.inner.mode,
         };
@@ -1352,6 +1358,8 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1440,6 +1448,8 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1530,6 +1540,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1558,6 +1570,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1597,6 +1611,8 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                     allow_rights: routine_rights(),
                     mode: ClaimMode::Normal,
                 },
@@ -1738,6 +1754,8 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -1905,6 +1923,8 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
             allow_rights: vec![],
             mode: crate::script_ipc::ClaimMode::Normal,
         },
@@ -2111,6 +2131,8 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2175,6 +2197,8 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                 allow_rights: vec![],
                 mode: crate::script_ipc::ClaimMode::Normal,
             },
@@ -2428,6 +2452,8 @@ async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
                         override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                         allow_rights: vec![],
                         mode: ClaimMode::Normal,
                     },
@@ -2509,6 +2535,8 @@ async fn script_see_sections_and_call_trip_detail_preserve_json_payload() {
         override_escape: true,
         fuel_reserve_kg: Some(0.0),
         return_casts: Some(0),
+        on_stranger: None,
+        on_escape: None,
         allow_rights: vec![],
         mode: ClaimMode::Normal,
     };
@@ -2562,6 +2590,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: Some(-1.0),
                 return_casts: Some(0),
+                on_stranger: None,
+                on_escape: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2589,6 +2619,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: None,
                 return_casts: None,
+            on_stranger: None,
+            on_escape: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2632,6 +2664,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: Some(0.0),
                 return_casts: Some(0),
+                on_stranger: None,
+                on_escape: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2670,6 +2704,8 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: Some(300.0),
                 return_casts: Some(1),
+                on_stranger: None,
+                on_escape: None,
                 allow_rights: vec![],
                 mode: ClaimMode::Normal,
             },
@@ -2910,4 +2946,999 @@ for i in range(40):
         assert!(count >= 40, "expected at least 40 {cmd} calls across 40 orders, got {count}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mission_script_on_escape_reads_forecast_shell_injuries_and_cannot_be_overruled_in_sunlight() {
+    let start = [1.5e10, 0.0, 0.0];
+    let shade = [1.5e10, 20_000.0, 0.0];
+
+    let make_sun_game = |internal_k: f64, grace: f64, triggered: bool| {
+        let mut game = LeapGame::new(start, shade, 0.0);
+        let mut sun = gmind_testgame::Sunlight::of(681.0, start, internal_k);
+        sun.grace = grace;
+        sun.injures = triggered;
+        sun.shades = vec![(shade, 700.0)];
+        game.ship.internal_k = internal_k;
+        game.sunlight = Some(sun);
+        game
+    };
+
+    let seed_atlas = |dir: &std::path::Path| {
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(gmind_testgame::Sunlight::of(681.0, start, 540.0).frostline_m);
+        sys.shades.push(ghost_world::atlas::AtlasShade {
+            point: shade,
+            occluder_ball_id: "rock-shade".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        });
+        atlas.save(&dir.join("atlas.json")).unwrap();
+    };
+
+    // 1. Default (no on_escape given): overheating in 681 K sun triggers built-in escape to shade.
+    {
+        let (dir, mut config) = in_folder("policy_escape_default");
+        seed_atlas(&dir);
+        config.atlas_path = Some(dir.join("atlas.json"));
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let overlay = LocalOverlay::default();
+        let mut game = make_sun_game(540.0, 0.50, true);
+        let source = r#"
+r = fly(wait(seconds=4, reason="sun_default", until="timer_elapsed"))
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.atlas = Some(ghost_world::Atlas::load(&dir.join("atlas.json")).unwrap());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-esc-def", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        assert!(report.completed, "default script should finish after escape/resume: {report:?}");
+        assert!(
+            guard_escapes >= 1,
+            "without on_escape, built-in escape must trigger in 681 K overheating sun (guard_escapes={guard_escapes})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Custom on_escape chooses "stay" in 681 K overheating sun after reading
+    //    ctx["forecast_shell_injuries"] > 0: no built-in gmind escape overrules it, and it runs
+    //    locally inside the daemon while the script waits on fly(...).
+    {
+        let (dir, mut config) = in_folder("policy_escape_stay_sun");
+        seed_atlas(&dir);
+        config.atlas_path = Some(dir.join("atlas.json"));
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = LocalOverlay::default();
+        let mut game = make_sun_game(420.0, 0.0, false);
+        game.later = vec![(1.0, |game| {
+            game.ship.internal_k = 540.0;
+            if let Some(sun) = &mut game.sunlight {
+                sun.internal_k = 540.0;
+                sun.grace = 0.50;
+                sun.injures = true;
+            }
+        })];
+        let source = r#"
+def stay_in_sun(ctx):
+    if ctx["forecast_shell_injuries"] <= 0.5:
+        return "escape"
+    if not ctx["heat"]["in_sunlight"]:
+        return "escape"
+    if ctx["forecast_shell_injuries"] < 100.0:
+        return {"action": "stay", "reason": "finish sunlit work"}
+    return "escape"
+
+r = fly(wait(seconds=4, reason="work_in_sun", until="timer_elapsed"), on_escape=stay_in_sun)
+assert r.done, f"on_escape stay must not be overruled: {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.atlas = Some(ghost_world::Atlas::load(&dir.join("atlas.json")).unwrap());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-esc-stay", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(report.completed, "on_escape stay script must complete cleanly: {report:?}");
+        assert_eq!(
+            guard_escapes, 0,
+            "built-in escape must NOT overrule on_escape='stay' in 681 K sun"
+        );
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "escape" && e["decision"] == "stay"),
+            "expected mission_policy_decision(escape=stay) in log: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Custom on_escape triggers early escape when forecast_shell_injuries > 0.5 even while
+    //    internal_k is below overheat (where built-in gmind would not escape yet).
+    {
+        let (dir, mut config) = in_folder("policy_escape_early_sun");
+        seed_atlas(&dir);
+        config.atlas_path = Some(dir.join("atlas.json"));
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = LocalOverlay::default();
+        let mut game = make_sun_game(420.0, 0.0, false);
+        let source = r#"
+def leave_on_forecast(ctx):
+    if ctx["forecast_shell_injuries"] > 0.5 and not ctx["heat"]["in_shade"]:
+        return {"action": "escape", "reason": "forecast shell injury too high"}
+    return "stay"
+
+r = fly(wait(seconds=4, reason="sun_check", until="timer_elapsed"), on_escape=leave_on_forecast)
+assert r.done, f"expected resume after policy escape: {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.atlas = Some(ghost_world::Atlas::load(&dir.join("atlas.json")).unwrap());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-esc-early", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(report.completed, "early policy escape script must finish: {report:?}");
+        assert!(
+            guard_escapes >= 1,
+            "on_escape='escape' on forecast_shell_injuries must trigger escape even below overheat"
+        );
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "escape" && e["decision"] == "escape"),
+            "expected mission_policy_decision(escape=escape) in log: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mission_script_on_stranger_reads_duel_odds_and_governs_escape_stay_and_fight() {
+    let until_s = (now_ms() / 1_000) + 3_600;
+    let duel_policy_json = json!({
+        "schema": "ghost.duel_policy.v1",
+        "valid_until_utc": format!("unix:{until_s}"),
+        "pilots": {
+            "ScaryPilot": {
+                "win_p10": 0.15,
+                "lose_p90": 0.85,
+                "range_policy": [
+                    {"max_range_m": 60_000.0, "action": "escape", "lose_p90": 0.85, "leave_lose_p90": 0.10}
+                ]
+            },
+            "EasyPilot": {
+                "win_p10": 0.95,
+                "lose_p90": 0.02,
+                "range_policy": [
+                    {"max_range_m": 60_000.0, "action": "hold_fire", "lose_p90": 0.02, "leave_lose_p90": 0.40}
+                ]
+            }
+        }
+    })
+    .to_string();
+
+    let make_overlay_with_policy = |dir: &std::path::Path, config: &mut DaemonConfig| {
+        let policy_path = dir.join("duel_policy.json");
+        std::fs::write(&policy_path, &duel_policy_json).unwrap();
+        let ov_path = dir.join("overlay.toml");
+        std::fs::write(
+            &ov_path,
+            format!("when_attacked = \"leave\"\nduel_policy_path = {policy_path:?}\n"),
+        )
+        .unwrap();
+        config.overlay_path = Some(ov_path.clone());
+        config.duel_policy_path = Some(policy_path);
+        crate::overlay::load_overlay_from(&ov_path).unwrap()
+    };
+
+    // 1. Custom on_stranger reads duel odds for a passive non-firing ScaryPilot (death_chance 0.85)
+    //    and triggers escape even though ScaryPilot has not fired and built-in would stay.
+    {
+        let (dir, mut config) = in_folder("policy_stranger_escape");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = make_overlay_with_policy(&dir, &mut config);
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.players = vec![("ScaryPilot", [500_000.0, 0.0, 30_000.0], [0.0; 3])];
+
+        let source = r#"
+def leave_if_scary(ctx):
+    if (
+        ctx["duel"]["has_odds"]
+        and ctx["duel"]["death_chance"] > 0.6
+        and ctx["strangers"]
+        and ctx["strangers"][0]["distance_m"] < 80000
+    ):
+        return {"action": "escape", "reason": "scary pilot odds"}
+    return "default"
+
+r = fly(wait(seconds=10, reason="farming", until="timer_elapsed"), on_stranger=leave_if_scary)
+assert not r.done and r.reason == "in_danger", f"expected escape on scary stranger, got {r.state} {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-str-esc", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(report.completed, "on_stranger escape script must complete: {report:?}");
+        assert!(
+            guard_escapes >= 1,
+            "on_stranger='escape' must trigger escape on passive ScaryPilot"
+        );
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "stranger" && e["decision"] == "escape"),
+            "expected mission_policy_decision(stranger=escape) in log: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Custom on_stranger reads duel odds for EasyPilot (win_chance 0.95, death_chance 0.02)
+    //    and chooses "stay" even while EasyPilot actively attacks our ship: built-in escape does
+    //    not overrule it and the mission finishes cleanly.
+    {
+        let (dir, mut config) = in_folder("policy_stranger_stay_in_fight");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = make_overlay_with_policy(&dir, &mut config);
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.players = vec![("EasyPilot", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        game.later = vec![(1.0, |game| {
+            game.attackers = vec!["EasyPilot"];
+            game.ship.hull_damage += 26.0;
+            game.tell_of_hit("26 from EasyPilot [TAG] - Cutting Laser - Hits");
+        })];
+
+        let source = r#"
+def stand_ground(ctx):
+    if ctx["duel"]["has_odds"] and ctx["duel"]["win_chance"] > 0.8 and ctx["duel"]["death_chance"] < 0.1:
+        return {"action": "stay", "reason": "easy pilot, staying"}
+    return "escape"
+
+r = fly(wait(seconds=4, reason="hold_ground", until="timer_elapsed"), on_stranger=stand_ground)
+assert r.done, f"on_stranger='stay' must not be overruled under fire: {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-str-stay", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(report.completed, "on_stranger stay script must complete under fire: {report:?}");
+        assert_eq!(
+            guard_escapes, 0,
+            "built-in escape must NOT overrule on_stranger='stay' even under attack"
+        );
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "stranger" && e["decision"] == "stay"),
+            "expected mission_policy_decision(stranger=stay) in log: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3a. Custom on_stranger chooses "fight" WITHOUT Right::AttackPlayer: refused, Railgun never fires.
+    {
+        let (dir, mut config) = in_folder("policy_stranger_fight_refused_without_right");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = make_overlay_with_policy(&dir, &mut config);
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("activate_module");
+        game.players = vec![("EasyPilot", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        game.later = vec![(1.0, |game| {
+            game.attackers = vec!["EasyPilot"];
+            game.ship.hull_damage += 26.0;
+            game.tell_of_hit("26 from EasyPilot [TAG] - Cutting Laser - Hits");
+        })];
+
+        let source = r#"
+def fight_easy(ctx):
+    if ctx["duel"]["has_odds"] and ctx["duel"]["death_chance"] < 0.1:
+        return "fight"
+    return "escape"
+
+r = fly(wait(seconds=4, reason="hold_and_fight", until="timer_elapsed"), on_stranger=fight_easy)
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-str-fight-no-right", ClaimMode::Normal, routine_rights());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(6),
+                run_script(source, &ScriptRunConfig::default(), &mut transport),
+            )
+            .await;
+            let _ = stop_tx.send(());
+        };
+        tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(
+            named(&log, "policy_fight_refused")
+                .iter()
+                .any(|e| e["event"] == "stranger"),
+            "expected policy_fight_refused when Right::AttackPlayer is not granted: {log:?}"
+        );
+        let railgun_shots = game
+            .calls
+            .get("activate_module")
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(game.engaged.len());
+        assert_eq!(
+            railgun_shots,
+            0,
+            "routine_rights() must NOT fire Railgun via on_stranger='fight': calls={:?} leap_engaged={}",
+            game.calls,
+            game.engaged.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3b. Custom on_stranger chooses "fight" WITH Right::AttackPlayer while overlay says
+    //     when_attacked="leave": ship fires its fitted Railgun at EasyPilot instead of fleeing,
+    //     and once EasyPilot leaves the foreground mission resumes instead of being dropped.
+    {
+        let (dir, mut config) = in_folder("policy_stranger_fight");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = make_overlay_with_policy(&dir, &mut config);
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_railgun("activate_module");
+        game.players = vec![("EasyPilot", [500_000.0, 0.0, 22_000.0], [0.0; 3])];
+        game.later = vec![
+            (1.0, |game| {
+                game.attackers = vec!["EasyPilot"];
+                game.ship.hull_damage += 26.0;
+                game.tell_of_hit("26 from EasyPilot [TAG] - Cutting Laser - Hits");
+            }),
+            (3.0, |game| {
+                game.attackers.clear();
+                game.players.clear();
+            }),
+        ];
+
+        let source = r#"
+def fight_easy(ctx):
+    if ctx["duel"]["has_odds"] and ctx["duel"]["death_chance"] < 0.1:
+        return "fight"
+    return "escape"
+
+r = fly(wait(seconds=5, reason="hold_and_fight", until="timer_elapsed"), on_stranger=fight_easy)
+assert r.done, f"foreground mission must resume after policy fight ends, got {r.state} {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+        };
+        let script_side = async {
+            let mut rights = routine_rights();
+            rights.push(crate::step::Right::AttackPlayer);
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-str-fight", ClaimMode::Normal, rights);
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(
+            report.completed,
+            "mission choosing 'fight' under ActiveFire must resume after attacker leaves: {report:?}"
+        );
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "stranger" && e["decision"] == "fight"),
+            "expected mission_policy_decision(stranger=fight) in log: {log:?}"
+        );
+        assert!(
+            game.calls.get("activate_module").copied().unwrap_or(0) > 0,
+            "on_stranger='fight' with AttackPlayer must engage fitted Railgun: calls={:?}",
+            game.calls
+        );
+        assert_eq!(
+            game.calls.get("cast_commit").copied().unwrap_or(0),
+            0,
+            "on_stranger='fight' must not flee via cast"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mission_script_policy_handles_mid_step_transitions_and_unlisted_has_odds() {
+    let until_s = (now_ms() / 1_000) + 3_600;
+    let duel_policy_json = json!({
+        "schema": "ghost.duel_policy.v1",
+        "valid_until_utc": format!("unix:{until_s}"),
+        "pilots": {
+            "EasyPilot": {
+                "win_p10": 0.95,
+                "lose_p90": 0.02,
+                "range_policy": [
+                    {"max_range_m": 60_000.0, "action": "hold_fire", "lose_p90": 0.02, "leave_lose_p90": 0.40}
+                ]
+            }
+        }
+    })
+    .to_string();
+
+    let make_overlay_with_policy = |dir: &std::path::Path, config: &mut DaemonConfig| {
+        let policy_path = dir.join("duel_policy.json");
+        std::fs::write(&policy_path, &duel_policy_json).unwrap();
+        let ov_path = dir.join("overlay.toml");
+        std::fs::write(
+            &ov_path,
+            format!("when_attacked = \"leave\"\nduel_policy_path = {policy_path:?}\n"),
+        )
+        .unwrap();
+        config.overlay_path = Some(ov_path.clone());
+        config.duel_policy_path = Some(policy_path);
+        crate::overlay::load_overlay_from(&ov_path).unwrap()
+    };
+
+    // 1. Mid-step stranger arrival on a blocking UnderWay travel step: starts with NO stranger on
+    //    grid (policy_suppress_stranger_escape == false at launch), then EasyPilot arrives and
+    //    opens fire mid-flight while on_stranger returns "stay". Live AtomicBool prevents gate.rs
+    //    from aborting the running step.
+    {
+        let (dir, mut config) = in_folder("policy_mid_step_stranger_stay");
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = make_overlay_with_policy(&dir, &mut config);
+        let start = [500_000.0, 0.0, 0.0];
+        let goal = [500_000.0, 400.0, 0.0];
+        let mut game = LeapGame::new(start, goal, 0.0);
+        game.later = vec![(1.5, |game| {
+            game.players = vec![("EasyPilot", [500_000.0, 200.0, 22_000.0], [0.0; 3])];
+            game.attackers = vec!["EasyPilot"];
+            game.ship.hull_damage += 26.0;
+            game.tell_of_hit("26 from EasyPilot [TAG] - Cutting Laser - Hits");
+        })];
+
+        let source = r#"
+def stand_ground(ctx):
+    if ctx["duel"]["has_odds"] and ctx["duel"]["death_chance"] < 0.1:
+        return "stay"
+    return "escape"
+
+r = fly(travel(point=[500000.0, 400.0, 0.0]), on_stranger=stand_ground)
+assert r.done, f"mid-step on_stranger='stay' must not be aborted by gate.rs: {r.state} {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-mid-stranger", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(report.completed, "mid-step stranger arrival script must finish: {report:?}");
+        assert_eq!(guard_escapes, 0, "mid-step stranger arrival must not trigger escape");
+        assert_eq!(
+            game.calls.get("stop").copied().unwrap_or(0),
+            0,
+            "mid-step on_stranger='stay' must not abort/stop the running travel step: calls={:?}",
+            game.calls
+        );
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "stranger" && e["decision"] == "stay"),
+            "expected mission_policy_decision(stranger=stay): {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Mid-step sunlight entry on a blocking travel step (starts in shade where on_escape returns
+    //    "default", then enters 681 K sunlight mid-step where on_escape switches to "stay"), plus
+    //    verifies unlisted UnknownPilot has has_odds == False even with duel_policy.json loaded.
+    {
+        let (dir, mut config) = in_folder("policy_mid_step_sun_and_unlisted_odds");
+        let star_pos = [1.5e10, 0.0, 0.0];
+        let shade_start = star_pos;
+        let sun_goal = [star_pos[0], 1_000.0, 0.0];
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        let mut sunlight = gmind_testgame::Sunlight::of(681.0, shade_start, 350.0);
+        sunlight.shades = vec![(shade_start, 200.0)];
+        sys.frostline_m = Some(sunlight.frostline_m);
+        sys.shades.push(ghost_world::atlas::AtlasShade {
+            point: shade_start,
+            occluder_ball_id: "shade-0".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        });
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        config.atlas_path = Some(dir.join("atlas.json"));
+
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = make_overlay_with_policy(&dir, &mut config);
+        let mut game = LeapGame::new(shade_start, sun_goal, 0.0);
+        game.ship.internal_k = 350.0;
+        game.sunlight = Some(sunlight);
+        game.players = vec![("UnknownPilot", [star_pos[0], 0.0, 35_000.0], [0.0; 3])];
+
+        let source = r#"
+def check_unlisted(ctx):
+    if ctx["duel"]["has_odds"]:
+        return {"action": "stop", "reason": "unlisted pilot must not report has_odds=True"}
+    return "stay"
+
+def stay_once_in_sun(ctx):
+    if ctx["heat"]["in_sunlight"]:
+        return {"action": "stay", "reason": "deliberate sunlit crossing"}
+    return "default"
+
+r = fly(
+    travel(point=[15000000000.0, 1000.0, 0.0]),
+    on_stranger=check_unlisted,
+    on_escape=stay_once_in_sun,
+)
+assert r.done, f"mid-step on_escape='stay' must survive sunlit entry: {r.state} {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.atlas = Some(ghost_world::Atlas::load(&dir.join("atlas.json")).unwrap());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-mid-sun", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(
+            report.completed,
+            "mid-step sunlit entry and unlisted has_odds=False check must pass: {report:?}"
+        );
+        assert_eq!(guard_escapes, 0, "mid-step sunlit entry with on_escape='stay' must not escape");
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "escape" && e["decision"] == "stay"),
+            "expected transition to escape=stay once in sunlight: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Mid-escape switch to "stay": escape begins first while on_escape returns "default", then
+    //    once escape_active is True, on_escape returns "stay" -> active escape clears cleanly and
+    //    the mission finishes.
+    {
+        let (dir, mut config) = in_folder("policy_escape_to_stay_clears");
+        let star_pos = [1.5e10, 0.0, 0.0];
+        let shade_pt = [star_pos[0], 3_000.0, 0.0];
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        let mut sunlight = gmind_testgame::Sunlight::of(681.0, star_pos, 501.0);
+        sunlight.shades = vec![(shade_pt, 700.0)];
+        sys.frostline_m = Some(sunlight.frostline_m);
+        sys.shades.push(ghost_world::atlas::AtlasShade {
+            point: shade_pt,
+            occluder_ball_id: "shade-0".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        });
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        config.atlas_path = Some(dir.join("atlas.json"));
+
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = LocalOverlay::default();
+        let mut game = LeapGame::new(star_pos, [0.0; 3], 0.0);
+        game.ship.internal_k = 501.0;
+        game.sunlight = Some(sunlight);
+
+        let source = r#"
+def abort_escape_once_started(ctx):
+    if ctx["escape_active"] or ctx["heat"]["internal_k"] >= 504.0:
+        return {"action": "stay", "reason": "taking back control mid-escape"}
+    return "default"
+
+r = fly(wait(seconds=3, reason="resume_after_stay", until="timer_elapsed"), on_escape=abort_escape_once_started)
+assert r.done, f"switching from active escape to stay must let mission finish: {r.state} {r.reason} {r.text}"
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.atlas = Some(ghost_world::Atlas::load(&dir.join("atlas.json")).unwrap());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-esc-to-stay", ClaimMode::Normal, routine_rights());
+            let report = run_script(source, &ScriptRunConfig::default(), &mut transport)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(());
+            report
+        };
+        let (_, report) = tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(report.completed, "mid-escape switch to stay must finish: {report:?}");
+        assert!(guard_escapes >= 1, "expected escape to start before on_escape switched to stay");
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "escape" && e["decision"] == "stay"),
+            "expected escape=stay after escape_active: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4. Reverse mid-step transition: on_escape starts "stay" in 681 K sunlight (so
+    //    policy_override_escape == true at launch), then switches back to "default" once
+    //    internal_k >= 505 K mid-step -> gate.rs re-arms immediately and EscapeMode takes the
+    //    ship to shade instead of leaving the running step permanently blind.
+    {
+        let (dir, mut config) = in_folder("policy_stay_to_default_rearms");
+        let star_pos = [1.5e10, 0.0, 0.0];
+        let shade_pt = [star_pos[0], 400.0, 0.0];
+        let sun_goal = [star_pos[0], -6_000.0, 0.0];
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        let mut sunlight = gmind_testgame::Sunlight::of(681.0, star_pos, 540.0);
+        sunlight.grace = 0.72;
+        sunlight.shades = vec![(shade_pt, 300.0)];
+        sys.frostline_m = Some(sunlight.frostline_m);
+        sys.shades.push(ghost_world::atlas::AtlasShade {
+            point: shade_pt,
+            occluder_ball_id: "shade-0".into(),
+            occluder_type_name: "Asteroid".into(),
+            external_k: 2.7,
+            verified_ms: 1_000,
+            notes: String::new(),
+        });
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        config.atlas_path = Some(dir.join("atlas.json"));
+
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        let log_path = dir.join("watch.ndjson");
+        let overlay = LocalOverlay::default();
+        let mut game = LeapGame::new(star_pos, sun_goal, 0.0);
+        game.ship.internal_k = 540.0;
+        game.sunlight = Some(sunlight);
+
+        let source = r#"
+def stay_until_hot(ctx):
+    if ctx["heat"]["internal_k"] < 548.0:
+        return "stay"
+    return "default"
+
+r = fly(travel(point=[15000000000.0, -6000.0, 0.0]), on_escape=stay_until_hot)
+"#;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut guard_escapes = 0u64;
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let daemon = async {
+            let mut options = RunOptions::by(overlay.clone());
+            options.atlas = Some(ghost_world::Atlas::load(&dir.join("atlas.json")).unwrap());
+            options.log = Some(sink.clone());
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+            guard_escapes = session.status.guard_escapes;
+        };
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), "scr-stay-to-default", ClaimMode::Normal, routine_rights());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(45),
+                run_script(source, &ScriptRunConfig::default(), &mut transport),
+            )
+            .await;
+            let _ = stop_tx.send(());
+        };
+        tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        assert!(
+            guard_escapes >= 1,
+            "returning to 'default' mid-step must re-arm thermal safety and escape: guard_escapes={guard_escapes}, log={log:?}"
+        );
+        assert!(
+            named(&log, "mission_policy_decision")
+                .iter()
+                .any(|e| e["event"] == "escape" && e["decision"] == "default"),
+            "expected escape=default transition in log: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

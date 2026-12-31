@@ -18,7 +18,8 @@ use gmind_spec::run_options::{LossForecastSnapshot, LossForecastTracker};
 use crate::telemetry::{Action, Look, Operations, Wait};
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, ESCAPE_POWER, EscapeMode, EscapeTick,
-    GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
+    GoalFailure, GoalKind, GoalTick, IndustrySlot, Outcome, PolicyTickOverride, ResourceSlot,
+    ShipCommand, StackWatch,
     active_step_beside_parked, active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, breaks_off_from,
     current_step, execute_arbiter_command, fight_moves, first_step, flees_locks, flees_raiders, flies_drill, flies_on,
     goal_contains_craft, is_armed_player_fight, is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_goal_in_flight,
@@ -35,7 +36,9 @@ use crate::daemon::{
     spawn_detached_process, stop_requested,
     swap_request_full, write_daemon_status,
 };
-use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked};
+use crate::duel::{DuelAssessment, DuelPolicy, InFightLensTracker, WhenAttacked, evaluate_duel_gate};
+use crate::policy_eval::CompiledPolicyFn;
+use crate::policy_fn::{PolicyDecision, PolicyFn};
 use crate::exec::Progress;
 use crate::exec::cast::CAUGHT_BY_OTHERS;
 use crate::exec::combat::helm::{self, Helm};
@@ -1035,6 +1038,16 @@ struct Session<'a, G: GhostClient> {
     /// True after a disconnect/reconnect until the ship stops coasting and raises its Displacement
     /// Shield (or confirms no shield raise is needed/safe) ahead of resuming missions.
     rejoin_shield_pending: bool,
+    /// Compiled cache of mission-supplied `on_stranger` / `on_escape` Python policy functions.
+    policy_cache: HashMap<(String, String, String), CompiledPolicyFn>,
+    /// True on this tick when the active mission's `on_escape` policy chose `stay`, suppressing
+    /// built-in escape and step-level thermal/danger cuts until the function says otherwise.
+    policy_override_escape: bool,
+    /// True on this tick when the active mission's `on_stranger` policy chose `stay` or `fight`,
+    /// suppressing built-in stranger/combat step cuts while keeping thermal checks active.
+    policy_suppress_stranger_escape: bool,
+    /// Last logged `(goal_id, event, decision)` tuple to keep policy decision logs deduplicated.
+    last_policy_log: Option<(String, String, String)>,
 }
 
 /// Non-blocking waypoint route followed across daemon ticks during a sublight shade escape inside
@@ -2151,6 +2164,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
             active_script_sleep: None,
             rejoin_modules_pending: rejoin_after_drop,
             rejoin_shield_pending: rejoin_after_drop,
+            policy_cache: HashMap::new(),
+            policy_override_escape: false,
+            policy_suppress_stranger_escape: false,
+            last_policy_log: None,
         };
         if session.limits.self_character_id.is_none()
             && let Some(sheet) = session.read_character_sheet().await
@@ -3159,6 +3176,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 override_escape,
                 fuel_reserve_kg,
                 return_casts,
+                on_stranger,
+                on_escape,
                 allow_rights,
                 mode,
             } => {
@@ -3342,12 +3361,34 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         })
                     });
 
+                let on_stranger = on_stranger.map(|b| *b);
+                let on_escape = on_escape.map(|b| *b);
+                for (label, policy) in [("on_stranger", &on_stranger), ("on_escape", &on_escape)] {
+                    if let Some(p) = policy
+                        && let Err(err) = CompiledPolicyFn::compile(p)
+                    {
+                        let outcome = OrderOutcome::refused(
+                            &order_id,
+                            "invalid_step",
+                            format!("invalid {label} function: {err}"),
+                            -1,
+                        );
+                        record_outcome_tracked(
+                            &mut self.state.order_outcomes,
+                            &mut self.state.pruned_order_ids,
+                            outcome.clone(),
+                        );
+                        return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+                    }
+                }
                 let is_repeating_wreck_round = steps.len() == 1
                     && matches!(steps[0].step, Step::WreckRound { repeat: Some(true), .. });
                 let background = steps.iter().all(|ms| ms.step.is_background())
                     && when_attacked.is_none()
                     && max_death_chance.is_none()
-                    && !override_escape;
+                    && !override_escape
+                    && on_stranger.is_none()
+                    && on_escape.is_none();
 
                 let mut granted_seq = claim_seq;
                 if !background && self.state.owner_held {
@@ -3508,6 +3549,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.override_escape = override_escape;
                 goal.fuel_reserve_kg = fuel_reserve_kg;
                 goal.return_casts = return_casts;
+                goal.on_stranger = on_stranger;
+                goal.on_escape = on_escape;
+                goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
                 if self.options.log.is_some() {
                     goal.execution_id = Some(crate::telemetry::unique_id());
                 }
@@ -6160,6 +6204,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     /// Lets the escape decide, which goes before everything else and never waits.
     async fn shield(&mut self, tick: &mut Tick) {
+        self.policy_override_escape = false;
+        self.policy_suppress_stranger_escape = false;
+        self.options
+            .policy_override_escape
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.options
+            .policy_suppress_stranger_escape
+            .store(false, std::sync::atomic::Ordering::Release);
         if !self.manual_owner_hold()
             && let Some(override_goal) = self
                 .state
@@ -6228,8 +6280,43 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         let options = self.effective_options(world.snap.solar_system_id);
 
+        let policy_goal = (!self.manual_owner_hold())
+            .then(|| {
+                want_ship(&self.state.goals, world.snap.solar_system_id)
+                    .next()
+                    .filter(|g| !g.cancelling && (g.on_stranger.is_some() || g.on_escape.is_some()))
+                    .cloned()
+            })
+            .flatten();
+
+        let mut policy_override = PolicyTickOverride::default();
+        if let Some(goal) = policy_goal {
+            let (override_out, stop_reason) =
+                self.evaluate_mission_policies(&goal, tick, &options);
+            if let Some(reason) = stop_reason {
+                self.stop_goal_by_policy(&goal, &tick.world, &reason).await;
+                return;
+            }
+            policy_override = override_out;
+        }
+        self.policy_override_escape = policy_override.suppress_all_escape;
+        self.policy_suppress_stranger_escape =
+            policy_override.suppress_stranger_escape || policy_override.force_fight;
+        self.options.policy_override_escape.store(
+            self.policy_override_escape,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.options.policy_suppress_stranger_escape.store(
+            self.policy_suppress_stranger_escape,
+            std::sync::atomic::Ordering::Release,
+        );
+
+        let world = &mut tick.world;
         // An escape begins by calling off a plotted cast.
-        if self.escape.is_needed(world, tick.base_hull, &options.limits) {
+        if !policy_override.suppress_all_escape
+            && (policy_override.force_escape.is_some()
+                || self.escape.is_needed(world, tick.base_hull, &options.limits))
+        {
             if !was_escaping || self.cast_plotted {
                 self.cast_plotted = is_cast_plotted(self.client).await;
             }
@@ -6271,10 +6358,32 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.escape.route_left_m =
             self.escape_route.as_ref().zip(world.snap.position).map(|(route, here)| route.left_m(here));
-        match self.escape.tick(world, tick.base_hull, &options) {
+        let was_policy_fight = self.escape.from_policy_fight;
+        if self.policy_override_escape || self.policy_suppress_stranger_escape {
+            // Hull hits taken while the mission policy explicitly chose `stay` or `fight` are
+            // absorbed into the baseline so residual damage does not trigger a spurious `Hit`
+            // escape once the stranger leaves.
+            let dmg = world.snap.hull_damage;
+            self.ship.base_hull = Some((dmg, dmg));
+            tick.base_hull = dmg;
+        }
+        let world = &mut tick.world;
+        match self.escape.tick_with_policy(world, tick.base_hull, &options, &policy_override) {
             EscapeTick::Nominal => {
-                if was_escaping && world.snap.is_shaded(self.options.limits.sunlit_k) {
-                    self.heat_checked.clear();
+                if was_escaping {
+                    let had_escape_motion =
+                        self.escape_route.take().is_some() || self.ordered_flight.take().is_some();
+                    if self.ship.leap.as_ref().is_some_and(|leap| leap.flees())
+                        && let Some(mut leap) = self.ship.leap.take()
+                    {
+                        leap.leg.release(self.client).await;
+                    }
+                    if had_escape_motion && self.client.holds_lease() {
+                        let _ = self.client.call("stop", json!({})).await;
+                    }
+                    if world.snap.is_shaded(self.options.limits.sunlit_k) {
+                        self.heat_checked.clear();
+                    }
                 }
             }
             EscapeTick::Active { proposals, blocked_slots, contact_label, reason } => {
@@ -6302,9 +6411,910 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 }
             }
             EscapeTick::Resolved { drop_foreground, contact_label } => {
+                if was_policy_fight && !drop_foreground {
+                    let dmg = tick.world.snap.hull_damage;
+                    self.ship.base_hull = Some((dmg, dmg));
+                    tick.base_hull = dmg;
+                }
                 self.end_escape(&tick.world, drop_foreground, &contact_label);
             }
         }
+    }
+
+    /// Evaluates mission-supplied `on_stranger` and/or `on_escape` Python functions directly on
+    /// the ship inside the daemon loop without waiting for an external agent.
+    fn evaluate_mission_policies(
+        &mut self,
+        goal: &ActiveGoal,
+        tick: &Tick,
+        options: &RunOptions,
+    ) -> (PolicyTickOverride, Option<String>) {
+        let mut out = PolicyTickOverride::default();
+        let strangers = collect_strangers(&tick.world.snap);
+        let has_strangers = !strangers.is_empty();
+        let builtin_escape_needed = self.escape.is_needed(&tick.world, tick.base_hull, &options.limits);
+        let default_decision = if tick
+            .world
+            .active_duel_assessment
+            .as_ref()
+            .is_some_and(|d| d.gate_pass)
+            && options.when_attacked() != WhenAttacked::Leave
+        {
+            "fight"
+        } else if builtin_escape_needed || self.escape.active {
+            "escape"
+        } else {
+            "stay"
+        };
+
+        let mut stranger_decision_label: Option<&'static str> = None;
+        if let Some(policy) = &goal.on_stranger
+            && has_strangers
+        {
+            let ctx = self.build_policy_context(
+                "stranger",
+                tick,
+                options,
+                &strangers,
+                default_decision,
+                None,
+            );
+            match self.run_policy_fn(policy, &ctx) {
+                Ok(outcome) => {
+                    let dec = outcome.decision;
+                    stranger_decision_label = Some(dec.as_str());
+                    self.log_policy_decision(
+                        &goal.id,
+                        "stranger",
+                        dec.as_str(),
+                        outcome.reason.as_deref(),
+                    );
+                    match dec {
+                        PolicyDecision::Stay => {
+                            out.suppress_stranger_escape = true;
+                        }
+                        PolicyDecision::Escape => {
+                            let why = outcome
+                                .reason
+                                .unwrap_or_else(|| "mission on_stranger chose escape".to_owned());
+                            out.force_escape = Some((why, true));
+                        }
+                        PolicyDecision::Fight => {
+                            if goal.allow_attack_player {
+                                out.force_fight = true;
+                                out.suppress_stranger_escape = true;
+                            } else {
+                                self.options.log_decision(
+                                    "policy_fight_refused",
+                                    json!({
+                                        "goal_id": goal.id,
+                                        "event": "stranger",
+                                        "reason": "attacking a player requires --allow attack-player (or an owner grant)",
+                                    }),
+                                );
+                            }
+                        }
+                        PolicyDecision::Stop => {
+                            let why = outcome
+                                .reason
+                                .unwrap_or_else(|| "stopped by on_stranger".to_owned());
+                            return (out, Some(why));
+                        }
+                        PolicyDecision::Default => {}
+                    }
+                }
+                Err(err) => {
+                    self.options.log_decision(
+                        "policy_fn_error",
+                        json!({
+                            "goal_id": goal.id,
+                            "event": "stranger",
+                            "entry": policy.entry,
+                            "error": format!("{err:#}"),
+                        }),
+                    );
+                }
+            }
+        }
+
+        if let Some(policy) = &goal.on_escape {
+            let ctx = self.build_policy_context(
+                "escape",
+                tick,
+                options,
+                &strangers,
+                default_decision,
+                stranger_decision_label,
+            );
+            match self.run_policy_fn(policy, &ctx) {
+                Ok(outcome) => {
+                    let dec = outcome.decision;
+                    self.log_policy_decision(
+                        &goal.id,
+                        "escape",
+                        dec.as_str(),
+                        outcome.reason.as_deref(),
+                    );
+                    match dec {
+                        PolicyDecision::Stay => {
+                            out.suppress_all_escape = true;
+                            out.suppress_stranger_escape = false;
+                            out.force_escape = None;
+                            out.force_fight = false;
+                        }
+                        PolicyDecision::Escape => {
+                            let why = outcome
+                                .reason
+                                .unwrap_or_else(|| "mission on_escape chose escape".to_owned());
+                            let drops = has_strangers || !tick.world.snap.aggressors.is_empty();
+                            out.suppress_all_escape = false;
+                            out.suppress_stranger_escape = false;
+                            out.force_fight = false;
+                            out.force_escape = Some((why, drops));
+                        }
+                        PolicyDecision::Fight => {
+                            if goal.allow_attack_player {
+                                out.suppress_all_escape = false;
+                                out.force_escape = None;
+                                out.force_fight = true;
+                                out.suppress_stranger_escape = true;
+                            } else {
+                                self.options.log_decision(
+                                    "policy_fight_refused",
+                                    json!({
+                                        "goal_id": goal.id,
+                                        "event": "escape",
+                                        "reason": "attacking a player requires --allow attack-player (or an owner grant)",
+                                    }),
+                                );
+                            }
+                        }
+                        PolicyDecision::Stop => {
+                            let why = outcome
+                                .reason
+                                .unwrap_or_else(|| "stopped by on_escape".to_owned());
+                            return (out, Some(why));
+                        }
+                        PolicyDecision::Default => {}
+                    }
+                }
+                Err(err) => {
+                    self.options.log_decision(
+                        "policy_fn_error",
+                        json!({
+                            "goal_id": goal.id,
+                            "event": "escape",
+                            "entry": policy.entry,
+                            "error": format!("{err:#}"),
+                        }),
+                    );
+                }
+            }
+        }
+
+        (out, None)
+    }
+
+    fn run_policy_fn(
+        &mut self,
+        policy: &PolicyFn,
+        ctx: &Value,
+    ) -> Result<crate::policy_fn::PolicyOutcome> {
+        let key = (
+            policy.entry.clone(),
+            policy.source.clone(),
+            if policy.args.is_null() {
+                String::new()
+            } else {
+                serde_json::to_string(&policy.args).unwrap_or_default()
+            },
+        );
+        if !self.policy_cache.contains_key(&key) {
+            let compiled = CompiledPolicyFn::compile(policy)?;
+            if self.policy_cache.len() >= 16 {
+                self.policy_cache.clear();
+            }
+            self.policy_cache.insert(key.clone(), compiled);
+        }
+        self.policy_cache
+            .get_mut(&key)
+            .expect("just inserted")
+            .evaluate(ctx)
+    }
+
+    fn log_policy_decision(
+        &mut self,
+        goal_id: &str,
+        event: &str,
+        decision: &str,
+        reason: Option<&str>,
+    ) {
+        let key = (goal_id.to_owned(), event.to_owned(), decision.to_owned());
+        if self.last_policy_log.as_ref() != Some(&key) {
+            self.last_policy_log = Some(key);
+            self.options.log_decision(
+                "mission_policy_decision",
+                json!({
+                    "goal_id": goal_id,
+                    "event": event,
+                    "decision": decision,
+                    "reason": reason,
+                }),
+            );
+        }
+    }
+
+    fn build_policy_context(
+        &self,
+        event: &str,
+        tick: &Tick,
+        options: &RunOptions,
+        strangers: &[&crate::safety::NearbyShipSummary],
+        default_decision: &str,
+        stranger_decision: Option<&str>,
+    ) -> Value {
+        let world = &tick.world;
+        let snap = &world.snap;
+        let cal = SafetyCalibration::default();
+        let hull_frac = if snap.hull_hp > 0.0 {
+            ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let in_shade = snap.is_shaded(options.limits.sunlit_k);
+        let planned_live = world
+            .ws
+            .planned_flight
+            .as_ref()
+            .map(|p| p.live_remaining(&world.ws, &cal));
+        let backup_injuries = match &world.chain_state {
+            ChainState::Open { plan: Some(plan), .. } => Some(plan.outcome.new_shell_injuries),
+            ChainState::Closed { best_backup, .. } => Some(best_backup.outcome.new_shell_injuries),
+            ChainState::Open { plan: None, .. } => None,
+        };
+        let standing_injuries = if in_shade {
+            0.0
+        } else {
+            forecast_standing_shell_injuries(snap, &cal, 180)
+        };
+        let forecast_shell_injuries = if let Some(live) = &planned_live {
+            live.new_shell_injuries
+        } else if in_shade {
+            0.0
+        } else {
+            backup_injuries.unwrap_or(0.0).max(standing_injuries)
+        };
+        let (contact_label, escape_reason) = match &world.chain_state {
+            ChainState::Open { contact, reason, .. } => (format!("{contact:?}"), reason.clone()),
+            ChainState::Closed { .. } => ("Closed".to_owned(), String::new()),
+        };
+
+        let duel_policy = options
+            .limits
+            .duel_policy
+            .as_deref()
+            .or(self.loaded_duel_policy.as_deref());
+        let duel_to_json = |duel: &DuelAssessment, loss_to: Option<f64>| {
+            let death_chance = duel
+                .fight_lose_p90
+                .or(loss_to)
+                .unwrap_or(duel.posterior_lose_p90);
+            json!({
+                "has_odds": duel.matched_policy_pilot.is_some()
+                    || duel.fight_lose_p90.is_some()
+                    || loss_to.is_some(),
+                "attacker": duel.attacker_name,
+                "attacker_ball_id": duel.attacker_ball_id,
+                "matched_policy_pilot": duel.matched_policy_pilot,
+                "range_m": duel.range_m,
+                "win_chance": duel.posterior_win_p10,
+                "death_chance": death_chance,
+                "posterior_win_p10": duel.posterior_win_p10,
+                "posterior_lose_p90": duel.posterior_lose_p90,
+                "fight_lose_p90": duel.fight_lose_p90,
+                "leave_lose_p90": duel.leave_lose_p90,
+                "loss_to": loss_to,
+                "retreat_hp_frac": duel.retreat_hp_frac,
+                "gate_pass": duel.gate_pass,
+                "verdict": duel.verdict,
+                "action": duel.action.as_str(),
+                "reason": duel.reason,
+            })
+        };
+
+        let mut stranger_rows = Vec::with_capacity(strangers.len());
+        let mut fallback_duel: Option<(f64, Value)> = None;
+        for ship in strangers {
+            let hits = self.lens_tracker.hits_for(Some(&ship.name));
+            let assess = evaluate_duel_gate(
+                duel_policy,
+                WhenAttacked::Defend,
+                world.now_ms,
+                Some(&ship.name),
+                Some(ship.ball_id.clone()),
+                hits,
+                ship.distance_m,
+                hull_frac,
+            );
+            let loss_to = duel_policy.and_then(|p| p.loss_to(&ship.ship_name, &ship.name));
+            let duel_val = duel_to_json(&assess, loss_to);
+            let stronger = snap.stronger.iter().any(|s| s.ball_id == ship.ball_id);
+            let death_rank = duel_val["death_chance"].as_f64().unwrap_or(0.0);
+            if fallback_duel
+                .as_ref()
+                .is_none_or(|(best, _)| death_rank > *best)
+            {
+                fallback_duel = Some((death_rank, duel_val.clone()));
+            }
+            stranger_rows.push(json!({
+                "name": ship.name,
+                "ship_name": ship.ship_name,
+                "ball_id": ship.ball_id,
+                "pilot_id": ship.pilot_id,
+                "type_name": ship.type_name,
+                "distance_m": ship.distance_m,
+                "speed_mps": ship.speed_mps,
+                "targeting_me": ship.targeting_me,
+                "attacking_me": ship.attacking_me,
+                "stronger": stronger,
+                "shield_up": ship.is_shielded_non_aggressor(),
+                "duel": duel_val,
+            }));
+        }
+
+        let top_duel = if let Some(active) = &world.active_duel_assessment {
+            let ship_name = snap
+                .all_players
+                .iter()
+                .chain(&snap.aggressors)
+                .find(|s| active.attacker_ball_id.as_deref() == Some(s.ball_id.as_str()))
+                .map(|s| s.ship_name.as_str())
+                .unwrap_or("");
+            let loss_to =
+                duel_policy.and_then(|p| p.loss_to(ship_name, &active.attacker_name));
+            duel_to_json(active, loss_to)
+        } else if let Some((_, duel_val)) = fallback_duel {
+            duel_val
+        } else {
+            json!({
+                "has_odds": false,
+                "attacker": Value::Null,
+                "attacker_ball_id": Value::Null,
+                "matched_policy_pilot": Value::Null,
+                "range_m": Value::Null,
+                "win_chance": Value::Null,
+                "death_chance": Value::Null,
+                "posterior_win_p10": Value::Null,
+                "posterior_lose_p90": Value::Null,
+                "fight_lose_p90": Value::Null,
+                "leave_lose_p90": Value::Null,
+                "loss_to": Value::Null,
+                "retreat_hp_frac": Value::Null,
+                "gate_pass": false,
+                "verdict": "none",
+                "action": "escape",
+                "reason": "no stranger on grid",
+            })
+        };
+
+        json!({
+            "event": event,
+            "default_decision": default_decision,
+            "stranger_decision": stranger_decision,
+            "escape_active": self.escape.active,
+            "escape_reason": escape_reason,
+            "contact": contact_label,
+            "forecast_shell_injuries": forecast_shell_injuries,
+            "heat": {
+                "internal_k": snap.internal_k,
+                "external_k": snap.external_k,
+                "overheat_at_k": snap.overheat_at_k,
+                "in_sunlight": !in_shade && snap.external_k > options.limits.sunlit_k,
+                "in_shade": in_shade,
+                "heat_grace": snap.heat_grace,
+                "heat_triggered": snap.heat_triggered,
+                "heat_immune": snap.heat_immune,
+                "shell_injuries": snap.shell_points,
+                "shell_points": snap.shell_points,
+                "shell_points_cap": snap.shell_points_cap,
+                "forecast_shell_injuries": forecast_shell_injuries,
+                "backup_shell_injuries": backup_injuries,
+                "planned_flight_shell_injuries": planned_live.as_ref().map(|l| l.new_shell_injuries),
+                "planned_flight_survives": planned_live.as_ref().map(|l| l.survives),
+                "planned_flight_grace": planned_live.as_ref().map(|l| l.peak_grace),
+                "thermal_salves": world.ws.thermal_salves,
+            },
+            "ship": {
+                "solar_system_id": snap.solar_system_id,
+                "position": snap.position,
+                "speed_mps": snap.speed,
+                "hull_hp": snap.hull_hp,
+                "hull_damage": snap.hull_damage,
+                "hull_frac": hull_frac,
+                "cap_mj": world.ws.cap_mj,
+                "cap_max_mj": world.ws.cap_max_mj,
+                "internal_k": snap.internal_k,
+                "external_k": snap.external_k,
+                "overheat_at_k": snap.overheat_at_k,
+                "in_sunlight": !in_shade && snap.external_k > options.limits.sunlit_k,
+                "in_shade": in_shade,
+                "heat_grace": snap.heat_grace,
+                "heat_triggered": snap.heat_triggered,
+                "heat_immune": snap.heat_immune,
+                "shell_injuries": snap.shell_points,
+                "shell_points": snap.shell_points,
+                "thermal_salves": world.ws.thermal_salves,
+                "docked": world.ws.docked,
+                "shield_up": snap.cannot_move(),
+                "under_fire": world.ws.threats.under_active_fire,
+                "targeting_me": world.ws.threats.targeting_me,
+                "has_weapon": world.fitted_weapon_id.is_some(),
+                "weapon_range_m": world.fitted_weapon_range_m,
+            },
+            "strangers": stranger_rows,
+            "duel": top_duel,
+            "raiders": {
+                "count": snap.npcs.len(),
+                "under_fire": world.ws.threats.npc_fire_only && !snap.aggressors.is_empty(),
+                "must_escape": world.feral_must_escape,
+            },
+        })
+    }
+
+    fn build_live_policy_hook(
+        &self,
+        goal: &ActiveGoal,
+        options: &RunOptions,
+        world: &ArbiterWorld,
+    ) -> Option<gmind_spec::run_options::LivePolicyHook> {
+        if goal.on_stranger.is_none() && goal.on_escape.is_none() {
+            return None;
+        }
+        let goal_id = goal.id.clone();
+        let allow_attack_player = goal.allow_attack_player;
+        let on_stranger_fn = goal.on_stranger.clone();
+        let on_escape_fn = goal.on_escape.clone();
+        let overlay = Arc::clone(&options.overlay);
+        let limits = options.limits.clone();
+        let atlas = options.atlas.clone();
+        let duel_policy = options
+            .limits
+            .duel_policy
+            .clone()
+            .or_else(|| self.loaded_duel_policy.clone());
+        let planned_flight = Arc::clone(&options.planned_flight);
+        let log = options.log.clone();
+        let has_weapon = world.fitted_weapon_id.is_some();
+        let weapon_range_m = world.fitted_weapon_range_m;
+        let compiled_stranger = on_stranger_fn
+            .as_ref()
+            .and_then(|p| CompiledPolicyFn::compile(p).ok());
+        let compiled_escape = on_escape_fn
+            .as_ref()
+            .and_then(|p| CompiledPolicyFn::compile(p).ok());
+        let state = std::sync::Mutex::new((
+            compiled_stranger,
+            compiled_escape,
+            None::<(String, String)>,
+        ));
+
+        let hook = move |snap: &SafetySnapshot| -> gmind_spec::run_options::LivePolicyVerdict {
+            let mut verdict = gmind_spec::run_options::LivePolicyVerdict::default();
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let strangers = collect_strangers(snap);
+            let has_strangers = !strangers.is_empty();
+            let cal = SafetyCalibration::default();
+            let in_shade = snap.is_shaded(limits.sunlit_k);
+            let mut ws = snap.to_world_state(&overlay.avoid_zones);
+            if let Some(atlas_ref) = atlas.as_ref()
+                && snap.solar_system_id != 0
+            {
+                atlas_ref.populate_world_state(snap.solar_system_id, &mut ws);
+            }
+            let planned_live = planned_flight
+                .lock()
+                .ok()
+                .and_then(|pf| pf.clone())
+                .map(|p| p.live_remaining(&ws, &cal));
+            let standing_injuries = if in_shade {
+                0.0
+            } else {
+                forecast_standing_shell_injuries(snap, &cal, 180)
+            };
+            let forecast_shell_injuries = if let Some(live) = &planned_live {
+                live.new_shell_injuries
+            } else if in_shade {
+                0.0
+            } else {
+                standing_injuries
+            };
+            let hull_frac = if snap.hull_hp > 0.0 {
+                ((snap.hull_hp - snap.hull_damage) / snap.hull_hp).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let now = now_ms();
+            let duel_to_json = |duel: &DuelAssessment, loss_to: Option<f64>| {
+                let death_chance = duel
+                    .fight_lose_p90
+                    .or(loss_to)
+                    .unwrap_or(duel.posterior_lose_p90);
+                json!({
+                    "has_odds": duel.matched_policy_pilot.is_some()
+                        || duel.fight_lose_p90.is_some()
+                        || loss_to.is_some(),
+                    "attacker": duel.attacker_name,
+                    "attacker_ball_id": duel.attacker_ball_id,
+                    "matched_policy_pilot": duel.matched_policy_pilot,
+                    "range_m": duel.range_m,
+                    "win_chance": duel.posterior_win_p10,
+                    "death_chance": death_chance,
+                    "posterior_win_p10": duel.posterior_win_p10,
+                    "posterior_lose_p90": duel.posterior_lose_p90,
+                    "fight_lose_p90": duel.fight_lose_p90,
+                    "leave_lose_p90": duel.leave_lose_p90,
+                    "loss_to": loss_to,
+                    "retreat_hp_frac": duel.retreat_hp_frac,
+                    "gate_pass": duel.gate_pass,
+                    "verdict": duel.verdict,
+                    "action": duel.action.as_str(),
+                    "reason": duel.reason,
+                })
+            };
+            let mut stranger_rows = Vec::with_capacity(strangers.len());
+            let mut fallback_duel: Option<(f64, Value)> = None;
+            for ship in &strangers {
+                let assess = evaluate_duel_gate(
+                    duel_policy.as_deref(),
+                    WhenAttacked::Defend,
+                    now,
+                    Some(&ship.name),
+                    Some(ship.ball_id.clone()),
+                    &[],
+                    ship.distance_m,
+                    hull_frac,
+                );
+                let loss_to = duel_policy
+                    .as_deref()
+                    .and_then(|p| p.loss_to(&ship.ship_name, &ship.name));
+                let duel_val = duel_to_json(&assess, loss_to);
+                let stronger = snap.stronger.iter().any(|s| s.ball_id == ship.ball_id);
+                let death_rank = duel_val["death_chance"].as_f64().unwrap_or(0.0);
+                if fallback_duel
+                    .as_ref()
+                    .is_none_or(|(best, _)| death_rank > *best)
+                {
+                    fallback_duel = Some((death_rank, duel_val.clone()));
+                }
+                stranger_rows.push(json!({
+                    "name": ship.name,
+                    "ship_name": ship.ship_name,
+                    "ball_id": ship.ball_id,
+                    "pilot_id": ship.pilot_id,
+                    "type_name": ship.type_name,
+                    "distance_m": ship.distance_m,
+                    "speed_mps": ship.speed_mps,
+                    "targeting_me": ship.targeting_me,
+                    "attacking_me": ship.attacking_me,
+                    "stronger": stronger,
+                    "shield_up": ship.is_shielded_non_aggressor(),
+                    "duel": duel_val,
+                }));
+            }
+            let top_duel = fallback_duel.map(|(_, v)| v).unwrap_or_else(|| {
+                json!({
+                    "has_odds": false,
+                    "attacker": Value::Null,
+                    "attacker_ball_id": Value::Null,
+                    "matched_policy_pilot": Value::Null,
+                    "range_m": Value::Null,
+                    "win_chance": Value::Null,
+                    "death_chance": Value::Null,
+                    "posterior_win_p10": Value::Null,
+                    "posterior_lose_p90": Value::Null,
+                    "fight_lose_p90": Value::Null,
+                    "leave_lose_p90": Value::Null,
+                    "loss_to": Value::Null,
+                    "retreat_hp_frac": Value::Null,
+                    "gate_pass": false,
+                    "verdict": "none",
+                    "action": "escape",
+                    "reason": "no stranger on grid",
+                })
+            });
+            let default_decision = if !snap.aggressors.is_empty()
+                || snap.is_sunlit_overheating(&limits)
+            {
+                "escape"
+            } else {
+                "stay"
+            };
+            let make_ctx = |event: &str, stranger_decision: Option<&str>| {
+                json!({
+                    "event": event,
+                    "default_decision": default_decision,
+                    "stranger_decision": stranger_decision,
+                    "escape_active": false,
+                    "escape_reason": "",
+                    "contact": "Closed",
+                    "forecast_shell_injuries": forecast_shell_injuries,
+                    "heat": {
+                        "internal_k": snap.internal_k,
+                        "external_k": snap.external_k,
+                        "overheat_at_k": snap.overheat_at_k,
+                        "in_sunlight": !in_shade && snap.external_k > limits.sunlit_k,
+                        "in_shade": in_shade,
+                        "heat_grace": snap.heat_grace,
+                        "heat_triggered": snap.heat_triggered,
+                        "heat_immune": snap.heat_immune,
+                        "shell_injuries": snap.shell_points,
+                        "shell_points": snap.shell_points,
+                        "shell_points_cap": snap.shell_points_cap,
+                        "forecast_shell_injuries": forecast_shell_injuries,
+                        "backup_shell_injuries": Value::Null,
+                        "planned_flight_shell_injuries": planned_live.as_ref().map(|l| l.new_shell_injuries),
+                        "planned_flight_survives": planned_live.as_ref().map(|l| l.survives),
+                        "planned_flight_grace": planned_live.as_ref().map(|l| l.peak_grace),
+                        "thermal_salves": ws.thermal_salves,
+                    },
+                    "ship": {
+                        "solar_system_id": snap.solar_system_id,
+                        "position": snap.position,
+                        "speed_mps": snap.speed,
+                        "hull_hp": snap.hull_hp,
+                        "hull_damage": snap.hull_damage,
+                        "hull_frac": hull_frac,
+                        "cap_mj": ws.cap_mj,
+                        "cap_max_mj": ws.cap_max_mj,
+                        "internal_k": snap.internal_k,
+                        "external_k": snap.external_k,
+                        "overheat_at_k": snap.overheat_at_k,
+                        "in_sunlight": !in_shade && snap.external_k > limits.sunlit_k,
+                        "in_shade": in_shade,
+                        "heat_grace": snap.heat_grace,
+                        "heat_triggered": snap.heat_triggered,
+                        "heat_immune": snap.heat_immune,
+                        "shell_injuries": snap.shell_points,
+                        "shell_points": snap.shell_points,
+                        "thermal_salves": ws.thermal_salves,
+                        "docked": ws.docked,
+                        "shield_up": snap.cannot_move(),
+                        "under_fire": ws.threats.under_active_fire,
+                        "targeting_me": ws.threats.targeting_me,
+                        "has_weapon": has_weapon,
+                        "weapon_range_m": weapon_range_m,
+                    },
+                    "strangers": stranger_rows,
+                    "duel": top_duel,
+                    "raiders": {
+                        "count": snap.npcs.len(),
+                        "under_fire": ws.threats.npc_fire_only && !snap.aggressors.is_empty(),
+                        "must_escape": false,
+                    },
+                })
+            };
+            let log_dec = |last: &mut Option<(String, String)>, event: &str, dec: &str, reason: Option<&str>| {
+                let key = (event.to_owned(), dec.to_owned());
+                if last.as_ref() != Some(&key) {
+                    *last = Some(key);
+                    if let Some(sink) = &log {
+                        sink.write(
+                            "decision",
+                            "mission_policy_decision",
+                            json!({
+                                "goal_id": goal_id,
+                                "event": event,
+                                "decision": dec,
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                }
+            };
+
+            let mut stranger_dec_label: Option<&'static str> = None;
+            if has_strangers {
+                let ctx = make_ctx("stranger", None);
+                if let Some(compiled) = guard.0.as_mut()
+                    && let Ok(outcome) = compiled.evaluate(&ctx)
+                {
+                    let dec = outcome.decision;
+                    stranger_dec_label = Some(dec.as_str());
+                    log_dec(&mut guard.2, "stranger", dec.as_str(), outcome.reason.as_deref());
+                    match dec {
+                        PolicyDecision::Stay => {
+                            verdict.suppress_stranger_escape = true;
+                        }
+                        PolicyDecision::Escape => {
+                            verdict.interrupt_reason = Some(
+                                outcome
+                                    .reason
+                                    .unwrap_or_else(|| "mission on_stranger chose escape".to_owned()),
+                            );
+                        }
+                        PolicyDecision::Fight => {
+                            if allow_attack_player {
+                                verdict.suppress_stranger_escape = true;
+                                verdict.interrupt_reason = Some(
+                                    outcome
+                                        .reason
+                                        .unwrap_or_else(|| "mission on_stranger chose fight".to_owned()),
+                                );
+                            } else if let Some(sink) = &log {
+                                sink.write(
+                                    "decision",
+                                    "policy_fight_refused",
+                                    json!({
+                                        "goal_id": goal_id,
+                                        "event": "stranger",
+                                        "reason": "attacking a player requires --allow attack-player (or an owner grant)",
+                                    }),
+                                );
+                            }
+                        }
+                        PolicyDecision::Stop => {
+                            verdict.interrupt_reason = Some(
+                                outcome
+                                    .reason
+                                    .unwrap_or_else(|| "stopped by on_stranger".to_owned()),
+                            );
+                            return verdict;
+                        }
+                        PolicyDecision::Default => {}
+                    }
+                }
+            }
+
+            if guard.1.is_some() {
+                let ctx = make_ctx("escape", stranger_dec_label);
+                if let Some(compiled) = guard.1.as_mut()
+                    && let Ok(outcome) = compiled.evaluate(&ctx)
+                {
+                    let dec = outcome.decision;
+                    log_dec(&mut guard.2, "escape", dec.as_str(), outcome.reason.as_deref());
+                    match dec {
+                        PolicyDecision::Stay => {
+                            verdict.suppress_all_escape = true;
+                            verdict.suppress_stranger_escape = false;
+                            verdict.interrupt_reason = None;
+                        }
+                        PolicyDecision::Escape => {
+                            verdict.suppress_all_escape = false;
+                            verdict.suppress_stranger_escape = false;
+                            verdict.interrupt_reason = Some(
+                                outcome
+                                    .reason
+                                    .unwrap_or_else(|| "mission on_escape chose escape".to_owned()),
+                            );
+                        }
+                        PolicyDecision::Fight => {
+                            if allow_attack_player {
+                                verdict.suppress_all_escape = false;
+                                verdict.suppress_stranger_escape = true;
+                                verdict.interrupt_reason = Some(
+                                    outcome
+                                        .reason
+                                        .unwrap_or_else(|| "mission on_escape chose fight".to_owned()),
+                                );
+                            } else if let Some(sink) = &log {
+                                sink.write(
+                                    "decision",
+                                    "policy_fight_refused",
+                                    json!({
+                                        "goal_id": goal_id,
+                                        "event": "escape",
+                                        "reason": "attacking a player requires --allow attack-player (or an owner grant)",
+                                    }),
+                                );
+                            }
+                        }
+                        PolicyDecision::Stop => {
+                            verdict.interrupt_reason = Some(
+                                outcome
+                                    .reason
+                                    .unwrap_or_else(|| "stopped by on_escape".to_owned()),
+                            );
+                            return verdict;
+                        }
+                        PolicyDecision::Default => {}
+                    }
+                }
+            }
+
+            verdict
+        };
+
+        Some(gmind_spec::run_options::LivePolicyHook(Arc::new(hook)))
+    }
+
+    async fn stop_goal_by_policy(
+        &mut self,
+        goal: &ActiveGoal,
+        world: &ArbiterWorld,
+        reason: &str,
+    ) {
+        let was_in_flight = self
+            .under_way
+            .borrow()
+            .as_ref()
+            .is_some_and(|u| u.order.win.goal_id == goal.id);
+        if was_in_flight {
+            let _ = self.under_way.borrow_mut().take();
+        }
+        let (plotted0, under_way0) = crate::safety::cast_activity(self.client).await;
+        let cast_relevant = self.state.own_cast_active
+            || goal.cancelling
+            || goal.current_step_may_cast()
+            || plotted0
+            || under_way0;
+        if cast_relevant
+            && !self.manual_owner_hold()
+            && (plotted0 || under_way0)
+            && self.claim_lease(world).await
+        {
+            let aborted = self.client.call("cast_abort", json!({})).await;
+            self.options.log_decision(
+                "orphan_cast_aborted",
+                json!({
+                    "plotted": plotted0,
+                    "under_way": under_way0,
+                    "ok": aborted.is_ok(),
+                    "error": aborted.err().map(|e| format!("{e:#}")),
+                    "source": "mission_policy_stop",
+                    "goal_id": goal.id,
+                }),
+            );
+        }
+        self.stop_own_flight().await;
+        let (plotted, under_way) = crate::safety::cast_activity(self.client).await;
+        if (plotted || under_way) && !self.manual_owner_hold() {
+            if let (Some(script_id), Some(order_id)) = (&goal.script_id, &goal.order_id) {
+                let _ = self.state.mark_script_order_cancelling(script_id, order_id);
+            } else if let Some(active) = self.state.goals.iter_mut().find(|g| g.id == goal.id) {
+                active.cancelling = true;
+            }
+            self.state.own_cast_active = true;
+            self.check_orphan_cast = true;
+            self.orphan_cast_from_cancel = true;
+            self.cast_plotted = true;
+            self.save();
+            self.options.log_decision(
+                "mission_policy_stop_cancelling_cast",
+                json!({
+                    "goal_id": goal.id,
+                    "reason": reason,
+                    "plotted": plotted,
+                    "under_way": under_way,
+                }),
+            );
+            return;
+        }
+        if let (Some(script_id), Some(order_id)) = (&goal.script_id, &goal.order_id) {
+            let (_, _, changed) = self.state.cancel_script_order(script_id, order_id);
+            if changed {
+                if let Some(outcome) = self.state.order_outcomes.get_mut(order_id) {
+                    outcome.text = reason.to_owned();
+                }
+                self.failures
+                    .retain(|id, _| self.state.goals.iter().any(|g| g.id == *id));
+                self.cancel_removed_under_way();
+                self.state.own_cast_active = false;
+                self.check_orphan_cast = false;
+                self.orphan_cast_from_cancel = false;
+                self.orphan_cast_wait_since = None;
+                self.cast_plotted = false;
+                self.save();
+            }
+        } else {
+            self.state.goals.retain(|g| g.id != goal.id);
+            self.failures.remove(&goal.id);
+            self.cancel_removed_under_way();
+            self.save();
+        }
+        self.options.log_decision(
+            "mission_policy_stop",
+            json!({"goal_id": goal.id, "reason": reason}),
+        );
     }
 
     /// Drops the step beside the loop when it takes what the escape needs. Its goal gives the order again afterwards. An order
@@ -7846,6 +8856,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 && failed.is_none()
                 && !goal.override_escape
                 && !self.escape.active
+                && !self.policy_override_escape
                 && !self.heat_checked.contains(&(goal.id.clone(), cursor))
             {
                 self.heat_checked.insert((goal.id.clone(), cursor));
@@ -8940,6 +9951,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
     /// Why an order has to wait until others have gone. They could harm the ship if its shield came down, or it would not
     /// get away from the players among them in time if it could give its next order only after the answer to this one.
     fn why_to_wait(&self, win: &CommandProposal, world: &ArbiterWorld) -> Option<(String, Vec<HoldBlocker>)> {
+        if self.policy_override_escape
+            || self
+                .state
+                .goals
+                .iter()
+                .any(|g| g.id == win.goal_id && g.override_escape)
+        {
+            return None;
+        }
         let mut limits = self.options.limits.clone();
         if self.state.breaks_off_from.is_none() && self.is_asked(park_requested).is_none() {
             let goal_limit = self
@@ -8959,9 +9979,17 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             limits.beside_parked = beside_parked == Some(true)
                 || active_step_beside_parked(&self.state.goals, world.snap.solar_system_id);
+            if self.policy_suppress_stranger_escape {
+                let mut calm = world.snap.clone();
+                calm.aggressors.retain(|a| a.npc);
+                calm.all_players.clear();
+                calm.nearby_players.clear();
+                calm.stronger.clear();
+                return shield::shield_hold_detail(&calm, &limits);
+            }
             return shield::shield_hold_detail(&world.snap, &limits);
         }
-        if !takes_long(win) || world.is_held_still() {
+        if !takes_long(win) || world.is_held_still() || self.policy_suppress_stranger_escape {
             return None;
         }
         danger_meanwhile_detail(
@@ -9311,6 +10339,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let goal = self.state.goals.iter().find(|goal| goal.id == win.goal_id);
         options.is_script_order = goal.is_some_and(|g| g.order_id.is_some());
         options.override_escape = goal.is_some_and(|g| g.override_escape);
+        options.live_policy = goal.and_then(|g| self.build_live_policy_hook(g, &options, &tick.world));
+        options.policy_defers_combat_signal =
+            goal.is_some_and(|g| g.on_stranger.is_some() || g.on_escape.is_some());
         options.fuel_reserve_kg = goal.and_then(|g| g.fuel_reserve_kg);
         options.return_casts = goal.and_then(|g| g.return_casts);
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
@@ -11106,6 +12137,68 @@ pub(crate) fn nest_module_id(modules: &Value) -> Option<Value> {
         .find(|m| is_nest(m) && m["online"] == true)
         .or_else(|| list.iter().find(is_nest))
         .map(|m| m["module_id"].clone())
+}
+
+/// Collects deduplicated non-friend, non-tribe, non-NPC, non-empty-hull player ships on grid.
+fn collect_strangers(snap: &SafetySnapshot) -> Vec<&crate::safety::NearbyShipSummary> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for ship in snap.aggressors.iter().chain(&snap.all_players) {
+        if ship.npc || ship.friend || ship.tribe_member || ship.empty_hull {
+            continue;
+        }
+        if !ship.ball_id.is_empty() && !seen.insert(ship.ball_id.as_str()) {
+            continue;
+        }
+        out.push(ship);
+    }
+    out
+}
+
+/// Projects additional Shell injuries over `horizon_s` if the ship stays at its current external
+/// temperature in sunlight without Thermal Salve immunity.
+fn forecast_standing_shell_injuries(
+    snap: &SafetySnapshot,
+    cal: &SafetyCalibration,
+    horizon_s: u32,
+) -> f64 {
+    if snap.heat_immune || snap.overheat_at_k <= 0.0 || snap.external_k <= snap.overheat_at_k {
+        return 0.0;
+    }
+    let mut temp_k = snap.internal_k;
+    let mut grace = snap.heat_grace.clamp(0.0, 1.0);
+    let mut triggered = snap.heat_triggered;
+    let drain_per_s = if cal.grace_drain_s > 0.0 {
+        1.0 / cal.grace_drain_s
+    } else {
+        0.0
+    };
+    let mut injuries = 0.0;
+    for _ in 0..horizon_s {
+        temp_k = ghost_world::thermal::predict_temp_after(
+            temp_k,
+            snap.external_k,
+            1.0,
+            cal.tau_heat_default_s,
+        );
+        if temp_k >= snap.overheat_at_k {
+            if triggered {
+                injuries += cal.injury_rate_pts_per_s(temp_k, snap.overheat_at_k);
+            } else {
+                grace += cal.grace_fill_rate_per_s(temp_k, snap.overheat_at_k);
+                if grace >= 1.0 {
+                    grace = 1.0;
+                    triggered = true;
+                }
+            }
+        } else {
+            grace = (grace - drain_per_s).max(0.0);
+            if grace <= 0.0 {
+                triggered = false;
+            }
+        }
+    }
+    injuries
 }
 
 #[cfg(test)]

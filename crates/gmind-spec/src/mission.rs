@@ -8,6 +8,7 @@ use crate::duel::WhenAttacked;
 use crate::run_options::most_casts;
 use crate::group_fire::MAX_ORDER_DEATH_CHANCE;
 use crate::overlay::{AvoidZone, LocalOverlay};
+use crate::policy_fn::{PolicyFn, deserialize_opt_policy_fn};
 use crate::step::{
     CanAmount, MissionStep, ModuleTarget, Right, STEP_DOCS, Step, deserialize_steps,
     parse_mission_values,
@@ -77,6 +78,12 @@ pub struct Mission {
     /// everywhere gmind checks fuel for this mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_casts: Option<u32>,
+    /// Optional mission-supplied Python function run on the ship when strangers are present.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_policy_fn")]
+    pub on_stranger: Option<PolicyFn>,
+    /// Optional mission-supplied Python function run on the ship to decide escapes.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_policy_fn")]
+    pub on_escape: Option<PolicyFn>,
     #[serde(deserialize_with = "deserialize_steps")]
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<MissionStep>,
@@ -97,6 +104,8 @@ impl Mission {
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            on_stranger: None,
+            on_escape: None,
             steps,
         }
     }
@@ -229,6 +238,10 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             fuel_reserve_kg: Option<f64>,
             #[serde(default)]
             return_casts: Option<u32>,
+            #[serde(default, deserialize_with = "deserialize_opt_policy_fn")]
+            on_stranger: Option<PolicyFn>,
+            #[serde(default, deserialize_with = "deserialize_opt_policy_fn")]
+            on_escape: Option<PolicyFn>,
             steps: Vec<Value>,
         }
 
@@ -263,6 +276,8 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             override_escape: raw.override_escape,
             fuel_reserve_kg: raw.fuel_reserve_kg,
             return_casts: raw.return_casts,
+            on_stranger: raw.on_stranger,
+            on_escape: raw.on_escape,
             steps,
         });
     }

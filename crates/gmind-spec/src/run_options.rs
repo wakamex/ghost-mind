@@ -626,6 +626,33 @@ impl LossForecastTracker {
     }
 }
 
+/// Live verdict returned by a mission's `on_stranger` / `on_escape` policy evaluator when
+/// re-evaluated against a fresh mid-step [`SafetySnapshot`] inside a blocking step (`carry_out`).
+#[derive(Debug, Clone, Default)]
+pub struct LivePolicyVerdict {
+    /// True when `on_escape` chose `stay` (suppresses thermal and stranger cuts for this snapshot).
+    pub suppress_all_escape: bool,
+    /// True when `on_stranger` or `on_escape` chose `stay` or `fight` (suppresses stranger cuts).
+    pub suppress_stranger_escape: bool,
+    /// Non-`None` when the policy chose `escape`, `fight` (with `AttackPlayer`), or `stop`, so a
+    /// running blocking step interrupts immediately and hands control back to `Session::shield`.
+    pub interrupt_reason: Option<String>,
+}
+
+/// Shared callback wrapper attached to [`RunOptions`] when the active goal defines `on_stranger`
+/// or `on_escape`, allowing step-level safety gates (`gate.rs`) to evaluate live policy
+/// transitions mid-step without waiting for `Session::shield`.
+#[derive(Clone)]
+pub struct LivePolicyHook(
+    pub Arc<dyn Fn(&SafetySnapshot) -> LivePolicyVerdict + Send + Sync>,
+);
+
+impl fmt::Debug for LivePolicyHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LivePolicyHook(..)")
+    }
+}
+
 pub const POINT_GAP_M: f64 = 50.0;
 pub const OBJECT_GAP_M: f64 = 200.0;
 pub const MAX_CARRY_GAP_M: f64 = 150.0;
@@ -721,6 +748,23 @@ pub struct RunOptions {
     /// taking over from `EscapeMode`, bypassing 450 K pre-flight refusals while keeping anti-star
     /// hard stops and Thermal Salve protection active).
     pub override_escape: bool,
+    /// Shared live flag set while the active mission's `on_escape` policy function chooses `stay`,
+    /// updated every tick in `Session::shield` so already-running steps see mid-step transitions
+    /// (both entering `stay` and returning to `default`) immediately.
+    pub policy_override_escape: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared live flag set while the active mission's `on_stranger` (or `on_escape`) policy
+    /// function chooses `stay` or `fight`, updated every tick in `Session::shield` so
+    /// already-running steps do not overrule the mission on stranger/combat triggers (while
+    /// keeping thermal and manual-stop checks active unless `escape_overridden()` is also true).
+    pub policy_suppress_stranger_escape: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional live mid-step evaluator for the active mission's `on_stranger`/`on_escape`
+    /// functions so blocking steps (`travel`, `route`, `cast`, `harvest`) react to mid-step
+    /// transitions to/from `"stay"` on every live snapshot.
+    pub live_policy: Option<LivePolicyHook>,
+    /// True when the active mission defines `on_stranger` or `on_escape`, deferring blind Pipe 1
+    /// `combat_signal` cuts in `pending_cut`/`check_signals` to `check_step_snapshot` so the
+    /// policy function sees the stranger's identity and duel odds before deciding.
+    pub policy_defers_combat_signal: bool,
     /// Shared `loss_forecast` tracker between the daemon loop (`Session::watch_loss_forecast`) and
     /// blocking step executors (`ExecContext::read`) so step-level alerts and clearing records stay
     /// in sync without duplicates or orphaned active records.
@@ -820,6 +864,10 @@ impl Default for RunOptions {
             active_goal_id: None,
             is_script_order: false,
             override_escape: false,
+            policy_override_escape: Arc::default(),
+            policy_suppress_stranger_escape: Arc::default(),
+            live_policy: None,
+            policy_defers_combat_signal: false,
             loss_forecast: Arc::default(),
             planned_flight: Arc::default(),
             has_cast_gear: Arc::default(),
@@ -860,6 +908,35 @@ impl RunOptions {
 
     pub fn out_of(avoid_zones: Vec<AvoidZone>) -> Self {
         Self::by(LocalOverlay { avoid_zones, ..LocalOverlay::default() })
+    }
+
+    /// True when the active mission carries static `override_escape: true` or its `on_escape`
+    /// policy function currently suppresses built-in escape (`stay`).
+    pub fn escape_overridden(&self) -> bool {
+        self.override_escape
+            || self
+                .policy_override_escape
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True while the active mission's `on_stranger` (or `on_escape`) policy function currently
+    /// suppresses stranger/combat escape cuts (`stay` or `fight`).
+    pub fn stranger_escape_suppressed(&self) -> bool {
+        self.policy_suppress_stranger_escape
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Re-evaluates the attached mission `on_stranger`/`on_escape` hook against `snap`, updating
+    /// the live `AtomicBool` flags immediately and returning an interrupt reason when the policy
+    /// actively requests `escape`, `fight`, or `stop`.
+    pub fn evaluate_live_policy(&self, snap: &SafetySnapshot) -> Option<String> {
+        let hook = self.live_policy.as_ref()?;
+        let verdict = (hook.0)(snap);
+        self.policy_override_escape
+            .store(verdict.suppress_all_escape, std::sync::atomic::Ordering::Release);
+        self.policy_suppress_stranger_escape
+            .store(verdict.suppress_stranger_escape, std::sync::atomic::Ordering::Release);
+        verdict.interrupt_reason
     }
 
     /// Effective `when_attacked` rule: active mission override when present, else `overlay.when_attacked`.
