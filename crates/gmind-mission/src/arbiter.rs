@@ -1238,6 +1238,10 @@ impl EscapeMode {
         self.leap_backoff_until_ms = now_ms.saturating_add(backoff_ms);
     }
 
+    pub(crate) fn is_leap_backed_off(&self, now_ms: u64) -> bool {
+        self.leap_permanently_refused || now_ms < self.leap_backoff_until_ms
+    }
+
     /// Records a permanent Leap activation refusal (such as `LeapNeedsBooster`) that will not pass
     /// on its own until module fitment changes.
     pub(crate) fn note_leap_unavailable(&mut self, now_ms: u64) {

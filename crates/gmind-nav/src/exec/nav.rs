@@ -1269,9 +1269,24 @@ async fn travel_styled_inner(
                 _ => false,
             };
             // How the guided flight ended does not tell why a Leap had to end elsewhere.
+            let bounced_off = met.is_some();
             let end = met.take().map(|what| format!("{what} is in the way")).or(end);
             let end = end.unwrap_or_else(|| "still under way".into());
-            if hops >= max_hops || wanders || takes_too_long || end.starts_with("blocked") {
+            // In overheating sunlight, if an obstacle bounce moved the ship further away from the
+            // destination (or stalled progress over multiple bounces), break out immediately so the
+            // ship does not burn 8 hops around a Creche wall in 666 K sun.
+            let sunlit_bounce_regress = bounced_off
+                && !snap.is_shaded(sunlit_k)
+                && snap.overheat_at_k > 0.0
+                && snap.external_k >= snap.overheat_at_k
+                && ((hops >= 2 && dist > leg_from_m + 500.0)
+                    || (hops >= 3 && dist > leg_from_m * 0.85));
+            if hops >= max_hops
+                || wanders
+                || takes_too_long
+                || sunlit_bounce_regress
+                || end.starts_with("blocked")
+            {
                 let _ = client.call("stop", json!({})).await;
                 let why = format!("travel ended {:.1} km short after {hops} legs: {end}", dist / 1_000.0);
                 return Err(NoWay(why).into());
@@ -3387,6 +3402,41 @@ mod tests {
             game.flown_from.is_empty(),
             "must refuse before departing; flew from {:?}",
             game.flown_from
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sunlit_obstacle_bounce_breaks_out_early_instead_of_burning_all_hops() {
+        // Ship in 666 K overheating sunlight Leaping toward a goal blocked by a wide wall/rock so
+        // each Leap ends short (`met = Some(...)`) without making >= 15% progress must break out
+        // early via `sunlit_bounce_regress` (<= 3 hops) instead of burning all 8 hops in the sun.
+        let start = [500_000.0, 0.0, 0.0];
+        let goal = [500_000.0, 0.0, 50_000.0];
+        let mut game = LeapGame::new(start, goal, 0.0);
+        (game.sun_k, game.sunny_k, game.shade_k) = (666.0, 120.0, 2.7);
+        game.rock = Some(([500_000.0, 0.0, 50_000.0], 25_000.0));
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        let style = TravelStyle {
+            min_leap_m: 4_000.0,
+            leap_into: true,
+            plan_shaded: false,
+            require_leap: false,
+            leap_only: false,
+        };
+        let err = travel_styled(&mut game, &spot(goal), 500.0, None, None, style, &mut ctx)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("is in the way"),
+            "expected obstacle bounce error, got: {msg}"
+        );
+        assert!(
+            game.engaged.len() <= 3
+                && (msg.contains("after 2 legs") || msg.contains("after 3 legs")),
+            "sunlit obstacle bounce must break out after <= 3 legs instead of burning 8 hops (leaps={}, err={msg})",
+            game.engaged.len()
         );
     }
 }

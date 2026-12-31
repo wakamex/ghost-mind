@@ -4754,7 +4754,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // inside an enclosing structure (e.g. a Creche during fit/dock steps), or lack boosters for
         // its Leap. Never fire a multi-km Company Leap into Creche walls or on a boosterless Leap.
         let docked_now = extras.dock_status.as_ref().is_some_and(|d| d["docked"] == true);
-        let physically_indoors = self.detect_inside_enclosing_structure(&snap, docked_now).await;
+        let has_online_leap =
+            ws.ship_params.has_online_leap || self.ship.fitted.leap_id.is_some();
+        let physically_indoors = self
+            .detect_inside_enclosing_structure(&snap, docked_now, has_online_leap)
+            .await;
         self.escape.indoors = physically_indoors;
         ws.indoors = physically_indoors;
         let modules_stranded = self
@@ -5280,11 +5284,21 @@ impl<'a, G: GhostClient> Session<'a, G> {
         &mut self,
         snap: &SafetySnapshot,
         docked: bool,
+        has_online_leap: bool,
     ) -> bool {
         if is_indoors(&self.state.goals, snap.solar_system_id) {
             return true;
         }
         if !snap.in_space || docked {
+            return false;
+        }
+        // A ship in open sunlight with an online Leap fitted is outside enclosing Creche bays
+        // (Creche bounding spheres report `gap <= 0` kilometres outside the walls); never mark it
+        // indoors and strand its escape Leap in 666 K sun unless a Leap was actually refused here.
+        if !snap.is_shaded(self.options.limits.sunlit_k)
+            && has_online_leap
+            && !self.escape.is_leap_backed_off(now_ms())
+        {
             return false;
         }
         let Some(here) = snap.position else {

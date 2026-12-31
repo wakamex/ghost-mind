@@ -2320,6 +2320,8 @@ async fn sublight_shade_escape_inside_enclosing_structure_uses_detour_hook_and_b
     let mut game = LeapGame::new(start, [500_000.0, 0.0, 9e4], 0.0);
     // Tiny distant rock keeps LeapGame::shaded() active without offering a visible shade candidate.
     (game.rock, game.rock_hull) = (Some(([500_000.0, 0.0, 90_000.0], 1.0)), None);
+    // Sublight-only ship (no Leap fitted) inside an enclosing structure.
+    game.strip();
     game.most_leaps = 0;
     (game.sun_k, game.sunny_k, game.shade_k) = (660.0, 660.0, 2.7);
     game.ship.internal_k = 460.0;
@@ -4200,6 +4202,102 @@ async fn a_ship_resting_in_full_sun_escapes_before_shell_injury_without_450k_cut
         sun_end.peak_k
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn open_sunlight_near_enclosing_structure_counts_as_outdoors_while_shaded_inside_counts_as_indoors() {
+    // 1. Ship in 666 K open sunlight inside a large structure's outer bounding sphere
+    //    (gap=0, pieces=50) with an online Leap fitted and verified shade 3,230 m away must NOT
+    //    be treated as indoors and MUST engage an emergency Leap to shade.
+    let start = [500_000.0, 0.0, 0.0];
+    let shade_3km = [503_230.0, 0.0, 0.0];
+    let mut game = LeapGame::new(start, [500_000.0, 0.0, 9e4], 0.0);
+    (game.rock, game.rock_hull) = (Some(([500_000.0, 0.0, 90_000.0], 1.0)), None);
+    game.others = vec![("hidden-shade", [503_080.0, 0.0, 0.0], 200.0)];
+    (game.sun_k, game.sunny_k, game.shade_k) = (666.2, 505.0, 2.7);
+    game.cruise_mps = 61.35;
+    game.set_leap_speed(2_061.0);
+    let enclosing = json!({
+        "objects": [{
+            "ball_id": "struct-outer-1",
+            "type_name": "Test Enclosing Hull",
+            "gap": 0.0,
+            "boxes": 50,
+            "pieces": 50,
+            "triangles": 400,
+        }]
+    });
+    game.mock.set_default("list_collision_objects", enclosing.clone());
+    let (dir, mut cfg) = in_folder("creche_outdoors_open_sun");
+    let mut atlas = Atlas::default();
+    atlas.system_mut(game.system_id()).record_verified_shade(
+        serde_json::from_value(json!({
+            "point": shade_3km,
+            "external_k": 2.7,
+            "verified_ms": 1,
+        }))
+        .unwrap(),
+    );
+    atlas.save(&dir.join("atlas.json")).unwrap();
+    cfg.tick_interval = Duration::from_secs(1);
+    cfg.max_ticks = 45;
+    cfg.atlas_path = Some(dir.join("atlas.json"));
+    let log_path = dir.join("watch.ndjson");
+    let sink = crate::telemetry::LogSink::spawn(&log_path, "gmind-daemon").unwrap();
+    let signals = Arc::clone(&game.signals);
+    game.mock.set_holds_lease(false);
+    let options = RunOptions {
+        log: Some(sink.clone()),
+        ..RunOptions::by(LocalOverlay::default())
+    };
+    let _ = game
+        .share(async |link| {
+            let mut client = LoggingClient::new(link, sink.clone());
+            Box::pin(run_arbiter_daemon_session(
+                &mut client,
+                &cfg,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            ))
+            .await
+        })
+        .await;
+    sink.flush();
+    let log = decisions(&log_path);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !game.engaged.is_empty()
+            || named(&log, "escape_shade_choice")
+                .iter()
+                .any(|c| c["leap"] == json!(true)),
+        "open-sunlight escape inside large bounding sphere with online Leap must count as outdoors and engage Leap: choices={:?}",
+        named(&log, "escape_shade_choice")
+    );
+
+    // 2. Ship shaded between the structure's walls (inside the same bounding sphere, with an
+    //    online Leap fitted and another player nearby) MUST still count as indoors so the daemon
+    //    never fires a Company escape Leap into the walls.
+    let mut indoors_game = LeapGame::new(start, [500_000.0, 0.0, 9e4], 0.0);
+    // Rock directly sunward (500 m away, radius 200 m) places the ship in real shade between the walls.
+    (indoors_game.rock, indoors_game.rock_hull) = (Some(([499_500.0, 0.0, 0.0], 200.0)), None);
+    (indoors_game.sun_k, indoors_game.sunny_k, indoors_game.shade_k) = (666.2, 505.0, 2.7);
+    indoors_game.ship.internal_k = 120.0;
+    indoors_game.set_leap_speed(2_061.0);
+    indoors_game.players = vec![("Raider", [500_000.0, 2_000.0, 0.0], [0.0; 3])];
+    indoors_game.mock.set_default("list_collision_objects", enclosing);
+    let (dir2, _) = in_folder("creche_indoors_between_walls");
+    let (_, _) = Box::pin(watch_session(&mut indoors_game, &dir2, 15, None))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir2);
+    assert!(
+        indoors_game.engaged.is_empty(),
+        "shaded ship between walls inside enclosing structure must count as indoors and never fire an escape Leap: {:?}",
+        indoors_game.engaged
+    );
+}
+
 
 
 
