@@ -423,6 +423,9 @@ fn ship_command_to_wire_calls(
         ShipCommand::SwitchGun { module_ids, online } => {
             module_ids.iter().map(|id| ("set_module_online", json!({"module_id": id, "online": online}))).collect()
         }
+        ShipCommand::SwitchChistaOffline { module_ids, .. } => {
+            module_ids.iter().map(|id| ("set_module_online", json!({"module_id": id, "online": false}))).collect()
+        }
         ShipCommand::CastAbort => vec![("cast_abort", json!({}))],
         ShipCommand::CancelDocking => vec![("cancel_docking", json!({}))],
         ShipCommand::Undock => vec![("undock", json!({}))],
@@ -494,6 +497,7 @@ fn command_label(cmd: &ShipCommand) -> &'static str {
         ShipCommand::Stop => "Stop",
         ShipCommand::SetShipPower { .. } => "SetShipPower",
         ShipCommand::SwitchGun { .. } => "SwitchGun",
+        ShipCommand::SwitchChistaOffline { .. } => "SwitchChistaOffline",
         ShipCommand::CastAbort => "CastAbort",
         ShipCommand::CancelDocking => "CancelDocking",
         ShipCommand::Undock => "Undock",

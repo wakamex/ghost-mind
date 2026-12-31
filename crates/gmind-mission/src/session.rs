@@ -832,6 +832,7 @@ const PARKING: &str = "P1:park";
 const HOLDING: &str = "P1:hold";
 const SHIELDING: &str = "P1:shield";
 const DROPPING: &str = "P1:drop";
+const CHISTA_OFFLINE: &str = "P1:chista";
 /// How long after it was switched on the loop looks for the gun at every tick until it is online. The game takes one to
 /// two seconds.
 const GUN_SHOWS: Duration = Duration::from_secs(10);
@@ -1852,6 +1853,7 @@ fn is_fuel_guard_resource_refusal(error: &str) -> bool {
 fn waits_for(goal_id: &str) -> RangeInclusive<Duration> {
     match goal_id {
         ESCAPE_POWER | PARKING | HOLDING | SHIELDING => Duration::ZERO..=Duration::from_secs(5),
+        CHISTA_OFFLINE => Duration::from_secs(2)..=Duration::from_secs(30),
         REFINING => REFUSED_FOR,
         _ if goal_id.starts_with("P1:") => Duration::ZERO..=Duration::from_secs(60),
         _ => Duration::ZERO..=Duration::ZERO,
@@ -2393,6 +2395,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         self.watch_step_mismatch(&tick, is_parking, feral_fighting);
         Box::pin(self.watch_check_in(&tick, is_parking)).await;
         self.watch_shield(&mut tick);
+        if !is_parking && !feral_fighting && !orphan_cast_active && !rejoin_holding && !swap_pending_pre {
+            self.watch_chista(&mut tick);
+        }
         self.hold_refused(&mut tick);
         self.log_mode(&tick.world);
         self.watch_loss_forecast(&tick);
@@ -8191,7 +8196,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let refusals = &mut self.ship.refusals;
         let drop_pending = !self.state.drop_after_refine.is_empty();
         refusals.retain(|goal_id| {
-            matches!(goal_id, REFINING | FUEL_PRINT | SLUG_PRINT)
+            matches!(goal_id, REFINING | FUEL_PRINT | SLUG_PRINT | CHISTA_OFFLINE)
                 || (goal_id == DROPPING && drop_pending)
                 || tick.orders.iter().any(|order| order.goal_id == goal_id)
         });
@@ -8818,6 +8823,47 @@ impl<'a, G: GhostClient> Session<'a, G> {
         // back where it would leave otherwise.
         let goal_id = "P0:gun".into();
         tick.orders.push(CommandProposal { priority: 0, goal_id, resource: ResourceSlot::MinerOrWeapon, command, reason: switch.why });
+    }
+
+    /// Checks each newly seen hull (`ship_item_id`) once for an online CHISTA module (type 99274)
+    /// and schedules taking it offline at lowest priority so mission starts are never delayed.
+    fn watch_chista(&mut self, tick: &mut Tick) {
+        if self.daemon.is_none()
+            || self.escape.active
+            || self.signals.needs_answers()
+            || self.signals.is_cloaked()
+            || self.ship.flown_by_hand
+        {
+            return;
+        }
+        let Some(ship_item_id) = self.polls.ship_item_id().filter(|&id| id != 0) else {
+            return;
+        };
+        if self.state.chista_checked_hulls.contains(&ship_item_id) {
+            return;
+        }
+        let Some(modules) = self.polls.cached_modules() else {
+            return;
+        };
+        let Some(module_ids) = ghost_world::wire::online_chista_module_ids(modules) else {
+            return;
+        };
+        if module_ids.is_empty() {
+            self.state.chista_checked_hulls.insert(ship_item_id);
+            self.save();
+            return;
+        }
+        let reason = format!(
+            "take CHISTA (type {}) offline once on newly seen hull {ship_item_id}",
+            ghost_world::wire::CHISTA_TYPE_ID
+        );
+        tick.orders.push(CommandProposal {
+            priority: u8::MAX,
+            goal_id: CHISTA_OFFLINE.into(),
+            resource: ResourceSlot::ShipSystem,
+            command: ShipCommand::SwitchChistaOffline { ship_item_id, module_ids },
+            reason,
+        });
     }
 
     /// Engages closing or attacking ferals when `assess_ferals` chose `fight` outside `EscapeMode`
@@ -10375,11 +10421,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             && tick.world.snap.heat_grace < 0.7
             && winners.iter().any(|w| matches!(w.command, ShipCommand::EscapeCast));
         winners.sort_by_key(|win| {
+            let is_chista = matches!(win.command, ShipCommand::SwitchChistaOffline { .. });
             let is_to_fit = matches!(win.command, ShipCommand::CollectCraft { fit: true, .. });
             let not_beside = refuels(win) || is_to_fit || self.refused_beside.contains(&win.goal_id);
             let defer_salve = escape_cast_first
                 && matches!(&win.command, ShipCommand::UseConsumable { type_name } if type_name == "Thermal Salve");
-            (defer_salve, step_waits && takes_long(win), win.priority > 1 && !not_beside)
+            (is_chista, defer_salve, step_waits && takes_long(win), win.priority > 1 && !not_beside)
         });
         if let Some(log) = &self.options.log {
             let mining = self.polls.cached_beam_state.as_ref().is_some_and(|b| b["firing"] == true);
@@ -10397,9 +10444,38 @@ impl<'a, G: GhostClient> Session<'a, G> {
         if self.escape.active && self.escape_route.is_some() && !tick.world.ws.leaping && self.client.holds_lease() {
             self.advance_escape_route(&tick.world).await;
         }
+        let mut skip_chista_this_tick = false;
         for win in winners {
+            if let ShipCommand::SwitchChistaOffline { ship_item_id, .. } = &win.command
+                && (skip_chista_this_tick
+                    || self.escape.active
+                    || self.signals.needs_answers()
+                    || self.signals.is_cloaked()
+                    || self.ship.leap.is_some()
+                    || self.last_live_ship_item_id != Some(*ship_item_id))
+            {
+                continue;
+            }
             let is_escape_cast = matches!(win.command, ShipCommand::EscapeCast);
+            let changes_system_or_hull = matches!(
+                &win.command,
+                ShipCommand::ExecuteStep { step, .. }
+                    if matches!(
+                        step.as_ref(),
+                        Step::Cast { .. }
+                            | Step::LaidCast { .. }
+                            | Step::DuoCast { .. }
+                            | Step::StaticCast { .. }
+                            | Step::GoHome { .. }
+                            | Step::Jump { .. }
+                            | Step::BoardShip { .. }
+                            | Step::Undock { .. }
+                    )
+            ) || matches!(win.command, ShipCommand::Undock);
             let ok = self.execute(win, &mut tick).await;
+            if !ok || changes_system_or_hull {
+                skip_chista_this_tick = true;
+            }
             if is_escape_cast && ok {
                 break;
             }
@@ -11545,6 +11621,29 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     json!({"online": online, "reason": win.reason, "guns": switched.len(), "module_ids": switched}),
                 );
             }
+            ShipCommand::SwitchChistaOffline { ship_item_id, module_ids } => {
+                let switched: Vec<Value> = found["switched"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| module_ids.clone());
+                self.state.chista_checked_hulls.insert(*ship_item_id);
+                if let Some(online) = self.state.online_modules_by_ship.get_mut(ship_item_id) {
+                    let switched_u64: HashSet<u64> = switched
+                        .iter()
+                        .filter_map(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .collect();
+                    online.retain(|id| !switched_u64.contains(id));
+                }
+                self.polls.invalidate_modules();
+                options.log_decision(
+                    "chista_offline",
+                    json!({
+                        "ship_item_id": ship_item_id,
+                        "module_ids": switched,
+                        "reason": win.reason,
+                    }),
+                );
+            }
             ShipCommand::UseConsumable { type_name } if type_name.eq_ignore_ascii_case("Thermal Salve") => {
                 let what = json!({"goal_id": win.goal_id, "type": type_name, "reason": win.reason});
                 options.log_decision("salve", what);
@@ -11744,6 +11843,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             return;
         }
         if is_own(&win.goal_id) {
+            if win.goal_id == CHISTA_OFFLINE {
+                self.options.log_decision(
+                    "chista_offline_refused",
+                    json!({"error": error}),
+                );
+                self.polls.invalidate_modules();
+            }
             if win.goal_id == "P1:fuel_guard" && is_fuel_guard_resource_refusal(error) {
                 let cargo_tenths =
                     (self.polls.cached_cargo_fuel_kg().unwrap_or(0.0) * 10.0).round() as i64;

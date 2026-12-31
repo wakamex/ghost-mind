@@ -1184,3 +1184,144 @@ async fn waiting_at_home_prints_fuel_until_tank_is_full_and_slugs_go_first_where
     let _ = std::fs::remove_dir_all(&dir);
     assert!(game.printer.borrow().started.is_empty(), "away from home without keep_ready_kg must not print");
 }
+
+#[tokio::test(start_paused = true)]
+async fn chista_is_taken_offline_once_per_new_hull_without_holding_up_missions() {
+    let chista_calls = |game: &LeapGame| -> Vec<Value> {
+        game.mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online")
+            .map(|c| c.arguments.clone())
+            .collect()
+    };
+    let with_chista = |game: &mut LeapGame, mod_id: u64, online: bool| {
+        let mut mods = game.fitted();
+        mods.push(json!({
+            "module_id": mod_id,
+            "type_id": ghost_world::wire::CHISTA_TYPE_ID,
+            "type_name": "CHISTA",
+            "online": online,
+        }));
+        game.mock.set_default("list_modules", json!({"modules": mods}));
+        game.mock.set_default("set_module_online", json!({"ok": true}));
+    };
+
+    // 1. Spawn with CHISTA online -> exactly one set_module_online(false), hull persisted.
+    let dir = temp_dir("chista_once_per_hull");
+    let (mut game, _) = game_at_rest();
+    game.ship.item_id = 5001;
+    with_chista(&mut game, 9901, true);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 5, None)).await.unwrap();
+    assert_eq!(
+        chista_calls(&game),
+        vec![json!({"module_id": 9901, "online": false})],
+        "expected exactly one offline call on newly seen hull"
+    );
+    assert_eq!(named(&log, "chista_offline").len(), 1);
+    assert!(state.chista_checked_hulls.contains(&5001));
+
+    // 2. Pilot switches CHISTA back on by hand on the same hull (even after a daemon restart) -> stays on.
+    let (mut same_hull, _) = game_at_rest();
+    same_hull.ship.item_id = 5001;
+    with_chista(&mut same_hull, 9901, true);
+    let (state, log) = Box::pin(watch_session(&mut same_hull, &dir, 5, None)).await.unwrap();
+    assert!(
+        chista_calls(&same_hull).is_empty(),
+        "manually re-enabled CHISTA on already checked hull must stay on: {:?}",
+        chista_calls(&same_hull)
+    );
+    assert_eq!(named(&log, "chista_offline").len(), 1);
+    assert!(state.chista_checked_hulls.contains(&5001));
+
+    // 3. New hull (respawn / boarding another hull -> new ship_item_id) -> taken offline once on new hull.
+    let (mut new_hull, _) = game_at_rest();
+    new_hull.ship.item_id = 5002;
+    with_chista(&mut new_hull, 9902, true);
+    let (state, log) = Box::pin(watch_session(&mut new_hull, &dir, 5, None)).await.unwrap();
+    assert_eq!(
+        chista_calls(&new_hull),
+        vec![json!({"module_id": 9902, "online": false})],
+        "expected one offline call on new hull"
+    );
+    assert_eq!(named(&log, "chista_offline").len(), 2);
+    assert!(state.chista_checked_hulls.contains(&5001));
+    assert!(state.chista_checked_hulls.contains(&5002));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 4. Spawn with CHISTA already offline or not fitted -> 0 calls, hull still recorded checked.
+    for (tag, fit_offline) in [("chista_already_offline", true), ("chista_not_fitted", false)] {
+        let dir = temp_dir(tag);
+        let (mut game, _) = game_at_rest();
+        game.ship.item_id = 5010;
+        if fit_offline {
+            with_chista(&mut game, 9910, false);
+        } else {
+            game.mock.set_default("set_module_online", json!({"ok": true}));
+        }
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 4, None)).await.unwrap();
+        assert!(chista_calls(&game).is_empty(), "{tag}: unexpected set_module_online");
+        assert!(named(&log, "chista_offline").is_empty(), "{tag}");
+        assert!(state.chista_checked_hulls.contains(&5010), "{tag}");
+
+        // Switching CHISTA on later on the same hull stays on.
+        let (mut later, _) = game_at_rest();
+        later.ship.item_id = 5010;
+        with_chista(&mut later, 9910, true);
+        let _ = Box::pin(watch_session(&mut later, &dir, 4, None)).await.unwrap();
+        assert!(chista_calls(&later).is_empty(), "{tag}: later manual enable must stay on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5. Mission on stack starts without waiting, and a refusal retries later and succeeds.
+    let dir = temp_dir("chista_mission_and_refusal");
+    let (mut game, _) = game_at_rest();
+    game.ship.item_id = 5020;
+    with_chista(&mut game, 9920, true);
+    game.mock.push_error(
+        "set_module_online",
+        GameError::new(-32000, "game_error", "ship merge is still saving"),
+    );
+    let mission = json!([{"do": "travel", "point": [501_505.0, 200.0, 0.0]}]).to_string();
+    put_on_stack(&dir, &mission);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 15, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(named(&log, "mission_done").len(), 1, "mission must complete without waiting");
+    assert_eq!(named(&log, "chista_offline_refused").len(), 1, "initial refusal must be logged");
+    assert_eq!(named(&log, "chista_offline").len(), 1, "retry after refusal must succeed");
+    assert!(state.chista_checked_hulls.contains(&5020));
+    assert!(
+        !game.flown_from.is_empty() && game.flown_from[0].0 < 1.0,
+        "mission flight must start on tick 1 without waiting for CHISTA: flown_from={:?}",
+        game.flown_from
+    );
+    assert_eq!(
+        chista_calls(&game),
+        vec![
+            json!({"module_id": 9920, "online": false}),
+            json!({"module_id": 9920, "online": false}),
+        ],
+        "expected one refused attempt then one successful retry"
+    );
+
+    // 6. A ShipSystem mission step beats CHISTA in arbitration on tick 1, then CHISTA runs next.
+    let dir = temp_dir("chista_yields_ship_system");
+    let (mut game, _) = game_at_rest();
+    game.ship.item_id = 5021;
+    with_chista(&mut game, 9921, true);
+    let ship_step = json!([{"do": "set_module_online", "module": "Leap", "online": true}]).to_string();
+    put_on_stack(&dir, &ship_step);
+    let (state, log) = Box::pin(watch_session(&mut game, &dir, 6, None)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(named(&log, "mission_done").len(), 1);
+    assert_eq!(named(&log, "chista_offline").len(), 1);
+    assert!(state.chista_checked_hulls.contains(&5021));
+    assert_eq!(
+        chista_calls(&game),
+        vec![
+            json!({"module_id": 102, "online": true}),
+            json!({"module_id": 9921, "online": false}),
+        ],
+        "mission ShipSystem step must run before CHISTA offline"
+    );
+}

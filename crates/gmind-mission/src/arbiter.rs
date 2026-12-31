@@ -158,6 +158,11 @@ pub enum ShipCommand {
         module_ids: Vec<Value>,
         online: bool,
     },
+    /// Switches fitted online CHISTA module(s) (type 99274) offline once on a newly seen hull.
+    SwitchChistaOffline {
+        ship_item_id: u64,
+        module_ids: Vec<Value>,
+    },
     /// A step of a mission that takes the ship, see `runner::execute_step`.
     ExecuteStep {
         step: Box<Step>,
@@ -2716,6 +2721,10 @@ pub struct ArbiterState {
     /// fitted modules offline can restore the ship's pre-drop online set automatically on rejoin.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub online_modules_by_ship: BTreeMap<u64, Vec<u64>>,
+    /// Ship hull `ship_item_id`s already checked for a fitted online CHISTA module (type 99274),
+    /// persisted so switching it back on by hand keeps it on for that hull across restarts.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub chista_checked_hulls: BTreeSet<u64>,
     pub updated_ms: u64,
     /// The file that [`ArbiterState::save`] writes to, if there is one.
     #[serde(skip)]
@@ -2754,6 +2763,7 @@ impl Default for ArbiterState {
             raise_shield: None,
             was_disconnected: false,
             online_modules_by_ship: BTreeMap::new(),
+            chista_checked_hulls: BTreeSet::new(),
             updated_ms: now_ms(),
             file: None,
             pending_refine_drop: DropGoods::default(),
@@ -3557,6 +3567,21 @@ async fn execute_arbiter_command_other(
             if switched.is_empty()
                 && let Some(err) = last_err
             {
+                return Err(err);
+            }
+            Ok(json!({"switched": switched}))
+        }
+        ShipCommand::SwitchChistaOffline { module_ids, .. } => {
+            let mut switched = Vec::with_capacity(module_ids.len());
+            let mut last_err = None;
+            for id in module_ids {
+                let order = json!({"module_id": id, "online": false});
+                match client.call("set_module_online", order).await {
+                    Ok(_) => switched.push(id.clone()),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            if let Some(err) = last_err {
                 return Err(err);
             }
             Ok(json!({"switched": switched}))

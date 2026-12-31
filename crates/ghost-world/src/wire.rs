@@ -7,6 +7,36 @@
 
 use serde_json::Value;
 
+/// Item type ID of the CHISTA module.
+pub const CHISTA_TYPE_ID: u64 = 99_274;
+
+/// Returns the `module_id`s of fitted online CHISTA modules (type 99274) in a `list_modules`
+/// response, or `None` when the payload does not contain a `modules` list.
+pub fn online_chista_module_ids(modules_val: &Value) -> Option<Vec<Value>> {
+    let root = modules_val.get("result").unwrap_or(modules_val);
+    let arr = root.get("modules").and_then(Value::as_array)?;
+    let ids = arr
+        .iter()
+        .filter(|m| {
+            m["online"].as_bool() == Some(true)
+                && m["type_id"]
+                    .as_u64()
+                    .or_else(|| m["type_id"].as_str().and_then(|s| s.parse().ok()))
+                    .map_or_else(
+                        || {
+                            m["type_name"]
+                                .as_str()
+                                .or_else(|| m["name"].as_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("chista"))
+                        },
+                        |tid| tid == CHISTA_TYPE_ID,
+                    )
+        })
+        .filter_map(|m| m.get("module_id").filter(|v| !v.is_null()).cloned())
+        .collect();
+    Some(ids)
+}
+
 /// Extracted capability and module ID summary from a `list_modules` response.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FittedModulesSummary {
@@ -504,5 +534,36 @@ mod tests {
         let ab = parse_abilities(&abilities);
         assert_eq!(ab.leap_module_id, Some(json!(1001)));
         assert!(ab.leap_usable);
+    }
+
+    #[test]
+    fn online_chista_module_ids_matches_only_online_type_99274() {
+        let with_online = json!({
+            "modules": [
+                {"module_id": 1001, "type_id": 99_274, "type_name": "CHISTA", "online": true},
+                {"module_id": 1002, "type_id": 99_274, "type_name": "CHISTA", "online": false},
+                {"module_id": 1003, "type_id": 99_274, "type_name": "CHISTA"},
+                {"module_id": 1004, "type_id": 12_345, "type_name": "CHISTA", "online": true},
+                {"module_id": 1005, "type_id": 99_274, "online": true}
+            ]
+        });
+        assert_eq!(online_chista_module_ids(&with_online), Some(vec![json!(1001), json!(1005)]));
+
+        let wrapped = json!({
+            "result": {
+                "modules": [
+                    {"module_id": "2001", "type_id": "99274", "online": true}
+                ]
+            }
+        });
+        assert_eq!(online_chista_module_ids(&wrapped), Some(vec![json!("2001")]));
+
+        let offline_only = json!({
+            "modules": [
+                {"module_id": 1002, "type_id": 99_274, "type_name": "CHISTA", "online": false}
+            ]
+        });
+        assert_eq!(online_chista_module_ids(&offline_only), Some(Vec::new()));
+        assert_eq!(online_chista_module_ids(&json!({})), None);
     }
 }
