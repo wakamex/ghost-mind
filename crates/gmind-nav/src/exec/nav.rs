@@ -803,8 +803,8 @@ pub async fn has_clear_leap_lane_near_structure(
         .is_clear()
 }
 
-/// Like [`fly_point`], optionally requiring a Leap (`require_leap = true`, from `Step::Travel`
-/// `leap: true`). When `require_leap` is set, refuses before leaving shade if the ship has no
+/// Like [`fly_point`], optionally requiring a Leap (`require_leap = true`, from a `flight`
+/// step with `leap: true`). When `require_leap` is set, refuses before leaving shade if the ship has no
 /// online Leap/boosters, lacks a clear Leap lane out of an enclosing structure, or is closer than
 /// `DRILL_LEAP_MIN_M`.
 pub async fn fly_point_with_leap(
@@ -1198,6 +1198,38 @@ pub async fn listed_raiders_at(
 /// The point of a body that is nearest to `here`.
 fn near_side(body: &Sphere, here: Vec3) -> Vec3 {
     add(body.center, scale(safe_unit_toward(body.center, here), body.radius))
+}
+
+/// Refuses a place in the extreme heat of a star.
+pub(crate) async fn keep_off_star(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    place: Vec3,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    let atlas = ctx.options.atlas.as_ref();
+    let (system, here) = (snap.solar_system_id, snap.position);
+    let thermal =
+        crate::exec::gate::resolve_system_star_thermal(client, system, atlas, here, snap.external_k, false).await;
+    let is_fleeing = ctx.options.is_fleeing;
+    crate::exec::gate::check_destination_star_and_heat(&thermal, here, place, 0.0, is_fleeing, "flight")?;
+    Ok(())
+}
+
+/// Refuses a far point for all that [`fly_point`] refuses it for, before the ship sets out on a way round to it.
+pub(crate) async fn check_far_point(
+    client: &mut impl GhostClient,
+    place: Vec3,
+    ctx: &mut ExecContext<'_>,
+) -> Result<()> {
+    let snap = ctx.read(client).await?;
+    ctx.options.check_destination(snap.solar_system_id, place)?;
+    keep_off_star(client, &snap, place, ctx).await?;
+    let company = Box::pin(see_company(client, &snap, &ctx.limits)).await;
+    if let Some(danger) = company.map(|c| c.danger_at(place)).filter(Exposure::must_leave) {
+        return Err(NoWay::too_close(&danger).into());
+    }
+    Box::pin(keep_off_raiders(client, &snap, place, ctx)).await
 }
 
 /// Refuses a place where the raiders around the ship of `snap` could kill it or bring Corruption to its pilot's shell. A
@@ -1797,23 +1829,7 @@ async fn travel_styled_inner(
         let destination = near_side(to, here);
         ctx.options.check_destination(snap.solar_system_id, destination)?;
         if hops == 0 {
-            let thermal = crate::exec::gate::resolve_system_star_thermal(
-                client,
-                snap.solar_system_id,
-                ctx.options.atlas.as_ref(),
-                snap.position,
-                snap.external_k,
-                false,
-            )
-            .await;
-            crate::exec::gate::check_destination_star_and_heat(
-                &thermal,
-                snap.position,
-                destination,
-                0.0,
-                ctx.options.is_fleeing,
-                "travel",
-            )?;
+            keep_off_star(client, &snap, destination, ctx).await?;
         }
         let company = Box::pin(see_company(client, &snap, &ctx.limits)).await;
         let danger_at = |place: Vec3| company.as_ref().map(|c| c.danger_at(place)).filter(Exposure::must_leave);

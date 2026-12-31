@@ -483,7 +483,7 @@ pub async fn ensure_ship_powered(client: &mut impl GhostClient, ctx: &mut ExecCo
     )
 }
 
-/// Executes `Step::Route { outside: true, .. }`: powers on / undocks if needed, finds or derives an
+/// Executes `Step::Flight(FlightTo::Outside { .. })`: powers on / undocks if needed, finds or derives an
 /// exit point outside the enclosing structure, and flies out under sublight without outfitting.
 pub async fn execute_route_outside(
     client: &mut impl GhostClient,

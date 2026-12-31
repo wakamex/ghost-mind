@@ -7,8 +7,8 @@ use crate::exec::ExecContext;
 use crate::exec::flight::{fly_point_guarded, steer_to_object, wait_for_flight_unsuppressed};
 use crate::exec::leap::coast_tau_s;
 use crate::exec::nav::{
-    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, ObstacleBall, Surroundings, WaypointDetourHook, fly_point,
-    order_flight,
+    DetourQuery, DetourReply, MULTIHOP_LEAP_MIN_M, NoWay, ObstacleBall, Surroundings, WaypointDetourHook,
+    check_far_point, fly_point, keep_off_star, order_flight,
 };
 use crate::exec::pace::{Patience, SOON, arrival_due, coast_due, up_to};
 use crate::resolve::{parse_vec3, place_told};
@@ -102,8 +102,32 @@ pub struct CachedSurroundings {
     pub enclosing_only: bool,
 }
 
+/// Flies to a point as a `flight` step does. Where walls stand between, it goes round them: the whole way by the hook's
+/// plan when that is short, and else only up to the last corner, from where a Leap has the way free.
+pub async fn fly_to_point(
+    client: &mut impl GhostClient,
+    point: Vec3,
+    gap_m: f64,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Value> {
+    if ctx.options.detour_hook.is_some() {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let far_m = parse_vec3(&ship["position"]).map_or(0.0, |here| norm(sub(point, here)));
+        if walls_within(client, far_m.max(1_000.0)).await {
+            if far_m < MULTIHOP_LEAP_MIN_M {
+                return fly_route(client, point, gap_m, ctx).await;
+            }
+            check_far_point(client, point, ctx).await?;
+            if let Flight::NoWay(why) = fly_planned_excluding(client, point, END_M, None, true, ctx).await? {
+                return Err(NoWay(why).into());
+            }
+        }
+    }
+    fly_point(client, point, gap_m, ctx).await
+}
+
 /// Flies to a point near or inside a structure. Goes by the hook's plan when there is a hook and something
-/// large around, and leaves the way to the game otherwise. Fails when the hook finds no way.
+/// large around, and leaves the way to [`fly_point`] otherwise. Fails when the hook finds no way.
 pub async fn fly_route(
     client: &mut impl GhostClient,
     point: Vec3,
@@ -111,23 +135,7 @@ pub async fn fly_route(
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     if let Ok(snap) = ctx.read(client).await {
-        let thermal = crate::exec::gate::resolve_system_star_thermal(
-            client,
-            snap.solar_system_id,
-            ctx.options.atlas.as_ref(),
-            snap.position,
-            snap.external_k,
-            false,
-        )
-        .await;
-        crate::exec::gate::check_destination_star_and_heat(
-            &thermal,
-            snap.position,
-            point,
-            0.0,
-            ctx.options.is_fleeing,
-            "route",
-        )?;
+        keep_off_star(client, &snap, point, ctx).await?;
     }
     match fly_planned(client, point, gap_m, ctx).await? {
         Flight::Flown(flown) => Ok(flown),
@@ -3048,7 +3056,8 @@ mod tests {
         let queries = move || {
             let _kept = &dir;
             let asked = std::fs::read_to_string(&asked).unwrap_or_default();
-            asked.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+            // A Leap waits a moment only for the hook, and the end of that can cut a line short.
+            asked.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
         };
         (opts, queries)
     }
@@ -3310,6 +3319,57 @@ mod tests {
                 "run {run}: open-space travel_styled query leaked into asked"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flight_to_a_point_goes_round_the_walls_and_leaps_over_open_space() {
+        let behind = add(DOOR, [0.0, 30_000.0, 0.0]);
+        let ahead = add(START, [0.0, 30_000.0, 0.0]);
+        let shut = || DetourReply::Shut { reason: None };
+        for (case, target, answer, corners, leaps, arrives) in [
+            ("in the next hall", END, way(&[HALL, DOOR, END]), 2, false, true),
+            ("far off, behind walls", behind, way(&[HALL, DOOR, behind]), 2, true, true),
+            ("far off, no wall between", ahead, way(&[ahead]), 0, true, true),
+            ("in the next hall, shut", END, shut(), 0, false, false),
+            ("far off, shut", behind, shut(), 0, false, false),
+        ] {
+            // The hook runs beside the test's clock, so the ship may have to ask more than once.
+            let (opts, _queries) = hook_that_says(vec![answer; 9]);
+            let mut game = ship_in_the_hull();
+            let flown = fly_to_point(&mut game, target, 100.0, &mut ExecContext::new(0.0, &opts)).await;
+            assert_eq!((flown.is_ok(), !game.ship.engaged.is_empty()), (arrives, leaps), "{case}: {flown:?}");
+            let left_m = norm(sub(game.ship.position, if arrives { target } else { START }));
+            assert!(left_m <= 150.0, "{case}: {left_m}");
+            let turned = |corner: &Vec3| game.ship.flown_from.iter().any(|leg| norm(sub(leg.1, *corner)) <= 75.0);
+            assert_eq!([HALL, DOOR].iter().filter(|corner| turned(corner)).count(), corners, "{case}: {:?}", game.ship.flown_from);
+        }
+
+        // What makes the end unsafe is seen before the ship sets out for the first corner.
+        let beside = add(behind, [0.0, 0.0, 2_000.0]);
+        for (why, star, raider) in
+            [("extreme star heat", Some(beside), None), ("raiders are too close to it", None, Some(beside))]
+        {
+            let (mut opts, _queries) = hook_that_says(vec![way(&[HALL, DOOR, behind]); 9]);
+            let mut game = ship_in_the_hull();
+            if let Some(star) = star {
+                let system = game.call("get_ship_state", json!({})).await.unwrap()["solar_system_id"].as_u64().unwrap();
+                let mut atlas = ghost_world::Atlas::default();
+                let sun = json!({"name": "Sun", "kind": "sun", "position": star, "sun_frostline_m": 1.0e6});
+                atlas.system_mut(system).landmarks.push(serde_json::from_value(sun).unwrap());
+                opts.atlas = Some(atlas);
+            }
+            game.ship.raiders.extend(raider.map(|place| ("Armilla", place, [0.0; 3])));
+            let refused = fly_to_point(&mut game, behind, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap_err();
+            assert!(format!("{refused:#}").contains(why), "{refused:#}");
+            assert!(norm(sub(game.ship.position, START)) <= 1.0, "{why}: {:?}", game.ship.position);
+        }
+
+        // Nothing large stands around, so nobody is asked for a way round it.
+        let (opts, queries) = hook_that_says(Vec::new());
+        let mut game = LeapGame::new(START, ahead, 60.0);
+        fly_to_point(&mut game, ahead, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let about_walls = queries().iter().filter(|query| query.saved_site || query.surroundings.is_some()).count();
+        assert_eq!((about_walls, game.engaged.len()), (0, 1));
     }
 
     #[tokio::test(start_paused = true)]

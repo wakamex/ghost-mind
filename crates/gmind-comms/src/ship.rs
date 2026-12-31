@@ -1986,7 +1986,7 @@ mod tests {
                 "seq": i as u64 + 1,
                 "mission": "haul-1",
                 "step_index": 0,
-                "payload": {"goal_id": "haul-1", "step_index": 0, "do": "travel", "reason": "cooldown"},
+                "payload": {"goal_id": "haul-1", "step_index": 0, "do": "flight", "to": "point", "reason": "cooldown"},
             })
             .to_string();
             let rec = Record::of(&line).unwrap_or_else(|| panic!("Record::of dropped operation {name}"));
@@ -2002,7 +2002,7 @@ mod tests {
             "payload": {
                 "goal_id": "haul-1",
                 "step": 0,
-                "do": "travel",
+                "do": "flight", "to": "point",
                 "expected": "moving",
                 "seen": "parked",
                 "for_s": 25.0,

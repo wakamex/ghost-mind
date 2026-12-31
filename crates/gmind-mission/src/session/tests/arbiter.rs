@@ -84,7 +84,7 @@ async fn arbiter_daemon_runs_foreground_travel_and_background_craft_concurrently
     let stack_path = dir.join("stack.toml");
     let travel_path = dir.join("travel.json");
     let craft_path = dir.join("craft.json");
-    let travel = r#"[{"do": "travel", "point": [50000.0, 0.0, 0.0], "gap": 50.0}]"#;
+    let travel = r#"[{"do": "flight", "to": "point", "point": [50000.0, 0.0, 0.0], "gap": 50.0}]"#;
     let craft = r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 77, "runs": 1}]"#;
     std::fs::write(&travel_path, declared(travel)).unwrap();
     std::fs::write(&craft_path, declared(craft)).unwrap();
@@ -476,7 +476,7 @@ async fn emergency_park_preempts_missions_flies_to_nearest_shade_and_holds() {
     let status_path = dir.join("daemon.status.json");
     let stack_path = dir.join("stack.toml");
     let travel_path = dir.join("travel.json");
-    std::fs::write(&travel_path, declared(r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
+    std::fs::write(&travel_path, declared(r#"[{"do": "flight", "to": "point", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -671,7 +671,7 @@ async fn arbiter_drops_failing_goal_with_goal_failed_and_reconciles_stack_remova
     let bad_cast = dir.join("bad_cast.json");
     let keep_travel = dir.join("keep_travel.json");
     std::fs::write(&bad_cast, declared(r#"[{"do": "cast", "point": [100000.0, 0.0, 0.0]}]"#)).unwrap();
-    std::fs::write(&keep_travel, declared(r#"[{"do": "travel", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
+    std::fs::write(&keep_travel, declared(r#"[{"do": "flight", "to": "point", "point": [90000.0, 0.0, 0.0]}]"#)).unwrap();
     crate::stack::save_stack_file(
         &stack_path,
         &crate::stack::StackFile {
@@ -1249,7 +1249,7 @@ async fn bingo_fuel_with_home_mission_route_queues_go_home_automatically() {
     let st = ArbiterState::load(&dir.join("daemon_state.json")).unwrap();
     assert!(
         st.goals.iter().any(|g| g.id == "bingo-home"
-            && matches!(&g.goal, GoalKind::DelegatedStep { step, .. } if matches!(step.as_ref(), Step::GoHome { .. }))),
+            && matches!(&g.goal, GoalKind::DelegatedStep { step, .. } if matches!(step.as_ref(), Step::Flight(FlightTo::Home { .. })))),
         "expected bingo-home GoHome goal in daemon_state.json: {:?}",
         st.goals
     );
@@ -2691,7 +2691,7 @@ async fn displaced_mission_persists_failed_state_and_error_for_stack_list() {
     let mut game = game_in_sunlight(777.0);
     game.hits = vec![(3.0, 40.0)];
     let mission = json!([
-        {"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false},
+        {"do": "flight", "to": "point", "point": [501_505.0, 0.0, -60_000.0]},
         {"do": "wait", "seconds": 300}
     ])
     .to_string();
@@ -2815,7 +2815,7 @@ async fn daemon_refuses_harvest_cast_before_casting_when_only_non_ore_dedicated_
     let mission = json!([
         {"do": "cast", "point": [1_000_000.0, 0.0, 0.0]},
         {"do": "harvest", "kind": "Spar", "max_cuts": 1},
-        {"do": "shade"}
+        {"do": "flight", "to": "shade"}
     ])
     .to_string();
     put_on_stack(&dir, &mission);
@@ -2906,7 +2906,7 @@ async fn daemon_refuses_go_home_without_destination_before_step_one() {
     let dir = temp_dir("go_home_missing_dest");
     let mission = json!([
         {"do": "cast", "point": [1_000_000.0, 0.0, 0.0]},
-        {"do": "go_home"}
+        {"do": "flight", "to": "home"}
     ])
     .to_string();
     put_on_stack(&dir, &mission);

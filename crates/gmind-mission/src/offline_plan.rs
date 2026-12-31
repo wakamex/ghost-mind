@@ -16,7 +16,7 @@ use crate::safety::{
     SafetySnapshot, read_leap_ship_params, read_safety_snapshot, read_ship_thermal_model,
 };
 use crate::stack::{StackedMission, merge_mission_stack, vet};
-use crate::step::{Step, Target};
+use crate::step::{FlightTo, Step, Target};
 use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::Atlas;
 use ghost_world::leap::{LeapShipParams, simulate_leap_leg};
@@ -464,7 +464,7 @@ fn cargo_has_item(cargo: &Value, name: &str) -> bool {
 fn step_may_supply_cargo(step: &Step) -> bool {
     matches!(
         step,
-        Step::Dock { take: true, .. }
+        Step::Flight(FlightTo::Dock { take: true, .. })
             | Step::LootNearby { .. }
             | Step::TakeNearby { .. }
             | Step::CanTake { .. }
@@ -755,21 +755,14 @@ pub async fn plan_from_log(
         let mut notes: Vec<String> = Vec::new();
 
         match &ps.step {
-            Step::Route { point: Some(pt), .. } | Step::Travel { point: Some(pt), .. } => {
-                let (is_route, req_leap, wants_shade) = match &ps.step {
-                    Step::Route { .. } => (true, false, false),
-                    Step::Travel { leap, shade, .. } => {
-                        (false, *leap == Some(true), *shade == Some(true))
-                    }
-                    _ => unreachable!(),
-                };
+            Step::Flight(FlightTo::Point { point: pt, gap, leap, .. }) => {
+                let req_leap = *leap == Some(true);
                 let label = format!(
                     "{step_kind} [{:.0}, {:.0}, {:.0}]",
                     pt[0], pt[1], pt[2]
                 );
                 let dist_m = cursor_pos.map(|from| norm(sub(*pt, from)));
-                let dest_shaded =
-                    wants_shade || is_known_atlas_shade(options.atlas.as_ref(), cursor_sys, *pt);
+                let dest_shaded = is_known_atlas_shade(options.atlas.as_ref(), cursor_sys, *pt);
                 let dest_ext_k = if dest_shaded {
                     notes.push("destination is shaded".to_owned());
                     Some(SHADOW_TEMP_K)
@@ -837,8 +830,7 @@ pub async fn plan_from_log(
                 let has_leap = ship_params.has_online_leap && ship_params.online_boosters > 0;
                 let hot_sun = snap.overheat_at_k > 0.0
                     && leg_sunlit_k.is_some_and(|k| k >= snap.overheat_at_k);
-                let use_leap = !is_route
-                    && has_leap
+                let use_leap = has_leap
                     && dist_m.is_some_and(|d| {
                         req_leap && d >= DRILL_LEAP_MIN_M
                             || d >= MULTIHOP_LEAP_MIN_M
@@ -913,12 +905,7 @@ pub async fn plan_from_log(
                         notes.push(msg.clone());
                         unresolved_steps.push(msg);
                     }
-                    let step_gap_m = match &ps.step {
-                        Step::Travel { gap, .. } | Step::Route { gap, .. } => {
-                            gap.unwrap_or(50.0).max(0.0)
-                        }
-                        _ => 50.0,
-                    };
+                    let step_gap_m = gap.unwrap_or(50.0).max(0.0);
                     let th_legs = if let Some(d) = dist_m {
                         point_flight_heat_legs(
                             &ship_params,
@@ -993,7 +980,7 @@ pub async fn plan_from_log(
                     notes,
                 });
             }
-            Step::Travel { target: Some(target), shade, .. } => {
+            Step::Flight(FlightTo::Object { target, shade, .. }) => {
                 let target_label = format_target_label(target);
                 let label = format!("{step_kind} {target_label}");
                 notes.push(format!(
@@ -1003,8 +990,8 @@ pub async fn plan_from_log(
                 covered = *shade == Some(true);
                 legs.push(unresolved_leg(ps, label, None, None, 0, notes));
             }
-            Step::Route { outside: true, .. } => {
-                let label = "route outside".to_owned();
+            Step::Flight(FlightTo::Outside { .. }) => {
+                let label = "flight outside".to_owned();
                 notes.push("structure exit path requires live collision/detour geometry".to_owned());
                 unresolved_steps.push(format!("step {}: {label} (live structure exit)", ps.index));
                 covered = false;
@@ -1204,7 +1191,7 @@ pub async fn plan_from_log(
                 covered = false;
                 legs.push(non_flight_leg(ps, label, None, 0, notes));
             }
-            Step::Shade { radius, .. } => {
+            Step::Flight(FlightTo::Shade { radius, .. }) => {
                 if temp_known && covered {
                     legs.push(non_flight_leg(
                         ps,
@@ -1349,7 +1336,7 @@ pub async fn plan_from_log(
                     }
                 }
             }
-            Step::Dock { target, stay, .. } => {
+            Step::Flight(FlightTo::Dock { target, stay, .. }) => {
                 let target_label = format_target_label(target);
                 let label = format!("dock {target_label}");
                 covered = *stay;
@@ -1410,7 +1397,7 @@ pub async fn plan_from_log(
                 unresolved_steps.push(format!("step {}: {label} (live wreck fields)", ps.index));
                 legs.push(unresolved_leg(ps, label, None, None, leg_salves, notes));
             }
-            Step::GoHome { system_id, point, shade, .. } => {
+            Step::Flight(FlightTo::Home { system_id, point, shade, .. }) => {
                 let target_sys = (*system_id).or(options.overlay.fuel.home_system_id);
                 let label = match target_sys {
                     Some(id) => format!("go_home system {id}"),
@@ -2018,7 +2005,7 @@ mod tests {
         std::fs::write(&ok_log, sample_log_lines(start, 60.0, 2.7, true, 5, 600.0)).unwrap();
         let ok_mission = mission_from_steps(
             "shaded_leap",
-            json!([{"do": "travel", "point": shade_dest}]),
+            json!([{"do": "flight", "to": "point", "point": shade_dest}]),
         );
         let opts = RunOptions { atlas: Some(atlas.clone()), ..RunOptions::default() };
         let ok_report = plan_from_log(&ok_log, &ok_mission, &opts).await.unwrap();
@@ -2030,13 +2017,16 @@ mod tests {
         assert!(ok_report.missing_hardware.is_empty());
         assert!(ok_report.missing_telemetry.is_empty());
 
-        // 2. Hot sunlit 15 km route on sublight engines with 0 salves -> refused by trip_heat with
+        // 2. Hot sunlit 15 km flight of a ship without a Leap and with 0 salves -> refused by trip_heat with
         //    consistent Salve count (no double-counting the same leg).
         let hot_log = dir.path().join("ship_hot.ndjson");
-        std::fs::write(&hot_log, sample_log_lines(start, 350.0, 680.0, true, 0, 400.0)).unwrap();
+        let no_leap = sample_log_lines(start, 350.0, 680.0, true, 0, 400.0)
+            .replace("Leap Twin Booster", "Thruster")
+            .replace("\"Leap\"", "\"Thruster\"");
+        std::fs::write(&hot_log, no_leap).unwrap();
         let hot_mission = mission_from_steps(
             "hot_crawl",
-            json!([{"do": "route", "point": hot_dest}]),
+            json!([{"do": "flight", "to": "point", "point": hot_dest}]),
         );
         let hot_report = plan_from_log(&hot_log, &hot_mission, &opts).await.unwrap();
         assert!(!hot_report.feasible, "hot 15 km sublight crawl with 0 salves must be refused");
@@ -2058,8 +2048,8 @@ mod tests {
         let cast_mission = mission_from_steps(
             "home_cast",
             json!([
-                {"do": "route", "point": [1.0e10, 800.0, 0.0]},
-                {"do": "dock", "target": {"type": "Access Dock"}, "take": true},
+                {"do": "flight", "to": "point", "point": [1.0e10, 800.0, 0.0]},
+                {"do": "flight", "to": "dock", "target": {"type": "Access Dock"}, "take": true},
                 {"do": "install", "type": "Gravity Sensor"},
                 {"do": "cast", "gate_to": "SYS-NEXT"},
                 {"do": "jump", "gate_to": "SYS-NEXT"}
@@ -2111,7 +2101,7 @@ mod tests {
             "harvest_home",
             json!([
                 {"do": "harvest", "kind": "Nickel-iron", "max_cuts": 3},
-                {"do": "go_home", "system_id": 43}
+                {"do": "flight", "to": "home", "system_id": 43}
             ]),
         );
         let hh_rep = plan_from_log(&hot_log, &harvest_home, &opts).await.unwrap();
@@ -2127,7 +2117,7 @@ mod tests {
             .map(str::to_owned)
             .collect();
         std::fs::write(&no_temp, no_temp_lines.join("\n")).unwrap();
-        let to_shade = mission_from_steps("to_shade", json!([{"do": "travel", "point": shade_dest}]));
+        let to_shade = mission_from_steps("to_shade", json!([{"do": "flight", "to": "point", "point": shade_dest}]));
         let nt_rep = plan_from_log(&no_temp, &to_shade, &opts).await.unwrap();
         assert!(!nt_rep.feasible && !nt_rep.ship.temp_known && !nt_rep.ship.shaded, "{nt_rep:?}");
         assert!(nt_rep.missing_telemetry.iter().any(|m| m.contains("get_temperature")), "{nt_rep:?}");
@@ -2143,7 +2133,7 @@ mod tests {
         std::fs::write(&no_mods, no_mods_lines.join("\n")).unwrap();
         let cast_gate = mission_from_steps(
             "cast_gate",
-            json!([{"do": "cast", "gate_to": "SYS-NEXT"}, {"do": "shade"}]),
+            json!([{"do": "cast", "gate_to": "SYS-NEXT"}, {"do": "flight", "to": "shade"}]),
         );
         let nm_rep = plan_from_log(&no_mods, &cast_gate, &opts).await.unwrap();
         assert!(!nm_rep.feasible && !nm_rep.ship.modules_known && !nm_rep.ship.has_online_leap, "{nm_rep:?}");
@@ -2232,7 +2222,7 @@ mod tests {
         std::fs::write(&ok_log, sample_log_lines(start, 60.0, 2.7, true, 5, 400.0)).unwrap();
         let unknown_gate = mission_from_steps(
             "unknown_gate",
-            json!([{"do": "cast", "gate_to": "SYS-MISSING"}, {"do": "shade"}]),
+            json!([{"do": "cast", "gate_to": "SYS-MISSING"}, {"do": "flight", "to": "shade"}]),
         );
         let ug_rep = plan_from_log(&ok_log, &unknown_gate, &opts).await.unwrap();
         assert!(!ug_rep.feasible, "cast with unknown landing temp must not report OK: {ug_rep:?}");
@@ -2255,7 +2245,7 @@ mod tests {
         assert!(nf_rep.missing_telemetry.iter().any(|m| m.contains("fuel level unknown")), "{nf_rep:?}");
         assert!(!nf_rep.feasible, "unknown fuel with nonzero Leap burn must not report OK: {nf_rep:?}");
 
-        // 8. Step::Shade offline behavior:
+        // 8. A flight to shade offline behavior:
         //    (a) Sunlit ship with no shade in atlas -> unresolved + refused (never "verified shade" / OK).
         let mut noshade_atlas = Atlas::default();
         let ns_sys = noshade_atlas.system_mut(42);
@@ -2263,7 +2253,7 @@ mod tests {
         ns_sys.stars = vec![[0.0, 0.0, 0.0]];
         ns_sys.frostline_m = Some(1.0e10 * (680.0_f64 / 150.0).powi(2));
         let noshade_opts = RunOptions { atlas: Some(noshade_atlas), ..RunOptions::default() };
-        let just_shade = mission_from_steps("just_shade", json!([{"do": "shade"}]));
+        let just_shade = mission_from_steps("just_shade", json!([{"do": "flight", "to": "shade"}]));
         let sh_none = plan_from_log(&hot_log, &just_shade, &noshade_opts).await.unwrap();
         assert!(!sh_none.feasible, "sunlit shade with empty atlas must not report OK: {sh_none:?}");
         assert!(sh_none.unresolved_steps.iter().any(|u| u.contains("shade")), "{sh_none:?}");
@@ -2347,7 +2337,7 @@ mod tests {
             );
         }
 
-        // 10. Step::Shade excludes atlas shades inside recorded kill zones (falls back to safe
+        // 10. A flight to shade excludes atlas shades inside recorded kill zones (falls back to safe
         //     shade or unresolved_live_target when only kill-zone shades exist).
         let mut kz_atlas = sample_atlas(shade_dest, gate_pt);
         kz_atlas.system_mut(42).record_kill_zone(ghost_world::atlas::AtlasZone {
@@ -2420,7 +2410,7 @@ mod tests {
         let rad_rep = plan_from_log(&hot_log, &just_shade, &rad_opts).await.unwrap();
         assert!(
             (rad_rep.legs[0].distance_m.unwrap_or(0.0) - 220_000.0).abs() < 1.0,
-            "offline Step::Shade must skip shade 40 km from 50 km zone and pick shade 20 km from 10 km zone: {rad_rep:?}"
+            "an offline flight to shade must skip shade 40 km from 50 km zone and pick shade 20 km from 10 km zone: {rad_rep:?}"
         );
 
         let mut live_client = gmind_client::MockClient::new();

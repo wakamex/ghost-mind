@@ -121,7 +121,7 @@ async fn a_shade_goal_goes_on_from_a_place_that_is_in_the_sun_after_all() {
         if tried > 0 {
             game.others = vec![("rock-2", [500_000.0, 0.0, -6_000.0], 60.0)];
         }
-        let (_, log) = watch_game(&mut game, tag, 200, Some(r#"[{"do": "shade"}]"#)).await;
+        let (_, log) = watch_game(&mut game, tag, 200, Some(r#"[{"do": "flight", "to": "shade"}]"#)).await;
         assert_eq!(named(&log, "mission_done").len(), 1, "{tag}: {:?}", named(&log, "arbiter"));
         assert!(game.shaded(), "{tag}: {:?}", game.position);
         assert_eq!(named(&log, "no_shade").len(), tried, "{tag}: {:?}", game.flown_from);
@@ -148,7 +148,7 @@ async fn an_escape_from_company_ends_in_shade_unless_a_goal_flies_on() {
     // The ship leaves the shade of one rock, and is in the sun when they are out of reach.
     let (rock, other) = ([500_000.0, 0.0, 68_000.0], [500_000.0, 0.0, 0.0]);
     let beside = |name, y: f64| (name, [503_000.0, y, 0.0], [0.0; 3]);
-    let goal = r#"[{"do": "travel", "point": [500000.0, 100000.0, 0.0]}]"#;
+    let goal = r#"[{"do": "flight", "to": "point", "point": [500000.0, 100000.0, 0.0]}]"#;
     for (tag, mission, ends) in [
         ("no_goal", None, (vec!["Rest", "Escape", "Rest"], true)),
         ("goal", Some(goal), (vec!["Rest", "Escape", "Mission", "Rest"], false)),
@@ -256,7 +256,7 @@ async fn an_escape_cast_that_arrives_ends_the_contact_it_answered() {
 #[tokio::test(start_paused = true)]
 async fn a_ship_with_nothing_to_get_away_with_goes_on_among_strangers() {
     let place = |z: f64| [4.0e9, 0.0, z];
-    let route = json!([{"do": "travel", "point": place(2_000.0), "gap": 100.0}]).to_string();
+    let route = json!([{"do": "flight", "to": "point", "point": place(2_000.0), "gap": 100.0}]).to_string();
     for (tag, attackers, done) in [("strangers", vec![], 1), ("robber", vec!["Robber"], 0)] {
         let mut game = LeapGame::new(place(0.0), place(2_000.0), 0.0);
         game.strip();
@@ -372,7 +372,7 @@ async fn raiders_who_shoot_end_a_mission_only_when_they_could_kill_the_ship_or_c
         game.fit_cast_gear();
         game.raiders = vec![("Shambler", add(HERE, [0.0, km * 1_000.0, 0.0]), [0.0; 3]); many];
         (game.later, game.untold) = (shots, details);
-        let flight = json!([{"do": "travel", "point": add(HERE, [3_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
+        let flight = json!([{"do": "flight", "to": "point", "point": add(HERE, [3_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
         let (_, log) = watch_game(&mut game, tag, 90, Some(&flight)).await;
         let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
         let (errors, failed) = (named(&log, "goal_error"), named(&log, "goal_failed"));
@@ -398,7 +398,7 @@ async fn a_shot_by_a_ship_that_no_look_has_shown_yet_counts_by_what_the_next_one
     }
     let (far, near): (Change, Change) = (|game| comes(game, 178.5), |game| comes(game, 90.0));
     let wait = json!([{"do": "wait", "seconds": 15}]);
-    let flight = json!([{"do": "travel", "point": [597_000.0, 0.0, 0.0], "gap": 100}]);
+    let flight = json!([{"do": "flight", "to": "point", "point": [597_000.0, 0.0, 0.0], "gap": 100}]);
     for (what, steps) in [("waits", &wait), ("flies", &flight)] {
         for (from, change, stays) in [("far", far, true), ("near", near, false)] {
             for at_s in [2.0, 5.3, 8.1] {
@@ -473,7 +473,7 @@ async fn a_pilot_whose_ship_cannot_get_away_takes_one_inoculation_after_the_othe
 /// A step looks after the pilot's shell by itself.
 #[tokio::test(start_paused = true)]
 async fn a_pilot_takes_an_inoculation_during_a_step_and_the_step_goes_on() {
-    let (far, loot) = (json!({"do": "travel", "point": [561_505.0, 0.0, 0.0]}), json!({"do": "loot_nearby"}));
+    let (far, loot) = (json!({"do": "flight", "to": "point", "point": [561_505.0, 0.0, 0.0]}), json!({"do": "loot_nearby"}));
     for (tag, step, from_s) in [("in_flight", flight_for(40.0), 10.0), ("in_a_leap", far, 10.0), ("looting", loot, 3.0)] {
         let (mut game, _) = game_at_rest();
         game.wrecks = vec![("wreck", "Wreck", add(game.position, [0.0, 1_000.0, 0.0]))];
@@ -497,7 +497,7 @@ async fn a_pilot_takes_an_inoculation_during_a_step_and_the_step_goes_on() {
 async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_still_stops_the_cast() {
     const HERE: Vec3 = [600_000.0, 0.0, 0.0];
     let to = [82e9, 0.0, 0.0];
-    let flight = json!([{"do": "cast", "point": to, "refuel": false}, {"do": "travel", "point": add(to, [0.0, 0.0, 4_100.0])}]);
+    let flight = json!([{"do": "cast", "point": to, "refuel": false}, {"do": "flight", "to": "point", "point": add(to, [0.0, 0.0, 4_100.0])}]);
     let shoots: fn(&mut LeapGame) = |game| {
         game.ship.hull_damage += 26.0;
         game.tell_of_hit("26 from Stranger [TAG] - Cutting Laser - Hits");
@@ -529,7 +529,7 @@ async fn a_player_who_attacks_during_any_cast_is_left_by_leap_while_the_game_sti
 #[tokio::test(start_paused = true)]
 async fn from_its_drill_on_a_mission_leaves_raiders_only_when_they_could_kill_the_ship() {
     // Through the shadow. The raider hits the ship twice while it charges up for the first Leap.
-    let fly = |x: f64| json!({"do": "travel", "point": [x, 0.0, 0.0], "gap": 100});
+    let fly = |x: f64| json!({"do": "flight", "to": "point", "point": [x, 0.0, 0.0], "gap": 100});
     let (wait, drill) = (json!({"do": "wait", "seconds": 20}), json!({"do": "kite_drill", "max_shots": 2}));
     let ends_with_a_lock = json!({"do": "kite_drill", "max_shots": 2, "break_on_lock": true});
     let add_stranger = |game: &mut LeapGame| {
@@ -1199,7 +1199,7 @@ async fn what_is_known_of_one_ship_does_not_hold_for_another_but_a_hit_on_it_cou
 
 #[tokio::test(start_paused = true)]
 async fn a_group_in_the_creche_does_not_stop_the_way_out_though_the_ship_has_a_leap() {
-    for (step, begun) in [(r#"{"do": "creche_exit"}"#, true), (r#"{"do": "shade"}"#, false)] {
+    for (step, begun) in [(r#"{"do": "creche_exit"}"#, true), (r#"{"do": "flight", "to": "shade"}"#, false)] {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
         let beside = |z: f64| [500_000.0, 0.0, z];
         game.players = [("First", 3_000.0), ("Second", 4_000.0), ("Third", 5_000.0)]
@@ -1229,24 +1229,20 @@ async fn the_hold_after_a_landing_is_no_reason_to_leave_a_single_stranger() {
 #[tokio::test(start_paused = true)]
 async fn the_writer_lease_is_held_just_while_the_ship_is_under_way() {
     let (_, there) = game_at_rest();
-    let raw = json!([{"do": "call", "command": "fly_to", "arguments": {
-        "x": there[0], "y": there[1], "z": there[2], "distance": 100
-    }}]);
     // The game would end the flight that a mission leaves behind together with the lease.
-    for (tag, steps) in [("leased", json!([{"do": "travel", "point": there, "gap": 100}])), ("leased_raw", raw)] {
-        let (mut game, _) = game_at_rest();
-        let log = watch_mission_at_10_s(&mut game, tag, steps).await;
-        assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
-        let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{tag}: {:?}", game.leases) };
-        assert!((10.0..12.0).contains(&from_s), "{tag}: held from {from_s} s on");
-        assert!((30.0..45.0).contains(&until_s), "{tag}: held until {until_s} s");
-        let left_m = norm(sub(there, game.position));
-        assert!(left_m < 160.0, "{tag}: ended {left_m:.0} m short");
-    }
+    let steps = json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]);
+    let (mut game, _) = game_at_rest();
+    let log = watch_mission_at_10_s(&mut game, "leased", steps).await;
+    assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
+    let [(from_s, true), (until_s, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
+    assert!((10.0..12.0).contains(&from_s), "held from {from_s} s on");
+    assert!((30.0..45.0).contains(&until_s), "held until {until_s} s");
+    let left_m = norm(sub(there, game.position));
+    assert!(left_m < 160.0, "ended {left_m:.0} m short");
     // It is still under way when the test ends.
     let wait = json!({"do": "wait", "seconds": 600});
     let (mut game, _) = game_at_rest();
-    watch_mission_at_10_s(&mut game, "leased_wait", json!([{"do": "travel", "point": there, "gap": 100}, wait])).await;
+    watch_mission_at_10_s(&mut game, "leased_wait", json!([{"do": "flight", "to": "point", "point": there, "gap": 100}, wait])).await;
     assert!(matches!(game.leases[..], [(_, true)]), "a mission on its way: {:?}", game.leases);
     let (mut game, _) = game_at_rest();
     run_low_on_fuel(&mut game);
@@ -1259,7 +1255,7 @@ async fn the_writer_lease_is_held_just_while_the_ship_is_under_way() {
 async fn a_mission_begins_when_another_program_gives_the_lease_back() {
     let (mut game, there) = game_at_rest();
     game.other_writer_s = (5.0, 20.0);
-    let log = watch_mission_at_10_s(&mut game, "lease_taken", json!([{"do": "travel", "point": there, "gap": 100}])).await;
+    let log = watch_mission_at_10_s(&mut game, "lease_taken", json!([{"do": "flight", "to": "point", "point": there, "gap": 100}])).await;
     let [(from_s, true), (_, false)] = game.leases[..] else { panic!("{:?}", game.leases) };
     assert!((20.0..21.5).contains(&from_s), "held from {from_s} s on");
     let told = named(&log, "lease");
@@ -1334,13 +1330,12 @@ async fn a_ship_is_stopped_when_its_throttle_opens_and_nobody_flies_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_mission_can_open_the_throttle_with_a_raw_call() {
+async fn a_mission_cannot_open_the_throttle_with_a_raw_call() {
     let mut game = game_at_the_edge_of_shade();
-    let call = |command: &str, arguments: Value| json!({"do": "call", "command": command, "arguments": arguments});
-    let steps = json!([call("set_throttle", json!({"fraction": 1.0})), {"do": "wait", "seconds": 20}, call("stop", json!({}))]);
+    let from = game.position;
+    let steps = json!([{"do": "call", "command": "set_throttle", "arguments": {"fraction": 1.0}}, {"do": "wait", "seconds": 20}]);
     let (_, log) = watch_game(&mut game, "raw_throttle", 60, Some(&steps.to_string())).await;
-    assert_eq!((game.stops, named(&log, "mission_done").len()), (1, 1), "{:?}", named(&log, "arbiter"));
-    assert!(game.position[1] > 1_000.0, "{:?}", game.position);
+    assert_eq!((game.position, named(&log, "mission_done").len()), (from, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1363,7 +1358,7 @@ async fn a_ship_that_loses_its_shade_goes_back_in_unless_someone_took_it_elsewhe
     const WAIT: &str = r#"[{"do": "wait", "seconds": 600}]"#;
     // Its Leap ends near enough, so nothing flies the ship any more when the step is over.
     const ELSEWHERE: &str = r#"[
-        {"do": "wait", "seconds": 5}, {"do": "travel", "point": [501505, 60000, 0], "gap": 8000}, {"do": "wait", "seconds": 600}
+        {"do": "wait", "seconds": 5}, {"do": "flight", "to": "point", "point": [501505, 60000, 0], "gap": 8000}, {"do": "wait", "seconds": 600}
     ]"#;
     let opens: Change = |game| game.open_throttle(1.0);
     let cast_away: Change = |game| {
@@ -1425,7 +1420,7 @@ async fn a_ship_that_a_pilot_has_cast_or_taken_through_a_gate_is_not_flown_into_
 async fn a_mission_takes_a_ship_whose_throttle_is_open() {
     let dir = temp_dir("open_before_a_mission");
     let mut game = game_at_the_edge_of_shade();
-    let (stack, steps) = (dir.clone(), json!([{"do": "travel", "point": [501_505.0, 0.0, 0.0], "gap": 100}]).to_string());
+    let (stack, steps) = (dir.clone(), json!([{"do": "flight", "to": "point", "point": [501_505.0, 0.0, 0.0], "gap": 100}]).to_string());
     game.then = Some((5.0, Box::new(move || put_on_stack(&stack, &steps))));
     game.later = vec![(5.0, |game| game.open_throttle(1.0))];
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
@@ -1440,7 +1435,7 @@ async fn a_mission_goes_on_when_the_shade_it_waited_in_is_gone() {
     // What is left of the rock is too small to give any.
     game.later = vec![(10.0, |game| game.rock = Some(([500_000.0, 0.0, 9_000.0], 5.0)))];
     let there = [501_505.0, 3_300.0, 0.0];
-    let steps = json!([{"do": "wait", "seconds": 30}, {"do": "travel", "point": there, "gap": 100}]);
+    let steps = json!([{"do": "wait", "seconds": 30}, {"do": "flight", "to": "point", "point": there, "gap": 100}]);
     let (_, log) = watch_game(&mut game, "shade_gone_for_good", 200, Some(&steps.to_string())).await;
     assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "arbiter"));
 }
@@ -1449,7 +1444,7 @@ async fn a_mission_goes_on_when_the_shade_it_waited_in_is_gone() {
 async fn a_daemon_told_to_stop_before_it_starts_begins_nothing() {
     let dir = temp_dir("stopped_first");
     let (mut game, there) = game_at_rest();
-    put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+    put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string());
     let control = dir.join("daemon.control.json");
     crate::daemon::write_stop_request(&control, "test").unwrap();
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 10, None)).await.unwrap();
@@ -1473,7 +1468,7 @@ async fn a_daemon_told_to_stop_stops_its_own_flight_and_no_other() {
         let dir = temp_dir("told_to_stop");
         let (mut game, there) = game_at_rest();
         if own {
-            put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+            put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string());
         } else {
             game.mock.set_holds_lease(false);
             game.call("fly_to", json!({"x": there[0], "y": 0.0, "z": 0.0, "distance": 100})).await.unwrap();
@@ -1552,7 +1547,7 @@ async fn after_a_failure_in_the_sun_the_next_cast_waits_until_the_ship_is_in_sha
 async fn a_cast_waits_for_the_flight_of_a_more_urgent_mission() {
     let dir = temp_dir("cast_later");
     let (mut game, there) = game_at_rest();
-    let flies = json!([{"do": "travel", "point": there, "gap": 100.0}]).to_string();
+    let flies = json!([{"do": "flight", "to": "point", "point": there, "gap": 100.0}]).to_string();
     let casts = r#"[{"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}]"#;
     put_all_on_stack(&dir, &[("flies", flies.as_str()), ("casts", casts)]);
     game.fit_cast_gear();
@@ -1633,7 +1628,7 @@ async fn a_mission_that_failed_aboard_a_ship_that_cannot_move_holds_up_no_other(
 async fn a_travel_to_a_point_in_shade_goes_there_from_other_shade() {
     let point = [500_000.0, 1_500.0, 0.0];
     let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
-    let mission = r#"[{"do": "travel", "point": [500000.0, 1500.0, 0.0], "shade": true}]"#;
+    let mission = r#"[{"do": "flight", "to": "point", "point": [500000.0, 1500.0, 0.0]}]"#;
     let (_, log) = watch_game(&mut game, "to_shade", 60, Some(mission)).await;
     assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
     let left_m = norm(sub(point, game.position));
@@ -1644,7 +1639,7 @@ async fn a_travel_to_a_point_in_shade_goes_there_from_other_shade() {
 async fn a_travel_to_the_shade_of_an_object_goes_there_from_other_shade() {
     let mut game = LeapGame::new([508_000.0, 0.0, 0.0], [0.0; 3], 0.0);
     game.rock = Some(([500_000.0, 0.0, 0.0], 1_000.0));
-    let mission = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#;
+    let mission = r#"[{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}]"#;
     let (_, log) = watch_game(&mut game, "to_its_shade", 60, Some(mission)).await;
     assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
     let left_m = norm(sub([501_300.0, 0.0, 0.0], game.position));
@@ -1654,8 +1649,8 @@ async fn a_travel_to_the_shade_of_an_object_goes_there_from_other_shade() {
 #[tokio::test(start_paused = true)]
 async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
     let among_players = r#"[{"do": "wait", "seconds": 90, "parked_ok": 12}]"#;
-    let own = r#"[{"do": "wait", "seconds": 90}, {"do": "shade"}]"#;
-    let back_to_them = r#"[{"do": "travel", "point": [500000.0, 11000.0, 0.0]}]"#;
+    let own = r#"[{"do": "wait", "seconds": 90}, {"do": "flight", "to": "shade"}]"#;
+    let back_to_them = r#"[{"do": "flight", "to": "point", "point": [500000.0, 11000.0, 0.0]}]"#;
     let hit = vec![(9.0, 26.0)];
     for (mission, hits, ends) in [
         (among_players, vec![], [1, 0, 0, 0]),
@@ -1687,7 +1682,7 @@ async fn a_flight_goes_on_after_players_came_by_while_the_ship_turned() {
     // They come from there.
     let coming = ([500_000.0, 3_000.0, 42_000.0], [0.0, 0.0, -2_000.0]);
     game.players = ["First", "Second", "Third"].map(|name| (name, coming.0, coming.1)).into();
-    let fly = json!([{"do": "travel", "point": goal}]).to_string();
+    let fly = json!([{"do": "flight", "to": "point", "point": goal}]).to_string();
     let (_, log) = watch_game(&mut game, "came_by_in_the_turn", 150, Some(&fly)).await;
     let is_interrupted = !named(&log, "goal_error").is_empty() && !escapes(&log).is_empty();
     assert!(is_interrupted, "{:?}", named(&log, "goal_error"));
@@ -1697,8 +1692,8 @@ async fn a_flight_goes_on_after_players_came_by_while_the_ship_turned() {
 
 #[tokio::test(start_paused = true)]
 async fn in_danger_a_step_only_stops_and_the_loop_gets_the_ship_away() {
-    const INTO_SHADE: &str = r#"[{"do": "travel", "point": [501500.0, 0.0, 60000.0]}]"#;
-    const DOWN_THE_SHADE: &str = r#"[{"do": "travel", "point": [503005.0, 0.0, 0.0]}]"#;
+    const INTO_SHADE: &str = r#"[{"do": "flight", "to": "point", "point": [501500.0, 0.0, 60000.0]}]"#;
+    const DOWN_THE_SHADE: &str = r#"[{"do": "flight", "to": "point", "point": [503005.0, 0.0, 0.0]}]"#;
     const MINE: &str = r#"[{"do": "harvest", "kind": "Silicate", "stock": 1, "yields": {"Silicate Ore": 1.0}}]"#;
     const BESIDE: Vec3 = [440_000.0, 10_000.0, 0.0];
     const COMING: Vec3 = [465_000.0, 30_000.0, 0.0];
@@ -1804,7 +1799,7 @@ async fn no_goal_goes_into_shade_beside_players() {
         (game.rock, game.sunny_k) = (Some((rock, 1_000.0)), 200.0);
         let is_free = players.is_empty();
         game.players = players;
-        let (_, log) = watch_game(&mut game, "shade", 60, Some(r#"[{"do": "shade"}]"#)).await;
+        let (_, log) = watch_game(&mut game, "shade", 60, Some(r#"[{"do": "flight", "to": "shade"}]"#)).await;
         let ends = ["mission_done", "goal_failed"].map(|name| named(&log, name).len());
         assert_eq!((ends, game.flown_from.is_empty()), if is_free { ([1, 0], false) } else { ([0, 1], true) });
     }
@@ -2059,7 +2054,7 @@ async fn what_a_partner_did_until_the_first_look_after_the_spar_is_no_attack_and
 async fn a_passenger_stays_beside_the_ship_that_takes_it_along_and_its_name_tells_when_it_is_there() {
     const SIGNAL: &str = "READY TO GO";
     let mission = format!(
-        r#"[{{"do": "travel", "target": {{"assembly": "Barge"}}, "gap": 30}}, {{"do": "rename_ship", "name": "{SIGNAL}"}},
+        r#"[{{"do": "flight", "to": "object", "target": {{"assembly": "Barge"}}, "gap": 30}}, {{"do": "rename_ship", "name": "{SIGNAL}"}},
             {{"do": "wait", "seconds": 60}}, {{"do": "rename_ship", "name": "Old Name"}}]"#
     );
     let (mut game, _) = game_at_rest();
@@ -2085,7 +2080,7 @@ async fn a_passenger_stays_beside_the_ship_that_takes_it_along_and_its_name_tell
 async fn a_mission_keeps_out_of_an_avoid_zone_the_overlay_names_while_the_daemon_runs() {
     const DEN: &str = "[[avoid_zones]]\nname = \"Den\"\nposition = [900000.0, 0.0, 0.0]\nradius_m = 5000.0\n";
     let here = [500_000.0, 0.0, 0.0];
-    for step in ["travel", "route", "cast"] {
+    for (step, how) in [("flight", r#""do": "flight", "to": "point""#), ("cast", r#""do": "cast""#)] {
         for (written, goes) in [(DEN, false), ("avoid_pilots = []\n\n", true)] {
             let beside = temp_dir("den");
             let overlay = beside.join("overlay.toml");
@@ -2094,7 +2089,7 @@ async fn a_mission_keeps_out_of_an_avoid_zone_the_overlay_names_while_the_daemon
             let path = overlay.clone();
             game.then = Some((2.0, Box::new(move || std::fs::write(path, written).unwrap())));
             let mission = format!(
-                r#"[{{"do": "wait", "seconds": 4}}, {{"do": "{step}", "point": [900000.0, 0.0, 0.0]}}]"#
+                r#"[{{"do": "wait", "seconds": 4}}, {{{how}, "point": [900000.0, 0.0, 0.0]}}]"#
             );
             let (_, log) = watch_game_with(&mut game, step, 130, Some(&mission), Some(overlay)).await;
             let _ = std::fs::remove_dir_all(&beside);
@@ -2190,7 +2185,7 @@ async fn harmless_feral_hits_stay_on_travel_and_at_rest_while_players_and_unlist
     (game.sun_k, game.sunny_k) = (100.0, 100.0);
     feral(&mut game);
     game.later = vec![(8.0, |game| game.raiders.clear())];
-    let flight = json!([{"do": "travel", "point": add(HERE, [5_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
+    let flight = json!([{"do": "flight", "to": "point", "point": add(HERE, [5_000.0, 0.0, 0.0]), "gap": 100}]).to_string();
     let (_, log) = watch_game(&mut game, "travel_harmless_feral", 90, Some(&flight)).await;
     assert!(escapes(&log).is_empty(), "travel escaped: {:?}", escapes(&log));
     assert_eq!(named(&log, "mission_done").len(), 1, "{:?}", named(&log, "goal_error"));
@@ -2411,7 +2406,7 @@ async fn a_ship_held_in_the_sun_near_shades_reaches_shade_at_rest_without_injury
         (game.wall, game.wanders, game.goes_around) = (wall, true, true);
         put_on_stack(
             &dir,
-            &steps.unwrap_or_else(|| json!([{"do": "travel", "point": goal, "shade": true}])).to_string(),
+            &steps.unwrap_or_else(|| json!([{"do": "flight", "to": "point", "point": goal}])).to_string(),
         );
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 1500, None)).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2705,7 +2700,7 @@ async fn above_cast_limit_heat_escape_wraps_salves_without_blocking_craft_or_hel
     let nearby = add(game.position, [0.0, 500.0, 0.0]);
     let mission = json!([
         {"do": "craft", "module": "Emergency Printer", "recipe_id": 42, "runs": 5, "leave": true},
-        {"do": "travel", "point": nearby}
+        {"do": "flight", "to": "point", "point": nearby}
     ])
     .to_string();
     let (_, log) = watch_game(&mut game, "hot_salves_only_allows_craft", 40, Some(&mission)).await;
@@ -2750,7 +2745,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
     let status_before = game.call("get_cast_status", json!({})).await.unwrap();
     assert_eq!(status_before["charging"], true, "cast must be charging before reconnect: {status_before}");
 
-    let mission = json!([{"do": "go_home", "point": home, "shade": false}]).to_string();
+    let mission = json!([{"do": "flight", "to": "home", "point": home, "shade": false}]).to_string();
     let (_, log) = watch_game(&mut game, "orphan_cast_abort_reconnect", 20, Some(&mission)).await;
     assert!(
         !named(&log, "orphan_cast_aborted").is_empty(),
@@ -2792,7 +2787,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         matches!(st_transit["phase"]["name"].as_str(), Some("formation" | "transit")),
         "expected formation/transit phase before reconnect: {st_transit}"
     );
-    let mission2 = json!([{"do": "go_home", "point": home2, "shade": false}]).to_string();
+    let mission2 = json!([{"do": "flight", "to": "home", "point": home2, "shade": false}]).to_string();
     let (_, log2) = watch_game(&mut transit, "orphan_cast_transit_wait", 45, Some(&mission2)).await;
     assert!(
         !named(&log2, "orphan_cast_aborted").is_empty(),
@@ -2851,13 +2846,13 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         was_home: false,
         goal: crate::arbiter::GoalKind::Sequence {
             steps: vec![crate::arbiter::GoalKind::DelegatedStep {
-                step: Box::new(crate::step::Step::GoHome {
+                step: Box::new(crate::step::Step::Flight(crate::step::FlightTo::Home {
                     system_id: None,
                     system_name: None,
                     point: Some(home3),
                     refuel: false,
                     shade: false,
-                }),
+                })),
                 completed: false,
                 in_flight: false,
                 recovered_in_flight: false,
@@ -3203,7 +3198,7 @@ async fn shaded_creche_corridor_is_allowed_in_hot_system_with_known_sunlit_and_f
     // 2. Session::check_requirements allows a 6 km shaded Route inside an enclosing Creche.
     let (dir, config) = in_folder("shaded_creche_corridor");
     atlas.save(&dir.join("atlas.json")).unwrap();
-    let mission = json!([{"do": "route", "point": dest}]);
+    let mission = json!([{"do": "flight", "to": "point", "point": dest}]);
     put_all_on_stack(&dir, &[("corridor", serde_json::to_string(&mission).unwrap())]);
     let mut game = LeapGame::new(here, [1.0e9, 0.0, 9e4], 0.0);
     (game.sun_k, game.sunny_k, game.shade_k) = (666.0, 2.7, 2.7);
@@ -3280,8 +3275,8 @@ async fn two_leg_pilot_order_leaving_shaded_creche_into_hot_sunlight_is_refused_
         "format": 1,
         "max_shell_injuries": 0.0,
         "steps": [
-            {"do": "route", "point": mouth},
-            {"do": "travel", "point": exterior}
+            {"do": "flight", "to": "point", "point": mouth},
+            {"do": "flight", "to": "point", "point": exterior}
         ]
     });
     put_all_on_stack(&dir, &[("pilot-exit", serde_json::to_string(&strict_mission).unwrap())]);
@@ -3320,8 +3315,8 @@ async fn two_leg_pilot_order_leaving_shaded_creche_into_hot_sunlight_is_refused_
         let (dir2, config2) = in_folder(&format!("two_leg_pilot_creche_exit_{tag}"));
         atlas.save(&dir2.join("atlas.json")).unwrap();
         let unbounded_mission = json!([
-            {"do": "route", "point": mouth},
-            {"do": "travel", "point": exterior}
+            {"do": "flight", "to": "point", "point": mouth},
+            {"do": "flight", "to": "point", "point": exterior}
         ]);
         put_all_on_stack(&dir2, &[("pilot-exit", serde_json::to_string(&unbounded_mission).unwrap())]);
         let mut game2 = LeapGame::new(here, [1.0e9, 0.0, 9e4], 0.0);
@@ -4017,17 +4012,17 @@ async fn replay_1715_hot_leap_into_and_leap_required_and_detour_abort_without_st
         );
     }
 
-    // 2. Step::Travel with `leap: true` parses cleanly, refuses in shade before moving when the
+    // 2. A flight with `leap: true` parses cleanly, refuses in shade before moving when the
     //    ship has no Leap/boosters or is < 4 km away, and aborts instead of crawling on engines
     //    when Leap engagement is refused (`most_leaps = 0`).
     let step: crate::step::Step = serde_json::from_value(json!({
-        "do": "travel",
+        "do": "flight", "to": "point",
         "point": dest,
         "gap": 20.0,
         "leap": true
     }))
     .unwrap();
-    assert!(matches!(step, crate::step::Step::Travel { leap: Some(true), .. }));
+    assert!(matches!(step, crate::step::Step::Flight(crate::step::FlightTo::Point { leap: Some(true), .. })));
 
     let mut no_leap = MockClient::new();
     crate::runner::tests::seed_safe_space(&mut no_leap);
@@ -4285,8 +4280,8 @@ async fn replay_1715_hot_leap_into_and_leap_required_and_detour_abort_without_st
     cfg_ind.tick_interval = Duration::from_secs(1);
     cfg_ind.max_ticks = 2;
     let two_step_exit = json!([
-        {"do": "route", "point": [1.0e9, 500.0, 0.0], "gap": 50.0},
-        {"do": "travel", "point": [1.0e9, 20_500.0, 0.0], "gap": 50.0, "leap": true}
+        {"do": "flight", "to": "point", "point": [1.0e9, 500.0, 0.0], "gap": 50.0},
+        {"do": "flight", "to": "point", "point": [1.0e9, 20_500.0, 0.0], "gap": 50.0, "leap": true}
     ]);
     put_on_stack(&dir_ind, &two_step_exit.to_string());
     let log_ind = dir_ind.join("indoors_leap.ndjson");
@@ -4337,7 +4332,7 @@ async fn replay_1715_hot_leap_into_and_leap_required_and_detour_abort_without_st
                 .unwrap_or_default()
                 .contains("inside an enclosing structure")
         }),
-        "route(outside) followed by travel(leap=true) must not refuse step 2 for starting indoors: {failed_ind:?}"
+        "a flight outside followed by one with leap must not refuse step 2 for starting indoors: {failed_ind:?}"
     );
 }
 
@@ -4498,7 +4493,7 @@ async fn shaded_ship_far_outside_creche_leaps_through_session_while_between_wall
         "triangles": 400
     }]});
     let mission = json!([
-        {"do": "travel", "point": dest, "gap": 50.0, "leap": true}
+        {"do": "flight", "to": "point", "point": dest, "gap": 50.0, "leap": true}
     ])
     .to_string();
 
@@ -5016,7 +5011,7 @@ async fn escape_after_trim_and_after_detached_leap_uses_online_leap_immediately(
         cfg.max_ticks = 35;
         put_on_stack(
             &dir,
-            &json!([{"do": "travel", "point": add(begins, [0.0, 0.0, 40_000.0]), "gap": 200.0}])
+            &json!([{"do": "flight", "to": "point", "point": add(begins, [0.0, 0.0, 40_000.0]), "gap": 200.0}])
                 .to_string(),
         );
         let options = RunOptions::by(LocalOverlay::default());
@@ -5133,7 +5128,7 @@ async fn shaded_ship_20km_outside_hollow_structure_leaps_toward_entrance_through
     //    flanking structure walls at 16-22 deg off-axis at 16 km and entrance wall 500 m behind
     //    target: both `leap: true` and normal `travel` through the session must Leap cleanly.
     for leap_flag in [Some(true), None] {
-        let mut step = json!({"do": "travel", "point": entrance_pt, "gap": 100.0});
+        let mut step = json!({"do": "flight", "to": "point", "point": entrance_pt, "gap": 100.0});
         if let Some(flag) = leap_flag {
             step["leap"] = json!(flag);
         }
@@ -5170,7 +5165,7 @@ async fn shaded_ship_20km_outside_hollow_structure_leaps_toward_entrance_through
     }
 
     // 2. Ship actually inside the bay between opposing walls (150 m left & right) still refuses.
-    let mission = json!([{"do": "travel", "point": entrance_pt, "gap": 100.0, "leap": true}]).to_string();
+    let mission = json!([{"do": "flight", "to": "point", "point": entrance_pt, "gap": 100.0, "leap": true}]).to_string();
     let mut inside = LeapGame::new(start, entrance_pt, 0.0);
     inside.set_leap_speed(4_000.0);
     inside.players = vec![("Bystander", [start[0], 0.0, 100_000.0], [0.0; 3])];
@@ -5950,7 +5945,7 @@ async fn heat_escape_resumes_non_flight_step_when_shell_heat_clears_and_sunlit_f
             .unwrap(),
     );
     atlas_route.save(&dir_route.join("atlas.json")).unwrap();
-    let route_mission = json!([{"do": "route", "point": route_dest, "gap": 50}]).to_string();
+    let route_mission = json!([{"do": "flight", "to": "point", "point": route_dest, "gap": 50}]).to_string();
     put_all_on_stack(&dir_route, &[("sunlit_route", route_mission)]);
     let mut game_route = LeapGame::new(start, route_dest, 0.0);
     game_route.sunlight = Some(sun_route);
@@ -5997,7 +5992,7 @@ async fn heat_escape_resumes_non_flight_step_when_shell_heat_clears_and_sunlit_f
     let sublight_mission = json!({
         "format": 1,
         "max_shell_injuries": 0.0,
-        "steps": [{"do": "travel", "point": sunlit_sublight_dest, "gap": 50}]
+        "steps": [{"do": "flight", "to": "point", "point": sunlit_sublight_dest, "gap": 50}]
     })
     .to_string();
     put_all_on_stack(&dir2, &[("sunlit_sublight", sublight_mission)]);
@@ -6254,11 +6249,11 @@ async fn unarmed_player_at_rest_does_not_start_escape_or_end_step_until_closing_
 #[tokio::test(start_paused = true)]
 async fn travel_past_resting_unarmed_player_completes_without_phantom_speed_escape() {
     let fly_12km =
-        json!([{"do": "travel", "point": [501_505.0, 0.0, 12_000.0], "gap": 100}]).to_string();
+        json!([{"do": "flight", "to": "point", "point": [501_505.0, 0.0, 12_000.0], "gap": 100}]).to_string();
     let fly_300m =
-        json!([{"do": "travel", "point": [501_805.0, 0.0, 0.0], "gap": 20}]).to_string();
+        json!([{"do": "flight", "to": "point", "point": [501_805.0, 0.0, 0.0], "gap": 20}]).to_string();
     let fly_1200m =
-        json!([{"do": "travel", "point": [502_705.0, 0.0, 0.0], "gap": 20}]).to_string();
+        json!([{"do": "flight", "to": "point", "point": [502_705.0, 0.0, 0.0], "gap": 20}]).to_string();
     let unarmed = r#"{"pilots": {}, "unarmed": ["Rookie"]}"#;
     let unknown = r#"{"pilots": {}}"#;
 
@@ -6311,7 +6306,7 @@ async fn unarmed_players_do_not_delay_crowd_escape_or_rate_limit_leaps() {
     let wait_step =
         r#"[{"do": "wait", "seconds": 40, "reason": "hold_on_site", "until": "timer_elapsed"}]"#;
     let fly_12km =
-        json!([{"do": "travel", "point": [501_505.0, 0.0, 12_000.0], "gap": 100}]).to_string();
+        json!([{"do": "flight", "to": "point", "point": [501_505.0, 0.0, 12_000.0], "gap": 100}]).to_string();
     let unknown = r#"{"pilots": {}}"#;
     let rookie_unarmed = r#"{"pilots": {}, "unarmed": ["Rookie"]}"#;
     let six_unarmed = r#"{"pilots": {}, "unarmed": ["Rookie", "R1", "R2", "R3", "R4", "R5"]}"#;

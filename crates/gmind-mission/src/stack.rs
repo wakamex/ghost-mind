@@ -7,12 +7,12 @@
 
 pub use gmind_spec::stack_file::*;
 
-use crate::arbiter::{ActiveGoal, ArbiterState, mission_to_active_goal};
+use crate::arbiter::{ArbiterState, mission_to_active_goal};
 use crate::daemon::{daemon_status_lock_held, now_ms, read_daemon_status};
 use crate::lint::{LintOptions, lint_mission};
 use crate::mission::{
     Mission, Requirements, beyond_routine, derive_mission_permissions, describe_step,
-    mission_sha256, parse_mission_doc_file,
+    mission_sha256, parse_kept_mission_file, parse_mission_doc_file,
 };
 use crate::runner::{RunOptions, check_steps};
 use crate::step::{MissionStep, ModuleTarget, Step};
@@ -282,8 +282,9 @@ impl SavedWork {
         };
         let ended = |sha: &str| self.state.completed_missions.contains(&format!("{}:{sha}", entry.id));
         let failed = |sha: &str| self.state.failed_missions.get(&format!("{}:{sha}", entry.id));
-        let mission = match load_entry(stack, entry) {
-            Ok(loaded) => loaded.mission,
+        let goal = self.state.goals.iter().find(|goal| goal.id == entry.id);
+        let (mission, is_older) = match load_entry(stack, entry) {
+            Ok(loaded) => (loaded.mission, false),
             // One that has ended or failed needs its file no longer.
             Err(error) => {
                 let is_it = |key: &String| key.rsplit_once(':').is_some_and(|(id, _)| id == entry.id);
@@ -292,7 +293,14 @@ impl SavedWork {
                     progress.error = Some(why.clone());
                     return Ok(progress);
                 }
-                return if self.state.completed_missions.iter().any(is_it) { Ok(progress) } else { Err(error) };
+                if self.state.completed_missions.iter().any(is_it) {
+                    return Ok(progress);
+                }
+                // (one from before the `flight` that is under way goes on)
+                match parse_kept_mission_file(&entry.file(stack)) {
+                    Ok(mission) if goal.is_some() => (mission, true),
+                    _ => return Err(error),
+                }
             }
         };
         let sha = mission_sha256(&mission)?;
@@ -303,8 +311,7 @@ impl SavedWork {
             progress.error = Some(why.clone());
             return Ok(progress);
         }
-        let is_it = |goal: &&ActiveGoal| goal.id == entry.id && goal.mission_sha256.as_ref() == Some(&sha);
-        let known = self.state.goals.iter().find(is_it).cloned();
+        let known = goal.filter(|goal| is_older || goal.mission_sha256.as_ref() == Some(&sha)).cloned();
         let goal = known.or_else(|| mission_to_active_goal(&entry.id, 0, &sha, &mission.steps));
         if let Some(goal) = goal.filter(|_| !ended(&sha)) {
             progress.due_ms = goal.rests_until(self.solar_system_id);
@@ -323,6 +330,13 @@ impl SavedWork {
 
 /// Resolves all missions referenced in a `StackFile` relative to its folder.
 pub fn load_stacked_missions_from_file(path: &Path) -> Result<Vec<StackedMission>> {
+    let (missions, older) = load_stack_beside_older(path)?;
+    older.into_values().next().map_or(Ok(missions), Err)
+}
+
+/// The missions of a `StackFile`, and by its id why each one is left out that has steps from before the `flight`. A stack
+/// keeps what has ended, so a ship may still list one after an update, and that must not hold up the others.
+pub(crate) fn load_stack_beside_older(path: &Path) -> Result<(Vec<StackedMission>, BTreeMap<String, anyhow::Error>)> {
     let load = |entry: &StackFileEntry| {
         if entry.priority == 0 {
             bail!(
@@ -332,7 +346,17 @@ pub fn load_stacked_missions_from_file(path: &Path) -> Result<Vec<StackedMission
         }
         load_entry(path, entry)
     };
-    load_stack_file(path)?.missions.iter().map(load).collect()
+    let (mut missions, mut older) = (Vec::new(), BTreeMap::new());
+    for entry in &load_stack_file(path)?.missions {
+        match load(entry) {
+            Ok(mission) => missions.push(mission),
+            Err(why) if entry.priority > 0 && parse_kept_mission_file(&entry.file(path)).is_ok() => {
+                older.insert(entry.id.clone(), why);
+            }
+            Err(why) => return Err(why),
+        }
+    }
+    Ok((missions, older))
 }
 
 /// What a step takes of the ship and of what is aboard.
@@ -424,10 +448,7 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
             claims.push(ResourceClaim::Hull);
             claims.push(ResourceClaim::Capacitor);
         }
-        Step::Travel { .. }
-        | Step::Route { .. }
-        | Step::Shade { .. }
-        | Step::Dock { .. }
+        Step::Flight(_)
         | Step::Undock {}
         | Step::BoardShip { .. }
         | Step::Jump { .. }
@@ -438,7 +459,6 @@ pub(crate) fn step_resources(step: &Step) -> Vec<ResourceClaim> {
         | Step::Extract { .. }
         | Step::ScoutSystem { .. }
         | Step::Backtrack { .. }
-        | Step::GoHome { .. }
         | Step::CrecheExit { .. }
         | Step::CrecheBay {}
         | Step::WreckRound { .. }
@@ -698,7 +718,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    const FLY: &str = r#"{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}"#;
+    const FLY: &str = r#"{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}"#;
     const WAIT: &str = r#"{"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}"#;
     const PRINT: &str = r#"{"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 2}"#;
     const REFINE: &str = r#"{"do": "craft", "module": "Refinery", "recipe_id": 99}"#;

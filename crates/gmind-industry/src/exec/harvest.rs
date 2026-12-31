@@ -26,7 +26,7 @@ use crate::resolve::{
 };
 use crate::runner::{POINT_GAP_M, on_heap};
 use crate::safety::read_safety_snapshot;
-use crate::step::{Step, Target};
+use crate::step::{FlightTo, Step, Target};
 use anyhow::{Context, Result, bail};
 use ghost_world::shapes::{norm, parse_id_string, sub};
 use gmind_client::GhostClient;
@@ -284,7 +284,7 @@ pub fn step_may_change_hold_room(step: &Step) -> bool {
         step,
         Step::BoardShip { .. }
             | Step::CanPut { .. }
-            | Step::Dock { .. }
+            | Step::Flight(FlightTo::Dock { .. })
             | Step::Craft { .. }
             | Step::FinishOrders { .. }
             | Step::Install { .. }

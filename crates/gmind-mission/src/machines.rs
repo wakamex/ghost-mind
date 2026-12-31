@@ -124,7 +124,7 @@ pub(crate) fn accept_script_fly_state(
         CLAIM_LAPSE_MS, ClaimMode, OrderOutcome, ScriptClaim, ScriptResponse,
         record_outcome_tracked, remember_evicted,
     };
-    use crate::step::Step;
+    use crate::step::{FlightTo, Step};
     use ghost_world::shapes::Vec3;
 
     if let Some(outcome) = state.order_outcomes.get(&order_id).cloned() {
@@ -252,8 +252,7 @@ pub(crate) fn accept_script_fly_state(
     }
     for (idx, ms) in steps.iter().enumerate() {
         let points: Vec<Vec3> = match &ms.step {
-            Step::Travel { point: Some(p), .. }
-            | Step::Route { point: Some(p), .. }
+            Step::Flight(FlightTo::Point { point: p, .. })
             | Step::Cast { point: Some(p), .. } => vec![*p],
             Step::WreckRound { lookouts: Some(l), .. } => l.iter().map(|lo| lo.point).collect(),
             _ => Vec::new(),

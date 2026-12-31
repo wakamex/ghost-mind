@@ -2,7 +2,7 @@
   "format": 1,
   "steps": [
     {
-      "do": "travel",
+      "do": "flight", "to": "object",
       "target": { "category": "Asteroid" },
       "shade": true,
       "note": "Fly to the anti-sun shadow behind the nearest asteroid within 300 km"

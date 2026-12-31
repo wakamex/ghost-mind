@@ -231,7 +231,8 @@ fn steps_and_doctor_run_offline() {
     assert!(schema.status.success());
     let schema_json: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
     assert_eq!(schema_json["required"], serde_json::json!(["steps"]), "{schema_json}");
-    assert_eq!(schema_json["$defs"]["Step"]["oneOf"].as_array().map(Vec::len), parsed.as_array().map(Vec::len));
+    let kinds = schema_json["$defs"]["Step"]["oneOf"].as_array().unwrap().iter().map(|step| &step["properties"]["do"]["const"]);
+    assert_eq!(kinds.map(|kind| kind.as_str().unwrap()).collect::<std::collections::BTreeSet<_>>().len(), parsed.as_array().unwrap().len());
 
     let doc = Command::new(gmind_bin())
         .args(["doctor", "--json"])
@@ -397,8 +398,8 @@ fn diff_roster_and_overlay_cli_helpers_work_offline() {
     // 1. Offline mission diff catches newly added scopes and actions.
     let shade = tmp.join("shade.json");
     let mine = tmp.join("mine.json");
-    std::fs::write(&shade, r#"{"steps": [{"do": "shade"}, {"do": "wait", "seconds": 15}]}"#).unwrap();
-    std::fs::write(&mine, r#"{"steps": [{"do": "harvest", "kind": "Bone", "stock": 1000, "yields": {"Lampblack": 800}}, {"do": "shade"}, {"do": "wait", "seconds": 15}]}"#).unwrap();
+    std::fs::write(&shade, r#"{"steps": [{"do": "flight", "to": "shade"}, {"do": "wait", "seconds": 15}]}"#).unwrap();
+    std::fs::write(&mine, r#"{"steps": [{"do": "harvest", "kind": "Bone", "stock": 1000, "yields": {"Lampblack": 800}}, {"do": "flight", "to": "shade"}, {"do": "wait", "seconds": 15}]}"#).unwrap();
     let diff_out = Command::new(gmind_bin())
         .args(["diff"])
         .arg(&shade)
@@ -571,7 +572,7 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     let steps = || std::fs::read_to_string(tmp.join("by-hand.json")).unwrap();
     let (added, stack, err) = by_hand(&["--step", r#"{"do": "creche_exit"}"#]);
     assert!(added && stack.contains("\"creche_exit-") && steps().contains("creche_exit"), "{stack}\n{err}");
-    let travel = r#"{"do": "travel", "target": "12345", "gap": 500}"#;
+    let travel = r#"{"do": "flight", "to": "object", "target": "12345", "gap": 500}"#;
     let (added, stack, err) = by_hand(&["--step", r#"{"do": "undock"}"#, "--step", travel]);
     assert!(added && stack.contains("\"undock-") && !stack.contains("creche_exit"), "{stack}\n{err}");
     assert!(stack.contains("shade-run"), "the missions stay: {stack}");
@@ -579,7 +580,7 @@ fn stack_cli_add_explain_and_remove_work_offline() {
     assert!(flown.find("undock").unwrap() < flown.find("12345").unwrap(), "{flown}");
     for (wrong, why) in [
         (&["--step", "fly there"][..], "plain-text `.gmind`"),
-        (&["--step", r#"{"do": "travel"}"#], "travel_missing_destination"),
+        (&["--step", r#"{"do": "flight", "to": "point"}"#], "missing field `point`"),
         (&["--step", r#"{"do": "undock"}"#, "missions/x.json"], "cannot be used with"),
         (&[], "required arguments"),
     ] {
@@ -675,7 +676,7 @@ fn a_saved_plan_is_no_mission_and_one_of_another_version_is_refused() {
 #[test]
 fn removed_gmind_and_legacy_allow_params_repeat_are_refused_everywhere() {
     let (tmp, gmind) = gmind_in("removed");
-    let raw_call = r#"{"do": "call", "command": "set_throttle", "arguments": {"fraction": 0}}"#;
+    let raw_call = r#"{"do": "call", "command": "set_module_online", "arguments": {"module_id": 1, "online": true}}"#;
     let legacy_allow = format!(r#"{{"allow": {{"scopes": ["observe"]}}, "steps": [{raw_call}]}}"#);
     for (name, text) in [
         ("legacy-allow.json", legacy_allow.as_str()),
@@ -725,7 +726,7 @@ fn stack_add_shares_the_stack_and_tells_a_program_what_is_on_it() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("elsewhere")).unwrap();
     let craft = r#"[{"do": "recharge", "to": 9.0}, {"do": "use", "type": "Salve"}]"#;
-    for (name, steps) in [("trip", r#"[{"do": "undock"}, {"do": "shade"}]"#), ("prints", craft), ("more", craft)] {
+    for (name, steps) in [("trip", r#"[{"do": "undock"}, {"do": "flight", "to": "shade"}]"#), ("prints", craft), ("more", craft)] {
         let mission = format!(r#"{{"steps": {steps}}}"#);
         std::fs::write(tmp.join(format!("{name}.json")), mission).unwrap();
     }
@@ -750,7 +751,7 @@ fn stack_add_shares_the_stack_and_tells_a_program_what_is_on_it() {
 
     let (_, prints) = listed(&["add", "active.toml", "prints.json", "--json"]);
     assert_eq!(prints, "2prints machines [{do:recharge,to:9.0},{do:use,type:Salve}]");
-    let trip = "1trip flies [{do:undock},{do:shade}]";
+    let trip = "1trip flies [{do:undock},{do:flight,to:shade}]";
     assert_eq!(listed(&["add", "active.toml", "trip.json", "--json"]), ("trip".into(), format!("{trip}\n{prints}")));
     assert_eq!(listed(&["list", "active.toml", "--json"]), (String::new(), format!("{trip}\n{prints}")));
     let (_, shown, _) = run("", &["list", "active.toml"]);
@@ -941,7 +942,7 @@ fn atlas_and_daemon_cli_helpers_work_offline() {
     std::fs::create_dir_all(&pack_src).unwrap();
     std::fs::write(
         pack_src.join("shade-hold.json"),
-        r#"{"name": "Tribe Shade Hold", "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}, {"do": "wait", "seconds": 10}]}"#,
+        r#"{"name": "Tribe Shade Hold", "steps": [{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}, {"do": "wait", "seconds": 10}]}"#,
     )
     .unwrap();
     let imp = Command::new(gmind_bin())
@@ -1083,6 +1084,42 @@ fn public_hygiene_rejects_private_paths_and_internal_client_refs() {
         "public hygiene violations found:\n{}",
         violations.join("\n")
     );
+}
+
+/// The flight modules plan the way and its heat, so whatever flies the ship goes through them.
+#[test]
+fn only_the_flight_modules_steer_the_ship() {
+    const FLY: [&str; 6] = ["fly_to", "approach", "dock", "set_throttle", "set_flight_input", "set_flight_mode"];
+    // Besides them the helm holds the ship in a fight, and `leap_bursts` measures the engines.
+    const MAY: [&str; 3] = ["gmind-nav/src/exec/", "gmind-spec/src/helm.rs", "gmind-industry/src/exec/bursts.rs"];
+    let steers = |source: &str| {
+        let words: String = source.split_whitespace().collect();
+        FLY.iter().copied().find(|fly| ["call(", "call_raw(", "order(client,", "order_flight(client,"].iter().any(|by| words.contains(&format!("{by}\"{fly}\""))))
+    };
+    assert_eq!(steers("client\n  .call(\n \"fly_to\", args)"), Some("fly_to"));
+    assert_eq!(steers(r#"client.call("get_ship_state", json!({"do": "dock"}))"#), None);
+
+    let crates = workspace_root().join("crates");
+    let (mut dirs, mut seen, mut wrong) = (vec![crates.clone()], 0, Vec::new());
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(&crates).unwrap().to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                if !["/tests", "_tests", "gmind-testgame"].iter().any(|end| name.ends_with(end)) {
+                    dirs.push(path);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                seen += 1;
+                let source = std::fs::read_to_string(&path).unwrap();
+                let shipped = source.split("#[cfg(test)]\nmod tests").next().unwrap().split("#[cfg(test)]\npub(crate) mod tests").next().unwrap();
+                if let Some(fly) = steers(shipped).filter(|_| !MAY.iter().any(|may| name.starts_with(may))) {
+                    wrong.push(format!("{name} calls {fly}"));
+                }
+            }
+        }
+    }
+    assert!(seen > 50 && wrong.is_empty(), "fly with gmind-nav instead: {wrong:?}");
 }
 
 #[cfg(feature = "comms")]
@@ -1843,7 +1880,7 @@ fn plan_from_log_evaluates_mission_offline_json_and_text() {
 
     std::fs::write(
         &ok_mission,
-        serde_json::json!({"name": "ok_hop", "steps": [{"do": "travel", "point": [1.0e10, 20_000.0, 0.0]}]}).to_string(),
+        serde_json::json!({"name": "ok_hop", "steps": [{"do": "flight", "to": "point", "point": [1.0e10, 20_000.0, 0.0]}]}).to_string(),
     )
     .unwrap();
     std::fs::write(
@@ -1851,7 +1888,7 @@ fn plan_from_log_evaluates_mission_offline_json_and_text() {
         serde_json::json!({
             "name": "bad_cast",
             "steps": [
-                {"do": "route", "point": [1.0e10, 15_000.0, 0.0]},
+                {"do": "flight", "to": "point", "point": [1.0e10, 15_000.0, 0.0]},
                 {"do": "cast", "gate_to": "SYS-NEXT"}
             ]
         })

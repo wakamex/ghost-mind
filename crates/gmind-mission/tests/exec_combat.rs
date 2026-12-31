@@ -1226,7 +1226,7 @@ async fn a_drill_ends_at_its_next_look_once_another_mission_that_needs_the_ship_
     let missions = [
         ("drill", r#"{"do": "kite_drill"}"#),
         ("print", r#"{"do": "craft", "module": "Emergency Printer", "recipe_id": 68, "runs": 2}"#),
-        ("next", r#"{"do": "travel", "point": [20000, 0, 0]}"#),
+        ("next", r#"{"do": "flight", "to": "point", "point": [20000, 0, 0]}"#),
     ];
     for (id, step) in missions {
         std::fs::write(dir.path().join(format!("{id}.json")), declared(&format!("[{step}]"))).unwrap();

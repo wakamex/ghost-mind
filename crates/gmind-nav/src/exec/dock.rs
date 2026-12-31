@@ -1723,7 +1723,7 @@ async fn take_dock_hold(client: &mut impl GhostClient) -> Result<Value> {
     Ok(json!({"items": hold["items"], "left": left["items"]}))
 }
 
-/// Executes `Step::Dock`: flies there, docks, takes what is in the port's hold with `take`, and
+/// Executes a flight `to` a `dock`: flies there, docks, takes what is in the port's hold with `take`, and
 /// undocks again unless `stay` is set.
 pub async fn execute_dock(
     client: &mut impl GhostClient,

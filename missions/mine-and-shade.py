@@ -9,7 +9,7 @@ r = fly(
         max_cuts=max_cuts,
         cut_s=15,
     ),
-    shade(),
+    flight(to="shade"),
     wait(seconds=15, reason="hold_in_shade", until="timer_elapsed"),
     requires={"modules": ["Cutting Laser"]},
 )

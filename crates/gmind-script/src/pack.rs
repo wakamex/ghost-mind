@@ -708,7 +708,7 @@ mod tests {
   "format": 1,
   "name": "Quick Shade",
   "steps": [
-    {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+    {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true},
     {"do": "wait", "seconds": 15, "reason": "hold_in_shade", "until": "timer_elapsed"}
   ]
 }
@@ -785,7 +785,7 @@ mod tests {
         let src_b = dir.join("beta");
         std::fs::create_dir_all(&src_a).unwrap();
         std::fs::create_dir_all(&src_b).unwrap();
-        let body = r#"{"format": 1, "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#;
+        let body = r#"{"format": 1, "steps": [{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}]}"#;
         std::fs::write(src_a.join("patrol.json"), body).unwrap();
         std::fs::write(src_b.join("patrol.json"), body).unwrap();
 

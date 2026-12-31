@@ -119,7 +119,7 @@ pub fn stack_entry_flies(stack_path: &Path, entry: &StackFileEntry) -> bool {
     } else {
         stack_path.parent().unwrap_or_else(|| Path::new(".")).join(raw)
     };
-    let Ok(mission) = crate::mission::parse_mission_doc_file(&resolved) else {
+    let Ok(mission) = crate::mission::parse_kept_mission_file(&resolved) else {
         return false;
     };
     !mission.steps.is_empty() && !mission.steps.iter().all(|s| s.step.is_background())

@@ -2,7 +2,7 @@
 
 pub use gmind_spec::fuel::*;
 use crate::arbiter::{ActiveGoal, GoalKind};
-use crate::step::Step;
+use crate::step::{FlightTo, Step};
 use ghost_world::Atlas;
 
 /// Estimates the total D-Fuel (kg) required for `goal` to complete its remaining outbound casts,
@@ -45,7 +45,7 @@ pub fn estimate_goal_trip_fuel_kg_with_way_home(
                 outbound_casts = outbound_casts.saturating_add(1);
                 leaves_system = true;
             }
-            Step::Route { .. } | Step::ScoutSystem { .. } => {
+            Step::ScoutSystem { .. } => {
                 outbound_casts = outbound_casts.saturating_add(2);
                 leaves_system = true;
             }
@@ -100,7 +100,7 @@ pub fn steps_are_way_home(steps: &[Step], system_id: u64, policy: &FuelPolicy, a
             }
             Step::Cast { target_id: Some(id), .. } => Some(*id),
             Step::Jump { .. }
-            | Step::GoHome { .. }
+            | Step::Flight(FlightTo::Home { .. })
             | Step::ScoutSystem { .. }
             | Step::Backtrack { .. } => return false,
             _ => continue,

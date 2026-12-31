@@ -36,7 +36,7 @@ async fn a_round_that_repeats_leaves_the_ship_to_others_until_new_wrecks_are_due
     assert!(saved.contains("due_ms"), "a crash would bring the next round forward: {saved}");
 
     // Another mission flies meanwhile, and a restart does not bring the next round forward.
-    let flight = r#"[{"do": "travel", "point": [503000, 0, 0], "gap": 100}]"#;
+    let flight = r#"[{"do": "flight", "to": "point", "point": [503000, 0, 0], "gap": 100}]"#;
     put_all_on_stack(&dir, &[("flight", ROUNDS), ("trip", flight)]);
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
     assert_eq!(named(&log, "mission_done"), [json!({"goal_id": "trip"})], "{:?}", named(&log, "goal_error"));
@@ -777,7 +777,7 @@ async fn shield_at_rest_raises_when_idle_and_lowers_before_moving_casting_or_rep
     let overlay_path = dir.join("overlay.toml");
     std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
     let mission_dir = dir.clone();
-    let travel = json!([{"do": "travel", "point": there, "gap": 100}]).to_string();
+    let travel = json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string();
     game.then = Some((25.0, Box::new(move || put_on_stack(&mission_dir, &travel))));
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, Some(overlay_path))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -818,7 +818,7 @@ async fn shield_at_rest_raises_when_idle_and_lowers_before_moving_casting_or_rep
     let dir = temp_dir("shield_rest_danger_hold");
     let overlay_path = dir.join("overlay.toml");
     std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+    put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string());
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 90, Some(overlay_path))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(named(&log, "goal_error").is_empty(), "mission errored: {:?}", named(&log, "goal_error"));
@@ -843,7 +843,7 @@ async fn shield_at_rest_raises_when_idle_and_lowers_before_moving_casting_or_rep
     let dir = temp_dir("shield_rest_cannot_move");
     let overlay_path = dir.join("overlay.toml");
     std::fs::write(&overlay_path, "shield_at_rest = true\n").unwrap();
-    put_on_stack(&dir, &json!([{"do": "travel", "point": there, "gap": 100}]).to_string());
+    put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string());
     let (_, _) = Box::pin(watch_session(&mut game, &dir, 15, Some(overlay_path))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(game.calls.get("activate_module").copied().unwrap_or(0), 0, "must not raise when max_speed == 0");
@@ -911,7 +911,7 @@ async fn trailing_shield_up_on_cooldown_hands_off_to_daemon_and_middle_shield_up
         &json!([{"do": "shield", "up": false}, {"do": "shield", "up": true}]).to_string(),
     );
     let stack_dir = dir.clone();
-    let second = json!([{"do": "travel", "point": there, "gap": 100}]).to_string();
+    let second = json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string();
     game.then = Some((25.0, Box::new(move || put_all_on_stack(&stack_dir, &[("next_flight", &second)]))));
     let (_, log2) = Box::pin(watch_session(&mut game, &dir, 60, None)).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1233,7 +1233,7 @@ async fn a_round_that_repeats_does_not_take_the_ship_from_a_mission_that_waits()
     let mut game = LeapGame::new(here, [0.0; 3], 0.0);
     (game.printer.borrow_mut().job_s, game.wrecks) = (Some(30.0), vec![("first", "Spawn Container", here)]);
     let print = json!({"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5});
-    let mission = json!([print, {"do": "travel", "point": [503000, 0, 0], "gap": 100}]).to_string();
+    let mission = json!([print, {"do": "flight", "to": "point", "point": [503000, 0, 0], "gap": 100}]).to_string();
     let dir = temp_dir("rounds_wait");
     put_all_on_stack(&dir, &[("trip", mission.as_str()), ("rounds", ROUNDS)]);
     let (_, log) = Box::pin(watch_session(&mut game, &dir, 120, None)).await.unwrap();
@@ -1318,7 +1318,7 @@ async fn a_jump_neither_ends_the_session_nor_counts_as_strain_to_escape() {
 async fn daemon_route_flies_one_leap_while_its_goal_repeats_the_order_every_tick() {
     let start = [500_000.0, 0.0, 0.0];
     let target = [500_000.0, 0.0, 100_000.0];
-    let route = r#"[{"do": "travel", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
+    let route = r#"[{"do": "flight", "to": "point", "point": [500000.0, 0.0, 100000.0], "gap": 1500.0}]"#;
     // With an empty capacitor the way begins at sublight speed.
     for (tag, capacitor_mj, flights) in [("route_leap", 250.0, 1), ("route_leap_later", 5.0, 2)] {
         let mut game = LeapGame::new(start, target, 147.0);
@@ -1336,23 +1336,23 @@ async fn daemon_route_flies_one_leap_while_its_goal_repeats_the_order_every_tick
 async fn each_flight_is_ordered_once_also_when_the_ship_looks_round_before_it_sets_off() {
     let start = [500_000.0, 0.0, 0.0];
     let stops = [[500_000.0, 0.0, 800.0], [500_000.0, 600.0, 800.0]];
-    let to = |point: Vec3| json!({"do": "travel", "point": point, "gap": 100.0});
-    // Another step's flight, still under way when the ship should go back to the last stop.
-    let away = json!({"x": 540_000.0, "y": 0.0, "z": 0.0, "distance": 50.0});
-    let route = json!([
-        to(stops[0]),
-        to(stops[1]),
-        {"do": "call", "command": "fly_to", "arguments": away},
-        {"do": "wait", "seconds": 9},
-        to(stops[1]),
-    ]);
+    let to = |point: Vec3| json!({"do": "flight", "to": "point", "point": point, "gap": 100.0});
+    let route = json!([to(stops[0]), to(stops[1])]);
     for (looks_round_s, blocked) in [(0.0, 0), (4.0, 0), (4.0, 1)] {
         let mut game = LeapGame::new(start, stops[0], 90.0);
         (game.looks_round_s, game.blocked) = (looks_round_s, blocked);
         let tag = format!("looks_round_{looks_round_s}_{blocked}");
         let (_, log) = watch_game(&mut game, &tag, 100, Some(&route.to_string())).await;
         let flights = game.flown_from.len();
-        assert_eq!((named(&log, "mission_done").len(), flights), (1, 4 + blocked), "{tag}");
+        assert_eq!((named(&log, "mission_done").len(), flights), (1, 2 + blocked), "{tag}");
+        // Another flight is still under way when the ship should go back to the last stop.
+        let away = json!({"x": 540_000.0, "y": 0.0, "z": 0.0, "distance": 50.0});
+        game.call("fly_to", away).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let options = RunOptions::default();
+        let mut ctx = crate::exec::ExecContext::new(0.0, &options);
+        crate::exec::nav::fly_point(&mut game, stops[1], 100.0, &mut ctx).await.unwrap();
+        assert_eq!(game.flown_from.len(), flights + 2, "{tag}");
         let ends = [game.flown_from[1 + blocked].1, game.position];
         let left = [0, 1].map(|i| norm(sub(stops[i], ends[i])));
         assert!(left.iter().all(|m| *m < 151.0), "{tag}: ended {left:.0?} m from the stops");
@@ -1363,7 +1363,7 @@ async fn each_flight_is_ordered_once_also_when_the_ship_looks_round_before_it_se
 async fn a_goal_whose_flight_is_blocked_again_ends_with_the_reason() {
     let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 800.0], 90.0);
     game.blocked = usize::MAX;
-    let fly = r#"[{"do": "travel", "point": [500000.0, 0.0, 800.0]}]"#;
+    let fly = r#"[{"do": "flight", "to": "point", "point": [500000.0, 0.0, 800.0]}]"#;
     let (state, log) = watch_game(&mut game, "blocked_flight", 40, Some(fly)).await;
     let failed = named(&log, "goal_failed");
     assert_eq!((failed.len(), state.goals.len(), game.flown_from.len()), (1, 0, 2), "{log:#?}");
@@ -1424,7 +1424,7 @@ async fn a_jump_is_flown_once_also_when_the_client_loses_the_server_during_it() 
 async fn daemon_drops_a_route_out_of_reach_without_moving_the_ship() {
     let start = [500_000.0, 0.0, 0.0];
     let mut game = LeapGame::new(start, [128.0e9, 0.0, 0.0], 0.0);
-    let route = r#"[{"do": "travel", "point": [128000000000.0, 0.0, 0.0]}]"#;
+    let route = r#"[{"do": "flight", "to": "point", "point": [128000000000.0, 0.0, 0.0]}]"#;
     let (state, _) = watch_game(&mut game, "far_route", 12, Some(route)).await;
     assert!(state.goals.is_empty(), "{:?}", state.goals);
     assert_eq!((game.position, game.engaged.len()), (start, 0));
@@ -1614,8 +1614,12 @@ async fn queued_bingo_home_casts_home_while_the_stack_file_lists_only_other_miss
     let home_path = dir.join("home.json");
     std::fs::write(&survey_path, declared(r#"[{"do": "cast", "target_id": 600001}]"#)).unwrap();
     std::fs::write(&home_path, declared(r#"[{"do": "cast", "target_id": 600002}]"#)).unwrap();
+    // One that was written before there was a `flight`.
+    let old_path = dir.join("old-home.json");
+    std::fs::write(&old_path, r#"[{"do": "go_home"}]"#).unwrap();
 
-    for (form, home_mission) in [("route", "route".to_owned()), ("file", home_path.display().to_string())] {
+    let file = |path: &std::path::Path| path.display().to_string();
+    for (form, home_mission) in [("route", "route".to_owned()), ("file", file(&home_path)), ("old", file(&old_path))] {
         let run_dir = dir.join(form);
         std::fs::create_dir_all(&run_dir).unwrap();
         let log_path = run_dir.join("watch.ndjson");
@@ -1979,7 +1983,7 @@ async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_a
     game.shield = Some(Shield::up());
     let mission = json!([
         {"do": "shield", "up": false},
-        {"do": "travel", "point": [500_000_000.0, 0.0, 0.0]}
+        {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}
     ])
     .to_string();
     put_on_stack(&dir, &mission);
@@ -2004,7 +2008,7 @@ async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_a
     std::fs::write(&overlay2, "shield_at_rest = false\n").unwrap();
     let (mut game2, _) = game_at_rest();
     game2.shield = Some(Shield::down());
-    let mission2 = json!([{"do": "travel", "point": [500_000_000.0, 0.0, 0.0]}]).to_string();
+    let mission2 = json!([{"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}]).to_string();
     put_on_stack(&dir2, &mission2);
     let (_, log2) = Box::pin(watch_session(&mut game2, &dir2, 30, Some(overlay2))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir2);
@@ -2031,7 +2035,7 @@ async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_a
     game3.mock.set_default("clear_route", json!({"ok": true}));
     game3.mock.set_default("add_waypoint", json!({"pending": false}));
     game3.mock.set_default("get_route", json!({"jumps": []}));
-    let mission3 = json!([{"do": "go_home", "system_id": 30_000_999, "shade": false}]).to_string();
+    let mission3 = json!([{"do": "flight", "to": "home", "system_id": 30_000_999, "shade": false}]).to_string();
     put_on_stack(&dir3, &mission3);
     let (_, log3) = Box::pin(watch_session(&mut game3, &dir3, 140, Some(overlay3))).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir3);

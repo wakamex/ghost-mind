@@ -284,7 +284,7 @@ fn game_at_rest() -> (LeapGame, Vec3) {
 
 /// A flight from there that has the ship for some `seconds`, and is too short for a Leap.
 fn flight_for(seconds: f64) -> Value {
-    json!({"do": "travel", "point": [501_505.0 + 77.7 * (seconds - 7.0), 0.0, 0.0]})
+    json!({"do": "flight", "to": "point", "point": [501_505.0 + 77.7 * (seconds - 7.0), 0.0, 0.0]})
 }
 
 /// A ship at rest in sunlight that does not heat it too much.
@@ -654,7 +654,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
 
     let travel_goal = make_goal(
         "trip-1",
-        json!({"do": "travel", "point": [100_000.0, 0.0, 0.0]}),
+        json!({"do": "flight", "to": "point", "point": [100_000.0, 0.0, 0.0]}),
     );
     let mods_with_thruster = json!({"modules": [
         {"module_id": 1, "type_name": "Thruster", "group_name": "Propulsion", "online": true}
@@ -680,7 +680,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         .expect("should emit step_mismatch at 25 s");
     assert_eq!(hit["goal_id"], "trip-1");
     assert_eq!(hit["step"], 0);
-    assert_eq!(hit["do"], "travel");
+    assert_eq!(hit["do"], "flight");
     assert_eq!(hit["expected"], "moving");
     assert_eq!(hit["seen"], "parked");
     assert_eq!(hit["for_s"], 25.0);
@@ -750,7 +750,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         .is_some());
 
     // Live-shaped get_temperature ("external", not "external_k") suppresses step_mismatch during
-    // Step::Shade in observe_beside, and planned waits / cast_waiting (> 30 s) suppress it during travel.
+    // a flight to shade in observe_beside, and planned waits / cast_waiting (> 30 s) suppress it during travel.
     let dir = tempfile::tempdir().unwrap();
     let sink = crate::telemetry::LogSink::spawn(dir.path().join("watch.ndjson"), "test").unwrap();
     let now_ms = crate::daemon::now_ms();
@@ -766,7 +766,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         &Ok(json!({"external": 66.7, "internal": 72.1, "overheat_at": 500.0})),
         Duration::from_millis(5),
     );
-    let shade_goal = make_goal("shade-1", json!({"do": "shade"}));
+    let shade_goal = make_goal("shade-1", json!({"do": "flight", "to": "shade"}));
     let mut beside_tracker = StepMismatchTracker::default();
     let fw_shaded = sink.flight_watch();
     assert_eq!(fw_shaded.external_k, Some(66.7));

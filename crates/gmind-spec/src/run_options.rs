@@ -8,7 +8,7 @@ use crate::resolve::parse_vec3;
 use crate::safety::{SafetyLimits, SafetySnapshot};
 use crate::script_ipc::{CheckInReply, CheckInReport};
 use crate::stack_file::StackManifestCache;
-use crate::step::{MissionStep, ModuleTarget, Step};
+use crate::step::{FlightTo, MissionStep, ModuleTarget, Step};
 use crate::telemetry::LogSink;
 use crate::track::FightTrack;
 use crate::wreck_clock::WreckClock;
@@ -1131,7 +1131,7 @@ pub fn most_casts(steps: &[MissionStep], casts_home: usize) -> usize {
             usize::from(casts_to_gate(gate_to.as_deref(), gate_to.is_some(), before))
         }
         Step::Extract { cast_away, .. } => usize::from(*cast_away != Some(false)),
-        Step::GoHome { .. } => casts_home,
+        Step::Flight(FlightTo::Home { .. }) => casts_home,
         _ => 0,
     });
     casts.sum()

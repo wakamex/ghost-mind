@@ -10,7 +10,7 @@ use crate::resolve::{
 use crate::runner::{OBJECT_GAP_M, POINT_GAP_M, RunOptions, StepOutcome};
 use crate::safety::read_safety_snapshot;
 use crate::stack::MergedStep;
-use crate::step::{ModuleTarget, Step, Target, TypeTarget};
+use crate::step::{FlightTo, ModuleTarget, Step, Target, TypeTarget};
 use anyhow::{Result, bail};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -52,14 +52,14 @@ pub(crate) async fn preview(
 fn has_target_nearby(step: &Step) -> bool {
     matches!(
         step,
-        Step::Travel { target: Some(_), .. }
-            | Step::Shade { .. }
+        Step::Flight(FlightTo::Object { .. })
+            | Step::Flight(FlightTo::Shade { .. })
             | Step::Acquire { .. }
             | Step::Harvest { .. }
             | Step::TakeNearby { .. }
             | Step::LootNearby { .. }
             | Step::CanTake { .. }
-            | Step::Dock { .. }
+            | Step::Flight(FlightTo::Dock { .. })
             | Step::BoardShip { .. }
             | Step::SetAssemblyPower { .. }
             | Step::SetAssemblyModuleOnline { .. }
@@ -70,12 +70,12 @@ fn has_target_nearby(step: &Step) -> bool {
 
 async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: &RunOptions) -> Result<Value> {
     let detail = match step {
-        Step::Travel {
-            target: Some(target),
+        Step::Flight(FlightTo::Object {
+            target,
             gap,
             shade,
             ..
-        } => {
+        }) => {
             let resolved = resolve_target(client, target).await?;
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(
@@ -103,22 +103,14 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 })
             }
         }
-        Step::Travel {
-            point: Some(point),
-            gap,
-            ..
-        }
-        | Step::Route { point: Some(point), gap, .. } => json!({
+        Step::Flight(FlightTo::Point { point, gap, .. }) => json!({
             "action": "fly_to_point",
             "point": point,
             "gap_m": gap.unwrap_or(POINT_GAP_M),
         }),
-        Step::Route { outside: true, gap, .. } => json!({
+        Step::Flight(FlightTo::Outside { gap, .. }) => json!({
             "action": "route_outside",
             "gap_m": gap.unwrap_or(POINT_GAP_M),
-        }),
-        Step::Route { .. } => json!({
-            "action": "route_invalid",
         }),
         Step::Recharge { to } => {
             let vitals = client.call("get_vitals", json!({})).await?;
@@ -179,7 +171,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             "action": "can_take",
             "ball_id": ball_id,
         }),
-        Step::Shade { radius, .. } => {
+        Step::Flight(FlightTo::Shade { radius, .. }) => {
             let snap = read_safety_snapshot(client, &options.limits).await?;
             shade::preview(client, &snap, *radius, options).await
         }
@@ -229,7 +221,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "only_empty": only_empty,
             })
         }
-        Step::Dock { target, take, stay, connect } => {
+        Step::Flight(FlightTo::Dock { target, take, stay, connect }) => {
             let resolved = resolve_target(client, target).await?;
             json!({
                 "action": "dock",
@@ -565,13 +557,13 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
         Step::Backtrack { distance, log_path } => {
             json!({"action": "backtrack", "distance": distance, "log_path": log_path})
         }
-        Step::GoHome {
+        Step::Flight(FlightTo::Home {
             system_id,
             system_name,
             point,
             refuel,
             shade,
-        } => {
+        }) => {
             json!({
                 "action": "go_home",
                 "system_id": system_id.or(options.overlay.fuel.home_system_id),
@@ -690,13 +682,6 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             "throttles": throttles.clone().unwrap_or_else(|| vec![1.0, 0.0]),
             "clear_m": clear_m.unwrap_or(30_000.0),
         }),
-        Step::Travel {
-            target: None,
-            point: None,
-            ..
-        } => {
-            bail!("travel requires either target or point")
-        }
         Step::Call {
             command, arguments, ..
         } => {
@@ -785,9 +770,9 @@ mod tests {
 
         let steps = parse_mission_str(
             r#"[
-                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+                {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true},
                 {"do": "wait", "seconds": 10, "reason": "hold_in_shade", "until": "timer_elapsed"},
-                {"do": "shade"}
+                {"do": "flight", "to": "shade"}
             ]"#,
         )
         .unwrap();

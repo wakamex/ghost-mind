@@ -320,7 +320,7 @@ async fn a_step_added_during_a_flight_goes_right_after_it_and_the_mission_then_g
     let dir = temp_dir("by_hand");
     let entry = |id: &str, priority: u32, points: &[Vec3]| {
         let path = dir.join(format!("{id}.json"));
-        let flights = points.iter().map(|point| json!({"do": "travel", "point": point, "gap": 100}));
+        let flights = points.iter().map(|point| json!({"do": "flight", "to": "point", "point": point, "gap": 100}));
         std::fs::write(&path, declared(&flights.collect::<Value>().to_string())).unwrap();
         let (id, path) = (id.to_owned(), path.display().to_string());
         crate::stack::StackFileEntry { assignment_id: None, id, priority, path, params: BTreeMap::new() }
@@ -545,7 +545,7 @@ async fn watch_change(
 #[tokio::test(start_paused = true)]
 async fn a_new_order_of_the_stack_counts_for_the_missions_under_way() {
     let (mut game, there) = game_at_rest();
-    let flight = json!([{"do": "wait", "seconds": 20}, {"do": "travel", "point": there, "gap": 100.0}]).to_string();
+    let flight = json!([{"do": "wait", "seconds": 20}, {"do": "flight", "to": "point", "point": there, "gap": 100.0}]).to_string();
     let [first, second] = ["first", "second"].map(|id| (id, flight.clone()));
     let (before, after) = (vec![first.clone(), second.clone()], vec![second, first]);
     let (state, log) = watch_change(&mut game, "new_order", 5.0, before, after).await;
@@ -595,7 +595,7 @@ async fn a_mission_replaced_during_its_step_begins_with_its_first_step_after_tha
     game.printer.borrow_mut().job_s = Some(5.0);
     let flight = |step: Value| ("flight", json!([step]).to_string());
     let before = vec![flight(flight_for(30.0))];
-    let after = vec![flight(json!({"do": "travel", "point": there, "gap": 100.0})), ("prints", prints(1))];
+    let after = vec![flight(json!({"do": "flight", "to": "point", "point": there, "gap": 100.0})), ("prints", prints(1))];
     let (_, log) = watch_change(&mut game, "replaced", 10.0, before, after).await;
     assert!(game.flown_from.get(1).is_some_and(|(at_s, _)| *at_s > 28.0), "{:?}", game.flown_from);
     assert!(norm(sub(game.position, there)) <= 160.0, "ended at {:?}", game.position);
@@ -740,7 +740,7 @@ async fn an_order_the_game_refuses_beside_a_step_is_tried_again_and_ends_its_mis
 #[tokio::test(start_paused = true)]
 async fn the_printer_goes_on_beside_the_next_step_after_an_attack() {
     let cast = json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false});
-    let flight = json!([cast, {"do": "travel", "point": [82e9, 0.0, 4_100.0]}]).to_string();
+    let flight = json!([cast, {"do": "flight", "to": "point", "point": [82e9, 0.0, 4_100.0]}]).to_string();
     let mut game = LeapGame::new([600_000.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
     (game.printer.borrow_mut().job_s, game.hits) = (Some(10.0), vec![(6.0, 5.0)]);
     let (_, log) = watch_flight_and_prints(&mut game, "print_after_hit", 30, [&flight, &prints(4)]).await;
@@ -753,7 +753,7 @@ async fn an_order_to_the_printer_that_is_out_when_a_step_ends_counts_once() {
     for way_m in (0..32).map(|n| f64::from(n) * 30.0) {
         let (mut game, _) = game_at_rest();
         game.printer.borrow_mut().job_s = Some(10.0);
-        let flight = json!([{"do": "travel", "point": [501_505.0 + way_m, 0.0, 0.0]}]).to_string();
+        let flight = json!([{"do": "flight", "to": "point", "point": [501_505.0 + way_m, 0.0, 0.0]}]).to_string();
         let (state, log) = watch_flight_and_prints(&mut game, "print_ends", 40, [&flight, &prints(2)]).await;
         let printer = game.printer.borrow();
         let refused = ["craft_refused", "goal_error"].map(|name| named(&log, name).len());
@@ -795,7 +795,7 @@ async fn a_mission_that_waits_for_the_ship_prints_first_but_flies_only_after_the
     game.printer.borrow_mut().job_s = Some(10.0);
     let first = json!([flight_for(60.0)]).to_string();
     let mut steps: Vec<Value> = serde_json::from_str(&prints(1)).unwrap();
-    steps.extend([json!({"do": "travel", "point": there, "gap": 100.0}), steps[0].clone()]);
+    steps.extend([json!({"do": "flight", "to": "point", "point": there, "gap": 100.0}), steps[0].clone()]);
     let (_, log) = watch_flight_and_prints(&mut game, "print_then_fly", 140, [&first, &json!(steps).to_string()]).await;
     let printer = game.printer.borrow();
     let (printed_s, flies_s) = (printer.collected[0], game.flown_from[1].0);
@@ -821,7 +821,7 @@ async fn a_mission_that_waits_in_the_middle_of_its_way_keeps_the_ship() {
     game.printer.borrow_mut().job_s = Some(10.0);
     let here = game.position;
     let side = [here[0] + 3_000.0, here[1], here[2]];
-    let to = |point: Vec3| json!({"do": "travel", "point": point, "gap": 100.0});
+    let to = |point: Vec3| json!({"do": "flight", "to": "point", "point": point, "gap": 100.0});
     let first = json!([to(there), {"do": "wait", "seconds": 60}, to(here)]).to_string();
     let second = json!([to(side)]).to_string();
     let dir = temp_dir("keeps_the_ship");
@@ -1196,7 +1196,7 @@ async fn the_ship_is_looked_at_between_two_orders_to_machines() {
 async fn no_order_to_a_printer_goes_out_while_the_daemon_flies_a_leap() {
     let (in_the_sun, shade) = game_with_far_shade();
     let far = [501_505.0, 60_000.0, 0.0];
-    let travel = json!([{"do": "travel", "point": far, "gap": 100.0}]).to_string();
+    let travel = json!([{"do": "flight", "to": "point", "point": far, "gap": 100.0}]).to_string();
     let games = [("escapes", in_the_sun, "[]", shade), ("travels", game_in_sunlight(777.0), &travel, far)];
     for (tag, mut game, flight, there) in games {
         game.printer.borrow_mut().job_s = Some(2.0);

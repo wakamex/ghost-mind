@@ -84,7 +84,7 @@ async fn fly(number: usize, leap: &FlownLeap) -> Outcome {
     (game.ship.internal_k, game.sunlight) = (leap.internal_k, Some(sunlight));
     // Waits for room make the trip longer, which is what counts here.
     game.may_wait_s = f64::INFINITY;
-    put_on_stack(&dir, &json!([{"do": "travel", "point": goal, "shade": leap.goal_in_shade}]).to_string());
+    put_on_stack(&dir, &json!([{"do": "flight", "to": "point", "point": goal}]).to_string());
     let (_, log) = Box::pin(watch_session(&mut game, &dir, LONGEST_TRIP_S, None)).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let sunlight = game.sunlight.unwrap();
@@ -386,8 +386,8 @@ async fn assert_escapes_back_to_shade(
 
 #[tokio::test(start_paused = true)]
 async fn ship_left_in_hot_sun_after_planned_travel_escapes_back_to_shade() {
-    let go = || json!([{"do": "travel", "point": "GOAL"}]);
-    let then_wait = || json!([{"do": "travel", "point": "GOAL"}, {"do": "wait", "seconds": 600}]);
+    let go = || json!([{"do": "flight", "to": "point", "point": "GOAL"}]);
+    let then_wait = || json!([{"do": "flight", "to": "point", "point": "GOAL"}, {"do": "wait", "seconds": 600}]);
     assert_escapes_back_to_shade(
         "20 km Leap, then nothing",
         681.0,
@@ -419,7 +419,7 @@ async fn ship_left_in_hot_sun_after_planned_travel_escapes_back_to_shade() {
 
 #[test]
 fn sunny_goal_flights_refuse_or_turn_back_while_return_to_shade_is_still_safe() {
-    let then_wait = || json!([{"do": "travel", "point": "GOAL"}, {"do": "wait", "seconds": 600}]);
+    let then_wait = || json!([{"do": "flight", "to": "point", "point": "GOAL"}, {"do": "wait", "seconds": 600}]);
     let raw_fly = json!([
         {"do": "call", "command": "fly_to", "arguments": {"x": STAR_AWAY_M, "y": 10_000.0, "z": 0.0}},
         {"do": "wait", "seconds": 600}
@@ -499,7 +499,7 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
         &json!({
             "format": 1,
             "max_shell_injuries": 10.0,
-            "steps": [{"do": "travel", "point": goal}]
+            "steps": [{"do": "flight", "to": "point", "point": goal}]
         })
         .to_string(),
     )
@@ -552,9 +552,9 @@ async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_check
             Some(limit) => json!({
                 "format": 1,
                 "max_shell_injuries": limit,
-                "steps": [{"do": "travel", "point": goal}]
+                "steps": [{"do": "flight", "to": "point", "point": goal}]
             }),
-            None => json!([{"do": "travel", "point": goal}]),
+            None => json!([{"do": "flight", "to": "point", "point": goal}]),
         };
         put_on_stack(&dir, &mission.to_string());
         let (_, log) = Box::pin(watch_session(&mut game, &dir, 400, None)).await.unwrap();
@@ -660,7 +660,7 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
         tag: &str,
         start_shell: f64,
         max_inj: Option<f64>,
-        extra_sunlit_step: Option<Value>,
+        sunlit_steps: Option<Vec<Value>>,
     ) -> (usize, usize, Option<Value>, Vec<Value>) {
         let dir = temp_dir(&format!("cast_injury_budget_{tag}"));
         let mut sunlight = Sunlight::of(sun_k_at_start, start, start_internal_k);
@@ -691,9 +691,7 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
         (game.ship.internal_k, game.sunlight) = (start_internal_k, Some(sunlight));
         game.may_wait_s = f64::INFINITY;
         let mut steps = vec![json!({"do": "cast", "point": cast_dest, "refuel": false})];
-        if let Some(step) = extra_sunlit_step {
-            steps.push(step);
-        }
+        steps.extend(sunlit_steps.into_iter().flatten());
         let mission = match max_inj {
             Some(limit) => json!({
                 "format": 1,
@@ -790,10 +788,12 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
         "fatal cast must report survives=false before leaving: {plan_fatal:?}"
     );
 
-    // 2. Cold shade ship casting to 673 K sun followed by a 14 km sunlit sublight flight:
-    //    goes without a limit (reporting forecast before leaving) and is refused with 0.
+    // 2. Cold shade ship casting to 673 K sun followed by 14 km of sunlit sublight flight, in legs too
+    //    short for a Leap: goes without a limit (reporting forecast before leaving) and is refused with 0.
     let sunlit_dest = [STAR_AWAY_M, 400_000.0, 0.0];
-    let post_sun_leg = json!({"do": "route", "point": add(sunlit_dest, [0.0, 14_000.0, 0.0]), "gap": 100});
+    let post_sun_legs: Vec<Value> = [3_500.0, 7_000.0, 10_500.0, 14_000.0]
+        .map(|y| json!({"do": "flight", "to": "point", "point": add(sunlit_dest, [0.0, y, 0.0]), "gap": 100}))
+        .into();
     let (post_casts_0, post_done_0, post_plan_0, post_log_0) = run_cast_case(
         start,
         sunlit_dest,
@@ -804,7 +804,7 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
         "post_sun_limit0",
         0.0,
         Some(0.0),
-        Some(post_sun_leg.clone()),
+        Some(post_sun_legs.clone()),
     )
     .await;
     assert_eq!(
@@ -830,7 +830,7 @@ async fn cast_shell_injury_budget_goes_without_limit_or_above_forecast_and_refus
         "post_sun_unbounded",
         0.0,
         None,
-        Some(post_sun_leg),
+        Some(post_sun_legs),
     )
     .await;
     assert!(

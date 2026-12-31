@@ -19,7 +19,7 @@ mod tests {
         assert_eq!(estimate_goal_trip_fuel_kg(&away, &pol, &hr), 1_220.0);
 
         // Non-outbound missions (go_home, craft, resupply) are never gated.
-        let home = goal_of(r#"[{"do": "go_home"}]"#);
+        let home = goal_of(r#"[{"do": "flight", "to": "home"}]"#);
         assert_eq!(estimate_goal_trip_fuel_kg(&home, &pol, &hr), 0.0);
         let mut resupply = away.clone();
         resupply.id = FuelMaterialKind::Electrolysis.goal_id().into();
@@ -107,11 +107,11 @@ mod tests {
         };
         let over_the_gap = r#"[{"do": "cast", "gate_to": "EDGE"}, {"do": "jump", "gate_to": "EDGE"},
             {"do": "laid_cast", "point": [0.0, 0.0, 9e12]}, {"do": "laid_cast", "system": "MID", "size_ls": 900},
-            {"do": "jump", "gate_to": "HOME"}, {"do": "go_home"}]"#;
+            {"do": "jump", "gate_to": "HOME"}, {"do": "flight", "to": "home"}]"#;
         let there_and_back = r#"[{"do": "jump", "gate_to": "EDGE"}, {"do": "jump", "gate_to": "FAR"},
             {"do": "laid_cast", "system": "HOME", "size_ls": 900}]"#;
         let unnamed = r#"[{"do": "jump", "target": {"type": "Stargate"}}, {"do": "jump", "gate_to": "HOME"}]"#;
-        let no_named_way = r#"[{"do": "jump", "gate_to": "EDGE"}, {"do": "go_home"}]"#;
+        let no_named_way = r#"[{"do": "jump", "gate_to": "EDGE"}, {"do": "flight", "to": "home"}]"#;
         for (steps, from, is_home) in [
             (over_the_gap, FAR, true),
             (over_the_gap, HOME, false),

@@ -2,7 +2,7 @@
   "format": 1,
   "steps": [
     {
-      "do": "shade",
+      "do": "flight", "to": "shade",
       "note": "Move into shade behind the nearest asteroid or occluder if sunlit"
     },
     {

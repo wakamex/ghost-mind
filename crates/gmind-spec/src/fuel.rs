@@ -4,7 +4,7 @@
 //! All personal home coordinates, system IDs, and return-home mission paths stay in local
 //! `overlay.toml` under `[fuel]` so the public crate remains completely generic.
 
-use crate::mission::{Mission, parse_mission_doc_file};
+use crate::mission::{Mission, parse_kept_mission_file};
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Vec3, norm, sub};
 use serde::{Deserialize, Serialize};
@@ -265,7 +265,7 @@ impl FuelPolicy {
 
     fn load_policy_mission(path: Option<&str>, label: &str) -> Result<Option<Mission>> {
         let Some(path) = path else { return Ok(None) };
-        let mission = parse_mission_doc_file(Path::new(path));
+        let mission = parse_kept_mission_file(Path::new(path));
         mission.map(Some).with_context(|| format!("the {label} {path}"))
     }
 
@@ -933,8 +933,8 @@ mod tests {
         for no_file in [FuelPolicy::default(), policy("route")] {
             assert_eq!(no_file.load_home_mission().unwrap(), None);
         }
-        let legacy = r#"{"allow": {"scopes": ["observe"]}, "steps": [{"do": "go_home"}]}"#;
-        let valid = r#"[{"do": "go_home"}]"#;
+        let legacy = r#"{"allow": {"scopes": ["observe"]}, "steps": [{"do": "flight", "to": "home"}]}"#;
+        let valid = r#"[{"do": "flight", "to": "home"}]"#;
         let read = |text: &str| {
             std::fs::write(&path, text).unwrap();
             policy(&path.display().to_string()).load_home_mission()
@@ -942,6 +942,22 @@ mod tests {
         let why = format!("{:#}", read(legacy).unwrap_err());
         assert!(why.contains("the home mission") && why.contains("allow"), "{why}");
         assert_eq!(read(valid).unwrap().unwrap().steps.len(), 1);
+
+        // The settings outlive an update, so the ways to fly from before `flight` go on, for each of the three missions.
+        std::fs::write(&path, r#"{"steps": [{"do": "route", "outside": true}, {"do": "travel", "point": [1, 2, 3]}, {"do": "go_home"}]}"#).unwrap();
+        let file = Some(path.display().to_string());
+        let kept = FuelPolicy {
+            home_mission: file.clone(),
+            electrolysis_mission: file.clone(),
+            combustible_mission: file,
+            ..FuelPolicy::default()
+        };
+        let now = r#"[{"do": "flight", "to": "outside"}, {"do": "flight", "to": "point", "point": [1, 2, 3]}, {"do": "flight", "to": "home"}]"#;
+        let now = crate::step::parse_mission_str(now).unwrap();
+        for mission in [kept.load_home_mission(), kept.load_electrolysis_mission(), kept.load_combustible_mission()] {
+            assert_eq!(mission.unwrap().unwrap().steps, now);
+        }
+        assert!(crate::mission::parse_mission_doc_file(&path).is_err(), "a new order is refused");
         std::fs::remove_file(&path).unwrap();
         assert!(policy(&path.display().to_string()).load_home_mission().is_err(), "there is no file");
     }

@@ -833,7 +833,7 @@ mod tests {
   "format": 1,
   "name": "Belt Shade Run",
   "steps": [
-    {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+    {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true},
     {"do": "wait", "seconds": 30}
   ]
 }

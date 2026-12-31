@@ -89,7 +89,7 @@ use crate::safety::{
     StaggeredPollCache, build_live_world_state_from_tick, craft_player_hold, evaluate_backup_decision, fight_so_far,
     hull_base, is_cast_plotted, is_system_loading, leap_from_left, mark_raid, place_ships, read_live_tick_batch,
 };
-use crate::step::{MissionStep, RiskOverrides, Step};
+use crate::step::{FlightTo, MissionStep, RiskOverrides, Step};
 use crate::under_way::{
     HoldBlocker, HoldStuckTracker, Order, UnderWay, danger_meanwhile_detail, drive, is_for_machine,
     refuels, takes_long, usual_s,
@@ -1098,8 +1098,9 @@ fn active_delegated_step(goal: &ActiveGoal) -> Option<(usize, &Step)> {
 
 fn step_expects_movement(step: &Step, shaded: bool, creche_stage: Option<&str>) -> bool {
     match step {
-        Step::Travel { .. } | Step::Route { .. } | Step::Jump { .. } | Step::GoHome { .. } => true,
-        Step::Shade { .. } => !shaded,
+        Step::Flight(FlightTo::Shade { .. }) => !shaded,
+        Step::Flight(FlightTo::Dock { .. }) => false,
+        Step::Flight(_) | Step::Jump { .. } => true,
         Step::CrecheExit { .. } => creche_stage == Some("leave"),
         _ => false,
     }
@@ -1902,7 +1903,7 @@ fn upcoming_can_put_fuel_kg(goal: &GoalKind) -> f64 {
     }
 }
 
-/// Returns an error string when any remaining step in `goal` is `Step::GoHome` with no
+/// Returns an error string when any remaining step in `goal` is a flight home with no
 /// destination in either the step itself or `fuel` overlay.
 pub(crate) fn goal_missing_go_home_destination(
     goal: &GoalKind,
@@ -2202,6 +2203,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             let start = json!({
                 "mode": "arbiter",
                 "version": crate::BUILD_VERSION,
+                // Whoever gives orders goes by this: without it a ship knows only the steps before `flight`.
+                "flight_step": true,
                 "git_sha": crate::GIT_SHA,
                 "pid": std::process::id(),
                 "read_only": false,
@@ -2627,10 +2630,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 || matches!(
                     crate::arbiter::first_step(&self.state.goals, snap.solar_system_id),
                     Some(
-                        Step::Shade { .. }
+                        Step::Flight(FlightTo::Shade { .. })
                             | Step::Shield { up: true, .. }
-                            | Step::Dock { .. }
-                            | Step::Travel { shade: Some(true), .. }
+                            | Step::Flight(FlightTo::Dock { .. })
+                            | Step::Flight(FlightTo::Object { shade: Some(true), .. })
                     )
                 )
                 || tick.orders.iter().any(|o| {
@@ -2642,9 +2645,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         ShipCommand::ExecuteStep { step, .. }
                             if matches!(
                                 **step,
-                                Step::Shade { .. }
+                                Step::Flight(FlightTo::Shade { .. })
                                     | Step::Shield { up: true, .. }
-                                    | Step::Dock { .. }
+                                    | Step::Flight(FlightTo::Dock { .. })
                             )
                     )
                 });
@@ -3624,8 +3627,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let sys_id = world.snap.solar_system_id;
                 for (idx, ms) in steps.iter().enumerate() {
                     let points: Vec<Vec3> = match &ms.step {
-                        Step::Travel { point: Some(p), .. }
-                        | Step::Route { point: Some(p), .. }
+                        Step::Flight(FlightTo::Point { point: p, .. })
                         | Step::Cast { point: Some(p), .. } => vec![*p],
                         Step::WreckRound { lookouts: Some(l), .. } => {
                             l.iter().map(|lo| lo.point).collect()
@@ -3662,11 +3664,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     && steps.iter().all(|ms| {
                         matches!(
                             ms.step,
-                            Step::Route { .. }
-                                | Step::Travel { .. }
+                            Step::Flight(FlightTo::Object { .. } | FlightTo::Point { .. } | FlightTo::Outside { .. })
                                 | Step::CrecheExit { .. }
                                 | Step::CrecheBay {}
-                                | Step::Dock { .. }
+                                | Step::Flight(FlightTo::Dock { .. })
                                 | Step::MergeSection { .. }
                                 | Step::DetachSection { .. }
                                 | Step::Install { .. }
@@ -4002,6 +4003,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             })
         });
         json!({
+            "flight_step": true,
             "solar_system_id": snap.solar_system_id,
             "position": snap.position,
             "speed": snap.speed,
@@ -5458,15 +5460,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     self.state.goals.iter().find_map(|g| {
                         let step = first_step(&g.goal)?;
                         match step {
-                            Step::Travel { point: Some(pt), shade, .. } => {
-                                let is_shade = shade.unwrap_or(false)
-                                    || ws.atlas_shades.iter().any(|&s| norm(sub(s, *pt)) <= 700.0);
-                                Some((*pt, is_shade, !ws.indoors))
-                            }
-                            Step::Route { point: Some(pt), .. } => {
+                            Step::Flight(FlightTo::Point { point: pt, .. }) => {
                                 let is_shade =
                                     ws.atlas_shades.iter().any(|&s| norm(sub(s, *pt)) <= 700.0);
-                                Some((*pt, is_shade, false))
+                                // (without a Leap, `fly_point` stops in shade on the way only on a far flight)
+                                let may_stop = ws.ship_params.has_online_leap
+                                    || norm(sub(*pt, ws.pos)) >= crate::exec::nav::MULTIHOP_LEAP_MIN_M;
+                                Some((*pt, is_shade, !ws.indoors && may_stop))
                             }
                             Step::Call { command, arguments, .. } if command == "fly_to" => {
                                 let x = arguments["x"].as_f64()?;
@@ -5501,7 +5501,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     .and_then(|g| g.max_shell_injuries)
                     .filter(|v| v.is_finite() && *v >= 0.0)
                     .unwrap_or(f64::INFINITY);
-                // `Step::Route` and raw `fly_to` do not execute multi-hop shade cooling stops, so
+                // A flight indoors, a short one without a Leap and a raw `fly_to` make no cooling stops in shade, so
                 // pass `candidate_shades` only when multi-hop Leap planning (`allow_leap`) applies.
                 let req = ghost_world::route_opt::FlightPlanRequest {
                     start: ws.pos,
@@ -5985,7 +5985,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Checks whether the ship is inside a structure: immediately true for indoor steps
-    /// (`creche_exit`, `route(outside=true)`), and otherwise cached for 60 s / 2 km via a single
+    /// (`creche_exit`, a flight outside), and otherwise cached for 60 s / 2 km via a single
     /// `list_collision_objects` check whenever other players are in view or an escape is active.
     async fn detect_inside_enclosing_structure(
         &mut self,
@@ -9368,7 +9368,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             break;
                         };
                         match step.as_ref() {
-                            Step::Travel { point: Some(dest), gap, leap, .. } => {
+                            Step::Flight(FlightTo::Point { point: dest, gap, leap, .. }) => {
                                 let leg_m = norm(sub(*dest, pos));
                                 let gap_m = gap.unwrap_or(50.0);
                                 let is_first_move = first_dest.is_none();
@@ -9466,40 +9466,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     total_sublight_m += leg_m;
                                     sublight_legs += 1;
                                 }
-                                first_dest.get_or_insert(*dest);
-                                last_dest = Some(*dest);
-                                pos = *dest;
-                            }
-                            Step::Route { point: Some(dest), gap, .. } => {
-                                let leg_m = norm(sub(*dest, pos));
-                                let gap_m = gap.unwrap_or(50.0);
-                                let env_k = if !is_shaded_here && !has_cast_leg {
-                                    Some(world.snap.external_k)
-                                } else {
-                                    self.atlas
-                                        .predicted_sunlit_k(system, *dest)
-                                        .or_else(|| {
-                                            crate::exec::route::estimate_sunlit_external_k(
-                                                &world.snap,
-                                                *dest,
-                                                &self.options,
-                                            )
-                                        })
-                                };
-                                if let Some(ext_k) = env_k {
-                                    sunlit_k_for_sublight.get_or_insert(ext_k);
-                                    trip_legs.extend(ghost_world::thermal::point_flight_heat_legs(
-                                        &ship_params_for_check,
-                                        leg_m,
-                                        gap_m,
-                                        Some(ext_k),
-                                        false,
-                                        0.0,
-                                        Some(format!("route leg {}", trip_legs.len() + 1)),
-                                    ));
-                                }
-                                total_sublight_m += leg_m;
-                                sublight_legs += 1;
                                 first_dest.get_or_insert(*dest);
                                 last_dest = Some(*dest);
                                 pos = *dest;
@@ -9652,7 +9618,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     && dest_cooler_or_shade
                                     && th.landings.iter().all(|l| l.can_start_cast)
                                     && th.peak_k < crit_ceiling;
-                                // Leap `Step::Travel` routes are planned by `route_opt::plan_flight`
+                                // Leaps to a point are planned by `route_opt::plan_flight`
                                 // with full shade-chain routing and mission injury limits; do not
                                 // reject them here solely on straight-line `triggers_injury`.
                                 let injury_only_refusal = th.landings.iter().all(|l| l.can_start_cast)
@@ -10565,7 +10531,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                             | Step::LaidCast { .. }
                             | Step::DuoCast { .. }
                             | Step::StaticCast { .. }
-                            | Step::GoHome { .. }
+                            | Step::Flight(FlightTo::Home { .. })
                             | Step::Jump { .. }
                             | Step::BoardShip { .. }
                             | Step::Undock { .. }
@@ -10940,8 +10906,6 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let moves_ship = !takes_long && (is_step || matches!(win.resource, ResourceSlot::HullMotion | ResourceSlot::CastSlot));
         if moves_ship {
             self.ship.rested_in_shade &= matches!(win.command, ShipCommand::Stop);
-            self.ship.flown_by_hand |= matches!(&win.command, ShipCommand::ExecuteStep { step, .. }
-                if matches!(step.as_ref(), Step::Call { command, .. } if command == "set_throttle"));
             self.ordered_flight = None;
             if let ShipCommand::ExecuteStep { step, .. } = &win.command
                 && let Step::Call { command, arguments, .. } = step.as_ref()
@@ -11033,8 +10997,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 ShipCommand::ExecuteStep { step, .. }
                     if matches!(
                         step.as_ref(),
-                        Step::Travel { .. }
-                            | Step::Shade { .. }
+                        Step::Flight(FlightTo::Object { .. } | FlightTo::Point { .. } | FlightTo::Shade { .. })
                             | Step::CanPut { .. }
                             | Step::CanTake { .. }
                             | Step::MoveCargo { .. }
@@ -11108,7 +11071,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     if matches!(
                         step.as_ref(),
                         Step::Cast { .. }
-                            | Step::GoHome { .. }
+                            | Step::Flight(FlightTo::Home { .. })
                             | Step::Jump { .. }
                             | Step::LaidCast { .. }
                             | Step::DuoCast { .. }
@@ -11407,8 +11370,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     | Step::LaidCast { .. }
                     | Step::DuoCast { .. }
                     | Step::StaticCast { .. }
-                    | Step::Travel { .. }
-                    | Step::Route { .. }
+                    | Step::Flight(FlightTo::Object { .. } | FlightTo::Point { .. } | FlightTo::Outside { .. })
                     | Step::Jump { .. }
                     | Step::Shield { up: false, .. }
             )
@@ -11478,7 +11440,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     if matches!(
                         step.as_ref(),
                         Step::Cast { .. }
-                            | Step::GoHome { .. }
+                            | Step::Flight(FlightTo::Home { .. })
                             | Step::Jump { .. }
                             | Step::LaidCast { .. }
                             | Step::DuoCast { .. }
@@ -11903,7 +11865,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     if matches!(
                         step.as_ref(),
                         Step::Cast { .. }
-                            | Step::GoHome { .. }
+                            | Step::Flight(FlightTo::Home { .. })
                             | Step::Jump { .. }
                             | Step::LaidCast { .. }
                             | Step::DuoCast { .. }
@@ -12035,8 +11997,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             .and_then(|g| g.steps().get(g.steps_done()))
             .and_then(|gk| match gk {
                 GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
-                    Step::Travel { point: Some(p), .. }
-                    | Step::Route { point: Some(p), .. }
+                    Step::Flight(FlightTo::Point { point: p, .. })
                     | Step::Cast { point: Some(p), .. } => Some(*p),
                     _ => None,
                 },
@@ -12300,13 +12261,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
         }
         let (way, sha, steps, what) = if policy.uses_route_home() {
-            let step = Step::GoHome {
+            let step = Step::Flight(FlightTo::Home {
                 system_id: None,
                 system_name: None,
                 point: None,
                 refuel: true,
                 shade: true,
-            };
+            });
             let note = Some("route-aware bingo-fuel return home".into());
             let what = json!({
                 "triggered_by_goal": goal_id,

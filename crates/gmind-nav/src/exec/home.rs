@@ -14,7 +14,7 @@ use gmind_client::GhostClient;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// Maximum Stargate hops a single `Step::GoHome` execution will traverse.
+/// Maximum Stargate hops a single flight home will traverse.
 const MAX_GO_HOME_HOPS: usize = 16;
 
 pub fn extract_route_names_from_known_systems(
@@ -236,13 +236,13 @@ fn pilot_listed(snap: &crate::safety::SafetySnapshot, pilot_id: u64) -> bool {
         .any(|ship| ship.pilot_id == Some(pilot_id))
 }
 
-/// Returns an error string when `step` is `Step::GoHome` with no destination in either
+/// Returns an error string when `step` is a flight home with no destination in either
 /// the step itself or `overlay.fuel`.
 pub fn go_home_missing_destination(
     step: &crate::step::Step,
     fuel: &crate::fuel::FuelPolicy,
 ) -> Option<&'static str> {
-    let crate::step::Step::GoHome { system_id, system_name, point, .. } = step else {
+    let crate::step::Step::Flight(crate::step::FlightTo::Home { system_id, system_name, point, .. }) = step else {
         return None;
     };
     if system_id.is_none()

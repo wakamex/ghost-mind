@@ -140,9 +140,9 @@ async fn daemon_killed_during_order_and_between_two_orders_continues_without_dou
 
     let source = format!(
         r#"
-r1 = fly(travel(point=[{}, 0.0, 0.0]), wait(seconds=1, reason="hold_in_shade", until="timer_elapsed"))
+r1 = fly(flight(to="point", point=[{}, 0.0, 0.0]), wait(seconds=1, reason="hold_in_shade", until="timer_elapsed"))
 assert r1.done, f"first order failed: {{r1.reason}} {{r1.text}}"
-r2 = fly(travel(point=[{}, 0.0, 0.0]))
+r2 = fly(flight(to="point", point=[{}, 0.0, 0.0]))
 assert r2.done, f"second order failed: {{r2.reason}} {{r2.text}}"
 "#,
         p1[0], p2[0]
@@ -255,7 +255,7 @@ async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishe
         script_id: "dying-script".into(),
         claim_seq: None,
         order_id: "dying-script:1".into(),
-        steps: parse_mission_str(r#"[{"do": "travel", "point": [800.0, 0.0, 0.0]}]"#).unwrap(),
+        steps: parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [800.0, 0.0, 0.0]}]"#).unwrap(),
         requires: Default::default(),
         when_attacked: None,
         max_death_chance: None,
@@ -299,10 +299,10 @@ async fn script_sleeps_one_hour_without_tripping_limits_and_keeps_claim() {
     let mut game = LeapGame::new([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0);
 
     let source = r#"
-r1 = fly(travel(point=[200.0, 0.0, 0.0]))
+r1 = fly(flight(to="point", point=[200.0, 0.0, 0.0]))
 assert r1.done
 sleep(3600)
-r2 = fly(travel(point=[400.0, 0.0, 0.0]))
+r2 = fly(flight(to="point", point=[400.0, 0.0, 0.0]))
 assert r2.done
 "#;
     let cfg = ScriptRunConfig {
@@ -338,7 +338,7 @@ async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew(
         script_id: sid.into(),
         claim_seq: seq,
         order_id: oid.into(),
-        steps: parse_mission_str(&format!(r#"[{{"do": "travel", "point": [{x}, 0.0, 0.0]}}]"#)).unwrap(),
+        steps: parse_mission_str(&format!(r#"[{{"do": "flight", "to": "point", "point": [{x}, 0.0, 0.0]}}]"#)).unwrap(),
         requires: Default::default(),
         when_attacked: None,
         max_death_chance: None,
@@ -425,7 +425,7 @@ async fn go_home_at_home_ends_at_once_as_done_with_zero_casts_or_flights() {
 
     let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
     let script = async {
-        let rep = run_script("r = fly(go_home())\nassert r.done\n", &cfg, &mut transport)
+        let rep = run_script("r = fly(flight(to='home'))\nassert r.done\n", &cfg, &mut transport)
             .await
             .unwrap();
         let _ = stop_tx.send(());
@@ -451,9 +451,9 @@ async fn two_scripts_contention_refuse_next_and_replace() {
     // Script 1 claims ship with a foreground travel and sleeps 3 s; Script 2 (Normal) is refused
     // with ship_claimed; Script 3 (--next) queues until Script 1 finishes and then succeeds;
     // Script 4 claims ship, then Script 5 (--replace) evicts Script 4.
-    let s1_src = "r = fly(travel(point=[100.0, 0.0, 0.0]))\nassert r.done\nsleep(3)\n";
-    let s2_src = "r = fly(travel(point=[200.0, 0.0, 0.0]))\nassert r.state == 'refused' and r.reason == 'ship_claimed', f'{r.state}:{r.reason}'\n";
-    let s3_src = "r = fly(travel(point=[250.0, 0.0, 0.0]))\nassert r.done\n";
+    let s1_src = "r = fly(flight(to='point', point=[100.0, 0.0, 0.0]))\nassert r.done\nsleep(3)\n";
+    let s2_src = "r = fly(flight(to='point', point=[200.0, 0.0, 0.0]))\nassert r.state == 'refused' and r.reason == 'ship_claimed', f'{r.state}:{r.reason}'\n";
+    let s3_src = "r = fly(flight(to='point', point=[250.0, 0.0, 0.0]))\nassert r.done\n";
 
     let mut t1 = fast_transport(ipc.clone(), "s1", ClaimMode::Normal, routine_rights());
     let mut t2 = fast_transport(ipc.clone(), "s2", ClaimMode::Normal, routine_rights());
@@ -483,10 +483,10 @@ async fn two_scripts_contention_refuse_next_and_replace() {
         let mut t5 = fast_transport(ipc.clone(), "s5", ClaimMode::Replace, routine_rights());
         let c4 = ScriptRunConfig { script_id: "s4".into(), heartbeat_interval: Duration::from_millis(200), ..Default::default() };
         let c5 = ScriptRunConfig { script_id: "s5".into(), ..Default::default() };
-        let f4 = run_script("fly(travel(point=[300.0, 0.0, 0.0]))\nsleep(5)\nfly(travel(point=[350.0, 0.0, 0.0]))\n", &c4, &mut t4);
+        let f4 = run_script("fly(flight(to='point', point=[300.0, 0.0, 0.0]))\nsleep(5)\nfly(flight(to='point', point=[350.0, 0.0, 0.0]))\n", &c4, &mut t4);
         let f5 = async {
             tokio::time::sleep(Duration::from_millis(1_500)).await;
-            run_script("r = fly(travel(point=[400.0, 0.0, 0.0]))\nassert r.done\n", &c5, &mut t5).await.unwrap()
+            run_script("r = fly(flight(to='point', point=[400.0, 0.0, 0.0]))\nassert r.done\n", &c5, &mut t5).await.unwrap()
         };
         let (r4, r5) = tokio::join!(f4, f5);
         let r4 = r4.unwrap();
@@ -515,7 +515,7 @@ async fn background_craft_runs_beside_claimed_flight_without_claim() {
         let ca = ScriptRunConfig { script_id: "holder".into(), ..Default::default() };
         let cb = ScriptRunConfig { script_id: "bg-printer".into(), ..Default::default() };
 
-        let fa = run_script("fly(travel(point=[100.0, 0.0, 0.0]))\nsleep(3)\n", &ca, &mut ta);
+        let fa = run_script("fly(flight(to='point', point=[100.0, 0.0, 0.0]))\nsleep(3)\n", &ca, &mut ta);
         let fb = async {
             tokio::time::sleep(Duration::from_millis(1_000)).await;
             // Background machine-only step requires no claim and runs right beside holder!
@@ -548,13 +548,13 @@ async fn owner_takeover_via_stop_and_stack_evicts_script_with_owner_stopped() {
             ..Default::default()
         };
         let run = run_script(
-            "fly(travel(point=[100.0, 0.0, 0.0]))\nsleep(5)\nfly(travel(point=[200.0, 0.0, 0.0]))\n",
+            "fly(flight(to='point', point=[100.0, 0.0, 0.0]))\nsleep(5)\nfly(flight(to='point', point=[200.0, 0.0, 0.0]))\n",
             &cfg,
             &mut t,
         );
         let takeover = async {
             tokio::time::sleep(Duration::from_millis(1_500)).await;
-            put_on_stack(&dir, r#"[{"do": "travel", "point": [300.0, 0.0, 0.0]}]"#);
+            put_on_stack(&dir, r#"[{"do": "flight", "to": "point", "point": [300.0, 0.0, 0.0]}]"#);
         };
         let (rep, ()) = tokio::join!(run, takeover);
         let rep = rep.unwrap();
@@ -651,7 +651,7 @@ async fn link_lost_mid_order_reconnects_under_same_order_id_without_double_flyin
     };
     let cfg = ScriptRunConfig { script_id: "remote-script".into(), ..Default::default() };
     let script = async {
-        let rep = run_script("r = fly(travel(point=[800.0, 0.0, 0.0]))\nassert r.done\n", &cfg, &mut flaky)
+        let rep = run_script("r = fly(flight(to='point', point=[800.0, 0.0, 0.0]))\nassert r.done\n", &cfg, &mut flaky)
             .await
             .unwrap();
         let _ = stop_tx.send(());
@@ -983,10 +983,10 @@ async fn real_step_errors_produce_expected_reason_codes() {
 r_harv = fly(harvest(kind='Spar', max_cuts=1))
 assert r_harv.state == 'failed' and r_harv.reason == 'nothing_to_harvest', f'harv: {r_harv.state}:{r_harv.reason}:{r_harv.text}'
 
-r_far = fly(travel(point=[5.0e12, 0.0, 0.0]))
+r_far = fly(flight(to="point", point=[5.0e12, 0.0, 0.0]))
 assert r_far.state == 'failed' and r_far.reason == 'way_blocked', f'far: {r_far.state}:{r_far.reason}:{r_far.text}'
 
-r_gone = fly(travel(target={'assembly': 'Nonexistent Hull XYZ'}))
+r_gone = fly(flight(to="object", target={'assembly': 'Nonexistent Hull XYZ'}))
 assert r_gone.state == 'failed' and r_gone.reason == 'target_gone', f'gone: {r_gone.state}:{r_gone.reason}:{r_gone.text}'
 
 r_fuel = fly(cast(point=[1.0e12, 0.0, 0.0], refuel=False))
@@ -1049,13 +1049,13 @@ async fn craft_with_when_attacked_claims_and_releases_and_owner_stack_cancels_in
         let cfg2 = ScriptRunConfig { script_id: "long-flight".into(), ..Default::default() };
         let started = Instant::now();
         let flight = run_script(
-            "r = fly(travel(point=[500000.0, 0.0, 0.0]))\n",
+            "r = fly(flight(to='point', point=[500000.0, 0.0, 0.0]))\n",
             &cfg2,
             &mut t2,
         );
         let owner_takeover = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            put_on_stack(&dir, r#"[{"do": "travel", "point": [300.0, 0.0, 0.0]}]"#);
+            put_on_stack(&dir, r#"[{"do": "flight", "to": "point", "point": [300.0, 0.0, 0.0]}]"#);
         };
         let (rep2, ()) = tokio::join!(flight, owner_takeover);
         let rep2 = rep2.unwrap();
@@ -1216,12 +1216,12 @@ async fn opportunistic_attack_over_five_minutes_interrupts_script_trip_keeps_cla
                 let cfg = ScriptRunConfig { script_id: "layered-script".into(), ..Default::default() };
                 let src = r#"
 r1 = fly([
-    travel(point=[500200.0, 0.0, 0.0]),
+    flight(to="point", point=[500200.0, 0.0, 0.0]),
     wait(seconds=10, reason="hold_in_shade", until="timer_elapsed"),
-    travel(point=[500400.0, 0.0, 0.0]),
+    flight(to="point", point=[500400.0, 0.0, 0.0]),
 ])
 assert r1.done, f"order 1 failed: {r1.state}:{r1.reason}:{r1.text}"
-r2 = fly(travel(point=[500550.0, 0.0, 0.0]))
+r2 = fly(flight(to="point", point=[500550.0, 0.0, 0.0]))
 assert r2.done, f"order 2 after >5m fight failed: {r2.state}:{r2.reason}:{r2.text}"
 "#;
                 let rep = tokio::time::timeout(Duration::from_secs(1_100), run_script(src, &cfg, &mut t)).await;
@@ -1352,7 +1352,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
         // 3. Start a long foreground flight order, then cancel it while in progress:
         //    ends promptly with reason "cancelled" (not "owner_stopped"), preserves claim_seq,
         //    and another script cannot cancel it.
-        let step_long = crate::step::parse_mission_str(r#"[{"do": "travel", "point": [400000.0, 0.0, 0.0]}]"#).unwrap();
+        let step_long = crate::step::parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [400000.0, 0.0, 0.0]}]"#).unwrap();
         let fly_resp = ipc
             .round_trip(
                 "fly-1",
@@ -1529,7 +1529,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
         // 2. Owner stacks a foreground mission -> sets owner_held == true, visible in see("ship"),
         //    and refuses script foreground Fly with owner_stopped even after the owner mission
         //    finishes and time passes (no timeout clear!).
-        put_on_stack(&dir, r#"[{"do": "travel", "point": [100.0, 0.0, 0.0]}]"#);
+        put_on_stack(&dir, r#"[{"do": "flight", "to": "point", "point": [100.0, 0.0, 0.0]}]"#);
         tokio::time::sleep(Duration::from_secs(5)).await;
         let seen1 = ipc
             .round_trip("see-1", ScriptRequest::See { what: "ship".into() }, Duration::from_secs(10))
@@ -1548,7 +1548,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     script_id: "coord".into(),
                     claim_seq: None,
                     order_id: "ord-held-1".into(),
-                    steps: crate::step::parse_mission_str(r#"[{"do": "travel", "point": [200.0, 0.0, 0.0]}]"#).unwrap(),
+                    steps: crate::step::parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [200.0, 0.0, 0.0]}]"#).unwrap(),
                     requires: Default::default(),
                     when_attacked: None,
                     max_death_chance: None,
@@ -1625,7 +1625,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     script_id: "coord".into(),
                     claim_seq: None,
                     order_id: "ord-after-hb".into(),
-                    steps: crate::step::parse_mission_str(r#"[{"do": "travel", "point": [5000.0, 0.0, 0.0]}]"#).unwrap(),
+                    steps: crate::step::parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [5000.0, 0.0, 0.0]}]"#).unwrap(),
                     requires: Default::default(),
                     when_attacked: None,
                     max_death_chance: None,
@@ -1836,7 +1836,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
     let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 0.0);
     let mut session = begin(&mut game, &cfg, &overlay).await;
     session.options.auto_escape = true;
-    let steps = crate::step::parse_mission_str(r#"[{"do": "route", "outside": true}]"#).unwrap();
+    let steps = crate::step::parse_mission_str(r#"[{"do": "flight", "to": "outside"}]"#).unwrap();
     let goal = crate::arbiter::mission_to_active_goal(
         "creche-thermal-goal",
         3,
@@ -1896,7 +1896,7 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
 
     let mut session = begin(&mut game, &cfg, &overlay).await;
     // Active script holds the claim and has a foreground order queued.
-    let steps = crate::step::parse_mission_str(r#"[{"do": "travel", "point": [4000.0, 0.0, 0.0]}]"#).unwrap();
+    let steps = crate::step::parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [4000.0, 0.0, 0.0]}]"#).unwrap();
     let mut goal = crate::arbiter::mission_to_active_goal("scr-1:1", 2, "sha-dead", &steps).unwrap();
     goal.order_id = Some("scr-1:1".to_owned());
     goal.script_id = Some("scr-1".to_owned());
@@ -2062,6 +2062,7 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
     let live_tick = session.observe().await.unwrap().expect("live tick after respawn");
     assert!(session.state.goals.is_empty(), "respawned hull must never inherit dead ship's order");
     let live_ship = session.build_script_see_ship(&live_tick.world);
+    assert_eq!(live_ship["flight_step"], json!(true));
     assert_eq!(live_ship["in_space"], json!(true));
     assert_eq!(live_ship["ship_lost"], json!(false));
     assert_eq!(live_ship["respawn_phase"], Value::Null);
@@ -3659,7 +3660,7 @@ def stand_ground(ctx):
         return "stay"
     return "escape"
 
-r = fly(travel(point=[500000.0, 400.0, 0.0]), on_stranger=stand_ground)
+r = fly(flight(to="point", point=[500000.0, 400.0, 0.0]), on_stranger=stand_ground)
 assert r.done, f"mid-step on_stranger='stay' must not be aborted by gate.rs: {r.state} {r.reason} {r.text}"
 "#;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -3760,7 +3761,7 @@ def stay_once_in_sun(ctx):
     return "default"
 
 r = fly(
-    travel(point=[15000000000.0, 1000.0, 0.0]),
+    flight(to="point", point=[15000000000.0, 1000.0, 0.0]),
     on_stranger=check_unlisted,
     on_escape=stay_once_in_sun,
 )
@@ -3945,7 +3946,7 @@ def stay_until_hot(ctx):
         return "stay"
     return "default"
 
-r = fly(travel(point=[15000000000.0, -6000.0, 0.0]), on_escape=stay_until_hot)
+r = fly(flight(to="point", point=[15000000000.0, -6000.0, 0.0]), on_escape=stay_until_hot)
 "#;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let mut guard_escapes = 0u64;
@@ -4169,7 +4170,7 @@ async fn failed_script_order_followed_by_stuck_emits_single_goal_failed_with_bot
     let mut game = LeapGame::new(here, target, 40.0);
 
     let source = r#"
-r = fly(travel(point=[500000000.0, 0.0, 0.0]))
+r = fly(flight(to="point", point=[500000000.0, 0.0, 0.0]))
 assert not r.done, f"expected range refusal/failure: {r.state} {r.reason}"
 stuck(f"cannot reach target: {r.reason}: {r.text}")
 "#;
@@ -4258,7 +4259,7 @@ stuck(f"cannot reach target: {r.reason}: {r.text}")
     let source2 = r#"
 s = see("ship")
 assert s["recharging"] is False, f"zero-fuel ship must not report recharging: {s}"
-r = fly(travel(point=[500000000.0, 0.0, 0.0]))
+r = fly(flight(to="point", point=[500000000.0, 0.0, 0.0]))
 if not r.done:
     raise RuntimeError(f"{r.reason}: {r.text}")
 "#;
@@ -4327,7 +4328,7 @@ async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_ext
     let json_path = wrap_dir.join("m.json");
     std::fs::write(
         &json_path,
-        r#"{"format": 1, "max_shell_injuries": 10.0, "steps": [{"do": "shade"}]}"#,
+        r#"{"format": 1, "max_shell_injuries": 10.0, "steps": [{"do": "flight", "to": "shade"}]}"#,
     )
     .unwrap();
     let (wrapped_src, wrapped_args) = load_script_or_json(&json_path).unwrap();
@@ -4339,7 +4340,7 @@ async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_ext
     let _ = std::fs::remove_dir_all(&wrap_dir);
 
     let bad_mission = crate::mission::parse_mission_doc_str(
-        r#"{"format": 1, "max_shell_injuries": -1.0, "steps": [{"do": "shade"}]}"#,
+        r#"{"format": 1, "max_shell_injuries": -1.0, "steps": [{"do": "flight", "to": "shade"}]}"#,
     );
     assert!(
         bad_mission.is_err() && format!("{:#}", bad_mission.unwrap_err()).contains("max_shell_injuries")
@@ -4392,7 +4393,7 @@ async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_ext
         options.poll_interval = Duration::from_millis(200);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let source = format!(
-            "r = fly([{{\"do\": \"travel\", \"point\": [{}, {}, {}]}}], max_shell_injuries={})\n",
+            "r = fly([{{\"do\": \"flight\", \"to\": \"point\", \"point\": [{}, {}, {}]}}], max_shell_injuries={})\n",
             goal[0], goal[1], goal[2], max_inj
         );
         let daemon = async {
@@ -4477,7 +4478,7 @@ async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_ext
                 script_id: "s-neg".into(),
                 claim_seq: None,
                 order_id: "ord-neg".into(),
-                steps: parse_mission_str(r#"[{"do": "shade"}]"#).unwrap(),
+                steps: parse_mission_str(r#"[{"do": "flight", "to": "shade"}]"#).unwrap(),
                 requires: Default::default(),
                 when_attacked: None,
                 max_death_chance: None,
@@ -4915,20 +4916,20 @@ async fn coordinator_check_in_ends_stuck_safely_and_continues_without_answer() {
 
     // Part 3: Mission JSON check-in override parsing & validation.
     let parsed = crate::mission::parse_mission_doc_str(
-        r#"{"format": 1, "check_in_every_s": 45.0, "stuck_after_check_ins": 5, "steps": [{"do": "shade"}]}"#,
+        r#"{"format": 1, "check_in_every_s": 45.0, "stuck_after_check_ins": 5, "steps": [{"do": "flight", "to": "shade"}]}"#,
     )
     .unwrap();
     assert_eq!(parsed.check_in_every_s, Some(45.0));
     assert_eq!(parsed.stuck_after_check_ins, Some(5));
     assert!(
         crate::mission::parse_mission_doc_str(
-            r#"{"format": 1, "check_in_every_s": 0.0, "steps": [{"do": "shade"}]}"#,
+            r#"{"format": 1, "check_in_every_s": 0.0, "steps": [{"do": "flight", "to": "shade"}]}"#,
         )
         .is_err()
     );
     assert!(
         crate::mission::parse_mission_doc_str(
-            r#"{"format": 1, "stuck_after_check_ins": 0, "steps": [{"do": "shade"}]}"#,
+            r#"{"format": 1, "stuck_after_check_ins": 0, "steps": [{"do": "flight", "to": "shade"}]}"#,
         )
         .is_err()
     );
@@ -5129,7 +5130,7 @@ async fn coordinator_check_in_aborts_stalled_delegated_travel_inside_beside_and_
             claim_seq: None,
             order_id: "remote:npub1coord:delegated-travel#1".into(),
             steps: crate::step::parse_mission_str(&format!(
-                r#"[{{"do": "travel", "point": [{}, {}, {}], "leap": false}}]"#,
+                r#"[{{"do": "flight", "to": "point", "point": [{}, {}, {}], "leap": false}}]"#,
                 far_dest[0], far_dest[1], far_dest[2]
             ))
             .unwrap(),
@@ -5256,7 +5257,7 @@ async fn killed_script_after_failed_order_emits_goal_failed_on_lapse_takeover_an
         script_id: sid.to_owned(),
         claim_seq: None,
         order_id: oid.to_owned(),
-        steps: parse_mission_str(r#"[{"do": "travel", "point": [500000000.0, 0.0, 0.0]}]"#)
+        steps: parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [500000000.0, 0.0, 0.0]}]"#)
             .unwrap(),
         requires: Default::default(),
         when_attacked: None,
@@ -5423,7 +5424,7 @@ async fn killed_script_after_failed_order_emits_goal_failed_on_lapse_takeover_an
                 claim_seq: None,
                 order_id: "ord-b-1".into(),
                 steps: parse_mission_str(
-                    r#"[{"do": "travel", "point": [100000.0, 2000.0, 0.0]}]"#,
+                    r#"[{"do": "flight", "to": "point", "point": [100000.0, 2000.0, 0.0]}]"#,
                 )
                 .unwrap(),
                 requires: Default::default(),
@@ -5580,7 +5581,7 @@ async fn pending_script_failure_survives_rejected_or_duplicate_fly() {
         script_id: sid.to_owned(),
         claim_seq: None,
         order_id: oid.to_owned(),
-        steps: parse_mission_str(r#"[{"do": "travel", "point": [100000.0, 2000.0, 0.0]}]"#)
+        steps: parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [100000.0, 2000.0, 0.0]}]"#)
             .unwrap(),
         requires: Default::default(),
         when_attacked: None,
@@ -5731,4 +5732,17 @@ async fn pending_script_failure_survives_rejected_or_duplicate_fly() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Without it, whoever gives orders sends the steps that came before `flight`, and gets no answer.
+#[tokio::test(start_paused = true)]
+async fn the_log_says_at_its_start_that_the_ship_takes_a_flight() {
+    let (mut game, _) = game_at_rest();
+    let dir = temp_dir("takes_a_flight");
+    Box::pin(watch_session(&mut game, &dir, 2, None)).await.unwrap();
+    let log = std::fs::read_to_string(dir.join("watch.ndjson")).unwrap();
+    let mut records = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let start = records.find(|record| record["name"] == "start").unwrap();
+    assert_eq!(start["payload"]["flight_step"], true);
+    let _ = std::fs::remove_dir_all(&dir);
 }

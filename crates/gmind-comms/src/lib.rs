@@ -1927,7 +1927,7 @@ pub(crate) mod tests {
     async fn the_longest_message_to_the_most_people_fits_what_relays_take() {
         let sender = Keys::generate();
         let everybody: Vec<PublicKey> = (0..MAX_ROOM_PEERS).map(|_| Keys::generate().public_key()).collect();
-        let mission = "{\"do\": \"travel\", \"point\": [1000, 2000, 3000]}\n".repeat(1_000);
+        let mission = "{\"do\": \"flight\", \"to\": \"point\", \"point\": [1000, 2000, 3000]}\n".repeat(1_000);
         let text = &mission[..MAX_PLAINTEXT_BYTES];
         let rumor = build_private_message_rumor(sender.public_key(), &everybody, text, None, None).unwrap();
         let copy = wrap_rumor_for_recipient(&sender, &everybody[0], rumor).await.unwrap();

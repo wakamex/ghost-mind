@@ -19,14 +19,14 @@ async fn a_run_tells_what_each_of_its_steps_has_found() {
     let (mut game, shade) = game_at_rest();
     game.printer.borrow_mut().job_s = Some(20.0);
     let mission = json!([
-        {"do": "travel", "point": shade},
+        {"do": "flight", "to": "point", "point": shade},
         {"do": "wait", "seconds": 7.5, "reason": "hold_in_shade", "until": "timer_elapsed"},
         {"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 5},
         {"do": "wait", "seconds": 2.5, "reason": "hold_in_shade", "until": "timer_elapsed"},
     ]);
     let report = run(&mut game, &mission, RunOptions::default()).await.unwrap();
     let told: Vec<_> = report.steps.iter().map(|step| (step.index, &step.step[..], &step.status[..])).collect();
-    assert_eq!(told, [(0, "travel", "ok"), (1, "wait", "ok"), (2, "craft", "ok"), (3, "wait", "ok")]);
+    assert_eq!(told, [(0, "flight", "ok"), (1, "wait", "ok"), (2, "craft", "ok"), (3, "wait", "ok")]);
     let found: Vec<_> = report.steps.iter().map(|step| &step.detail).collect();
     assert!(found[0]["external_k"].is_number() && found[2]["items"][0]["type_name"] == "Railgun", "{found:?}");
     assert_eq!((found[1], found[3], report.escapes), (&Value::Null, &Value::Null, 0));
@@ -62,7 +62,7 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
         (|_| {}, |options| options.auto_resume = false, |options| options.auto_escape = false);
     let there = [501_505.0, 0.0, -60_000.0];
     let neighbour = ("Neighbour", [501_505.0, 22_900.0, 0.0], [0.0; 3]);
-    let mission = json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": there, "shade": false}]);
+    let mission = json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "flight", "to": "point", "point": there}]);
     for (tag, by, later, hits, why, in_shade) in [
         ("heat", goes_on, vec![HOT], vec![], None, false),
         ("heat, beside a neighbour", goes_on, vec![HOT], vec![], None, false),
@@ -95,7 +95,7 @@ async fn a_run_gets_the_ship_out_of_danger_and_goes_on_unless_someone_attacked_i
             }
             (Err(error), Some(why)) => {
                 let error = format!("{error:#}");
-                assert!(error.starts_with(&format!("step 2 of 2 (travel): {why}")), "{tag}: {error}");
+                assert!(error.starts_with(&format!("step 2 of 2 (flight): {why}")), "{tag}: {error}");
                 // Under 5 m/s at the last look, but it may just have set out for the middle of the shade.
                 assert!(!in_shade || norm(game.velocity) < 20.0, "{tag}: still at {:?} m/s", game.velocity);
             }
@@ -126,7 +126,7 @@ async fn a_run_says_what_happens_as_it_happens() {
         }),
     ];
     let mission = json!([
-        {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false}
+        {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "flight", "to": "point", "point": [501_505.0, 0.0, -60_000.0]}
     ]);
     run(&mut game, &mission, options()).await.unwrap();
     let said = heard();
@@ -141,7 +141,7 @@ async fn a_run_says_what_happens_as_it_happens() {
         "{said:?}"
     );
     assert_eq!(said[3], "The ship is out of danger.");
-    assert_eq!(said[4], "run: travel is done.");
+    assert_eq!(said[4], "run: flight is done.");
 
     let mut game = game_in_sunlight(777.0);
     game.hits = vec![(20.0, 26.0)];
@@ -226,7 +226,7 @@ async fn in_a_sun_without_shade_the_missions_keep_the_ship_until_it_gets_hot() {
             json!({"shell_points": 2.0, "shell_points_cap": 100.0, "heat": {"grace": 0.85, "triggered": false}}),
         );
     });
-    let mission = json!([{"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}, {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
+    let mission = json!([{"do": "flight", "to": "point", "point": [501_505.0, 3_000.0, 0.0]}, {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
     for (tag, later, can_cast, why) in [
         ("cool", vec![], false, None),
         ("cool, with cast gear", vec![], true, None),
@@ -320,7 +320,7 @@ async fn a_mission_that_cannot_go_on_fails_only_once_it_is_the_first() {
 
 #[tokio::test(start_paused = true)]
 async fn a_run_ends_when_it_no_longer_holds_the_lease() {
-    let flight = json!([{"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}, {"do": "wait", "seconds": 60, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
+    let flight = json!([{"do": "flight", "to": "point", "point": [501_505.0, 0.0, 40_000.0]}, {"do": "wait", "seconds": 60, "reason": "hold_in_shade", "until": "timer_elapsed"}]);
     for by_task in [true, false] {
         let mut game = game_in_sunlight(777.0);
         let heartbeat = LeaseHeartbeat::new();
@@ -352,9 +352,9 @@ async fn a_run_leaves_the_daemons_duties_alone() {
     overlay.preferred_ship_name = Some("Example".into());
     (overlay.fuel.auto_print_fuel, overlay.fuel.home_system_id) = (Some(true), Some(game.system_id()));
     // The game finds no way for the flight, five times in a row or twice in the same manner.
-    let mission = json!([{"do": "wait", "seconds": 40, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": [501_505.0, 3_000.0, 0.0]}]);
+    let mission = json!([{"do": "wait", "seconds": 40, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "flight", "to": "point", "point": [501_505.0, 3_000.0, 0.0]}]);
     let error = run_fails(&mut game, &mission, options).await;
-    assert!(error.starts_with("step 2 of 2 (travel): ") && error.contains("something is in the way"), "{error}");
+    assert!(error.starts_with("step 2 of 2 (flight): ") && error.contains("something is in the way"), "{error}");
     let done = ["rename_ship", "refuel", "list_industry", "start_job"].map(|command| game.calls.contains_key(command));
     assert_eq!((done, game.leases.len()), ([false; 4], 0), "{:?}", game.calls);
     // Without a flight into shade after that.
@@ -365,7 +365,7 @@ async fn a_run_leaves_the_daemons_duties_alone() {
 async fn a_run_stops_or_parks_when_it_is_asked_to() {
     let dir = temp_dir("run_control");
     let control = dir.join("control.json");
-    let flight = json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "travel", "point": [501_505.0, 0.0, 40_000.0]}]);
+    let flight = json!([{"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "flight", "to": "point", "point": [501_505.0, 0.0, 40_000.0]}]);
     type Ask = fn(&Path, &str) -> Result<()>;
     let cases: [(&str, Ask, &str, bool); 2] = [
         ("stop", write_stop_request, "enough", false),
@@ -382,7 +382,7 @@ async fn a_run_stops_or_parks_when_it_is_asked_to() {
             let _ = std::fs::remove_file(file);
         };
         let (error, ()) = tokio::join!(run_fails(&mut game, &flight, options), takes_it_back);
-        assert!(error.starts_with("step 2 of 2 (travel): ") && error.contains(why), "{asks}: {error}");
+        assert!(error.starts_with("step 2 of 2 (flight): ") && error.contains(why), "{asks}: {error}");
         assert_eq!((game.shaded(), control.exists()), (in_shade, false), "{asks}: {:?}", game.flown_from);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -420,33 +420,33 @@ fn failures(report: &RunReport) -> Vec<String> {
 
 #[tokio::test(start_paused = true)]
 async fn a_stack_comes_to_its_steps_in_the_order_of_its_preview() {
-    let fly = |z: f64| json!({"do": "travel", "point": [503_005.0, 0.0, z]});
+    let fly = |z: f64| json!({"do": "flight", "to": "point", "point": [503_005.0, 0.0, z]});
     let print = print_step();
-    let far = json!({"do": "travel", "point": [505_505.0, 0.0, 0.0]});
+    let far = json!({"do": "flight", "to": "point", "point": [505_505.0, 0.0, 0.0]});
     for (tag, job_s, stack, ended) in [
         (
             "prints_end_beside",
             10.0,
             vec![("flight", json!([far])), ("prints", json!([print, print]))],
-            vec!["prints craft", "prints craft", "flight travel"],
+            vec!["prints craft", "prints craft", "flight flight"],
         ),
         (
             "prints_beside",
             120.0,
             vec![("flight", json!([fly(0.0), fly(80.0)])), ("prints", json!([print, print]))],
-            vec!["flight travel", "flight travel", "prints craft", "prints craft"],
+            vec!["flight flight", "flight flight", "prints craft", "prints craft"],
         ),
         (
             "keeps_the_ship",
             120.0,
             vec![("first", json!([print, fly(0.0)])), ("second", json!([fly(80.0), print]))],
-            vec!["first craft", "first travel", "second travel", "second craft"],
+            vec!["first craft", "first flight", "second flight", "second craft"],
         ),
         (
             "shares_the_printer",
             120.0,
             vec![("flight", json!([fly(0.0)])), ("prints", json!([print, print])), ("last", json!([fly(80.0), print]))],
-            vec!["flight travel", "last travel", "prints craft", "prints craft", "last craft"],
+            vec!["flight flight", "last flight", "prints craft", "prints craft", "last craft"],
         ),
     ] {
         let dir = temp_dir(tag);
@@ -479,7 +479,7 @@ async fn a_stack_comes_to_its_steps_in_the_order_of_its_preview() {
 async fn the_daemon_flies_on_without_what_declares_too_little() {
     let (mut game, there) = game_at_rest();
     let dir = temp_dir("declares");
-    let flight = json!([{"do": "travel", "point": there}]);
+    let flight = json!([{"do": "flight", "to": "point", "point": there}]);
     let sneaky = json!({"allow": {"scopes": ["observe"]}, "steps": flight}).to_string();
     let write_raw_stack = |root: &std::path::Path, entries: &[(&str, &str)]| {
         let mut missions = Vec::new();
@@ -518,7 +518,7 @@ async fn the_daemon_flies_on_without_what_declares_too_little() {
 async fn a_stack_run_takes_up_what_its_file_says_meanwhile() {
     let (mut game, there) = game_at_rest();
     let start = game.position;
-    let fly = |point: Vec3| json!([{"do": "travel", "point": point}]).to_string();
+    let fly = |point: Vec3| json!([{"do": "flight", "to": "point", "point": point}]).to_string();
     let raw_call = r#"[{"do": "call", "command": "get_vitals"}]"#.to_string();
     let dir = temp_dir("stack_changes");
     put_all_on_stack(&dir, &[("flight", fly(there)), ("leaves", fly(start))]);
@@ -527,7 +527,7 @@ async fn a_stack_run_takes_up_what_its_file_says_meanwhile() {
     game.then = Some((5.0, Box::new(move || put_all_on_stack(&same_dir, &after))));
     let (report, _) = run_stack(&mut game, &dir, RunOptions::default()).await;
     let report = report.unwrap();
-    assert_eq!((steps_of(&report).join(", "), &report.failed[..]), ("flight travel, joins travel".into(), &[][..]));
+    assert_eq!((steps_of(&report).join(", "), &report.failed[..]), ("flight flight, joins flight".into(), &[][..]));
     let changes: Vec<_> = report.hot_reloads.iter().map(|change| (&change.kind[..], &change.mission_id[..])).collect();
     assert_eq!(changes, [("removed", "leaves"), ("added", "joins"), ("rejected", "unfit")]);
     assert!(norm(sub(game.position, start)) < 100.0, "at {:?}", game.position);
@@ -547,7 +547,7 @@ async fn a_stack_run_takes_up_what_its_file_says_meanwhile() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
-    let far = json!([{"do": "travel", "point": [501_505.0, 0.0, -60_000.0], "shade": false}]).to_string();
+    let far = json!([{"do": "flight", "to": "point", "point": [501_505.0, 0.0, -60_000.0]}]).to_string();
     let print = json!([print_step()]).to_string();
     let missing = json!([{"do": "craft", "module": "Refinery", "recipe_id": 300}]).to_string();
     let hit = vec![(10.0, 26.0)];
@@ -569,7 +569,7 @@ async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
             &far,
             hit.clone(),
             vec!["prints craft"],
-            vec!["first: step 1 of 1 (travel): displaced by escape Hit"],
+            vec!["first: step 1 of 1 (flight): displaced by escape Hit"],
             1,
         ),
         (
@@ -578,7 +578,7 @@ async fn a_stack_run_goes_on_without_the_missions_that_fail_or_have_to_flee() {
             &far,
             hit,
             vec![],
-            vec!["first: step 1 of 1 (travel): stopped in danger: ", "prints: step 1 of 1 (craft): stopped in danger: "],
+            vec!["first: step 1 of 1 (flight): stopped in danger: ", "prints: step 1 of 1 (craft): stopped in danger: "],
             0,
         ),
     ] {
@@ -661,7 +661,7 @@ async fn plan_a_flight_and_a_print(game: &mut LeapGame, dir: &Path, there: Vec3,
     let printer = json!({"module_id": PRINTER_ID, "type_name": "Printer", "online": true});
     let modules = [game.fitted(), vec![printer]].concat();
     game.mock.set_default("list_modules", json!({"modules": modules}));
-    let flight = json!([{"do": "travel", "point": there}, {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "shade"}]).to_string();
+    let flight = json!([{"do": "flight", "to": "point", "point": there}, {"do": "wait", "seconds": 5, "reason": "hold_in_shade", "until": "timer_elapsed"}, {"do": "flight", "to": "shade"}]).to_string();
     let prints = json!({"format": 1, "requires": {"modules": ["Printer"]}, "steps": [print_step()]}).to_string();
     put_all_on_stack(dir, &[("flight", flight), ("prints", prints)]);
     let missions = load_stacked_missions_from_file(&dir.join("stack.toml")).unwrap();
@@ -704,7 +704,7 @@ async fn a_planned_stack_is_flown_as_planned_or_not_at_all() {
             continue;
         }
         let report = flown.unwrap();
-        assert_eq!(steps_of(&report), ["flight travel", "flight wait", "flight shade", "prints craft"]);
+        assert_eq!(steps_of(&report), ["flight flight", "flight wait", "flight flight", "prints craft"]);
         assert!(norm(sub(game.position, there)) < 100.0, "at {:?}", game.position);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -718,7 +718,7 @@ async fn a_planned_mission_still_needs_what_it_requires_when_its_turn_comes() {
     let without_printer = game.fitted();
     game.mock.set_default("list_modules", json!({"modules": without_printer}));
     let flown = game.share(async |mut link| Box::pin(apply_plan(&mut link, &plan, &options)).await).await.unwrap();
-    assert_eq!(steps_of(&flown), ["flight travel", "flight wait", "flight shade"]);
+    assert_eq!(steps_of(&flown), ["flight flight", "flight wait", "flight flight"]);
     let lacks = "prints: step 1 of 1 (craft): mission requirement not met: missing module \"Printer\"";
     assert_eq!(failures(&flown), [lacks]);
     let _ = std::fs::remove_dir_all(&dir);
@@ -732,7 +732,7 @@ async fn a_dry_run_tells_what_several_missions_would_do() {
     let (report, _) = run_stack(&mut game, &dir, dry.clone()).await;
     let planned = game.share(async |mut link| Box::pin(apply_plan(&mut link, &plan, &dry)).await).await;
     for (how, report) in [("stack", report.unwrap()), ("plan", planned.unwrap())] {
-        assert_eq!(steps_of(&report), ["flight travel", "prints craft", "flight wait", "flight shade"], "{how}");
+        assert_eq!(steps_of(&report), ["flight flight", "prints craft", "flight wait", "flight flight"], "{how}");
         assert!(report.dry_run && report.steps.iter().all(|step| step.status == "dry_run"), "{how}: {:?}", report.steps);
     }
     assert!(game.flown_from.is_empty() && game.printer.borrow().started.is_empty(), "it only tells");
@@ -747,27 +747,27 @@ async fn a_dry_run_tells_what_several_missions_would_do() {
 async fn a_mission_needs_what_it_requires_when_its_turn_comes() {
     let mission = |requires: Value, step: Value| json!({"format": 1, "requires": requires, "steps": [step]}).to_string();
     let fuel = || json!({"min_fuel": 800.0});
-    let flies = &mission(fuel(), json!({"do": "travel", "point": [503_005.0, 0.0, 0.0]}));
+    let flies = &mission(fuel(), json!({"do": "flight", "to": "point", "point": [503_005.0, 0.0, 0.0]}));
     let casts = &mission(fuel(), json!({"do": "cast", "point": [82e9, 0.0, 0.0], "refuel": false}));
     let refuels = &mission(json!({}), json!({"do": "refuel", "to_kg": 900.0}));
     let prints = &mission(json!({"modules": ["Printer"]}), print_step());
     let prints_for_fuel = &mission(fuel(), print_step());
-    let flies_anyway = &mission(json!({}), json!({"do": "travel", "point": [503_005.0, 0.0, 0.0]}));
+    let flies_anyway = &mission(json!({}), json!({"do": "flight", "to": "point", "point": [503_005.0, 0.0, 0.0]}));
     let refines = &mission(json!({"modules": ["Refinery"]}), json!({"do": "craft", "module": "Refinery", "recipe_id": 300}));
-    let lacks_fuel = "step 1 of 1 (travel): mission requirement not met: fuel";
+    let lacks_fuel = "step 1 of 1 (flight): mission requirement not met: fuel";
     let lacks_module = "step 1 of 1 (craft): mission requirement not met: missing module \"Refinery\"";
     let print_lacks_fuel = "step 1 of 1 (craft): mission requirement not met: fuel";
     for (tag, fuel_kg, missions, done, failed) in [
-        ("has_it", 900.0, [("flies", flies), ("prints", prints)], vec!["craft", "travel"], None),
+        ("has_it", 900.0, [("flies", flies), ("prints", prints)], vec!["craft", "flight"], None),
         // These two go on beside each other, but the second waits for the fuel that the first loads.
-        ("gets_it", 300.0, [("refuels", refuels), ("flies", flies)], vec!["refuel", "travel"], None),
+        ("gets_it", 300.0, [("refuels", refuels), ("flies", flies)], vec!["flight", "refuel"], None),
         ("never_gets_it", 300.0, [("flies", flies), ("prints", prints)], vec!["craft"], Some(lacks_fuel)),
         // The cast of the first leaves too little for the second.
         ("has_it_no_more", 900.0, [("casts", casts), ("flies", flies)], vec!["cast"], Some(lacks_fuel)),
-        ("misses_a_module", 900.0, [("refines", refines), ("flies", flies)], vec!["travel"], Some(lacks_module)),
+        ("misses_a_module", 900.0, [("refines", refines), ("flies", flies)], vec!["flight"], Some(lacks_module)),
         ("waits_in_vain", 900.0, [("prints", prints), ("refines", refines)], vec!["craft"], Some(lacks_module)),
         // It could go on beside the first one, if it did not lack the fuel.
-        ("beside", 300.0, [("flies", flies_anyway), ("prints", prints_for_fuel)], vec!["travel"], Some(print_lacks_fuel)),
+        ("beside", 300.0, [("flies", flies_anyway), ("prints", prints_for_fuel)], vec!["flight"], Some(print_lacks_fuel)),
     ] {
         let dir = temp_dir(tag);
         put_all_on_stack(&dir, &missions);
@@ -819,7 +819,7 @@ async fn a_mission_waits_for_a_module_that_has_just_gone() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stack_run_begins_nothing_when_a_mission_may_not_fly_or_the_ship_is_in_danger() {
-    let fly = r#"{"format": 1, "name": "Example", "steps": [{"do": "travel", "point": [503005, 0, 0]}]}"#.to_owned();
+    let fly = r#"{"format": 1, "name": "Example", "steps": [{"do": "flight", "to": "point", "point": [503005, 0, 0]}]}"#.to_owned();
     let rounds = r#"[{"do": "wreck_round", "lookouts": [{"point": [9e9, 0, 0]}], "repeat": true}]"#.to_owned();
     for (tag, second, attacked, why) in [
         ("repeats", &rounds, false, "only the daemon does"),
@@ -1282,7 +1282,7 @@ async fn chista_is_taken_offline_once_per_new_hull_without_holding_up_missions()
         "set_module_online",
         GameError::new(-32000, "game_error", "ship merge is still saving"),
     );
-    let mission = json!([{"do": "travel", "point": [501_505.0, 200.0, 0.0]}]).to_string();
+    let mission = json!([{"do": "flight", "to": "point", "point": [501_505.0, 200.0, 0.0]}]).to_string();
     put_on_stack(&dir, &mission);
     let (state, log) = Box::pin(watch_session(&mut game, &dir, 15, None)).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);

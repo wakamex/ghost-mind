@@ -134,7 +134,7 @@ pub use lint::{
 };
 pub use mission::{
     Mission, MissionDiff, Requirements, derive_mission_permissions, diff_missions, explain_mission,
-    format_mission_diff, mission_sha256, parse_mission_doc_file, parse_mission_doc_str, printable,
+    format_mission_diff, mission_sha256, parse_kept_mission_file, parse_mission_doc_file, parse_mission_doc_str, printable,
     step_required_scopes, verify_safe_ascii,
 };
 pub use overlay::{

@@ -5,7 +5,7 @@
 //! shaded endings.
 
 use crate::mission::Mission;
-use crate::step::{MissionStep, Step, Target};
+use crate::step::{FlightTo, MissionStep, Step, Target};
 use anyhow::{Result, ensure};
 use gmind_client::WALLET_COMMANDS;
 use serde::Serialize;
@@ -116,10 +116,13 @@ pub fn known_recipe_max_runs(recipe_id: u64) -> Option<u64> {
         .map(|i| KNOWN_RECIPE_MAX_RUNS[i].1)
 }
 
+/// The game's commands that steer the ship. A mission flies with a `flight` step, which plans the way and its heat.
+pub const FLIGHT_COMMANDS: [&str; 6] = ["fly_to", "approach", "dock", "set_throttle", "set_flight_input", "set_flight_mode"];
+
 /// Commands that gmind unconditionally forbids in raw `{"do": "call", ...}` steps even when
 /// `--allow-raw-call` is enabled: Sigils 0.8.3.0's `self_destruct`, and what signs or pays with the player's wallet.
 pub fn is_forbidden_raw_command(command: &str) -> bool {
-    let mut forbidden = ["self_destruct"].iter().chain(&WALLET_COMMANDS);
+    let mut forbidden = ["self_destruct"].iter().chain(&WALLET_COMMANDS).chain(&FLIGHT_COMMANDS);
     forbidden.any(|forbidden| command.trim().eq_ignore_ascii_case(forbidden))
 }
 
@@ -150,7 +153,7 @@ impl fmt::Display for Diagnostic {
 
 /// The kind of a step that works with what is around the ship where it starts, as a mission writes it for one place.
 fn works_where_it_is(step: &Step) -> Option<&'static str> {
-    let finds = matches!(step, Step::Travel { target: Some(Target::ByType(_) | Target::ByCategory(_)), point: None, .. });
+    let finds = matches!(step, Step::Flight(FlightTo::Object { target: Target::ByType(_) | Target::ByCategory(_), .. }));
     let works = matches!(
         step,
         Step::KiteDrill { .. }
@@ -171,14 +174,13 @@ fn works_where_it_is(step: &Step) -> Option<&'static str> {
 fn takes_the_ship_away(step: &Step) -> bool {
     matches!(
         step,
-        Step::Travel { .. }
-            | Step::Route { .. }
+        Step::Flight(FlightTo::Object { .. } | FlightTo::Point { .. } | FlightTo::Outside { .. })
             | Step::Cast { .. }
             | Step::LaidCast { .. }
             | Step::DuoCast { .. }
             | Step::StaticCast { .. }
             | Step::Jump { .. }
-            | Step::GoHome { .. }
+            | Step::Flight(FlightTo::Home { .. })
             | Step::Backtrack { .. }
             | Step::WreckRound { .. }
             | Step::Extract { .. }
@@ -400,119 +402,44 @@ fn lint_steps_with_system(
         }
 
         match &ms.step {
-            Step::Travel {
-                target,
-                point,
-                system,
-                gap,
-                shade,
-                ..
-            } => {
-                if let Some(sys) = system
-                    && sys.trim().is_empty()
-                {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "empty_system".into(),
-                        message: "travel system must not be empty".into(),
-                    });
-                }
-                if target.is_none() && point.is_none() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "travel_missing_destination".into(),
-                        message: "travel step must specify either target or point".into(),
-                    });
-                }
-                if target.is_some() && point.is_some() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "travel_ambiguous_destination".into(),
-                        message: "travel step cannot specify both target and point".into(),
-                    });
-                }
-                if *shade == Some(true) && target.is_none() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "travel_shade_without_target".into(),
-                        message: "travel with shade needs a target to hide behind; a point is flown to as it is".into(),
-                    });
-                }
-                if let Some(t) = target
-                    && t.is_hardcoded_id()
-                {
+            Step::Flight(FlightTo::Object { target, system, gap, .. }) => {
+                check_system(system.as_deref(), "flight", idx, &mut diagnostics);
+                if target.is_hardcoded_id() {
                     diagnostics.push(Diagnostic {
                         severity: strict_sev,
                         step: Some(idx),
                         code: "non_portable_id".into(),
-                        message: "travel target uses a hardcoded ball_id; use {\"type\": ...} or {\"category\": ...}".into(),
+                        message: "flight target uses a hardcoded ball_id; use {\"type\": ...} or {\"category\": ...}".into(),
                     });
-                }
-                if let Some(p) = point {
-                    check_vec3(p, idx, "point", &mut diagnostics);
-                    let has_system = system.as_deref().is_some_and(|s| !s.trim().is_empty())
-                        || (!left_system && mission_system.is_some());
-                    if !has_system {
-                        diagnostics.push(Diagnostic {
-                            severity: Severity::Warning,
-                            step: Some(idx),
-                            code: "point_without_system".into(),
-                            message: "travel uses point coordinates without a solar system; set `system` on the step or mission so gmind refuses if the ship is in another system".into(),
-                        });
-                    }
                 }
                 if let Some(g) = gap {
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
                 }
             }
-            Step::Route { point, system, outside, gap } => {
-                if let Some(sys) = system
-                    && sys.trim().is_empty()
-                {
+            Step::Flight(FlightTo::Point { point, system, gap, .. }) => {
+                check_system(system.as_deref(), "flight", idx, &mut diagnostics);
+                check_vec3(point, idx, "point", &mut diagnostics);
+                let has_system = system.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || (!left_system && mission_system.is_some());
+                if !has_system {
                     diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
+                        severity: Severity::Warning,
                         step: Some(idx),
-                        code: "empty_system".into(),
-                        message: "route system must not be empty".into(),
+                        code: "point_without_system".into(),
+                        message: "flight uses point coordinates without a solar system; set `system` on the step or mission so gmind refuses if the ship is in another system".into(),
                     });
-                }
-                if *outside && point.is_some() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "conflicting_fields".into(),
-                        message: "route cannot set both point and outside: true".into(),
-                    });
-                } else if !*outside && point.is_none() {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "missing_field".into(),
-                        message: "route requires either point [x, y, z] or outside: true".into(),
-                    });
-                }
-                if let Some(p) = point {
-                    check_vec3(p, idx, "point", &mut diagnostics);
-                    let has_system = system.as_deref().is_some_and(|s| !s.trim().is_empty())
-                        || (!left_system && mission_system.is_some());
-                    if !has_system {
-                        diagnostics.push(Diagnostic {
-                            severity: Severity::Warning,
-                            step: Some(idx),
-                            code: "point_without_system".into(),
-                            message: "route uses point coordinates without a solar system; set `system` on the step or mission so gmind refuses if the ship is in another system".into(),
-                        });
-                    }
                 }
                 if let Some(g) = gap {
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
                 }
             }
-            Step::Shade { radius, clearance } => {
+            Step::Flight(FlightTo::Outside { system, gap }) => {
+                check_system(system.as_deref(), "flight", idx, &mut diagnostics);
+                if let Some(g) = gap {
+                    check_non_negative(*g, idx, "gap", &mut diagnostics);
+                }
+            }
+            Step::Flight(FlightTo::Shade { radius, clearance }) => {
                 if let Some(r) = radius {
                     check_positive(*r, idx, "radius", &mut diagnostics);
                 }
@@ -573,7 +500,7 @@ fn lint_steps_with_system(
                     });
                 }
             }
-            Step::Dock { target, .. }
+            Step::Flight(FlightTo::Dock { target, .. })
             | Step::BoardShip { target }
             | Step::SetAssemblyPower { target, .. }
             | Step::StaticCast { target } => {
@@ -1084,16 +1011,7 @@ fn lint_steps_with_system(
                 gate_to,
                 ..
             } => {
-                if let Some(sys) = system
-                    && sys.trim().is_empty()
-                {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        step: Some(idx),
-                        code: "empty_system".into(),
-                        message: "cast system must not be empty".into(),
-                    });
-                }
+                check_system(system.as_deref(), "cast", idx, &mut diagnostics);
                 if target_id.is_none() && point.is_none() && gate_to.is_none() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -1789,12 +1707,12 @@ fn lint_steps_with_system(
                     diagnostics.push(Diagnostic { severity: Severity::Error, step: Some(idx), code: "kite_drill_unused".into(), message });
                 }
             }
-            Step::GoHome {
+            Step::Flight(FlightTo::Home {
                 system_id,
                 system_name,
                 point,
                 ..
-            } => {
+            }) => {
                 if let Some(p) = point {
                     check_vec3(p, idx, "point", &mut diagnostics);
                 }
@@ -1866,7 +1784,7 @@ fn lint_steps_with_system(
             severity: Severity::Warning,
             step: Some(steps.len() - 1),
             code: "unshaded_end".into(),
-            message: "mission does not end in shade or docked; add a shade step or travel with \"shade\": true".into(),
+            message: "mission does not end in shade or docked; add a flight to shade, or to an object with \"shade\": true".into(),
         });
     }
 
@@ -1877,10 +1795,11 @@ fn ends_in_safe_cover(steps: &[MissionStep]) -> bool {
     let mut shaded = false;
     for ms in steps {
         match &ms.step {
-            Step::Shade { .. } => shaded = true,
-            Step::GoHome { shade, .. } => shaded = *shade,
-            Step::Travel { shade, .. } => shaded = *shade == Some(true),
-            Step::Dock { stay, .. } => shaded = *stay,
+            Step::Flight(FlightTo::Shade { .. }) => shaded = true,
+            Step::Flight(FlightTo::Home { shade, .. }) => shaded = *shade,
+            Step::Flight(FlightTo::Object { shade, .. }) => shaded = *shade == Some(true),
+            Step::Flight(FlightTo::Point { .. } | FlightTo::Outside { .. }) => shaded = false,
+            Step::Flight(FlightTo::Dock { stay, .. }) => shaded = *stay,
             Step::Wait { .. }
             | Step::Recharge { .. }
             | Step::Use { .. }
@@ -1904,6 +1823,17 @@ fn check_vec3(v: &[f64; 3], step: usize, field: &str, out: &mut Vec<Diagnostic>)
             step: Some(step),
             code: "invalid_number".into(),
             message: format!("{field} coordinates must be finite numbers"),
+        });
+    }
+}
+
+fn check_system(system: Option<&str>, kind: &str, step: usize, out: &mut Vec<Diagnostic>) {
+    if system.is_some_and(|name| name.trim().is_empty()) {
+        out.push(Diagnostic {
+            severity: Severity::Error,
+            step: Some(step),
+            code: "empty_system".into(),
+            message: format!("{kind} system must not be empty"),
         });
     }
 }
@@ -1954,7 +1884,7 @@ mod tests {
     #[test]
     fn clean_starter_mission_passes_strict_lint() {
         let raw = r#"[
-            {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+            {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true},
             {"do": "wait", "seconds": 30, "reason": "hold_in_shade", "until": "timer_elapsed"}
         ]"#;
         let report = lint_str(raw, LintOptions { strict: true });
@@ -1965,7 +1895,7 @@ mod tests {
     #[test]
     fn strict_mode_rejects_raw_calls_and_what_holds_only_here() {
         for (step, code) in [
-            (r#"{"do": "travel", "target": "9000000000000000001", "shade": true}"#, "non_portable_id"),
+            (r#"{"do": "flight", "to": "object", "target": "9000000000000000001", "shade": true}"#, "non_portable_id"),
             (r#"{"do": "backtrack", "log_path": "watch.ndjson"}"#, "non_portable_path"),
             (r#"{"do": "call", "command": "get_temperature", "arguments": {}}"#, "raw_call"),
         ] {
@@ -2014,12 +1944,12 @@ mod tests {
     #[test]
     fn a_step_that_works_where_the_ship_is_is_named_after_one_that_ends_at_its_return_to() {
         let round = r#"{"do": "wreck_round", "return_to": [1e9, 0, 0]}"#;
-        let (drill, mycena) = (r#"{"do": "kite_drill"}"#, r#"{"do": "travel", "target": {"type": "Frail Mycena"}, "shade": true}"#);
+        let (drill, mycena) = (r#"{"do": "kite_drill"}"#, r#"{"do": "flight", "to": "object", "target": {"type": "Frail Mycena"}, "shade": true}"#);
         for (steps, warned) in [
             (format!("{round}, {drill}"), Some(2)),
             (format!(r#"{round}, {{"do": "wait", "seconds": 5}}, {mycena}, {drill}"#), Some(3)),
             (format!(r#"{round}, {{"do": "loot_nearby"}}"#), Some(2)),
-            (format!(r#"{round}, {{"do": "travel", "point": [2e9, 0, 0]}}, {drill}"#), None),
+            (format!(r#"{round}, {{"do": "flight", "to": "point", "point": [2e9, 0, 0]}}, {drill}"#), None),
             (format!(r#"{round}, {{"do": "cast", "point": [2e9, 0, 0]}}, {{"do": "loot_nearby"}}"#), None),
             (format!(r#"{{"do": "wreck_round"}}, {drill}"#), None),
             (format!(r#"{drill}, {round}"#), None),
@@ -2130,8 +2060,8 @@ mod tests {
         let round = r#"{"do": "wreck_round", "lookouts": [{"point": [1e9, 0, 0]}], "repeat": true}"#;
         for (steps, errors) in [
             (format!(r#"[{{"do": "undock"}}, {round}]"#), 0),
-            (format!(r#"[{round}, {{"do": "shade"}}]"#), 1),
-            (format!(r#"[{}, {{"do": "shade"}}]"#, round.replace("true", "false")), 0),
+            (format!(r#"[{round}, {{"do": "flight", "to": "shade"}}]"#), 1),
+            (format!(r#"[{}, {{"do": "flight", "to": "shade"}}]"#, round.replace("true", "false")), 0),
         ] {
             assert_eq!(lint_str(&steps, LintOptions { strict: true }).error_count(), errors, "{steps}");
         }
@@ -2139,21 +2069,27 @@ mod tests {
 
     #[test]
     fn a_point_is_no_cover_to_fly_into() {
-        let travel = |to: &str| {
-            let report = lint_str(&format!(r#"[{{"do": "travel", {to}, "shade": true}}]"#), LintOptions::default());
-            report.diagnostics.iter().any(|d| d.code == "travel_shade_without_target")
-        };
-        assert!(travel(r#""point": [1, 2, 3]"#) && !travel(r#""target": {"category": "Asteroid"}"#));
+        let reads = |to: &str| crate::step::parse_mission_str(&format!(r#"[{{"do": "flight", {to}, "shade": true}}]"#)).is_ok();
+        assert!(!reads(r#""to": "point", "point": [1, 2, 3]"#));
+        assert!(reads(r#""to": "object", "target": {"category": "Asteroid"}"#));
+    }
+
+    #[test]
+    fn a_raw_call_does_not_steer_the_ship() {
+        for command in FLIGHT_COMMANDS {
+            let report = lint_str(&format!(r#"[{{"do": "call", "command": "{command}"}}]"#), LintOptions::default());
+            assert!(report.diagnostics.iter().any(|d| d.code == "forbidden_command"), "{command}");
+        }
     }
 
     #[test]
     fn warns_on_unshaded_end() {
-        let raw = r#"[{"do": "travel", "target": {"category": "Asteroid"}}]"#;
+        let raw = r#"[{"do": "flight", "to": "object", "target": {"category": "Asteroid"}}]"#;
         let report = lint_str(raw, LintOptions { strict: false });
         assert_eq!(report.error_count(), 0);
         assert!(report.diagnostics.iter().any(|d| d.code == "unshaded_end"));
         // Another name leaves the ship where it is.
-        let raw = r#"[{"do": "shade"}, {"do": "rename_ship", "name": "Example"}]"#;
+        let raw = r#"[{"do": "flight", "to": "shade"}, {"do": "rename_ship", "name": "Example"}]"#;
         assert!(lint_str(raw, LintOptions { strict: false }).diagnostics.is_empty());
     }
     #[test]
@@ -2334,7 +2270,7 @@ mod tests {
 
     #[test]
     fn lint_warns_on_bare_go_home_and_flags_install_side_mismatches() {
-        let bare = lint_str(r#"[{"do": "go_home"}]"#, LintOptions::default());
+        let bare = lint_str(r#"[{"do": "flight", "to": "home"}]"#, LintOptions::default());
         assert_eq!(bare.error_count(), 0, "{:?}", bare.diagnostics);
         assert!(
             bare.diagnostics.iter().any(|d| d.code == "go_home_relies_on_overlay" && d.severity == Severity::Warning),
@@ -2343,7 +2279,7 @@ mod tests {
         );
 
         let explicit = lint_str(
-            r#"[{"do": "go_home", "system_name": "Example-1", "point": [1000.0, 0.0, 0.0]}]"#,
+            r#"[{"do": "flight", "to": "home", "system_name": "Example-1", "point": [1000.0, 0.0, 0.0]}]"#,
             LintOptions { strict: true },
         );
         assert_eq!(explicit.error_count(), 0, "{:?}", explicit.diagnostics);
@@ -2466,7 +2402,7 @@ mod tests {
         );
 
         let structured = lint_str(
-            r#"[{"do": "shade"}, {"do": "wait", "seconds": 15, "reason": "thermal_recovery", "until": "elapsed"}]"#,
+            r#"[{"do": "flight", "to": "shade"}, {"do": "wait", "seconds": 15, "reason": "thermal_recovery", "until": "elapsed"}]"#,
             LintOptions { strict: true },
         );
         assert_eq!(structured.error_count(), 0, "{:?}", structured.diagnostics);
@@ -2477,8 +2413,8 @@ mod tests {
     fn lint_warns_on_point_without_system_and_clears_when_tagged() {
         let untagged = lint_str(
             r#"[
-                {"do": "travel", "point": [1000.0, 2000.0, 3000.0]},
-                {"do": "route", "point": [1100.0, 2000.0, 3000.0]},
+                {"do": "flight", "to": "point", "point": [1000.0, 2000.0, 3000.0]},
+                {"do": "flight", "to": "point", "point": [1100.0, 2000.0, 3000.0]},
                 {"do": "cast", "point": [50000.0, 0.0, 0.0]}
             ]"#,
             LintOptions { strict: true },
@@ -2494,10 +2430,10 @@ mod tests {
 
         let step_tagged = lint_str(
             r#"[
-                {"do": "travel", "system": "SYS-ALPHA", "point": [1000.0, 2000.0, 3000.0]},
-                {"do": "route", "system": "30000001", "point": [1100.0, 2000.0, 3000.0]},
+                {"do": "flight", "to": "point", "system": "SYS-ALPHA", "point": [1000.0, 2000.0, 3000.0]},
+                {"do": "flight", "to": "point", "system": "30000001", "point": [1100.0, 2000.0, 3000.0]},
                 {"do": "cast", "system": "SYS-ALPHA", "point": [50000.0, 0.0, 0.0]},
-                {"do": "shade"}
+                {"do": "flight", "to": "shade"}
             ]"#,
             LintOptions { strict: true },
         );
@@ -2515,12 +2451,12 @@ mod tests {
                 "format": 1,
                 "system": "SYS-ALPHA",
                 "steps": [
-                    {"do": "travel", "point": [1000.0, 0.0, 0.0]},
+                    {"do": "flight", "to": "point", "point": [1000.0, 0.0, 0.0]},
                     {"do": "cast", "point": [50000.0, 0.0, 0.0]},
                     {"do": "jump", "gate_to": "SYS-BETA"},
                     {"do": "cast", "point": [60000.0, 0.0, 0.0]},
-                    {"do": "travel", "system": "SYS-BETA", "point": [61000.0, 0.0, 0.0]},
-                    {"do": "shade"}
+                    {"do": "flight", "to": "point", "system": "SYS-BETA", "point": [61000.0, 0.0, 0.0]},
+                    {"do": "flight", "to": "shade"}
                 ]
             }"#,
         )

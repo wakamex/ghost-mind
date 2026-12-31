@@ -1564,7 +1564,7 @@ mod creche_tests {
     async fn route_outside_exits_creche_under_sublight_without_outfitting() {
         let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(LEAP, 1), (BOOSTER, 2)])]);
         let opts = options();
-        let steps = parse_mission_str(r#"[{"do": "route", "outside": true}]"#).unwrap();
+        let steps = parse_mission_str(r#"[{"do": "flight", "to": "outside"}]"#).unwrap();
         let out = Box::pin(run_mission(&mut game, &steps, &opts)).await.unwrap();
         assert!(is_out(&game), "expected sublight route outside, ended {:?}", game.ship.position);
         assert_eq!(out.steps[0].detail["sublight_exit"], json!(true));

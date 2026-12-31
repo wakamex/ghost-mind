@@ -17,7 +17,7 @@ use gmind_mission::{
     ClaimMode, FlyOptions, HeartbeatStatus, LintOptions, NewMission, OrderOutcome, Right,
     SEE_TOPICS, SavedWork, ScriptIpcPaths, ScriptRequest, ScriptResponse, ScriptTransport,
     StackFile, StackFileEntry, add_to_stack, lint_mission, lint_steps, load_stack_file,
-    lock_stack_file, parse_mission_doc_file, parse_mission_doc_str, parse_shield_readings,
+    lock_stack_file, parse_kept_mission_file, parse_mission_doc_str, parse_shield_readings,
     printable, sanitize_pack_name, single_step_mission_json, take_off_stack,
 };
 use nostr::prelude::{Event, Keys, PublicKey};
@@ -880,7 +880,7 @@ fn lapse_reason(
     if pilot.fly.is_none() {
         return Some("view_only".into());
     }
-    let mission = match parse_mission_doc_file(&entry.file(stack)) {
+    let mission = match parse_kept_mission_file(&entry.file(stack)) {
         Ok(doc) => doc,
         Err(err) => return Some(format!("mission_unreadable: {err:#}")),
     };
@@ -2419,7 +2419,7 @@ mod tests {
     #[test]
     fn step_order_surfaces_unshaded_end_warning_in_prepare_and_answer_display() {
         let (_json, _rights, _strict, warnings) =
-            prepare_step_order(r#"{"do":"travel","point":[1000.0,0.0,0.0]}"#, 1_800_000_000_000)
+            prepare_step_order(r#"{"do":"flight", "to":"point","point":[1000.0,0.0,0.0]}"#, 1_800_000_000_000)
                 .unwrap();
         assert!(
             warnings.iter().any(|w| w.contains("unshaded_end")),

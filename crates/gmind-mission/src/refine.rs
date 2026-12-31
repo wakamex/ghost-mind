@@ -147,7 +147,7 @@ mod tests {
     use serde_json::json;
 
     const ROUND: &str = r#"[{"do": "wreck_round", "repeat": true}]"#;
-    const FLIGHT: &str = r#"[{"do": "travel", "point": [0, 0, 0]}]"#;
+    const FLIGHT: &str = r#"[{"do": "flight", "to": "point", "point": [0, 0, 0]}]"#;
 
     /// The goods of a hold, a stack each.
     fn hold(stacks: &[(&str, f64)]) -> Value {

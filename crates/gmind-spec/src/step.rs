@@ -328,10 +328,6 @@ where
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// Pack coordination settings for `kite_drill` with `hunt_players: true`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -346,17 +342,31 @@ pub struct HuntPack {
     pub job_id: Option<String>,
 }
 
-/// One typed mission step. Every variant refuses unknown fields.
+/// Where a `flight` step goes, named by `to`. Every place takes only its own fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Step {
-    Travel {
+#[serde(tag = "to", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlightTo {
+    /// A coordinate, by a way round the walls of what stands near.
+    Point {
+        point: [f64; 3],
+        /// Optional solar system name or numeric `solar_system_id` that this step belongs to; refused before
+        /// moving if the ship is in another system.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        target: Option<Target>,
+        system: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        point: Option<[f64; 3]>,
-        /// Optional solar system name or numeric `solar_system_id` that this step's coordinates
-        /// belong to; refused before moving if the ship is in another system.
+        #[schemars(range(min = 0.0))]
+        gap: Option<f64>,
+        /// When `true`, requires the flight to be Leaped; refuses before leaving shade if the ship
+        /// lacks an online Leap/booster or capacitor, is inside an enclosing structure, or is
+        /// closer than the minimum Leap distance, and aborts instead of crawling on engines if
+        /// Leap engagement is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leap: Option<bool>,
+    },
+    /// An object that the game lists, or with `shade` the shade behind it.
+    Object {
+        target: Target,
+        /// As for a point.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         system: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,28 +374,11 @@ pub enum Step {
         gap: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shade: Option<bool>,
-        /// When `true`, requires this leg to be Leaped; refuses before leaving shade if the ship
-        /// lacks an online Leap/booster or capacitor, is inside an enclosing structure, or is
-        /// closer than the minimum Leap distance, and aborts instead of crawling on engines if
-        /// Leap engagement is refused.
+        /// As for a point.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leap: Option<bool>,
     },
-    Route {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        point: Option<[f64; 3]>,
-        /// Optional solar system name or numeric `solar_system_id` that this step's coordinates
-        /// belong to; refused before moving if the ship is in another system.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        system: Option<String>,
-        /// When `true`, power on / undock if needed, find or derive an exit point outside the
-        /// enclosing structure, and fly out under sublight without outfitting.
-        #[serde(default, skip_serializing_if = "is_false")]
-        outside: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[schemars(range(min = 0.0))]
-        gap: Option<f64>,
-    },
+    /// The nearest shade.
     Shade {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("exclusiveMinimum" = 0))]
@@ -394,6 +387,48 @@ pub enum Step {
         #[schemars(range(min = 0.0))]
         clearance: Option<f64>,
     },
+    /// Out of the structure that encloses the ship: powers on and undocks if needed, finds or derives an exit
+    /// point, and flies there on the engines without outfitting.
+    Outside {
+        /// As for a point.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0.0))]
+        gap: Option<f64>,
+    },
+    /// A station or assembly, to dock there.
+    Dock {
+        target: Target,
+        #[serde(default)]
+        take: bool,
+        #[serde(default)]
+        stay: bool,
+        /// Dock only at a connector, where sections can be merged, and never at a Docking Module.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        connect: bool,
+    },
+    /// Home, gate by gate from any system.
+    Home {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[f64; 3]>,
+        #[serde(default = "default_true")]
+        refuel: bool,
+        #[serde(default = "default_true")]
+        shade: bool,
+    },
+}
+
+/// One typed mission step. Every variant refuses unknown fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    /// The only step that flies the ship to a place. The way there, the Leaps and the stops in shade are planned.
+    Flight(FlightTo),
     Wait {
         #[schemars(range(min = 0.0))]
         seconds: f64,
@@ -436,16 +471,6 @@ pub enum Step {
         floor_kg: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_kg: Option<f64>,
-    },
-    Dock {
-        target: Target,
-        #[serde(default)]
-        take: bool,
-        #[serde(default)]
-        stay: bool,
-        /// Dock only at a connector, where sections can be merged, and never at a Docking Module.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        connect: bool,
     },
     Undock {},
     BoardShip {
@@ -1197,18 +1222,6 @@ pub enum Step {
     /// / `home_point`) or explicit overrides: plans gate hops dynamically via `list_known_systems`,
     /// `add_waypoint`+`get_route`, or local `atlas.json`, casts + jumps each gate with auto-refuel,
     /// then casts to `home_point` and settles in verified shade.
-    GoHome {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        system_id: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        system_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        point: Option<[f64; 3]>,
-        #[serde(default = "default_true")]
-        refuel: bool,
-        #[serde(default = "default_true")]
-        shade: bool,
-    },
     Call {
         command: String,
         #[serde(default = "default_empty_object")]
@@ -1290,19 +1303,19 @@ impl Step {
         };
 
         match self {
-            Step::Travel { .. } => base("travel", OBS_NAV_SHIP, HullMotion),
-            Step::Route { outside: true, .. } => {
-                StepSpec { indoors: true, ..base("route", OBS_NAV_SHIP, HullMotion) }
+            Step::Flight(FlightTo::Outside { .. }) => {
+                StepSpec { indoors: true, ..base("flight", OBS_NAV_SHIP, HullMotion) }
             }
-            Step::Route { .. } => base("route", OBS_NAV_SHIP, HullMotion),
-            Step::Shade { .. } => base("shade", OBS_NAV_SHIP, HullMotion),
+            Step::Flight(FlightTo::Dock { take: true, .. }) => base("flight", OBS_NAV_CARGO_SHIP, HullMotion),
+            Step::Flight(FlightTo::Home { .. }) => {
+                StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("flight", OBS_NAV_SHIP, HullMotion) }
+            }
+            Step::Flight(_) => base("flight", OBS_NAV_SHIP, HullMotion),
             Step::Wait { .. } => StepSpec { background: true, ..base("wait", OBS, HullMotion) },
             Step::Use { .. } => StepSpec { background: true, ..base("use", OBS_SHIP, ShipSystem) },
             Step::CreateCrown { .. } => StepSpec { background: true, ..base("create_crown", OBS_CHAR, ShipSystem) },
             Step::CrownShell { .. } => StepSpec { background: true, ..base("crown_shell", OBS_CHAR, ShipSystem) },
             Step::Refuel { .. } => StepSpec { background: true, ..base("refuel", OBS_SHIP, ShipSystem) },
-            Step::Dock { take: false, .. } => base("dock", OBS_NAV_SHIP, HullMotion),
-            Step::Dock { .. } => base("dock", OBS_NAV_CARGO_SHIP, HullMotion),
             Step::Undock {} => base("undock", OBS_NAV, HullMotion),
             Step::BoardShip { .. } => StepSpec { rights: OTHER_SHIPS, ..base("board_ship", OBS_NAV_SHIP, HullMotion) },
             Step::SetAssemblyPower { .. } => {
@@ -1428,9 +1441,6 @@ impl Step {
             }
             Step::Weave { .. } => StepSpec { rights: SPAR, ..base("weave", OBS_NAV_SHIP, HullMotion) },
             Step::LeapBursts { .. } => base("leap_bursts", OBS_NAV_SHIP, HullMotion),
-            Step::GoHome { .. } => {
-                StepSpec { rights: LEAVE_SYS, goes_far: true, ..base("go_home", OBS_NAV_SHIP, HullMotion) }
-            }
             // Raw calls can do anything; the strict lint refuses them altogether.
             Step::Call { .. } => base("call", OBS, HullMotion),
         }
@@ -1486,23 +1496,25 @@ impl Step {
         self.spec().rights.contains(&Right::LeaveSystem)
     }
 
-    /// Returns the solar system asserted for this step (`Travel`, `Route`, or `Cast`), if any.
+    /// Returns the solar system asserted for this step (a `Flight` to a point, an object or outside, or a `Cast`), if any.
     pub fn expected_system(&self) -> Option<&str> {
         match self {
-            Step::Travel { system, .. }
-            | Step::Route { system, .. }
+            Step::Flight(
+                FlightTo::Point { system, .. } | FlightTo::Object { system, .. } | FlightTo::Outside { system, .. },
+            )
             | Step::Cast { system, .. } => system.as_deref(),
             _ => None,
         }
     }
 
-    /// Returns a copy of this step with `default_system` filled in when this is a `Travel`,
-    /// `Route`, or `Cast` step without its own `system`.
+    /// Returns a copy of this step with `default_system` filled in when this is a step of
+    /// [`Self::expected_system`] without its own `system`.
     pub fn with_default_system(&self, default_system: &str) -> Step {
         let mut out = self.clone();
         match &mut out {
-            Step::Travel { system, .. }
-            | Step::Route { system, .. }
+            Step::Flight(
+                FlightTo::Point { system, .. } | FlightTo::Object { system, .. } | FlightTo::Outside { system, .. },
+            )
             | Step::Cast { system, .. }
                 if system.is_none() =>
             {
@@ -1710,6 +1722,19 @@ impl Step {
     pub fn kind(&self) -> &'static str {
         self.spec().kind
     }
+
+    /// The kind as people see it in the log, with the place that a flight goes to.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Step::Flight(FlightTo::Point { .. }) => "flight to point",
+            Step::Flight(FlightTo::Object { .. }) => "flight to object",
+            Step::Flight(FlightTo::Shade { .. }) => "flight to shade",
+            Step::Flight(FlightTo::Outside { .. }) => "flight to outside",
+            Step::Flight(FlightTo::Dock { .. }) => "flight to dock",
+            Step::Flight(FlightTo::Home { .. }) => "flight to home",
+            other => other.kind(),
+        }
+    }
 }
 
 /// What a mission does beyond flying the ship within its system and working its modules. Whoever lets somebody else fly
@@ -1902,23 +1927,18 @@ pub struct StepDoc {
 /// Reference list of all typed mission step kinds accepted by `gmind-mission`.
 pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
-        kind: "travel",
+        kind: "flight",
         executable: true,
-        fields: "target ({type|category|ball_id}) OR point [x,y,z], system?, gap?, shade?, leap?",
-        summary: "Fly to a target object, anti-sun shade point behind it (shade: true), or coordinate (leap: true requires Leap and refuses in shade if unavailable)",
-    },
-    StepDoc {
-        kind: "route",
-        executable: true,
-        fields: "point [x,y,z] OR outside: true, system?, gap?",
-        summary: "Fly to a coordinate near or inside a structure, or exit an enclosing structure (`outside: true`) under sublight using the detour hook",
-    },
-    StepDoc {
-        kind: "shade",
-        executable: true,
-        fields: "radius?, clearance?",
-        summary: "If sunlit, fly into the nearest shade within `radius` (2,000 km), `clearance` (60 m) behind a body or \
-            where the atlas knows one, and on to the next when there is no way or no shade",
+        fields: "to, and by it: point: point [x,y,z], system?, gap?, leap? | object: target ({type|category|ball_id}), system?, gap?, shade?, leap? | \
+            shade: radius?, clearance? | outside: system?, gap? | dock: target, take?, stay?, connect? | \
+            home: system_id? | system_name?, point?, refuel?, shade?",
+        summary: "Fly the ship to a place, with the way, the Leaps and the stops in shade planned. `point`: a coordinate, round walls near \
+            it. `object`: a target, or the shade behind it (shade: true). `shade`: if sunlit, the nearest shade within `radius` (2,000 km), \
+            `clearance` (60 m) behind a body or where the atlas knows one, and on to the next when there is no way or no shade. \
+            `outside`: out of an enclosing structure on the engines. `dock`: dock at a station or assembly; take: true empties its hold \
+            into the cargo; undocks afterward unless stay: true; connect: true docks only at a connector, which merge_section needs. \
+            `home`: cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in \
+            shade; ends as done at once when already at home. leap: true requires a Leap and refuses in shade if none is ready",
     },
     StepDoc {
         kind: "wait",
@@ -1967,12 +1987,6 @@ pub const STEP_DOCS: &[StepDoc] = &[
         executable: true,
         fields: "ball_id",
         summary: "Loot all goods from a jettisoned Cargo Container identified by `ball_id` and wait for them to appear in cargo",
-    },
-    StepDoc {
-        kind: "dock",
-        executable: true,
-        fields: "target, take?, stay?, connect?",
-        summary: "Fly to a station or assembly and dock; take: true empties its hold into the cargo; undocks afterward unless stay: true; connect: true docks only at a connector, which merge_section needs",
     },
     StepDoc {
         kind: "undock",
@@ -2238,12 +2252,6 @@ pub const STEP_DOCS: &[StepDoc] = &[
         fields: "bursts_s?, repeats?, throttles?, clear_m?",
         summary: "Short Leaps from rest at each throttle, the nose turning, with the times of the orders and the flight input read as often as the game allows, to measure how short a Leap can be",
     },
-    StepDoc {
-        kind: "go_home",
-        executable: true,
-        fields: "system_id? | system_name?, point?, refuel?, shade?",
-        summary: "Cast and jump gate by gate to the home of the overlay's [fuel] table or the one named here, then come to rest in shade; ends as done at once when already at home",
-    },
 ];
 
 /// Returns a JSON Schema (Draft 2020-12) of a mission in JSON, with which an editor can check and complete one. It comes
@@ -2257,8 +2265,20 @@ pub fn mission_json_schema() -> Value {
     // What a step of any kind can have besides its own fields.
     let mut common = json!(schema_for!(RiskOverrides))["properties"].take();
     common["note"] = json!({"type": ["string", "null"]});
+    // An editor completes a flight by its `to`, so each place to fly to stands as a step of its own.
+    if let Some(steps) = schema["$defs"]["Step"]["oneOf"].as_array_mut()
+        && let Some(at) = steps.iter().position(|step| step["properties"]["do"]["const"] == "flight")
+    {
+        let mut flight = steps.remove(at);
+        for mut place in flight["oneOf"].as_array_mut().map(std::mem::take).unwrap_or_default() {
+            place["properties"]["do"] = json!({"type": "string", "const": "flight"});
+            place["required"].as_array_mut().into_iter().for_each(|required| required.insert(0, json!("do")));
+            steps.push(place);
+        }
+    }
     for kind in schema["$defs"]["Step"]["oneOf"].as_array_mut().into_iter().flatten() {
-        if let Some(doc) = STEP_DOCS.iter().find(|doc| kind["properties"]["do"]["const"] == doc.kind) {
+        // The places of a flight have descriptions of their own.
+        if let Some(doc) = STEP_DOCS.iter().find(|doc| kind["properties"]["do"]["const"] == doc.kind && doc.kind != "flight") {
             kind["description"] = json!(doc.summary);
         }
         for (name, field) in common.as_object().into_iter().flatten() {
@@ -2283,7 +2303,7 @@ pub fn refuse_repeating(steps: &[MissionStep]) -> Result<()> {
 /// Refuses what a step of the `kind` once took, and says what does its work now.
 pub fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
     let now = match (kind, field) {
-        ("travel", "expect" | "fallback") => {
+        ("flight", "expect" | "fallback") => {
             "it looks for nothing on arrival, so name what should be there as its `target`, without which the step fails"
         }
         ("cast", "exit_candidates") => {
@@ -2324,7 +2344,39 @@ pub fn refuse_old_field(kind: &str, field: &str) -> Result<()> {
     bail!("a {kind} step no longer takes `{field}`: {now}")
 }
 
+/// The flight that does the same as a step of a kind that it has replaced. `None` for any other step.
+pub fn flight_for_old_kind(item: &Value) -> Option<Value> {
+    let kind = item["do"].as_str()?;
+    let to = match kind {
+        "travel" if item["target"].is_null() => "point",
+        "travel" => "object",
+        "route" if item["outside"] == true => "outside",
+        "route" => "point",
+        "shade" | "dock" => kind,
+        "go_home" => "home",
+        _ => return None,
+    };
+    let mut now = item.clone();
+    now["do"] = json!("flight");
+    now["to"] = json!(to);
+    if let Some(fields) = now.as_object_mut() {
+        fields.remove("outside");
+        if to == "point" {
+            fields.remove("shade");
+        }
+    }
+    Some(now)
+}
+
+/// Refuses the kinds of step that a `flight` has replaced, and writes out the flight that does the same.
+fn refuse_old_flight(item: &Value) -> Result<()> {
+    let Some(now) = flight_for_old_kind(item) else { return Ok(()) };
+    let kind = item["do"].as_str().unwrap_or_default();
+    bail!("there is no `{kind}` step any more, every way to fly is a `flight`: write {now}")
+}
+
 fn parse_step(item: &Value) -> Result<MissionStep> {
+    refuse_old_flight(item)?;
     if let Some(kind) = item["do"].as_str() {
         item.as_object().into_iter().flatten().try_for_each(|(field, _)| refuse_old_field(kind, field))?;
     }
@@ -2382,22 +2434,22 @@ mod tests {
     #[test]
     fn parses_portable_asteroid_shade_mission() {
         let raw = r#"[
-            {"do": "travel", "target": {"category": "Asteroid"}, "shade": true, "note": "Fly to shade behind nearest asteroid"},
+            {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true, "note": "Fly to shade behind nearest asteroid"},
             {"do": "wait", "seconds": 30}
         ]"#;
         let steps = parse_mission_str(raw).unwrap();
         assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0].step.kind(), "travel");
+        assert_eq!(steps[0].step.kind(), "flight");
         assert_eq!(
             steps[0].note.as_deref(),
             Some("Fly to shade behind nearest asteroid")
         );
         match &steps[0].step {
-            Step::Travel { target, shade, .. } => {
+            Step::Flight(FlightTo::Object { target, shade, .. }) => {
                 assert_eq!(*shade, Some(true));
-                assert!(matches!(target, Some(Target::ByCategory(c)) if c.category == "Asteroid"));
+                assert!(matches!(target, Target::ByCategory(c) if c.category == "Asteroid"));
             }
-            other => panic!("expected travel, got {other:?}"),
+            other => panic!("expected a flight, got {other:?}"),
         }
 
         // Round-trip serialization stays a bare JSON array of flat objects.
@@ -2407,8 +2459,29 @@ mod tests {
     }
 
     #[test]
+    fn an_old_way_to_fly_is_refused_with_the_flight_that_does_the_same() {
+        for (old, new) in [
+            (r#"{"do": "travel", "point": [1, 2, 3], "gap": 5.0}"#, r#"{"do": "flight", "to": "point", "point": [1, 2, 3], "gap": 5.0}"#),
+            (r#"{"do": "travel", "target": {"type": "Rock"}, "shade": true}"#, r#"{"do": "flight", "to": "object", "target": {"type": "Rock"}, "shade": true}"#),
+            (r#"{"do": "route", "point": [1, 2, 3]}"#, r#"{"do": "flight", "to": "point", "point": [1, 2, 3]}"#),
+            (r#"{"do": "route", "outside": true}"#, r#"{"do": "flight", "to": "outside"}"#),
+            (r#"{"do": "shade", "radius": 9.0}"#, r#"{"do": "flight", "to": "shade", "radius": 9.0}"#),
+            (r#"{"do": "dock", "target": "7", "stay": true}"#, r#"{"do": "flight", "to": "dock", "target": "7", "stay": true}"#),
+            (r#"{"do": "go_home", "system_id": 4}"#, r#"{"do": "flight", "to": "home", "system_id": 4}"#),
+        ] {
+            let err = format!("{:#}", parse_mission_str(&format!("[{old}]")).unwrap_err());
+            let told = err.split_once("write ").unwrap_or_else(|| panic!("{old}: {err}")).1;
+            let read = |step: &str| parse_mission_str(&format!("[{step}]")).unwrap();
+            assert_eq!(read(told), read(new), "{old}");
+        }
+        for wrong in [r#""point""#, r#""point", "point": [1, 2, 3], "target": "7""#, r#""shade", "gap": 5"#, r#""moon""#] {
+            parse_mission_str(&format!(r#"[{{"do": "flight", "to": {wrong}}}]"#)).unwrap_err();
+        }
+    }
+
+    #[test]
     fn a_target_without_a_form_is_the_number_of_a_ball() {
-        let read = |target| parse_mission_str(&format!(r#"[{{"do": "travel", "target": {target}}}]"#));
+        let read = |target| parse_mission_str(&format!(r#"[{{"do": "flight", "to": "object", "target": {target}}}]"#));
         for target in [r#""9000000000000000001""#, r#"{"type": "Frail Mycena"}"#] {
             read(target).unwrap();
         }
@@ -2434,8 +2507,8 @@ mod tests {
         }
         read(r#"[{"do": "loot_nearby", "room": 40}]"#).unwrap();
         for (step, field, value, now) in [
-            (r#""travel", "point": [1, 2, 3]"#, "expect", r#""Grist""#, "`target`"),
-            (r#""travel", "point": [1, 2, 3]"#, "fallback", "[3, 2, 1]", "`target`"),
+            (r#""flight", "to": "point", "point": [1, 2, 3]"#, "expect", r#""Grist""#, "`target`"),
+            (r#""flight", "to": "point", "point": [1, 2, 3]"#, "fallback", "[3, 2, 1]", "`target`"),
             (r#""cast", "gate_to": "SYS-B""#, "exit_candidates", "[]", "`gate_to`"),
             (r#""cast", "gate_to": "SYS-B""#, "no_craft", "true", "printers"),
             (r#""undock""#, "hull_floor", "1500", "`overlay.toml`"),
@@ -2488,10 +2561,10 @@ mod tests {
         let mut listed = Vec::new();
         for (needed, steps) in [
             (&[][..], json!([
-                {"do": "travel", "point": [1, 2, 3]}, {"do": "route", "point": [1, 2, 3]}, {"do": "shade"},
+                {"do": "flight", "to": "point", "point": [1, 2, 3]}, {"do": "flight", "to": "point", "point": [1, 2, 3]}, {"do": "flight", "to": "shade"},
                 {"do": "wait", "seconds": 5}, {"do": "wait_peer", "peer": "Wing", "at_rest": true}, {"do": "recharge", "to": 0.9}, {"do": "use", "type": "Salve"},
                 {"do": "create_crown"}, {"do": "crown_shell"},
-                {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "can_take", "ball_id": "9001"}, {"do": "dock", "target": hull}, {"do": "undock"},
+                {"do": "refuel"}, {"do": "take_nearby", "type": "Can"}, {"do": "can_take", "ball_id": "9001"}, {"do": "flight", "to": "dock", "target": hull}, {"do": "undock"},
                 {"do": "install", "type": "Thruster"}, {"do": "install_exterior", "type": "Shell"},
                 {"do": "uninstall", "type": "Thruster"}, {"do": "set_module_online", "module": "Thruster"},
                 {"do": "load_charge", "module": "Cutting Laser"},
@@ -2515,7 +2588,7 @@ mod tests {
             (&[Right::LeaveSystem], json!([
                 {"do": "laid_cast", "system": "SYS-B"},
                 {"do": "static_cast", "target": {"type": "Torch"}},
-                {"do": "jump", "gate_to": "SYS-B"}, {"do": "go_home"},
+                {"do": "jump", "gate_to": "SYS-B"}, {"do": "flight", "to": "home"},
             ])),
             (&[Right::OtherShips], json!([
                 {"do": "board_ship", "target": hull}, {"do": "set_assembly_power", "target": hull},
@@ -2584,20 +2657,22 @@ mod tests {
     fn the_schema_and_the_list_of_steps_have_every_kind_and_field_that_a_mission_can_have() {
         let schema = mission_json_schema();
         let kinds = schema["$defs"]["Step"]["oneOf"].as_array().unwrap();
-        assert_eq!(kinds.len(), STEP_DOCS.len());
+        let places = kinds.iter().filter(|kind| kind["properties"]["do"]["const"] == "flight").count();
+        assert_eq!((places, kinds.len()), (6, STEP_DOCS.len() + 5));
         for kind in kinds {
             let name = kind["properties"]["do"]["const"].as_str().unwrap();
             let doc = STEP_DOCS.iter().find(|doc| doc.kind == name).unwrap_or_else(|| panic!("{name} is not listed"));
-            assert_eq!(kind["description"], doc.summary);
+            let to = &kind["properties"]["to"]["const"];
+            assert_eq!(kind["description"] == doc.summary, to.is_null(), "{name}");
             let words: Vec<&str> = doc.fields.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
             // The reader names every field of a kind when it meets one that it does not know.
-            let refusal = serde_json::from_value::<Step>(json!({"do": name, "?": 0})).unwrap_err().to_string();
+            let refusal = serde_json::from_value::<Step>(if to.is_null() { json!({"do": name, "?": 0}) } else { json!({"do": name, "to": to, "?": 0}) }).unwrap_err().to_string();
             let (_, fields) = refusal.split_once("expected").unwrap_or_default();
             let fields: Vec<&str> = fields.split('`').skip(1).step_by(2).collect();
             for field in &fields {
                 assert!(words.contains(field), "{name}: the list leaves out {field}");
             }
-            let common = RISK_KEYS.iter().chain(&["note", "do"]);
+            let common = RISK_KEYS.iter().chain(&["note", "do"]).chain((!to.is_null()).then_some(&"to"));
             let mut expected: Vec<&str> = fields.into_iter().chain(common.copied()).collect();
             expected.sort_unstable();
             let in_schema: Vec<&String> = kind["properties"].as_object().unwrap().keys().collect();
@@ -2610,16 +2685,17 @@ mod tests {
         let hull = json!({"assembly": "Hull"});
         let spar = json!({"with": "mate", "pilot": "Mate", "min_hull": 1_000, "max_slug_damage": 600});
         let samples: Vec<Value> = vec![
-            json!({"do": "travel", "point": [1.0, 2.0, 3.0]}),
-            json!({"do": "route", "point": [1.0, 2.0, 3.0]}),
-            json!({"do": "shade"}),
+            json!({"do": "flight", "to": "point", "point": [1.0, 2.0, 3.0]}),
+            json!({"do": "flight", "to": "object", "target": hull}),
+            json!({"do": "flight", "to": "shade"}),
+            json!({"do": "flight", "to": "outside"}),
             json!({"do": "wait", "seconds": 1}),
             json!({"do": "wait_peer", "peer": "Wing", "at_rest": true}),
             json!({"do": "use", "type": "Thermal Salve"}),
             json!({"do": "create_crown"}),
             json!({"do": "crown_shell"}),
             json!({"do": "refuel"}),
-            json!({"do": "dock", "target": hull}),
+            json!({"do": "flight", "to": "dock", "target": hull}),
             json!({"do": "undock"}),
             json!({"do": "board_ship", "target": hull}),
             json!({"do": "set_assembly_power", "target": hull}),
@@ -2665,7 +2741,7 @@ mod tests {
             json!({"do": "kite_drill"}),
             json!({"do": "weave", "spar": spar}),
             json!({"do": "leap_bursts"}),
-            json!({"do": "go_home"}),
+            json!({"do": "flight", "to": "home"}),
             json!({"do": "call", "command": "get_ship_state"}),
         ];
         let parsed = parse_mission_values(&samples).unwrap();
@@ -2676,7 +2752,7 @@ mod tests {
             assert_eq!(spec.action, ms.step.action());
             assert!(spec.scopes.contains(&"observe"), "{} must require observe", spec.kind);
             assert_eq!(ms.step.leaves_system(), spec.rights.contains(&Right::LeaveSystem));
-            assert!(seen.insert(spec.kind), "duplicate sample for {}", spec.kind);
+            assert!(seen.insert(spec.kind) || spec.kind == "flight", "duplicate sample for {}", spec.kind);
         }
         let doc_kinds: std::collections::BTreeSet<&str> = STEP_DOCS.iter().map(|d| d.kind).collect();
         let schema = mission_json_schema();
@@ -2719,7 +2795,7 @@ mod tests {
         let err = parse_mission_str(unknown_step).unwrap_err();
         assert!(format!("{err:#}").contains("unknown variant"));
 
-        let typo_target = r#"[{"do": "travel", "target": {"tyep": "Pitch"}}]"#;
+        let typo_target = r#"[{"do": "flight", "to": "object", "target": {"tyep": "Pitch"}}]"#;
         assert!(parse_mission_str(typo_target).is_err());
     }
 

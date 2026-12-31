@@ -36,8 +36,8 @@ use crate::safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision,
     players_in, stays_in_shade,
 };
-use crate::stack::{HotReloadEvent, StackedMission, load_stacked_missions_from_file};
-use crate::step::{MissionStep, ModuleTarget, Right, Step, StepResource};
+use crate::stack::{HotReloadEvent, StackedMission, load_stack_beside_older};
+use crate::step::{FlightTo, MissionStep, ModuleTarget, Right, Step, StepResource, flight_for_old_kind};
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
 use ghost_world::safety_filter::{
@@ -613,7 +613,7 @@ impl ActiveGoal {
                         | Step::LaidCast { .. }
                         | Step::DuoCast { .. }
                         | Step::Jump { .. }
-                        | Step::GoHome { .. }
+                        | Step::Flight(FlightTo::Home { .. })
                         | Step::StaticCast { .. }
                         | Step::Extract { .. }
                 )
@@ -1002,7 +1002,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
             let ended_early = next.as_ref().is_some_and(|next| next.ended_early.is_some());
             let (step, reason) = match step.way_home().filter(|_| ended_early) {
                 Some(home) => (Box::new(home), "bring the ship home from a round that ended early".into()),
-                None => (step.clone(), format!("execute delegated step {}", step.kind())),
+                None => (step.clone(), format!("execute delegated step {}", step.label())),
             };
             GoalTick::Propose(vec![CommandProposal {
                 priority,
@@ -3176,14 +3176,19 @@ fn truncate_failure_reason(error: &str) -> String {
     }
 }
 
-/// Makes a step of what older versions have saved as a goal of its own, so that a mission goes on where it was.
+/// Makes a step of what older versions have saved as a goal of its own, and a flight of their other ways to fly, so that
+/// a mission goes on where it was.
 fn delegate_old_kinds(goal: &mut Value) {
     if let Some(steps) = goal.get_mut("steps").and_then(Value::as_array_mut) {
         return steps.iter_mut().for_each(delegate_old_kinds);
     }
+    if let Some(flight) = goal.get("step").and_then(flight_for_old_kind) {
+        goal["step"] = flight;
+        return;
+    }
     let step = match goal["kind"].as_str() {
-        Some("fly_to_point") => json!({"do": "travel", "point": goal["point"], "gap": goal["gap_m"]}),
-        Some("seek_shade") => json!({"do": "shade"}),
+        Some("fly_to_point") => json!({"do": "flight", "to": "point", "point": goal["point"], "gap": goal["gap_m"]}),
+        Some("seek_shade") => json!({"do": "flight", "to": "shade"}),
         Some("undock") => json!({"do": "undock"}),
         Some("refuel") => json!({
             "do": "refuel",
@@ -4174,7 +4179,7 @@ impl StackWatch {
                 sink.write("decision", what, payload);
             }
         };
-        let loaded = match load_stacked_missions_from_file(path) {
+        let (loaded, older) = match load_stack_beside_older(path) {
             Ok(loaded) => loaded,
             Err(err) => {
                 status.last_event = Some(format!("stack_reload_error: {err:#}"));
@@ -4183,6 +4188,17 @@ impl StackWatch {
                 return changes;
             }
         };
+        // One from before the `flight` goes on if it is under way and stays ended if it has ended, but does not start.
+        let is_older = |key: &String| key.rsplit_once(':').is_some_and(|(id, _)| older.contains_key(id));
+        for (id, why) in &older {
+            let is_it = |key: &String| key.rsplit_once(':').is_some_and(|(of, _)| of == id);
+            let has_ended = state.completed_missions.iter().chain(state.failed_missions.keys()).any(is_it);
+            if !has_ended && !state.goals.iter().any(|goal| goal.id == *id) {
+                status.last_event = Some(format!("goal_failed: {id}: {why:#}"));
+                tell("goal_failed", json!({"goal_id": id, "reason": "old_step", "error": format!("{why:#}")}));
+                note("rejected", id, None, format!("{why:#}"));
+            }
+        }
         let listed: HashMap<String, String> =
             loaded.iter().filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?))).collect();
         let vet = self.vet.unwrap_or(|_, _| Ok(()));
@@ -4192,7 +4208,10 @@ impl StackWatch {
         let before = state.clone();
         state.goals.retain(|goal| {
             let sha = listed.get(&goal.id);
-            let stays = goal.id == "bingo-home" || goal.order_id.is_some() || flying == Some(&goal.id);
+            let stays = goal.id == "bingo-home"
+                || goal.order_id.is_some()
+                || flying == Some(&goal.id)
+                || older.contains_key(&goal.id);
             if stays || (sha.is_some() && sha == goal.mission_sha256.as_ref()) {
                 return !refused.contains_key(&goal.id);
             }
@@ -4208,8 +4227,9 @@ impl StackWatch {
         state.next_rounds.retain(|_, next| next.due_ms > now_ms());
         failures.retain(|id, _| state.goals.iter().any(|goal| goal.id == *id));
         // A mission that leaves the file and comes back runs again.
-        state.completed_missions.retain(|key| listed.iter().any(|(id, sha)| *key == format!("{id}:{sha}")));
-        state.failed_missions.retain(|key, _| listed.iter().any(|(id, sha)| *key == format!("{id}:{sha}")));
+        let is_listed = |key: &String| is_older(key) || listed.iter().any(|(id, sha)| *key == format!("{id}:{sha}"));
+        state.completed_missions.retain(is_listed);
+        state.failed_missions.retain(|key, _| is_listed(key));
         for sm in loaded {
             let Some(sha) = listed.get(&sm.id) else { continue };
             let key = format!("{}:{sha}", sm.id);
@@ -4289,7 +4309,7 @@ impl StackWatch {
         if self.taken_up.as_ref() == Some(&fingerprint) {
             return None;
         }
-        let loaded = load_stacked_missions_from_file(path).ok()?;
+        let (loaded, older) = load_stack_beside_older(path).ok()?;
         let listed: HashMap<String, String> = loaded
             .iter()
             .filter_map(|sm| Some((sm.id.clone(), mission_sha256(&sm.mission).ok()?)))
@@ -4302,7 +4322,7 @@ impl StackWatch {
             .collect();
         let mut goals = state.goals.clone();
         goals.retain(|goal| {
-            if goal.id == "bingo-home" || goal.order_id.is_some() {
+            if goal.id == "bingo-home" || goal.order_id.is_some() || older.contains_key(&goal.id) {
                 return true;
             }
             let sha = listed.get(&goal.id);
@@ -5004,7 +5024,7 @@ pub(crate) mod tests {
         assert_eq!(is_own(&goal), [true, true, true, true, false, false]);
         for more in [
             r#"{"do": "undock"}"#,
-            r#"{"do": "travel", "point": [1000, 0, 0]}"#,
+            r#"{"do": "flight", "to": "point", "point": [1000, 0, 0]}"#,
             r#"{"do": "jump", "gate_to": "SYS-B"}"#,
             r#"{"do": "harvest", "kind": "Grist", "stock": 100, "yields": {"Grist Ore": 10}}"#,
         ] {
@@ -5141,7 +5161,7 @@ pub(crate) mod tests {
             },
             told => panic!("{told:?}"),
         };
-        let travel = r#"{"do": "travel", "target": {"type": "Frail Mycena"}, "gap": 10000}"#;
+        let travel = r#"{"do": "flight", "to": "object", "target": {"type": "Frail Mycena"}, "gap": 10000}"#;
         assert_eq!(reach_m(&format!(r#"[{travel}, {{"do": "kite_drill", "max_range_m": 20000}}]"#)), Some(20_000.0));
         assert_eq!(reach_m(&format!(r#"[{travel}, {{"do": "kite_drill"}}]"#)), Some(43_000.0));
         assert_eq!(reach_m(&format!(r#"[{travel}, {{"do": "wreck_round"}}]"#)), None);
@@ -5220,6 +5240,12 @@ pub(crate) mod tests {
             {"kind": "jump_gate", "gate_to": "SYS-B", "origin_system_id": 30_000_001},
             {"kind": "delegated_step", "step": {"do": "dock", "target": "7002"}, "completed": false},
             {"kind": "seek_shade", "max_external_k": 50.0},
+            {"kind": "delegated_step", "step": {"do": "travel", "point": [1.0, 2.0, 3.0], "gap": 50.0, "shade": true}, "completed": false},
+            {"kind": "delegated_step", "step": {"do": "travel", "target": {"type": "Frail Mycena"}, "leap": true}, "completed": false},
+            {"kind": "delegated_step", "step": {"do": "route", "point": [4.0, 5.0, 6.0]}, "completed": false},
+            {"kind": "delegated_step", "step": {"do": "route", "outside": true}, "completed": false},
+            {"kind": "delegated_step", "step": {"do": "shade", "radius": 5000.0}, "completed": false},
+            {"kind": "delegated_step", "step": {"do": "go_home", "system_id": 30_000_001}, "completed": false},
         ]);
         let goal = json!({"kind": "sequence", "steps": steps, "cursor": 7});
         let goals = json!([
@@ -5233,9 +5259,14 @@ pub(crate) mod tests {
         let same = goal_of(
             r#"[{"do": "undock"}, {"do": "refuel", "amount": 3, "floor_kg": 500},
                 {"do": "refuel", "fuel_type": "D-Fuel", "floor_kg": 400, "to_kg": 400},
-                {"do": "use", "type": "Thermal Salve"}, {"do": "travel", "point": [1, 2, 3], "gap": 100},
+                {"do": "use", "type": "Thermal Salve"}, {"do": "flight", "to": "point", "point": [1, 2, 3], "gap": 100},
                 {"do": "wait", "seconds": 5}, {"do": "jump", "target": "7001"}, {"do": "jump", "gate_to": "SYS-B"},
-                {"do": "dock", "target": "7002"}, {"do": "shade"}]"#,
+                {"do": "flight", "to": "dock", "target": "7002"}, {"do": "flight", "to": "shade"},
+                {"do": "flight", "to": "point", "point": [1, 2, 3], "gap": 50},
+                {"do": "flight", "to": "object", "target": {"type": "Frail Mycena"}, "leap": true},
+                {"do": "flight", "to": "point", "point": [4, 5, 6]}, {"do": "flight", "to": "outside"},
+                {"do": "flight", "to": "shade", "radius": 5000},
+                {"do": "flight", "to": "home", "system_id": 30000001}]"#,
         );
         let GoalKind::Sequence { steps: mut wanted, .. } = same.goal else { panic!() };
         assert_eq!(one.goal, wanted[4]);
@@ -7054,7 +7085,7 @@ pub(crate) mod tests {
     }
 
     impl SharedStack {
-        const FLIGHT: &str = r#"[{"do": "undock"}, {"do": "wait", "seconds": 9}, {"do": "shade"}]"#;
+        const FLIGHT: &str = r#"[{"do": "undock"}, {"do": "wait", "seconds": 9}, {"do": "flight", "to": "shade"}]"#;
         const ROUND: &str = r#"[{"do": "undock"}, {"do": "wreck_round", "repeat": true}]"#;
 
         fn new(tag: &str) -> Self {
@@ -7106,6 +7137,66 @@ pub(crate) mod tests {
             let progress = stack.missions.iter().map(|entry| saved.progress(&path, entry).unwrap());
             progress.map(|p| (p.id, p.state, p.steps_left.len(), p.due_ms)).collect()
         }
+    }
+
+    /// A stack keeps what has ended, and an update comes in the middle of a mission.
+    #[test]
+    fn missions_from_before_the_flight_step_hold_up_nothing_else_on_the_stack() {
+        use crate::stack::StackedState::{Ended, Failed, Flies};
+        const OLDER: &str = r#"[{"do": "undock"}, {"do": "wait", "seconds": 9}, {"do": "travel", "point": [1, 2, 3]}]"#;
+        let mut stack = SharedStack::new("older");
+        // The version before took these up, and knew them by the hash of what they were then.
+        for id in ["done", "failed", "under-way"] {
+            stack.add(id, SharedStack::FLIGHT);
+            if id != "under-way" {
+                stack.end(id);
+            }
+        }
+        let done = |id: &str| format!("{id}:of-then");
+        stack.state.completed_missions = [done("done")].into();
+        stack.state.failed_missions = [(done("failed"), "too_hot".to_owned())].into();
+        let goal = stack.state.goals.iter_mut().find(|goal| goal.id == "under-way").unwrap();
+        goal.mission_sha256 = Some("of-then".into());
+        let GoalKind::Sequence { cursor, .. } = &mut goal.goal else { panic!("{goal:?}") };
+        *cursor = 1;
+        let entry = |id: &str, priority| crate::stack::StackFileEntry {
+            assignment_id: None,
+            id: id.into(),
+            priority,
+            path: format!("{id}.json"),
+            params: BTreeMap::new(),
+        };
+        let listed = ["under-way", "done", "failed"];
+        for id in listed.into_iter().chain(["never-begun"]) {
+            std::fs::write(stack.dir.join(format!("{id}.json")), OLDER).unwrap();
+        }
+        let save = |stack: &SharedStack, ids: &[&str]| {
+            let missions = ids.iter().zip(1..).map(|(id, priority)| entry(id, priority)).collect();
+            crate::stack::save_stack_file(&stack.path(), &crate::stack::StackFile { format: 1, missions }).unwrap();
+        };
+        let follow = |stack: &mut SharedStack| {
+            let peeked = stack.watch.peek_goals(&stack.state, &RunOptions::default()).unwrap();
+            let changes = stack.watch.follow(&mut stack.state, &mut HashMap::new(), &mut stack.status, None, &RunOptions::default());
+            let goals = |goals: &[ActiveGoal]| goals.iter().map(|goal| (goal.id.clone(), goal.steps_done())).collect::<Vec<_>>();
+            assert_eq!(goals(&peeked), goals(&stack.state.goals));
+            let told: Vec<_> = changes.into_iter().map(|change| (change.kind, change.mission_id)).collect();
+            (told, goals(&stack.state.goals))
+        };
+
+        save(&stack, &listed);
+        let under_way = ("under-way".to_owned(), 1);
+        assert_eq!(follow(&mut stack), (vec![], vec![under_way.clone()]), "what has ended is not flown again");
+        let is = |id: &str, state, steps_left| (id.to_owned(), state, steps_left, None);
+        assert_eq!(stack.list(), [is("under-way", Flies, 2), is("done", Ended, 0), is("failed", Failed, 0)]);
+
+        // Another mission joins beside them, and one from before that has not begun does not start.
+        std::fs::write(stack.dir.join("joins.json"), prints(2)).unwrap();
+        save(&stack, &["under-way", "done", "failed", "joins", "never-begun"]);
+        let told = [("rejected", "never-begun"), ("added", "joins")].map(|(kind, id)| (kind.to_owned(), id.to_owned()));
+        assert_eq!(follow(&mut stack), (told.to_vec(), vec![under_way, ("joins".to_owned(), 0)]));
+        assert_eq!((stack.state.completed_missions.len(), stack.state.failed_missions.len()), (1, 1));
+        assert!(crate::stack::load_stacked_missions_from_file(&stack.path()).is_err(), "a new order is refused");
+        let _ = std::fs::remove_dir_all(&stack.dir);
     }
 
     #[test]

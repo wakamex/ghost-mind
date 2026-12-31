@@ -429,7 +429,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     // 6. run --dry-run plans asteroid shade without calling fly_to.
     let mission_path = home.join("test-mission.json");
     let mission = json!({
-        "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}],
+        "steps": [{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}],
     });
     std::fs::write(&mission_path, mission.to_string()).unwrap();
     let out = tokio::task::spawn_blocking({
@@ -462,7 +462,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
             "format": 1,
             "name": "E2E Shade",
             "steps": [
-                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+                {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true},
                 {"do": "wait", "seconds": 0, "reason": "hold_in_shade", "until": "timer_elapsed"}
             ]
         })
@@ -476,7 +476,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
             "format": 1,
             "name": "E2E Shade",
             "steps": [
-                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+                {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true},
                 {"do": "wait", "seconds": 15, "reason": "hold_in_shade", "until": "timer_elapsed"}
             ]
         })
@@ -572,7 +572,7 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     .unwrap();
     let [told, report] = [&out.stderr, &out.stdout].map(|text| String::from_utf8_lossy(text));
     assert!(out.status.success(), "live run failed: {told}");
-    assert!(told.contains("travel is done."), "{told}");
+    assert!(told.contains("flight is done."), "{told}");
     assert!(report.starts_with("COMPLETED: ") && report.contains(r#""shaded":true"#), "{report}");
     assert!(fly_seen.load(Ordering::SeqCst));
     assert!(lease_released.load(Ordering::SeqCst));
@@ -650,8 +650,8 @@ async fn end_to_end_cli_over_framed_unix_socket() {
     assert!(out.status.success(), "plan of the stack failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(stack_plan.exists());
 
-    let stack = ["shade-fg travel", "shade-fg wait", "craft-bg craft"];
-    let files = ["E2E Shade travel", "E2E Shade wait", "E2E Craft craft"];
+    let stack = ["shade-fg flight", "shade-fg wait", "craft-bg craft"];
+    let files = ["E2E Shade flight", "E2E Shade wait", "E2E Craft craft"];
     for (given, flown) in [
         (vec![stack_plan], stack),
         (vec![stack_toml], stack),
@@ -825,7 +825,7 @@ impl FakeGame {
         });
         std::fs::write(reg_dir.join(format!("{instance}.json")), reg_entry.to_string()).unwrap();
         let flight = json!({
-            "steps": [{"do": "travel", "point": [12_000.0, 0.0, 0.0], "gap": 100}],
+            "steps": [{"do": "flight", "to": "point", "point": [12_000.0, 0.0, 0.0], "gap": 100}],
         });
         std::fs::write(home.join("flight.json"), flight.to_string()).unwrap();
 
@@ -967,6 +967,17 @@ async fn daemon_regains_control_after_its_watchdog_gave_it_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_regains_control_after_another_program_took_it() {
     daemon_regains_control_after(ControlLoss::TakenOver, "taken").await;
+}
+
+/// The overlay stays on a ship through updates, also when the mission that it names is older than the `flight` step.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_starts_with_a_home_mission_from_before_the_flight_step() {
+    let game = FakeGame::start(ControlLoss::Never, "old_home");
+    let home = game.home.join("home.json");
+    std::fs::write(&home, r#"[{"do": "route", "outside": true}, {"do": "go_home"}]"#).unwrap();
+    std::fs::write(game.home.join("overlay"), format!("[fuel]\nhome_mission = {home:?}\n")).unwrap();
+    let _daemon = game.flying_daemon().await;
+    assert!(game.flies_under_one_lease());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1333,7 +1344,7 @@ async fn a_run_ends_when_another_program_takes_control() {
     let _ = run.kill();
     let ended = run.wait_with_output().unwrap();
     let why = String::from_utf8_lossy(&ended.stderr);
-    assert!(why.contains("step 1 of 1 (travel): the writer lease is no longer held"), "{:?}: {why}", ended.status);
+    assert!(why.contains("step 1 of 1 (flight): the writer lease is no longer held"), "{:?}: {why}", ended.status);
     assert_eq!(game.claims(), 1);
     let log = std::fs::read_to_string(&log).unwrap();
     let records: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -1370,7 +1381,7 @@ async fn a_run_does_not_begin_without_what_its_mission_requires() {
     let game = FakeGame::start(ControlLoss::TakenOver, "requires");
     let mission = json!({
         "requires": {"modules": ["Refinery"]},
-        "steps": [{"do": "travel", "point": [12_000.0, 0.0, 0.0]}],
+        "steps": [{"do": "flight", "to": "point", "point": [12_000.0, 0.0, 0.0]}],
     });
     let path = game.home.join("needs.json");
     std::fs::write(&path, mission.to_string()).unwrap();

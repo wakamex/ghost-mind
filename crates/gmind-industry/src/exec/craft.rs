@@ -4,7 +4,7 @@ use gmind_spec::industry_types::{IndustrySlot, find_slot, module_target_machine_
 use crate::exec::can::{is_split_space_error, roomy_holds_for_item};
 use crate::exec::dock::{is_full_hold_error, room_needed_m3};
 use crate::runner::RunOptions;
-use crate::step::Step;
+use crate::step::{FlightTo, Step};
 use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde_json::{Value, json};
@@ -1643,7 +1643,7 @@ pub fn step_acquires_cargo_for_craft(step: &Step) -> bool {
             | Step::Acquire { .. }
             | Step::WreckRound { .. }
             | Step::BoardShip { .. }
-            | Step::Dock { take: true, .. }
+            | Step::Flight(FlightTo::Dock { take: true, .. })
             | Step::KiteDrill { loot_kills: Some(true), .. }
             | Step::FinishOrders { .. }
             | Step::Uninstall { .. }

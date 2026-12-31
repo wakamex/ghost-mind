@@ -834,7 +834,7 @@ async fn removing_mission_from_stack_manifest_interrupts_running_step_immediatel
     seed_real_stillness_combat_env(&mut client, true);
     client.set_default("list_ships", json!({"count": 0, "ships": []}));
 
-    let steps = parse_mission_str(r#"[{"do": "travel", "point": [20000, 0, 0]}]"#).unwrap();
+    let steps = parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [20000, 0, 0]}]"#).unwrap();
     let err = run_steps(
         &mut client,
         &steps,
@@ -1914,7 +1914,7 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
     // 2. Execute typed dock, set_assembly_power, set_assembly_module_online, and board_ship.
     let steps = parse_mission_str(
         r#"[
-            {"do": "dock", "target": {"assembly": "Depot Hull"}, "stay": false},
+            {"do": "flight", "to": "dock", "target": {"assembly": "Depot Hull"}, "stay": false},
             {"do": "set_assembly_power", "target": {"ship_item_id": 1000000000889}, "on": true},
             {"do": "set_assembly_module_online", "target": {"assembly": "Depot Hull"}, "module": "Mass Displacement Shield", "online": true},
             {"do": "board_ship", "target": {"assembly": "Depot Hull"}}
@@ -1993,7 +1993,7 @@ async fn resolve_assembly_by_name_and_ship_item_id_wires_dock_board_panel_steps_
     let json_src = r#"{
         "name": "Assembly Ops",
         "steps": [
-            {"do": "dock", "target": {"assembly": "Depot Hull"}, "stay": true},
+            {"do": "flight", "to": "dock", "target": {"assembly": "Depot Hull"}, "stay": true},
             {"do": "set_assembly_power", "target": {"ship_item_id": 1000000000889}, "on": true},
             {"do": "set_assembly_module_online", "target": {"assembly": "Depot Hull"}, "module": "Mass Displacement Shield", "online": true},
             {"do": "board_ship", "target": {"assembly": "Depot Hull"}}

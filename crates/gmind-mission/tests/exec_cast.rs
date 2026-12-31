@@ -36,7 +36,7 @@ mod cast_tests {
         let after_s = game.time_s - game.landed_s;
         assert!((0.96..2.0).contains(&after_s), "ended {after_s:.1} s after the landing");
 
-        let fly = r#"[{"do": "travel", "point": [900000.0, 0.0, 1000.0], "gap": 100.0}]"#;
+        let fly = r#"[{"do": "flight", "to": "point", "point": [900000.0, 0.0, 1000.0], "gap": 100.0}]"#;
         let fly = parse_mission_str(fly).unwrap();
         run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
         assert_eq!((game.too_early, game.flown_from.len()), (0, 1));
@@ -3938,9 +3938,8 @@ mod home_tests {
         let den = [900_000.0, 0.0, 0.0];
         let to_den = r#""point": [900000.0, 0.0, 0.0]"#;
         for (step, from_m, more) in [
-            ("travel", 400_000.0, to_den.to_owned()),
-            ("travel", 8_000.0, to_den.to_owned()),
-            ("route", 8_000.0, to_den.to_owned()),
+            ("flight", 400_000.0, format!(r#""to": "point", {to_den}"#)),
+            ("flight", 8_000.0, format!(r#""to": "point", {to_den}"#)),
             ("cast", 400_000.0, format!(r#"{to_den}, "refuel": false"#)),
             ("wreck_round", 90_000.0, format!(r#""lookouts": [{{{to_den}, "beacons": []}}]"#)),
         ] {
@@ -4198,7 +4197,7 @@ mod home_tests {
     #[tokio::test(start_paused = true)]
     async fn go_home_already_at_home_returns_immediately_and_rejects_removed_if_below_kg() {
         const HOME: [f64; 3] = [10_000.0, 0.0, 0.0];
-        let steps = parse_mission_str(&json!([{"do": "go_home", "point": HOME, "shade": true}]).to_string()).unwrap();
+        let steps = parse_mission_str(&json!([{"do": "flight", "to": "home", "point": HOME, "shade": true}]).to_string()).unwrap();
         let mut game = LeapGame::new(HOME, [500_000.0, 0.0, 0.0], 0.0);
         let report = run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();
         assert_eq!(report.steps.len(), 1);
@@ -4207,7 +4206,7 @@ mod home_tests {
         assert_eq!(game.position, HOME);
 
         assert!(
-            parse_mission_str(&json!([{"do": "go_home", "if_below_kg": 800.0, "point": HOME}]).to_string()).is_err(),
+            parse_mission_str(&json!([{"do": "flight", "to": "home", "if_below_kg": 800.0, "point": HOME}]).to_string()).is_err(),
             "removed if_below_kg must be rejected as an unknown field"
         );
     }
@@ -4367,7 +4366,7 @@ mod jump_tests {
             (json!([{"do": "cast", "target_id": 9}, jump("SYS-B")]), 1),
             (json!([{"do": "cast", "point": [9.0e9, 0.0, 0.0]}, jump("SYS-B")]), 2),
             (json!([{"do": "jump", "target": "7001"}]), 0),
-            (json!([cast("SYS-B"), {"do": "go_home"}, jump("SYS-B")]), 5),
+            (json!([cast("SYS-B"), {"do": "flight", "to": "home"}, jump("SYS-B")]), 5),
             (json!([{"do": "extract"}, {"do": "extract", "cast_away": false}, {"do": "wait", "seconds": 5}]), 1),
         ] {
             assert_eq!(most_casts(&parse_mission_str(&steps.to_string()).unwrap(), 3), casts, "{steps}");

@@ -34,11 +34,9 @@ struct CrecheRoute {
     stratum: String,
     start: Vec3,
     goal: Vec3,
-    step: String,
     sun_k: f64,
     internal_k: f64,
     leap_mps: f64,
-    goal_in_shade: bool,
     direct_blocked: bool,
 }
 
@@ -115,10 +113,7 @@ async fn fly_route_case(
     game.wall_world = Some(wall_world.clone());
     game.may_wait_s = f64::INFINITY;
 
-    let mission = match route.step.as_str() {
-        "travel" => json!([{"do": "travel", "point": goal, "shade": route.goal_in_shade}]),
-        _ => json!([{"do": "route", "point": goal}]),
-    };
+    let mission = json!([{"do": "flight", "to": "point", "point": goal}]);
     put_on_stack(&dir, &mission.to_string());
 
     let (_, log) = Box::pin(watch_session_with_detour(

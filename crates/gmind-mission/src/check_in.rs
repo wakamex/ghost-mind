@@ -16,7 +16,7 @@ use crate::script_ipc::{
     CheckInReply, CheckInReport, DEFAULT_CHECK_IN_EVERY_S, DEFAULT_STUCK_AFTER_CHECK_INS,
     ScriptSleepInfo,
 };
-use crate::step::Step;
+use crate::step::{FlightTo, Step};
 use crate::telemetry::{FlightWatch, LogSink};
 use anyhow::Result;
 use ghost_world::shapes::{norm, sub};
@@ -884,8 +884,7 @@ fn measure_current_step_metric(
             ))
         }
         GoalKind::DelegatedStep { step, .. } => match step.as_ref() {
-            Step::Travel { point: Some(dest), .. }
-            | Step::Route { point: Some(dest), .. }
+            Step::Flight(FlightTo::Point { point: dest, .. })
             | Step::Cast { point: Some(dest), .. } => {
                 let pos = live_pos?;
                 let dist_m = norm(sub(pos, *dest));
@@ -960,7 +959,7 @@ fn measure_current_step_metric(
                 ))
             }
             Step::Cast { point: None, .. }
-            | Step::GoHome { .. }
+            | Step::Flight(FlightTo::Home { .. })
             | Step::Jump { .. }
             | Step::DuoCast { .. }
             | Step::StaticCast { .. } => {
@@ -990,7 +989,7 @@ fn measure_current_step_metric(
                 let left = (fuel_cap - fuel).max(0.0);
                 Some((left, "kg_left", format!("{left:.1} kg fuel left to load")))
             }
-            Step::Shade { .. } => {
+            Step::Flight(FlightTo::Shade { .. }) => {
                 if let Some(w) = fw
                     && let (Some(pos), Some(target)) = (live_pos, w.flight_target)
                 {
@@ -1016,7 +1015,7 @@ fn measure_current_step_metric(
                     },
                 ))
             }
-            Step::Dock { .. } => {
+            Step::Flight(FlightTo::Dock { .. }) => {
                 if let Some(w) = fw
                     && let (Some(pos), Some(target)) = (live_pos, w.flight_target)
                 {
@@ -1170,7 +1169,7 @@ mod tests {
     #[test]
     fn default_cadence_2min_and_stuck_after_3_flat_check_ins() {
         let mut tracker = CheckInTracker::new();
-        let goal = coordinator_goal(r#"[{"do": "travel", "point": [100000, 0, 0]}]"#);
+        let goal = coordinator_goal(r#"[{"do": "flight", "to": "point", "point": [100000, 0, 0]}]"#);
         let limits = SafetyLimits::default();
         let empty_prog = HashMap::new();
 
@@ -1210,7 +1209,7 @@ mod tests {
     #[test]
     fn slow_progress_is_never_stuck() {
         let mut tracker = CheckInTracker::new();
-        let goal = coordinator_goal(r#"[{"do": "travel", "point": [100000, 0, 0]}]"#);
+        let goal = coordinator_goal(r#"[{"do": "flight", "to": "point", "point": [100000, 0, 0]}]"#);
         let limits = SafetyLimits::default();
         let empty_prog = HashMap::new();
 
@@ -1233,7 +1232,7 @@ mod tests {
     #[test]
     fn planned_wait_reports_end_time_and_active_cooling_past_5min_counts_as_progress() {
         let mut tracker = CheckInTracker::new();
-        let goal = coordinator_goal(r#"[{"do": "travel", "point": [100000, 0, 0]}]"#);
+        let goal = coordinator_goal(r#"[{"do": "flight", "to": "point", "point": [100000, 0, 0]}]"#);
         let limits = SafetyLimits::default();
         let empty_prog = HashMap::new();
 
@@ -1429,7 +1428,7 @@ mod tests {
     #[test]
     fn mission_overrides_replace_defaults_and_opt_in_stacked_missions() {
         let mut tracker = CheckInTracker::new();
-        let steps = parse_mission_str(r#"[{"do": "travel", "point": [100000, 0, 0]}]"#).unwrap();
+        let steps = parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [100000, 0, 0]}]"#).unwrap();
         let mut goal = mission_to_active_goal("stacked-1", 2, "sha", &steps).unwrap();
         // Stacked mission without overrides stays free of any generic timer.
         assert!(!is_coordinator_goal(&goal, false));
@@ -1461,7 +1460,7 @@ mod tests {
 
     #[test]
     fn standalone_local_script_without_overrides_or_responder_has_no_generic_timer() {
-        let steps = parse_mission_str(r#"[{"do": "travel", "point": [100000, 0, 0]}]"#).unwrap();
+        let steps = parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [100000, 0, 0]}]"#).unwrap();
         let mut local_goal = mission_to_active_goal("local-1", 2, "sha", &steps).unwrap();
         local_goal.order_id = Some("local-1#1".into());
         local_goal.script_id = Some("my-local-script".into());

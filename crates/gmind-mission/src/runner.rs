@@ -21,7 +21,7 @@ use crate::exec::jump::execute_jump;
 use crate::exec::laid_cast::execute_laid_cast;
 use crate::exec::nav::{check_place, fly_into_shade};
 use crate::exec::pickup::{come_into_reach, lootable_within, matching_loot_targets, reel_in, wants_cargo_container};
-use crate::exec::route::{fly_route, place_of};
+use crate::exec::route::{fly_to_point, place_of};
 use crate::exec::shade::seek_shade;
 use crate::exec::shell::{execute_create_crown, execute_crown_shell, use_item};
 use crate::exec::shield::execute_shield;
@@ -40,7 +40,7 @@ use crate::safety::{
 };
 use crate::session::fly;
 use crate::stack::{HotReloadEvent, MergedStep, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
-use crate::step::{MissionStep, ModuleTarget, Step, refuse_repeating};
+use crate::step::{FlightTo, MissionStep, ModuleTarget, Step, refuse_repeating};
 use anyhow::{Result, bail};
 use ghost_world::safety_filter::is_weak_raider;
 use gmind_client::GhostClient;
@@ -290,7 +290,7 @@ async fn execute_step_inner(
         .await?;
     }
     let named: Vec<[f64; 3]> = match step {
-        Step::Travel { point: Some(point), .. } | Step::Route { point: Some(point), .. } => vec![*point],
+        Step::Flight(FlightTo::Point { point, .. }) => vec![*point],
         Step::WreckRound { lookouts: Some(lookouts), .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
         _ => Vec::new(),
     };
@@ -299,36 +299,10 @@ async fn execute_step_inner(
         let system = ship["solar_system_id"].as_u64().unwrap_or(0);
         named.iter().try_for_each(|point| options.check_destination(system, *point))?;
     }
-    let detail = match step {
-        Step::Travel {
-            target: None,
-            point: Some(point),
-            gap,
-            leap,
-            ..
-        } => {
-            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| {
-                crate::exec::nav::fly_point_with_leap(
-                    client,
-                    *point,
-                    gap.unwrap_or(POINT_GAP_M),
-                    *leap == Some(true),
-                    &mut ctx,
-                )
-            })
-            .await?
-        }
-        Step::Route { point: Some(point), outside: false, gap, .. } => {
-            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
-        }
-        _ => on_heap(|| execute_step_other(client, step, baseline_hull_damage, options)).await?,
-    };
-    Ok(detail)
+    on_heap(|| run_step(client, step, baseline_hull_damage, options)).await
 }
 
-async fn execute_step_other(
+async fn run_step(
     client: &mut impl GhostClient,
     step: &Step,
     baseline_hull_damage: f64,
@@ -339,14 +313,13 @@ async fn execute_step_other(
         Step::Wait { .. } | Step::Recharge { .. } | Step::Craft { .. } | Step::FinishOrders { .. } => {
             bail!("{} takes no flight", step.kind())
         }
-        Step::Travel {
-            target: Some(target),
-            point: _,
+        Step::Flight(FlightTo::Object {
+            target,
             gap,
             shade,
             leap,
             ..
-        } => {
+        }) => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             match resolve_target_settling(client, target, &mut ctx).await {
                 Ok(resolved) => {
@@ -517,29 +490,21 @@ async fn execute_step_other(
                 }
             }
         }
-        Step::Travel {
-            point: Some(point),
+        Step::Flight(FlightTo::Point {
+            point,
             gap,
             leap,
             ..
-        } => {
+        }) => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| {
-                crate::exec::nav::fly_point_with_leap(
-                    client,
-                    *point,
-                    gap.unwrap_or(POINT_GAP_M),
-                    *leap == Some(true),
-                    &mut ctx,
-                )
-            })
-            .await?
+            let gap_m = gap.unwrap_or(POINT_GAP_M);
+            if *leap == Some(true) {
+                on_heap(|| crate::exec::nav::fly_point_with_leap(client, *point, gap_m, true, &mut ctx)).await?
+            } else {
+                on_heap(|| fly_to_point(client, *point, gap_m, &mut ctx)).await?
+            }
         }
-        Step::Route { point: Some(point), outside: false, gap, .. } => {
-            let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
-            on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
-        }
-        Step::Route { point: None, outside: true, gap, .. } => {
+        Step::Flight(FlightTo::Outside { gap, .. }) => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| {
                 crate::exec::creche::execute_route_outside(
@@ -549,9 +514,6 @@ async fn execute_step_other(
                 )
             })
             .await?
-        }
-        Step::Route { .. } => {
-            bail!("route requires either point [x, y, z] or outside: true (not both)");
         }
         Step::TakeNearby {
             object_type,
@@ -787,12 +749,7 @@ async fn execute_step_other(
             ctx.limits.flee_raiders = true;
             on_heap(|| execute_can_take(client, ball_id.as_deref(), &mut ctx)).await?
         }
-        Step::Travel {
-            target: None,
-            point: None,
-            ..
-        } => bail!("travel has neither target nor point"),
-        Step::Shade { radius, clearance } => {
+        Step::Flight(FlightTo::Shade { radius, clearance }) => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| seek_shade(client, *radius, *clearance, &mut ctx)).await?
         }
@@ -851,7 +808,7 @@ async fn execute_step_other(
             }
             on_heap(|| execute_shield(client, *up, &mut ctx)).await?
         }
-        Step::Dock { target, take, stay, connect } => {
+        Step::Flight(FlightTo::Dock { target, take, stay, connect }) => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| crate::exec::dock::execute_dock(client, target, *take, *stay, *connect, &mut ctx)).await?
         }
@@ -1209,13 +1166,13 @@ async fn execute_step_other(
             ))
             .await?
         }
-        Step::GoHome {
+        Step::Flight(FlightTo::Home {
             system_id,
             system_name,
             point,
             refuel,
             shade,
-        } => {
+        }) => {
             on_heap(|| execute_go_home(
                 client,
                 *system_id,
@@ -1642,7 +1599,7 @@ pub(crate) mod tests {
 
         let steps = parse_mission_str(
             r#"[
-                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true},
+                {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true},
                 {"do": "wait", "seconds": 1, "reason": "hold_in_shade", "until": "timer_elapsed"}
             ]"#,
         )
@@ -1690,7 +1647,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_travel_to_a_ship_before_a_drill_ends_within_the_drills_reach_once_no_leap_drives_the_ship() {
-        let travel = r#"{"do": "travel", "target": "4242", "gap": 10000.0}"#;
+        let travel = r#"{"do": "flight", "to": "object", "target": "4242", "gap": 10000.0}"#;
         let drill = r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 20000.0}"#;
         let mut flown = Vec::new();
         for (from_m, then) in [(60_000.0, None), (60_000.0, Some(drill)), (21_000.0, None), (21_000.0, Some(drill))] {
@@ -1711,7 +1668,7 @@ pub(crate) mod tests {
         assert!((9_900.0..10_100.0).contains(&near_m) && (19_400.0..19_600.0).contains(&near_drilled_m), "{flown:?}");
         // A rock is no ship, and a travel to it goes all the way also before a drill.
         let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
-        let fly = format!(r#"[{{"do": "travel", "target": {{"category": "Asteroid"}}, "gap": 300.0}}, {drill}]"#);
+        let fly = format!(r#"[{{"do": "flight", "to": "object", "target": {{"category": "Asteroid"}}, "gap": 300.0}}, {drill}]"#);
         let _ = run_steps(&mut game, &parse_mission_str(&fly).unwrap(), &RunOptions::default()).await;
         let left_m = norm(sub(ROCK, game.position)) - 1_000.0;
         assert!((left_m - 300.0).abs() < 60.0, "{left_m:.0} m left");
@@ -1719,7 +1676,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_travel_to_a_ship_before_a_drill_leaps_to_drill_standoff_instead_of_on_top_of_target() {
-        let travel_no_gap = r#"{"do": "travel", "target": "4242"}"#;
+        let travel_no_gap = r#"{"do": "flight", "to": "object", "target": "4242"}"#;
         let cases: &[(&str, &str, std::ops::RangeInclusive<f64>)] = &[
             (
                 "moves keep 40 km with leave < 30 km",
@@ -1758,7 +1715,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn attack_travel_leaps_into_standoff_without_sublight_crawl_from_55km_and_49km() {
-        let travel = r#"{"do": "travel", "target": "4242"}"#;
+        let travel = r#"{"do": "flight", "to": "object", "target": "4242"}"#;
         let drill = r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 45000.0, "moves": ["when distance < 30 km: leave", "otherwise: keep 40 km"]}"#;
         let steps = parse_mission_str(&format!("[{travel}, {drill}]")).unwrap();
         for from_m in [55_000.0, 49_000.0] {
@@ -1790,13 +1747,13 @@ pub(crate) mod tests {
         let dest = [ROCK[0] + 24_000.0, 0.0, 0.0];
         let mut game = LeapGame::new(ROCK, dest, 0.0);
         game.sunny_k = 20.0;
-        let step = Step::GoHome {
+        let step = Step::Flight(FlightTo::Home {
             system_id: Some(30_000_001),
             system_name: None,
             point: Some(dest),
             refuel: false,
             shade: true,
-        };
+        });
         let opts = RunOptions { has_following_drill: true, ..RunOptions::default() };
         execute_step(&mut game, &step, 0.0, &opts).await.unwrap();
         let left_m = norm(sub(dest, game.position));
@@ -1821,7 +1778,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn most_of_the_way_to_a_far_object_goes_by_leap() {
         let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
-        let fly = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "gap": 300.0}]"#;
+        let fly = r#"[{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "gap": 300.0}]"#;
         let fly = parse_mission_str(fly).unwrap();
         run_mission(&mut game, &fly, &RunOptions::default()).await.unwrap();
         let left_m = norm(sub(ROCK, game.position)) - 1_000.0;
@@ -1832,7 +1789,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_shaded_side_of_a_rock_is_reached_from_every_side() {
-        let fly = r#"[{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]"#;
+        let fly = r#"[{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}]"#;
         let fly = parse_mission_str(fly).unwrap();
         for way in [[-1.0, 0.0, 0.0], [-0.8, 0.0, 0.6], [0.0, 0.0, 1.0], [0.8, 0.0, 0.6], [1.0, 0.0, 0.0]] {
             for (distance_m, leaps, longest_s) in [(200_000.0, 1, 110.0), (60_000.0, 1, 90.0), (8_000.0, 0, 150.0)] {
@@ -1859,15 +1816,14 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_flight_that_finds_no_way_is_no_arrival() {
-        let to_the_rock = r#""do": "travel", "target": {"category": "Asteroid"}"#;
+        let to_the_rock = r#""do": "flight", "to": "object", "target": {"category": "Asteroid"}"#;
         // The start of a Leap orders its flight again while the ship does not turn.
         for (distance_m, step, orders) in [
             (5_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#), 1),
             (60_000.0, format!(r#"{to_the_rock}, "gap": 300.0"#), 2),
             (5_000.0, format!(r#"{to_the_rock}, "shade": true"#), 1),
-            (5_000.0, r#""do": "travel", "point": [500000.0, 3000.0, 0.0]"#.into(), 1),
-            (5_000.0, r#""do": "route", "point": [500000.0, 3000.0, 0.0]"#.into(), 1),
-            (5_000.0, r#""do": "shade""#.into(), 1),
+            (5_000.0, r#""do": "flight", "to": "point", "point": [500000.0, 3000.0, 0.0]"#.into(), 1),
+            (5_000.0, r#""do": "flight", "to": "shade""#.into(), 1),
         ] {
             let mut game = beside_a_rock([0.0, 0.0, 1.0], distance_m);
             (game.blocked, game.sun_k, game.sunny_k) = (usize::MAX, 300.0, 300.0);
@@ -1880,8 +1836,8 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn no_travel_leads_to_a_raider_who_brings_corruption() {
-        let to_the_rock = r#""do": "travel", "target": {"category": "Asteroid"}, "gap": 300.0"#;
-        let to_a_point = r#""do": "travel", "point": [500000.0, 0.0, 2000.0]"#;
+        let to_the_rock = r#""do": "flight", "to": "object", "target": {"category": "Asteroid"}, "gap": 300.0"#;
+        let to_a_point = r#""do": "flight", "to": "point", "point": [500000.0, 0.0, 2000.0]"#;
         for (kind, is_refused) in [("Armilla", true), ("Caird", false)] {
             for (step, distance_m) in
                 [(to_the_rock, 60_000.0), (to_the_rock, 8_000.0), (to_a_point, 60_000.0), (to_a_point, 8_000.0)]
@@ -1908,7 +1864,7 @@ pub(crate) mod tests {
         let opts = RunOptions::out_of(vec![zone]);
         for more in [r#""gap": 300.0"#, r#""shade": true"#] {
             let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
-            let fly = format!(r#"[{{"do": "travel", "target": {{"category": "Asteroid"}}, {more}}}]"#);
+            let fly = format!(r#"[{{"do": "flight", "to": "object", "target": {{"category": "Asteroid"}}, {more}}}]"#);
             let refused = run_mission(&mut game, &parse_mission_str(&fly).unwrap(), &opts).await.unwrap_err();
             assert!(format!("{refused:#}").contains("Ambush"), "{refused:#}");
             assert_eq!((game.flown_from.len(), game.engaged.len()), (0, 0));
@@ -1930,7 +1886,7 @@ pub(crate) mod tests {
 
         let steps = parse_mission_str(
             r#"[
-                {"do": "route", "point": [10500.0, 200.0, 0.0], "gap": 40}
+                {"do": "flight", "to": "point", "point": [10500.0, 200.0, 0.0], "gap": 40}
             ]"#,
         )
         .unwrap();
@@ -2200,7 +2156,7 @@ pub(crate) mod tests {
         client.set_default("list_nearby", json!({"objects": []}));
         client.set_default("list_overview", json!({"objects": []}));
         let steps = parse_mission_str(
-            r#"[{"do": "travel", "target": {"type": "Supply Station"}, "gap": 100}]"#,
+            r#"[{"do": "flight", "to": "object", "target": {"type": "Supply Station"}, "gap": 100}]"#,
         )
         .unwrap();
         let report = run_mission(

@@ -3,7 +3,7 @@
 use crate::arbiter::{
     ActiveGoal, ArbiterWorld, CommandProposal, GoalKind, GoalTick, ResourceSlot, ShipCommand,
 };
-use crate::step::{Step, StepResource};
+use crate::step::{FlightTo, Step, StepResource};
 use crate::telemetry::operations::*;
 use crate::telemetry::{LogSink, now_us, unique_id};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ struct Execution {
     hold: Option<(Wait, Hold)>,
     progress: Value,
     step: &'static str,
+    seeks_shade: bool,
     started: bool,
     contested: Option<Value>,
 }
@@ -142,11 +143,14 @@ impl Execution {
                 };
                 let expected = match step.as_ref() {
                     Step::Call { command, .. } => json!({"condition":"command_response","command":command}),
-                    Step::Travel { point, gap, shade, .. } => {
-                        json!({"condition":"arrival","point":point,"gap_m":gap,"shade":shade})
+                    Step::Flight(FlightTo::Point { point, gap, .. }) => {
+                        json!({"condition":"arrival","point":point,"gap_m":gap})
                     }
-                    Step::Route { point, outside, gap, .. } => {
-                        json!({"condition":"arrival","point":point,"outside":outside,"gap_m":gap})
+                    Step::Flight(FlightTo::Object { gap, shade, .. }) => {
+                        json!({"condition":"arrival","gap_m":gap,"shade":shade})
+                    }
+                    Step::Flight(FlightTo::Outside { gap, .. }) => {
+                        json!({"condition":"arrival","outside":true,"gap_m":gap})
                     }
                     Step::Harvest { stock, max_cuts, max_rock_s, .. } => {
                         json!({"condition":"harvest","target_stock":stock,"max_cuts":max_cuts,"max_rock_s":max_rock_s})
@@ -158,13 +162,14 @@ impl Execution {
                         json!({"condition":"fuel","target_kg":to_kg,"minimum_kg":floor_kg})
                     }
                     Step::Jump { .. } => json!({"condition":"system_changed","from":world.snap.solar_system_id}),
-                    _ => json!({"condition":"executor_success","executor":step.kind()}),
+                    _ => json!({"condition":"executor_success","executor":step.label()}),
                 };
                 (step.kind(), Some(slot), expected)
             }
             GoalKind::Sequence { .. } => ("sequence", None, json!({"all_steps":true})),
         };
         self.step = kind;
+        self.seeks_shade = matches!(step, GoalKind::DelegatedStep { step, .. } if matches!(**step, Step::Flight(FlightTo::Shade { .. })));
         self.emit("step_entered", json!({"step":kind,"resource_slot":slot,"expected":expected}));
     }
 
@@ -230,6 +235,7 @@ impl Operations {
                 hold: None,
                 progress: Value::Null,
                 step: "",
+                seeks_shade: false,
                 started: restore && restored,
                 contested: None,
             };
@@ -564,6 +570,7 @@ impl Operations {
             .and_then(|id| self.active.get(id))
             .map(|e| e.step)
             .unwrap_or("");
+        let seeks_shade = goal_id.as_deref().and_then(|id| self.active.get(id)).is_some_and(|e| e.seeks_shade);
         let stated_goal_wait = goal_id
             .as_deref()
             .and_then(|id| self.active.get(id))
@@ -617,7 +624,7 @@ impl Operations {
             self.unexplained_since_ms = None;
             self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::ShieldCooldown.as_str()), None)
-        } else if step_name == "shade" && shaded {
+        } else if seeks_shade && shaded {
             self.unexplained_since_ms = None;
             self.unexplained_reported = false;
             (ActivityClass::Waiting, Some(Wait::ThermalRecovery.as_str()), None)
@@ -753,6 +760,31 @@ fn lease_hold_and_safety_preemption_resume_before_a_terminal_timeout() {
 }
 
 #[test]
+fn a_ship_that_has_flown_to_shade_cools_there() {
+    use crate::arbiter::tests::{goal_of, ship_at_rest, world_of};
+
+    for (step, reason) in [
+        (r#"[{"do":"flight","to":"shade"}]"#, json!("thermal_recovery")),
+        (r#"[{"do":"flight","to":"point","point":[1000.0,0.0,0.0]}]"#, Value::Null),
+    ] {
+        let (log, mut rx) = crate::telemetry::test_paused_writer(256);
+        let (mut ops, world) = (Operations::default(), world_of(ship_at_rest()));
+        let mut goals = [goal_of(step)];
+        goals[0].id = "m-1".into();
+        ops.sync(&mut goals, Some(&log), false);
+        let proposal = goals[0].tick(&world);
+        ops.tick(&goals[0], 0, &proposal, &world);
+        log.activity_poll(300_000_000, "get_temperature", &json!({"external": 40.0}));
+        for at_ms in [300_000, 310_000] {
+            ops.sample_beside(&log, "m-1", false, 50.0, at_ms);
+        }
+        let rows = rx.drain();
+        let last = rows.iter().rfind(|row| row.1 == "activity_changed").unwrap();
+        assert_eq!(last.2["payload"]["reason"], reason, "{step}: {last:?}");
+    }
+}
+
+#[test]
 fn activity_changed_emits_at_start_names_waits_and_dates_back_unexplained_stops() {
     use crate::arbiter::tests::{goal_of, ship_at_rest, world_of};
 
@@ -797,7 +829,7 @@ fn activity_changed_emits_at_start_names_waits_and_dates_back_unexplained_stops(
     log.activity_poll(150_000_000, "list_industry", &json!({"modules": []}));
 
     // 3. On a mission with CommandResponse / GameEvent intervals: NOT counted as planned waits!
-    let mut goals = [goal_of(r#"[{"do":"travel","point":[1000.0,0.0,0.0]}]"#)];
+    let mut goals = [goal_of(r#"[{"do":"flight", "to":"point","point":[1000.0,0.0,0.0]}]"#)];
     goals[0].id = "m-1".into();
     ops.sync(&mut goals, Some(&log), false);
     let _cmd_iv = Interval::new(&log, Wait::CommandResponse, json!({"command": "get_ship_state"}));

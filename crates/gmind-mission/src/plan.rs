@@ -22,7 +22,7 @@ use crate::resolve::{
 use crate::runner::{RunOptions, RunReport, check_steps, fly_or_preview, look_before};
 use crate::safety::{SafetySnapshot, ensure_certified};
 use crate::stack::{MergedStep, ResourceConflict, StackedMission, StackedMissionSummary, merge_mission_stack, vet};
-use crate::step::{MissionStep, Step, Target};
+use crate::step::{FlightTo, MissionStep, Step, Target};
 use anyhow::{Context, Result, bail, ensure};
 use gmind_client::GhostClient;
 use serde::{Deserialize, Serialize};
@@ -432,7 +432,7 @@ pub(crate) async fn check_pre_apply_safety(
     for (idx, ps) in steps.iter().enumerate() {
         let action = ps.detail["action"].as_str().unwrap_or("");
         match &ps.step {
-            Step::Shade { .. } | Step::WreckRound { .. } => {
+            Step::Flight(FlightTo::Shade { .. }) | Step::WreckRound { .. } => {
                 if matches!(ps.step, Step::WreckRound { .. }) {
                     estimated_salves = estimated_salves.saturating_add(1);
                     touches_cargo = true;
@@ -442,7 +442,7 @@ pub(crate) async fn check_pre_apply_safety(
                 sim_grace = 0.0;
                 sim_triggered = false;
             }
-            Step::Dock { stay, .. } => {
+            Step::Flight(FlightTo::Dock { stay, .. }) => {
                 covered = *stay;
                 if *stay {
                     sim_internal_k = shade_eq_k;
@@ -450,8 +450,8 @@ pub(crate) async fn check_pre_apply_safety(
                     sim_triggered = false;
                 }
             }
-            Step::Travel { shade, .. } => {
-                let dest_shaded = *shade == Some(true) || action == "fly_to_shade";
+            Step::Flight(FlightTo::Object { .. } | FlightTo::Point { .. }) => {
+                let dest_shaded = action == "fly_to_shade";
                 if let (Some(from), Some(to)) = (cursor_pos, ps.destination) {
                     let dist_m = norm(sub(to, from));
                     if dist_m > 0.0
@@ -498,56 +498,6 @@ pub(crate) async fn check_pre_apply_safety(
                     }
                     cursor_pos = Some(to);
                 }
-                covered = dest_shaded;
-            }
-            Step::Route { point: Some(point), .. } => {
-                let dest_shaded = action == "fly_to_shade";
-                if let Some(from) = cursor_pos {
-                    let dist_m = norm(sub(*point, from));
-                    if dist_m > 0.0
-                        && (!covered
-                            || !dest_shaded
-                            || dist_m >= ghost_world::leap::MIN_LEAP_DISTANCE_M)
-                    {
-                        if ship_params.is_none() {
-                            ship_params =
-                                Some(crate::safety::read_leap_ship_params(client, snap).await);
-                        }
-                        let ship = ship_params.as_ref().expect("ship_params populated");
-                        let leg_s = if ship.has_online_leap
-                            && ship.online_boosters > 0
-                            && dist_m >= ghost_world::leap::MIN_LEAP_DISTANCE_M
-                        {
-                            ghost_world::leap::simulate_leap_leg(ship, dist_m, 1_500.0, 0.8, false)
-                                .total_flight_s
-                        } else {
-                            dist_m / ship.cruise_speed_mps.max(25.0)
-                        };
-                        let proj = ghost_world::thermal::predict_shell_heat_exposure(
-                            &thermal,
-                            sim_internal_k,
-                            sim_grace,
-                            sim_triggered,
-                            snap.overheat_at_k,
-                            leg_s,
-                            0,
-                            30.0,
-                            dest_shaded,
-                        );
-                        estimated_salves =
-                            estimated_salves.saturating_add(u64::from(proj.salves_needed_zero_injury));
-                        if dest_shaded {
-                            sim_internal_k = shade_eq_k;
-                            sim_grace = 0.0;
-                            sim_triggered = false;
-                        } else {
-                            sim_internal_k = proj.peak_internal_k;
-                            sim_grace = proj.peak_grace;
-                            sim_triggered |= proj.triggers_injury;
-                        }
-                    }
-                }
-                cursor_pos = Some(*point);
                 covered = dest_shaded;
             }
             Step::Cast { .. } => {
@@ -756,7 +706,7 @@ fn note_step_cast_needs(
         | Step::CanTake { .. }
         | Step::LootNearby { .. }
         | Step::WreckRound { .. }
-        | Step::Dock { .. } => {
+        | Step::Flight(FlightTo::Dock { .. }) => {
             *torches_may_change = true;
         }
         Step::Cast { point, target_id, gate_to, .. } if !*caster_may_change => {
@@ -776,7 +726,7 @@ fn note_step_cast_needs(
         Step::DuoCast { role: crate::step::DuoCastRole::Carry, .. } if !*caster_may_change => {
             needs.needs_caster_for.get_or_insert("duo_cast");
         }
-        Step::GoHome { system_id, system_name, point, .. } if !*caster_may_change => {
+        Step::Flight(FlightTo::Home { system_id, system_name, point, .. }) if !*caster_may_change => {
             let explicit_system = system_id.is_some() || system_name.is_some();
             let matches_overlay_home = !explicit_system
                 || ((fuel.home_system_id.is_some() || fuel.home_system_name.is_some())
@@ -808,7 +758,7 @@ fn note_step_cast_needs(
                     .is_some_and(|p| norm(sub(hp, p)) > crate::fuel::HOME_ARRIVAL_RADIUS_M)
             });
             if other_system || far_point {
-                needs.needs_caster_for.get_or_insert("go_home");
+                needs.needs_caster_for.get_or_insert("flight home");
             }
         }
         Step::LaidCast { system, point, .. } if !*torches_may_change => {
@@ -1160,23 +1110,22 @@ async fn resolve_step(
         }
     }
     let (concrete, dest, detail) = match step {
-        Step::Travel {
-            target: Some(target),
+        Step::Flight(FlightTo::Object {
+            target,
             system,
             gap,
             shade,
             leap,
             ..
-        } => {
+        }) => {
             let resolved = resolve_target(client, target).await?;
-            let concrete = Step::Travel {
-                target: Some(Target::ByBallId(resolved.ball_id.clone())),
-                point: None,
+            let concrete = Step::Flight(FlightTo::Object {
+                target: Target::ByBallId(resolved.ball_id.clone()),
                 system: system.clone(),
                 gap: *gap,
                 shade: *shade,
                 leap: *leap,
-            };
+            });
             if *shade == Some(true) {
                 let geom = compute_anti_sun_shade_point(
                     client,
@@ -1206,12 +1155,7 @@ async fn resolve_step(
                 (concrete, None, detail)
             }
         }
-        Step::Travel {
-            point: Some(p),
-            gap,
-            ..
-        }
-        | Step::Route { point: Some(p), gap, .. } => {
+        Step::Flight(FlightTo::Point { point: p, gap, .. }) => {
             if let Some(reason) = overlay.check_destination(snap.solar_system_id, *p) {
                 bail!("destination blocked by local overlay: {reason}");
             }
@@ -1221,15 +1165,12 @@ async fn resolve_step(
                 json!({"action": "fly_to_point", "point": p, "gap_m": gap.unwrap_or(50.0)}),
             )
         }
-        Step::Route { outside: true, gap, .. } => (
+        Step::Flight(FlightTo::Outside { gap, .. }) => (
             step.clone(),
             None,
             json!({"action": "route_outside", "gap_m": gap.unwrap_or(50.0)}),
         ),
-        Step::Route { .. } => {
-            bail!("route requires either point [x, y, z] or outside: true");
-        }
-        Step::Shade { radius, .. } => {
+        Step::Flight(FlightTo::Shade { radius, .. }) => {
             // The step looks for shade from where the ship is by then. This tells what it would find from here.
             (step.clone(), None, shade::preview(client, snap, *radius, options).await)
         }
@@ -1394,7 +1335,7 @@ async fn resolve_step(
                 }),
             )
         }
-        Step::GoHome { .. } => {
+        Step::Flight(FlightTo::Home { .. }) => {
             if let Some(why) = crate::exec::home::go_home_missing_destination(step, &overlay.fuel) {
                 bail!("{why}");
             }
@@ -1868,7 +1809,7 @@ mod tests {
             for step in &mut planned {
                 resolve_step(&mut game, step, &snap, &PlannedSystem::Current, &options).await.unwrap();
             }
-            planned.push(MergedStep { step: Step::Shade { radius: None, clearance: None }, ..planned[0].clone() });
+            planned.push(MergedStep { step: Step::Flight(FlightTo::Shade { radius: None, clearance: None }), ..planned[0].clone() });
             let needed = check_pre_apply_safety(&mut game, &planned, &snap, &options.limits, 0).await.unwrap();
             assert_eq!(needed, salves, "{steps} at {landing_k} K");
         }
@@ -1879,7 +1820,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let mission = alone(
-            r#"{"name": "Safe Shade", "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#,
+            r#"{"name": "Safe Shade", "steps": [{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}]}"#,
         );
         let overlay = LocalOverlay {
             avoid_zones: vec![AvoidZone {
@@ -1915,7 +1856,7 @@ mod tests {
             let mission = parse_mission_doc_str(&text).unwrap();
             StackedMission { assignment_id: None, id: id.into(), priority: 1, source: None, mission }
         };
-        let shade = json!({"do": "travel", "target": {"category": "Asteroid"}, "shade": true});
+        let shade = json!({"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true});
         let options = RunOptions::default();
         let both = [
             mission("one", json!({"min_salves": 1}), json!([shade])),
@@ -1924,7 +1865,7 @@ mod tests {
         assert_eq!(build_plan(&mut client, &both, &options).await.unwrap().required_salves, 3);
         for (other, refusal) in [
             (mission("two", json!({"modules": ["Refinery"]}), json!([shade])), "mission \"two\": mission requirement not met"),
-            (mission("two", json!({}), json!([shade, {"do": "travel", "target": {"type": "Stargate"}, "shade": true}])), "planning step 2 of \"two\": "),
+            (mission("two", json!({}), json!([shade, {"do": "flight", "to": "object", "target": {"type": "Stargate"}, "shade": true}])), "planning step 2 of \"two\": "),
         ] {
             let error = build_plan(&mut client, &[mission("one", json!({}), json!([shade])), other], &options).await.unwrap_err();
             assert!(format!("{error:#}").starts_with(refusal), "{error:#}");
@@ -1936,7 +1877,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let mission = alone(
-            r#"{"name": "Safe Shade", "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#,
+            r#"{"name": "Safe Shade", "steps": [{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}]}"#,
         );
         let opts = RunOptions {
             poll_interval: Duration::ZERO,
@@ -1973,22 +1914,23 @@ mod tests {
         seed_space(&mut client);
         let mission = alone(
             r#"{"name": "Ways", "steps": [
-                {"do": "travel", "point": [20000, 0, 0]},
-                {"do": "route", "point": [20000, 0, 0]},
-                {"do": "shade", "clearance": 400},
-                {"do": "travel", "target": {"category": "Asteroid"}, "shade": true}
+                {"do": "flight", "to": "point", "point": [20000, 0, 0]},
+                {"do": "flight", "to": "point", "point": [20000, 0, 0]},
+                {"do": "flight", "to": "shade", "clearance": 400},
+                {"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}
             ]}"#,
         );
         let opts = RunOptions::default();
         let plan = build_plan(&mut client, &mission, &opts).await.unwrap();
         let ways: Vec<_> = plan.steps.iter().map(|planned| match &planned.step {
-            Step::Travel { target: Some(Target::ByBallId(id)), gap, shade: Some(true), .. } => {
+            Step::Flight(FlightTo::Object { target: Target::ByBallId(id), gap, shade: Some(true), .. }) => {
                 format!("shade of {id} at {gap:?}")
             }
-            Step::Travel { point: Some(_), .. } => "travel".into(),
+            Step::Flight(FlightTo::Point { .. }) => "point".into(),
+            Step::Flight(FlightTo::Shade { .. }) => "shade".into(),
             other => other.kind().into(),
         }).collect();
-        assert_eq!(ways, ["travel", "route", "shade", "shade of ast-1 at None"]);
+        assert_eq!(ways, ["point", "point", "shade", "shade of ast-1 at None"]);
         // What a shade step finds depends on where the ship is by then, so the plan only shows it.
         assert_eq!((&plan.steps[2].destination, &plan.steps[2].detail["behind"]), (&None, &json!("ast-1")));
     }
@@ -1999,7 +1941,7 @@ mod tests {
         let mut client = MockClient::new();
         seed_space(&mut client);
         let sunlit_mission = alone(
-            r#"{"name": "Unsafe Sunlit", "steps": [{"do": "route", "point": [20000, 0, 0]}]}"#,
+            r#"{"name": "Unsafe Sunlit", "steps": [{"do": "flight", "to": "point", "point": [20000, 0, 0]}]}"#,
         );
         let err = build_plan(&mut client, &sunlit_mission, &RunOptions::default())
             .await
@@ -2025,7 +1967,7 @@ mod tests {
             }),
         );
         let harvest_mission = alone(
-            r#"{"name": "Overfull", "steps": [{"do": "harvest", "kind": "Silicate", "stock": 500, "yields": {"Silica": 1}}, {"do": "shade"}]}"#,
+            r#"{"name": "Overfull", "steps": [{"do": "harvest", "kind": "Silicate", "stock": 500, "yields": {"Silica": 1}}, {"do": "flight", "to": "shade"}]}"#,
         );
         let err2 = build_plan(&mut client2, &harvest_mission, &RunOptions::default())
             .await
@@ -2043,7 +1985,7 @@ mod tests {
             }),
         );
         let long_sun_mission = alone(
-            r#"{"name": "Long Sunlit Leg", "requires": {"min_salves": 3}, "steps": [{"do": "travel", "target": {"category": "Asteroid"}, "shade": true}]}"#,
+            r#"{"name": "Long Sunlit Leg", "requires": {"min_salves": 3}, "steps": [{"do": "flight", "to": "object", "target": {"category": "Asteroid"}, "shade": true}]}"#,
         );
         let err3 = build_plan(&mut client3, &long_sun_mission, &RunOptions::default())
             .await
@@ -2119,10 +2061,10 @@ mod tests {
             {"module_id": 3, "type_name": "Leap Twin Booster", "online": true},
         ]);
         let leg_130km = alone(
-            r#"{"name": "130km", "steps": [{"do": "travel", "point": [140000, 0, 0]}, {"do": "shade"}]}"#,
+            r#"{"name": "130km", "steps": [{"do": "flight", "to": "point", "point": [140000, 0, 0]}, {"do": "flight", "to": "shade"}]}"#,
         );
         let leg_200km = alone(
-            r#"{"name": "200km", "steps": [{"do": "travel", "point": [210000, 0, 0]}, {"do": "shade"}]}"#,
+            r#"{"name": "200km", "steps": [{"do": "flight", "to": "point", "point": [210000, 0, 0]}, {"do": "flight", "to": "shade"}]}"#,
         );
 
         let mut cold_starter = make_client(15.0, 0.0, starter_mods.clone());
@@ -2183,7 +2125,7 @@ mod tests {
         let steps = json!([
             {"do": "cast", "point": [1_000_000.0, 0.0, 0.0]},
             {"do": "harvest", "kind": "Spar", "max_cuts": 1},
-            {"do": "shade"}
+            {"do": "flight", "to": "shade"}
         ]);
         let (_, planned, _) = merge_mission_stack(&alone(&steps.to_string())).unwrap();
         let limits = crate::safety::SafetyLimits::default();
@@ -2270,17 +2212,17 @@ mod tests {
 
         // 2. GoHome to another system refused without caster, allowed when preceded by creche_exit.
         let home_goal = crate::arbiter::GoalKind::Sequence {
-            steps: vec![step_of(json!({"do": "go_home"}))],
+            steps: vec![step_of(json!({"do": "flight", "to": "home"}))],
             cursor: 0,
         };
         let home_needs = collect_cast_needs_from_goal(&home_goal, &snap, &fuel, None);
-        assert_eq!(home_needs.needs_caster_for, Some("go_home"));
+        assert_eq!(home_needs.needs_caster_for, Some("flight home"));
         assert!(cast_equipment_error(&home_needs, Some(&no_caster), None).is_some());
 
         let creche_then_home = crate::arbiter::GoalKind::Sequence {
             steps: vec![
                 step_of(json!({"do": "creche_exit"})),
-                step_of(json!({"do": "go_home"})),
+                step_of(json!({"do": "flight", "to": "home"})),
             ],
             cursor: 0,
         };
@@ -2319,7 +2261,7 @@ mod tests {
         };
         assert_eq!(
             collect_cast_needs_from_goal(&home_goal, &snap, &far_local_fuel, None).needs_caster_for,
-            Some("go_home"),
+            Some("flight home"),
             "in-system go_home > 50 km from home_point casts and must require casting gear"
         );
     }
@@ -2351,23 +2293,23 @@ mod tests {
         let wrong_cases = [
             (
                 "step travel name",
-                r#"[{"do": "travel", "system": "SYS-BETA", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+                r#"[{"do": "flight", "to": "point", "system": "SYS-BETA", "point": [12000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]"#,
             ),
             (
                 "step route numeric",
-                r#"[{"do": "route", "system": "30000002", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+                r#"[{"do": "flight", "to": "point", "system": "30000002", "point": [12000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]"#,
             ),
             (
                 "step cast name",
-                r#"[{"do": "cast", "system": "SYS-BETA", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+                r#"[{"do": "cast", "system": "SYS-BETA", "point": [500000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]"#,
             ),
             (
                 "mission-level travel name",
-                r#"{"format": 1, "system": "SYS-BETA", "steps": [{"do": "travel", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]}"#,
+                r#"{"format": 1, "system": "SYS-BETA", "steps": [{"do": "flight", "to": "point", "point": [12000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]}"#,
             ),
             (
                 "mission-level cast numeric",
-                r#"{"format": 1, "system": "30000002", "steps": [{"do": "cast", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]}"#,
+                r#"{"format": 1, "system": "30000002", "steps": [{"do": "cast", "point": [500000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]}"#,
             ),
         ];
 
@@ -2415,10 +2357,10 @@ mod tests {
 
         // Matching system (by name or numeric solar_system_id, on step or mission) plans cleanly.
         let ok_cases = [
-            r#"[{"do": "travel", "system": "SYS-ALPHA", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
-            r#"[{"do": "route", "system": "30000001", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
-            r#"[{"do": "cast", "system": "SYS-ALPHA", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
-            r#"{"format": 1, "system": "30000001", "steps": [{"do": "cast", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]}"#,
+            r#"[{"do": "flight", "to": "point", "system": "SYS-ALPHA", "point": [12000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]"#,
+            r#"[{"do": "flight", "to": "point", "system": "30000001", "point": [12000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]"#,
+            r#"[{"do": "cast", "system": "SYS-ALPHA", "point": [500000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]"#,
+            r#"{"format": 1, "system": "30000001", "steps": [{"do": "cast", "point": [500000.0, 0.0, 0.0]}, {"do": "flight", "to": "shade"}]}"#,
         ];
         for mission_json in ok_cases {
             let mut client = make_client();
@@ -2474,8 +2416,8 @@ mod tests {
             "system": "SYS-ALPHA",
             "steps": [
                 {"do": "jump", "gate_to": "SYS-BETA"},
-                {"do": "travel", "system": "SYS-BETA", "point": [12000.0, 0.0, 0.0]},
-                {"do": "shade"}
+                {"do": "flight", "to": "point", "system": "SYS-BETA", "point": [12000.0, 0.0, 0.0]},
+                {"do": "flight", "to": "shade"}
             ]
         }"#;
         let mut c_ok = gate_client();
@@ -2488,8 +2430,8 @@ mod tests {
             "system": "SYS-ALPHA",
             "steps": [
                 {"do": "jump", "gate_to": "SYS-BETA"},
-                {"do": "travel", "system": "SYS-ALPHA", "point": [12000.0, 0.0, 0.0]},
-                {"do": "shade"}
+                {"do": "flight", "to": "point", "system": "SYS-ALPHA", "point": [12000.0, 0.0, 0.0]},
+                {"do": "flight", "to": "shade"}
             ]
         }"#;
         let mut c_bad = gate_client();
@@ -2562,7 +2504,7 @@ mod tests {
         };
 
         for gate_label in ["SYS-BETA", "30000002"] {
-            let mission = format!(r#"[{{"do": "jump", "gate_to": "{gate_label}"}}, {{"do": "shade"}}]"#);
+            let mission = format!(r#"[{{"do": "jump", "gate_to": "{gate_label}"}}, {{"do": "flight", "to": "shade"}}]"#);
             let stacked = alone(&mission);
 
             let mut plan_client = make_arrived_client();
@@ -2627,8 +2569,8 @@ mod tests {
                 "format": 1,
                 "system": "SYS-TEST",
                 "steps": [
-                    {"do": "travel", "point": [10000000000.0, 20000.0, 0.0]},
-                    {"do": "shade"}
+                    {"do": "flight", "to": "point", "point": [10000000000.0, 20000.0, 0.0]},
+                    {"do": "flight", "to": "shade"}
                 ]
             }"#,
         )

@@ -237,7 +237,17 @@ pub fn steps_from_json(steps: &[Value]) -> Vec<OrderStep> {
 
     let mut out = Vec::with_capacity(steps.len());
     for step in steps {
-        let kind = step["do"].as_str().unwrap_or("");
+        let kind = match step["do"].as_str().unwrap_or("") {
+            // Counts as the older step that flies the same way.
+            "flight" => match step["to"].as_str().unwrap_or("") {
+                "point" | "object" => "travel",
+                "outside" => "route",
+                "home" => "go_home",
+                to @ ("shade" | "dock") => to,
+                _ => "flight",
+            },
+            other => other,
+        };
         let point = crate::shapes::parse_vec3(&step["point"]);
         let system = step["system"].as_str().map(str::to_owned);
         let gap_m = step["gap"].as_f64();
@@ -2163,6 +2173,23 @@ mod tests {
             min_clearance_m: Some(500.0),
             obstacle_label: None,
             data_ts_ms: Some(1_700_000_001_000),
+        }
+    }
+
+    #[test]
+    fn a_flight_is_judged_as_the_older_step_that_flies_the_same_way() {
+        let point = [1.0e10, 20_000.0, 0.0];
+        for (flight, older) in [
+            (json!({"to": "point", "point": point, "system": "SYS", "gap": 40.0, "leap": true}), "travel"),
+            (json!({"to": "object", "target": {"type": "Rock"}, "shade": true}), "travel"),
+            (json!({"to": "shade", "radius": 9_000.0}), "shade"),
+            (json!({"to": "dock", "target": "7", "stay": true}), "dock"),
+            (json!({"to": "home", "system_id": 4, "shade": false}), "go_home"),
+        ] {
+            let (mut now, mut before) = (flight.clone(), flight);
+            now["do"] = json!("flight");
+            before["do"] = json!(older);
+            assert_eq!(steps_from_json(&[now.clone()]), steps_from_json(&[before]), "{now}");
         }
     }
 

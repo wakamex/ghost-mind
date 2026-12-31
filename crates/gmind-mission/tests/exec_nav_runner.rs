@@ -117,7 +117,7 @@ async fn an_interrupted_pickup_takes_no_more_than_asked_for() {
 async fn an_interrupted_flight_ends_at_its_goal() {
     const GOAL: Vec3 = [500_000.0, 0.0, 300_000.0];
     interrupt_everywhere(Scene {
-        step: json!({"do": "travel", "point": GOAL}),
+        step: json!({"do": "flight", "to": "point", "point": GOAL}),
         begin: || in_mild_sunlight(GOAL, 90.0),
         away: AWAY,
         end: |game, _| json!(is_at(game, GOAL, 110.0)),
@@ -128,7 +128,7 @@ async fn an_interrupted_flight_ends_at_its_goal() {
 #[tokio::test(start_paused = true)]
 async fn a_ship_interrupted_on_its_way_into_shade_ends_there() {
     interrupt_everywhere(Scene {
-        step: json!({"do": "shade"}),
+        step: json!({"do": "flight", "to": "shade"}),
         begin: beside_a_rock,
         away: [0.0; 3],
         end: |game, _| json!(game.shaded()),
@@ -1659,7 +1659,7 @@ mod flight_tests {
             json!({"ships": [{"ball_id": "other-1", "npc": false, "pilot_name": "NearbyPilot", "distance": 12_000.0}]}),
         );
 
-        let steps = parse_mission_str(r#"[{"do": "shade"}]"#).unwrap();
+        let steps = parse_mission_str(r#"[{"do": "flight", "to": "shade"}]"#).unwrap();
         let err = run_mission(&mut client, &steps, &RunOptions::default())
             .await
             .unwrap_err();
@@ -1680,7 +1680,7 @@ mod flight_tests {
             json!({"ships": [{"ball_id": "other-1", "npc": false, "pilot_name": "NearbyPilot", "distance": 2_300.0}]}),
         );
 
-        let steps = parse_mission_str(r#"[{"do": "shade"}]"#).unwrap();
+        let steps = parse_mission_str(r#"[{"do": "flight", "to": "shade"}]"#).unwrap();
 
         // Direct step execution (as in daemon / script_ipc) succeeds immediately with 0 flights.
         let report_steps = run_steps(&mut client, &steps, &RunOptions::default())
@@ -1742,7 +1742,7 @@ mod flight_tests {
             json!({"ships": [{"ball_id": "att-1", "npc": true, "type_name": "Raider", "distance": 18_000.0, "targeting_me": true}]}),
         );
 
-        let steps = parse_mission_str(r#"[{"do": "travel", "point": [5000.0, 0.0, 0.0]}]"#).unwrap();
+        let steps = parse_mission_str(r#"[{"do": "flight", "to": "point", "point": [5000.0, 0.0, 0.0]}]"#).unwrap();
         let err = run_steps(
             &mut client,
             &steps,
@@ -2008,7 +2008,7 @@ mod flight_tests {
         opts.limits.self_character_id = Some(111);
         opts.limits.player_clearance_m = 0.0;
         let mission = parse_mission_str(
-            r#"[{"do": "travel", "target": {"assembly": "Mate Hull"}, "gap": 50}]"#,
+            r#"[{"do": "flight", "to": "object", "target": {"assembly": "Mate Hull"}, "gap": 50}]"#,
         )
         .unwrap();
         let report = run_mission(&mut client, &mission, &opts).await.unwrap();
@@ -3771,7 +3771,7 @@ mod shade_tests {
 
     /// Runs one `shade` step with these fields, and tells what it has found.
     async fn seek(game: &mut LeapGame, fields: &str, options: &RunOptions) -> Result<Value> {
-        let steps = parse_mission_str(&format!(r#"[{{"do": "shade"{fields}}}]"#))?;
+        let steps = parse_mission_str(&format!(r#"[{{"do": "flight", "to": "shade"{fields}}}]"#))?;
         let report = Box::pin(run_mission(game, &steps, options)).await?;
         Ok(report.steps[0].detail.clone())
     }
@@ -4915,7 +4915,7 @@ mod pickup_tests {
         let wreck = |id, m: f64| (id, "Wreck", add(HERE, [0.0, 0.0, m]));
         game.wrecks = vec![wreck("near", 2_000.0), wreck("far", 40_000.0)];
         game.emptied_s = 6.0;
-        let away = json!({"do": "travel", "point": add(HERE, [100_000.0, 0.0, 0.0])});
+        let away = json!({"do": "flight", "to": "point", "point": add(HERE, [100_000.0, 0.0, 0.0])});
         let steps = json!([{"do": "loot_nearby", "radius": 45_000}, away]).to_string();
         let steps = gmind_mission::step::parse_mission_str(&steps).unwrap();
         gmind_mission::runner::run_mission(&mut game, &steps, &RunOptions::default()).await.unwrap();

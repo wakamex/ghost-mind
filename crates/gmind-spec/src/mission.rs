@@ -10,7 +10,7 @@ use crate::group_fire::MAX_ORDER_DEATH_CHANCE;
 use crate::overlay::{AvoidZone, LocalOverlay};
 use crate::policy_fn::{PolicyFn, deserialize_opt_policy_fn};
 use crate::step::{
-    CanAmount, MissionStep, ModuleTarget, Right, STEP_DOCS, Step, deserialize_steps,
+    CanAmount, FlightTo, MissionStep, ModuleTarget, Right, STEP_DOCS, Step, deserialize_steps, flight_for_old_kind,
     parse_mission_values,
 };
 use anyhow::{Context, Result, bail};
@@ -202,15 +202,24 @@ pub fn verify_safe_ascii(input: &str) -> Result<()> {
 /// by a `--- gmind-signature ---` trailer). Explicitly refuses removed `.gmind` plain-text format
 /// and legacy `allow`, `params`, and `repeat` fields.
 pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
+    parse_mission_doc(input, false)
+}
+
+/// With `is_kept`, the steps that a `flight` has replaced are read as the flights that do the same.
+fn parse_mission_doc(input: &str, is_kept: bool) -> Result<Mission> {
+    let now = |mut step: Value| {
+        if is_kept && let Some(flight) = flight_for_old_kind(&step) {
+            step = flight;
+        }
+        step
+    };
     verify_safe_ascii(input)?;
     let (body, _sig) = crate::signature::split_signed_mission_text(input)?;
     let trimmed = body.trim_start();
     if trimmed.starts_with('[') {
         let raw: Value = serde_json::from_str(body).context("mission is not valid JSON")?;
-        let arr = raw
-            .as_array()
-            .context("mission must be a JSON array of step objects")?;
-        let steps = parse_mission_values(arr)?;
+        let Value::Array(steps) = raw else { bail!("mission must be a JSON array of step objects") };
+        let steps = parse_mission_values(&steps.into_iter().map(now).collect::<Vec<_>>())?;
         return Ok(Mission::declaring(steps));
     }
     if trimmed.starts_with('{') {
@@ -293,7 +302,7 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             raw.check_in_every_s,
             raw.stuck_after_check_ins,
         )?;
-        let steps = parse_mission_values(&raw.steps)?;
+        let steps = parse_mission_values(&raw.steps.into_iter().map(now).collect::<Vec<_>>())?;
         return Ok(Mission {
             format: raw.format,
             name: raw.name,
@@ -321,9 +330,19 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
 
 /// Reads and parses a JSON mission file from disk.
 pub fn parse_mission_doc_file(path: &Path) -> Result<Mission> {
+    read_mission_doc(path, false)
+}
+
+/// Reads a mission file that the ship's own settings name or that is on its stack. It stays there through updates, so
+/// unlike a new order it may still hold steps that a `flight` has replaced.
+pub fn parse_kept_mission_file(path: &Path) -> Result<Mission> {
+    read_mission_doc(path, true)
+}
+
+fn read_mission_doc(path: &Path, is_kept: bool) -> Result<Mission> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading mission file {}", path.display()))?;
-    parse_mission_doc_str(&text)
+    parse_mission_doc(&text, is_kept)
         .with_context(|| format!("parsing mission file {}", path.display()))
 }
 
@@ -461,7 +480,7 @@ fn effects(steps: &[MissionStep], per_cast_kg: f64) -> String {
     let hands_over = has(|step| matches!(step, Step::CanPut { .. }));
     let effects = [
         (casts > 0, format!("casts up to {casts} time(s), for about {:.0} kg of fuel", casts as f64 * per_cast_kg)),
-        (has(|step| matches!(step, Step::GoHome { .. })), "casts to each gate on the way home, and then home".into()),
+        (has(|step| matches!(step, Step::Flight(FlightTo::Home { .. }))), "casts to each gate on the way home, and then home".into()),
         (
             has(|step| matches!(step, Step::WreckRound { .. })),
             "casts from one wreck field to the next while the fuel lasts".into(),
@@ -547,44 +566,36 @@ pub fn beyond_routine<'a>(
 pub fn describe_step(step: &Step) -> String {
     let with = |along: &[String]| if along.is_empty() { String::new() } else { format!(" with {}", along.join(" and ")) };
     match step {
-        Step::Travel {
-            target: Some(t),
+        Step::Flight(FlightTo::Object {
+            target: t,
             shade: Some(true),
             ..
-        } => format!("Fly into anti-sun shade behind nearest {}", t.describe()),
-        Step::Travel {
-            target: Some(t),
+        }) => format!("Fly into anti-sun shade behind nearest {}", t.describe()),
+        Step::Flight(FlightTo::Object {
+            target: t,
             gap,
             ..
-        } => format!(
+        }) => format!(
             "Fly to nearest {} (gap {:.0} m)",
             t.describe(),
             gap.unwrap_or(200.0)
         ),
-        Step::Travel {
-            point: Some(p),
+        Step::Flight(FlightTo::Point {
+            point: p,
             gap,
             ..
-        } => format!(
+        }) => format!(
             "Fly to coordinates [{:.0}, {:.0}, {:.0}] (gap {:.0} m)",
             p[0],
             p[1],
             p[2],
             gap.unwrap_or(50.0)
         ),
-        Step::Route { point: Some(point), outside: false, gap, .. } => format!(
-            "Route to coordinates [{:.0}, {:.0}, {:.0}] (gap {:.0} m)",
-            point[0],
-            point[1],
-            point[2],
+        Step::Flight(FlightTo::Outside { gap, .. }) => format!(
+            "Fly outside the enclosing structure under sublight (gap {:.0} m)",
             gap.unwrap_or(50.0)
         ),
-        Step::Route { outside: true, gap, .. } => format!(
-            "Route outside the enclosing structure under sublight (gap {:.0} m)",
-            gap.unwrap_or(50.0)
-        ),
-        Step::Route { .. } => "Route (invalid: missing point or outside)".into(),
-        Step::Shade { .. } => "If sunlit, fly into the nearest shade that the ship knows of".into(),
+        Step::Flight(FlightTo::Shade { .. }) => "If sunlit, fly into the nearest shade that the ship knows of".into(),
         Step::Wait { seconds, reason, until } => match (reason.as_deref(), until.as_deref()) {
             (Some(r), Some(u)) => {
                 format!("Wait up to {seconds:.0} seconds for {r} (until {u}) while monitoring threats")
@@ -598,7 +609,7 @@ pub fn describe_step(step: &Step) -> String {
             Some(a) => format!("Refuel {a} units from cargo"),
             None => "Refuel to full from cargo".into(),
         },
-        Step::Dock { target, take, stay, connect } => format!(
+        Step::Flight(FlightTo::Dock { target, take, stay, connect }) => format!(
             "Dock at {}{} (take={}, stay={})",
             if *connect { "a connector of " } else { "" },
             target.describe(),
@@ -956,13 +967,13 @@ pub fn describe_step(step: &Step) -> String {
                 runs
             )
         }
-        Step::GoHome {
+        Step::Flight(FlightTo::Home {
             system_id,
             system_name,
             point,
             refuel,
             shade,
-        } => {
+        }) => {
             let dest = match (system_name, system_id) {
                 (Some(name), Some(id)) => format!("system \"{name}\" ({id})"),
                 (Some(name), None) => format!("system \"{name}\""),
@@ -1109,7 +1120,7 @@ mod tests {
 
     #[test]
     fn parses_json_array_and_format1_object_with_requires() {
-        let bare = r#"[{"do": "shade"}, {"do": "wait", "seconds": 10}]"#;
+        let bare = r#"[{"do": "flight", "to": "shade"}, {"do": "wait", "seconds": 10}]"#;
         let m1 = parse_mission_doc_str(bare).unwrap();
         assert_eq!(m1.steps.len(), 2);
 
@@ -1172,8 +1183,8 @@ mod tests {
 
     #[test]
     fn explain_and_diff_work_without_allow_blocks() {
-        let m1 = parse_mission_doc_str(r#"{"name": "Shade", "steps": [{"do": "shade"}, {"do": "wait", "seconds": 10}]}"#).unwrap();
-        let m2 = parse_mission_doc_str(r#"{"name": "Shade", "steps": [{"do": "shade"}, {"do": "wait", "seconds": 20}]}"#).unwrap();
+        let m1 = parse_mission_doc_str(r#"{"name": "Shade", "steps": [{"do": "flight", "to": "shade"}, {"do": "wait", "seconds": 10}]}"#).unwrap();
+        let m2 = parse_mission_doc_str(r#"{"name": "Shade", "steps": [{"do": "flight", "to": "shade"}, {"do": "wait", "seconds": 20}]}"#).unwrap();
         let explained = explain_mission(&m1, &LocalOverlay::default()).unwrap();
         assert!(explained.contains("Mission: Shade"));
         assert!(explained.contains("Scopes used:"));
