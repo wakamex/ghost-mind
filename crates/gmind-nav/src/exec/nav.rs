@@ -10,8 +10,9 @@ use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, veri
 use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{
-    Around, LONGEST_LOOK_M, LeapLeg, LegState, RELEASE_DELAY_S, coast_tau_s, leap_release_delay_s,
-    leap_shortest_push_m, look_around, look_around_width, shut_off, trim_extra_online_leaps,
+    Around, LANE_M, LONGEST_LOOK_M, LeapLeg, LegState, RELEASE_DELAY_S, coast_tau_s,
+    leap_release_delay_s, leap_shortest_push_m, look_around, look_around_width, shut_off,
+    trim_extra_online_leaps,
 };
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
@@ -444,6 +445,140 @@ pub async fn fly_point(
 /// destination structure's own flanking walls 15-20 km away; `LeapLeg` handles exact-corridor
 /// obstacles along the real nose line once the Leap begins.
 const DEPARTURE_LANE_LOOK_M: f64 = 2_000.0;
+/// Minimum forward-hemisphere obstacle clearance (m) required before ordering `fly_to(go_around: false)`
+/// to turn onto a Leap line. Within `LANE_M` (60 m), wide `look_around` goes blind and turning with
+/// thrust can touch an obstacle ahead before `LeapLeg` steers aside.
+const CLOSE_LEAP_CLEARANCE_M: f64 = LANE_M;
+/// Thin-ray scan reach (m) used to pick a clear backoff direction away from a close obstacle.
+const CLOSE_LEAP_BACKOFF_SCAN_M: f64 = 250.0;
+/// Distance (m) flown away from a close obstacle before re-entering Leap alignment.
+const CLOSE_LEAP_BACKOFF_STEP_M: f64 = 100.0;
+
+enum CloseLeapClearance {
+    Clear,
+    BackedOff,
+    Blocked(String),
+}
+
+/// Checks whether an obstacle sits within `CLOSE_LEAP_CLEARANCE_M` (`LANE_M = 60 m`) in the
+/// forward hemisphere of `leg_target` before ordering `fly_to(go_around: false)` for a Leap.
+/// Probes at `LANE_M` first and re-probes with thin rays (`width: 0`) when the wide probe returns
+/// no hits (which happens both in open space and when an obstacle closer than `LANE_M` blinds it).
+/// When a close obstacle sits ahead, backs off `CLOSE_LEAP_BACKOFF_STEP_M` along a clear ray
+/// pointing strictly away from every close obstacle so `LeapLeg` can turn and fly aside cleanly.
+async fn clear_close_obstacle_before_leap(
+    client: &mut impl GhostClient,
+    snap: &SafetySnapshot,
+    here: Vec3,
+    leg_target: Vec3,
+    backed_off_close: &mut bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<CloseLeapClearance> {
+    if snap.speed >= 500.0 {
+        return Ok(CloseLeapClearance::Clear);
+    }
+    let Some(line) = normalize(sub(leg_target, here)) else {
+        return Ok(CloseLeapClearance::Clear);
+    };
+    let Ok(mut around) = look_around(client, CLOSE_LEAP_CLEARANCE_M).await else {
+        return Ok(CloseLeapClearance::Clear);
+    };
+    if around.free.is_empty() && around.blocked.is_empty() {
+        return Ok(CloseLeapClearance::Clear);
+    }
+    let mut wide_offset_m = LANE_M;
+    if around.blocked.is_empty() {
+        let Ok(thin) = look_around_width(client, CLOSE_LEAP_CLEARANCE_M, 0.0).await else {
+            return Ok(CloseLeapClearance::Clear);
+        };
+        if thin.free.is_empty() && thin.blocked.is_empty() {
+            return Ok(CloseLeapClearance::Clear);
+        }
+        around = thin;
+        wide_offset_m = 0.0;
+    }
+    let mut closest_ahead_m = f64::INFINITY;
+    let mut close_dirs: Vec<Vec3> = Vec::new();
+    for (way, hit) in &around.blocked {
+        let Some(d) = hit["distance"]
+            .as_f64()
+            .map(|d| d + wide_offset_m)
+            .filter(|d| d.is_finite() && *d < CLOSE_LEAP_CLEARANCE_M)
+        else {
+            continue;
+        };
+        close_dirs.push(*way);
+        if dot(line, *way) > 0.0 && d < closest_ahead_m {
+            closest_ahead_m = d;
+        }
+    }
+    if !closest_ahead_m.is_finite() {
+        return Ok(CloseLeapClearance::Clear);
+    }
+    if *backed_off_close {
+        return Ok(CloseLeapClearance::Blocked(format!(
+            "obstacle {closest_ahead_m:.0} m ahead blocks Leap turn after backoff"
+        )));
+    }
+    let Ok(scan) = look_around_width(client, CLOSE_LEAP_BACKOFF_SCAN_M, 0.0).await else {
+        return Ok(CloseLeapClearance::Blocked(format!(
+            "obstacle {closest_ahead_m:.0} m ahead blocks Leap turn and backoff scan failed"
+        )));
+    };
+    let away_margin = |dir: Vec3| -> f64 {
+        close_dirs
+            .iter()
+            .map(|obs| -dot(dir, *obs))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let chosen: Option<(Vec3, f64)> = scan
+        .free
+        .iter()
+        .copied()
+        .filter(|&dir| away_margin(dir) >= 0.0)
+        .max_by(|a, b| {
+            away_margin(*a)
+                .total_cmp(&away_margin(*b))
+                .then_with(|| dot(line, *a).total_cmp(&dot(line, *b)))
+        })
+        .map(|dir| (dir, CLOSE_LEAP_BACKOFF_SCAN_M))
+        .or_else(|| {
+            scan.blocked
+                .iter()
+                .filter_map(|(dir, hit)| {
+                    let d = hit["distance"].as_f64().filter(|d| d.is_finite() && *d >= 120.0)?;
+                    (away_margin(*dir) >= 0.0).then_some((*dir, d))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+        });
+    let Some((back_dir, clear_m)) = chosen else {
+        return Ok(CloseLeapClearance::Blocked(format!(
+            "obstacle {closest_ahead_m:.0} m ahead blocks Leap turn and no clear backoff direction exists"
+        )));
+    };
+    let step_m = CLOSE_LEAP_BACKOFF_STEP_M.min(clear_m * 0.5);
+    let back_pt = add(here, scale(back_dir, step_m));
+    if ctx.options.check_destination(snap.solar_system_id, back_pt).is_err() {
+        return Ok(CloseLeapClearance::Blocked(format!(
+            "obstacle {closest_ahead_m:.0} m ahead blocks Leap turn and backoff enters restricted zone"
+        )));
+    }
+    if snap.speed > 1.0 {
+        let _ = client.call("stop", json!({})).await;
+    }
+    ctx.options.log_decision(
+        "leap_close_obstacle_backoff",
+        json!({
+            "closest_ahead_m": closest_ahead_m.round(),
+            "back_dir": back_dir,
+            "step_m": step_m.round(),
+        }),
+    );
+    *backed_off_close = true;
+    let _ = crate::exec::route::fly_straight(client, back_pt, 25.0, ctx).await?;
+    let _ = client.call("stop", json!({})).await;
+    Ok(CloseLeapClearance::BackedOff)
+}
 /// Suggested distance (m) along the clearest open direction when refusing a Leap inside walls.
 const ENCLOSED_EXIT_SUGGEST_M: f64 = 1_000.0;
 /// Two blocked rays pointing nearly opposite each other (`dot <= -0.85`, >= 148 deg apart)
@@ -1509,6 +1644,7 @@ async fn travel_styled_inner(
     // What stood in the way of the last leg, and from when and how far the ship has been flying aside of such things.
     let mut met: Option<String> = None;
     let mut aside: Option<(tokio::time::Instant, f64)> = None;
+    let mut backed_off_close = false;
 
     loop {
         let mut snap = ctx.read(client).await?;
@@ -2058,6 +2194,26 @@ async fn travel_styled_inner(
         let use_leap = leap_id.is_some();
         if use_leap {
             leg_target = aim.unwrap_or(destination);
+            match clear_close_obstacle_before_leap(
+                client,
+                &snap,
+                here,
+                leg_target,
+                &mut backed_off_close,
+                ctx,
+            )
+            .await?
+            {
+                CloseLeapClearance::Clear => {}
+                CloseLeapClearance::BackedOff => {
+                    hops = hops.saturating_sub(1);
+                    continue;
+                }
+                CloseLeapClearance::Blocked(why) => {
+                    let _ = client.call("stop", json!({})).await;
+                    return Err(NoWay(why).into());
+                }
+            }
         }
         let flight = json!({
             "ball_id": 0,
@@ -4516,6 +4672,70 @@ mod tests {
         assert!(
             delay <= 0.25,
             "0.12 s release must not inflate release delay estimate, got {delay:.2} s"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_arm_ahead_does_not_collide_while_turning_for_leap() {
+        let start = [1.0e9, 0.0, 0.0];
+        let dest = [1.0e9, 20_000.0, 0.0];
+        let creche_bbox = json!({"objects": [{
+            "ball_id": "9001",
+            "type_name": "Creche 01",
+            "gap": 0.0,
+            "radius": 47_000.0,
+            "boxes": 10
+        }]});
+        let options = RunOptions::default();
+
+        for (with_bbox, require_leap) in [(true, false), (true, true), (false, false), (false, true)] {
+            for radius in [60.0_f64, 200.0, 600.0] {
+                for off_deg in [0.0_f64, 45.0, 90.0] {
+                    let mut game = LeapGame::new(start, dest, off_deg);
+                    if with_bbox {
+                        game.mock.set_default("list_collision_objects", creche_bbox.clone());
+                    }
+                    game.rock = Some(([1.0e9, radius + 30.0, 0.0], radius));
+                    let mut ctx = ExecContext::new(0.0, &options);
+                    let res = fly_point_with_leap(&mut game, dest, 50.0, require_leap, &mut ctx).await;
+                    match res {
+                        Ok(_) => {
+                            assert!(
+                                norm(sub(game.position, dest)) <= 250.0,
+                                "bbox={with_bbox} leap={require_leap} r={radius} off={off_deg}: did not reach dest, pos={:?}",
+                                game.position
+                            );
+                        }
+                        Err(_) => {
+                            assert!(
+                                game.engaged.is_empty() && game.flown_from.is_empty(),
+                                "bbox={with_bbox} leap={require_leap} r={radius} off={off_deg}: refused only after moving (flown={:?})",
+                                game.flown_from
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Completely boxed in within 30 m on all 6 cardinal sides: refuses before moving.
+        let mut boxed = LeapGame::new(start, dest, 0.0);
+        boxed.rubble = vec![
+            ([1.0e9, 90.0, 0.0], 60.0),
+            ([1.0e9, -90.0, 0.0], 60.0),
+            ([1.0e9 + 90.0, 0.0, 0.0], 60.0),
+            ([1.0e9 - 90.0, 0.0, 0.0], 60.0),
+            ([1.0e9, 0.0, 90.0], 60.0),
+            ([1.0e9, 0.0, -90.0], 60.0),
+        ];
+        let mut ctx_box = ExecContext::new(0.0, &options);
+        let err_box = fly_point_with_leap(&mut boxed, dest, 50.0, false, &mut ctx_box)
+            .await
+            .expect_err("ship boxed in on all sides within 30 m must refuse before moving");
+        assert!(
+            boxed.engaged.is_empty() && boxed.flown_from.is_empty(),
+            "boxed-in ship must refuse before moving (err={err_box:#}, flown={:?})",
+            boxed.flown_from
         );
     }
 }

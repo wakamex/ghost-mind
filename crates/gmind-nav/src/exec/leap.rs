@@ -49,7 +49,7 @@ const TURN_LOOK: Duration = Duration::from_millis(500);
 const HELD_LOOKS: usize = 120;
 /// Half the width of the lane that has to be free before a Leap starts. The ship is 28 m wide to each side and
 /// keeps to its line within 30 m.
-const LANE_M: f64 = 60.0;
+pub const LANE_M: f64 = 60.0;
 /// The game looks no farther.
 pub const LONGEST_LOOK_M: f64 = 50_000.0;
 /// How far a ship that turns round after a Leap leaves its line for each m/s at which it let go, until it is at rest: the

@@ -2466,7 +2466,7 @@ async fn log_route_leg_hit(
 
 /// Flies straight at a point until the ship is within `near_m` of it or its flight ends, and returns how
 /// far off it is then.
-async fn fly_straight(
+pub(crate) async fn fly_straight(
     client: &mut impl GhostClient,
     point: Vec3,
     near_m: f64,
