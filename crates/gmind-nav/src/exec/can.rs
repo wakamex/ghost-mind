@@ -44,7 +44,8 @@ pub fn within_can_threat_range_with(distance_m: f64, clear_m: Option<f64>) -> bo
 }
 /// Maximum number of 1 s polls while waiting for a new can or for looted stacks to reach the hold.
 const CAN_LOOKS: usize = 90;
-/// Maximum number of 1 s polls after a new can appears to verify that jettisoned items left cargo.
+/// Maximum number of consecutive stagnant 1 s polls after a new can appears (with no drop in
+/// remaining cargo) before concluding jettisoned items did not leave cargo.
 const CAN_PUT_VERIFY_LOOKS: usize = 8;
 /// Interval between polls while waiting for a can or looted cargo.
 const CAN_LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -607,7 +608,8 @@ pub async fn execute_can_put(
     let jettisoned_ids: BTreeSet<u64> = ids.iter().copied().collect();
     let look = up_to(CAN_LOOK_EVERY, ctx.options.poll_interval);
     let mut seen_can: Option<String> = None;
-    let mut verify_looks = 0usize;
+    let mut stagnant_looks = 0usize;
+    let mut lowest_remaining: f64 = placed.values().sum();
     let mut last_remaining: Vec<String> = Vec::new();
     let mut container_vanished = false;
     for attempt in 0..CAN_LOOKS {
@@ -627,10 +629,9 @@ pub async fn execute_can_put(
         };
         if let Some(ball_id) = candidate {
             seen_can = Some(ball_id.clone());
-            verify_looks += 1;
             let cargo_now = client.call("list_cargo", json!({})).await?;
-            let remaining = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
-            if remaining.is_empty() {
+            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
+            if rem.descriptions.is_empty() {
                 if let Ok(mut guard) = ctx.options.last_can_ball_id.lock() {
                     *guard = Some(ball_id.clone());
                 }
@@ -638,13 +639,20 @@ pub async fn execute_can_put(
                 ctx.options.log_decision("can_put", detail.clone());
                 return Ok(detail);
             }
-            last_remaining = remaining;
-            if verify_looks >= CAN_PUT_VERIFY_LOOKS {
+            if rem.excess_qty + ROUNDING < lowest_remaining {
+                lowest_remaining = rem.excess_qty;
+                stagnant_looks = 0;
+            } else {
+                stagnant_looks += 1;
+            }
+            last_remaining = rem.descriptions;
+            if stagnant_looks >= CAN_PUT_VERIFY_LOOKS {
                 break;
             }
         } else if seen_can.is_some() {
             let cargo_now = client.call("list_cargo", json!({})).await?;
-            last_remaining = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
+            let rem = remaining_in_cargo(&cargo_now, &jettisoned_ids, &before_totals, &placed)?;
+            last_remaining = rem.descriptions;
             container_vanished = true;
             break;
         }
@@ -692,14 +700,20 @@ fn jettison_reply_refusal(reply: &Value) -> Option<String> {
     None
 }
 
-/// Returns human-readable descriptions of any jettisoned stacks or quantities that are still in
-/// `list_cargo` after `jettison`. Empty means all requested items left the hold.
+struct CargoRemaining {
+    descriptions: Vec<String>,
+    excess_qty: f64,
+}
+
+/// Returns human-readable descriptions and total remaining excess quantity of any jettisoned
+/// stacks or quantities that are still in `list_cargo` after `jettison`. Empty `descriptions`
+/// means all requested items left the hold.
 fn remaining_in_cargo(
     cargo: &Value,
     jettisoned_ids: &BTreeSet<u64>,
     before_totals: &BTreeMap<String, f64>,
     placed: &BTreeMap<String, f64>,
-) -> Result<Vec<String>> {
+) -> Result<CargoRemaining> {
     let stacks = parse_stacks(cargo)?;
     let mut now_totals: BTreeMap<String, f64> = BTreeMap::new();
     let mut still_ids: Vec<(u64, String, f64)> = Vec::new();
@@ -709,7 +723,8 @@ fn remaining_in_cargo(
         }
         *now_totals.entry(s.type_name).or_default() += s.quantity;
     }
-    let mut remaining = Vec::new();
+    let mut descriptions = Vec::new();
+    let mut excess_qty = 0.0;
     let mut reported_types: BTreeSet<String> = BTreeSet::new();
     for (item, &qty) in placed {
         let before_q = before_totals.get(item).copied().unwrap_or(0.0);
@@ -717,15 +732,17 @@ fn remaining_in_cargo(
         let now_q = now_totals.get(item).copied().unwrap_or(0.0);
         if now_q > expected_max + ROUNDING {
             reported_types.insert(item.clone());
-            remaining.push(format!("{item} (still {now_q:.3} in hold; expected <= {expected_max:.3})"));
+            excess_qty += now_q - expected_max;
+            descriptions.push(format!("{item} (still {now_q:.3} in hold; expected <= {expected_max:.3})"));
         }
     }
     for (id, ty, qty) in still_ids {
         if !reported_types.contains(&ty) {
-            remaining.push(format!("{ty} stack {id} ({qty:.3}) still in hold"));
+            excess_qty += qty;
+            descriptions.push(format!("{ty} stack {id} ({qty:.3}) still in hold"));
         }
     }
-    Ok(remaining)
+    Ok(CargoRemaining { descriptions, excess_qty })
 }
 
 /// Collects the most recent non-combat game message from Pipe 1 or `list_game_messages` when
@@ -2210,5 +2227,91 @@ mod tests {
         assert!(err.contains("only 512.000") && err.contains("not 513.000"), "{err}");
         assert!(!short.thrown);
         assert!(!short.calls.iter().any(|(c, _)| c == "split_stack" || c == "jettison"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_put_waits_while_hold_keeps_draining_and_fails_once_stalled() {
+        use gmind_client::MockClient;
+
+        let opts = test_options(None);
+        let setup_common = |c: &mut MockClient| {
+            c.set_default("get_ship_state", json!({"solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0, "max_speed": 100.0, "in_space": true, "docked": false}));
+            c.set_default("get_temperature", json!({"external": 20.0, "internal": 40.0, "overheat_at": 500.0}));
+            c.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 500.0, "capacitor_capacity": 500.0}));
+            c.set_default("get_shell_status", json!({"injuries": [], "total_points": 0, "corruption": 0.0}));
+            c.set_default("list_modules", json!({"modules": []}));
+            c.set_default("list_abilities", json!({"modules": []}));
+            c.set_default("get_flight_input", json!({"throttle": 0.0}));
+            c.set_default("list_ships", json!({"ships": []}));
+            c.set_default("list_game_messages", json!({"messages": []}));
+            c.set_default("jettison", json!({"issued": true, "pending": true}));
+        };
+
+        // 1. Hold takes 15 looks to empty with some goods leaving on each look -> ends as done.
+        let mut draining = MockClient::new();
+        setup_common(&mut draining);
+        draining.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 401, "type_name": "Nickel-iron", "quantity": 15_000.0}]}),
+        );
+        draining.push_reply("list_nearby", json!({"objects": []})); // before jettison
+        draining.set_default(
+            "list_nearby",
+            json!({"objects": [{"group_name": "Cargo Container", "ball_id": "888015", "distance": 20.0}]}),
+        );
+        for look in 1..15 {
+            let left = 15_000.0 - (look as f64) * 1_000.0;
+            draining.push_reply(
+                "list_cargo",
+                json!({"items": [{"item_id": 401, "type_name": "Nickel-iron", "quantity": left}]}),
+            );
+        }
+        // Look 15: hold is empty.
+        draining.set_default("list_cargo", json!({"items": []}));
+        let items = BTreeMap::from([("Nickel-iron".into(), CanAmount::Quantity(15_000.0))]);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let ok = execute_can_put(&mut draining, &items, false, None, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(ok["ball_id"], json!("888015"));
+        assert_eq!(ok["items"]["Nickel-iron"], json!(15_000.0));
+        assert_eq!(opts.last_can_ball_id.lock().unwrap().as_deref(), Some("888015"));
+
+        // 2. Partial drain then nothing moves anymore -> fails after stagnant looks and names what stayed.
+        let opts_stall = test_options(None);
+        let mut stalled = MockClient::new();
+        setup_common(&mut stalled);
+        stalled.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 402, "type_name": "Tetrataenite", "quantity": 10_000.0}]}),
+        );
+        stalled.push_reply("list_nearby", json!({"objects": []})); // before jettison
+        stalled.set_default(
+            "list_nearby",
+            json!({"objects": [{"group_name": "Cargo Container", "ball_id": "888016", "distance": 20.0}]}),
+        );
+        // Drain on looks 1..=3, then stall permanently at 4,000.
+        stalled.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 402, "type_name": "Tetrataenite", "quantity": 8_000.0}]}),
+        );
+        stalled.push_reply(
+            "list_cargo",
+            json!({"items": [{"item_id": 402, "type_name": "Tetrataenite", "quantity": 6_000.0}]}),
+        );
+        stalled.set_default(
+            "list_cargo",
+            json!({"items": [{"item_id": 402, "type_name": "Tetrataenite", "quantity": 4_000.0}]}),
+        );
+        let items_stall = BTreeMap::from([("Tetrataenite".into(), CanAmount::Quantity(10_000.0))]);
+        let mut ctx_s = ExecContext::new(0.0, &opts_stall);
+        let err = execute_can_put(&mut stalled, &items_stall, false, None, &mut ctx_s)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("can_put failed:"), "{err}");
+        assert!(err.contains("888016"), "{err}");
+        assert!(err.contains("Tetrataenite") && err.contains("4000.000"), "{err}");
+        assert!(opts_stall.last_can_ball_id.lock().unwrap().is_none());
     }
 }
