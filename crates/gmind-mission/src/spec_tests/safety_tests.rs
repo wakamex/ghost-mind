@@ -377,6 +377,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn plans_count_with_what_every_online_leap_takes_of_the_capacitor() {
+        // Online Leaps all run together, those without a booster too, which add no speed.
+        for (online, offline, drain_mw) in [(1, 0, 2.0), (1, 8, 2.0), (9, 0, 18.0)] {
+            let fitted = [("Leap", online, true), ("Leap", offline, false), ("Leap Booster", 2, true)];
+            let modules: Vec<_> = fitted
+                .iter()
+                .flat_map(|&(kind, count, on)| (0..count).map(move |_| json!({"type_name": kind, "online": on})))
+                .collect();
+            let mut client = MockClient::new();
+            client.set_default("list_modules", json!({"modules": modules}));
+            let ws = build_live_world_state(&mut client, &safe_snapshot(), &[]).await;
+            let before_takeoff = read_leap_ship_params(&mut client, &safe_snapshot()).await;
+            assert!(ws.ship_params.has_online_leap && before_takeoff.has_online_leap);
+            assert_eq!([ws.ship_params.leap_cap_drain_mw, before_takeoff.leap_cap_drain_mw], [drain_mw; 2]);
+        }
+    }
+
     fn safe_snapshot() -> SafetySnapshot {
         snapshot_from_values(
             &json!({"in_space": true, "ball_id": "self-1", "ship_name": "Scout", "type_name": "Reflex", "solar_system_id": 1, "position": [0.0, 0.0, 0.0], "speed": 0.0}),

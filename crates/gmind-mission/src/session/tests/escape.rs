@@ -5604,6 +5604,7 @@ async fn planned_flight_clears_after_direct_travel_and_rejects_stale_or_unsafe_p
                 recharge_to_mj: None,
                 outcome: RolloutOutcome {
                     survived_to_safe: true,
+                    arrives_alive: true,
                     survival_time_s: 300.0,
                     is_hold: true,
                     new_shell_injuries: 0.0,

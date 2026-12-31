@@ -458,14 +458,7 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
             let ob = &b.outcome;
             ob.survived_to_safe
                 .cmp(&oa.survived_to_safe)
-                .then_with(|| {
-                    if !oa.survived_to_safe && !ob.survived_to_safe {
-                        f64_cmp_asc(ob.survival_time_s, oa.survival_time_s)
-                            .then_with(|| (!ob.is_hold).cmp(&(!oa.is_hold)))
-                    } else {
-                        Ordering::Equal
-                    }
-                })
+                .then_with(|| ob.cmp_unsafe(oa))
                 .then_with(|| f64_cmp_desc(ob.new_shell_injuries, oa.new_shell_injuries))
                 .then_with(|| f64_cmp_desc(ob.hull_lost_frac, oa.hull_lost_frac))
                 .then_with(|| (!ob.in_kill_zone).cmp(&(!oa.in_kill_zone)))
@@ -499,14 +492,7 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
             let ob = &b.outcome;
             ob.survived_to_safe
                 .cmp(&oa.survived_to_safe)
-                .then_with(|| {
-                    if !oa.survived_to_safe && !ob.survived_to_safe {
-                        f64_cmp_asc(ob.survival_time_s, oa.survival_time_s)
-                            .then_with(|| (!ob.is_hold).cmp(&(!oa.is_hold)))
-                    } else {
-                        Ordering::Equal
-                    }
-                })
+                .then_with(|| ob.cmp_unsafe(oa))
                 .then_with(|| f64_cmp_desc(ob.new_shell_injuries, oa.new_shell_injuries))
                 .then_with(|| f64_cmp_desc(ob.hull_lost_frac, oa.hull_lost_frac))
                 .then_with(|| ob.certified.cmp(&oa.certified))

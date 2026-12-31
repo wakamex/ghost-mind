@@ -20,6 +20,11 @@ pub const LEAP_RAMP_SECONDS: f64 = 1.0;
 /// Base capacitor drain rate of one online Leap module (`capacitorDrainRate = 2.0` MJ/s).
 pub const DEFAULT_LEAP_CAP_DRAIN_MW: f64 = 2.0;
 
+/// What a Leap takes of the capacitor (MJ/s) on a ship with that many Leaps online, all of which run together.
+pub fn leaps_drain_mw(online: usize) -> f64 {
+    DEFAULT_LEAP_CAP_DRAIN_MW * online.max(1) as f64
+}
+
 /// Conservative elastic spare-power capacitor recharge rate on a starter ship (MJ/s): under 1 MJ/s when empty.
 pub const DEFAULT_CAP_RECHARGE_MW: f64 = 0.75;
 

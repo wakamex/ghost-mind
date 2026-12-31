@@ -1032,6 +1032,9 @@ pub enum BackupPrimitive {
 pub struct RolloutOutcome {
     /// True iff the backup reaches `S_safe` without hitting critical hull/shell/temp limits.
     pub survived_to_safe: bool,
+    /// Whether the ship gets there alive, also with an empty capacitor and on engines for the rest of the way.
+    #[serde(default)]
+    pub arrives_alive: bool,
     /// Predicted survival time (s). Used to break ties when both candidates fail to survive,
     /// guaranteeing `Away -> Shade` beats `Hold` under heavy incoming fire.
     pub survival_time_s: f64,
@@ -1061,10 +1064,22 @@ pub struct RolloutOutcome {
 }
 
 impl RolloutOutcome {
+    /// How two plans compare that both miss certified safety. The one that brings the ship into shade alive wins, and
+    /// between two of those the injuries decide. If neither does, a longer life wins (never ties under heavy DPS).
+    pub(crate) fn cmp_unsafe(&self, other: &Self) -> Ordering {
+        if self.survived_to_safe || other.survived_to_safe || (self.arrives_alive && other.arrives_alive) {
+            return Ordering::Equal;
+        }
+        self.arrives_alive
+            .cmp(&other.arrives_alive)
+            .then_with(|| f64_cmp_asc(self.survival_time_s, other.survival_time_s))
+            .then_with(|| (!self.is_hold).cmp(&(!other.is_hold)))
+    }
+
     /// Lexicographic preference: returns `Ordering::Greater` when `self` is BETTER than `other`.
     /// Order:
     /// 1. `survived_to_safe` (true > false)
-    /// 2. If `!survived_to_safe`: higher `survival_time_s` wins (never ties under heavy DPS)
+    /// 2. If `!survived_to_safe`: [`Self::cmp_unsafe`]
     /// 3. Lower `new_shell_injuries`
     /// 4. Lower `hull_lost_frac`
     /// 5. `certified` (true > false)
@@ -1074,14 +1089,7 @@ impl RolloutOutcome {
     pub fn cmp_better(&self, other: &Self) -> Ordering {
         self.survived_to_safe
             .cmp(&other.survived_to_safe)
-            .then_with(|| {
-                if !self.survived_to_safe && !other.survived_to_safe {
-                    f64_cmp_asc(self.survival_time_s, other.survival_time_s)
-                        .then_with(|| (!self.is_hold).cmp(&(!other.is_hold)))
-                } else {
-                    Ordering::Equal
-                }
-            })
+            .then_with(|| self.cmp_unsafe(other))
             .then_with(|| f64_cmp_desc(self.new_shell_injuries, other.new_shell_injuries))
             .then_with(|| f64_cmp_desc(self.hull_lost_frac, other.hull_lost_frac))
             // (a salve is cheaper than heat grace near its limit: on 2026-12-19 a plan without one, at

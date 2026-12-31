@@ -18,7 +18,7 @@ use crate::shields::{ShieldFeed, TargetShieldReading};
 use crate::sightings::Sightings;
 use anyhow::{Context, Result};
 use ghost_world::cast::ESCAPE_LEAP_MIN_CAP_MJ;
-use ghost_world::leap::LeapShipParams;
+use ghost_world::leap::{LeapShipParams, leaps_drain_mw};
 use ghost_world::safety_filter::{
     BEAM_FIRE_PLAYER_MASK_M, BackupPlan, ChainState, LiveOccluder, NearbyPlayer, NearbyRaider, ProposedAction,
     SafetyCalibration, SafetyContact, SafetyDecision, ThreatSnapshot, WorldState, check_beam_corridor,
@@ -2246,6 +2246,7 @@ async fn build_live_world_state_inner(
         let parsed = ghost_world::wire::parse_fitted_modules(&mods);
         ws.ship_params.has_online_leap = parsed.has_online_leap;
         ws.ship_params.online_boosters = parsed.online_boosters;
+        ws.ship_params.leap_cap_drain_mw = leaps_drain_mw(parsed.online_leap_engines);
         if parsed.estimated_leap_speed_mps > ws.ship_params.leap_speed_mps {
             ws.ship_params.leap_speed_mps = parsed.estimated_leap_speed_mps;
         }
@@ -2365,6 +2366,7 @@ pub async fn read_leap_ship_params(
         let parsed = ghost_world::wire::parse_fitted_modules(&mods);
         ship.has_online_leap = parsed.has_online_leap;
         ship.online_boosters = parsed.online_boosters;
+        ship.leap_cap_drain_mw = leaps_drain_mw(parsed.online_leap_engines);
         if parsed.estimated_leap_speed_mps > 0.0 {
             ship.leap_speed_mps = parsed.estimated_leap_speed_mps;
         }

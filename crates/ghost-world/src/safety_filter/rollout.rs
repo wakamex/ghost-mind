@@ -308,6 +308,9 @@ pub(super) fn simulate_backup(
     let reached_safe;
     let mut fuel_ok = true;
     let mut cap_ok = true;
+    // Whether the way into shade is one that the ship gets to the end of, whatever it takes on the way.
+    let mut arrives = false;
+    let mut crawls_there = true;
 
     match &primitive {
         BackupPrimitive::Hold => {
@@ -413,8 +416,9 @@ pub(super) fn simulate_backup(
                         .min(leg.hold_s);
                     let frac_done = (max_leap_s / leg.hold_s.max(1.0)).clamp(0.0, 1.0);
                     let rem_m = d * (1.0 - frac_done);
-                    let crawl_s =
-                        (rem_m / state.ship_params.cruise_speed_mps.max(20.0)).min(600.0);
+                    let whole_crawl_s = rem_m / state.ship_params.cruise_speed_mps.max(20.0);
+                    let crawl_s = whole_crawl_s.min(600.0);
+                    crawls_there = crawl_s == whole_crawl_s;
                     sim.step_segment(
                         crawl_s,
                         state.sunlit_external_k,
@@ -483,12 +487,12 @@ pub(super) fn simulate_backup(
                 sim.step_segment(60.0, SHADOW_TEMP_K, idle_off, 0.0, dps, 0.0, cal);
             }
             let clears_strain = !state.strain_active() || point_clears_rift_strain(*point, state);
-            reached_safe = sim.alive
+            arrives = crawls_there
                 && !still_under_fire
-                && cap_ok
                 && fuel_ok
                 && clears_strain
                 && !state.corruption_active();
+            reached_safe = arrives && sim.alive && cap_ok;
         }
         BackupPrimitive::AwayThenShade {
             escape_point,
@@ -625,6 +629,7 @@ pub(super) fn simulate_backup(
     );
     let outcome = RolloutOutcome {
         survived_to_safe: reached_safe && sim.alive && cap_ok && fuel_ok && temp_ok,
+        arrives_alive: (arrives || reached_safe) && sim.alive && temp_ok,
         survival_time_s: if reached_safe && sim.alive {
             sim.elapsed_s + 1_000.0
         } else if sim.alive {

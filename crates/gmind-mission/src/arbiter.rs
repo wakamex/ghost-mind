@@ -5412,6 +5412,7 @@ pub(crate) mod tests {
                 recharge_to_mj: None,
                 outcome: ghost_world::safety_filter::RolloutOutcome {
                     survived_to_safe: true,
+                    arrives_alive: true,
                     survival_time_s: 300.0,
                     is_hold: true,
                     new_shell_injuries: 0.0,
@@ -5708,6 +5709,7 @@ pub(crate) mod tests {
             recharge_to_mj: None,
             outcome: ghost_world::safety_filter::RolloutOutcome {
                 survived_to_safe: true,
+                arrives_alive: true,
                 survival_time_s: 30.0,
                 new_shell_injuries: 0.0,
                 hull_lost_frac: 0.0,
@@ -7407,6 +7409,7 @@ pub(crate) mod tests {
                     recharge_to_mj: None,
                     outcome: ghost_world::safety_filter::RolloutOutcome {
                         survived_to_safe: true,
+                        arrives_alive: true,
                         survival_time_s: 300.0,
                         is_hold: false,
                         new_shell_injuries: 0.0,
@@ -7529,6 +7532,7 @@ pub(crate) mod tests {
                 recharge_to_mj: None,
                 outcome: ghost_world::safety_filter::RolloutOutcome {
                     survived_to_safe: true,
+                    arrives_alive: true,
                     survival_time_s: 300.0,
                     is_hold: false,
                     new_shell_injuries: 0.0,

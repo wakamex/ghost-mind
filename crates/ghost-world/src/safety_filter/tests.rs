@@ -2295,6 +2295,69 @@ fn hot_site_2301_utc_dropped_mission_in_sunlight_must_fly_to_shade_never_stuck()
 }
 
 #[test]
+fn an_escape_goes_to_the_shade_that_it_reaches_alive_when_the_charge_ends_on_the_way() {
+    let cal = SafetyCalibration::default();
+    let rock = |id: &str, x: f64| LiveOccluder {
+        ball_id: id.into(),
+        name: id.into(),
+        pos: [x, 0.0, 0.0],
+        radius_m: 1_200.0,
+        despawnable: false,
+        is_decor: false,
+        exact_shade_point: None,
+    };
+    let company = NearbyPlayer {
+        ball_id: "p1".into(),
+        name: "Neutral".into(),
+        pos: [0.0, 4_700.0, 0.0],
+        speed_mps: 0.0,
+        radius_m: 50.0,
+    };
+    for players in [vec![], vec![company]] {
+        for leap_mps in [2_000.0, 3_300.0] {
+            for cap_mj in [183.0, 1_157.0] {
+                for internal_k in [300.0, 520.0] {
+                    // Nine Leaps run together, and drain 183 MJ within 10 s.
+                    let ship_params = LeapShipParams {
+                        has_online_leap: true,
+                        leap_speed_mps: leap_mps,
+                        cruise_speed_mps: 78.0,
+                        leap_cap_drain_mw: 18.0,
+                        cap_mj,
+                        cap_max_mj: 1_157.0,
+                        ..WorldState::default().ship_params
+                    };
+                    let state = WorldState {
+                        pos: [0.0; 3],
+                        sun_pos: [0.0, 0.0, -1.0e10],
+                        external_k: 681.0,
+                        sunlit_external_k: 681.0,
+                        internal_k,
+                        heat_grace: 0.25,
+                        thermal_salves: 0,
+                        cap_mj,
+                        cap_max_mj: 1_157.0,
+                        fuel_kg: 2_000.0,
+                        ship_params,
+                        nearby_players: players.clone(),
+                        occluders: vec![rock("near", 43_000.0), rock("far", -183_000.0)],
+                        ..WorldState::default()
+                    };
+                    let plan = match chain(&state, &RiskEnvelope::default(), &cal) {
+                        ChainState::Open { plan, .. } => plan.unwrap(),
+                        ChainState::Closed { best_backup, .. } => best_backup,
+                    };
+                    let case = format!("{leap_mps} m/s, {cap_mj} MJ, {internal_k} K, {} players", players.len());
+                    let BackupPrimitive::Shade { point, .. } = plan.primitive else { panic!("{case}: {plan:?}") };
+                    assert!(point[0] > 0.0, "{case}: flies to the far shade: {:?}", plan.outcome);
+                    assert!(plan.outcome.arrives_alive && plan.outcome.new_shell_injuries < 60.0, "{case}: {plan:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn star_heat_1000k_opens_heat_immediately_and_cast_commit_rejects_extreme_star_heat() {
     let cal = SafetyCalibration::default();
     let star_hot = WorldState {
