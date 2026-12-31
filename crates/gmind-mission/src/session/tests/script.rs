@@ -2692,3 +2692,56 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(start_paused = true)]
+async fn poll_after_dropped_unreadable_goal_returns_outcome_unknown_not_order_unknown() {
+    let (dir, config) = in_folder("script_dropped_goal_poll");
+    let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+    let overlay = LocalOverlay::default();
+    let mut game = LeapGame::new([0.0, 0.0, 0.0], [500_000.0, 0.0, 0.0], 40.0);
+
+    // Pre-seed daemon_state.json with an active script goal whose step is unknown to this version
+    // (as happens across an upgrade or rollback that changes Step variants).
+    let state_path = config.status_file.with_file_name("daemon_state.json");
+    let mut raw = serde_json::to_value(ArbiterState::default()).unwrap();
+    raw["goals"] = json!([{
+        "id": "haul-dropped",
+        "priority": 1,
+        "order_id": "haul#900",
+        "script_id": "coord",
+        "goal": {
+            "kind": "delegated_step",
+            "step": {"do": "unknown_future_step_v99", "to": "home"}
+        }
+    }]);
+    std::fs::write(&state_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let daemon = run_daemon_until(&mut game, &config, &overlay, stop_rx);
+    let client_side = async {
+        let resp = ipc
+            .round_trip(
+                "poll-dropped",
+                ScriptRequest::Poll {
+                    script_id: "coord".into(),
+                    claim_seq: None,
+                    order_id: "haul#900".into(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        match resp {
+            ScriptResponse::Outcome { outcome, .. } => {
+                assert!(!outcome.done, "{outcome:?}");
+                assert_eq!(outcome.state, crate::script_ipc::OrderState::Failed, "{outcome:?}");
+                assert_eq!(outcome.reason, "outcome_unknown", "{outcome:?}");
+                assert_ne!(outcome.reason, "order_unknown", "{outcome:?}");
+            }
+            other => panic!("expected outcome_unknown Outcome, got {other:?}"),
+        }
+        let _ = stop_tx.send(());
+    };
+    tokio::join!(daemon, client_side);
+    let _ = std::fs::remove_dir_all(&dir);
+}

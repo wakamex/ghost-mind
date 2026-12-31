@@ -2483,11 +2483,47 @@ impl ArbiterState {
         let parsing = || format!("parsing arbiter state {}", path.display());
         let mut state: Value = serde_json::from_str(&raw).with_context(parsing)?;
         // A goal that this version cannot read goes alone, so that the missions that are done stay known.
+        // Record a terminal `outcome_unknown` outcome for any dropped script `order_id` so the next
+        // `Poll` does not answer `order_unknown` and make the caller send the job a second time.
+        let mut dropped_orders: Vec<(String, Option<String>)> = Vec::new();
         if let Some(goals) = state.get_mut("goals").and_then(Value::as_array_mut) {
             goals.iter_mut().filter_map(|goal| goal.get_mut("goal")).for_each(delegate_old_kinds);
-            goals.retain(|goal| ActiveGoal::deserialize(goal).is_ok());
+            goals.retain(|goal| {
+                if ActiveGoal::deserialize(goal).is_ok() {
+                    return true;
+                }
+                if let Some(order_id) = goal["order_id"].as_str().filter(|id| !id.is_empty()) {
+                    let script_id = goal["script_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    dropped_orders.push((order_id.to_owned(), script_id));
+                }
+                false
+            });
         }
         let mut loaded: Self = serde_json::from_value(state).with_context(parsing)?;
+        for (order_id, script_id) in dropped_orders {
+            if !loaded.order_outcomes.contains_key(&order_id) {
+                crate::script_ipc::record_outcome_tracked(
+                    &mut loaded.order_outcomes,
+                    &mut loaded.pruned_order_ids,
+                    crate::script_ipc::OrderOutcome {
+                        order_id,
+                        state: crate::script_ipc::OrderState::Failed,
+                        done: false,
+                        reason: "outcome_unknown".to_owned(),
+                        text: "saved goal could not be read after a gmind version change".to_owned(),
+                        step: -1,
+                        detail: None,
+                        recorded_ms: now_ms(),
+                    },
+                );
+            }
+            if let Some(script_id) = script_id.as_deref() {
+                loaded.refresh_script_claim_after_order(script_id);
+            }
+        }
         loaded.breaks_off_from = loaded.breaks_off_from.filter(|id| !id.is_empty());
         for goal in &mut loaded.goals {
             mark_recovered_in_flight(&mut goal.goal);
@@ -7698,5 +7734,96 @@ pub(crate) mod tests {
             !proposals.iter().any(|p| matches!(p.command, ShipCommand::Undock)),
             "Hold-only backup with no destination must not undock needlessly: {proposals:?}"
         );
+    }
+
+    #[test]
+    fn arbiter_state_load_records_outcome_for_unreadable_dropped_script_goal() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmind-arbiter-dropped-order-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon_state.json");
+
+        // One readable wait goal, one unreadable script goal (e.g. a step from another version),
+        // one unreadable script goal whose outcome is already recorded, and one unreadable stack
+        // goal with no order_id.
+        let mut state = ArbiterState::default();
+        state.completed_missions.insert("kept-done:abc".into());
+        state.order_outcomes.insert(
+            "already-recorded#1".into(),
+            crate::script_ipc::OrderOutcome::done("already-recorded#1", "already done", 1, None),
+        );
+        let mut json = serde_json::to_value(&state).unwrap();
+        json["goals"] = json!([
+            {
+                "id": "readable-wait",
+                "priority": 1,
+                "goal": {"kind": "wait_until", "until_ms": 9999999999999u64}
+            },
+            {
+                "id": "dropped-script-order",
+                "priority": 1,
+                "order_id": "haul#100",
+                "script_id": "coordinator",
+                "goal": {
+                    "kind": "delegated_step",
+                    "step": {"do": "future_flight_step_v99", "to": "home"}
+                }
+            },
+            {
+                "id": "dropped-with-existing-outcome",
+                "priority": 1,
+                "order_id": "already-recorded#1",
+                "script_id": "coordinator",
+                "goal": {
+                    "kind": "delegated_step",
+                    "step": {"do": "future_flight_step_v99", "to": "point"}
+                }
+            },
+            {
+                "id": "dropped-stack-mission",
+                "priority": 2,
+                "goal": {
+                    "kind": "delegated_step",
+                    "step": {"do": "future_flight_step_v99", "to": "shade"}
+                }
+            }
+        ]);
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+        let mut loaded = ArbiterState::load(&path).unwrap();
+        assert_eq!(loaded.goals.len(), 1, "only the readable goal must remain");
+        assert_eq!(loaded.goals[0].id, "readable-wait");
+        assert!(loaded.completed_missions.contains("kept-done:abc"));
+
+        let outcome = loaded
+            .order_outcomes
+            .get("haul#100")
+            .expect("dropped script goal order_id must get a recorded outcome");
+        assert!(!outcome.done);
+        assert_eq!(outcome.state, crate::script_ipc::OrderState::Failed);
+        assert_eq!(outcome.reason, "outcome_unknown");
+        assert_eq!(outcome.step, -1);
+
+        let existing = loaded.order_outcomes.get("already-recorded#1").unwrap();
+        assert!(existing.done, "existing outcome must not be overwritten");
+        assert_eq!(
+            loaded.order_outcomes.len(),
+            2,
+            "dropped stack goal without order_id must not create an outcome"
+        );
+
+        // Persisting and reloading keeps the recorded outcome.
+        loaded.file = Some(path.clone());
+        loaded.save().unwrap();
+        let reloaded = ArbiterState::load(&path).unwrap();
+        assert_eq!(
+            reloaded.order_outcomes.get("haul#100").map(|o| o.reason.as_str()),
+            Some("outcome_unknown")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
