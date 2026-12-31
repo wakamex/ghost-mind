@@ -5304,9 +5304,11 @@ impl Drill<'_> {
     /// Leaps to `point`. Whether the Leap engaged, which it has to for the drill to back off again.
     pub async fn leap_to(&mut self, client: &mut impl GhostClient, point: Vec3, ctx: &mut ExecContext<'_>) -> bool {
         self.leaps = false;
-        if let Ok(leap) = resolve_ability(client, "Leap").await
-            && let Some(module) = leap.module_id
-        {
+        let module = match crate::exec::leap::kept_online_leap_id(client, None, None) {
+            Some(id) => Some(id),
+            None => resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id),
+        };
+        if let Some(module) = module {
             let [x, y, z] = point;
             let flight = json!({"ball_id": 0, "x": x, "y": y, "z": z, "distance": 500.0, "go_around": false});
             let _ = order_flight(client, flight).await;
@@ -5337,7 +5339,10 @@ impl Drill<'_> {
         let line = normalize(sub(sight.target, from)).unwrap_or([1.0, 0.0, 0.0]);
         let square = |way: Vec3| normalize(sub(way, scale(line, dot(way, line))));
         let way = self.crossed.and_then(|(way, _)| square(scale(way, -1.0))).or_else(|| perpendicular(line));
-        let module = resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id);
+        let module = match crate::exec::leap::kept_online_leap_id(client, None, None) {
+            Some(id) => Some(id),
+            None => resolve_ability(client, "Leap").await.ok().and_then(|leap| leap.module_id),
+        };
         let (Some(way), Some(module)) = (way, module) else {
             return Err("the ship has no Leap to cross the line with".into());
         };

@@ -9818,6 +9818,16 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::FlyToPoint { point, distance, activate_leap: true, into_shade, .. } => {
                 self.escape_route = None;
                 if let Some(id) = world.fitted_leap_id.clone() {
+                    // Never await trim_extra_online_leaps on an escape (switching off 8-15 spare
+                    // Leaps costs 10-30 s in sun or under fire). Pick from Kept::online_leaps /
+                    // Kept::leaps_trimmed with zero RPCs so an escape never picks a Leap that a
+                    // recent trim switched off or a remembered Leap whose Section was detached.
+                    let id = crate::exec::leap::kept_online_leap_id(
+                        self.client,
+                        world.snap.ship_ball_id.as_deref(),
+                        Some(id.clone()),
+                    )
+                    .unwrap_or(id);
                     let is_attacked = !world.snap.aggressors.is_empty();
                     let leg = if self.escape.leaps_on || close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
                         LeapLeg::away(self.client, id, *point, &self.options).await
@@ -10582,6 +10592,7 @@ fn is_permanent_leap_refusal(err: &anyhow::Error) -> bool {
         || lower.contains("no_booster")
         || lower.contains("no booster")
         || lower.contains("moduleoffline")
+        || lower.contains("is offline")
         || lower.contains("not online")
         || lower.contains("module not found")
 }
@@ -10630,6 +10641,12 @@ impl LeapUnderWay {
                     &ended,
                     Ok(LegState::Refused(err)) if is_permanent_leap_refusal(err)
                 );
+                if permanent_refusal
+                    && let Some(mut kept) = client.kept()
+                {
+                    kept.leaps_trimmed = None;
+                    kept.online_leaps = None;
+                }
                 if let Ok(LegState::Refused(err)) = &ended {
                     options.log_decision("leap_activate_error", json!({"error": format!("{err:#}")}));
                 }

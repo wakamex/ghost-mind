@@ -2174,6 +2174,7 @@ async fn build_live_world_state_inner(
             kept.turn_radius_m = Some(told);
         }
     }
+    let fresh_mods = mods.is_some();
     if let Some(c) = cache.as_deref_mut() {
         if let Some(mods) = mods {
             c.record_modules(mods);
@@ -2187,6 +2188,12 @@ async fn build_live_world_state_inner(
         ws.ship_params.online_boosters = parsed.online_boosters;
         if parsed.estimated_leap_speed_mps > ws.ship_params.leap_speed_mps {
             ws.ship_params.leap_speed_mps = parsed.estimated_leap_speed_mps;
+        }
+        if fresh_mods
+            && let Some(id) = snapshot.ship_ball_id.as_ref()
+            && let Some(mut kept) = client.kept()
+        {
+            kept.online_leaps = Some((id.clone(), parsed.online_leap_ids));
         }
     }
     if extras

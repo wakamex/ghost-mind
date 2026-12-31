@@ -85,6 +85,18 @@ pub struct Kept {
     pub ships: HashMap<String, Value>,
     /// The ball id of the ship that last leapt, and how fast its Leap was in m/s.
     pub leap: Option<(String, f64)>,
+    /// The ball id of the ship that last released a Leap, and the measured delay (s) from the
+    /// release order until `max_speed` fell back below leaping speed.
+    pub leap_release_s: Option<(String, f64)>,
+    /// The ball id of the ship whose fitted modules were last freshly read or trimmed, and the
+    /// exact module ids of its online Leap engines (each extra online Leap adds ~0.16 s to release
+    /// delay). Written only from fresh `list_modules` fetches and `trim_extra_online_leaps`, never
+    /// from stale cached module lists.
+    pub online_leaps: Option<(String, Vec<u64>)>,
+    /// Last `trim_extra_online_leaps` result `(ship_ball_id, online_leap_ids, preferred_leap_id)`
+    /// so untrimmable multi-Leap ships (no links reported or refused switch) are not re-queried on
+    /// every leg until their set of online Leap module ids changes.
+    pub leaps_trimmed: Option<(String, Vec<u64>, Option<u64>)>,
     /// The ball id of the ship whose Sections the game last listed, and the reach of its root Section (m), by which it
     /// turns.
     pub turn_radius_m: Option<(String, f64)>,

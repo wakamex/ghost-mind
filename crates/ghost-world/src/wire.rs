@@ -16,6 +16,8 @@ pub struct FittedModulesSummary {
     pub weapon_module_id: Option<Value>,
     pub weapon_range_m: f64,
     pub has_online_leap: bool,
+    pub online_leap_engines: usize,
+    pub online_leap_ids: Vec<u64>,
     pub online_boosters: usize,
     pub estimated_leap_speed_mps: f64,
     pub has_casting_gear: bool,
@@ -24,12 +26,12 @@ pub struct FittedModulesSummary {
     pub stranded: bool,
 }
 
-fn is_leap_engine_name(name: &str) -> bool {
+pub fn is_leap_engine_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "leap" || (lower.contains("leap") && !lower.contains("booster"))
 }
 
-fn is_leap_booster_name(name: &str) -> bool {
+pub fn is_leap_booster_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("leap") && lower.contains("booster")
 }
@@ -105,6 +107,10 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
 
         if online && is_leap_engine_name(ty) {
             online_leap_engine = true;
+            summary.online_leap_engines += 1;
+            if let Some(mid_u64) = m["module_id"].as_u64() {
+                summary.online_leap_ids.push(mid_u64);
+            }
             if summary.leap_module_id.is_none() || ty.eq_ignore_ascii_case("Leap") {
                 summary.leap_module_id = mid.clone();
             }

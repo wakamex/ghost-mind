@@ -10,7 +10,8 @@ use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, veri
 use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{
-    Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around, look_around_width, shut_off,
+    Around, LONGEST_LOOK_M, LeapLeg, LegState, RELEASE_DELAY_S, coast_tau_s, leap_release_delay_s,
+    leap_shortest_push_m, look_around, look_around_width, shut_off, trim_extra_online_leaps,
 };
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
@@ -1685,6 +1686,7 @@ async fn travel_styled_inner(
         let mut recharging_for_mps: Option<f64> = None;
         let mut can_brake = false;
         let mut live_shade_points: Vec<Vec3> = Vec::new();
+        let mut release_delay_s = RELEASE_DELAY_S;
         if beside.is_some() || leap_m >= effective_min_leap_m {
             let (ws, chain_state) =
                 evaluate_guard_chain(client, &snap, ctx.baseline_hull_damage, None, ctx.options)
@@ -1917,8 +1919,21 @@ async fn travel_styled_inner(
             let leap_mps = ws.ship_params.leap_speed_mps;
             let mut why_not = "no Leap online";
             if ws.ship_params.has_online_leap {
-                if capacitor_missing_mj(&snap, leap_m, leap_mps, ctx.options) <= 0.0 {
-                    leap_id = resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id);
+                let trimmed = trim_extra_online_leaps(client, snap.ship_ball_id.as_deref(), ctx.options).await;
+                release_delay_s = leap_release_delay_s(client, snap.ship_ball_id.as_deref());
+                let shortest_push_m = leap_shortest_push_m(leap_mps, release_delay_s);
+                let overshoots_target = if leaps_used > 0 {
+                    shortest_push_m > leap_m + gap_m
+                } else {
+                    shortest_push_m > leap_m + gap_m.max(1_000.0)
+                };
+                if !style.require_leap && overshoots_target {
+                    why_not = "shortest Leap push would overshoot target; flying on engines";
+                } else if capacitor_missing_mj(&snap, leap_m, leap_mps, ctx.options) <= 0.0 {
+                    leap_id = match trimmed.leap_id {
+                        Some(id) => Some(id),
+                        None => resolve_ability(client, "Leap").await.ok().and_then(|a| a.module_id),
+                    };
                     leap_speed_mps = Some(leap_mps);
                     // The ship keeps the charge that an escape needs, even if it gets none on the way.
                     let left_mj = snap.capacitor - LEAP_MJ_PER_S * leap_m / leap_mps - BRAKE_MJ;
@@ -1992,7 +2007,20 @@ async fn travel_styled_inner(
                         .with_rear_wall_guard(),
                 )
             }
-            (Some(id), None) => Some(LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await),
+            (Some(id), None) => {
+                let mut leg = LeapLeg::toward(client, id, leg_target, gap_m, ctx.options).await;
+                if release_delay_s > RELEASE_DELAY_S + 0.05
+                    && let Some(real_mps) = client.kept().and_then(|k| {
+                        k.leap
+                            .as_ref()
+                            .filter(|(ball, _)| snap.ship_ball_id.as_deref() == Some(ball.as_str()))
+                            .map(|(_, mps)| *mps)
+                    })
+                {
+                    leg = leg.with_leap_speed(real_mps);
+                }
+                Some(leg)
+            }
             (None, _) => None,
         };
         if let Some(ref mut leap) = leap {
@@ -4028,6 +4056,89 @@ mod tests {
             norm(sub(approach_creche.position, entrance_pt)) <= 200.0,
             "expected arrival 500 m before entrance, ended {:.0} m off",
             norm(sub(approach_creche.position, entrance_pt))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_leap_release_is_measured_and_short_travel_uses_engines() {
+        // Proof for #75: ship with released_s = 2.5 s and 10.9 s coasting time traveling to a
+        // target 5 km away arrives with at most one Leap past it, records the measured release
+        // delay in Kept, and flies a second 5 km hop purely on engines.
+        for (tag, leap_mps) in [("fast_leap", 7_000.0), ("heavy_ship_leap", 3_300.0)] {
+            let start = [500_000.0, 0.0, 0.0];
+            let target = [500_000.0, 0.0, 5_000.0];
+            let mut game = LeapGame::new(start, target, 0.0);
+            game.sunny_k = 100.0;
+            game.sun_k = 100.0;
+            game.mass_kg = 10.9 / 2.1e-6;
+            game.released_s = 2.5;
+            game.set_leap_speed(leap_mps);
+
+            let options = RunOptions::default();
+            let mut ctx = ExecContext::new(0.0, &options);
+            travel_point_fast(&mut game, target, 200.0, &mut ctx)
+                .await
+                .unwrap_or_else(|e| panic!("{tag}: first 5 km travel failed: {e:#}"));
+            assert!(
+                norm(sub(game.position, target)) <= 250.0,
+                "{tag}: did not arrive at 5 km target, pos={:?}",
+                game.position
+            );
+            assert_eq!(
+                game.engaged.len(),
+                1,
+                "{tag}: expected 1 Leap past target before measuring slow release, got {} ({:?})",
+                game.engaged.len(),
+                game.engaged
+            );
+            let measured = game
+                .kept()
+                .and_then(|k| k.leap_release_s.as_ref().map(|(_, s)| *s))
+                .expect("slow release delay must be measured and saved in Kept");
+            assert!(
+                (2.0..=3.5).contains(&measured),
+                "{tag}: measured release delay {measured:.2} s outside expected 2.0..=3.5 s range"
+            );
+
+            // Second 5 km travel on the same ship now knows its release delay and flies on engines
+            // with zero Leaps.
+            let leaps_before = game.engaged.len();
+            let next_target = [500_000.0, 0.0, 10_000.0];
+            let mut ctx2 = ExecContext::new(0.0, &options);
+            travel_point_fast(&mut game, next_target, 200.0, &mut ctx2)
+                .await
+                .unwrap_or_else(|e| panic!("{tag}: second 5 km travel failed: {e:#}"));
+            assert!(
+                norm(sub(game.position, next_target)) <= 250.0,
+                "{tag}: did not arrive at second 5 km target, pos={:?}",
+                game.position
+            );
+            assert_eq!(
+                game.engaged.len(),
+                leaps_before,
+                "{tag}: second 5 km hop must fly on engines once release delay is known"
+            );
+        }
+
+        // With a normal 0.12 s release delay, a 20 km travel Leaps cleanly and does not inflate
+        // the ship's release delay above RELEASE_DELAY_S.
+        let start = [500_000.0, 0.0, 0.0];
+        let target = [500_000.0, 0.0, 20_000.0];
+        let mut fast = LeapGame::new(start, target, 0.0);
+        fast.sunny_k = 100.0;
+        fast.sun_k = 100.0;
+        fast.released_s = 0.12;
+        let options = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &options);
+        travel(&mut fast, &spot(target), 200.0, None, None, &mut ctx)
+            .await
+            .expect("normal 0.12 s release travel must succeed");
+        assert!(norm(sub(fast.position, target)) <= 250.0);
+        assert_eq!(fast.engaged.len(), 1, "20 km travel with 0.12 s release should use 1 Leap");
+        let delay = leap_release_delay_s(&mut fast, Some("self-1"));
+        assert!(
+            delay <= 0.25,
+            "0.12 s release must not inflate release delay estimate, got {delay:.2} s"
         );
     }
 }

@@ -4569,6 +4569,372 @@ async fn escape_while_docked_undocks_first_and_flies_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn escape_with_three_untrimmed_leaps_activates_without_trim_rpcs() {
+    // Regression test for #75: with 3 online Leaps and nothing trimmed yet, an escape must
+    // engage Leap immediately without awaiting list_module_links or set_module_online first.
+    struct RecordRpcCalls {
+        inner: LeapGame,
+        calls: Vec<String>,
+    }
+    impl GhostClient for RecordRpcCalls {
+        type Beside = <LeapGame as GhostClient>::Beside;
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.inner.beside().await
+        }
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            self.calls.push(command.to_owned());
+            self.inner.call(command, arguments).await
+        }
+        async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+            for (cmd, _) in calls {
+                self.calls.push((*cmd).to_owned());
+            }
+            self.inner.call_batch(calls).await
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.inner.kept()
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            self.inner.since_landing()
+        }
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.inner.recent_events(name, within)
+        }
+        fn set_harmless(&self, ships: HashSet<String>) {
+            self.inner.set_harmless(ships);
+        }
+        fn is_in_front(&self) -> Option<bool> {
+            self.inner.is_in_front()
+        }
+        fn holds_lease(&self) -> bool {
+            self.inner.holds_lease()
+        }
+        async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+            self.inner.try_claim(controller_id, ttl_seconds).await
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.inner.release().await
+        }
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.inner.wait_event(names, timeout).await
+        }
+    }
+
+    let mut game = game_beside_an_armilla();
+    let mut modules = game.fitted();
+    modules.insert(
+        0,
+        json!({"module_id": 902, "name": "Leap", "type_name": "Leap", "online": true}),
+    );
+    modules.insert(
+        0,
+        json!({"module_id": 901, "name": "Leap", "type_name": "Leap", "online": true}),
+    );
+    game.mock.set_default("list_modules", json!({"modules": modules}));
+
+    let signals = Arc::clone(&game.signals);
+    let mut client = RecordRpcCalls { inner: game, calls: Vec::new() };
+    let (dir, mut cfg) = in_folder("escape_three_untrimmed_leaps");
+    cfg.tick_interval = Duration::from_secs(1);
+    cfg.max_ticks = 15;
+    let options = RunOptions::by(LocalOverlay::default());
+    Box::pin(run_arbiter_daemon_session(
+        &mut client,
+        &cfg,
+        &options,
+        0,
+        signals,
+        LeaseHeartbeat::new(),
+    ))
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        client
+            .inner
+            .kept()
+            .and_then(|k| k.online_leaps.as_ref().map(|(_, ids)| ids.len())),
+        Some(3),
+        "session must have observed all 3 online Leaps"
+    );
+    assert!(
+        client
+            .inner
+            .kept()
+            .is_some_and(|k| k.leaps_trimmed.is_none()),
+        "escape must leave leaps_trimmed untouched"
+    );
+    let activate_idx = client
+        .calls
+        .iter()
+        .position(|c| c == "activate_module")
+        .expect("escape must activate Leap");
+    let before = &client.calls[..activate_idx];
+    assert!(
+        !before.iter().any(|c| c == "list_module_links"),
+        "escape must not call list_module_links before activate_module: {before:?}"
+    );
+    assert!(
+        !before.iter().any(|c| c == "set_module_online"),
+        "escape must not call set_module_online before activate_module: {before:?}"
+    );
+    assert!(
+        !client.inner.engaged.is_empty(),
+        "escape Leap must actually engage"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn escape_after_trim_and_after_detached_leap_uses_online_leap_immediately() {
+    // Regression tests for #75:
+    // 1) Attacked right after travel trims spare Leaps 901/902 off (keeping linked 102) while the
+    //    session's 60-tick module cache still holds 902 as fitted_leap_id: escape must immediately
+    //    activate 102 and never try offlined 901/902.
+    // 2) Remembered leaps_trimmed points at a Leap (901) whose Section was detached while only
+    //    Leap 102 is fitted and online: escape must immediately activate 102 and never try 901.
+    // 3) Live game error wording ("The module is offline: set_module_online first") counts as a
+    //    permanent refusal so stale caches refresh on the first refusal.
+    assert!(is_permanent_leap_refusal(&anyhow::anyhow!(
+        "The module is offline: set_module_online first"
+    )));
+
+    struct SpareLeapsClient {
+        inner: LeapGame,
+        modules: Vec<Value>,
+        activated: Vec<u64>,
+        offlined: Vec<u64>,
+        raid_on_trim: bool,
+    }
+    impl GhostClient for SpareLeapsClient {
+        type Beside = <LeapGame as GhostClient>::Beside;
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.inner.beside().await
+        }
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            let id = arguments["module_id"].as_u64();
+            if command == "set_module_online" {
+                if let Some(mid) = id {
+                    for m in &mut self.modules {
+                        if m["module_id"].as_u64() == Some(mid) {
+                            m["online"] = arguments["online"].clone();
+                        }
+                    }
+                    if arguments["online"] == json!(false) {
+                        self.offlined.push(mid);
+                    }
+                }
+                self.inner
+                    .mock
+                    .set_default("list_modules", json!({"modules": self.modules}));
+                self.inner
+                    .mock
+                    .set_default("set_module_online", json!({"ok": true}));
+                if self.raid_on_trim {
+                    self.inner.attackers = vec!["Armilla"];
+                    self.inner.corruption = Some(Corruption::default());
+                }
+            }
+            if command == "list_module_links" {
+                let role = if arguments["source_id"] == json!(102) {
+                    "linked"
+                } else {
+                    "full"
+                };
+                let links: Vec<Value> = self
+                    .modules
+                    .iter()
+                    .filter(|m| {
+                        m["type_name"]
+                            .as_str()
+                            .is_some_and(|n| n.contains("Booster"))
+                    })
+                    .map(|m| json!({"module_id": m["module_id"], "role": role}))
+                    .collect();
+                return Ok(json!({"modules": links}));
+            }
+            if command == "activate_module" {
+                if let Some(mid) = id {
+                    self.activated.push(mid);
+                }
+                if !self
+                    .modules
+                    .iter()
+                    .any(|m| m["module_id"].as_u64() == id && m["online"] == json!(true))
+                {
+                    return Err(anyhow::anyhow!(GameError::new(
+                        -32000,
+                        "game_error",
+                        "The module is offline: set_module_online first"
+                    )));
+                }
+            }
+            self.inner.call(command, arguments).await
+        }
+        async fn call_batch(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+            self.inner.call_batch(calls).await
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.inner.kept()
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            self.inner.since_landing()
+        }
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.inner.recent_events(name, within)
+        }
+        fn set_harmless(&self, ships: HashSet<String>) {
+            self.inner.set_harmless(ships);
+        }
+        fn is_in_front(&self) -> Option<bool> {
+            self.inner.is_in_front()
+        }
+        fn holds_lease(&self) -> bool {
+            self.inner.holds_lease()
+        }
+        async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+            self.inner.try_claim(controller_id, ttl_seconds).await
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.inner.release().await
+        }
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.inner.wait_event(names, timeout).await
+        }
+    }
+
+    // Case 1: travel trims 901 & 902 off (keeping linked 102), attack starts immediately while
+    // session module cache still lists 902 last.
+    {
+        let mut game = game_beside_an_armilla();
+        let begins = game.position;
+        let mut modules = game.fitted();
+        let at = modules
+            .iter()
+            .position(|m| m["module_id"] == json!(102))
+            .unwrap();
+        modules.insert(
+            at + 1,
+            json!({"module_id": 901, "type_name": "Leap", "online": true, "slot_online": true}),
+        );
+        modules.insert(
+            at + 2,
+            json!({"module_id": 902, "type_name": "Leap", "online": true, "slot_online": true}),
+        );
+        game.attackers = vec![];
+        game.corruption = None;
+        game.mock
+            .set_default("list_modules", json!({"modules": modules}));
+        let signals = Arc::clone(&game.signals);
+        let mut client = SpareLeapsClient {
+            inner: game,
+            modules,
+            activated: Vec::new(),
+            offlined: Vec::new(),
+            raid_on_trim: true,
+        };
+        let (dir, mut cfg) = in_folder("escape_right_after_trim");
+        cfg.tick_interval = Duration::from_secs(1);
+        cfg.max_ticks = 35;
+        put_on_stack(
+            &dir,
+            &json!([{"do": "travel", "point": add(begins, [0.0, 0.0, 40_000.0]), "gap": 200.0}])
+                .to_string(),
+        );
+        let options = RunOptions::by(LocalOverlay::default());
+        Box::pin(run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        ))
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            client.offlined,
+            vec![901, 902],
+            "travel trim must switch off unlinked spares 901 and 902"
+        );
+        assert!(
+            !client.activated.iter().any(|&id| id == 901 || id == 902),
+            "escape right after trim must never try offlined Leaps: {:?}",
+            client.activated
+        );
+        assert!(
+            client.activated.contains(&102),
+            "escape right after trim must activate linked Leap 102: {:?}",
+            client.activated
+        );
+        assert!(
+            client.inner.engaged.first().is_some_and(|(t, _)| *t < 20.0),
+            "escape right after trim must engage promptly, engaged={:?}",
+            client.inner.engaged
+        );
+        assert!(
+            norm(sub(client.inner.position, begins)) > 25_000.0,
+            "escape right after trim must get away (> 25 km)"
+        );
+    }
+
+    // Case 2: only Leap 102 is fitted and online, but Kept::leaps_trimmed remembers a detached
+    // Section's Leap 901.
+    {
+        let mut game = game_beside_an_armilla();
+        let begins = game.position;
+        let modules = game.fitted();
+        game.mock
+            .set_default("list_modules", json!({"modules": modules}));
+        game.kept().unwrap().leaps_trimmed =
+            Some(("self-1".to_owned(), vec![901], Some(901)));
+        let signals = Arc::clone(&game.signals);
+        let mut client = SpareLeapsClient {
+            inner: game,
+            modules,
+            activated: Vec::new(),
+            offlined: Vec::new(),
+            raid_on_trim: false,
+        };
+        let (dir, mut cfg) = in_folder("escape_stale_detached_leap");
+        cfg.tick_interval = Duration::from_secs(1);
+        cfg.max_ticks = 25;
+        let options = RunOptions::by(LocalOverlay::default());
+        Box::pin(run_arbiter_daemon_session(
+            &mut client,
+            &cfg,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        ))
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !client.activated.contains(&901),
+            "escape must ignore stale detached Leap 901: {:?}",
+            client.activated
+        );
+        assert!(
+            client.activated.contains(&102),
+            "escape must activate online Leap 102: {:?}",
+            client.activated
+        );
+        assert!(
+            client.inner.engaged.first().is_some_and(|(t, _)| *t < 15.0),
+            "escape with stale detached memory must engage promptly, engaged={:?}",
+            client.inner.engaged
+        );
+        assert!(
+            norm(sub(client.inner.position, begins)) > 25_000.0,
+            "escape with stale detached memory must get away (> 25 km)"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn shaded_ship_20km_outside_hollow_structure_leaps_toward_entrance_through_session() {
     let start = [1.0e9, 0.0, 0.0];
     let diag_dir = normalize([0.748, 0.354, -0.562]).unwrap();

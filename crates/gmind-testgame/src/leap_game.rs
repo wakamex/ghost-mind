@@ -670,6 +670,10 @@ pub struct LeapGame {
     pub pushes_on_s: f64,
     /// From when a Leap engages until the game answers the order for it. The live one took 0.08 to 0.31 s.
     pub engaged_s: f64,
+    /// How long after a release order (`deactivate_module` / `stop`) the Leap keeps pushing before
+    /// `max_speed` drops back to sublight (~0.16 s per online Leap on merged ships; 0.0 by default).
+    pub released_s: f64,
+    release_at_s: Option<f64>,
     pub capacitor_mj: f64,
     /// What the generator gives, in MW.
     pub generator_mw: f64,
@@ -1144,6 +1148,8 @@ impl LeapGame {
             late_reply_s: 0.0,
             pushes_on_s: 0.0,
             engaged_s: 0.19,
+            released_s: 0.0,
+            release_at_s: None,
             capacitor_mj: 250.0,
             generator_mw: 16.6,
             held: false,
@@ -1896,9 +1902,21 @@ impl LeapGame {
         self.later = (0..600).map(|n| (f64::from(n) / 10.0, starve)).collect();
     }
 
-    fn end_leap(&mut self) {
+    fn finish_leap(&mut self) {
         if self.leaping() {
+            self.release_at_s = None;
             self.released.push((self.time_s, self.position));
+        }
+    }
+
+    fn end_leap(&mut self) {
+        if !self.leaping() {
+            return;
+        }
+        if self.released_s <= 0.0 {
+            self.finish_leap();
+        } else {
+            self.release_at_s.get_or_insert(self.time_s + self.released_s);
         }
     }
 
@@ -1925,7 +1943,7 @@ impl LeapGame {
         if self.leaping() {
             self.capacitor_mj -= 2.0 * STEP_S;
             if self.capacitor_mj <= 0.0 {
-                self.end_leap();
+                self.finish_leap();
             }
         }
     }
@@ -1977,6 +1995,9 @@ impl LeapGame {
         let tau = self.mass_kg * 2.1e-6;
         for _ in 0..(seconds / STEP_S).round() as usize {
             self.time_s += STEP_S;
+            if self.release_at_s.is_some_and(|at| self.time_s + STEP_S / 2.0 >= at) {
+                self.finish_leap();
+            }
             let mut push = [0.0; 3];
             let by_rules = if self.guided.is_none() && !self.assisted {
                 Some(self.flyer.unwrap_or_else(|| Flyer {
@@ -1999,7 +2020,7 @@ impl LeapGame {
                 push = scale(self.nose, self.leap_mps);
                 self.capacitor_mj -= 2.0 * STEP_S;
                 if self.capacitor_mj <= 0.0 {
-                    self.end_leap();
+                    self.finish_leap();
                 }
             } else if self.guided.is_some() && self.time_s >= self.sets_off_s && self.blocked > 0 {
                 self.blocked -= 1;

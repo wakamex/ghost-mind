@@ -72,8 +72,14 @@ const COAST_LOOK: Duration = Duration::from_secs(1);
 const HOLD_LOOK_S: f64 = 2.0;
 /// A release due within this time is waited for in place, because a late look at 7 km/s overshoots.
 const RELEASE_HORIZON_S: f64 = 2.5;
-/// Time for a release to take effect: 0.10 to 0.16 s over six Leaps of the live ship.
-const RELEASE_DELAY_S: f64 = 0.11;
+/// Time for a release to take effect: 0.10 to 0.16 s over six Leaps of the live ship with one
+/// online Leap module.
+pub const RELEASE_DELAY_S: f64 = 0.11;
+/// Extra release delay (s) per additional online Leap module beyond the first (merged multi-section
+/// ships step through each online Leap sequentially on release).
+pub const EXTRA_LEAP_RELEASE_S: f64 = 0.16;
+/// Upper sanity bound (s) on a measured Leap release delay stored in `Kept`.
+const MAX_MEASURED_RELEASE_S: f64 = 10.0;
 /// How much longer a Leap pushes than from the game's answer to the order that starts it until the order that ends it:
 /// 0.31 s within 0.05 s, over the Leaps back of the live ship.
 const PUSH_BESIDE_S: f64 = 0.31;
@@ -115,6 +121,341 @@ enum Phase {
     Turn,
     Hold,
     Coast,
+}
+
+/// Baseline release delay (s) estimated from how many Leap engines are online.
+pub fn estimate_release_delay_s(online_leaps: usize) -> f64 {
+    RELEASE_DELAY_S + EXTRA_LEAP_RELEASE_S * online_leaps.saturating_sub(1) as f64
+}
+
+/// Effective release delay (s) for the current ship: uses the measured delay from the ship's
+/// `Kept` record when available, otherwise estimates from the number of online Leap modules.
+pub fn leap_release_delay_s(client: &mut impl GhostClient, ship_ball_id: Option<&str>) -> f64 {
+    let Some(kept) = client.kept() else {
+        return RELEASE_DELAY_S;
+    };
+    let matches_ship = |id: &str| ship_ball_id.is_none_or(|want| want == id);
+    if let Some((ref id, measured)) = kept.leap_release_s
+        && matches_ship(id)
+        && measured.is_finite()
+        && measured > 0.0
+    {
+        return measured.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S);
+    }
+    let online_leaps = kept
+        .online_leaps
+        .as_ref()
+        .filter(|(id, _)| matches_ship(id))
+        .map_or(1, |(_, ids)| ids.len());
+    estimate_release_delay_s(online_leaps)
+}
+
+/// Shortest effective Leap push duration (s) given `release_delay_s`.
+pub fn leap_min_push_s(release_delay_s: f64) -> f64 {
+    PUSH_BESIDE_S + (release_delay_s - RELEASE_DELAY_S).max(0.0)
+}
+
+/// Distance (m) that the shortest possible Leap push + coast carries the ship from rest.
+/// Because exponential coasting cancels `tau_s`, push + full coast equals `leap_mps * min_push_s`.
+pub fn leap_shortest_push_m(leap_mps: f64, release_delay_s: f64) -> f64 {
+    leap_mps.max(0.0) * leap_min_push_s(release_delay_s)
+}
+
+/// Extracts module IDs explicitly linked to `source_id` from a `list_module_links` reply.
+fn linked_target_ids(links_val: &Value, source_id: u64) -> Vec<u64> {
+    let mut linked = Vec::new();
+    let entries = links_val["modules"]
+        .as_array()
+        .or_else(|| links_val["links"].as_array())
+        .or_else(|| links_val.as_array());
+    for entry in entries.into_iter().flatten() {
+        let role_linked = ["role", "link_mode", "state", "status"]
+            .into_iter()
+            .any(|k| entry[k].as_str().is_some_and(|v| v.eq_ignore_ascii_case("linked")));
+        if let Some(mid) = entry["module_id"].as_u64()
+            && role_linked
+            && mid != source_id
+            && !linked.contains(&mid)
+        {
+            linked.push(mid);
+        }
+        if entry["module_id"].as_u64() == Some(source_id)
+            && let Some(ports) = entry["ports"].as_array()
+        {
+            for port in ports {
+                for key in ["linked", "modules", "targets"] {
+                    for item in port[key].as_array().into_iter().flatten() {
+                        let mid = item
+                            .as_u64()
+                            .or_else(|| item["module_id"].as_u64())
+                            .or_else(|| item["target_id"].as_u64());
+                        if let Some(mid) = mid
+                            && mid != source_id
+                            && !linked.contains(&mid)
+                        {
+                            linked.push(mid);
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(src), Some(dst)) = (entry["source_id"].as_u64(), entry["target_id"].as_u64()) {
+            let other = if src == source_id {
+                Some(dst)
+            } else if dst == source_id {
+                Some(src)
+            } else {
+                None
+            };
+            if let Some(mid) = other
+                && mid != source_id
+                && !linked.contains(&mid)
+            {
+                linked.push(mid);
+            }
+        }
+    }
+    linked
+}
+
+/// Result of [`trim_extra_online_leaps`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimmedLeaps {
+    /// Resulting count of online Leap engines after trimming.
+    pub remaining: usize,
+    /// Online Leap module ID to activate when trimming identified a preferred/linked Leap.
+    pub leap_id: Option<Value>,
+    /// Number of spare online Leap engines switched offline in this call.
+    pub offlined: usize,
+}
+
+/// Picks an online Leap module ID for immediate use (escapes and combat drills) with zero RPCs,
+/// consulting `Kept::online_leaps` and `Kept::leaps_trimmed`:
+/// - When `Kept::online_leaps` is known and non-empty for this ship:
+///   1. Returns `Kept::leaps_trimmed`'s preferred ID if it is still among `online_leaps`.
+///   2. Otherwise returns `fallback` if its numeric ID is among `online_leaps`.
+///   3. Otherwise returns the first ID in `online_leaps` (so a stale cached `fallback` switched
+///      off by an earlier trim is never chosen).
+/// - When `Kept::online_leaps` is unknown or empty for this ship, returns `fallback` unchanged.
+pub fn kept_online_leap_id<C: GhostClient>(
+    client: &mut C,
+    ship_ball_id: Option<&str>,
+    fallback: Option<Value>,
+) -> Option<Value> {
+    let Some(kept) = client.kept() else {
+        return fallback;
+    };
+    let matches_ship = |id: &str| ship_ball_id.is_none_or(|want| want == id);
+    let Some((ship_id, online_ids)) = kept
+        .online_leaps
+        .as_ref()
+        .filter(|(id, ids)| matches_ship(id) && !ids.is_empty())
+    else {
+        return fallback;
+    };
+    if let Some((_, _, Some(pref))) = kept
+        .leaps_trimmed
+        .as_ref()
+        .filter(|(id, _, _)| id == ship_id)
+        && online_ids.contains(pref)
+    {
+        return Some(Value::from(*pref));
+    }
+    if let Some(ref fb) = fallback
+        && fb.as_u64().is_some_and(|id| online_ids.contains(&id))
+    {
+        return fallback;
+    }
+    Some(Value::from(online_ids[0]))
+}
+
+/// Before choosing which Leap module to activate on a merged multi-section ship with multiple online
+/// Leap engines, leaves online only the Leaps explicitly linked to an online Leap Booster (or the
+/// first online Leap when no boosters are online) and switches unlinked spare Leaps offline (when
+/// `"ship"` scope is permitted).
+///
+/// Does nothing (zero extra RPCs) when `<= 1` Leap is online or when this `(ship, online_leaps)`
+/// set was already checked, and fails safe (leaves all Leaps online and logs the reason) if
+/// boosters are online but no explicit links are reported. Returns [`TrimmedLeaps`] including the
+/// online Leap ID to activate so callers never activate a module that was just switched offline.
+pub async fn trim_extra_online_leaps<C: GhostClient>(
+    client: &mut C,
+    ship_ball_id: Option<&str>,
+    options: &RunOptions,
+) -> TrimmedLeaps {
+    let matches_ship = |id: &str| ship_ball_id.is_none_or(|want| want == id);
+    let (cached_ship_id, cached_ids, cached_trim) = match client.kept() {
+        Some(kept) => {
+            let online = kept
+                .online_leaps
+                .as_ref()
+                .filter(|(id, _)| matches_ship(id))
+                .cloned();
+            let trimmed = kept
+                .leaps_trimmed
+                .as_ref()
+                .filter(|(id, _, _)| matches_ship(id))
+                .cloned();
+            (
+                online.as_ref().map(|(id, _)| id.clone()),
+                online.map(|(_, ids)| ids),
+                trimmed,
+            )
+        }
+        None => (None, None, None),
+    };
+    let cached_count = cached_ids.as_ref().map(Vec::len);
+    if let Some(ref ids) = cached_ids {
+        if ids.len() <= 1 {
+            return TrimmedLeaps {
+                remaining: ids.len(),
+                leap_id: ids.first().copied().map(Value::from),
+                offlined: 0,
+            };
+        }
+        if let Some((_, ref trimmed_ids, keep_id)) = cached_trim
+            && trimmed_ids == ids
+        {
+            return TrimmedLeaps {
+                remaining: ids.len(),
+                leap_id: keep_id.filter(|k| ids.contains(k)).map(Value::from),
+                offlined: 0,
+            };
+        }
+    }
+    let can_switch = options.allowed_scopes.is_empty()
+        || options.allowed_scopes.iter().any(|s| s == "ship");
+    if !can_switch {
+        return TrimmedLeaps {
+            remaining: cached_count.unwrap_or(1),
+            leap_id: None,
+            offlined: 0,
+        };
+    }
+    let Ok(modules_val) = client.call("list_modules", json!({})).await else {
+        return TrimmedLeaps {
+            remaining: cached_count.unwrap_or(1),
+            leap_id: None,
+            offlined: 0,
+        };
+    };
+    let root = modules_val.get("result").unwrap_or(&modules_val);
+    let Some(arr) = root.get("modules").and_then(Value::as_array) else {
+        return TrimmedLeaps {
+            remaining: cached_count.unwrap_or(1),
+            leap_id: None,
+            offlined: 0,
+        };
+    };
+    let mut online_leaps: Vec<u64> = Vec::new();
+    let mut online_boosters: HashSet<u64> = HashSet::new();
+    for m in arr {
+        if m["online"].as_bool() != Some(true) {
+            continue;
+        }
+        let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
+        let Some(mid) = m["module_id"].as_u64() else {
+            continue;
+        };
+        if ghost_world::wire::is_leap_engine_name(ty) {
+            online_leaps.push(mid);
+        } else if ghost_world::wire::is_leap_booster_name(ty) {
+            online_boosters.insert(mid);
+        }
+    }
+    let effective_ship_id = ship_ball_id.map(str::to_owned).or(cached_ship_id);
+    let record_trim = |client: &mut C, remaining_ids: Vec<u64>, keep_id: Option<u64>, cleared_release: bool| {
+        if let Some(mut kept) = client.kept() {
+            if let Some(ref id) = effective_ship_id {
+                kept.online_leaps = Some((id.clone(), remaining_ids.clone()));
+                kept.leaps_trimmed = Some((id.clone(), remaining_ids, keep_id));
+            }
+            if cleared_release {
+                kept.leap_release_s = None;
+            }
+        }
+    };
+    if online_leaps.len() <= 1 {
+        let keep_id = online_leaps.first().copied();
+        let remaining = online_leaps.len();
+        record_trim(client, online_leaps, keep_id, false);
+        return TrimmedLeaps { remaining, leap_id: keep_id.map(Value::from), offlined: 0 };
+    }
+    let mut keep_leaps: Vec<u64> = Vec::new();
+    if online_boosters.is_empty() {
+        // Without any online Leap Boosters, every online Leap is equivalent; keep only the first
+        // so spare Leaps do not add release delay or extra capacitor drain.
+        keep_leaps.push(online_leaps[0]);
+    } else {
+        for &leap_id in &online_leaps {
+            if let Ok(links_val) = client
+                .call("list_module_links", json!({"source_id": leap_id}))
+                .await
+                && linked_target_ids(&links_val, leap_id)
+                    .iter()
+                    .any(|tid| online_boosters.contains(tid))
+            {
+                keep_leaps.push(leap_id);
+            }
+        }
+        if keep_leaps.is_empty() {
+            let remaining = online_leaps.len();
+            record_trim(client, online_leaps, None, false);
+            options.log_decision(
+                "trim_extra_leaps",
+                json!({
+                    "before": remaining,
+                    "after": remaining,
+                    "reason": "no_booster_links_reported",
+                }),
+            );
+            return TrimmedLeaps {
+                remaining,
+                leap_id: None,
+                offlined: 0,
+            };
+        }
+    }
+    let mut offlined: Vec<u64> = Vec::new();
+    let mut failed: Vec<u64> = Vec::new();
+    for &leap_id in &online_leaps {
+        if !keep_leaps.contains(&leap_id) {
+            if client
+                .call("set_module_online", json!({"module_id": leap_id, "online": false}))
+                .await
+                .is_ok()
+            {
+                offlined.push(leap_id);
+            } else {
+                failed.push(leap_id);
+            }
+        }
+    }
+    let remaining_ids: Vec<u64> = online_leaps
+        .iter()
+        .copied()
+        .filter(|id| !offlined.contains(id))
+        .collect();
+    let remaining = remaining_ids.len();
+    let preferred_id = keep_leaps.first().copied();
+    record_trim(client, remaining_ids, preferred_id, !offlined.is_empty());
+    if !offlined.is_empty() || !failed.is_empty() {
+        options.log_decision(
+            "trim_extra_leaps",
+            json!({
+                "before": online_leaps.len(),
+                "after": remaining,
+                "kept": keep_leaps,
+                "offlined": offlined,
+                "failed": failed,
+            }),
+        );
+    }
+    TrimmedLeaps {
+        remaining,
+        leap_id: preferred_id.map(Value::from),
+        offlined: offlined.len(),
+    }
 }
 
 /// How slowly the ship loses speed when it coasts, in seconds.
@@ -309,6 +650,15 @@ pub struct LeapLeg {
     start: Option<(Instant, Vec3, f64)>,
     /// When the ship let go of the first Leap.
     let_go: Option<Instant>,
+    /// Expected release delay (s) from calling `release()` until `max_speed` drops below leaping.
+    release_delay_s: f64,
+    /// Sublight `max_speed` (m/s) observed in `Phase::Turn` before engaging the Leap so fast
+    /// sublight hulls (e.g. > 500 m/s) are not mistaken for still-leaping in `Phase::Coast`.
+    sublight_max_mps: f64,
+    /// When `release()` was called for this leg, and the last elapsed time (s) `max_speed` was still
+    /// at leaping speed so `Phase::Coast` can measure the real release delay.
+    release_ordered_at: Option<Instant>,
+    release_last_leaping_s: Option<f64>,
     phase: Phase,
     looks: u32,
     held: Patience,
@@ -358,6 +708,10 @@ impl LeapLeg {
             inertia_times: 1.0,
             start: None,
             let_go: None,
+            release_delay_s: RELEASE_DELAY_S,
+            sublight_max_mps: 0.0,
+            release_ordered_at: None,
+            release_last_leaping_s: None,
             phase: Phase::Turn,
             looks: 0,
             held: Patience::new(HELD_LOOKS, SOON),
@@ -388,6 +742,18 @@ impl LeapLeg {
     pub fn with_rear_wall_guard(mut self) -> Self {
         self.guard_rear_wall = true;
         self
+    }
+
+    /// Sets the ship's known Leap speed (m/s) so short holds can release immediately via `push_for`.
+    pub fn with_leap_speed(mut self, leap_mps: f64) -> Self {
+        if leap_mps.is_finite() && leap_mps >= LEAPING_MPS {
+            self.leap_mps = Some(leap_mps);
+        }
+        self
+    }
+
+    fn push_beside_s(&self) -> f64 {
+        leap_min_push_s(self.release_delay_s)
     }
 
     /// Ends the leg as soon as the coasting ship comes into `reach` and will rest inside it.
@@ -643,6 +1009,15 @@ impl LeapLeg {
                 if self.is_held {
                     return Ok(LegState::Ready);
                 }
+                if self.brake.is_none()
+                    && self.sublight_max_mps == 0.0
+                    && let Some(ms) = ship["max_speed"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1_500.0)
+                {
+                    self.sublight_max_mps = ms;
+                }
+                self.release_delay_s = leap_release_delay_s(client, ship["ball_id"].as_str());
                 let velocity = parse_vec3(&ship["velocity"]).unwrap_or_default();
                 let way = sub(self.target, position);
                 let hold_s = |leap_mps| leap_hold_left_s(way, velocity, forward, leap_mps, self.tau_s);
@@ -653,7 +1028,10 @@ impl LeapLeg {
                         Err(err) => self.coast_past(client, &format!("the Leap back was refused: {err:#}")).await,
                     });
                 }
-                if let Some(hold_s) = self.leap_mps.map(hold_s).filter(|hold_s| *hold_s < SHORT_PUSH_S) {
+                let way_short = sub(way, scale(forward, self.stop_short_m));
+                let short_hold_s = |leap_mps| leap_hold_left_s(way_short, velocity, forward, leap_mps, self.tau_s);
+                let short_cutoff_s = SHORT_PUSH_S.max(self.push_beside_s() + self.spare_s);
+                if let Some(hold_s) = self.leap_mps.map(short_hold_s).filter(|hold_s| *hold_s < short_cutoff_s) {
                     return match self.push_for(client, hold_s).await {
                         Ok(state) => Ok(state),
                         Err(err) => {
@@ -692,7 +1070,7 @@ impl LeapLeg {
                 let left_s = |leg: &Self, stop_short_m: f64| {
                     let way = sub(to_target, scale(forward, stop_short_m));
                     let hold_s = leap_hold_left_s(way, velocity, forward, leap_mps, leg.tau_s);
-                    hold_s - RELEASE_DELAY_S - leg.spare_s - read_at.elapsed().as_secs_f64()
+                    hold_s - leg.release_delay_s - leg.spare_s - read_at.elapsed().as_secs_f64()
                 };
                 let brake_s = |leg: &Self| {
                     let left_s = left_s(leg, leg.stop_short_m);
@@ -732,9 +1110,50 @@ impl LeapLeg {
                     return Ok(self.turn_back(client, Brake { rest, leap_mps }).await);
                 }
                 self.release(client).await;
+                if !pushing {
+                    // The Leap stopped pushing before our release order (for example, capacitor ran
+                    // empty), so Coast cannot measure release delay on this leg.
+                    self.release_ordered_at = None;
+                }
                 Ok(LegState::Coasting(coast_due(speed, COASTED_MPS, self.tau_s, COAST_LOOK)))
             }
             Phase::Coast => {
+                let leaping_threshold_mps = (self.sublight_max_mps * 1.5).max(LEAPING_MPS);
+                let max_speed = ship["max_speed"].as_f64().unwrap_or(0.0);
+                if let Some(ordered_at) = self.release_ordered_at {
+                    let elapsed_s = ordered_at.elapsed().as_secs_f64();
+                    if max_speed >= leaping_threshold_mps
+                        && speed >= AT_REST_MPS
+                        && elapsed_s < MAX_MEASURED_RELEASE_S
+                    {
+                        self.release_last_leaping_s = Some(elapsed_s);
+                        return Ok(LegState::Coasting(FIRST_LOOK));
+                    }
+                    self.release_ordered_at = None;
+                    if let Some(last_leaping_s) = self.release_last_leaping_s.take() {
+                        let measured_s = ((last_leaping_s + elapsed_s) / 2.0)
+                            .clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S);
+                        self.release_delay_s = measured_s;
+                        if let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
+                            kept.leap_release_s = Some((id.to_owned(), measured_s));
+                        }
+                    } else if let Some(id) = ship["ball_id"].as_str() {
+                        let cleared = if let Some(mut kept) = client.kept()
+                            && kept
+                                .leap_release_s
+                                .as_ref()
+                                .is_some_and(|(kept_id, prev)| kept_id == id && *prev > elapsed_s)
+                        {
+                            kept.leap_release_s = None;
+                            true
+                        } else {
+                            false
+                        };
+                        if cleared {
+                            self.release_delay_s = leap_release_delay_s(client, Some(id));
+                        }
+                    }
+                }
                 // Below this speed the ship may come within reach at any moment.
                 let wait = if speed < COASTED_MPS {
                     SOON
@@ -822,7 +1241,8 @@ impl LeapLeg {
         client.call("activate_module", json!({"module_id": self.module_id})).await?;
         self.engaged = true;
         self.enter(Phase::Hold);
-        wait_out(client, Duration::from_secs_f64((hold_s - PUSH_BESIDE_S).max(0.0))).await;
+        let wait_s = (hold_s - self.push_beside_s() - self.spare_s).max(0.0);
+        wait_out(client, Duration::from_secs_f64(wait_s)).await;
         self.release(client).await;
         Ok(LegState::Coasting(Duration::ZERO))
     }
@@ -913,7 +1333,10 @@ impl LeapLeg {
     pub async fn release(&mut self, client: &mut impl GhostClient) -> bool {
         let held = self.phase == Phase::Hold;
         if held {
-            self.let_go.get_or_insert_with(Instant::now);
+            let ordered_at = Instant::now();
+            self.let_go.get_or_insert(ordered_at);
+            self.release_ordered_at = Some(ordered_at);
+            self.release_last_leaping_s = None;
             let _ = client
                 .call("deactivate_module", json!({"module_id": self.module_id}))
                 .await;
@@ -1675,5 +2098,217 @@ mod tests {
             leg.stop_short_m
         );
         assert!(leg.reach.is_none(), "reach must clear when stopping short of rear wall");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trim_extra_online_leaps_keeps_linked_and_scales_release_estimate() {
+        assert!((estimate_release_delay_s(1) - RELEASE_DELAY_S).abs() < 1e-9);
+        assert!((estimate_release_delay_s(4) - (RELEASE_DELAY_S + 3.0 * EXTRA_LEAP_RELEASE_S)).abs() < 1e-9);
+
+        let mut mock = gmind_client::MockClient::new();
+        mock.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Leap", "online": true},
+                {"module_id": 11, "type_name": "Leap", "online": true},
+                {"module_id": 12, "type_name": "Leap", "online": true},
+                {"module_id": 13, "type_name": "Leap", "online": true},
+                {"module_id": 20, "type_name": "Leap Booster", "online": true},
+                {"module_id": 21, "type_name": "Leap Twin Booster", "online": true},
+            ]}),
+        );
+        // Modules 10 and 12 are linked to boosters 20 and 21; 11 and 13 are unlinked extras.
+        mock.push_reply("list_module_links", json!({"modules": [{"module_id": 20, "role": "linked"}]}));
+        mock.push_reply("list_module_links", json!({"modules": []}));
+        mock.push_reply("list_module_links", json!({"modules": [{"module_id": 21, "role": "linked"}]}));
+        mock.push_reply("list_module_links", json!({"modules": []}));
+        mock.set_default("set_module_online", json!({"ok": true}));
+
+        let opts = RunOptions::default();
+        let trimmed = trim_extra_online_leaps(&mut mock, Some("ship-1"), &opts).await;
+        assert_eq!(trimmed.remaining, 2, "must leave only the 2 booster-linked Leaps online");
+        assert_eq!(trimmed.leap_id, Some(json!(10)), "must return a kept booster-linked Leap ID");
+        assert_eq!(trimmed.offlined, 2);
+        let offlined: Vec<u64> = mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online" && c.arguments["online"] == false)
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(offlined, vec![11, 13], "must offline only unlinked extra Leaps");
+        assert!(
+            (estimate_release_delay_s(trimmed.remaining) - (RELEASE_DELAY_S + EXTRA_LEAP_RELEASE_S))
+                .abs()
+                < 1e-9,
+            "release estimate must reflect remaining 2 online Leaps"
+        );
+
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 5_000.0], 0.0);
+        game.kept().unwrap().online_leaps = Some(("self-1".to_owned(), vec![10, 12]));
+        assert!(
+            (leap_release_delay_s(&mut game, Some("self-1"))
+                - (RELEASE_DELAY_S + EXTRA_LEAP_RELEASE_S))
+                .abs()
+                < 1e-9,
+            "leap_release_delay_s must scale with kept.online_leaps before a measured release"
+        );
+        game.kept().unwrap().leap_release_s = Some(("self-1".to_owned(), 2.6));
+        assert!(
+            (leap_release_delay_s(&mut game, Some("self-1")) - 2.6).abs() < 1e-9,
+            "measured kept.leap_release_s must take precedence over online_leaps count"
+        );
+
+        // Without any online boosters, keep only the first online Leap and offline all spares.
+        let mut unboosted = gmind_client::MockClient::new();
+        unboosted.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 30, "type_name": "Leap", "online": true},
+                {"module_id": 31, "type_name": "Leap", "online": true},
+                {"module_id": 32, "type_name": "Leap", "online": true},
+            ]}),
+        );
+        unboosted.set_default("set_module_online", json!({"ok": true}));
+        let unboosted_trim = trim_extra_online_leaps(&mut unboosted, Some("ship-2"), &opts).await;
+        assert_eq!(unboosted_trim.remaining, 1, "unboosted ship must keep only 1 online Leap");
+        assert_eq!(unboosted_trim.leap_id, Some(json!(30)));
+        let unboosted_off: Vec<u64> = unboosted
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online" && c.arguments["online"] == false)
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(unboosted_off, vec![31, 32]);
+
+        // Linked Leap (10) is NOT the one parse_fitted_modules names (12, the last online Leap):
+        // trim offlines 11 and 12, returns 10, and LeapLeg activates 10 (still online, never 12).
+        let modules_3 = json!({"modules": [
+            {"module_id": 10, "type_name": "Leap", "online": true},
+            {"module_id": 11, "type_name": "Leap", "online": true},
+            {"module_id": 12, "type_name": "Leap", "online": true},
+            {"module_id": 20, "type_name": "Leap Booster", "online": true},
+        ]});
+        let parsed = ghost_world::wire::parse_fitted_modules(&modules_3);
+        assert_eq!(parsed.leap_module_id, Some(json!(12)), "fixture expects parse_fitted_modules to pick last Leap");
+        let mut linked_first = gmind_client::MockClient::new();
+        linked_first.set_default("list_modules", modules_3);
+        linked_first.push_reply("list_module_links", json!({"modules": [{"module_id": 20, "role": "linked"}]}));
+        linked_first.push_reply("list_module_links", json!({"modules": []}));
+        linked_first.push_reply("list_module_links", json!({"modules": []}));
+        linked_first.set_default("set_module_online", json!({"ok": true}));
+        linked_first.set_default("get_ship_stats", json!({"sections": []}));
+        linked_first.set_default(
+            "get_ship_state",
+            json!({
+                "in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0],
+                "velocity": [0.0, 0.0, 0.0], "forward": [1.0, 0.0, 0.0],
+                "speed": 0.0, "max_speed": 60.0
+            }),
+        );
+        linked_first.set_default(
+            "get_flight_input",
+            json!({"forward": [1.0, 0.0, 0.0], "guided": {"flight": "fly_to"}}),
+        );
+        linked_first.set_default("look_around", json!({"looks": [{"name": "ahead", "direction": [1.0, 0.0, 0.0], "distance": null}]}));
+        linked_first.set_default("fly_to", json!({"ok": true}));
+        linked_first.set_default("activate_module", json!({"ok": true}));
+        let trim_3 = trim_extra_online_leaps(&mut linked_first, Some("self-1"), &opts).await;
+        let chosen = trim_3.leap_id.or(parsed.leap_module_id).unwrap();
+        assert_eq!(chosen, json!(10), "must choose the still-online linked Leap 10, not offlined 12");
+        let mut leg = LeapLeg::toward(&mut linked_first, chosen, [20_000.0, 0.0, 0.0], 50.0, &opts).await;
+        let _ = leg.look(&mut linked_first).await.unwrap();
+        let _ = leg.look(&mut linked_first).await.unwrap();
+        let offlined_3: Vec<u64> = linked_first
+            .history()
+            .iter()
+            .filter(|c| c.command == "set_module_online" && c.arguments["online"] == false)
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(offlined_3, vec![11, 12]);
+        let activated: Vec<u64> = linked_first
+            .history()
+            .iter()
+            .filter(|c| c.command == "activate_module")
+            .filter_map(|c| c.arguments["module_id"].as_u64())
+            .collect();
+        assert_eq!(activated, vec![10], "activated module must be the still-online linked Leap 10");
+
+        // When no booster links are reported, trim caches the result in Kept and does not re-query
+        // list_modules / list_module_links on subsequent legs until online_leaps changes.
+        let mut cached_game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 20_000.0], 0.0);
+        cached_game.mock.set_default(
+            "list_modules",
+            json!({"modules": [
+                {"module_id": 10, "type_name": "Leap", "online": true},
+                {"module_id": 11, "type_name": "Leap", "online": true},
+                {"module_id": 20, "type_name": "Leap Booster", "online": true},
+            ]}),
+        );
+        cached_game.mock.set_default("list_module_links", json!({"modules": []}));
+        cached_game.kept().unwrap().online_leaps = Some(("self-1".to_owned(), vec![10, 11]));
+        let first_try = trim_extra_online_leaps(&mut cached_game, Some("self-1"), &opts).await;
+        assert_eq!(first_try.remaining, 2);
+        let calls_after_first = cached_game.mock.history().len();
+        let second_try = trim_extra_online_leaps(&mut cached_game, Some("self-1"), &opts).await;
+        assert_eq!(second_try.remaining, 2);
+        assert_eq!(
+            cached_game.mock.history().len(),
+            calls_after_first,
+            "second trim call with unchanged online_leaps must make zero extra RPCs"
+        );
+
+        // kept_online_leap_id picks the remembered preferred ID only when it is still in
+        // online_leaps, ignores stale offlined fallbacks, and falls back to an online ID when
+        // a detached section removed the remembered Leap.
+        assert_eq!(
+            kept_online_leap_id(&mut cached_game, Some("self-1"), Some(json!(11))),
+            Some(json!(11))
+        );
+        cached_game.kept().unwrap().leaps_trimmed =
+            Some(("self-1".to_owned(), vec![10, 11], Some(10)));
+        assert_eq!(
+            kept_online_leap_id(&mut cached_game, Some("self-1"), Some(json!(11))),
+            Some(json!(10))
+        );
+        // Stale fallback (99, offlined earlier) is replaced by still-online 10.
+        cached_game.kept().unwrap().online_leaps = Some(("self-1".to_owned(), vec![10]));
+        assert_eq!(
+            kept_online_leap_id(&mut cached_game, Some("self-1"), Some(json!(99))),
+            Some(json!(10))
+        );
+        // Detached section replaced 10 with 202: stale leaps_trimmed (10) is ignored for online 202.
+        cached_game.kept().unwrap().online_leaps = Some(("self-1".to_owned(), vec![202]));
+        assert_eq!(
+            kept_online_leap_id(&mut cached_game, Some("self-1"), Some(json!(202))),
+            Some(json!(202))
+        );
+        assert_eq!(
+            cached_game.mock.history().len(),
+            calls_after_first,
+            "kept_online_leap_id must never make RPCs"
+        );
+
+        // When a Leap loses thrust before the release order (e.g. capacitor runs dry), Phase::Hold
+        // does not arm release measurement, preserving a previously measured slow release delay.
+        let mut dry_game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 0.0, 40_000.0], 0.0);
+        dry_game.kept().unwrap().online_leaps =
+            Some(("self-1".to_owned(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        dry_game.kept().unwrap().leap_release_s = Some(("self-1".to_owned(), 2.4));
+        let mut dry_leg =
+            LeapLeg::toward(&mut dry_game, json!(LEAP_ID), [500_000.0, 0.0, 40_000.0], 50.0, &opts)
+                .await;
+        dry_leg.enter(Phase::Hold);
+        dry_leg.looks = STALLED_LOOKS;
+        let _ = dry_leg.look(&mut dry_game).await.unwrap();
+        assert_eq!(
+            dry_leg.release_ordered_at, None,
+            "Leap ending before release order must not arm release delay measurement"
+        );
+        let _ = dry_leg.look(&mut dry_game).await.unwrap();
+        assert_eq!(
+            dry_game.kept().unwrap().leap_release_s.as_ref().map(|(_, s)| *s),
+            Some(2.4),
+            "Leap ending before release order must preserve existing measured leap_release_s"
+        );
     }
 }
