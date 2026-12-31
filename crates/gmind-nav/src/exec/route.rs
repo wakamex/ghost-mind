@@ -249,7 +249,7 @@ enum PlanOutcome {
 enum WayOutcome {
     Arrived,
     Missed,
-    ObstacleReplan,
+    ObstacleReplan(ObstacleAlert),
 }
 
 pub async fn fly_planned(
@@ -277,14 +277,19 @@ async fn fly_planned_excluding(
     let mut missed = 0usize;
     let mut replans = 0usize;
     let mut prefer_saved = true;
+    let mut in_flight_alert: Option<ObstacleAlert> = None;
     loop {
         plans += 1;
         // A ship that missed the way looks round again, which also renews what the hook keeps.
+        let active_alert = in_flight_alert.take();
         let saved = if prefer_saved {
-            plan_saved(client, hook, point, exclude_ball_id, ctx).await?
+            plan_saved(client, hook, point, exclude_ball_id, active_alert, ctx).await?
         } else {
             None
         };
+        if saved.is_none() && active_alert.is_some() {
+            come_to_rest(client, ctx).await?;
+        }
         let (mut waypoints, mut radii_m, balls, ship_radius_m, own_ball_id, route_enclosing) = match saved {
             Some(SavedPlan {
                 reply: DetourReply::RockPath { waypoints, turn_radii_m },
@@ -517,14 +522,18 @@ async fn fly_planned_excluding(
                 let flown = json!({"point": point, "plans": plans, "waypoints": waypoints.len()});
                 return Ok(Flight::Flown(flown));
             }
-            WayOutcome::ObstacleReplan => {
+            WayOutcome::ObstacleReplan(alert) => {
                 replans += 1;
                 if replans > MAX_OBSTACLE_REPLANS {
                     return Ok(Flight::NoWay(format!(
                         "drifting obstacle blocked planned route {replans} times"
                     )));
                 }
-                come_to_rest(client, ctx).await?;
+                if alert.needs_brake {
+                    come_to_rest(client, ctx).await?;
+                } else {
+                    in_flight_alert = Some(alert);
+                }
                 prefer_saved = true;
             }
             WayOutcome::Missed => {
@@ -570,12 +579,15 @@ fn log_plan_fallback(
 
 /// The way to `point` through a structure that the hook has kept, without stopping the ship or looking
 /// round. `None` when the hook keeps none here, finds no way through what it keeps, or does not know the
-/// question.
+/// question. When `watch_obstacle` is set, monitors braking distance while waiting on the hook and
+/// brakes only if the ship closes within stopping distance before a plan arrives or if the new way
+/// turns sharply.
 async fn plan_saved(
     client: &mut impl GhostClient,
     hook: &WaypointDetourHook,
     point: Vec3,
     exclude_ball_id: Option<&str>,
+    mut watch_obstacle: Option<ObstacleAlert>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Option<SavedPlan>> {
     let mut has_stopped = false;
@@ -598,24 +610,36 @@ async fn plan_saved(
             ..query_from(&ship, from, point)
         };
         let ship_radius_m = query.ship_radius_m;
-        let reply = ask(client, hook, &query, ctx).await?;
+        let (reply, braked, looked) = ask(client, hook, &query, watch_obstacle, ctx).await?;
         let first = match &reply {
             Ok(DetourReply::RockPath { waypoints, .. }) => waypoints.first().copied(),
             _ => None,
         };
         let Some(first) = first else { return Ok(None) };
+        if braked && !has_stopped {
+            come_to_rest(client, ctx).await?;
+            has_stopped = true;
+            watch_obstacle = None;
+            continue;
+        }
+        let cur_from = if looked {
+            ctx.seen.as_ref().and_then(|s| s.position).unwrap_or(from)
+        } else {
+            from
+        };
         // A ship that is fast in another direction drifts off the way, and into a wall.
         if !has_stopped
             && let Some(velocity) = parse_vec3(&ship["velocity"])
             && norm(velocity) > AT_REST_MPS
-            && !is_gentle_turn(velocity, sub(first, from))
+            && !is_gentle_turn(velocity, sub(first, cur_from))
         {
             come_to_rest(client, ctx).await?;
             has_stopped = true;
+            watch_obstacle = None;
             continue;
         }
         if let Some(seen) = ctx.seen.as_mut() {
-            seen.position = Some(from);
+            seen.position = Some(cur_from);
         }
         return Ok(reply.ok().map(|reply| SavedPlan { reply, balls, ship_radius_m, own_ball_id }));
     }
@@ -655,7 +679,7 @@ async fn plan(
         ..query_from(&ship, from, point)
     };
     let ship_radius_m = query.ship_radius_m;
-    let reply = ask(client, hook, &query, ctx).await?;
+    let (reply, _, _) = ask(client, hook, &query, None, ctx).await?;
     Ok(PlanOutcome::Asked { reply, balls, ship_radius_m, own_ball_id, from, structure })
 }
 
@@ -684,20 +708,41 @@ fn query_from(ship: &Value, from: Vec3, to: Vec3) -> DetourQuery {
     }
 }
 
-/// Asks the hook, and goes on watching over the ship while it plans.
+/// Asks the hook, and goes on watching over the ship while it plans. When `watch_obstacle` is set
+/// (planning in flight for a distant obstacle ahead), sends `stop` if the ship closes within its
+/// braking distance before a plan arrives. Returns `(reply, braked, looked)`.
 async fn ask(
     client: &mut impl GhostClient,
     hook: &WaypointDetourHook,
     query: &DetourQuery,
+    watch_obstacle: Option<ObstacleAlert>,
     ctx: &mut ExecContext<'_>,
-) -> Result<std::result::Result<DetourReply, String>> {
+) -> Result<(std::result::Result<DetourReply, String>, bool, bool)> {
     let hook = hook.clone().with_timeout(PLAN_TIME);
     let mut answer = std::pin::pin!(hook.query(query));
+    let mut braked = false;
+    let mut looked = false;
     loop {
         if let Ok(reply) = tokio::time::timeout(Duration::from_secs(1), &mut answer).await {
-            return Ok(reply.map_err(|err| format!("planning a way through the structure: {err:#}")));
+            return Ok((
+                reply.map_err(|err| format!("planning a way through the structure: {err:#}")),
+                braked,
+                looked,
+            ));
         }
-        ctx.look(client, "planning a way").await?;
+        let snap = ctx.look(client, "planning a way").await?;
+        looked = true;
+        if !braked
+            && let Some(alert) = watch_obstacle
+            && let Some(here) = snap.position
+        {
+            let dist_m = (norm(sub(alert.center, here)) - alert.radius_m).max(0.0);
+            let brake_m = obstacle_braking_distance_m(snap.speed, alert.tau_s, alert.ship_radius_m);
+            if dist_m <= brake_m {
+                let _ = client.call("stop", json!({})).await;
+                braked = true;
+            }
+        }
     }
 }
 
@@ -1824,10 +1869,20 @@ pub async fn check_sunlit_flight_heat_over(
     Err(crate::exec::nav::NoWay(refusal.format_error_with_leap(label, effective_has_leap)).into())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ObstacleAlert {
+    center: Vec3,
+    radius_m: f64,
+    distance_m: f64,
+    ship_radius_m: f64,
+    tau_s: f64,
+    needs_brake: bool,
+}
+
 enum LegOutcome {
     Ended(f64),
     TooHotInSun(SunEdgeRefusal),
-    ObstacleInWay,
+    ObstacleInWay(ObstacleAlert),
 }
 
 struct ObstacleWatch<'a> {
@@ -1839,25 +1894,37 @@ struct ObstacleWatch<'a> {
     last_checked_at: Option<Instant>,
 }
 
-/// Checks whether a newly appeared or drifted floating obstacle intersects `here -> leg_end`
-/// (or the next planned leg `leg_end -> next_end`).
+/// Surface-to-surface distance (m) needed to brake before an obstacle ahead, including a 2 s
+/// poll/RPC reaction buffer plus hull clearance.
+fn obstacle_braking_distance_m(speed_mps: f64, tau_s: f64, ship_radius_m: f64) -> f64 {
+    const BRAKE_BUFFER_S: f64 = 2.0;
+    speed_mps.max(0.0) * (tau_s.max(0.0) + BRAKE_BUFFER_S)
+        + ship_radius_m.max(0.0)
+        + DRIFT_CLEARANCE_MARGIN_M
+}
+
+/// Checks whether a newly appeared floating obstacle (or a previously planned one that drifted
+/// closer to the planned way) intersects `here -> leg_end` or `leg_end -> next_end`.
+/// Returns the nearest threatening obstacle together with whether the ship must brake now.
 #[allow(clippy::too_many_arguments)]
 async fn check_drifting_obstacle(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
+    leg_start: Option<Vec3>,
     here: Vec3,
     leg_end: Vec3,
     next_end: Option<Vec3>,
     leg_index: usize,
     leg_count: usize,
+    tau_s: f64,
     watch: &mut ObstacleWatch<'_>,
     ctx: &ExecContext<'_>,
-) -> bool {
+) -> Option<ObstacleAlert> {
     if watch
         .last_checked_at
         .is_some_and(|t| t.elapsed() < DRIFT_MIN_RECHECK)
     {
-        return false;
+        return None;
     }
     let periodic_due = watch
         .last_checked_at
@@ -1873,7 +1940,7 @@ async fn check_drifting_obstacle(
             && !watch.planned.contains_key(&s.ball_id)
     });
     if !periodic_due && !obj_added && !close_new_ship {
-        return false;
+        return None;
     }
     watch.last_checked_at = Some(Instant::now());
     let check_to = next_end.unwrap_or(leg_end);
@@ -1886,23 +1953,24 @@ async fn check_drifting_obstacle(
         None,
     )
     .await;
-    let segments: Vec<(Vec3, Vec3)> = match next_end {
-        Some(next) => vec![(here, leg_end), (leg_end, next)],
-        None => vec![(here, leg_end)],
+    let segments: Vec<(Vec3, Vec3, Vec3)> = match next_end {
+        Some(next) => vec![
+            (leg_start.unwrap_or(here), here, leg_end),
+            (leg_end, leg_end, next),
+        ],
+        None => vec![(leg_start.unwrap_or(here), here, leg_end)],
     };
+    let brake_m = obstacle_braking_distance_m(snap.speed, tau_s, watch.ship_radius_m);
+    let mut best: Option<(ObstacleAlert, Value)> = None;
     for ball in balls {
-        let is_new_or_moved = match ball
+        let old_center = ball
             .ball_id
             .as_deref()
             .and_then(|id| watch.planned.get(id))
-        {
-            None => true,
-            Some(&old_center) => norm(sub(ball.center, old_center)) >= DRIFT_MOVE_TRIGGER_M,
-        };
-        if !is_new_or_moved {
-            continue;
-        }
-        for &(a, b) in &segments {
+            .copied();
+        let hull_gap_m = ball.radius_m + watch.ship_radius_m;
+        let needed_m = hull_gap_m + DRIFT_CLEARANCE_MARGIN_M;
+        for &(planned_a, a, b) in &segments {
             let ab = sub(b, a);
             let ab_len = norm(ab);
             if ab_len < 1.0 {
@@ -1913,29 +1981,60 @@ async fn check_drifting_obstacle(
                 continue;
             }
             let dist_to_line = point_to_segment_distance(ball.center, a, b);
-            let clearance_m =
-                dist_to_line - (ball.radius_m + watch.ship_radius_m + DRIFT_CLEARANCE_MARGIN_M);
-            if clearance_m < 0.0 {
-                let dist_to_ship = norm(sub(ball.center, here)) - ball.radius_m;
-                ctx.options.log_decision(
-                    "route_obstacle_replan",
-                    json!({
-                        "ball_id": ball.ball_id,
-                        "type_name": ball.type_name,
-                        "center": ball.center,
-                        "radius_m": ball.radius_m,
-                        "distance_m": dist_to_ship.round(),
-                        "clearance_m": clearance_m.round(),
-                        "leg_index": leg_index,
-                        "leg_count": leg_count,
-                        "reason": "new_or_drifted_obstacle_in_path",
-                    }),
-                );
-                return true;
+            let clearance_m = dist_to_line - needed_m;
+            if clearance_m >= 0.0 {
+                continue;
+            }
+            if let Some(old) = old_center {
+                // A ball the plan already allowed for triggers a replan only when it drifts closer
+                // to the planned way (not when drifting parallel along it or away from it).
+                let old_dist = point_to_segment_distance(old, planned_a, b);
+                let new_dist = point_to_segment_distance(ball.center, planned_a, b);
+                let closer_m = old_dist - new_dist;
+                let entered_corridor =
+                    old_dist >= needed_m && new_dist < needed_m && closer_m > 0.5;
+                let entered_hull =
+                    old_dist >= hull_gap_m && new_dist < hull_gap_m && closer_m > 0.5;
+                if closer_m < DRIFT_MOVE_TRIGGER_M && !entered_corridor && !entered_hull {
+                    continue;
+                }
+            }
+            let dist_to_ship = (norm(sub(ball.center, here)) - ball.radius_m).max(0.0);
+            let needs_brake = dist_to_ship <= brake_m;
+            if best
+                .as_ref()
+                .is_none_or(|(prev, _)| dist_to_ship < prev.distance_m)
+            {
+                let alert = ObstacleAlert {
+                    center: ball.center,
+                    radius_m: ball.radius_m,
+                    distance_m: dist_to_ship,
+                    ship_radius_m: watch.ship_radius_m,
+                    tau_s,
+                    needs_brake,
+                };
+                let payload = json!({
+                    "ball_id": ball.ball_id,
+                    "type_name": ball.type_name,
+                    "center": ball.center,
+                    "radius_m": ball.radius_m,
+                    "distance_m": dist_to_ship.round(),
+                    "clearance_m": clearance_m.round(),
+                    "braking_distance_m": brake_m.round(),
+                    "braking": needs_brake,
+                    "leg_index": leg_index,
+                    "leg_count": leg_count,
+                    "reason": "new_or_drifted_obstacle_in_path",
+                });
+                best = Some((alert, payload));
             }
         }
     }
-    false
+    if let Some((alert, payload)) = best {
+        ctx.options.log_decision("route_obstacle_replan", payload);
+        return Some(alert);
+    }
+    None
 }
 
 /// Evaluates whether the remaining flight of `remaining_m` from a sunlit position will overheat before arrival. The
@@ -2095,6 +2194,7 @@ async fn fly_way(
         };
         let outcome = fly_straight_leg(
             client,
+            prev,
             point,
             near_m,
             // Well inside the gap, because a ship at rest just outside it has missed the end.
@@ -2121,8 +2221,8 @@ async fn fly_way(
                 prev = Some(point);
                 i += 1;
             }
-            LegOutcome::ObstacleInWay => {
-                return Ok(WayOutcome::ObstacleReplan);
+            LegOutcome::ObstacleInWay(alert) => {
+                return Ok(WayOutcome::ObstacleReplan(alert));
             }
             LegOutcome::TooHotInSun(refusal) => {
                 // Retreat back to shade along a planned detour path (if hook provides one) or by
@@ -2134,7 +2234,7 @@ async fn fly_way(
                     && let Ok(Some(SavedPlan {
                         reply: DetourReply::RockPath { waypoints: back_wps, .. },
                         ..
-                    })) = plan_saved(client, hook, refusal.shade_pt, None, ctx).await
+                    })) = plan_saved(client, hook, refusal.shade_pt, None, None, ctx).await
                     && !back_wps.is_empty()
                     && back_wps
                         .last()
@@ -2372,9 +2472,9 @@ async fn fly_straight(
     near_m: f64,
     ctx: &mut ExecContext<'_>,
 ) -> Result<f64> {
-    match fly_straight_leg(client, point, near_m, 0.0, false, None, None, None, 0, 1, ctx).await? {
+    match fly_straight_leg(client, None, point, near_m, 0.0, false, None, None, None, 0, 1, ctx).await? {
         LegOutcome::Ended(left_m) => Ok(left_m),
-        LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay => {
+        LegOutcome::TooHotInSun(_) | LegOutcome::ObstacleInWay(_) => {
             unreachable!("retreat leg runs without sun-edge guard or obstacle watch")
         }
     }
@@ -2384,6 +2484,7 @@ async fn fly_straight(
 #[allow(clippy::too_many_arguments)]
 async fn fly_straight_leg(
     client: &mut impl GhostClient,
+    leg_start: Option<Vec3>,
     point: Vec3,
     near_m: f64,
     stop_m: f64,
@@ -2414,13 +2515,25 @@ async fn fly_straight_leg(
             return Ok(LegOutcome::Ended(left_m));
         }
         if let (Some(watch), Some(here)) = (obstacle_watch.as_deref_mut(), snap.position)
-            && check_drifting_obstacle(
-                client, &snap, here, point, next_point, leg_index, leg_count, watch, ctx,
+            && let Some(alert) = check_drifting_obstacle(
+                client,
+                &snap,
+                leg_start,
+                here,
+                point,
+                next_point,
+                leg_index,
+                leg_count,
+                tau_s,
+                watch,
+                ctx,
             )
             .await
         {
-            let _ = client.call("stop", json!({})).await;
-            return Ok(LegOutcome::ObstacleInWay);
+            if alert.needs_brake {
+                let _ = client.call("stop", json!({})).await;
+            }
+            return Ok(LegOutcome::ObstacleInWay(alert));
         }
         if let Some(ref mut guard) = sun_guard {
             if snap.is_shaded(ctx.limits.sunlit_k) {
@@ -3677,5 +3790,248 @@ mod tests {
             queries2().len() >= 2,
             "retreat back to shade must ask detour hook for planned way back"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn planned_wreck_drifting_along_or_away_does_not_replan_and_far_wreck_replans_in_flight() {
+        // Proof for #91:
+        // 1) A wreck already in the plan beside the way drifts along it and away: no replan, no stop.
+        // 2) A planned wreck that drifts closer to the way triggers an in-flight replan without stopping.
+        // 3) A new wreck 3 km ahead triggers one more hook query and no stop before reaching the goal.
+        // 4) A new wreck within braking distance stops as before.
+        // 5) A far wreck whose new plan turns sharply brakes before taking the sharp turn.
+        let goal = add(START, [0.0, 0.0, 4_000.0]);
+
+        type TickFn = Box<dyn FnMut(&mut CrecheGame, &str) + Send>;
+        type AddedFn = Box<dyn Fn(&CrecheGame) -> bool + Send>;
+        struct ScenarioGame {
+            inner: CrecheGame,
+            nearby_checks: usize,
+            on_tick: TickFn,
+            emit_added: AddedFn,
+        }
+        impl GhostClient for ScenarioGame {
+            type Beside = <CrecheGame as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, holder: &str, lease_s: u32) -> Result<Value> {
+                self.inner.try_claim(holder, lease_s).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                if command == "list_nearby" {
+                    self.nearby_checks += 1;
+                }
+                (self.on_tick)(&mut self.inner, command);
+                self.inner.call(command, arguments).await
+            }
+            async fn wait_event(&mut self, events: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                self.inner.wait_event(events, timeout).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                self.inner.kept()
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                self.inner.since_landing()
+            }
+            fn set_harmless(&self, ids: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ids);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn recent_events(&self, event: &str, within: Duration) -> Option<Vec<Value>> {
+                if event == "object_added" && (self.emit_added)(&self.inner) {
+                    return Some(vec![json!({"event": "object_added"})]);
+                }
+                self.inner.recent_events(event, within)
+            }
+        }
+
+        let wreck_entry = |id: &str, pos: Vec3, dist: f64| {
+            json!({
+                "ball_id": id,
+                "type_name": "Assembly Wreck",
+                "group_name": "Wreck",
+                "distance": dist,
+                "position": pos,
+                "radius": 18.0
+            })
+        };
+
+        // Case 1: planned wreck beside the way drifts along it (+25 m Z) and away (+15 m X): no replan.
+        {
+            let (opts, queries) = hook_that_says(vec![way(&[goal])]);
+            let mut inner = ship_in_the_hull();
+            // 50 m off the line: clear of hull_gap_m (18 + 28.3 = 46.3 m) but inside needed_m
+            // (56.3 m), so old code triggered route_obstacle_replan on any >= 5 m parallel drift.
+            let initial_pos = [START[0] + 50.0, START[1], START[2] + 2_000.0];
+            inner.ship.extra_nearby = vec![wreck_entry("planned-wreck-1", initial_pos, 2_000.0)];
+            let mut game = ScenarioGame {
+                inner,
+                nearby_checks: 0,
+                on_tick: Box::new(move |g, _| {
+                    let z_prog = g.ship.position[2] - START[2];
+                    let pos = if z_prog >= 600.0 {
+                        [START[0] + 65.0, START[1], START[2] + 2_040.0]
+                    } else if z_prog >= 150.0 {
+                        [START[0] + 50.0, START[1], START[2] + 2_025.0]
+                    } else {
+                        initial_pos
+                    };
+                    g.ship.extra_nearby = vec![wreck_entry("planned-wreck-1", pos, norm(sub(pos, g.ship.position)))];
+                }),
+                emit_added: Box::new(|_| false),
+            };
+            fly_route(&mut game, goal, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            let qs = queries();
+            assert_eq!(qs.len(), 1, "wreck drifting along and away must not replan");
+            assert!(
+                qs[0].balls.iter().any(|b| b.ball_id.as_deref() == Some("planned-wreck-1")),
+                "initial query must include planned-wreck-1"
+            );
+            assert!(game.nearby_checks >= 3, "in-flight drift check must run multiple times");
+            assert_eq!(times(&game.inner, "stop"), 0, "no stop order expected when wreck drifts along/away");
+            assert!(norm(sub(game.inner.ship.position, goal)) <= 100.0);
+        }
+
+        // Case 2: planned wreck beside the way drifts 10 m closer to the way (still 2 km ahead):
+        // triggers 1 in-flight replan and 0 stops.
+        {
+            let bypass = [START[0] - 180.0, START[1], START[2] + 2_000.0];
+            let (opts, queries) = hook_that_says(vec![way(&[goal]), way(&[bypass, goal])]);
+            let mut inner = ship_in_the_hull();
+            let initial_pos = [START[0] + 50.0, START[1], START[2] + 2_000.0];
+            inner.ship.extra_nearby = vec![wreck_entry("planned-wreck-closer", initial_pos, 2_000.0)];
+            let mut game = ScenarioGame {
+                inner,
+                nearby_checks: 0,
+                on_tick: Box::new(move |g, _| {
+                    let pos = if g.ship.position[2] >= START[2] + 150.0 {
+                        [START[0] + 40.0, START[1], START[2] + 2_000.0]
+                    } else {
+                        initial_pos
+                    };
+                    g.ship.extra_nearby = vec![wreck_entry("planned-wreck-closer", pos, norm(sub(pos, g.ship.position)))];
+                }),
+                emit_added: Box::new(|g| g.ship.position[2] >= START[2] + 150.0),
+            };
+            fly_route(&mut game, goal, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!(queries().len(), 2, "planned wreck drifting closer must trigger 1 replan");
+            assert_eq!(times(&game.inner, "stop"), 0, "in-flight replan for 2 km wreck must not stop");
+            assert!(norm(sub(game.inner.ship.position, goal)) <= 100.0);
+        }
+
+        // Case 3: new wreck on the way 3 km ahead: one more question to the hook, and zero stop
+        // orders before arriving at the goal.
+        {
+            let wreck_pos = [START[0], START[1], START[2] + 3_200.0];
+            let bypass = [START[0] + 250.0, START[1], START[2] + 3_200.0];
+            let (opts, queries) = hook_that_says(vec![way(&[goal]), way(&[bypass, goal])]);
+            let inner = ship_in_the_hull();
+            let mut spawned = false;
+            let mut game = ScenarioGame {
+                inner,
+                nearby_checks: 0,
+                on_tick: Box::new(move |g, _| {
+                    if !spawned && g.ship.position[2] >= START[2] + 150.0 {
+                        spawned = true;
+                        g.ship.extra_nearby = vec![wreck_entry(
+                            "far-wreck-3km",
+                            wreck_pos,
+                            norm(sub(wreck_pos, g.ship.position)),
+                        )];
+                    }
+                }),
+                emit_added: Box::new(|g| !g.ship.extra_nearby.is_empty()),
+            };
+            fly_route(&mut game, goal, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            let qs = queries();
+            assert_eq!(qs.len(), 2, "new 3 km wreck must ask hook once more");
+            assert!(
+                qs[1].balls.iter().any(|b| b.ball_id.as_deref() == Some("far-wreck-3km")),
+                "replan query must carry far-wreck-3km: {:?}",
+                qs[1].balls
+            );
+            assert_eq!(
+                times(&game.inner, "stop"),
+                0,
+                "new 3 km wreck must replan in flight with zero stop orders"
+            );
+            assert!(norm(sub(game.inner.ship.position, goal)) <= 100.0);
+        }
+
+        // Case 4: new wreck within braking distance (~230 m ahead): stops immediately as today.
+        {
+            let wreck_pos = [START[0], START[1], START[2] + 400.0];
+            let bypass = [START[0] + 180.0, START[1], START[2] + 400.0];
+            let (opts, queries) = hook_that_says(vec![way(&[goal]), way(&[bypass, goal])]);
+            let inner = ship_in_the_hull();
+            let mut spawned = false;
+            let mut game = ScenarioGame {
+                inner,
+                nearby_checks: 0,
+                on_tick: Box::new(move |g, _| {
+                    if !spawned && g.ship.position[2] >= START[2] + 150.0 {
+                        spawned = true;
+                        g.ship.extra_nearby = vec![wreck_entry(
+                            "near-wreck-brake",
+                            wreck_pos,
+                            norm(sub(wreck_pos, g.ship.position)),
+                        )];
+                    }
+                }),
+                emit_added: Box::new(|g| !g.ship.extra_nearby.is_empty()),
+            };
+            fly_route(&mut game, goal, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!(queries().len(), 2, "wreck within braking distance must replan");
+            assert!(
+                times(&game.inner, "stop") >= 1,
+                "wreck within braking distance must stop before replanning"
+            );
+            assert!(norm(sub(game.inner.ship.position, goal)) <= 100.0);
+        }
+
+        // Case 5: new wreck 3 km ahead whose new plan turns sharply (> 25 deg): plan_saved brakes
+        // before taking the sharp turn.
+        {
+            let wreck_pos = [START[0], START[1], START[2] + 3_200.0];
+            let sharp_bypass = [START[0] + 2_000.0, START[1], START[2] + 400.0];
+            let (opts, queries) = hook_that_says(vec![
+                way(&[goal]),
+                way(&[sharp_bypass, goal]),
+                way(&[sharp_bypass, goal]),
+            ]);
+            let inner = ship_in_the_hull();
+            let mut spawned = false;
+            let mut game = ScenarioGame {
+                inner,
+                nearby_checks: 0,
+                on_tick: Box::new(move |g, _| {
+                    if !spawned && g.ship.position[2] >= START[2] + 150.0 {
+                        spawned = true;
+                        g.ship.extra_nearby = vec![wreck_entry(
+                            "far-wreck-sharp",
+                            wreck_pos,
+                            norm(sub(wreck_pos, g.ship.position)),
+                        )];
+                    }
+                }),
+                emit_added: Box::new(|g| !g.ship.extra_nearby.is_empty()),
+            };
+            fly_route(&mut game, goal, 100.0, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert!(queries().len() >= 2, "far wreck with sharp turn must replan");
+            assert!(
+                times(&game.inner, "stop") >= 1,
+                "sharp turn on in-flight replan must brake first"
+            );
+            assert!(norm(sub(game.inner.ship.position, goal)) <= 100.0);
+        }
     }
 }
