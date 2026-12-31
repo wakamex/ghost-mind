@@ -1460,14 +1460,63 @@ fn outwardness(port: &Value, middle: Vec3) -> f64 {
     sign * (place_of_port(port)[axis] - middle[axis])
 }
 
+/// What can still be merged at a joint of each of the ship's Sections, in tonnes. Empty when the game does not say.
+/// That is at most 1.6 times the Section's limit, and no more than the Section and every one between it and the root
+/// can still take, each up to twice its limit.
+async fn section_rooms(client: &mut impl GhostClient) -> HashMap<u64, f64> {
+    let listed = client.call("list_sections", json!({})).await.unwrap_or_default();
+    let listed = listed["sections"].as_array().into_iter().flatten();
+    let sections: HashMap<u64, &Value> =
+        listed.filter_map(|section| Some((parse_u64_id(&section["section_id"])?, section))).collect();
+    let is_root = |id: u64| sections.get(&id).is_some_and(|section| section["root"] == true);
+    let mut parents: HashMap<u64, u64> = HashMap::new();
+    let mut next: Vec<u64> = sections.keys().copied().filter(|&id| is_root(id)).collect();
+    while let Some(id) = next.pop() {
+        for joint in sections.get(&id).and_then(|section| section["joints"].as_array()).into_iter().flatten() {
+            if let Some(child) = parse_u64_id(&joint["section_id"])
+                && !is_root(child)
+                && !parents.contains_key(&child)
+            {
+                parents.insert(child, id);
+                next.push(child);
+            }
+        }
+    }
+    let spare = |id: u64| {
+        let section = sections.get(&id)?;
+        Some(2.0 * section["limit_t"].as_f64()? - section["load_t"].as_f64().unwrap_or(0.0))
+    };
+    let room = |(&id, section): (&u64, &&Value)| {
+        let child_cap = 1.6 * section["limit_t"].as_f64()?;
+        let path = std::iter::successors(Some(id), |at| parents.get(at).copied());
+        Some((id, path.filter_map(spare).fold(child_cap, f64::min)))
+    };
+    sections.iter().filter_map(room).collect()
+}
+
+fn parse_u64_id(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
 /// The pairs of ports that are ready, those of a quay or a Docking Module first, or only connectors, the
 /// ship's most outward ones first.
 pub fn ready_pairs(ports: &Value, connect: bool) -> Vec<(Value, Value)> {
+    roomiest_pairs(ports, connect, &HashMap::new())
+}
+
+/// [`ready_pairs`], for a merge with the joints that can take the most first. `rooms` is by Section, as
+/// [`section_rooms`].
+fn roomiest_pairs(ports: &Value, connect: bool, rooms: &HashMap<u64, f64>) -> Vec<(Value, Value)> {
+    // A port names its Section first. One of an unknown Section comes after even an overloaded one.
+    let room = |port: &Value| parse_u64_id(&port[0]).and_then(|id| rooms.get(&id)).copied().unwrap_or(f64::NEG_INFINITY);
     let ready = |lane: &Value, side: &str| -> Vec<Value> {
         let mut ports: Vec<&Value> = lane[side].as_array().into_iter().flatten().collect();
         if connect && side == "ship_ports" {
             let middle = middle_of(&ports);
-            ports.sort_by(|a, b| outwardness(b, middle).total_cmp(&outwardness(a, middle)));
+            ports.sort_by(|a, b| {
+                let roomier = room(&b["port"]).total_cmp(&room(&a["port"]));
+                roomier.then_with(|| outwardness(b, middle).total_cmp(&outwardness(a, middle)))
+            });
         }
         ports.into_iter().filter(|port| port["mark"] == "ready").map(|port| port["port"].clone()).collect()
     };
@@ -1496,6 +1545,25 @@ pub fn ready_pairs(ports: &Value, connect: bool) -> Vec<(Value, Value)> {
                 pairs.extend(target_ports.iter().map(|port| (ship_port.clone(), port.clone())));
             }
         }
+    }
+    if connect && pairs.iter().any(|(ship_port, _)| room(ship_port).is_finite()) {
+        // Across lanes too: each ship connector once, roomiest first, before any of them again.
+        let mut seen: Vec<(Value, usize)> = Vec::new();
+        let mut ranked: Vec<(usize, (Value, Value))> = pairs
+            .into_iter()
+            .map(|pair| match seen.iter_mut().find(|(port, _)| *port == pair.0) {
+                Some((_, times)) => {
+                    *times += 1;
+                    (*times, pair)
+                }
+                None => {
+                    seen.push((pair.0.clone(), 0));
+                    (0, pair)
+                }
+            })
+            .collect();
+        ranked.sort_by(|(a_round, a), (b_round, b)| a_round.cmp(b_round).then_with(|| room(&b.0).total_cmp(&room(&a.0))));
+        pairs = ranked.into_iter().map(|(_, pair)| pair).collect();
     }
     pairs
 }
@@ -1532,6 +1600,7 @@ pub async fn dock_at(
     let mut tried_pairs: Vec<(Value, Value)> = Vec::new();
     let mut pair_refusals: Vec<String> = Vec::new();
     let mut docking = Err(String::new());
+    let rooms = if connect { section_rooms(client).await } else { HashMap::new() };
     for _ in 0..DOCK_TRIES {
         // `dock` flies straight at the port.
         wait_for_flight_unsuppressed(client, options).await;
@@ -1547,7 +1616,7 @@ pub async fn dock_at(
             }
             ports => ports.unwrap_or_default(),
         };
-        let pairs = ready_pairs(&ports, connect);
+        let pairs = roomiest_pairs(&ports, connect, &rooms);
         let mut order = json!({"ball_id": ball});
         if connect && ports["lanes"].is_array() {
             let remaining_pairs: Vec<(Value, Value)> = pairs
@@ -1960,5 +2029,67 @@ pub async fn execute_set_assembly_module_online(
         "online": online,
         "result": res,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gmind_client::MockClient;
+
+    #[tokio::test]
+    async fn a_merge_tries_the_joints_that_can_take_the_most_first() {
+        let port = |section: u64| json!({"port": [section, 0], "mark": "ready"});
+        let lane = |sections: &[u64]| {
+            let ship_ports: Vec<Value> = sections.iter().map(|&section| port(section)).collect();
+            json!({"kind": "connect", "ship_ports": ship_ports, "target_ports": [port(8), port(9)]})
+        };
+        let section = |id: u64, limit_t: u64, load_t: u64, joined: &[u64]| {
+            let joints: Vec<Value> = joined.iter().map(|&other| json!({"section_id": other})).collect();
+            json!({"section_id": id, "root": id == 4, "limit_t": limit_t, "load_t": load_t, "joints": joints})
+        };
+        let answering = |sections: Vec<Value>| {
+            let mut client = MockClient::new();
+            client.set_default("list_sections", json!({"sections": sections}));
+            client
+        };
+        let answers = answering(vec![
+            section(1, 1_211, 0, &[4]),
+            section(2, 8_848, 0, &[4]),
+            section(3, 5_663, 0, &[4]),
+            section(4, 20_000, 0, &[1, 2, 3]),
+        ]);
+        for (mut client, first) in [(answers, [2, 3, 1]), (MockClient::new(), [1, 2, 3])] {
+            let rooms = section_rooms(&mut client).await;
+            // In one lane, and spread over two.
+            for lanes in [vec![lane(&[1, 2, 3])], vec![lane(&[1, 2]), lane(&[3])]] {
+                let is_one_lane = lanes.len() == 1;
+                let pairs = roomiest_pairs(&json!({"lanes": lanes}), true, &rooms);
+                let ship: Vec<u64> = pairs.iter().map(|(ship_port, _)| ship_port[0].as_u64().unwrap()).collect();
+                if is_one_lane {
+                    assert_eq!(ship[..3], first);
+                    // The target's joints keep their order.
+                    assert_eq!((&pairs[0].1[0], &pairs[3].1[0]), (&json!(8), &json!(9)));
+                } else if !rooms.is_empty() {
+                    assert_eq!(ship[..3], first);
+                }
+                assert_eq!(pairs.len(), 6);
+            }
+        }
+
+        // Section 2 has the higher limit, but Section 1 before it is nearly full. A Section of which the game says
+        // nothing comes last, also after an overloaded one.
+        let mut client = answering(vec![
+            section(4, 8_000, 10_200, &[1, 3]),
+            section(1, 5_776, 9_579, &[4, 2]),
+            section(2, 4_620, 0, &[1]),
+            section(3, 3_624, 0, &[4]),
+            section(5, 1_000, 3_000, &[]),
+        ]);
+        let rooms = section_rooms(&mut client).await;
+        assert_eq!((rooms[&2], rooms[&5]), (1_973.0, -1_000.0));
+        let pairs = roomiest_pairs(&json!({"lanes": [lane(&[6, 5, 2, 3])]}), true, &rooms);
+        let ship: Vec<u64> = pairs.iter().map(|(ship_port, _)| ship_port[0].as_u64().unwrap()).collect();
+        assert_eq!(ship[..4], [3, 2, 5, 6]);
+    }
 }
 

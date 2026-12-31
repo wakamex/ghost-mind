@@ -907,6 +907,21 @@ mod dock_tests {
         assert!(game_many.asked.iter().all(|(_, p)| p.is_some()), "never send unnamed dock order");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_docking_for_a_merge_asks_for_the_sections() {
+        let opts = RunOptions::default();
+        let mut asked = Vec::new();
+        for connect in [false, true] {
+            let dock = Dock { id: "assembly-1", place: PLACE, lane: "connect", ready: [1, 1], closes: |_| true, hold: vec![] };
+            let mut game = ship_at_a_dock(100.0, dock);
+            let mut ctx = ExecContext::new(0.0, &opts);
+            assert!(dock_at(&mut game, "assembly-1", connect, &mut ctx).await.unwrap().is_ok());
+            asked.push(game.ship.calls.get("list_sections").copied().unwrap_or(0));
+        }
+        // What the guard asks on the way is the same for both.
+        assert_eq!(asked[1], asked[0] + 1);
+    }
+
     fn quay(closes: fn(Option<[u64; 2]>) -> bool) -> Dock {
         Dock { id: "dock-1", place: PLACE, lane: "quay", ready: [1, 1], closes, hold: vec![] }
     }
