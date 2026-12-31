@@ -206,62 +206,8 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  edge:
-    name: Publish edge build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [lint, test-windows, build-windows]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      artifact-metadata: write
-      attestations: write
-      contents: write
-      id-token: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          pattern: gmind-edge-*
-          path: builds
-      - name: Gather available edge archives under one SHA256SUMS
-        run: |
-          set -euo pipefail
-          mkdir assets
-          found=0
-          while IFS= read -r -d '' sums; do
-            dir="$(dirname "$sums")"
-            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
-            mv "$dir"/gmind-edge-* assets/
-            found=$((found + 1))
-          done < <(find builds -name SHA256SUMS -print0)
-          test "$found" -gt 0
-          cd assets
-          ls -1 gmind-edge-*-x86_64-pc-windows-msvc.zip > /dev/null
-          sha256sum -- * > SHA256SUMS
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: assets/*
-      - name: Publish the prerelease
-        env:
-          MESSAGE: ${{ github.event.head_commit.message }}
-        run: |
-          set -euo pipefail
-          tag="edge-${GITHUB_SHA::7}"
-          if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag is already published"
-            exit 0
-          fi
-          printf '%s\n\nTest build of commit %s for `gmind update --edge`. Published as soon as the Windows build, Windows tests, and lint passed; remaining platform checks complete under `release-eligible / validate`.\n' "${MESSAGE%%$'\n'*}" "$GITHUB_SHA" > notes.md
-          gh release create "$tag" assets/* --prerelease --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md
-      - name: Keep the ten newest edge builds
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          gh release list --limit 100 --json tagName,isPrerelease,createdAt \
-            --jq '[.[] | select(.isPrerelease and (.tagName | startswith("edge-")))] | sort_by(.createdAt) | reverse | .[10:][].tagName' |
-            while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
+  # Edge prereleases are no longer published automatically from main; Windows tests and
+  # edge artifact uploads above continue to run and gate downstream edge publishing.
 
   validate:
     name: release-eligible / validate
