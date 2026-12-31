@@ -112,10 +112,11 @@ pub fn escape_shade_uses_leap(
     indoors: bool,
     check_cap_mj: Option<f64>,
 ) -> bool {
+    let min_leap_m = BACKUP_LEAP_MIN_DISTANCE_M.max(ws.ship_params.leap_speed_mps * 0.31);
     if indoors
         || !ws.ship_params.has_online_leap
         || check_cap_mj.is_some_and(|c| c < ESCAPE_LEAP_MIN_CAP_MJ)
-        || dist_m < BACKUP_LEAP_MIN_DISTANCE_M
+        || dist_m < min_leap_m
     {
         return false;
     }
@@ -137,7 +138,7 @@ pub fn escape_shade_uses_leap(
         return false;
     }
     let cruise = ws.ship_params.cruise_speed_mps.max(20.0);
-    let sublight_s = dist_m / cruise;
+    let sublight_s = ws.ship_params.tau_s() + dist_m / cruise;
     let tau_heat_s = if ws.tau_heat_s > 0.0 {
         ws.tau_heat_s
     } else {
@@ -174,8 +175,7 @@ pub fn escape_shade_uses_leap(
         true,
     );
     proj.triggers_injury
-        || proj.peak_grace >= 0.4
-        || proj.peak_internal_k >= ws.overheat_at_k + 40.0
+        || proj.peak_grace >= crate::thermal::SAFE_PEAK_GRACE
         || proj.peak_internal_k >= cal.critical_temp_ceiling_k
 }
 

@@ -3357,7 +3357,9 @@ mod tests {
                 let slow_from_m = if mass_kg > 2.0e6 { 20_000.0 } else { 70_000.0 };
                 let leaps = if mass_kg > 1.0e6 && distance_m > slow_from_m { 2 } else { 1 };
                 for order_s in [0.05, 0.11, 0.2, 0.25] {
-                    let set = |game: &mut LeapGame| (game.mass_kg, game.order_s) = (mass_kg, order_s);
+                    let set = |game: &mut LeapGame| {
+                        (game.mass_kg, game.order_s, game.release_reply_s) = (mass_kg, order_s, Some(order_s));
+                    };
                     let mut game = go_to_a_wreck(CLEAR, distance_m, set).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, released in {order_s} s");
                     let from = game.position;
@@ -3374,7 +3376,8 @@ mod tests {
                 // The release takes long, or the game shows only after a while that the Leap is on.
                 for (order_s, limit_shown_s) in [(0.3, 0.35), (0.9, 0.35), (0.11, 1.5)] {
                     let set = |game: &mut LeapGame| {
-                        (game.mass_kg, game.order_s, game.limit_shown_s) = (mass_kg, order_s, limit_shown_s);
+                        (game.mass_kg, game.order_s, game.release_reply_s, game.limit_shown_s) =
+                            (mass_kg, order_s, Some(order_s), limit_shown_s);
                     };
                     let late = go_to_a_wreck(CLEAR, distance_m, set).await;
                     let case = format!("{distance_m} m, {mass_kg} kg, {order_s} s, {limit_shown_s} s");

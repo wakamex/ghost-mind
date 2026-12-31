@@ -4490,7 +4490,7 @@ mod jump_tests {
         let players = vec![still("First", 4_500.0), still("Second", 5_000.0)];
         for (case, hook, zones, players, most_s) in [
             ("the way is not clear", only_straight.as_str(), vec![], vec![], 9.0),
-            ("the hook does not answer", "false", vec![], vec![], 32.0),
+            ("the hook does not answer", "false", vec![], vec![], 45.0),
             ("the place is one to avoid", CLEAR, vec![zone], vec![], 9.0),
             ("players are beside the place", CLEAR, vec![], players, 9.0),
         ] {

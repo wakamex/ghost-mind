@@ -266,7 +266,9 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
             .atlas_shades
             .iter()
             .map(|&pt| {
-                let pt = state.way_into_shade(pt, None);
+                // Keep verified Atlas shade points unshifted: their occluder geometry is not in
+                // live view, so shifting 2-50 km anti-sun can push the ship out of the recorded
+                // shade or inflate a short sublight hop into a diagonal Leap.
                 let polluted = point_in_kill_zone(pt, &state.kill_zones)
                     || point_in_hazard_zone(pt, &state.hazard_zones)
                     || near_active_player(pt, hunter_clear_m)

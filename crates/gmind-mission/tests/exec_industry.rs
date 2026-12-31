@@ -4108,7 +4108,7 @@ mod harvest_tests {
         cut_one(&mut game).await.unwrap();
         assert_eq!((game.time_s, game.cuts_s.len()), (unhindered.time_s, 1));
         for (from_x, sun_k, wall, why, within_s) in [
-            (440_000.0, 560.0, behind_it, "travel ended 1.3 km short", 300.0),
+            (440_000.0, 560.0, behind_it, "travel ended 1.2 km short", 300.0),
             (440_000.0, 22.7, before_it, "travel ended 4.0 km short", 300.0),
             (491_000.0, 22.7, before_it, "the approach did not end in time", 400.0),
         ] {

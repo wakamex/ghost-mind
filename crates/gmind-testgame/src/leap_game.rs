@@ -80,6 +80,9 @@ const LEAP_TURN_RAD_S: f64 = 0.11;
 const SPIN_FADES_S: f64 = 0.6;
 const STEP_S: f64 = 0.01;
 pub const READ_S: f64 = 0.015;
+const DEFAULT_ORDER_S: f64 = 0.25;
+/// Measured live `deactivate_module` release delay (0.10 to 0.16 s; `engaged_s 0.19 + 0.12 = 0.31 = PUSH_BESIDE_S`).
+const DEFAULT_RELEASED_S: f64 = 0.12;
 /// How near to a point a guided flight ends that has no gap to keep.
 const NEAREST_STOP_M: f64 = 2.8;
 /// How far from the star a ship is as cold as in the shade.
@@ -674,6 +677,10 @@ pub struct LeapGame {
     /// `max_speed` drops back to sublight (~0.16 s per online Leap on merged ships; 0.0 by default).
     pub released_s: f64,
     release_at_s: Option<f64>,
+    /// Optional explicit reply delay for `deactivate_module` on the Leap module. When `None`, uses
+    /// `0.12 s` at the default `order_s` (matching live `RELEASE_DELAY_S = 0.11` and
+    /// `engaged_s + release_reply_s = PUSH_BESIDE_S`), or follows any custom `order_s` set by a test.
+    pub release_reply_s: Option<f64>,
     pub capacitor_mj: f64,
     /// What the generator gives, in MW.
     pub generator_mw: f64,
@@ -1150,6 +1157,7 @@ impl LeapGame {
             engaged_s: 0.19,
             released_s: 0.0,
             release_at_s: None,
+            release_reply_s: None,
             capacitor_mj: 250.0,
             generator_mw: 16.6,
             held: false,
@@ -2994,7 +3002,7 @@ impl LeapGame {
                     assert!(*orders <= 2, "went back to {id}");
                     return Some(Err(anyhow!(GameError::new(-32000, "refused", "The game refused it"))));
                 }
-                self.emptying.push((self.time_s + self.takes_s("loot") + self.emptied_s, id));
+                self.emptying.push((self.time_s + self.takes_s("loot", &Value::Null) + self.emptied_s, id));
                 self.looted_mps.push(mps);
                 if let Some(on_loot) = &self.on_loot {
                     on_loot();
@@ -3267,12 +3275,13 @@ async fn hear(link: &mut impl Reach) -> Result<()> {
 }
 
 async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Result<Value> {
+    let is_leap_module = arguments["module_id"] == LEAP_ID;
     let (takes_s, order_s) = link.on(|game, _| {
         game.count(command);
-        (game.takes_s(command), game.order_s)
+        (game.takes_s(command, &arguments), game.order_s)
     });
     take_requests(link, 1).await;
-    let held_s = link.on(|game, _| game.holds_back_s(command));
+    let held_s = link.on(|game, _| game.holds_back_s(command, &arguments));
     pass_on(link, held_s).await;
     // A Leap engages at once, and the game answers when the ship shows it. A printer is as quick, and only a wreck that is
     // in view when the order comes can be looted.
@@ -3292,7 +3301,7 @@ async fn call_on(link: &mut impl Reach, command: &str, arguments: Value) -> Resu
         anyhow::Ok(reply)
     })?;
     pass_on(link, if is_at_once { takes_s } else { 0.0 }).await;
-    if takes_s == order_s || command == "activate_module" {
+    if takes_s == order_s || command == "activate_module" || (command == "deactivate_module" && is_leap_module) {
         let late_s = link.on(|game, _| game.late_reply_s);
         pass_on(link, late_s).await;
     }
@@ -3442,7 +3451,7 @@ impl LeapGame {
     }
 
     /// How long the game takes for a command.
-    fn takes_s(&self, command: &str) -> f64 {
+    fn takes_s(&self, command: &str, args: &Value) -> f64 {
         match command {
             "refuel" if !self.emptying.is_empty() => FUEL_LOCKED_S,
             "jettison" if !self.may_throw() => THROW_REFUSED_S,
@@ -3454,6 +3463,13 @@ impl LeapGame {
             // The gun takes a new aim (and releases a held beam) as soon as the game hears of it.
             "aim_weapon" | "stop_weapon" => READ_S,
             "activate_module" => self.engaged_s,
+            "deactivate_module" if args["module_id"] == LEAP_ID => self.release_reply_s.unwrap_or_else(|| {
+                if (self.order_s - DEFAULT_ORDER_S).abs() < 1e-9 {
+                    DEFAULT_RELEASED_S
+                } else {
+                    self.order_s
+                }
+            }),
             "jump" => self.gate_loads_s.front().copied().unwrap_or(self.order_s),
             _ if command.starts_with("get_") || command.starts_with("list_") => READ_S,
             _ => self.order_s,
@@ -3461,8 +3477,8 @@ impl LeapGame {
     }
 
     /// How long the client holds back a command.
-    fn holds_back_s(&mut self, command: &str) -> f64 {
-        let takes_s = self.takes_s(command);
+    fn holds_back_s(&mut self, command: &str, args: &Value) -> f64 {
+        let takes_s = self.takes_s(command, args);
         if matches!(command, "loot" | "refuel" | "jettison" | "start_job" | "collect_output" | "stack_all") {
             self.hold_free_s = self.time_s + takes_s;
         } else if self.holds_back && takes_s != READ_S {

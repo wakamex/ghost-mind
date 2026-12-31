@@ -1571,18 +1571,18 @@ fn a_ship_leaves_players_who_could_kill_it_unless_every_way_through_the_sun_woul
     let beside = ThreatSnapshot { known_hostile_pos: Some(add(here, [0.0, 3_000.0, 0.0])), ..players.clone() };
     // Someone to leave who could not kill it so fast.
     let others = ThreatSnapshot { leap_first: false, ..beside.clone() };
-    // A Leap, which takes 40 MJ, goes 2 km behind the star side of a shade.
+    // Verified atlas shades keep their recorded point because their occluder geometry is not in live view.
     for (threats, shades_km, shell_points, heat_grace, thermal_salves, cap_mj, goes) in [
-        (&players, vec![100.0], 2.0, 0.95, 0, 250.0, Some((102.0, false))),
+        (&players, vec![100.0], 2.0, 0.95, 0, 250.0, Some((100.0, false))),
         (&others, vec![100.0], 2.0, 0.95, 0, 250.0, None),
         (&others, vec![0.0, 400.0], 2.0, 0.0, 0, 250.0, Some((0.0, false))),
-        (&players, vec![40.0], 80.0, 0.95, 0, 250.0, Some((42.0, false))),
+        (&players, vec![40.0], 80.0, 0.95, 0, 250.0, Some((40.0, false))),
         // The Leap out of their reach comes first, or else the ship would live.
         (&players, vec![40.0], 89.0, 0.95, 0, 250.0, None),
         (&players, vec![20.0], 89.0, 0.95, 0, 30.0, Some((20.0, false))),
-        (&players, vec![40.0], 89.0, 0.95, 4, 250.0, Some((42.0, true))),
+        (&players, vec![40.0], 89.0, 0.95, 4, 250.0, Some((40.0, true))),
         (&players, vec![40.0], 97.0, 0.95, 4, 250.0, None),
-        (&players, vec![40.0], 97.0, 0.0, 0, 250.0, Some((42.0, false))),
+        (&players, vec![40.0], 97.0, 0.0, 0, 250.0, Some((40.0, false))),
         // Out in the open it still needs a cast to get out of the sun.
         (&players, vec![400.0], 2.0, 0.95, 0, 250.0, Some((60.0, false))),
         (&beside, vec![0.0, 400.0], 84.0, 0.8, 0, 250.0, Some((60.0, false))),
@@ -2483,5 +2483,31 @@ fn salved_cast_into_hot_sun_renews_salves_without_gap_and_refuses_when_short() {
     assert!(
         !matches!(evaluate_safety_filter(&low_cap, &hot_cast, &cal), SafetyDecision::Allow { .. }),
         "50 MJ cap must refuse 500+ km sunlit blind-arrival escape"
+    );
+}
+
+#[test]
+fn escape_shade_uses_leap_respects_minimum_pulse_distance_for_fast_leap() {
+    let mut ws = WorldState::default();
+    ws.external_k = 666.0;
+    ws.internal_k = 460.0;
+    ws.overheat_at_k = 500.0;
+    ws.heat_grace = 0.2;
+    ws.cap_mj = 250.0;
+    ws.cap_max_mj = 250.0;
+    ws.ship_params.has_online_leap = true;
+    ws.ship_params.leap_speed_mps = 14_000.0;
+    ws.ship_params.cruise_speed_mps = 60.0;
+
+    // A 14 km/s Leap covers ~4,340 m in its 0.31 s minimum physical pulse, so a 3.5 km shade
+    // must fly sublight instead of Leaping past it into the sun.
+    assert!(
+        !escape_shade_uses_leap(&ws, 3_500.0, true, false, Some(ws.cap_mj)),
+        "14 km/s ship must not Leap for a 3.5 km shade below its 0.31 s minimum pulse distance"
+    );
+    // Beyond 4,340 m (e.g. 5.5 km), sublight would exceed SAFE_PEAK_GRACE, so Leap is used.
+    assert!(
+        escape_shade_uses_leap(&ws, 5_500.0, true, false, Some(ws.cap_mj)),
+        "14 km/s ship must Leap for a 5.5 km shade when sublight would exceed SAFE_PEAK_GRACE"
     );
 }

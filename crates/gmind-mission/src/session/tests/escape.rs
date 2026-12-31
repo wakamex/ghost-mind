@@ -1537,8 +1537,14 @@ async fn after_a_failure_in_the_sun_the_next_cast_waits_until_the_ship_is_in_sha
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(named(&log, "goal_failed")[0]["goal_id"], "fails", "{:?}", named(&log, "goal_failed"));
     let orders = told(&log, "arbiter");
+    let first = |goal: &str| orders.iter().find(|order| order.0 == goal).map(|order| order.1).unwrap();
     let last = |goal: &str| orders.iter().rfind(|order| order.0 == goal).map(|order| order.1).unwrap();
-    assert!(last("fails") < last("P1:park") && last("P1:park") + 5.0 < last("casts"), "{orders:?}");
+    assert!(
+        last("fails") < first("P1:park")
+            && last("P1:park") < first("casts")
+            && first("P1:park") + 5.0 < first("casts"),
+        "{orders:?}"
+    );
     assert_eq!(told(&log, "mission_done").len(), 1);
 }
 
@@ -2262,7 +2268,6 @@ async fn harmless_feral_hits_stay_on_travel_and_at_rest_while_players_and_unlist
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "tracked in cq #40: raising test sun from 466 K to 505 K triggers escape_shade_uses_leap at 2.96 km and hits #40 Leap ping-pong"]
 async fn a_hot_ship_near_shade_with_rock_in_the_way_flies_sublight_and_settles_without_leap_ping_pong() {
     // Reproduce hot sunlit ship ~2.9 km from binary-star cooling shade (178.2 K behind a 200 m rock,
     // 457.8 K in direct sun) with the rock directly between the ship and its shade point.
@@ -2302,6 +2307,141 @@ async fn a_hot_ship_near_shade_with_rock_in_the_way_flies_sublight_and_settles_w
     assert!(norm(far.velocity) < 1.0, "ship must rest in shade, vel={:?}", far.velocity);
     let far_modes: Vec<_> = named(&far_log, "mode").iter().map(|m| m["to"].clone()).collect();
     assert_eq!(far_modes.last(), Some(&json!("Rest")), "far escape must resolve in shade: {far_modes:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_held_in_the_sun_near_shades_reaches_shade_at_rest_without_injury() {
+    use ghost_world::atlas::AtlasShade;
+    use gmind_testgame::Sunlight;
+
+    const STAR_AWAY_M: f64 = 1.5e10;
+    let start = [STAR_AWAY_M, 0.0, 0.0];
+    let goal = add(start, [0.0, 3_800.0, 0.0]);
+    let wait = || Some(json!([{"do": "wait", "seconds": 1200}]));
+
+    struct HeldInSunCase {
+        name: &'static str,
+        wall: fn(Vec3, Vec3) -> bool,
+        from_m: f64,
+        inside_k: f64,
+        steps: Option<Value>,
+        released_s: Option<f64>,
+    }
+
+    let cases = [
+        HeldInSunCase {
+            name: "free way",
+            wall: |_, _| false,
+            from_m: 0.0,
+            inside_k: 10.0,
+            steps: None,
+            released_s: None,
+        },
+        HeldInSunCase {
+            name: "held 0.8 km before the shade",
+            wall: |_, to| to[1] > 2_700.0,
+            from_m: 0.0,
+            inside_k: 10.0,
+            steps: None,
+            released_s: None,
+        },
+        HeldInSunCase {
+            name: "held 2 km before the shade",
+            wall: |_, to| to[1] > 1_500.0,
+            from_m: 0.0,
+            inside_k: 10.0,
+            steps: None,
+            released_s: None,
+        },
+        HeldInSunCase {
+            name: "rests in the sun 2.7 km from one shade and 1.1 km from the other",
+            wall: |_, _| false,
+            from_m: 2_700.0,
+            inside_k: 480.0,
+            steps: wait(),
+            released_s: None,
+        },
+        HeldInSunCase {
+            name: "same, the near shade behind a wall",
+            wall: |_, to| to[1] > 2_750.0,
+            from_m: 2_700.0,
+            inside_k: 480.0,
+            steps: wait(),
+            released_s: None,
+        },
+        HeldInSunCase {
+            name: "same with slow 0.25 s release delay",
+            wall: |_, to| to[1] > 2_750.0,
+            from_m: 2_700.0,
+            inside_k: 480.0,
+            steps: wait(),
+            released_s: Some(0.25),
+        },
+    ];
+
+    for HeldInSunCase { name, wall, from_m, inside_k, steps, released_s } in cases {
+        let dir = temp_dir(&format!("held_{}", name.replace(|c: char| !c.is_alphanumeric(), "_")));
+        let mut sunlight = Sunlight::of(681.0, start, 10.0);
+        sunlight.shades = vec![(start, 300.0), (goal, 300.0)];
+        let mut atlas = ghost_world::Atlas::default();
+        let system = atlas.system_mut(SYS_A);
+        system.record_stars(&[[0.0; 3]], 1_000);
+        system.frostline_m = Some(sunlight.frostline_m);
+        system.shades = [start, goal]
+            .iter()
+            .enumerate()
+            .map(|(i, &point)| AtlasShade {
+                point,
+                occluder_ball_id: format!("rock-{i}"),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            })
+            .collect();
+        atlas.save(&dir.join("atlas.json")).unwrap();
+
+        let mut game = LeapGame::new(add(start, [0.0, from_m, 0.0]), goal, 0.0);
+        if let Some(rel) = released_s {
+            game.release_reply_s = Some(rel);
+        }
+        sunlight.internal_k = inside_k;
+        (game.ship.internal_k, game.sunlight) = (inside_k, Some(sunlight));
+        game.may_wait_s = f64::INFINITY;
+        (game.wall, game.wanders, game.goes_around) = (wall, true, true);
+        put_on_stack(
+            &dir,
+            &steps.unwrap_or_else(|| json!([{"do": "travel", "point": goal, "shade": true}])).to_string(),
+        );
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 1500, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let s = game.sunlight.as_ref().unwrap();
+        let modes: Vec<String> = named(&log, "mode")
+            .iter()
+            .filter_map(|m| m["to"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            s.injuries, 0.0,
+            "{name}: expected 0 injuries, got {:.1} (peak {:.0} K, in_shade={}, pos={:?}, modes={modes:?})",
+            s.injuries, s.peak_k, s.shaded(game.position), game.position
+        );
+        assert!(
+            s.shaded(game.position),
+            "{name}: must end in shade, ended at {:?} (peak {:.0} K, modes={modes:?})",
+            game.position, s.peak_k
+        );
+        assert!(
+            norm(game.velocity) < 5.0,
+            "{name}: must end at rest in shade, speed={:.1} m/s",
+            norm(game.velocity)
+        );
+        assert_eq!(
+            modes.last().map(String::as_str),
+            Some("Rest"),
+            "{name}: must settle in Rest mode, got {modes:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -4208,13 +4348,14 @@ async fn a_ship_resting_in_full_sun_escapes_before_shell_injury_without_450k_cut
 #[tokio::test(start_paused = true)]
 async fn open_sunlight_near_enclosing_structure_counts_as_outdoors_while_shaded_inside_counts_as_indoors() {
     // 1. Ship in 666 K open sunlight inside a large structure's outer bounding sphere
-    //    (gap=0, pieces=50) with an online Leap fitted and verified shade 3,230 m away must NOT
-    //    be treated as indoors and MUST engage an emergency Leap to shade.
+    //    (gap=0, pieces=50) with an online Leap fitted and verified shade 5,230 m away (exceeding
+    //    SAFE_PEAK_GRACE on sublight engines) must NOT be treated as indoors and MUST engage an
+    //    emergency Leap to shade.
     let start = [500_000.0, 0.0, 0.0];
-    let shade_3km = [503_230.0, 0.0, 0.0];
+    let shade_5km = [505_230.0, 0.0, 0.0];
     let mut game = LeapGame::new(start, [500_000.0, 0.0, 9e4], 0.0);
     (game.rock, game.rock_hull) = (Some(([500_000.0, 0.0, 90_000.0], 1.0)), None);
-    game.others = vec![("hidden-shade", [503_080.0, 0.0, 0.0], 200.0)];
+    game.others = vec![("hidden-shade", [505_080.0, 0.0, 0.0], 200.0)];
     (game.sun_k, game.sunny_k, game.shade_k) = (666.2, 505.0, 2.7);
     game.cruise_mps = 61.35;
     game.set_leap_speed(2_061.0);
@@ -4233,7 +4374,7 @@ async fn open_sunlight_near_enclosing_structure_counts_as_outdoors_while_shaded_
     let mut atlas = Atlas::default();
     atlas.system_mut(game.system_id()).record_verified_shade(
         serde_json::from_value(json!({
-            "point": shade_3km,
+            "point": shade_5km,
             "external_k": 2.7,
             "verified_ms": 1,
         }))

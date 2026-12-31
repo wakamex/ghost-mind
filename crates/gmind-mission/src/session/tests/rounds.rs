@@ -253,8 +253,8 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
         "do": "wreck_round", "refuel": false, "repeat": true, "return_to": home, "lookouts": [lookout]
     }]);
     let wreck = |id, km: f64| (id, "Spawn Container", add(garden, [0.0, 0.0, 1_000.0 * km]));
-    let attack = || vec![(150.0, 300.0)];
-    let pursuit = vec![(150.0, 300.0), (152.5, 100.0), (155.0, 100.0), (157.5, 100.0)];
+    let attack = || vec![(130.0, 300.0)];
+    let pursuit = vec![(130.0, 300.0), (132.5, 100.0), (135.0, 100.0), (137.5, 100.0)];
     for (tag, hits, is_home_shut, visited, errors) in [
         ("attacked", attack(), false, &["first", "second"][..], &["displaced by escape"][..]),
         // Again and again, also while it turns for its cast home.
@@ -263,7 +263,7 @@ async fn a_round_that_fails_brings_the_ship_home_and_flies_again_when_the_next_i
         ("no_scanner", vec![], false, &[], &["missing module \"Directional Scanner\""]),
     ] {
         let mut game = LeapGame::new(home, garden, 72.0);
-        (game.fuel_kg, game.hits, game.later) = (5_000.0, hits, strong_raiders_come(149.0));
+        (game.fuel_kg, game.hits, game.later) = (5_000.0, hits, strong_raiders_come(129.0));
         game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
         game.cover = is_home_shut.then_some((home, 80_000.0));
         if visited.is_empty() {
@@ -335,7 +335,7 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
     let mut atlas = Atlas::default();
     let in_north = [100.0, 200.0, 300.0].map(|km: f64| add(north, [0.0, 0.0, 1_000.0 * km]));
     atlas.system_mut(SYS_A).wreck_fields = vec![known("South", vec![south]), known("North", in_north.to_vec())];
-    let (attack, attacked, refused) = (|| vec![(150.0, 300.0)], "displaced by escape", "cast split refused");
+    let (attack, attacked, refused) = (|| vec![(124.0, 300.0)], "displaced by escape", "cast split refused");
     for (tag, lookouts, repeats, hits, reach_m, looted, why) in [
         // On its way to another wreck.
         ("attacked", &named_fields, true, attack(), 1.7e16, &["first", "next"][..], attacked),
@@ -348,7 +348,7 @@ async fn a_round_that_cannot_go_on_at_one_lookout_flies_to_the_next() {
         let begin = || {
             let mut game = LeapGame::new(home, north, 72.0);
             (game.fuel_kg, game.hits, game.reach_m) = (5_000.0, hits.clone(), reach_m);
-            game.later = strong_raiders_come(149.0);
+            game.later = strong_raiders_come(123.0);
             let wreck = |id, km: f64| (id, "Spawn Container", add(north, [0.0, 0.0, 1_000.0 * km]));
             game.wrecks = vec![wreck("first", 100.0), wreck("second", 200.0), wreck("third", 300.0)];
             game.wrecks.push(("next", "Spawn Container", south));

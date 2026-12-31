@@ -1153,6 +1153,7 @@ pub(crate) fn should_use_leap(world: &ArbiterWorld, dist_m: f64) -> bool {
 /// clustered shades, and stall out cleanly after 30 s with no closing progress.
 #[derive(Debug, Clone, Copy)]
 pub struct EscapeFlyProgress {
+    pub started_ms: u64,
     pub best_dist_m: f64,
     pub best_dist_ms: u64,
     pub is_away: bool,
@@ -1324,8 +1325,12 @@ impl EscapeMode {
     /// Counts progress from here on along a planned way of this length.
     pub(crate) fn follow_route(&mut self, left_m: f64, now_ms: u64) {
         self.route_left_m = Some(left_m);
-        self.escape_fly_progress =
-            Some(EscapeFlyProgress { best_dist_m: left_m, best_dist_ms: now_ms, is_away: false });
+        self.escape_fly_progress = Some(EscapeFlyProgress {
+            started_ms: now_ms,
+            best_dist_m: left_m,
+            best_dist_ms: now_ms,
+            is_away: false,
+        });
     }
 
     /// Consumes a shade point that stalled without closing progress so the session blacklists it.
@@ -1939,24 +1944,36 @@ impl EscapeMode {
                 let mut just_stalled_pt: Option<Vec3> = None;
                 let latch_alive = if let Some((latched_pt, ts)) = self.last_escape_fly {
                     let dist_now = self.route_left_m.unwrap_or_else(|| norm(sub(latched_pt, here)));
-                    let since_issue = world.now_ms.saturating_sub(ts);
+                    let rest_dist = norm(sub(latched_pt, world.ws.rests()));
                     let prog = self.escape_fly_progress.get_or_insert(EscapeFlyProgress {
-                        best_dist_m: dist_now,
+                        started_ms: ts,
+                        best_dist_m: dist_now.max(rest_dist),
                         best_dist_ms: ts,
                         is_away: is_away_leg,
                     });
+                    let since_latch = world.now_ms.saturating_sub(prog.started_ms);
+                    // While still braking out of an aborted high-speed outbound Leap, the ship
+                    // coasts farther before turning around; track that apex so the return leg is
+                    // not misclassified as stalled before passing the initial pre-brake position.
+                    if !prog.is_away
+                        && self.route_left_m.is_none()
+                        && dist_now > prog.best_dist_m
+                        && (since_latch < 15_000 || world.ws.speed_mps > world.ws.ship_params.cruise_speed_mps.max(20.0) * 1.1)
+                    {
+                        prog.best_dist_m = dist_now.max(rest_dist);
+                        prog.best_dist_ms = world.now_ms;
+                    }
                     if dist_now + SHADE_PROGRESS_STEP_M <= prog.best_dist_m {
                         prog.best_dist_m = dist_now;
                         prog.best_dist_ms = world.now_ms;
                     }
                     let closing = !prog.is_away
                         && world.now_ms.saturating_sub(prog.best_dist_ms) < SHADE_STALL_TIMEOUT_MS;
-                    if dist_now > 150.0 && (since_issue < 15_000 || closing) {
+                    if dist_now > 150.0 && ((prog.is_away && since_latch < 15_000) || closing) {
                         true
                     } else {
                         if !prog.is_away
                             && dist_now > 150.0
-                            && since_issue >= 15_000
                             && !closing
                             && !world.ws.leaping
                             && !world.snap.is_shaded(options.limits.sunlit_k)
@@ -2015,7 +2032,8 @@ impl EscapeMode {
                             };
                             self.last_escape_fly = Some((chosen, world.now_ms));
                             self.escape_fly_progress = Some(EscapeFlyProgress {
-                                best_dist_m: norm(sub(chosen, here)),
+                                started_ms: world.now_ms,
+                                best_dist_m: norm(sub(chosen, here)).max(norm(sub(chosen, world.ws.rests()))),
                                 best_dist_ms: world.now_ms,
                                 is_away: is_away_leg,
                             });
@@ -7419,6 +7437,26 @@ pub(crate) mod tests {
 
         // Ship hits a wall at x=2,700 m and fails to close >= 50 m for 30 s (61 s -> 92 s):
         // EscapeMode records stalled_shade_point = Some(shade_a) and switches to shade_b.
+        // Tick at 1 Hz so 3 s low-speed re-issues also exercise that re-issuing `fly_to` does not
+        // reset the stall deadline.
+        let mut live_stuck = esc.clone();
+        let mut stalled_at_ms = None;
+        for now_ms in (62_000..=92_000).step_by(1_000) {
+            let w_stuck = make_world([2_700.0, 0.0, 0.0], 0.0, now_ms, shade_b);
+            if let EscapeTick::Active { proposals, .. } = live_stuck.tick(&w_stuck, 0.0, &opts)
+                && let Some(pt) = live_stuck.take_stalled_shade_point()
+            {
+                assert_eq!(pt, shade_a);
+                assert!(
+                    proposals.iter().any(|p| matches!(p.command, ShipCommand::FlyToPoint { point, .. } if point == shade_b)),
+                    "at {now_ms} ms after shade_a stalls for 30 s, must move on to shade_b, got {proposals:?}"
+                );
+                stalled_at_ms = Some(now_ms);
+                break;
+            }
+        }
+        assert_eq!(stalled_at_ms, Some(91_000), "1 Hz low-speed re-issues must not prevent 30 s stall detection");
+
         let w_stuck = make_world([2_700.0, 0.0, 0.0], 0.0, 92_000, shade_b);
         match esc.tick(&w_stuck, 0.0, &opts) {
             EscapeTick::Active { proposals, .. } => {

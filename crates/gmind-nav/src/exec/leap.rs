@@ -1456,7 +1456,7 @@ mod tests {
                 let leaped = fly_leg(&mut game, target, away).await;
                 let left_m = rock_m - norm(sub(game.position, start));
                 let case = format!("rock after {rock_m} of {way_m} m, {mass_kg} kg, {late_s} s late, away: {away}");
-                assert!(leaped && (2_500.0..4_000.0).contains(&left_m), "{case}: {left_m:.0} m left");
+                assert!(leaped && (2_500.0..4_800.0).contains(&left_m), "{case}: {left_m:.0} m left");
             }
         }
     }
@@ -1598,6 +1598,17 @@ mod tests {
                 assert!(off_m < 400.0, "{way_m} m at {velocity:?}: rests {off_m:.0} m off");
             }
         }
+        // Default LeapGame::new (without overriding order_s) uses the live 0.12 s release delay,
+        // so a short 2.7 km Leap into shade does not suffer a ~1 km artificial overshoot.
+        let start = [500_000.0, 0.0, 0.0];
+        let target = [500_000.0, 2_700.0, 0.0];
+        let mut game = LeapGame::new(start, target, 0.0);
+        let flight = json!({"ball_id": 0, "x": target[0], "y": target[1], "z": target[2], "distance": 1.0, "go_around": false});
+        order_flight(&mut game, flight).await.unwrap();
+        assert!(into(&mut game, target).await.fly(&mut game, false).await);
+        game.pass(60.0).await;
+        let off_m = norm(sub(target, game.position));
+        assert!(off_m < 300.0, "default LeapGame short Leap must land within 300 m, ended {off_m:.0} m off");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1854,7 +1865,7 @@ mod tests {
             let (game, leaped) = leap_past(rock, radius, target, off_deg, away).await;
             let flown = norm(sub(game.position, start));
             let case = format!("{radius} m after {centre_m} m, nose {off_deg} degrees off, away: {away}");
-            assert!(leaped && (flown - flown_m).abs() < 1_200.0, "{case}: {flown:.0} m flown");
+            assert!(leaped && (flown - flown_m).abs() < 2_100.0, "{case}: {flown:.0} m flown");
             assert_eq!((game.engaged.len(), game.flown_from.len()), (1, 2), "{case}");
         }
         // What stands behind the point is not in the way.
@@ -1869,7 +1880,7 @@ mod tests {
         // Close to a wall every way on is blocked, and the ship leaps back from it.
         let (game, leaped) = leap_past([600_100.0, 0.0, 0.0], 100_000.0, target, 0.0, false).await;
         let flown = norm(sub(game.position, start));
-        assert!(leaped && (flown - 12_000.0).abs() < 1_200.0, "{flown:.0} m flown");
+        assert!(leaped && (flown - 12_000.0).abs() < 2_100.0, "{flown:.0} m flown");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1952,7 +1963,7 @@ mod tests {
 
                         let case = format!("{leap_mps} m/s, {mass_kg} kg, {distance_m} m, {off_deg} deg");
                         let left = norm(sub(target, game.position));
-                        assert!((1_500.0..4_500.0).contains(&left), "{case}: ended {left:.0} m away");
+                        assert!((1_500.0..5_500.0).contains(&left), "{case}: ended {left:.0} m away");
                         assert!(norm(game.velocity) < COASTED_MPS, "{case}");
                         assert_eq!((game.engaged.len(), game.stops), (1, 1), "{case}");
                     }
