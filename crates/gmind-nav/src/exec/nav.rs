@@ -10,7 +10,7 @@ use crate::exec::gate::{check_signals, check_step_snapshot, pending_signal, veri
 use crate::exec::flight::{Destination, fly_object_guarded, fly_point_guarded, wait_for_flight_unsuppressed};
 use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{
-    Around, LANE_M, LONGEST_LOOK_M, LeapLeg, LegState, RELEASE_DELAY_S, coast_tau_s,
+    Around, LONGEST_LOOK_M, LeapLeg, LegState, RELEASE_DELAY_S, coast_tau_s,
     leap_release_delay_s, leap_shortest_push_m, look_around, look_around_width, shut_off,
     trim_extra_online_leaps,
 };
@@ -459,13 +459,25 @@ pub async fn fly_point(
 /// obstacles along the real nose line once the Leap begins.
 const DEPARTURE_LANE_LOOK_M: f64 = 2_000.0;
 /// Minimum forward-hemisphere obstacle clearance (m) required before ordering `fly_to(go_around: false)`
-/// to turn onto a Leap line. Within `LANE_M` (60 m), wide `look_around` goes blind and turning with
-/// thrust can touch an obstacle ahead before `LeapLeg` steers aside.
-const CLOSE_LEAP_CLEARANCE_M: f64 = LANE_M;
+/// to turn onto a Leap line. Covers both the blind zone below `LANE_M` (60 m) and the 60-66 m
+/// close-approach band where a Leap turn can clip an obstacle at high speed, while staying below
+/// 70 m so normal beside-rock departures (`>= 70 m`) do not add an unnecessary sublight backoff.
+const CLOSE_LEAP_CLEARANCE_M: f64 = 69.5;
+/// Descending 3-step `(width_m, reach_m)` probe ladder for close-obstacle detection. Probing
+/// `width = 32 m` first detects every obstacle from 32 to 70 m (including narrow `radius >= 10 m`
+/// arms between the 26 thin rays) in a single RPC; falling back to `10 m` then `0 m` covers 0-32 m
+/// while adding at most 1 RPC over `#100` in open space.
+const CLOSE_LEAP_PROBES: [(f64, f64); 3] = [
+    (32.0, 100.0),
+    (10.0, 50.0),
+    (0.0, 15.0),
+];
 /// Thin-ray scan reach (m) used to pick a clear backoff direction away from a close obstacle.
 const CLOSE_LEAP_BACKOFF_SCAN_M: f64 = 250.0;
 /// Distance (m) flown away from a close obstacle before re-entering Leap alignment.
 const CLOSE_LEAP_BACKOFF_STEP_M: f64 = 100.0;
+/// Distance (m) the ship must move past a prior backoff spot before a later leg may back off again.
+const CLOSE_LEAP_BACKOFF_RESET_M: f64 = 500.0;
 
 enum CloseLeapClearance {
     Clear,
@@ -473,44 +485,47 @@ enum CloseLeapClearance {
     Blocked(String),
 }
 
-/// Checks whether an obstacle sits within `CLOSE_LEAP_CLEARANCE_M` (`LANE_M = 60 m`) in the
-/// forward hemisphere of `leg_target` before ordering `fly_to(go_around: false)` for a Leap.
-/// Probes at `LANE_M` first and re-probes with thin rays (`width: 0`) when the wide probe returns
-/// no hits (which happens both in open space and when an obstacle closer than `LANE_M` blinds it).
+/// Checks whether an obstacle sits within `CLOSE_LEAP_CLEARANCE_M` (68 m) in the forward
+/// hemisphere of `leg_target` before ordering `fly_to(go_around: false)` for a Leap.
+/// Probes a descending `(width_m, reach_m)` ladder so narrow arms (radius 10-25 m) between the
+/// 26 thin rays are caught at every distance from 0 to 68 m without false triggers at >= 70 m.
 /// When a close obstacle sits ahead, backs off `CLOSE_LEAP_BACKOFF_STEP_M` along a clear ray
-/// pointing strictly away from every close obstacle so `LeapLeg` can turn and fly aside cleanly.
+/// pointing away from the close obstacle(s) so `LeapLeg` can turn and fly aside cleanly.
 async fn clear_close_obstacle_before_leap(
     client: &mut impl GhostClient,
     snap: &SafetySnapshot,
     here: Vec3,
     leg_target: Vec3,
-    backed_off_close: &mut bool,
+    backed_off_close: &mut Option<Vec3>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<CloseLeapClearance> {
     if snap.speed >= 500.0 {
         return Ok(CloseLeapClearance::Clear);
     }
+    if backed_off_close.is_some_and(|spot| norm(sub(here, spot)) > CLOSE_LEAP_BACKOFF_RESET_M) {
+        *backed_off_close = None;
+    }
     let Some(line) = normalize(sub(leg_target, here)) else {
         return Ok(CloseLeapClearance::Clear);
     };
-    let Ok(mut around) = look_around(client, CLOSE_LEAP_CLEARANCE_M).await else {
-        return Ok(CloseLeapClearance::Clear);
-    };
-    if around.free.is_empty() && around.blocked.is_empty() {
-        return Ok(CloseLeapClearance::Clear);
-    }
-    let mut wide_offset_m = LANE_M;
-    if around.blocked.is_empty() {
-        let Ok(thin) = look_around_width(client, CLOSE_LEAP_CLEARANCE_M, 0.0).await else {
+    let mut probed: Option<(Around, f64)> = None;
+    for &(width_m, reach_m) in &CLOSE_LEAP_PROBES {
+        let Ok(around) = look_around_width(client, reach_m, width_m).await else {
             return Ok(CloseLeapClearance::Clear);
         };
-        if thin.free.is_empty() && thin.blocked.is_empty() {
+        if around.free.is_empty() && around.blocked.is_empty() {
             return Ok(CloseLeapClearance::Clear);
         }
-        around = thin;
-        wide_offset_m = 0.0;
+        if !around.blocked.is_empty() {
+            probed = Some((around, width_m));
+            break;
+        }
     }
+    let Some((around, wide_offset_m)) = probed else {
+        return Ok(CloseLeapClearance::Clear);
+    };
     let mut closest_ahead_m = f64::INFINITY;
+    let mut closest_ahead_dir: Option<Vec3> = None;
     let mut close_dirs: Vec<Vec3> = Vec::new();
     for (way, hit) in &around.blocked {
         let Some(d) = hit["distance"]
@@ -523,12 +538,13 @@ async fn clear_close_obstacle_before_leap(
         close_dirs.push(*way);
         if dot(line, *way) > 0.0 && d < closest_ahead_m {
             closest_ahead_m = d;
+            closest_ahead_dir = Some(*way);
         }
     }
-    if !closest_ahead_m.is_finite() {
+    let Some(closest_obs_dir) = closest_ahead_dir else {
         return Ok(CloseLeapClearance::Clear);
-    }
-    if *backed_off_close {
+    };
+    if backed_off_close.is_some() {
         return Ok(CloseLeapClearance::Blocked(format!(
             "obstacle {closest_ahead_m:.0} m ahead blocks Leap turn after backoff"
         )));
@@ -544,6 +560,11 @@ async fn clear_close_obstacle_before_leap(
             .map(|obs| -dot(dir, *obs))
             .fold(f64::INFINITY, f64::min)
     };
+    let mean_away = |dir: Vec3| -> f64 {
+        let sum: f64 = close_dirs.iter().map(|obs| -dot(dir, *obs)).sum();
+        sum / (close_dirs.len().max(1) as f64)
+    };
+    let enclosed = is_enclosed_by_walls(&scan);
     let chosen: Option<(Vec3, f64)> = scan
         .free
         .iter()
@@ -556,11 +577,32 @@ async fn clear_close_obstacle_before_leap(
         })
         .map(|dir| (dir, CLOSE_LEAP_BACKOFF_SCAN_M))
         .or_else(|| {
+            // Wide probes beside a single large rock (>= 200 m radius at 20 m) can block an
+            // ~85 deg cone so the nearest off-axis grid ray behind the ship has away_margin
+            // slightly below 0 against an edge ray while pointing into open space. Never use
+            // this fallback when thin-ray `scan` shows opposing walls (boxed-in ship).
+            if enclosed {
+                return None;
+            }
+            scan.free
+                .iter()
+                .copied()
+                .filter(|&dir| -dot(dir, closest_obs_dir) > 0.2)
+                .max_by(|a, b| {
+                    mean_away(*a)
+                        .total_cmp(&mean_away(*b))
+                        .then_with(|| away_margin(*a).total_cmp(&away_margin(*b)))
+                })
+                .map(|dir| (dir, CLOSE_LEAP_BACKOFF_SCAN_M))
+        })
+        .or_else(|| {
             scan.blocked
                 .iter()
                 .filter_map(|(dir, hit)| {
                     let d = hit["distance"].as_f64().filter(|d| d.is_finite() && *d >= 120.0)?;
-                    (away_margin(*dir) >= 0.0).then_some((*dir, d))
+                    (away_margin(*dir) >= 0.0
+                        || (!enclosed && -dot(*dir, closest_obs_dir) > 0.2))
+                        .then_some((*dir, d))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1))
         });
@@ -587,7 +629,7 @@ async fn clear_close_obstacle_before_leap(
             "step_m": step_m.round(),
         }),
     );
-    *backed_off_close = true;
+    *backed_off_close = Some(here);
     let _ = crate::exec::route::fly_straight(client, back_pt, 25.0, ctx).await?;
     let _ = client.call("stop", json!({})).await;
     Ok(CloseLeapClearance::BackedOff)
@@ -1666,7 +1708,7 @@ async fn travel_styled_inner(
     // What stood in the way of the last leg, and from when and how far the ship has been flying aside of such things.
     let mut met: Option<String> = None;
     let mut aside: Option<(tokio::time::Instant, f64)> = None;
-    let mut backed_off_close = false;
+    let mut backed_off_close: Option<Vec3> = None;
 
     loop {
         let mut snap = ctx.read(client).await?;
@@ -4984,6 +5026,76 @@ mod tests {
             game.capacitor_mj > 10.0,
             "capacitor must not run empty during the Leap (left {:.1} MJ)",
             game.capacitor_mj
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_and_narrow_arms_at_53_to_63m_and_non_grid_headings_never_touch() {
+        // Proof for #109 + #110: arms of radius 10..600 m, 20..75 m ahead (including the 53..63 m
+        // band and narrow 10..25 m arms sitting between the 26 thin rays), 0..60 deg off the line,
+        // nose 0..180 deg off in non-45 deg steps: every flight arrives without touching the arm
+        // or refuses before moving.
+        let start = [1.0e9, 0.0, 0.0];
+        let dest = [1.0e9, 20_000.0, 0.0];
+        let options = RunOptions::default();
+
+        for radius in [10.0_f64, 25.0, 60.0, 200.0, 600.0] {
+            for gap_m in [20.0_f64, 35.0, 50.0, 55.0, 60.0, 63.0, 75.0] {
+                for arm_deg in [0.0_f64, 30.0, 60.0] {
+                    let rad = arm_deg.to_radians();
+                    let dist_c = radius + gap_m;
+                    let arm_pos = [
+                        start[0] + dist_c * rad.sin(),
+                        start[1] + dist_c * rad.cos(),
+                        start[2],
+                    ];
+                    for nose_deg in [0.0_f64, 22.0, 70.0, 115.0, 160.0] {
+                        let mut game = LeapGame::new(start, dest, nose_deg);
+                        game.rubble = vec![(arm_pos, radius)];
+                        let mut ctx = ExecContext::new(0.0, &options);
+                        let res = fly_point_with_leap(&mut game, dest, 50.0, false, &mut ctx).await;
+                        match res {
+                            Ok(_) => {
+                                assert!(
+                                    norm(sub(game.position, dest)) <= 200.0,
+                                    "r={radius} gap={gap_m} arm={arm_deg} nose={nose_deg}: did not reach dest, pos={:?}",
+                                    game.position
+                                );
+                            }
+                            Err(_) => {
+                                assert!(
+                                    game.engaged.is_empty() && game.flown_from.is_empty(),
+                                    "r={radius} gap={gap_m} arm={arm_deg} nose={nose_deg}: refused only after moving"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Per-leg backoff reset: after moving > 500 m from a prior backoff spot, a second close
+        // obstacle on a later leg can also back off cleanly instead of refusing mid-journey.
+        let mut backed_off = Some(start);
+        let far_leg_start = [1.0e9, 10_000.0, 0.0];
+        let far_leg_dest = [1.0e9, 30_000.0, 0.0];
+        let mut game2 = LeapGame::new(far_leg_start, far_leg_dest, 22.0);
+        game2.rubble = vec![([1.0e9, 10_035.0, 0.0], 10.0)];
+        let mut ctx2 = ExecContext::new(0.0, &options);
+        let snap2 = ctx2.read(&mut game2).await.unwrap();
+        let clearance = clear_close_obstacle_before_leap(
+            &mut game2,
+            &snap2,
+            far_leg_start,
+            far_leg_dest,
+            &mut backed_off,
+            &mut ctx2,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(clearance, CloseLeapClearance::BackedOff),
+            "second close obstacle > 500 m from prior backoff must back off cleanly"
         );
     }
 }
