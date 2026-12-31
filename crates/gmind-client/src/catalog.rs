@@ -32,6 +32,9 @@ pub fn time_limit(asked: &str) -> Duration {
         "jump" | "jump_drive" | "preview_dapp_transaction" | "read_dapp_page" | "refuel_at_dock" => 40,
         // (the more stacks the hold has, the longer the server takes: up to 31 s with many hundred)
         "collect_output" | "jump_gate" | "refuel" | "start_job" => 55,
+        // (worked out anew for the whole hull after each change of it, which stops the game for over 15 s when
+        // the ship has many Sections; asked again after giving up, it has to finish that first)
+        "list_exterior_spots" => 55,
         "buy_lenses" | "exchange_currency" | "pair" | "set_structure_extension" | "sign_dapp_transaction" => 60,
         "publish_move_package" | "self_destruct" => 90,
         "ask_player" | "create_ghost" => 120,
@@ -431,8 +434,8 @@ mod tests {
 
     #[test]
     fn what_the_server_takes_long_for_may_take_longer_than_a_read() {
-        let asked = ["get_vitals", "jump", "collect_output", "refuel", "start_job"];
-        assert_eq!(asked.map(|asked| time_limit(asked).as_secs()), [15, 45, 60, 60, 60]);
+        let asked = ["get_vitals", "jump", "collect_output", "refuel", "start_job", "list_exterior_spots"];
+        assert_eq!(asked.map(|asked| time_limit(asked).as_secs()), [15, 45, 60, 60, 60, 60]);
     }
 
     #[test]

@@ -1509,6 +1509,28 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_ship_that_carries_no_more_exterior_modules_is_not_asked_where_one_could_go() {
+        // A Leap, a Thruster and so many clamps, and whether a booster still goes on.
+        for (clamps, fits) in [(12, true), (13, false)] {
+            let mut game = wakes_up(vec![]);
+            let outfit = game.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            for side in std::iter::repeat_n("y-", 2) {
+                outfit.fit("Thruster", side, 0.0, 0.0);
+            }
+            for _ in 0..clamps {
+                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            }
+            outfit.stow(BOOSTER, 2, 0.0);
+            let opts = options();
+            let boosters = fit_boosters(&mut game, false, true, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            assert_eq!(boosters, usize::from(fits), "{clamps} clamps");
+            let asked = game.ship.mock.history().iter().filter(|call| call.command == "list_exterior_spots").count();
+            assert_eq!(asked > 0, fits, "{clamps} clamps: asked {asked} times");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn exterior_ceiling_refusal_does_not_consume_attempts_and_trims_offline_exterior_modules() {
         // 1. Exterior ceiling refusal with no removable offline modules does not consume attempts.
         let mut game = wakes_up(vec![

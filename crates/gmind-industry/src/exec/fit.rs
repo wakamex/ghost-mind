@@ -2147,7 +2147,14 @@ pub async fn fit_outside_named_excluding(
     let place = |at: &Value| {
         Some((at["section_id"].as_u64()?, at["level"].as_i64()?, at["x"].as_i64()?, at["y"].as_i64()?))
     };
-    let fitted = if want_spot.is_none() { modules(client).await.unwrap_or_default() } else { Vec::new() };
+    // The game finds the spots of the whole hull before it says that the ship carries no more, so it is not asked then.
+    let listed = client.call("list_modules", json!({})).await.unwrap_or_default();
+    if let (Some(count), Some(most)) = (listed["exterior_count"].as_u64(), listed["exterior_ceiling"].as_u64())
+        && count >= most
+    {
+        bail!("The ship carries {count} exterior modules, the most it can ({most})");
+    }
+    let fitted = if want_spot.is_none() { listed["modules"].as_array().cloned().unwrap_or_default() } else { Vec::new() };
     let online: Vec<_> = fitted
         .iter()
         .filter(|m| m["online"] == true)
