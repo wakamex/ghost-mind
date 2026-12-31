@@ -659,6 +659,19 @@ pub struct PlannedFlightPath {
     /// preserved across snapshot-only `gate.rs` checks where `to_world_state` lacks module lists.
     #[serde(default)]
     pub leap_speed_mps: f64,
+    /// Maximum new Shell injuries accepted by the mission for this flight (`0.0` = strict zero
+    /// injuries; positive or `f64::INFINITY` = accept up to this many new injuries while the Shell
+    /// survives).
+    #[serde(default)]
+    pub max_shell_injuries: f64,
+    /// Shell injury points when this flight began, so mid-flight checks count accrued injuries
+    /// plus projected remaining injuries against `max_shell_injuries`.
+    #[serde(default)]
+    pub initial_shell_points: f64,
+    /// Capacitor recharge rate (MW) used by `plan_flight` when planning this path (`0.0` falls
+    /// back to rollout's conservative `STARTER_CAP_RECHARGE_MW`).
+    #[serde(default)]
+    pub cap_recharge_mw: f64,
 }
 
 /// Live remaining-path forecast from the ship's current position, speed, temperature, and grace

@@ -466,6 +466,8 @@ pub enum ScriptRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         return_casts: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_shell_injuries: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         on_stranger: Option<Box<PolicyFn>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_escape: Option<Box<PolicyFn>>,

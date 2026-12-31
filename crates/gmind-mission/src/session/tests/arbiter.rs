@@ -2193,6 +2193,7 @@ async fn automatic_update_installs_with_harmless_stranger_and_resumes_interrupte
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
             allow_rights: Vec::new(),

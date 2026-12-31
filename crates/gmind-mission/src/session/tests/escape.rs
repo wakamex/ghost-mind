@@ -2841,6 +2841,7 @@ async fn orphaned_cast_on_reconnect_is_aborted_and_holds_steps_until_gone() {
         override_escape: false,
         fuel_reserve_kg: None,
         return_casts: None,
+        max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
         allow_attack_player: false,
@@ -5190,6 +5191,9 @@ async fn replay_dec30_planned_flight_continuation_and_loss_forecast() {
             expected_shell_injuries: 0.0,
             survives: true,
             leap_speed_mps: 0.0,
+            max_shell_injuries: 0.0,
+            initial_shell_points: 0.0,
+            cap_recharge_mw: 0.0,
         }),
         ..WorldState::default()
     };
@@ -5225,6 +5229,9 @@ async fn replay_dec30_planned_flight_continuation_and_loss_forecast() {
             expected_shell_injuries: 0.0,
             survives: true,
             leap_speed_mps: 0.0,
+            max_shell_injuries: 0.0,
+            initial_shell_points: 0.0,
+            cap_recharge_mw: 0.0,
         }),
         ..WorldState::default()
     };
@@ -5279,6 +5286,9 @@ async fn replay_dec30_planned_flight_continuation_and_loss_forecast() {
         expected_shell_injuries: 0.0,
         survives: true,
         leap_speed_mps: 2_000.0,
+        max_shell_injuries: 0.0,
+        initial_shell_points: 0.0,
+        cap_recharge_mw: 0.0,
     });
     lf_opts.loss_forecast.lock().unwrap().update_step_heat(&hot_snap, &lf_opts);
     lf_sink.flush();
@@ -5297,6 +5307,9 @@ async fn replay_dec30_planned_flight_continuation_and_loss_forecast() {
         expected_shell_injuries: 0.0,
         survives: true,
         leap_speed_mps: 2_000.0,
+        max_shell_injuries: 0.0,
+        initial_shell_points: 0.0,
+        cap_recharge_mw: 0.0,
     });
     let mut sunny_snap = hot_snap.clone();
     sunny_snap.heat_grace = 0.82;
@@ -5330,6 +5343,9 @@ async fn replay_dec30_planned_flight_continuation_and_loss_forecast() {
         expected_shell_injuries: 0.0,
         survives: true,
         leap_speed_mps: 2_000.0,
+        max_shell_injuries: 0.0,
+        initial_shell_points: 0.0,
+        cap_recharge_mw: 0.0,
     });
     lf_opts2.loss_forecast.lock().unwrap().update_step_heat(&sunny_snap, &lf_opts2);
     lf_sink2.flush();
@@ -5382,6 +5398,9 @@ async fn planned_flight_clears_after_direct_travel_and_rejects_stale_or_unsafe_p
         expected_shell_injuries: 0.0,
         survives: true,
         leap_speed_mps: 0.0,
+        max_shell_injuries: 0.0,
+        initial_shell_points: 0.0,
+        cap_recharge_mw: 0.0,
     };
     let cal = SafetyCalibration::default();
     for (label, grace, triggered) in [("high_grace", 0.85, false), ("triggered", 1.0, true)] {
@@ -5530,6 +5549,9 @@ async fn planned_flight_clears_after_direct_travel_and_rejects_stale_or_unsafe_p
         expected_shell_injuries: 0.0,
         survives: true,
         leap_speed_mps: 2_100.0,
+        max_shell_injuries: 0.0,
+        initial_shell_points: 0.0,
+        cap_recharge_mw: 0.0,
     };
     let mut accel_leap_ws = WorldState {
         pos: [1.0e9, 0.0, 0.0],
@@ -5588,6 +5610,9 @@ async fn planned_flight_clears_after_direct_travel_and_rejects_stale_or_unsafe_p
         expected_shell_injuries: 100.0,
         survives: false,
         leap_speed_mps: 0.0,
+        max_shell_injuries: 0.0,
+        initial_shell_points: 0.0,
+        cap_recharge_mw: 0.0,
     });
     let closed_world = crate::arbiter::ArbiterWorld {
         tick: 1,
@@ -5930,7 +5955,12 @@ async fn heat_escape_resumes_non_flight_step_when_shell_heat_clears_and_sunlit_f
     let dir2 = temp_dir("warm_shade_sunlit_sublight");
     atlas.save(&dir2.join("atlas.json")).unwrap();
     let sunlit_sublight_dest = [1.5e10, 32_000.0, 0.0];
-    let sublight_mission = json!([{"do": "travel", "point": sunlit_sublight_dest, "gap": 50}]).to_string();
+    let sublight_mission = json!({
+        "format": 1,
+        "max_shell_injuries": 0.0,
+        "steps": [{"do": "travel", "point": sunlit_sublight_dest, "gap": 50}]
+    })
+    .to_string();
     put_all_on_stack(&dir2, &[("sunlit_sublight", sublight_mission)]);
     let mut sun2 = gmind_testgame::Sunlight::of(681.0, start, 460.0);
     sun2.shades = vec![(shade, 700.0)];

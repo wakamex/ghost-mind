@@ -263,6 +263,7 @@ async fn interpreter_endless_loop_and_recursion_die_cleanly_while_daemon_finishe
         override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
         allow_rights: routine_rights(),
@@ -343,6 +344,7 @@ async fn lapsed_claim_reclaims_if_idle_and_ends_with_claim_lost_if_another_flew(
         override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
         allow_rights: routine_rights(),
@@ -590,6 +592,7 @@ impl ScriptTransport for FlakyCommsTransport {
             override_escape: opts.override_escape,
             fuel_reserve_kg: opts.fuel_reserve_kg,
             return_casts: opts.return_casts,
+            max_shell_injuries: opts.max_shell_injuries,
             on_stranger: opts.on_stranger.clone().map(Box::new),
             on_escape: opts.on_escape.clone().map(Box::new),
             allow_rights: self.inner.allow_rights.clone(),
@@ -1359,6 +1362,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                     allow_rights: routine_rights(),
@@ -1449,6 +1453,7 @@ async fn cancel_order_ends_active_and_background_orders_and_poll_distinguishes_u
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                     allow_rights: routine_rights(),
@@ -1541,6 +1546,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                     allow_rights: routine_rights(),
@@ -1571,6 +1577,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                     allow_rights: routine_rights(),
@@ -1612,6 +1619,7 @@ async fn owner_takeover_sets_owner_held_visible_in_see_ship_until_explicit_hand_
                     override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                     allow_rights: routine_rights(),
@@ -1755,6 +1763,7 @@ async fn beside_script_ipc_answers_see_ship_and_heartbeat_and_thermal_pause_resu
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
             allow_rights: vec![],
@@ -1924,6 +1933,7 @@ async fn script_learns_ship_lost_cancels_order_and_never_runs_on_respawned_hull(
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
             allow_rights: vec![],
@@ -2132,6 +2142,7 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                 allow_rights: vec![],
@@ -2198,6 +2209,7 @@ async fn cancel_order_aborts_plotted_cast_and_holds_pending_cast_goes_on_until_t
                 override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                 allow_rights: vec![],
@@ -2453,6 +2465,7 @@ async fn fly_order_is_accepted_during_slow_non_goal_step_without_ipc_timeout() {
                         override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                         allow_rights: vec![],
@@ -2536,6 +2549,7 @@ async fn script_see_sections_and_call_trip_detail_preserve_json_payload() {
         override_escape: true,
         fuel_reserve_kg: Some(0.0),
         return_casts: Some(0),
+        max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
         allow_rights: vec![],
@@ -2591,6 +2605,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: Some(-1.0),
                 return_casts: Some(0),
+                max_shell_injuries: None,
                 on_stranger: None,
                 on_escape: None,
                 allow_rights: vec![],
@@ -2620,6 +2635,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: None,
                 return_casts: None,
+                max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
                 allow_rights: vec![],
@@ -2665,6 +2681,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: Some(0.0),
                 return_casts: Some(0),
+                max_shell_injuries: None,
                 on_stranger: None,
                 on_escape: None,
                 allow_rights: vec![],
@@ -2705,6 +2722,7 @@ async fn session_fuel_gating_and_advisory_honor_mission_fuel_overrides() {
                 override_escape: false,
                 fuel_reserve_kg: Some(300.0),
                 return_casts: Some(1),
+                max_shell_injuries: None,
                 on_stranger: None,
                 on_escape: None,
                 allow_rights: vec![],
@@ -4263,4 +4281,185 @@ if not r.done:
     );
     assert_eq!(failed_msgs2[0]["payload"]["reason"], json!("way_blocked"));
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn script_fly_max_shell_injuries_option_controls_injury_budget_without_extra_rights() {
+    // 1. JSON mission wrapper forwards max_shell_injuries to fly(...) and negative values fail.
+    let wrap_dir = temp_dir("script_max_shell_wrap");
+    let json_path = wrap_dir.join("m.json");
+    std::fs::write(
+        &json_path,
+        r#"{"format": 1, "max_shell_injuries": 10.0, "steps": [{"do": "shade"}]}"#,
+    )
+    .unwrap();
+    let (wrapped_src, wrapped_args) = load_script_or_json(&json_path).unwrap();
+    assert!(
+        wrapped_src.contains("max_shell_injuries=args[\"max_shell_injuries\"]"),
+        "{wrapped_src}"
+    );
+    assert_eq!(wrapped_args["max_shell_injuries"], json!(10.0));
+    let _ = std::fs::remove_dir_all(&wrap_dir);
+
+    let bad_mission = crate::mission::parse_mission_doc_str(
+        r#"{"format": 1, "max_shell_injuries": -1.0, "steps": [{"do": "shade"}]}"#,
+    );
+    assert!(
+        bad_mission.is_err() && format!("{:#}", bad_mission.unwrap_err()).contains("max_shell_injuries")
+    );
+
+    // 2. End-to-end Python script calling fly(..., max_shell_injuries=0) vs max_shell_injuries=10
+    //    with empty allow_rights (no extra permissions needed).
+    let star_away = 1.5e10_f64;
+    let start = [star_away, 0.0, 0.0];
+    let goal = [star_away + 260_000.0, 0.0, 0.0];
+    async fn run_script_budget(
+        start: Vec3,
+        goal: Vec3,
+        tag: &str,
+        max_inj: f64,
+    ) -> (bool, bool, bool, String, Vec<Value>) {
+        use gmind_testgame::Sunlight;
+
+        let (dir, mut config) = in_folder(&format!("script_inj_{tag}"));
+        let ipc = ScriptIpcPaths::from_status_file(&config.status_file);
+        ipc.ensure_dirs().unwrap();
+        let mut sunlight = Sunlight::of(673.0, start, 20.0);
+        sunlight.shades = vec![(start, 700.0), (goal, 700.0)];
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sunlight.frostline_m);
+        for (i, pt) in [start, goal].into_iter().enumerate() {
+            sys.shades.push(ghost_world::atlas::AtlasShade {
+                point: pt,
+                occluder_ball_id: format!("rock-{i}"),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            });
+        }
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        config.atlas_path = Some(dir.join("atlas.json"));
+
+        let mut game = LeapGame::new(start, goal, 0.0);
+        game.set_leap_speed(2_110.0);
+        (game.ship.internal_k, game.sunlight) = (20.0, Some(sunlight));
+        game.may_wait_s = f64::INFINITY;
+        let log_path = dir.join("events.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.atlas = Some(atlas);
+        options.log = Some(sink.clone());
+        options.poll_interval = Duration::from_millis(200);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let source = format!(
+            "r = fly([{{\"do\": \"travel\", \"point\": [{}, {}, {}]}}], max_shell_injuries={})\n",
+            goal[0], goal[1], goal[2], max_inj
+        );
+        let daemon = async {
+            let signals = Arc::clone(&game.signals);
+            let stack = StackWatch::new(config.stack_file.clone());
+            let mut session = Session::begin(
+                &mut game,
+                Some(&config),
+                stack,
+                &options,
+                0,
+                signals,
+                LeaseHeartbeat::new(),
+            )
+            .await;
+            tokio::select! {
+                _ = session.run() => {}
+                _ = stop_rx => {}
+            }
+        };
+        let mut script_ok = false;
+        let mut script_diag = String::new();
+        let script_side = async {
+            let mut transport =
+                fast_transport(ipc.clone(), &format!("scr-{tag}"), ClaimMode::Normal, vec![]);
+            match tokio::time::timeout(
+                Duration::from_secs(400),
+                run_script(&source, &ScriptRunConfig::default(), &mut transport),
+            )
+            .await
+            {
+                Ok(Ok(res)) => {
+                    script_ok = res.completed
+                        && !res.outcomes.is_empty()
+                        && res.outcomes.iter().all(|o| o.done);
+                    script_diag = format!("{res:?}");
+                }
+                Ok(Err(e)) => {
+                    script_diag = format!("run_script error: {e:#}");
+                }
+                Err(_) => {
+                    script_diag = "run_script timeout".into();
+                }
+            }
+            let _ = stop_tx.send(());
+        };
+        tokio::join!(daemon, script_side);
+        sink.flush();
+        let log = decisions(&log_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let reached = norm(sub(game.position, goal)) <= 1_000.0;
+        (script_ok, reached, game.flown_from.is_empty(), script_diag, log)
+    }
+
+    let (ok0, reached0, stayed0, diag0, log0) = run_script_budget(start, goal, "zero", 0.0).await;
+    assert!(
+        !ok0 && !reached0 && stayed0,
+        "max_shell_injuries=0 script must be refused in shade (diag={diag0})"
+    );
+    assert!(
+        named(&log0, "flight_plan")
+            .first()
+            .and_then(|p| p["expected_shell_injuries"].as_f64())
+            .is_some_and(|v| v > 0.0),
+        "flight_plan must report expected_shell_injuries (diag={diag0}): {log0:?}"
+    );
+
+    let (ok10, reached10, _, diag10, log10) = run_script_budget(start, goal, "ten", 10.0).await;
+    assert!(
+        ok10 && reached10,
+        "max_shell_injuries=10 script with empty allow_rights must fly and reach goal (diag={diag10}): {log10:?}"
+    );
+
+    // 3. Session rejects negative max_shell_injuries on ScriptRequest::Fly with invalid_step.
+    let (dir_neg, cfg_neg) = in_folder("script_inj_neg");
+    let mut game_neg = LeapGame::new(start, goal, 0.0);
+    let mut session_neg = begin(&mut game_neg, &cfg_neg, &LocalOverlay::default()).await;
+    let tick_neg = session_neg.observe().await.unwrap().expect("tick");
+    let (neg_resp, _) = session_neg
+        .handle_script_request(
+            ScriptRequest::Fly {
+                script_id: "s-neg".into(),
+                claim_seq: None,
+                order_id: "ord-neg".into(),
+                steps: parse_mission_str(r#"[{"do": "shade"}]"#).unwrap(),
+                requires: Default::default(),
+                when_attacked: None,
+                max_death_chance: None,
+                avoid_zones: vec![],
+                override_escape: false,
+                fuel_reserve_kg: None,
+                return_casts: None,
+                max_shell_injuries: Some(-2.0),
+                on_stranger: None,
+                on_escape: None,
+                allow_rights: vec![],
+                mode: ClaimMode::Normal,
+            },
+            &tick_neg.world,
+        )
+        .await;
+    assert!(
+        matches!(neg_resp, ScriptResponse::Outcome { ref outcome, .. } if outcome.state == OrderState::Refused && outcome.reason == "invalid_step"),
+        "negative max_shell_injuries must be refused: {neg_resp:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_neg);
 }

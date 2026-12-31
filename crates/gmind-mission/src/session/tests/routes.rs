@@ -455,3 +455,155 @@ fn sunny_goal_flights_refuse_or_turn_back_while_return_to_shade_is_still_safe() 
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn shell_injury_budget_reports_before_leaving_flies_10_refuses_0_and_checks_survival() {
+    let place = |from_start: Vec3| add([STAR_AWAY_M, 0.0, 0.0], from_start);
+    let start = place([0.0; 3]);
+    let goal = place([260_000.0, 0.0, 0.0]);
+    let mid_shade = place([130_000.0, 12_000.0, 0.0]);
+
+    // Mission-level max_shell_injuries requires no extra rights (anyone can set it).
+    let parsed_10 = crate::mission::parse_mission_doc_str(
+        &json!({
+            "format": 1,
+            "max_shell_injuries": 10.0,
+            "steps": [{"do": "travel", "point": goal}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(parsed_10.max_shell_injuries, Some(10.0));
+    assert!(
+        parsed_10.needed_rights().is_empty(),
+        "max_shell_injuries must not require any extra permission rights: {:?}",
+        parsed_10.needed_rights()
+    );
+
+    async fn run_case(
+        start: Vec3,
+        goal: Vec3,
+        tag: &str,
+        extra_shades: Vec<Vec3>,
+        start_shell: f64,
+        max_inj: Option<f64>,
+    ) -> (bool, f64, bool, Option<Value>, Vec<Value>) {
+        let dir = temp_dir(&format!("injury_budget_{tag}"));
+        let mut known = vec![start, goal];
+        known.extend(extra_shades);
+        let mut sunlight = Sunlight::of(673.0, start, 20.0);
+        sunlight.shades = known.iter().map(|&s| (s, SHADE_REACHES_M)).collect();
+        sunlight.goal = Some((goal, SHADE_REACHES_M, dir.join("daemon.control.json")));
+        let mut atlas = ghost_world::Atlas::default();
+        let sys = atlas.system_mut(SYS_A);
+        sys.record_stars(&[[0.0; 3]], 1_000);
+        sys.frostline_m = Some(sunlight.frostline_m);
+        sys.shades = known
+            .iter()
+            .enumerate()
+            .map(|(i, &point)| AtlasShade {
+                point,
+                occluder_ball_id: format!("rock-{i}"),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            })
+            .collect();
+        atlas.save(&dir.join("atlas.json")).unwrap();
+
+        let mut game = LeapGame::new(start, goal, 0.0);
+        game.set_leap_speed(2_110.0);
+        sunlight.injuries = start_shell;
+        (game.ship.internal_k, game.sunlight) = (20.0, Some(sunlight));
+        game.may_wait_s = f64::INFINITY;
+        let mission = match max_inj {
+            Some(limit) => json!({
+                "format": 1,
+                "max_shell_injuries": limit,
+                "steps": [{"do": "travel", "point": goal}]
+            }),
+            None => json!([{"do": "travel", "point": goal}]),
+        };
+        put_on_stack(&dir, &mission.to_string());
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 400, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let sun = game.sunlight.unwrap();
+        let plan = named(&log, "flight_plan").first().cloned();
+        let reached = sun.ended_s.is_some() && !sun.is_deadly();
+        (reached, sun.injuries, game.flown_from.is_empty(), plan, log)
+    }
+
+    // 1. Mission accepting 0 injuries refuses a ~8-10 injury route before leaving and reports
+    //    expected_shell_injuries in flight_plan.
+    let (reached_0, _, stayed_0, plan_0, _) = run_case(start, goal, "limit0", vec![], 0.0, Some(0.0)).await;
+    assert!(!reached_0 && stayed_0, "max_shell_injuries=0 must refuse before moving");
+    let forecast_0 = plan_0
+        .as_ref()
+        .and_then(|p| p["expected_shell_injuries"].as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        (5.0..=10.0).contains(&forecast_0),
+        "flight_plan must report ~8-10 expected_shell_injuries before leaving: {plan_0:?}"
+    );
+
+    // 2. Mission accepting 10 injuries flies the same ~8-10 injury route and reaches goal alive.
+    let (reached_10, inj_10, _, plan_10, log_10) =
+        run_case(start, goal, "limit10", vec![], 0.0, Some(10.0)).await;
+    assert!(
+        reached_10,
+        "max_shell_injuries=10 must fly and reach destination (plan={plan_10:?}, errors={:?})",
+        named(&log_10, "goal_error")
+    );
+    assert!(
+        plan_10
+            .as_ref()
+            .and_then(|p| p["expected_shell_injuries"].as_f64())
+            .is_some_and(|v| v > 0.0 && v <= 10.0),
+        "flight_plan must report expected_shell_injuries <= 10 before leaving: {plan_10:?}"
+    );
+    assert!(inj_10 < 20.0, "actual injuries stayed survivable: {inj_10:.1}");
+
+    // 3. Mission naming no injury limit is NOT refused when forecast > 0.
+    let (reached_none, _, _, plan_none, log_none) =
+        run_case(start, goal, "unbounded", vec![], 0.0, None).await;
+    assert!(
+        reached_none,
+        "mission without max_shell_injuries must fly survivable route (plan={plan_none:?}, errors={:?})",
+        named(&log_none, "goal_error")
+    );
+
+    // 4. Mission naming no injury limit still prefers a cheaper 0-injury intermediate shade detour.
+    let (reached_detour, inj_detour, _, plan_detour, _) =
+        run_case(start, goal, "prefers_shade", vec![mid_shade], 0.0, None).await;
+    assert!(reached_detour, "shade detour route must succeed: {plan_detour:?}");
+    assert!(
+        plan_detour
+            .as_ref()
+            .and_then(|p| p["expected_shell_injuries"].as_f64())
+            .is_some_and(|v| v <= 0.01)
+            && plan_detour
+                .as_ref()
+                .and_then(|p| p["cooling_stops"].as_u64())
+                .unwrap_or(0)
+                >= 1,
+        "planner must prefer cheaper 0-injury shade detour even without injury limit: {plan_detour:?}"
+    );
+    assert!(inj_detour < 1.0, "0-injury shade detour should take 0 injuries, got {inj_detour:.1}");
+
+    // 5. Mission naming no injury limit counts expected injuries on top of existing shell_points
+    //    and refuses when the Shell would not survive (94 existing + ~8-10 forecast >= 100 cap).
+    let (reached_fatal, _, stayed_fatal, plan_fatal, _) =
+        run_case(start, goal, "fatal_existing", vec![], 94.0, None).await;
+    assert!(
+        !reached_fatal && stayed_fatal,
+        "94 existing + ~8-10 forecast >= 100 cap must refuse before leaving: {plan_fatal:?}"
+    );
+    assert!(
+        plan_fatal
+            .as_ref()
+            .and_then(|p| p["survives"].as_bool())
+            == Some(false),
+        "flight_plan must report survives=false when existing + forecast exceeds cap: {plan_fatal:?}"
+    );
+}
+

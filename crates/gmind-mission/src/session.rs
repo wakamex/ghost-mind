@@ -3383,6 +3383,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 override_escape,
                 fuel_reserve_kg,
                 return_casts,
+                max_shell_injuries,
                 on_stranger,
                 on_escape,
                 allow_rights,
@@ -3464,6 +3465,22 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         &order_id,
                         "invalid_step",
                         format!("invalid fuel_reserve_kg: expected finite >= 0.0, got {kg}"),
+                        0,
+                    );
+                    record_outcome_tracked(
+                        &mut self.state.order_outcomes,
+                        &mut self.state.pruned_order_ids,
+                        outcome.clone(),
+                    );
+                    return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+                }
+                if let Some(inj) = max_shell_injuries
+                    && (!inj.is_finite() || inj < 0.0)
+                {
+                    let outcome = OrderOutcome::refused(
+                        &order_id,
+                        "invalid_step",
+                        format!("invalid max_shell_injuries: expected finite >= 0.0, got {inj}"),
                         0,
                     );
                     record_outcome_tracked(
@@ -3758,6 +3775,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 goal.override_escape = override_escape;
                 goal.fuel_reserve_kg = fuel_reserve_kg;
                 goal.return_casts = return_casts;
+                goal.max_shell_injuries = max_shell_injuries;
                 goal.on_stranger = on_stranger;
                 goal.on_escape = on_escape;
                 goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
@@ -5365,6 +5383,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     thermal.sunlit_external_k = snap.external_k;
                 }
                 let shades = crate::exec::shade::exact_shade_points(&ws);
+                let active_injury_limit = self
+                    .state
+                    .goals
+                    .iter()
+                    .find(|g| !g.background)
+                    .and_then(|g| g.max_shell_injuries)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(f64::INFINITY);
                 let req = ghost_world::route_opt::FlightPlanRequest {
                     start: ws.pos,
                     goal: dest,
@@ -5383,7 +5409,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                     overheat_at_k: ws.overheat_at_k,
                     max_total_salves: ws.thermal_salves,
                     max_peak_grace: ghost_world::thermal::SAFE_PEAK_GRACE,
-                    max_shell_injuries: 0.0,
+                    max_shell_injuries: active_injury_limit,
                     desired_gap_m: 100.0,
                     allow_leap,
                     min_leap_m: ghost_world::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M,
@@ -5392,6 +5418,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 let plan = ghost_world::route_opt::plan_flight(&req);
                 if plan.reachable {
                     let first_hop = plan.hops.first();
+                    let first_expected = first_hop
+                        .map_or(plan.expected_shell_injuries, |h| h.expected_shell_injuries);
+                    let first_budget = if first_expected <= 0.01 {
+                        0.0
+                    } else {
+                        first_expected.min(active_injury_limit)
+                    };
                     ws.planned_flight = Some(ghost_world::PlannedFlightPath {
                         goal: first_hop.map_or(dest, |h| h.to),
                         goal_in_shade: first_hop
@@ -5399,8 +5432,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         remaining_s: first_hop.map_or(plan.total_flight_s, |h| h.flight_s),
                         peak_internal_k: first_hop.map_or(plan.peak_internal_k, |h| h.peak_internal_k),
                         peak_grace: first_hop.map_or(plan.peak_grace, |h| h.peak_grace),
-                        expected_shell_injuries: first_hop
-                            .map_or(plan.expected_shell_injuries, |h| h.expected_shell_injuries),
+                        expected_shell_injuries: first_expected,
                         survives: plan.survives,
                         leap_speed_mps: if allow_leap
                             && !ws.indoors
@@ -5411,6 +5443,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         } else {
                             0.0
                         },
+                        max_shell_injuries: first_budget,
+                        initial_shell_points: ws.shell_points,
+                        cap_recharge_mw: ws.cap_recharge_mw,
                     });
                 } else if moving_flight.is_some() {
                     // For raw script `fly_to` points (even if above grace budget), still pass the
@@ -5430,6 +5465,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         expected_shell_injuries: plan.direct_expected_injuries,
                         survives,
                         leap_speed_mps: 0.0,
+                        max_shell_injuries: 0.0,
+                        initial_shell_points: ws.shell_points,
+                        cap_recharge_mw: ws.cap_recharge_mw,
                     });
                 }
             }
@@ -9408,6 +9446,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     && dest_cooler_or_shade
                                     && th.landings.iter().all(|l| l.can_start_cast)
                                     && th.peak_k < crit_ceiling;
+                                // Leap `Step::Travel` routes are planned by `route_opt::plan_flight`
+                                // with full shade-chain routing and mission injury limits; do not
+                                // reject them here solely on straight-line `triggers_injury`.
+                                let injury_only_refusal = th.landings.iter().all(|l| l.can_start_cast)
+                                    && th.peak_k < crit_ceiling
+                                    && reason.starts_with("trip causes shell heat injury");
+                                let deferred_to_leap_planner = injury_only_refusal
+                                    && has_travel_leg
+                                    && total_sublight_m <= 0.0
+                                    && !has_cast_leg;
+                                let accepted_by_mission_budget = injury_only_refusal
+                                    && goal.max_shell_injuries.is_some_and(|limit| {
+                                        limit > 0.0
+                                            && (th.predicted_shell_injuries as f64) <= limit + 1e-4
+                                            && world.snap.shell_points
+                                                + (th.predicted_shell_injuries as f64)
+                                                < world.snap.shell_points_cap - 1.0
+                                    });
                                 let feasible_after_shade_cool = can_cool_in_shade && {
                                     let mut cooled = th_ship;
                                     cooled.internal_k = cool_floor_k;
@@ -9416,7 +9472,11 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                     ghost_world::thermal::trip_heat(&cooled, &legs_to_check)
                                         .is_ok_and(|c| c.refused.is_none())
                                 };
-                                if !safe_escape_to_cooler && !feasible_after_shade_cool {
+                                if !safe_escape_to_cooler
+                                    && !feasible_after_shade_cool
+                                    && !deferred_to_leap_planner
+                                    && !accepted_by_mission_budget
+                                {
                                     failed = Some((
                                         goal.id.clone(),
                                         format!("too_hot: planned trip refused by trip_heat: {reason}"),
@@ -9468,10 +9528,35 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 )
                                 .is_none();
                             if !feasible_after_shade_cool {
-                                failed = Some((
-                                    goal.id.clone(),
-                                    refusal.format_error("planned sunlit mission legs"),
-                                ));
+                                let within_explicit_budget = goal.max_shell_injuries.is_some_and(|limit| {
+                                    if limit <= 0.0 {
+                                        return false;
+                                    }
+                                    let proj = ghost_world::thermal::predict_shell_heat_exposure(
+                                        &ship_tm,
+                                        world.snap.internal_k,
+                                        world.snap.heat_grace,
+                                        world.snap.heat_triggered,
+                                        world.snap.overheat_at_k,
+                                        refusal.travel_s,
+                                        world.ws.thermal_salves,
+                                        30.0,
+                                        ends_at_known_shade,
+                                    );
+                                    let crit = ghost_world::safety_filter::SafetyCalibration::default()
+                                        .critical_temp_ceiling_k;
+                                    proj.peak_internal_k < crit
+                                        && (proj.predicted_shell_injuries as f64) <= limit + 1e-4
+                                        && world.snap.shell_points
+                                            + (proj.predicted_shell_injuries as f64)
+                                            < world.snap.shell_points_cap - 1.0
+                                });
+                                if !within_explicit_budget {
+                                    failed = Some((
+                                        goal.id.clone(),
+                                        refusal.format_error("planned sunlit mission legs"),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -10615,6 +10700,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             goal.is_some_and(|g| g.on_stranger.is_some() || g.on_escape.is_some());
         options.fuel_reserve_kg = goal.and_then(|g| g.fuel_reserve_kg);
         options.return_casts = goal.and_then(|g| g.return_casts);
+        options.max_shell_injuries = goal.and_then(|g| g.max_shell_injuries);
         if !options.exempt_from_bingo && !is_own(&win.goal_id) {
             options.active_goal_id = Some(win.goal_id.clone());
         }

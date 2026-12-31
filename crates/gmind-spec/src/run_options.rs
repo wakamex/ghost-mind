@@ -787,6 +787,10 @@ pub struct RunOptions {
     /// Optional mission-level return-cast count (including 0) replacing
     /// `overlay.fuel.estimate_return_casts` for the active mission.
     pub return_casts: Option<u32>,
+    /// Optional mission-level Shell injury limit for flights (`None` = no cap beyond Shell
+    /// survival; `Some(0.0)` = refuse flights forecasting Shell injuries; `Some(n)` = accept up to
+    /// `n` new injuries while the Shell survives).
+    pub max_shell_injuries: Option<f64>,
     /// Lets casts commit below the bingo-fuel floor because they are part of the trip home.
     pub exempt_from_bingo: bool,
     /// The mission itself brings the ship home, so its casts keep only the escape reserve and no fuel for a way back.
@@ -875,6 +879,7 @@ impl Default for RunOptions {
             when_attacked_override: None,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             exempt_from_bingo: false,
             is_way_home: false,
             is_fleeing: false,
@@ -954,6 +959,14 @@ impl RunOptions {
         self.fuel_reserve_kg
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or_else(|| self.overlay.fuel.effective_escape_reserve_kg())
+    }
+
+    /// Effective new-Shell-injury budget for the flight planner (`None` = unbounded beyond Shell
+    /// survival; `Some(n)` = accept up to `n` new Shell injuries).
+    pub fn effective_max_shell_injuries(&self) -> f64 {
+        self.max_shell_injuries
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(f64::INFINITY)
     }
 
     /// Effective return casts: mission override when set, else 0 on a mission that brings the ship

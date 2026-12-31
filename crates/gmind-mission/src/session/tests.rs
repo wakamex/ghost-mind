@@ -642,6 +642,7 @@ fn step_mismatch_tracker_alerts_once_per_parked_episode_and_checks_mining_beam()
         override_escape: false,
         fuel_reserve_kg: None,
         return_casts: None,
+        max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
         allow_attack_player: false,

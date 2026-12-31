@@ -1673,9 +1673,35 @@ async fn travel_styled_inner(
         if wrap_salve(client, &snap, &ctx.limits, ctx.options).await {
             snap.heat_immune = true;
         }
-        verify_snapshot(client, &snap, ctx.baseline_hull_damage, &ctx.limits, ctx.options, "aborted during multi-hop travel").await?;
         let here = snap.position.unwrap_or(to.center);
         let dist = norm(sub(to.center, here)) - to.radius;
+        let defer_shell_limit_to_plan = hops == 0
+            && style.plan_shaded
+            && !snap.heat_immune
+            && dist > gap_m + 50.0
+            && ctx.options.overlay.max_shell_injuries.is_none()
+            && snap.overheat_at_k > 0.0
+            && ((!snap.is_shaded(sunlit_k) && snap.external_k + 20.0 >= snap.overheat_at_k)
+                || ctx
+                    .options
+                    .known_sunlit_k(snap.solar_system_id, here)
+                    .is_some_and(|k| k + 20.0 >= snap.overheat_at_k)
+                || ctx
+                    .options
+                    .atlas
+                    .as_ref()
+                    .and_then(|at| at.system(snap.solar_system_id))
+                    .is_some_and(|sys| sys.has_calibrated_sunlight()));
+        let check_limits = if defer_shell_limit_to_plan {
+            let mut l = ctx.limits.clone();
+            l.max_shell_injuries = l
+                .max_shell_injuries
+                .max((snap.shell_points_cap - 1.0).max(0.0));
+            std::borrow::Cow::Owned(l)
+        } else {
+            std::borrow::Cow::Borrowed(&ctx.limits)
+        };
+        verify_snapshot(client, &snap, ctx.baseline_hull_damage, check_limits.as_ref(), ctx.options, "aborted during multi-hop travel").await?;
         let stops_short = ctx.sees_others(&snap);
         if dist <= gap_m + 50.0 || stops_short {
             ctx.shaded_leap_plan = None;
@@ -1985,6 +2011,7 @@ async fn travel_styled_inner(
                         } else {
                             crate::safety::count_salves_quick(client).await
                         };
+                        let accepted_injuries = ctx.options.effective_max_shell_injuries();
                         let req = FlightPlanRequest {
                             start: here,
                             goal: destination,
@@ -2003,7 +2030,7 @@ async fn travel_styled_inner(
                             overheat_at_k: snap.overheat_at_k,
                             max_total_salves: salves_aboard,
                             max_peak_grace: ghost_world::thermal::SAFE_PEAK_GRACE,
-                            max_shell_injuries: 0.0,
+                            max_shell_injuries: accepted_injuries,
                             desired_gap_m: gap_m,
                             allow_leap: !ws.indoors,
                             min_leap_m: ghost_world::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M,
@@ -2049,7 +2076,9 @@ async fn travel_styled_inner(
                                 "total_cooldown_s": plan.total_cooldown_s.round(),
                                 "peak_internal_k": plan.peak_internal_k.round(),
                                 "peak_grace": (plan.peak_grace * 100.0).round() / 100.0,
+                                "initial_shell_points": (snap.shell_points * 10.0).round() / 10.0,
                                 "expected_shell_injuries": (plan.expected_shell_injuries * 10.0).round() / 10.0,
+                                "max_shell_injuries": ctx.options.max_shell_injuries,
                                 "survives": plan.survives,
                                 "salves_needed": plan.total_salves_needed,
                                 "reason": plan.reason,
@@ -2059,10 +2088,20 @@ async fn travel_styled_inner(
                             return Err(NoWay(plan.reason).into());
                         }
                         active_plan_safe = plan.survives
-                            && plan.expected_shell_injuries <= 0.01
-                            && plan.peak_grace <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4;
+                            && plan.expected_shell_injuries <= accepted_injuries + 1e-4
+                            && (accepted_injuries > 0.0
+                                || (plan.expected_shell_injuries <= 0.01
+                                    && plan.peak_grace
+                                        <= ghost_world::thermal::SAFE_PEAK_GRACE + 1e-4));
                         let planned_path = {
                             let first_hop = plan.hops.first();
+                            let first_expected = first_hop
+                                .map_or(plan.expected_shell_injuries, |h| h.expected_shell_injuries);
+                            let first_budget = if first_expected <= 0.01 {
+                                0.0
+                            } else {
+                                first_expected.min(accepted_injuries)
+                            };
                             ghost_world::PlannedFlightPath {
                                 goal: first_hop.map_or(destination, |h| h.to),
                                 goal_in_shade: first_hop
@@ -2070,8 +2109,7 @@ async fn travel_styled_inner(
                                 remaining_s: first_hop.map_or(plan.total_flight_s, |h| h.flight_s),
                                 peak_internal_k: first_hop.map_or(plan.peak_internal_k, |h| h.peak_internal_k),
                                 peak_grace: first_hop.map_or(plan.peak_grace, |h| h.peak_grace),
-                                expected_shell_injuries: first_hop
-                                    .map_or(plan.expected_shell_injuries, |h| h.expected_shell_injuries),
+                                expected_shell_injuries: first_expected,
                                 survives: plan.survives,
                                 leap_speed_mps: if !ws.indoors
                                     && ws.ship_params.has_online_leap
@@ -2081,6 +2119,9 @@ async fn travel_styled_inner(
                                 } else {
                                     0.0
                                 },
+                                max_shell_injuries: first_budget,
+                                initial_shell_points: snap.shell_points,
+                                cap_recharge_mw: ws.cap_recharge_mw,
                             }
                         };
                         if let Ok(mut pf) = ctx.options.planned_flight.lock() {
@@ -2111,29 +2152,46 @@ async fn travel_styled_inner(
                                 probe_ws.heat_triggered = false;
                                 probe_ws.cap_mj = probe_ws.cap_mj.max(plan.start_dwell_target_cap_mj);
                                 let start_k = target_k.unwrap_or(snap.internal_k);
-                                // Match `evaluate_safety_filter`'s round-trip injury guard
-                                // (`backup_strictly_safer` aborts on `!survives` or
-                                // `new_shell_injuries > 0.05`), leaving 15 K of alignment margin.
+                                // Prefer cooling in shade beforehand when a cooler start avoids
+                                // Shell injuries (or keeps the round-trip within budget).
                                 let live_ok = |ws_base: &ghost_world::WorldState, k: f64| {
                                     let mut w = ws_base.clone();
                                     w.internal_k = k;
                                     let live = planned_path.live_remaining(&w, &cal);
                                     live.survives && live.new_shell_injuries <= 0.01
                                 };
-                                if start_k > cool_floor_k + 1.0
-                                    && !live_ok(&probe_ws, start_k)
-                                    && live_ok(&probe_ws, cool_floor_k)
-                                {
-                                    let (mut lo, mut hi) = (cool_floor_k, start_k);
-                                    for _ in 0..12 {
-                                        let mid = 0.5 * (lo + hi);
-                                        if live_ok(&probe_ws, mid) {
-                                            lo = mid;
-                                        } else {
-                                            hi = mid;
+                                let budget_ok = |ws_base: &ghost_world::WorldState, k: f64| {
+                                    let mut w = ws_base.clone();
+                                    w.internal_k = k;
+                                    let live = planned_path.live_remaining(&w, &cal);
+                                    planned_path.within_budget(&w, &live)
+                                };
+                                if start_k > cool_floor_k + 1.0 {
+                                    if !live_ok(&probe_ws, start_k) && live_ok(&probe_ws, cool_floor_k) {
+                                        let (mut lo, mut hi) = (cool_floor_k, start_k);
+                                        for _ in 0..12 {
+                                            let mid = 0.5 * (lo + hi);
+                                            if live_ok(&probe_ws, mid) {
+                                                lo = mid;
+                                            } else {
+                                                hi = mid;
+                                            }
                                         }
+                                        target_k = Some((lo - 15.0).max(cool_floor_k));
+                                    } else if !budget_ok(&probe_ws, start_k)
+                                        && budget_ok(&probe_ws, cool_floor_k)
+                                    {
+                                        let (mut lo, mut hi) = (cool_floor_k, start_k);
+                                        for _ in 0..12 {
+                                            let mid = 0.5 * (lo + hi);
+                                            if budget_ok(&probe_ws, mid) {
+                                                lo = mid;
+                                            } else {
+                                                hi = mid;
+                                            }
+                                        }
+                                        target_k = Some((lo - 15.0).max(cool_floor_k));
                                     }
-                                    target_k = Some((lo - 15.0).max(cool_floor_k));
                                 }
                             }
                             if let Some(cool_k) = target_k {
@@ -2175,6 +2233,13 @@ async fn travel_styled_inner(
                                         } else {
                                             0.0
                                         },
+                                        max_shell_injuries: if leg.expected_shell_injuries <= 0.01 {
+                                            0.0
+                                        } else {
+                                            leg.expected_shell_injuries.min(accepted_injuries)
+                                        },
+                                        initial_shell_points: snap.shell_points,
+                                        cap_recharge_mw: ws.cap_recharge_mw,
                                     });
                                 }
                                 if leg.is_cooling_stop {
@@ -2693,9 +2758,16 @@ impl TravelLeg {
                 if left_m < self.min_left_m {
                     self.min_left_m = left_m;
                 }
+                let approved_injury_plan = options
+                    .planned_flight
+                    .lock()
+                    .ok()
+                    .and_then(|pf| pf.clone())
+                    .is_some_and(|pf| pf.survives && pf.max_shell_injuries > 0.0);
                 if !snap.heat_immune
                     && !options.escape_overridden()
                     && !options.is_fleeing
+                    && !approved_injury_plan
                     && snap.overheat_at_k > 0.0
                     && snap.external_k >= snap.overheat_at_k
                     && let Some(shade_pt) = nearest_known_shade_point(

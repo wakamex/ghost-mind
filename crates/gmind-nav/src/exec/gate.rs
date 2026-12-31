@@ -961,7 +961,38 @@ pub fn evaluate_step_safety_with_plan(
     atlas: Option<&Atlas>,
     planned_flight: Option<&ghost_world::PlannedFlightPath>,
 ) -> SafetyVerdict {
-    let mut reasons = match evaluate_preflight(snapshot, limits) {
+    // Consult the shared Predictive Safety Filter chain for Contacts 1 (thermal grace / extreme
+    // heat) and 4 (Rift Strain and Feral Corruption) so running steps obey the same physical
+    // envelope as the daemon loop (with no fixed 450 K cutoff).
+    let avoid = overlay.map(|ov| ov.avoid_zones.as_slice()).unwrap_or(&[]);
+    let mut ws = snapshot.to_world_state(avoid);
+    if let Some(atlas) = atlas
+        && snapshot.solar_system_id != 0
+    {
+        atlas.populate_world_state(snapshot.solar_system_id, &mut ws);
+    }
+    ws.planned_flight = planned_flight.cloned();
+    let cal = SafetyCalibration::default();
+    let planned_path_covers_heat = planned_flight.is_some_and(|pf| {
+        let live = pf.live_remaining(&ws, &cal);
+        pf.within_budget(&ws, &live)
+    });
+    let effective_limits = if planned_path_covers_heat
+        && planned_flight.is_some_and(|pf| {
+            pf.max_shell_injuries > 0.0
+                || (snapshot.shell_points <= pf.initial_shell_points + 0.5
+                    && snapshot.shell_points < snapshot.shell_points_cap - 1.0)
+        })
+    {
+        let mut l = limits.clone();
+        l.max_shell_injuries = l
+            .max_shell_injuries
+            .max((snapshot.shell_points_cap - 1.0).max(0.0));
+        std::borrow::Cow::Owned(l)
+    } else {
+        std::borrow::Cow::Borrowed(limits)
+    };
+    let mut reasons = match evaluate_preflight(snapshot, effective_limits.as_ref()) {
         SafetyVerdict::Safe => Vec::new(),
         SafetyVerdict::Refuse(r) => r,
     };
@@ -981,23 +1012,6 @@ pub fn evaluate_step_safety_with_plan(
         && snapshot.internal_k < ghost_world::thermal::SHIP_CRITICAL_TEMP_K - 100.0
         && (snapshot.heat_immune || snapshot.heat_grace < ghost_world::thermal::SAFE_PEAK_GRACE);
 
-    // Consult the shared Predictive Safety Filter chain for Contacts 1 (thermal grace / extreme
-    // heat) and 4 (Rift Strain and Feral Corruption) so running steps obey the same physical
-    // envelope as the daemon loop (with no fixed 450 K cutoff).
-    let avoid = overlay.map(|ov| ov.avoid_zones.as_slice()).unwrap_or(&[]);
-    let mut ws = snapshot.to_world_state(avoid);
-    if let Some(atlas) = atlas
-        && snapshot.solar_system_id != 0
-    {
-        atlas.populate_world_state(snapshot.solar_system_id, &mut ws);
-    }
-    ws.planned_flight = planned_flight.cloned();
-    let cal = SafetyCalibration::default();
-    let planned_path_covers_heat = planned_flight.is_some_and(|pf| {
-        let live = pf.live_remaining(&ws, &cal);
-        live.within_grace_budget
-            || (pf.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
-    });
     if !salved_heat_bypass
         && !planned_path_covers_heat
         && !snapshot.is_shaded(limits.sunlit_k)

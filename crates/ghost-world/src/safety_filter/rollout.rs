@@ -694,6 +694,20 @@ pub(super) fn on_salves(state: &WorldState, primitive: &BackupPrimitive, cal: &S
 }
 
 impl PlannedFlightPath {
+    /// Returns true when the live forecast from `state` to `self.goal` stays within this planned
+    /// flight's accepted Shell injury budget and survival envelope.
+    pub fn within_budget(&self, state: &WorldState, live: &LiveRemainingForecast) -> bool {
+        if !live.survives {
+            return false;
+        }
+        if self.max_shell_injuries <= 0.0 {
+            return live.within_grace_budget
+                || (self.goal_in_shade && live.new_shell_injuries <= 0.01);
+        }
+        let accrued = (state.shell_points - self.initial_shell_points).max(0.0);
+        accrued + live.new_shell_injuries <= self.max_shell_injuries + 2.0
+    }
+
     /// Projects the remaining flight from the ship's live position, speed, temperature, and grace
     /// to `self.goal` using the exact same `SimState` integrator as `simulate_backup`.
     /// Never relies on a stale departure `peak_grace` or `remaining_s`.
@@ -703,6 +717,11 @@ impl PlannedFlightPath {
         cal: &SafetyCalibration,
     ) -> LiveRemainingForecast {
         let mut sim = SimState::from_world(state, cal, false);
+        let recharge_mw = if self.cap_recharge_mw.is_finite() && self.cap_recharge_mw > 0.0 {
+            self.cap_recharge_mw
+        } else {
+            RECHARGE_MW
+        };
         let d = dist(state.pos, self.goal);
         let mut ship_params = state.ship_params.clone();
         if self.leap_speed_mps > 0.0 {
@@ -783,6 +802,7 @@ impl PlannedFlightPath {
                                 &ship_params,
                                 sunlit_k,
                                 nominal_cruise,
+                                recharge_mw,
                                 cal,
                             );
                         }
@@ -835,9 +855,9 @@ impl PlannedFlightPath {
                 let cap_max_mj = ship_params.cap_max_mj.max(state.cap_max_mj);
                 if state.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ || cap_needed_mj <= cap_max_mj {
                     if state.cap_mj < cap_needed_mj && cap_needed_mj <= cap_max_mj {
-                        let wait_s = (cap_needed_mj - state.cap_mj) / RECHARGE_MW;
+                        let wait_s = (cap_needed_mj - state.cap_mj) / recharge_mw;
                         let idle_off = state.effective_idle_offset_k(cal);
-                        sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
+                        sim.step_segment(wait_s, sunlit_k, idle_off, recharge_mw, 0.0, 0.0, cal);
                         remaining_s += wait_s;
                     }
                     remaining_s += step_planned_legs(
@@ -847,6 +867,18 @@ impl PlannedFlightPath {
                         &ship_params,
                         sunlit_k,
                         sublight_speed,
+                        recharge_mw,
+                        cal,
+                    );
+                } else if cap_max_mj >= ESCAPE_LEAP_MIN_CAP_MJ {
+                    remaining_s += step_remaining_after_cap_empty(
+                        &mut sim,
+                        d,
+                        state,
+                        &ship_params,
+                        sunlit_k,
+                        sublight_speed,
+                        recharge_mw,
                         cal,
                     );
                 } else {
@@ -917,9 +949,9 @@ impl PlannedFlightPath {
                         let cap_max_mj = ship_params.cap_max_mj.max(state.cap_max_mj);
                         if cap_needed_mj <= cap_max_mj {
                             if sim.cap_mj < cap_needed_mj {
-                                let wait_s = (cap_needed_mj - sim.cap_mj) / RECHARGE_MW;
+                                let wait_s = (cap_needed_mj - sim.cap_mj) / recharge_mw;
                                 let idle_off = state.effective_idle_offset_k(cal);
-                                sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
+                                sim.step_segment(wait_s, sunlit_k, idle_off, recharge_mw, 0.0, 0.0, cal);
                             }
                             step_planned_legs(
                                 &mut sim,
@@ -928,6 +960,19 @@ impl PlannedFlightPath {
                                 &ship_params,
                                 sunlit_k,
                                 nominal_cruise,
+                                recharge_mw,
+                                cal,
+                            );
+                            flew_leap_back = true;
+                        } else if cap_max_mj >= ESCAPE_LEAP_MIN_CAP_MJ {
+                            step_remaining_after_cap_empty(
+                                &mut sim,
+                                d_back,
+                                state,
+                                &ship_params,
+                                sunlit_k,
+                                nominal_cruise,
+                                recharge_mw,
                                 cal,
                             );
                             flew_leap_back = true;
@@ -981,6 +1026,7 @@ impl PlannedFlightPath {
 
 /// Steps planned thermal legs through `sim`, cutting any Leap leg short when `sim.cap_mj` runs
 /// dry at `ship_params.leap_cap_drain_mw` and crawling the un-Leapt distance at `sublight_speed`.
+#[allow(clippy::too_many_arguments)]
 fn step_planned_legs(
     sim: &mut SimState,
     legs: &[crate::thermal::TripHeatLeg],
@@ -988,6 +1034,7 @@ fn step_planned_legs(
     ship_params: &crate::leap::LeapShipParams,
     sunlit_k: f64,
     sublight_speed: f64,
+    recharge_mw: f64,
     cal: &SafetyCalibration,
 ) -> f64 {
     let mut elapsed_s = 0.0;
@@ -1020,6 +1067,7 @@ fn step_planned_legs(
                     ship_params,
                     sunlit_k,
                     sublight_speed,
+                    recharge_mw,
                     cal,
                 );
             }
@@ -1041,9 +1089,10 @@ fn step_planned_legs(
 }
 
 /// Models what multi-hop travel actually does after a Leap drains `sim.cap_mj` dry:
-/// recharges at `RECHARGE_MW` up to the hop target (65% of cap in sunlight, 90% in shade,
+/// recharges at `recharge_mw` up to the hop target (65% of cap in sunlight, 90% in shade,
 /// capped to what `rem_m` needs) and Leaps again until the remaining distance is shorter than
 /// `BACKUP_LEAP_MIN_DISTANCE_M`, falling back to sublight crawl if the ship cannot Leap.
+#[allow(clippy::too_many_arguments)]
 fn step_remaining_after_cap_empty(
     sim: &mut SimState,
     mut rem_m: f64,
@@ -1051,6 +1100,7 @@ fn step_remaining_after_cap_empty(
     ship_params: &crate::leap::LeapShipParams,
     sunlit_k: f64,
     sublight_speed: f64,
+    recharge_mw: f64,
     cal: &SafetyCalibration,
 ) -> f64 {
     let mut elapsed_s = 0.0;
@@ -1080,9 +1130,9 @@ fn step_remaining_after_cap_empty(
             } else {
                 cap_ceiling
             };
-            let wait_s = ((target_cap - sim.cap_mj).max(0.0)) / RECHARGE_MW;
+            let wait_s = ((target_cap - sim.cap_mj).max(0.0)) / recharge_mw;
             if wait_s > 0.0 {
-                sim.step_segment(wait_s, sunlit_k, idle_off, RECHARGE_MW, 0.0, 0.0, cal);
+                sim.step_segment(wait_s, sunlit_k, idle_off, recharge_mw, 0.0, 0.0, cal);
                 elapsed_s += wait_s;
             }
             let avail_s = (sim.cap_mj / drain_mw).max(0.0);
@@ -1132,6 +1182,9 @@ mod tests {
             expected_shell_injuries: 0.0,
             survives: true,
             leap_speed_mps: 6_500.0,
+            max_shell_injuries: 0.0,
+            initial_shell_points: 0.0,
+            cap_recharge_mw: 0.0,
         };
 
         // 1) Planned Leap where 9 online Leaps (18 MW) require > cap_max_mj (250 MJ):

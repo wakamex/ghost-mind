@@ -78,6 +78,11 @@ pub struct Mission {
     /// everywhere gmind checks fuel for this mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_casts: Option<u32>,
+    /// Optional maximum new Shell injuries accepted on a flight in this mission (`None` = no cap
+    /// beyond Shell survival; `Some(0.0)` = strict zero-injury refusal; `Some(n)` = accept up to
+    /// `n` new injuries while the Shell survives).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_shell_injuries: Option<f64>,
     /// Optional mission-supplied Python function run on the ship when strangers are present.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_policy_fn")]
     pub on_stranger: Option<PolicyFn>,
@@ -104,6 +109,7 @@ impl Mission {
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
             steps,
@@ -238,6 +244,8 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             fuel_reserve_kg: Option<f64>,
             #[serde(default)]
             return_casts: Option<u32>,
+            #[serde(default)]
+            max_shell_injuries: Option<f64>,
             #[serde(default, deserialize_with = "deserialize_opt_policy_fn")]
             on_stranger: Option<PolicyFn>,
             #[serde(default, deserialize_with = "deserialize_opt_policy_fn")]
@@ -263,6 +271,11 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
         {
             bail!("mission fuel_reserve_kg must be finite and >= 0.0, got {kg}");
         }
+        if let Some(inj) = raw.max_shell_injuries
+            && (!inj.is_finite() || inj < 0.0)
+        {
+            bail!("mission max_shell_injuries must be finite and >= 0.0, got {inj}");
+        }
         let steps = parse_mission_values(&raw.steps)?;
         return Ok(Mission {
             format: raw.format,
@@ -276,6 +289,7 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             override_escape: raw.override_escape,
             fuel_reserve_kg: raw.fuel_reserve_kg,
             return_casts: raw.return_casts,
+            max_shell_injuries: raw.max_shell_injuries,
             on_stranger: raw.on_stranger,
             on_escape: raw.on_escape,
             steps,
@@ -400,6 +414,9 @@ pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<Stri
             fight_opts.push(format!("max_death_chance={limit}"));
         }
         out.push(format!("Fight settings (while flying): {}", fight_opts.join(", ")));
+    }
+    if let Some(limit) = mission.max_shell_injuries {
+        out.push(format!("Max shell injuries: {limit:.1}"));
     }
     if !mission.avoid_zones.is_empty() {
         let names: Vec<String> = mission

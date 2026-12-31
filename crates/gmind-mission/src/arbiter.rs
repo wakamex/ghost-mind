@@ -548,6 +548,10 @@ pub struct ActiveGoal {
     /// Optional mission-level return-cast count (including 0) replacing `overlay.fuel.estimate_return_casts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_casts: Option<u32>,
+    /// Optional mission-level Shell injury limit (`None` = survivable default; `Some(n)` = accept
+    /// up to `n` new Shell injuries while the Shell survives).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_shell_injuries: Option<f64>,
     /// Optional mission-supplied Python override function run on the ship when strangers are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_stranger: Option<PolicyFn>,
@@ -1383,8 +1387,7 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
     let planned_flight_safe = world.snap.speed >= AT_REST_MPS
         && world.ws.planned_flight.as_ref().is_some_and(|p| {
             let live = p.live_remaining(&world.ws, &cal);
-            live.within_grace_budget
-                || (p.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
+            p.within_budget(&world.ws, &live)
         });
     match &world.chain_state {
         ChainState::Open { contact: SafetyContact::Cover, plan: None, .. } => {
@@ -3155,6 +3158,7 @@ pub fn mission_to_active_goal(
         override_escape: false,
         fuel_reserve_kg: None,
         return_casts: None,
+        max_shell_injuries: None,
         on_stranger: None,
         on_escape: None,
         allow_attack_player: false,
@@ -3204,6 +3208,7 @@ pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal>
         override_escape: sm.mission.override_escape,
         fuel_reserve_kg: sm.mission.fuel_reserve_kg,
         return_casts: sm.mission.return_casts,
+        max_shell_injuries: sm.mission.max_shell_injuries,
         on_stranger: sm.mission.on_stranger.clone(),
         on_escape: sm.mission.on_escape.clone(),
         allow_attack_player,
@@ -4121,6 +4126,7 @@ impl StackWatch {
                 goal.override_escape = sm.mission.override_escape;
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
+                goal.max_shell_injuries = sm.mission.max_shell_injuries;
                 goal.on_stranger = sm.mission.on_stranger.clone();
                 goal.on_escape = sm.mission.on_escape.clone();
                 goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
@@ -4206,6 +4212,7 @@ impl StackWatch {
                 goal.override_escape = sm.mission.override_escape;
                 goal.fuel_reserve_kg = sm.mission.fuel_reserve_kg;
                 goal.return_casts = sm.mission.return_casts;
+                goal.max_shell_injuries = sm.mission.max_shell_injuries;
                 goal.on_stranger = sm.mission.on_stranger.clone();
                 goal.on_escape = sm.mission.on_escape.clone();
                 goal.allow_attack_player = !is_copilot_mission_source(sm.source.as_deref())
@@ -4829,6 +4836,7 @@ pub(crate) mod tests {
             override_escape: false,
             fuel_reserve_kg: None,
             return_casts: None,
+            max_shell_injuries: None,
             on_stranger: None,
             on_escape: None,
             allow_attack_player: false,

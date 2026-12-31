@@ -1892,6 +1892,9 @@ tier = "hunter"
             expected_shell_injuries: 0.0,
             survives: true,
             leap_speed_mps: 6_500.0,
+            max_shell_injuries: 0.0,
+            initial_shell_points: 0.0,
+            cap_recharge_mw: 0.0,
         });
         let dec_untrimmed = ghost_world::safety_filter::evaluate_safety_filter(
             &ws_untrimmed,

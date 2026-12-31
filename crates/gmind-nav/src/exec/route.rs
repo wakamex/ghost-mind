@@ -2072,6 +2072,34 @@ pub async fn check_sunlit_flight_heat_over(
     {
         return Ok(());
     }
+    if let Some(limit) = ctx
+        .options
+        .max_shell_injuries
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let proj = ghost_world::thermal::predict_shell_heat_exposure(
+            &thermal,
+            internal_k,
+            heat_grace,
+            heat_triggered,
+            overheat_at_k,
+            refusal.travel_s,
+            salves,
+            30.0,
+            dest_is_known_shade,
+        );
+        let (shell_pts, shell_cap) = ctx
+            .seen
+            .as_ref()
+            .map_or((0.0, 100.0), |s| (s.shell_points, s.shell_points_cap.max(1.0)));
+        let crit = ghost_world::safety_filter::SafetyCalibration::default().critical_temp_ceiling_k;
+        if proj.peak_internal_k < crit
+            && (proj.predicted_shell_injuries as f64) <= limit + 1e-4
+            && shell_pts + (proj.predicted_shell_injuries as f64) < shell_cap - 1.0
+        {
+            return Ok(());
+        }
+    }
     ctx.options.log_decision(
         "flight_too_hot",
         json!({

@@ -58,6 +58,7 @@ pub struct FlyOptions {
     pub override_escape: bool,
     pub fuel_reserve_kg: Option<f64>,
     pub return_casts: Option<u32>,
+    pub max_shell_injuries: Option<f64>,
     pub on_stranger: Option<PolicyFn>,
     pub on_escape: Option<PolicyFn>,
 }
@@ -167,6 +168,7 @@ impl ScriptTransport for LocalDaemonTransport {
                 override_escape: opts.override_escape,
                 fuel_reserve_kg: opts.fuel_reserve_kg,
                 return_casts: opts.return_casts,
+                max_shell_injuries: opts.max_shell_injuries,
                 on_stranger: opts.on_stranger.clone().map(Box::new),
                 on_escape: opts.on_escape.clone().map(Box::new),
                 allow_rights: self.allow_rights.clone(),
@@ -1354,6 +1356,19 @@ fn parse_fly_payload(
                 opts.return_casts = serde_json::from_value(value.clone())
                     .map_err(|e| ("invalid_step", format!("invalid return_casts: {e}")))?;
             }
+            "max_shell_injuries" => {
+                let inj: Option<f64> = serde_json::from_value(value.clone())
+                    .map_err(|e| ("invalid_step", format!("invalid max_shell_injuries: {e}")))?;
+                if let Some(v) = inj
+                    && (!v.is_finite() || v < 0.0)
+                {
+                    return Err((
+                        "invalid_step",
+                        format!("invalid max_shell_injuries: expected finite >= 0.0, got {v}"),
+                    ));
+                }
+                opts.max_shell_injuries = inj;
+            }
             "on_stranger" => {
                 opts.on_stranger = resolve_policy_option("on_stranger", value, script_source, script_args)
                     .map_err(|msg| ("invalid_step", msg))?;
@@ -1366,7 +1381,7 @@ fn parse_fly_payload(
                 return Err((
                     "invalid_step",
                     format!(
-                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, on_stranger, on_escape"
+                        "unknown fly() option `{other}`; valid options: requires, when_attacked, max_death_chance, avoid_zones, override_escape, fuel_reserve_kg, return_casts, max_shell_injuries, on_stranger, on_escape"
                     ),
                 ));
             }
@@ -1448,11 +1463,13 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             override_escape,
             fuel_reserve_kg,
             return_casts,
+            max_shell_injuries,
             on_stranger,
             on_escape,
         ) = match val {
             Value::Array(steps) => (
                 Value::Array(steps),
+                Value::Null,
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -1486,6 +1503,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                 let override_escape = map.remove("override_escape").unwrap_or(Value::Null);
                 let fuel_reserve_kg = map.remove("fuel_reserve_kg").unwrap_or(Value::Null);
                 let return_casts = map.remove("return_casts").unwrap_or(Value::Null);
+                let max_shell_injuries = map.remove("max_shell_injuries").unwrap_or(Value::Null);
                 let on_stranger = map.remove("on_stranger").unwrap_or(Value::Null);
                 let on_escape = map.remove("on_escape").unwrap_or(Value::Null);
                 (
@@ -1497,6 +1515,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
                     override_escape,
                     fuel_reserve_kg,
                     return_casts,
+                    max_shell_injuries,
                     on_stranger,
                     on_escape,
                 )
@@ -1514,6 +1533,7 @@ pub fn load_script_or_json(path: &Path) -> Result<(String, Value)> {
             ("override_escape", override_escape),
             ("fuel_reserve_kg", fuel_reserve_kg),
             ("return_casts", return_casts),
+            ("max_shell_injuries", max_shell_injuries),
             ("on_stranger", on_stranger),
             ("on_escape", on_escape),
         ] {

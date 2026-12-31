@@ -105,6 +105,7 @@ pub(crate) fn accept_script_fly_state(
     override_escape: bool,
     fuel_reserve_kg: Option<f64>,
     return_casts: Option<u32>,
+    max_shell_injuries: Option<f64>,
     on_stranger: Option<crate::policy_fn::PolicyFn>,
     on_escape: Option<crate::policy_fn::PolicyFn>,
     allow_rights: Vec<crate::step::Right>,
@@ -177,6 +178,18 @@ pub(crate) fn accept_script_fly_state(
             &order_id,
             "invalid_step",
             format!("invalid fuel_reserve_kg: expected finite >= 0.0, got {kg}"),
+            0,
+        );
+        record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
+        return (ScriptResponse::Outcome { outcome, claim_seq }, true);
+    }
+    if let Some(inj) = max_shell_injuries
+        && (!inj.is_finite() || inj < 0.0)
+    {
+        let outcome = OrderOutcome::refused(
+            &order_id,
+            "invalid_step",
+            format!("invalid max_shell_injuries: expected finite >= 0.0, got {inj}"),
             0,
         );
         record_outcome_tracked(&mut state.order_outcomes, &mut state.pruned_order_ids, outcome.clone());
@@ -392,6 +405,7 @@ pub(crate) fn accept_script_fly_state(
     goal.override_escape = override_escape;
     goal.fuel_reserve_kg = fuel_reserve_kg;
     goal.return_casts = return_casts;
+    goal.max_shell_injuries = max_shell_injuries;
     goal.on_stranger = on_stranger;
     goal.on_escape = on_escape;
     goal.allow_attack_player = allow_rights.contains(&crate::step::Right::AttackPlayer);
@@ -540,6 +554,7 @@ pub(crate) fn service_beside_script_ipc(
                 override_escape,
                 fuel_reserve_kg,
                 return_casts,
+                max_shell_injuries,
                 on_stranger,
                 on_escape,
                 allow_rights,
@@ -562,6 +577,7 @@ pub(crate) fn service_beside_script_ipc(
                     override_escape,
                     fuel_reserve_kg,
                     return_casts,
+                    max_shell_injuries,
                     on_stranger.map(|b| *b),
                     on_escape.map(|b| *b),
                     allow_rights,

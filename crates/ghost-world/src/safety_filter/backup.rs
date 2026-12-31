@@ -1116,16 +1116,14 @@ pub fn evaluate_safety_filter(
         && state.external_k <= EXTREME_HEAT_EXTERNAL_K
     {
         let live = plan.live_remaining(state, cal);
-        if live.within_grace_budget
-            || (plan.goal_in_shade && live.survives && live.new_shell_injuries <= 0.01)
-        {
+        if plan.within_budget(state, &live) {
             let backup = best_current
                 .unwrap_or_else(|| simulate_backup(state, BackupPrimitive::Hold, false, cal));
             return SafetyDecision::Allow {
                 best_backup: backup,
                 reason: format!(
-                    "continuing on planned flight ({:.0} s left, peak {:.0} K, grace {:.2}, 0 injuries)",
-                    live.remaining_s, live.peak_internal_k, live.peak_grace
+                    "continuing on planned flight ({:.0} s left, peak {:.0} K, grace {:.2}, {:.1} injuries)",
+                    live.remaining_s, live.peak_internal_k, live.peak_grace, live.new_shell_injuries
                 ),
             };
         }
