@@ -446,14 +446,15 @@ mod beam_tests {
             spar.reeled_while_lit
         );
 
-        // 3. Ship crossing the beam line still interrupts all five lasers even with live pickups on.
+        // 3. Ship crossing the beam line still interrupts all five lasers even with live pickups on
+        //    (five sequential 0.2 s stops add 0.8 s = 40 m of travel at 50 m/s vs one laser).
         let mut crossing = asteroid(1_505.0);
         crossing.fit_lasers(&lasers);
         crossing.ore_room = 2.0;
         crossing.raiders.push(("Silphid", [500_900.0, 900.0, 0.0], [0.0, -50.0, 0.0]));
         let _ = harvest(&mut crossing, &RunOptions::default(), 1, 35).await.unwrap();
         assert!(
-            crossing.beam_spared_m > 130.0,
+            crossing.beam_spared_m > 100.0,
             "Silphid came within {:.0} m of lit beam",
             crossing.beam_spared_m
         );
@@ -628,11 +629,11 @@ mod beam_tests {
             assert_eq!((&out["cuts"], game.cut_at.len(), game.aims.len()), (&json!(1), 2, 0), "{name}");
             assert!(game.beam_spared_m > 130.0, "{name} was {:.0} m from the beam", game.beam_spared_m);
             // It gets as long on the rock as without the ship, and waits hardly longer than for it
-            // (an in-flight live pickup reel can finish during the crossing pause, saving a few seconds).
+            // (up to one full 10 s live-pickup reel can finish during the 11.2 s crossing pause).
             assert!((34.0..36.0).contains(&game.on_rock_s), "{name}: {} s on rock", game.on_rock_s);
             assert!((12.0..14.8).contains(&game.cuts_s[0]), "{name}: {:?}", game.cuts_s);
             let waited_s = game.time_s - alone_s;
-            assert!((6.0..16.0).contains(&waited_s), "{name}: {waited_s:.1} s");
+            assert!((1.0..16.0).contains(&waited_s), "{name}: {waited_s:.1} s");
         }
     }
 
