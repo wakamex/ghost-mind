@@ -3025,12 +3025,23 @@ impl ArbiterState {
     /// show that it failed rather than completed, while still preventing automatic re-execution until
     /// it is removed or edited.
     pub(crate) fn remember_failed(&mut self, goal: ActiveGoal, error: &str) {
+        self.remember_failed_with_detail(goal, error, None);
+    }
+
+    pub(crate) fn remember_failed_with_detail(
+        &mut self,
+        goal: ActiveGoal,
+        error: &str,
+        detail: Option<Value>,
+    ) {
         let step_idx = goal.steps_done() as i64;
         if let Some(order_id) = goal.order_id.clone() {
             crate::script_ipc::record_outcome_tracked(
                 &mut self.order_outcomes,
                 &mut self.pruned_order_ids,
-                crate::script_ipc::OrderOutcome::failed(order_id, error, step_idx),
+                crate::script_ipc::OrderOutcome::failed_with_detail(
+                    order_id, error, step_idx, detail,
+                ),
             );
         }
         if let Some(script_id) = goal.script_id.as_deref() {

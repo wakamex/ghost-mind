@@ -7032,3 +7032,202 @@ async fn coordinator_switch_skips_unsafe_sun_boundary_bounds_securing_against_wa
     );
     let _ = std::fs::remove_dir_all(&dir_sh);
 }
+
+#[tokio::test]
+async fn cast_over_capacity_refusal_reports_payload_and_capacity_kg_in_outcome_and_goal_failed() {
+    let dest = [500_000_000.0, 0.0, 0.0];
+    let steps = parse_mission_str(
+        r#"[{"do": "cast", "point": [500000000.0, 0.0, 0.0], "refuel": false}]"#,
+    )
+    .unwrap();
+    let recorded_with_masses = json!({
+        "arrival": 1.0,
+        "capacity_kg": 13_576_000.0,
+        "castable": false,
+        "charge_s": 14.2,
+        "cooldown_s": 0.0,
+        "distance": 500_000_000.0,
+        "fuel_held_kg": 500.0,
+        "fuel_kg": 160.0,
+        "fuel_short": false,
+        "heat_k": 55.0,
+        "heat_limit_k": 800.0,
+        "landing_spread": 8.2,
+        "limit": "capacity",
+        "no_generator": false,
+        "over_capacity": true,
+        "payload_kg": 13_612_483.0,
+        "reaches": {"charge": 4.1e16, "fathom": 4.1e16},
+        "settle_left_s": 0.0,
+        "temperature_k": 74.5,
+        "walled": false,
+        "why_not": "over capacity"
+    });
+    let recorded_without_masses = json!({
+        "arrival": 1.0,
+        "castable": false,
+        "cooldown_s": 0.0,
+        "distance": 500_000_000.0,
+        "fuel_held_kg": 500.0,
+        "fuel_kg": 160.0,
+        "fuel_short": false,
+        "heat_k": 55.0,
+        "heat_limit_k": 800.0,
+        "landing_spread": 8.2,
+        "limit": "capacity",
+        "no_generator": false,
+        "over_capacity": true,
+        "settle_left_s": 0.0,
+        "walled": false
+    });
+
+    // Helper: runs one cast order through Session against a recorded get_cast_quote reply.
+    // `finish_mode`: "release" (script releases claim), "stuck" (script calls stuck()), or "stack" (no script_id).
+    async fn run_case(
+        tag: &str,
+        steps: &[MissionStep],
+        dest: [f64; 3],
+        quote: Value,
+        finish_mode: &str,
+    ) -> (Option<OrderOutcome>, Vec<Value>) {
+        let (dir, config) = in_folder(tag);
+        let log_path = dir.join("watch.ndjson");
+        let sink = crate::telemetry::LogSink::spawn(&log_path, "test").unwrap();
+        let mut game = LeapGame::new([0.0, 0.0, 0.0], dest, 40.0);
+        game.cast_quote_override = Some(quote);
+        let mut options = RunOptions::by(LocalOverlay::default());
+        options.log = Some(sink.clone());
+        let signals = Arc::clone(&game.signals);
+        let stack = StackWatch::new(config.stack_file.clone());
+        let mut session = Session::begin(
+            &mut game,
+            Some(&config),
+            stack,
+            &options,
+            0,
+            signals,
+            LeaseHeartbeat::new(),
+        )
+        .await;
+        let mut goal =
+            crate::arbiter::mission_to_active_goal("ord-overcap", 2, "sha-overcap", steps)
+                .unwrap();
+        if finish_mode != "stack" {
+            goal.script_id = Some("scr-overcap".into());
+            goal.order_id = Some("ord-overcap".into());
+        }
+        session.state.goals.push(goal);
+        for _ in 0..8 {
+            let _ = session.step_once().await;
+            if session.state.goals.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            session.state.goals.is_empty(),
+            "{tag}: over_capacity cast must fail immediately"
+        );
+        let outcome = session.state.order_outcomes.get("ord-overcap").cloned();
+        if finish_mode == "release" {
+            let world = session.observe().await.unwrap().unwrap().world;
+            let _ = session
+                .handle_script_request(
+                    ScriptRequest::Release {
+                        script_id: "scr-overcap".into(),
+                        claim_seq: None,
+                    },
+                    &world,
+                )
+                .await;
+        } else if finish_mode == "stuck" {
+            let world = session.observe().await.unwrap().unwrap().world;
+            let _ = session
+                .handle_script_request(
+                    ScriptRequest::Stuck {
+                        script_id: "scr-overcap".into(),
+                        claim_seq: None,
+                        reason: outcome
+                            .as_ref()
+                            .map(|o| o.text.clone())
+                            .unwrap_or_else(|| "over capacity".into()),
+                    },
+                    &world,
+                )
+                .await;
+        }
+        drop(session);
+        sink.flush();
+        let log = decisions(&log_path);
+        let failed = named(&log, "goal_failed");
+        let _ = std::fs::remove_dir_all(&dir);
+        (outcome, failed)
+    }
+
+    let expected_detail = json!({"payload_kg": 13_612_483.0, "capacity_kg": 13_576_000.0});
+
+    // (1) Script order + release, with recorded payload_kg and capacity_kg.
+    let (out_rel, failed_rel) =
+        run_case("overcap_rel", &steps, dest, recorded_with_masses.clone(), "release").await;
+    let out_rel = out_rel.expect("order outcome must be recorded");
+    assert_eq!(out_rel.state, OrderState::Failed);
+    assert_eq!(out_rel.reason, "way_blocked", "{out_rel:?}");
+    assert!(out_rel.text.contains("over payload capacity"), "{out_rel:?}");
+    assert!(out_rel.text.contains("13612483"), "{out_rel:?}");
+    assert!(out_rel.text.contains("13576000"), "{out_rel:?}");
+    assert_eq!(out_rel.detail, Some(expected_detail.clone()), "{out_rel:?}");
+    assert_eq!(failed_rel.len(), 1, "{failed_rel:?}");
+    assert_eq!(failed_rel[0]["reason"], json!("way_blocked"));
+    assert_eq!(failed_rel[0]["detail"], expected_detail);
+    let err_rel = failed_rel[0]["error"].as_str().unwrap_or_default();
+    assert!(
+        err_rel.contains("over payload capacity")
+            && err_rel.contains("13612483")
+            && err_rel.contains("13576000"),
+        "{err_rel}"
+    );
+
+    // (2) Script order + stuck(), preserving detail on the merged goal_failed.
+    let (out_stuck, failed_stuck) =
+        run_case("overcap_stuck", &steps, dest, recorded_with_masses.clone(), "stuck").await;
+    let out_stuck = out_stuck.expect("order outcome must be recorded");
+    assert_eq!(out_stuck.reason, "way_blocked");
+    assert_eq!(out_stuck.detail, Some(expected_detail.clone()));
+    assert_eq!(failed_stuck.len(), 1, "{failed_stuck:?}");
+    assert_eq!(failed_stuck[0]["reason"], json!("way_blocked"));
+    assert_eq!(failed_stuck[0]["detail"], expected_detail);
+
+    // (3) Non-script (stack) goal, logging goal_failed immediately with detail.
+    let (_out_stack, failed_stack) =
+        run_case("overcap_stack", &steps, dest, recorded_with_masses, "stack").await;
+    assert_eq!(failed_stack.len(), 1, "{failed_stack:?}");
+    assert_eq!(failed_stack[0]["reason"], json!("way_blocked"));
+    assert_eq!(failed_stack[0]["detail"], expected_detail);
+
+    // (4) Recorded over_capacity quote without payload_kg/capacity_kg: exact text of today, no detail.
+    let (out_plain, failed_plain) =
+        run_case("overcap_plain", &steps, dest, recorded_without_masses, "release").await;
+    let out_plain = out_plain.expect("order outcome must be recorded");
+    assert_eq!(out_plain.reason, "way_blocked", "{out_plain:?}");
+    assert!(
+        out_plain
+            .text
+            .contains("bubble over payload capacity (carry less or fit more Cast Torches)"),
+        "{out_plain:?}"
+    );
+    assert_eq!(out_plain.detail, None, "{out_plain:?}");
+    assert_eq!(failed_plain.len(), 1, "{failed_plain:?}");
+    assert_eq!(failed_plain[0]["reason"], json!("way_blocked"));
+    assert!(
+        failed_plain[0].get("detail").is_none(),
+        "quote without masses must omit detail: {:?}",
+        failed_plain[0]
+    );
+    assert!(
+        failed_plain[0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bubble over payload capacity (carry less or fit more Cast Torches)"),
+        "{:?}",
+        failed_plain[0]
+    );
+}

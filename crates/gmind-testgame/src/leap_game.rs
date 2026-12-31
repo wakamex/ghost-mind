@@ -882,6 +882,8 @@ pub struct LeapGame {
     pub landing_k: Option<f64>,
     /// Optional landing spread in metres returned by `get_cast_quote` (defaults to 8.2 m).
     pub landing_spread_m: Option<f64>,
+    /// Optional verbatim `get_cast_quote` reply returned instead of the synthetic quote.
+    pub cast_quote_override: Option<Value>,
     /// When the ship was sent through the gate.
     pub jumped_s: Option<f64>,
     /// How long each of the next orders to jump is held until it is refused, because SYS-B still loads.
@@ -1358,6 +1360,7 @@ impl LeapGame {
             gate_landing_m: 60_000.0,
             landing_k: None,
             landing_spread_m: None,
+            cast_quote_override: None,
             players: Vec::new(),
             tribe: None,
             leaves_us_out: false,
@@ -1856,6 +1859,9 @@ impl LeapGame {
     }
 
     fn quote(&self, to: Vec3) -> Value {
+        if let Some(ref q) = self.cast_quote_override {
+            return q.clone();
+        }
         let distance_m = norm(sub(to, self.position));
         let too_far = if distance_m > self.reach_m { 0.18 } else { 0.0 };
         let walls = self.gun.iter().flat_map(|gun| &gun.walls).filter(|_| self.quotes_walls);

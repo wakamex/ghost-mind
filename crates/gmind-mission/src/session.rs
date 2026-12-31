@@ -3577,6 +3577,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 if let Some(pf) = prior {
                     payload["order_reason"] = json!(pf.reason);
                     payload["order_error"] = json!(pf.error);
+                    if let Some(detail) = pf.payload.get("detail").filter(|d| !d.is_null()) {
+                        payload["detail"] = detail.clone();
+                    }
                 }
                 self.status.last_event = Some(format!("goal_failed: {final_goal_id}"));
                 self.options.log_decision("goal_failed", payload.clone());
@@ -11477,7 +11480,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         match ended {
             Ok(found) => self.book_success(win, &found, *started_ms, world).await,
-            Err(error) => self.book_failure(win, &format!("{error:#}"), *started_ms, world),
+            Err(error) => {
+                let detail = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<ghost_world::cast::CastQuoteRefused>())
+                    .and_then(|refused| refused.detail.clone());
+                self.book_failure(win, &format!("{error:#}"), detail, *started_ms, world);
+            }
         }
         self.save();
     }
@@ -12238,7 +12247,14 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Books an order that failed.
-    fn book_failure(&mut self, win: &CommandProposal, error: &str, started_ms: u64, world: &ArbiterWorld) {
+    fn book_failure(
+        &mut self,
+        win: &CommandProposal,
+        error: &str,
+        detail: Option<Value>,
+        started_ms: u64,
+        world: &ArbiterWorld,
+    ) {
         clear_goal_in_flight(&mut self.state.goals, &win.goal_id);
         if matches!(win.command, ShipCommand::EscapeCast) {
             self.escape.note_cast_failed(world.now_ms);
@@ -12326,12 +12342,23 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 self.ship.refusals.note(&win.goal_id);
             }
         } else {
-            self.fail_goal(&win.goal_id, error, started_ms, world);
+            self.fail_goal_with_detail(&win.goal_id, error, detail, started_ms, world);
         }
     }
 
     /// Books that a goal has failed. It gets another try, unless that cannot go better.
     fn fail_goal(&mut self, goal_id: &str, error: &str, started_ms: u64, world: &ArbiterWorld) {
+        self.fail_goal_with_detail(goal_id, error, None, started_ms, world);
+    }
+
+    fn fail_goal_with_detail(
+        &mut self,
+        goal_id: &str,
+        error: &str,
+        detail: Option<Value>,
+        started_ms: u64,
+        world: &ArbiterWorld,
+    ) {
         // The next look at the stack file takes one off that is no longer in it, or has done so while its order was out.
         let is_removed = error.contains("removed from stack manifest");
         let is_feral_yield = error.contains(crate::exec::wreck::YIELD_FERAL_FIGHT);
@@ -12524,7 +12551,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             if let Some(outcome) = &mut self.outcome {
                 outcome.give_up(&dropped, error);
             }
-            self.state.remember_failed(dropped, error);
+            self.state.remember_failed_with_detail(dropped, error, detail.clone());
         }
         self.save();
         if way_home(&self.state.goals).is_some() {
@@ -12539,6 +12566,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
             "reason": reason_code,
             "error": error,
         });
+        if let Some(detail) = detail {
+            payload["detail"] = detail;
+        }
         if let Some(home) = home {
             payload["distance_m"] = json!(world.snap.position.map(|here| norm(sub(home, here)).round()));
             self.options.say(&format!("{goal_id}: the ship did not get home: {error}"));

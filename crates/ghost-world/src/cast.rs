@@ -66,6 +66,12 @@ pub struct CastQuote {
     pub spare_mw: Option<f64>,
     pub no_generator: bool,
     pub over_capacity: bool,
+    /// Total mass (kg) inside the cast bubble reported by `get_cast_quote` (`payload_kg`).
+    #[serde(default)]
+    pub payload_kg: Option<f64>,
+    /// Maximum payload capacity (kg) of the cast bubble reported by `get_cast_quote` (`capacity_kg`).
+    #[serde(default)]
+    pub capacity_kg: Option<f64>,
     pub why_not: Option<String>,
     /// Whether the cast destination stays inside the current solar system (Sigils 0.8.3.0+).
     #[serde(default)]
@@ -108,6 +114,53 @@ impl CastQuote {
     /// Whether the cast breaks on the way with a chance above 5%, too high to spend its fuel on.
     pub fn may_break(&self) -> bool {
         self.break_chance.unwrap_or(0.0).max(1.0 - self.arrival) > 0.05
+    }
+
+    /// Machine-readable refusal detail when `over_capacity` is true and both masses are present.
+    pub fn over_capacity_detail(&self) -> Option<Value> {
+        if !self.over_capacity {
+            return None;
+        }
+        match (self.payload_kg, self.capacity_kg) {
+            (Some(payload_kg), Some(capacity_kg)) => Some(json!({
+                "payload_kg": payload_kg,
+                "capacity_kg": capacity_kg,
+            })),
+            _ => None,
+        }
+    }
+}
+
+/// Cast-quote refusal carrying optional structured detail (such as `payload_kg` and `capacity_kg`
+/// on `over_capacity` refusals) for order outcomes and `goal_failed` logs.
+#[derive(Debug, Clone)]
+pub struct CastQuoteRefused {
+    pub message: String,
+    pub detail: Option<Value>,
+}
+
+impl CastQuoteRefused {
+    pub fn new(message: impl Into<String>, detail: Option<Value>) -> Self {
+        Self {
+            message: message.into(),
+            detail,
+        }
+    }
+}
+
+impl std::fmt::Display for CastQuoteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CastQuoteRefused {}
+
+fn format_mass_kg(kg: f64) -> String {
+    if (kg - kg.round()).abs() < 0.05 {
+        format!("{kg:.0}")
+    } else {
+        format!("{kg:.1}")
     }
 }
 
@@ -300,6 +353,8 @@ pub fn parse_cast_quote(v: &Value) -> Option<CastQuote> {
             .get("over_capacity")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        payload_kg: f64_opt("payload_kg"),
+        capacity_kg: f64_opt("capacity_kg"),
         why_not,
         within_system,
         leaves_system,
@@ -389,9 +444,15 @@ pub fn evaluate_cast_quote(quote: &CastQuote, min_arrival_prob: f64) -> CastQuot
         };
     }
     if quote.over_capacity {
-        return CastQuoteVerdict::Refused {
-            reason: "bubble over payload capacity (carry less or fit more Cast Torches)".to_owned(),
+        let reason = match (quote.payload_kg, quote.capacity_kg) {
+            (Some(payload_kg), Some(capacity_kg)) => format!(
+                "bubble over payload capacity: payload {} kg > capacity {} kg (carry less or fit more Cast Torches)",
+                format_mass_kg(payload_kg),
+                format_mass_kg(capacity_kg),
+            ),
+            _ => "bubble over payload capacity (carry less or fit more Cast Torches)".to_owned(),
         };
+        return CastQuoteVerdict::Refused { reason };
     }
     if quote.caustics {
         return CastQuoteVerdict::MissRisk {
@@ -1431,5 +1492,48 @@ mod tests {
         ws.ship_params.has_online_leap = false;
         assert!(!close_armed_attacker_needs_leap_first(&ws, true));
         assert!(should_cast_for_escape(&ws, None, true, true));
+    }
+
+    #[test]
+    fn parse_and_evaluate_over_capacity_quote_with_and_without_masses() {
+        let with_masses = parse_cast_quote(&json!({
+            "castable": false,
+            "arrival": 1.0,
+            "over_capacity": true,
+            "payload_kg": 13_612_483.0,
+            "capacity_kg": 13_576_000.0,
+            "why_not": "over capacity"
+        }))
+        .unwrap();
+        assert_eq!(with_masses.payload_kg, Some(13_612_483.0));
+        assert_eq!(with_masses.capacity_kg, Some(13_576_000.0));
+        assert_eq!(
+            with_masses.over_capacity_detail(),
+            Some(json!({"payload_kg": 13_612_483.0, "capacity_kg": 13_576_000.0}))
+        );
+        match evaluate_cast_quote(&with_masses, 0.95) {
+            CastQuoteVerdict::Refused { reason } => {
+                assert!(reason.contains("over payload capacity"), "{reason}");
+                assert!(reason.contains("13612483"), "{reason}");
+                assert!(reason.contains("13576000"), "{reason}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        let without_masses = parse_cast_quote(&json!({
+            "castable": false,
+            "arrival": 1.0,
+            "over_capacity": true
+        }))
+        .unwrap();
+        assert_eq!(without_masses.payload_kg, None);
+        assert_eq!(without_masses.capacity_kg, None);
+        assert_eq!(without_masses.over_capacity_detail(), None);
+        assert_eq!(
+            evaluate_cast_quote(&without_masses, 0.95),
+            CastQuoteVerdict::Refused {
+                reason: "bubble over payload capacity (carry less or fit more Cast Torches)".to_owned(),
+            }
+        );
     }
 }

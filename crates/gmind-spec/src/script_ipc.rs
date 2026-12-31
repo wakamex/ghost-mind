@@ -313,6 +313,7 @@ pub fn classify_reason(error: &str) -> &'static str {
         || lower.contains("unreachable")
         || lower.contains("cannot cast")
         || lower.contains("cast quote refused")
+        || lower.contains("over payload capacity")
         || lower.contains("cast split refused")
         || lower.contains("hidden base cast refused")
         || lower.contains("and travel covers ")
@@ -378,6 +379,15 @@ impl OrderOutcome {
     }
 
     pub fn failed(order_id: impl Into<String>, error: &str, step: i64) -> Self {
+        Self::failed_with_detail(order_id, error, step, None)
+    }
+
+    pub fn failed_with_detail(
+        order_id: impl Into<String>,
+        error: &str,
+        step: i64,
+        detail: Option<Value>,
+    ) -> Self {
         Self {
             order_id: order_id.into(),
             state: OrderState::Failed,
@@ -385,7 +395,7 @@ impl OrderOutcome {
             reason: classify_reason(error).to_owned(),
             text: error.to_owned(),
             step,
-            detail: None,
+            detail,
             recorded_ms: now_ms(),
         }
     }

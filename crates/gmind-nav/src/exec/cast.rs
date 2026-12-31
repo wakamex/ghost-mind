@@ -34,7 +34,8 @@ use crate::safety::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ghost_world::cast::{
-    CastProgress, CastQuote, CastQuoteVerdict, CastStatus, FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M,
+    CastProgress, CastQuote, CastQuoteRefused, CastQuoteVerdict, CastStatus,
+    FCU_LEAP_CLEAR_RANGE_M, HOP_MIN_M,
     cast_arrival_failure_reason, evaluate_cast_quote, evaluate_hop_quote, next_cast_action, parse_cast_quote,
     parse_cast_status,
 };
@@ -707,7 +708,11 @@ async fn execute_cast_depth(
                 bail!("cast quote refused for {label}: {verdict:?}{detail}");
             }
             other => {
-                bail!("cast quote refused for {label}: {other:?}");
+                let msg = format!("cast quote refused for {label}: {other:?}");
+                if let Some(detail) = parsed.over_capacity_detail() {
+                    return Err(anyhow::Error::new(CastQuoteRefused::new(msg, Some(detail))));
+                }
+                bail!("{msg}");
             }
         }
     }

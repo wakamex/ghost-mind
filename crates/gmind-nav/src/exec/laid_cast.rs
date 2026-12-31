@@ -21,8 +21,8 @@ use crate::runner::RunOptions;
 use crate::safety::{NearbyShipSummary, SafetyLimits, SafetySnapshot, is_flown_by_another, list_ships};
 use anyhow::{Context, Result, bail};
 use ghost_world::cast::{
-    CastQuote, CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE, evaluate_cast_quote, evaluate_hop_quote,
-    laid_cast_chance, parse_cast_quote, parse_cast_status,
+    CastQuote, CastQuoteRefused, CastQuoteVerdict, HOP_MIN_M, LAID_CAST_SURE,
+    evaluate_cast_quote, evaluate_hop_quote, laid_cast_chance, parse_cast_quote, parse_cast_status,
 };
 use ghost_world::leap::LeapShipParams;
 use ghost_world::shapes::{Vec3, norm, normalize, parse_id_string, sub};
@@ -621,7 +621,13 @@ async fn quoted_scatter(
             CastQuoteVerdict::WaitSettle { .. } if quote.arrival < LAID_CAST_SURE => false,
             CastQuoteVerdict::WaitSettle { seconds } | CastQuoteVerdict::WaitCooldown { seconds }
                 if patience.wait(client, &[], due_in(seconds, poll)).await => continue,
-            other => bail!("cast quote refused for {label}: {other:?}"),
+            other => {
+                let msg = format!("cast quote refused for {label}: {other:?}");
+                if let Some(detail) = quote.over_capacity_detail() {
+                    return Err(anyhow::Error::new(CastQuoteRefused::new(msg, Some(detail))));
+                }
+                bail!("{msg}");
+            }
         };
         let quoted_m = reply["landing_spread"].as_f64().context("the quote gives no landing_spread")?;
         let quoted_dest_k = reply["external_k"]
