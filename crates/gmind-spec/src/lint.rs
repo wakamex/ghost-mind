@@ -232,7 +232,18 @@ impl LintReport {
 
 /// Lints a full `Mission`.
 pub fn lint_mission(mission: &Mission, options: LintOptions) -> LintReport {
-    let mut report = lint_steps(mission.steps.clone(), options);
+    let mission_system = mission.system.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut report = lint_steps_with_system(mission.steps.clone(), mission_system, options);
+    if let Some(sys) = mission.system.as_deref()
+        && sys.trim().is_empty()
+    {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            step: None,
+            code: "empty_system".into(),
+            message: "mission system must not be empty".into(),
+        });
+    }
     if let Some(limit) = mission.max_death_chance
         && (!limit.is_finite() || !(0.0..=crate::group_fire::MAX_ORDER_DEATH_CHANCE).contains(&limit))
     {
@@ -331,6 +342,14 @@ fn check_avoid_zones(
 
 /// Lints an already-parsed sequence of mission steps.
 pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
+    lint_steps_with_system(steps, None, options)
+}
+
+fn lint_steps_with_system(
+    steps: Vec<MissionStep>,
+    mission_system: Option<&str>,
+    options: LintOptions,
+) -> LintReport {
     let mut diagnostics = Vec::new();
     let strict_sev = if options.strict {
         Severity::Error
@@ -348,6 +367,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
         return LintReport { steps, diagnostics };
     }
 
+    let mut left_system = false;
     for (idx, ms) in steps.iter().enumerate() {
         if ms.risk.has_any() {
             diagnostics.push(Diagnostic {
@@ -383,10 +403,21 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             Step::Travel {
                 target,
                 point,
+                system,
                 gap,
                 shade,
                 ..
             } => {
+                if let Some(sys) = system
+                    && sys.trim().is_empty()
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "empty_system".into(),
+                        message: "travel system must not be empty".into(),
+                    });
+                }
                 if target.is_none() && point.is_none() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -423,12 +454,32 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
                 if let Some(p) = point {
                     check_vec3(p, idx, "point", &mut diagnostics);
+                    let has_system = system.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || (!left_system && mission_system.is_some());
+                    if !has_system {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Warning,
+                            step: Some(idx),
+                            code: "point_without_system".into(),
+                            message: "travel uses point coordinates without a solar system; set `system` on the step or mission so gmind refuses if the ship is in another system".into(),
+                        });
+                    }
                 }
                 if let Some(g) = gap {
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
                 }
             }
-            Step::Route { point, outside, gap } => {
+            Step::Route { point, system, outside, gap } => {
+                if let Some(sys) = system
+                    && sys.trim().is_empty()
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "empty_system".into(),
+                        message: "route system must not be empty".into(),
+                    });
+                }
                 if *outside && point.is_some() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -446,6 +497,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
                 if let Some(p) = point {
                     check_vec3(p, idx, "point", &mut diagnostics);
+                    let has_system = system.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || (!left_system && mission_system.is_some());
+                    if !has_system {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Warning,
+                            step: Some(idx),
+                            code: "point_without_system".into(),
+                            message: "route uses point coordinates without a solar system; set `system` on the step or mission so gmind refuses if the ship is in another system".into(),
+                        });
+                    }
                 }
                 if let Some(g) = gap {
                     check_non_negative(*g, idx, "gap", &mut diagnostics);
@@ -1019,9 +1080,20 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             Step::Cast {
                 target_id,
                 point,
+                system,
                 gate_to,
                 ..
             } => {
+                if let Some(sys) = system
+                    && sys.trim().is_empty()
+                {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        step: Some(idx),
+                        code: "empty_system".into(),
+                        message: "cast system must not be empty".into(),
+                    });
+                }
                 if target_id.is_none() && point.is_none() && gate_to.is_none() {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,
@@ -1040,6 +1112,16 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                 }
                 if let Some(p) = point {
                     check_vec3(p, idx, "point", &mut diagnostics);
+                    let has_system = system.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || (!left_system && mission_system.is_some());
+                    if !has_system {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Warning,
+                            step: Some(idx),
+                            code: "point_without_system".into(),
+                            message: "cast uses point coordinates without a solar system; set `system` on the step or mission so gmind refuses if the ship is in another system".into(),
+                        });
+                    }
                 }
             }
             Step::Jump { target, gate_to } => {
@@ -1776,6 +1858,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
             }
             _ => {}
         }
+        left_system |= ms.step.leaves_system();
     }
 
     if !ends_in_safe_cover(&steps) {
@@ -2388,5 +2471,88 @@ mod tests {
         );
         assert_eq!(structured.error_count(), 0, "{:?}", structured.diagnostics);
         assert_eq!(structured.warning_count(), 0, "{:?}", structured.diagnostics);
+    }
+
+    #[test]
+    fn lint_warns_on_point_without_system_and_clears_when_tagged() {
+        let untagged = lint_str(
+            r#"[
+                {"do": "travel", "point": [1000.0, 2000.0, 3000.0]},
+                {"do": "route", "point": [1100.0, 2000.0, 3000.0]},
+                {"do": "cast", "point": [50000.0, 0.0, 0.0]}
+            ]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(untagged.error_count(), 0, "must stay non-fatal even in strict mode: {:?}", untagged.diagnostics);
+        let warns: Vec<usize> = untagged
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "point_without_system" && d.severity == Severity::Warning)
+            .filter_map(|d| d.step)
+            .collect();
+        assert_eq!(warns, vec![0, 1, 2], "{:?}", untagged.diagnostics);
+
+        let step_tagged = lint_str(
+            r#"[
+                {"do": "travel", "system": "SYS-ALPHA", "point": [1000.0, 2000.0, 3000.0]},
+                {"do": "route", "system": "30000001", "point": [1100.0, 2000.0, 3000.0]},
+                {"do": "cast", "system": "SYS-ALPHA", "point": [50000.0, 0.0, 0.0]},
+                {"do": "shade"}
+            ]"#,
+            LintOptions { strict: true },
+        );
+        assert_eq!(step_tagged.error_count(), 0, "{:?}", step_tagged.diagnostics);
+        assert!(
+            !step_tagged.diagnostics.iter().any(|d| d.code == "point_without_system"),
+            "{:?}",
+            step_tagged.diagnostics
+        );
+
+        // Mission-level system covers steps before the first jump, but point steps after a jump
+        // still warn unless they declare their own destination system.
+        let mission_doc = crate::mission::parse_mission_doc_str(
+            r#"{
+                "format": 1,
+                "system": "SYS-ALPHA",
+                "steps": [
+                    {"do": "travel", "point": [1000.0, 0.0, 0.0]},
+                    {"do": "cast", "point": [50000.0, 0.0, 0.0]},
+                    {"do": "jump", "gate_to": "SYS-BETA"},
+                    {"do": "cast", "point": [60000.0, 0.0, 0.0]},
+                    {"do": "travel", "system": "SYS-BETA", "point": [61000.0, 0.0, 0.0]},
+                    {"do": "shade"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let report = lint_mission(&mission_doc, LintOptions { strict: true });
+        assert_eq!(report.error_count(), 0, "{:?}", report.diagnostics);
+        let post_jump_warns: Vec<usize> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "point_without_system" && d.severity == Severity::Warning)
+            .filter_map(|d| d.step)
+            .collect();
+        assert_eq!(post_jump_warns, vec![3], "{:?}", report.diagnostics);
+
+        let empty_sys = crate::mission::parse_mission_doc_str(
+            r#"{
+                "format": 1,
+                "system": "   ",
+                "steps": [{"do": "cast", "system": "", "point": [50000.0, 0.0, 0.0]}]
+            }"#,
+        )
+        .unwrap();
+        let empty_rep = lint_mission(&empty_sys, LintOptions::default());
+        assert_eq!(
+            empty_rep
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "empty_system" && d.severity == Severity::Error)
+                .count(),
+            2,
+            "{:?}",
+            empty_rep.diagnostics
+        );
     }
 }

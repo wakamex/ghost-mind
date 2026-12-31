@@ -48,6 +48,11 @@ pub struct Mission {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional solar system name or numeric `solar_system_id` that this mission's coordinates
+    /// belong to (inherited by `travel`, `route`, and `cast` steps until the first step that
+    /// leaves the solar system).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Requirements::is_empty")]
     pub requires: Requirements,
     /// Optional fight-back policy (`"leave"`, `"defend"`, or `"fight"`) active only while this
@@ -84,6 +89,7 @@ impl Mission {
             format: 1,
             name: None,
             description: None,
+            system: None,
             requires: Requirements::default(),
             when_attacked: None,
             max_death_chance: None,
@@ -93,6 +99,27 @@ impl Mission {
             return_casts: None,
             steps,
         }
+    }
+
+    /// Returns this mission's steps with `self.system` inherited onto `Travel`, `Route`, and
+    /// `Cast` steps that do not set their own `system`, up until the first step that can leave
+    /// the solar system.
+    pub fn steps_with_system(&self) -> Vec<MissionStep> {
+        let Some(sys) = self.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.steps.clone();
+        };
+        let mut left_system = false;
+        self.steps
+            .iter()
+            .map(|ms| {
+                let mut cloned = ms.clone();
+                if !left_system {
+                    cloned.step = cloned.step.with_default_system(sys);
+                }
+                left_system |= cloned.step.leaves_system();
+                cloned
+            })
+            .collect()
     }
 
     /// Special rights required by this mission when shared via comms: the union of step rights,
@@ -187,6 +214,8 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             #[serde(default)]
             description: Option<String>,
             #[serde(default)]
+            system: Option<String>,
+            #[serde(default)]
             requires: Requirements,
             #[serde(default)]
             when_attacked: Option<WhenAttacked>,
@@ -226,6 +255,7 @@ pub fn parse_mission_doc_str(input: &str) -> Result<Mission> {
             format: raw.format,
             name: raw.name,
             description: raw.description,
+            system: raw.system,
             requires: raw.requires,
             when_attacked: raw.when_attacked,
             max_death_chance: raw.max_death_chance,
@@ -311,6 +341,9 @@ pub fn explain_mission(mission: &Mission, overlay: &LocalOverlay) -> Result<Stri
     ));
     if let Some(ref desc) = mission.description {
         out.push(format!("Description: {desc}"));
+    }
+    if let Some(ref sys) = mission.system {
+        out.push(format!("System: {sys}"));
     }
     out.push(format!("SHA-256: {hash}"));
     out.push(format!(
@@ -488,7 +521,7 @@ pub fn describe_step(step: &Step) -> String {
             p[2],
             gap.unwrap_or(50.0)
         ),
-        Step::Route { point: Some(point), outside: false, gap } => format!(
+        Step::Route { point: Some(point), outside: false, gap, .. } => format!(
             "Route to coordinates [{:.0}, {:.0}, {:.0}] (gap {:.0} m)",
             point[0],
             point[1],

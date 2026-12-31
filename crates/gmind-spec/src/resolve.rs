@@ -433,27 +433,44 @@ pub struct ResolvedGate {
     pub position: Option<[f64; 3]>,
 }
 
-/// Returns `true` when `dest_system` names the solar system the ship is currently in.
+/// Returns `true` when `dest_system` names the solar system the ship is currently in
+/// (by system name or numeric `solar_system_id`).
 ///
-/// Checked via atlas (when available) and live `get_map_info({"system": ""})` so `gate_to`
-/// never matches the current system's Star in `list_overview` or `list_cast_targets`.
+/// Checked via numeric ID, atlas (when available), and live `get_map_info({"system": ""})` /
+/// `list_landmarks({"kind": "sun"})` so `gate_to` never matches the current system's Star and
+/// system-tagged point steps refuse before moving when the ship is in another solar system.
 pub async fn is_current_solar_system(
     client: &mut impl GhostClient,
     dest_system: &str,
     current_system_id: Option<u64>,
     atlas: Option<&ghost_world::atlas::Atlas>,
 ) -> bool {
-    let want = normalize_gate_name(dest_system);
+    let trimmed = dest_system.trim();
+    let want = normalize_gate_name(trimmed);
     if want.is_empty() {
         return false;
     }
-    if let (Some(at), Some(cur_id)) = (atlas, current_system_id)
-        && cur_id != 0
-        && at.system_id_by_name(&want) == Some(cur_id)
+    let want_id = trimmed.parse::<u64>().ok().filter(|&id| id != 0);
+    let cur_id = current_system_id.filter(|&id| id != 0);
+    if let (Some(wid), Some(cid)) = (want_id, cur_id) {
+        return wid == cid;
+    }
+    if let (Some(at), Some(cid)) = (atlas, cur_id)
+        && let Some(mapped) = at.system_id_by_name(&want)
     {
-        return true;
+        return mapped == cid;
     }
     if let Ok(info) = client.call("get_map_info", json!({"system": ""})).await {
+        if let Some(wid) = want_id {
+            let info_id = info["solar_system_id"]
+                .as_u64()
+                .or_else(|| info["system"]["id"].as_u64())
+                .or_else(|| info["id"].as_u64())
+                .filter(|&id| id != 0);
+            if let Some(cid) = info_id {
+                return wid == cid;
+            }
+        }
         let cur_name = info["title"]
             .as_str()
             .or_else(|| info["name"].as_str())
@@ -465,6 +482,12 @@ pub async fn is_current_solar_system(
         }
     }
     if let Ok(lm) = client.call("list_landmarks", json!({"kind": "sun"})).await {
+        if let Some(wid) = want_id {
+            let lm_id = lm["solar_system_id"].as_u64().filter(|&id| id != 0);
+            if let Some(cid) = lm_id {
+                return wid == cid;
+            }
+        }
         let cur_name = lm["solar_system_name"]
             .as_str()
             .or_else(|| lm["system_name"].as_str())
@@ -474,6 +497,61 @@ pub async fn is_current_solar_system(
         }
     }
     false
+}
+
+/// Returns `true` when two solar-system labels (names or numeric IDs) refer to the same system,
+/// using case-insensitive normalized names and optional atlas ID lookup.
+pub fn systems_match_statically(
+    a: &str,
+    b: &str,
+    atlas: Option<&ghost_world::atlas::Atlas>,
+) -> bool {
+    let a_trim = a.trim();
+    let b_trim = b.trim();
+    if a_trim.is_empty() || b_trim.is_empty() {
+        return false;
+    }
+    if normalize_gate_name(a_trim) == normalize_gate_name(b_trim) {
+        return true;
+    }
+    let resolve_id = |label: &str| {
+        label
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id != 0)
+            .or_else(|| atlas.and_then(|at| at.system_id_by_name(&normalize_gate_name(label))))
+    };
+    matches!((resolve_id(a_trim), resolve_id(b_trim)), (Some(x), Some(y)) if x == y)
+}
+
+/// Refuses before planning or moving when `expected_system` (system name or numeric
+/// `solar_system_id`) does not match the solar system the ship is currently in.
+pub async fn ensure_point_in_current_system(
+    client: &mut impl GhostClient,
+    expected_system: &str,
+    current_system_id: Option<u64>,
+    atlas: Option<&ghost_world::atlas::Atlas>,
+    step_label: &str,
+) -> Result<()> {
+    let want = expected_system.trim();
+    if want.is_empty() {
+        bail!("wrong_system: {step_label} specifies an empty solar system");
+    }
+    if is_current_solar_system(client, want, current_system_id, atlas).await {
+        return Ok(());
+    }
+    let cur_desc = match current_system_id.filter(|&id| id != 0) {
+        Some(id) => match atlas
+            .and_then(|at| at.system(id))
+            .map(|s| s.system_name.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("\"{name}\" ({id})"),
+            None => format!("system {id}"),
+        },
+        None => "another solar system".to_owned(),
+    };
+    bail!("wrong_system: {step_label} belongs to system \"{want}\", but ship is in {cur_desc}")
 }
 
 /// Returns `true` when an object payload represents a star/sun celestial that must never be

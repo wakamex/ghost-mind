@@ -88,6 +88,8 @@ fn reason_codes_classification_covers_every_canonical_code() {
         ("ship destroyed in sunlight", "ship_lost"),
         ("action on cooldown", "cooldown"),
         ("request timed out waiting for reply", "timeout"),
+        ("wrong_system: cast belongs to system \"SYS-B\", but ship is in system 30000001", "wrong_system"),
+        ("gate_to \"SYS-A\" is the current solar system", "wrong_system"),
         ("cast would stay inside the current system", "stayed_in_system"),
         ("laid_cast chance 68% is below min_chance 70%", "cast_chance_too_low"),
         ("cast missed: the ship came down elsewhere", "cast_missed"),

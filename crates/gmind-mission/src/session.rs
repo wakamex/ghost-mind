@@ -6903,7 +6903,8 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
         };
         let sha = mission_sha256(&mission).unwrap_or_default();
-        let Some(goal) = mission_to_active_goal(goal_id, priority, &sha, &mission.steps) else {
+        let steps = mission.steps_with_system();
+        let Some(goal) = mission_to_active_goal(goal_id, priority, &sha, &steps) else {
             return false;
         };
         let path = path_opt.unwrap_or_default();
@@ -10582,7 +10583,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             };
             let sha = mission_sha256(&mission).unwrap_or_default();
             let what = json!({"triggered_by_goal": goal_id, "home_mission": path, "error": error});
-            (path, sha, mission.steps, what)
+            (path, sha, mission.steps_with_system(), what)
         };
         let Some(goal) = mission_to_active_goal("bingo-home", 1, &sha, &steps) else { return };
         self.state.goals.push(goal);

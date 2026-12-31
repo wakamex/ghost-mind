@@ -269,6 +269,18 @@ async fn execute_step_inner(
     } else {
         options
     };
+    if let Some(expected_system) = step.expected_system() {
+        let ship = client.call("get_ship_state", json!({})).await?;
+        let cur_system_id = ship["solar_system_id"].as_u64().filter(|&id| id != 0);
+        crate::resolve::ensure_point_in_current_system(
+            client,
+            expected_system,
+            cur_system_id,
+            options.atlas.as_ref(),
+            step.kind(),
+        )
+        .await?;
+    }
     let named: Vec<[f64; 3]> = match step {
         Step::Travel { point: Some(point), .. } | Step::Route { point: Some(point), .. } => vec![*point],
         Step::WreckRound { lookouts: Some(lookouts), .. } => lookouts.iter().map(|lookout| lookout.point).collect(),
@@ -290,6 +302,7 @@ async fn execute_step_inner(
             gap,
             shade,
             leap,
+            ..
         } => {
             let mut ctx = ExecContext::new(baseline_hull_damage, options);
             match resolve_target_settling(client, target, &mut ctx).await {
@@ -479,11 +492,11 @@ async fn execute_step_inner(
             })
             .await?
         }
-        Step::Route { point: Some(point), outside: false, gap } => {
+        Step::Route { point: Some(point), outside: false, gap, .. } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| fly_route(client, *point, gap.unwrap_or(POINT_GAP_M), &mut ctx)).await?
         }
-        Step::Route { point: None, outside: true, gap } => {
+        Step::Route { point: None, outside: true, gap, .. } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| {
                 crate::exec::creche::execute_route_outside(
@@ -973,6 +986,7 @@ async fn execute_step_inner(
             target_id,
             refuel,
             along,
+            ..
         } => {
             let options = &RunOptions { along: along.clone(), ..options.clone() };
             on_heap(|| execute_cast(

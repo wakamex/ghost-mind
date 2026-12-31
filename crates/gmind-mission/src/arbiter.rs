@@ -2969,7 +2969,8 @@ pub fn mission_to_active_goal(
 
 /// The goal of a mission that a stack lists.
 pub(crate) fn stacked_goal(sm: &StackedMission, sha: &str) -> Option<ActiveGoal> {
-    let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &sm.mission.steps)?;
+    let steps = sm.mission.steps_with_system();
+    let goal = mission_to_active_goal(&sm.id, sm.priority, sha, &steps)?;
     let has_fight_opts = sm.mission.when_attacked.is_some()
         || sm.mission.max_death_chance.is_some()
         || sm.mission.override_escape;

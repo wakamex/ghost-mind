@@ -332,6 +332,10 @@ pub enum Step {
         target: Option<Target>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[f64; 3]>,
+        /// Optional solar system name or numeric `solar_system_id` that this step's coordinates
+        /// belong to; refused before moving if the ship is in another system.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 0.0))]
         gap: Option<f64>,
@@ -347,6 +351,10 @@ pub enum Step {
     Route {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[f64; 3]>,
+        /// Optional solar system name or numeric `solar_system_id` that this step's coordinates
+        /// belong to; refused before moving if the ship is in another system.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
         /// When `true`, power on / undock if needed, find or derive an exit point outside the
         /// enclosing structure, and fly out under sublight without outfitting.
         #[serde(default, skip_serializing_if = "is_false")]
@@ -597,6 +605,10 @@ pub enum Step {
         target_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[f64; 3]>,
+        /// Optional solar system name or numeric `solar_system_id` that this step's coordinates
+        /// belong to; refused before moving if the ship is in another system.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gate_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1451,6 +1463,33 @@ impl Step {
         self.spec().rights.contains(&Right::LeaveSystem)
     }
 
+    /// Returns the solar system asserted for this step (`Travel`, `Route`, or `Cast`), if any.
+    pub fn expected_system(&self) -> Option<&str> {
+        match self {
+            Step::Travel { system, .. }
+            | Step::Route { system, .. }
+            | Step::Cast { system, .. } => system.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Returns a copy of this step with `default_system` filled in when this is a `Travel`,
+    /// `Route`, or `Cast` step without its own `system`.
+    pub fn with_default_system(&self, default_system: &str) -> Step {
+        let mut out = self.clone();
+        match &mut out {
+            Step::Travel { system, .. }
+            | Step::Route { system, .. }
+            | Step::Cast { system, .. }
+                if system.is_none() =>
+            {
+                *system = Some(default_system.to_owned());
+            }
+            _ => {}
+        }
+        out
+    }
+
     /// What somebody who flies the ship for its owner needs for this step besides leave to fly.
     pub fn rights(&self) -> &'static [Right] {
         self.spec().rights
@@ -1842,13 +1881,13 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "travel",
         executable: true,
-        fields: "target ({type|category|ball_id}) OR point [x,y,z], gap?, shade?, leap?",
+        fields: "target ({type|category|ball_id}) OR point [x,y,z], system?, gap?, shade?, leap?",
         summary: "Fly to a target object, anti-sun shade point behind it (shade: true), or coordinate (leap: true requires Leap and refuses in shade if unavailable)",
     },
     StepDoc {
         kind: "route",
         executable: true,
-        fields: "point [x,y,z] OR outside: true, gap?",
+        fields: "point [x,y,z] OR outside: true, system?, gap?",
         summary: "Fly to a coordinate near or inside a structure, or exit an enclosing structure (`outside: true`) under sublight using the detour hook",
     },
     StepDoc {
@@ -2053,7 +2092,7 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "cast",
         executable: true,
-        fields: "gate_to | point | target_id, refuel?, along?",
+        fields: "gate_to | point | target_id, system?, refuel?, along?",
         summary: "Quote, certify with ghost-world safety_filter, plot, commit, and land a cast",
     },
     StepDoc {

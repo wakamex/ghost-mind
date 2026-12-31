@@ -395,6 +395,7 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
             target_id,
             refuel,
             along,
+            ..
         } => {
             let dest = if let Some(g) = gate_to {
                 let gate = resolve_stargate(client, g).await?;

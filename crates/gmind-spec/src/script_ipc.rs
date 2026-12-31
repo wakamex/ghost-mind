@@ -66,6 +66,7 @@ pub const REASON_CODES: &[&str] = &[
     "shield_up",
     "cooldown",
     "timeout",
+    "wrong_system",
     "stayed_in_system",
     "cast_chance_too_low",
     "cast_missed",
@@ -215,6 +216,9 @@ pub fn classify_reason(error: &str) -> &'static str {
         || lower.contains("missing required")
     {
         return "missing_requirement";
+    }
+    if lower.contains("wrong_system") || lower.contains("is the current solar system") {
+        return "wrong_system";
     }
     if lower.contains("stayed in system") || lower.contains("would stay inside the current") {
         return "stayed_in_system";

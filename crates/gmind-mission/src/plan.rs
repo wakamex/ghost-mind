@@ -113,10 +113,14 @@ pub async fn build_plan(
     let (missions, mut steps, conflicts) = merge_mission_stack(missions)?;
     let snap = look(client, &missions, &steps, options).await?;
     check_all_requirements(client, &missions).await?;
+    let mut planned_system = PlannedSystem::Current;
     for planned in &mut steps {
         let (mission, step) = (planned.mission_id.clone(), planned.mission_step_index + 1);
         let which = || format!("planning step {step} of \"{mission}\"");
-        resolve_step(client, planned, &snap, options).await.with_context(which)?;
+        resolve_step(client, planned, &snap, &planned_system, options)
+            .await
+            .with_context(which)?;
+        planned_system.advance(&planned.step);
     }
 
     // Rejects missions that end sunlit with no cover, exceed the free hold capacity, or need more Thermal Salves than
@@ -1047,19 +1051,69 @@ pub(crate) async fn check_all_requirements(
     Ok(())
 }
 
+/// Solar system the ship is expected to be in when planning each step in sequence.
+#[derive(Debug, Clone)]
+enum PlannedSystem {
+    Current,
+    Named(String),
+    Unknown,
+}
+
+impl PlannedSystem {
+    fn advance(&mut self, step: &Step) {
+        if !step.leaves_system() {
+            return;
+        }
+        *self = match step {
+            Step::Jump { gate_to: Some(g), .. } => PlannedSystem::Named(g.clone()),
+            Step::LaidCast { system: Some(s), .. } => PlannedSystem::Named(s.clone()),
+            _ => PlannedSystem::Unknown,
+        };
+    }
+}
+
 /// Puts into a step what it finds from here: the object that it goes to, the place where it ends, and what else there is to
 /// tell of it.
 async fn resolve_step(
     client: &mut impl GhostClient,
     planned: &mut MergedStep,
     snap: &SafetySnapshot,
+    planned_system: &PlannedSystem,
     options: &RunOptions,
 ) -> Result<()> {
     let overlay = &options.overlay;
     let step = &planned.step;
+    if let Some(expected_system) = step.expected_system() {
+        match planned_system {
+            PlannedSystem::Current => {
+                crate::resolve::ensure_point_in_current_system(
+                    client,
+                    expected_system,
+                    Some(snap.solar_system_id),
+                    options.atlas.as_ref(),
+                    step.kind(),
+                )
+                .await?;
+            }
+            PlannedSystem::Named(dest) => {
+                if !crate::resolve::systems_match_statically(
+                    expected_system,
+                    dest,
+                    options.atlas.as_ref(),
+                ) {
+                    bail!(
+                        "wrong_system: {} belongs to system \"{expected_system}\", but prior step enters system \"{dest}\"",
+                        step.kind()
+                    );
+                }
+            }
+            PlannedSystem::Unknown => {}
+        }
+    }
     let (concrete, dest, detail) = match step {
         Step::Travel {
             target: Some(target),
+            system,
             gap,
             shade,
             leap,
@@ -1069,6 +1123,7 @@ async fn resolve_step(
             let concrete = Step::Travel {
                 target: Some(Target::ByBallId(resolved.ball_id.clone())),
                 point: None,
+                system: system.clone(),
                 gap: *gap,
                 shade: *shade,
                 leap: *leap,
@@ -1170,6 +1225,18 @@ async fn resolve_step(
             (step.clone(), dest_pos, detail)
         }
         Step::Jump { gate_to, target } => {
+            if matches!(planned_system, PlannedSystem::Current)
+                && let Some(g) = gate_to
+                && crate::resolve::is_current_solar_system(
+                    client,
+                    g,
+                    Some(snap.solar_system_id),
+                    options.atlas.as_ref(),
+                )
+                .await
+            {
+                bail!("gate_to \"{g}\" is the current solar system");
+            }
             ensure_certified(
                 "jump",
                 crate::safety::certify_jump_live(client, snap, &overlay.avoid_zones).await,
@@ -1605,7 +1672,9 @@ mod tests {
             let options = RunOptions::default();
             let snap = read_safety_snapshot(&mut game, &options.limits).await.unwrap();
             let mut jump = jump[0].clone();
-            let found = resolve_step(&mut game, &mut jump, &snap, &options).await.map_err(|error| format!("{error:#}"));
+            let found = resolve_step(&mut game, &mut jump, &snap, &PlannedSystem::Current, &options)
+                .await
+                .map_err(|error| format!("{error:#}"));
             match why {
                 None => assert_eq!((found, jump.detail["cast"].is_null()), (Ok(()), away_m < 500_000.0)),
                 Some(why) => assert!(found.unwrap_err().contains(why)),
@@ -1632,7 +1701,7 @@ mod tests {
             let snap = read_safety_snapshot(&mut game, &options.limits).await.unwrap();
             let (_, mut planned, _) = merge_mission_stack(&alone(&steps.to_string())).unwrap();
             for step in &mut planned {
-                resolve_step(&mut game, step, &snap, &options).await.unwrap();
+                resolve_step(&mut game, step, &snap, &PlannedSystem::Current, &options).await.unwrap();
             }
             planned.push(MergedStep { step: Step::Shade { radius: None, clearance: None }, ..planned[0].clone() });
             let needed = check_pre_apply_safety(&mut game, &planned, &snap, &options.limits, 0).await.unwrap();
@@ -2088,5 +2157,287 @@ mod tests {
             Some("go_home"),
             "in-system go_home > 50 km from home_point casts and must require casting gear"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_tagged_point_steps_refuse_before_moving_in_wrong_system_and_succeed_in_matching_system() {
+        let make_client = || {
+            let mut c = MockClient::new();
+            seed_space(&mut c);
+            c.set_default("get_map_info", json!({"name": "SYS-ALPHA", "solar_system_id": 30000001}));
+            c.set_default(
+                "get_cast_quote",
+                json!({
+                    "castable": true,
+                    "arrival": 0.99,
+                    "landing_spread": 200.0,
+                    "external_k": 50.0,
+                    "fuel_cost": 10.0,
+                }),
+            );
+            c.set_default("list_modules", json!({"modules": []}));
+            c.set_default("list_cargo", json!({"items": []}));
+            c
+        };
+        let options = RunOptions { poll_interval: Duration::from_millis(5), ..RunOptions::default() };
+
+        // Step-level and Mission-level system mismatches (by name and by numeric solar_system_id)
+        // must fail in build_plan AND execute_step without issuing any movement or cast RPCs.
+        let wrong_cases = [
+            (
+                "step travel name",
+                r#"[{"do": "travel", "system": "SYS-BETA", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+            ),
+            (
+                "step route numeric",
+                r#"[{"do": "route", "system": "30000002", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+            ),
+            (
+                "step cast name",
+                r#"[{"do": "cast", "system": "SYS-BETA", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+            ),
+            (
+                "mission-level travel name",
+                r#"{"format": 1, "system": "SYS-BETA", "steps": [{"do": "travel", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]}"#,
+            ),
+            (
+                "mission-level cast numeric",
+                r#"{"format": 1, "system": "30000002", "steps": [{"do": "cast", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]}"#,
+            ),
+        ];
+
+        for (label, mission_json) in wrong_cases {
+            let mut client = make_client();
+            let stacked = alone(mission_json);
+            let plan_err = format!(
+                "{:#}",
+                build_plan(&mut client, &stacked, &options)
+                    .await
+                    .expect_err(&format!("{label}: build_plan must refuse wrong system"))
+            );
+            assert!(plan_err.contains("wrong_system"), "{label}: {plan_err}");
+            assert!(
+                client.history().iter().all(|c| {
+                    !matches!(
+                        c.command.as_str(),
+                        "fly_to" | "get_cast_quote" | "cast_plot" | "cast_commit" | "jump"
+                    )
+                }),
+                "{label}: build_plan must not move or quote cast on wrong system: {:?}",
+                client.history()
+            );
+
+            let mut exec_client = make_client();
+            let (_, merged, _) = merge_mission_stack(&stacked).unwrap();
+            let exec_err = format!(
+                "{:#}",
+                crate::runner::execute_step(&mut exec_client, &merged[0].step, 0.0, &options)
+                    .await
+                    .expect_err(&format!("{label}: execute_step must refuse wrong system"))
+            );
+            assert!(exec_err.contains("wrong_system"), "{label}: {exec_err}");
+            assert!(
+                exec_client.history().iter().all(|c| {
+                    !matches!(
+                        c.command.as_str(),
+                        "fly_to" | "get_cast_quote" | "cast_plot" | "cast_commit" | "jump"
+                    )
+                }),
+                "{label}: execute_step must not move or cast on wrong system: {:?}",
+                exec_client.history()
+            );
+        }
+
+        // Matching system (by name or numeric solar_system_id, on step or mission) plans cleanly.
+        let ok_cases = [
+            r#"[{"do": "travel", "system": "SYS-ALPHA", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+            r#"[{"do": "route", "system": "30000001", "point": [12000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+            r#"[{"do": "cast", "system": "SYS-ALPHA", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]"#,
+            r#"{"format": 1, "system": "30000001", "steps": [{"do": "cast", "point": [500000.0, 0.0, 0.0]}, {"do": "shade"}]}"#,
+        ];
+        for mission_json in ok_cases {
+            let mut client = make_client();
+            build_plan(&mut client, &alone(mission_json), &options)
+                .await
+                .unwrap_or_else(|e| panic!("matching system must plan cleanly ({mission_json}): {e:#}"));
+        }
+
+        // Multi-system mission: Jump to SYS-BETA followed by a SYS-BETA point step plans cleanly,
+        // while a post-jump step tagged for SYS-ALPHA is refused before departure.
+        let gate_client = || {
+            let mut c = make_client();
+            c.set_default(
+                "get_temperature",
+                json!({
+                    "external_temperature": 3.0,
+                    "internal_temperature": 220.0,
+                    "overheat_threshold": 500.0,
+                    "heat_grace": 0.0,
+                    "heat_triggered": false,
+                }),
+            );
+            c.set_default(
+                "list_landmarks",
+                json!({
+                    "landmarks": [{
+                        "kind": "stargate",
+                        "name": "SYS-BETA",
+                        "ball_id": "9001",
+                        "item_id": 9001,
+                        "distance": 1_200.0,
+                        "position": [11_200.0, 0.0, 0.0],
+                    }]
+                }),
+            );
+            c.set_default(
+                "list_overview",
+                json!({
+                    "objects": [{
+                        "ball_id": "9001",
+                        "item_id": 9001,
+                        "name": "SYS-BETA",
+                        "type_name": "Stargate",
+                        "distance": 1_200.0,
+                    }]
+                }),
+            );
+            c.set_default("get_direction", json!({"distance": 1_200.0, "x": 1.0, "y": 0.0, "z": 0.0}));
+            c
+        };
+        let multi_ok = r#"{
+            "format": 1,
+            "system": "SYS-ALPHA",
+            "steps": [
+                {"do": "jump", "gate_to": "SYS-BETA"},
+                {"do": "travel", "system": "SYS-BETA", "point": [12000.0, 0.0, 0.0]},
+                {"do": "shade"}
+            ]
+        }"#;
+        let mut c_ok = gate_client();
+        build_plan(&mut c_ok, &alone(multi_ok), &options)
+            .await
+            .expect("post-jump point step matching jump destination must plan cleanly");
+
+        let multi_bad = r#"{
+            "format": 1,
+            "system": "SYS-ALPHA",
+            "steps": [
+                {"do": "jump", "gate_to": "SYS-BETA"},
+                {"do": "travel", "system": "SYS-ALPHA", "point": [12000.0, 0.0, 0.0]},
+                {"do": "shade"}
+            ]
+        }"#;
+        let mut c_bad = gate_client();
+        let bad_err = format!(
+            "{:#}",
+            build_plan(&mut c_bad, &alone(multi_bad), &options)
+                .await
+                .expect_err("post-jump point step tagged for origin system must be refused")
+        );
+        assert!(bad_err.contains("wrong_system"), "{bad_err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_jump_after_arriving_in_gate_to_refuses_before_casting_or_moving() {
+        let mut atlas = ghost_world::atlas::Atlas::default();
+        let mut sys_beta = ghost_world::atlas::SystemAtlas::default();
+        sys_beta.solar_system_id = 30000002;
+        sys_beta.system_name = "SYS-BETA".into();
+        atlas.systems.insert(30000002, sys_beta);
+        let options = RunOptions {
+            poll_interval: Duration::from_millis(5),
+            atlas: Some(atlas),
+            ..RunOptions::default()
+        };
+
+        let make_arrived_client = || {
+            let mut c = MockClient::new();
+            seed_space(&mut c);
+            c.set_default(
+                "get_ship_state",
+                json!({
+                    "in_space": true,
+                    "ball_id": "self-2",
+                    "ship_name": "Tribe Scout",
+                    "type_name": "Reflex",
+                    "solar_system_id": 30000002,
+                    "position": [10_000.0, 0.0, 0.0],
+                    "velocity": [0.0, 0.0, 0.0],
+                    "speed": 0.0,
+                    "docked": false,
+                    "shield_active": false,
+                }),
+            );
+            c.set_default("get_map_info", json!({"name": "SYS-BETA", "solar_system_id": 30000002}));
+            // A Star sharing the destination system's name must never be cast to or jumped.
+            c.set_default(
+                "list_overview",
+                json!({
+                    "objects": [{
+                        "ball_id": "9000000000000000200",
+                        "item_id": 40000200,
+                        "name": "SYS-BETA",
+                        "type_name": "Star G2",
+                        "distance": 1.0e11,
+                    }]
+                }),
+            );
+            c.set_default(
+                "list_cast_targets",
+                json!({
+                    "truncated": false,
+                    "targets": [{
+                        "kind": "star",
+                        "target_id": 40000200,
+                        "name": "SYS-BETA",
+                    }]
+                }),
+            );
+            c
+        };
+
+        for gate_label in ["SYS-BETA", "30000002"] {
+            let mission = format!(r#"[{{"do": "jump", "gate_to": "{gate_label}"}}, {{"do": "shade"}}]"#);
+            let stacked = alone(&mission);
+
+            let mut plan_client = make_arrived_client();
+            let plan_err = format!(
+                "{:#}",
+                build_plan(&mut plan_client, &stacked, &options)
+                    .await
+                    .expect_err("repeated jump in destination system must refuse in build_plan")
+            );
+            assert!(plan_err.contains("is the current solar system"), "{gate_label}: {plan_err}");
+            assert!(
+                plan_client.history().iter().all(|c| {
+                    !matches!(
+                        c.command.as_str(),
+                        "fly_to" | "get_cast_quote" | "cast_plot" | "cast_commit" | "jump"
+                    )
+                }),
+                "{gate_label}: plan must not move/cast/jump: {:?}",
+                plan_client.history()
+            );
+
+            let mut exec_client = make_arrived_client();
+            let (_, merged, _) = merge_mission_stack(&stacked).unwrap();
+            let exec_err = format!(
+                "{:#}",
+                crate::runner::execute_step(&mut exec_client, &merged[0].step, 0.0, &options)
+                    .await
+                    .expect_err("repeated jump in destination system must refuse in execute_step")
+            );
+            assert!(exec_err.contains("is the current solar system"), "{gate_label}: {exec_err}");
+            assert!(
+                exec_client.history().iter().all(|c| {
+                    !matches!(
+                        c.command.as_str(),
+                        "fly_to" | "get_cast_quote" | "cast_plot" | "cast_commit" | "jump"
+                    )
+                }),
+                "{gate_label}: execute_step must not move/cast/jump: {:?}",
+                exec_client.history()
+            );
+        }
     }
 }

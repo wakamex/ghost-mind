@@ -515,12 +515,14 @@ pub(crate) fn merge_mission_stack(
         Step::Craft { module, module_id, .. } => Some(canonical_machine_key(module.as_ref(), *module_id)),
         _ => None,
     };
+    let effective_steps: Vec<Vec<MissionStep>> =
+        ordered.iter().map(|sm| sm.mission.steps_with_system()).collect();
     let mut merged: Vec<MergedStep> = Vec::new();
     // The step that each mission is at, and whether that is under way.
     let mut at = vec![0; ordered.len()];
     let mut begun = vec![false; ordered.len()];
     loop {
-        let left: Vec<&[MissionStep]> = (0..at.len()).map(|m| &ordered[m].mission.steps[at[m]..]).collect();
+        let left: Vec<&[MissionStep]> = (0..at.len()).map(|m| &effective_steps[m][at[m]..]).collect();
         let needs_ship = |m: usize| !never_flies(ordered[m]) && left[m].iter().any(|ms| !is_for_machines(&ms.step));
         let has_ship = (0..at.len()).find(|m| needs_ship(*m));
         for m in 0..at.len() {
