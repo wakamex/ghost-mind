@@ -5639,6 +5639,167 @@ async fn planned_flight_clears_after_direct_travel_and_rejects_stale_or_unsafe_p
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn closed_hall_580m_inside_giant_hollow_is_detected_indoors_while_far_outside_stays_outdoors() {
+    // Proof for #92: is_enclosed_by_walls_near_structure probes out to DEPARTURE_LANE_LOOK_M (2 km)
+    // so a closed hall with walls 580 m off on all 26 rays inside a giant hollow bounding sphere is
+    // detected as indoors by detect_inside_enclosing_structure, while a ship 20 km outside remains
+    // outdoors.
+    struct HallLookClient {
+        inner: MockClient,
+        wall_m: Option<f64>,
+        reaches: Vec<f64>,
+    }
+    impl GhostClient for HallLookClient {
+        type Beside = <MockClient as GhostClient>::Beside;
+        async fn beside(&self) -> Result<Self::Beside> {
+            self.inner.beside().await
+        }
+        async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+            if command == "look_around" {
+                let reach = arguments["reach"].as_f64().unwrap_or(0.0);
+                self.reaches.push(reach);
+                let mut looks = Vec::with_capacity(26);
+                for dx in [-1, 0, 1] {
+                    for dy in [-1, 0, 1] {
+                        for dz in [-1, 0, 1] {
+                            if dx == 0 && dy == 0 && dz == 0 {
+                                continue;
+                            }
+                            let dir = normalize([dx as f64, dy as f64, dz as f64]).unwrap();
+                            let dist = self
+                                .wall_m
+                                .filter(|&w| reach >= w)
+                                .map(Value::from)
+                                .unwrap_or(Value::Null);
+                            looks.push(json!({
+                                "direction": dir,
+                                "distance": dist,
+                            }));
+                        }
+                    }
+                }
+                return Ok(json!({"looks": looks}));
+            }
+            self.inner.call(command, arguments).await
+        }
+        fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+            self.inner.kept()
+        }
+        fn since_landing(&self) -> Option<Duration> {
+            self.inner.since_landing()
+        }
+        fn recent_events(&self, name: &str, within: Duration) -> Option<Vec<Value>> {
+            self.inner.recent_events(name, within)
+        }
+        fn set_harmless(&self, ships: HashSet<String>) {
+            self.inner.set_harmless(ships);
+        }
+        fn is_in_front(&self) -> Option<bool> {
+            self.inner.is_in_front()
+        }
+        fn holds_lease(&self) -> bool {
+            self.inner.holds_lease()
+        }
+        async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+            self.inner.try_claim(controller_id, ttl_seconds).await
+        }
+        async fn release(&mut self) -> Result<()> {
+            self.inner.release().await
+        }
+        async fn wait_event(&mut self, names: &[&str], timeout: Duration) -> Result<Option<Value>> {
+            self.inner.wait_event(names, timeout).await
+        }
+    }
+
+    let creche_bbox = json!({"objects": [{
+        "ball_id": "9001",
+        "type_name": "Creche 01",
+        "gap": 0.0,
+        "radius": 47_000.0,
+        "boxes": 30,
+        "pieces": 30,
+    }]});
+
+    let snap = SafetySnapshot {
+        in_space: true,
+        solar_system_id: 1,
+        position: Some([1.0e9, 0.0, 0.0]),
+        external_k: 2.7,
+        speed: 0.0,
+        ..crate::arbiter::tests::ship_at_rest()
+    };
+
+    // 1. Closed hall with walls 580 m off on all 26 rays inside the 47 km bounding ball -> indoors.
+    let mut hall_inner = MockClient::new();
+    hall_inner.set_default("list_collision_objects", creche_bbox.clone());
+    let mut hall_client = HallLookClient {
+        inner: hall_inner,
+        wall_m: Some(580.0),
+        reaches: Vec::new(),
+    };
+    let (dir1, cfg1) = in_folder("closed_hall_580m");
+    let options = RunOptions::by(LocalOverlay::default());
+    let stack1 = StackWatch::new(cfg1.stack_file.clone());
+    let mut session1 = Session::begin(
+        &mut hall_client,
+        Some(&cfg1),
+        stack1,
+        &options,
+        0,
+        Arc::new(EventSignals::default()),
+        LeaseHeartbeat::new(),
+    )
+    .await;
+    session1.escape.active = true;
+    let indoors = session1
+        .detect_inside_enclosing_structure(&snap, false, true)
+        .await;
+    drop(session1);
+    let _ = std::fs::remove_dir_all(&dir1);
+    assert!(
+        indoors,
+        "closed hall with walls 580 m off on all 26 rays must be detected as indoors"
+    );
+    assert!(
+        hall_client.reaches.iter().any(|&r| r >= 2_000.0),
+        "is_enclosed_by_walls_near_structure must probe at least 2 km, got {:?}",
+        hall_client.reaches
+    );
+
+    // 2. Ship 20 km outside all walls inside the 47 km bounding ball (all 26 rays free within 2 km)
+    //    -> outdoors.
+    let mut open_inner = MockClient::new();
+    open_inner.set_default("list_collision_objects", creche_bbox);
+    let mut open_client = HallLookClient {
+        inner: open_inner,
+        wall_m: None,
+        reaches: Vec::new(),
+    };
+    let (dir2, cfg2) = in_folder("far_outside_giant_hollow");
+    let stack2 = StackWatch::new(cfg2.stack_file.clone());
+    let mut session2 = Session::begin(
+        &mut open_client,
+        Some(&cfg2),
+        stack2,
+        &options,
+        0,
+        Arc::new(EventSignals::default()),
+        LeaseHeartbeat::new(),
+    )
+    .await;
+    session2.escape.active = true;
+    let outside_indoors = session2
+        .detect_inside_enclosing_structure(&snap, false, true)
+        .await;
+    drop(session2);
+    let _ = std::fs::remove_dir_all(&dir2);
+    assert!(
+        !outside_indoors,
+        "ship 20 km outside all walls inside giant hollow ball must remain outdoors"
+    );
+}
+
 
 
 

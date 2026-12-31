@@ -449,18 +449,19 @@ fn is_enclosed_by_walls(around: &Around) -> bool {
     })
 }
 
-/// Checks via wide + thin `look_around` within `ENCLOSING_WALL_M` whether a ship inside a giant
-/// hollow structure's bounding sphere actually sits between enclosing walls (or has a failed/empty
-/// look, failing closed).
+/// Checks via wide + thin `look_around` out to `DEPARTURE_LANE_LOOK_M` (2 km) whether a ship
+/// inside a giant hollow structure's bounding sphere sits in a closed hall (no free rays within
+/// 2 km) or between opposing walls within `ENCLOSING_WALL_M` (500 m), failing closed on a failed
+/// or empty look.
 pub async fn is_enclosed_by_walls_near_structure(client: &mut impl GhostClient) -> bool {
-    let Ok(mut around) = look_around(client, ENCLOSING_WALL_M).await else {
+    let Ok(mut around) = look_around(client, DEPARTURE_LANE_LOOK_M).await else {
         return true;
     };
     if around.free.is_empty() && around.blocked.is_empty() {
         return true;
     }
     if around.blocked.is_empty() {
-        let Ok(thin) = look_around_width(client, ENCLOSING_WALL_M, 0.0).await else {
+        let Ok(thin) = look_around_width(client, DEPARTURE_LANE_LOOK_M, 0.0).await else {
             return true;
         };
         if thin.free.is_empty() && thin.blocked.is_empty() {
