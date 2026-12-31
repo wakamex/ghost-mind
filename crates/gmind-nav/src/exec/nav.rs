@@ -419,15 +419,13 @@ pub async fn fly_point(
     fly_point_with_leap(client, point, gap_m, false, ctx).await
 }
 
-/// Half-angle of the forward cone checked in the 26-ray `look_around` grid (~28.6 deg).
-/// Every unit vector lies within ~27.6 deg (0.481 rad) of its nearest cube-grid ray, while
-/// 35.3 deg and 45 deg neighbor rays around a cardinal or diagonal aim stay outside this cone.
-const CLEAR_LANE_CONE_RAD: f64 = 0.50;
 /// Maximum reach (m) checked by the pre-departure `look_around` clear-lane probe. Capping this to
 /// immediate departure clearance prevents a coarse 28.6 deg cube-grid cone from hitting the
 /// destination structure's own flanking walls 15-20 km away; `LeapLeg` handles exact-corridor
 /// obstacles along the real nose line once the Leap begins.
 const DEPARTURE_LANE_LOOK_M: f64 = 2_000.0;
+/// Suggested distance (m) along the clearest open direction when refusing a Leap inside walls.
+const ENCLOSED_EXIT_SUGGEST_M: f64 = 1_000.0;
 /// Two blocked rays pointing nearly opposite each other (`dot <= -0.85`, >= 148 deg apart)
 /// within this distance mean the ship sits between opposing structure walls rather than
 /// outside one wall in open space.
@@ -473,54 +471,125 @@ pub async fn is_enclosed_by_walls_near_structure(client: &mut impl GhostClient) 
     is_enclosed_by_walls(&around)
 }
 
-/// Whether `around` shows an unobstructed departure lane along `line` within `check_m` and no
-/// opposing structure walls enclosing the ship.
-fn has_clear_leap_lane(around: &Around, line: Vec3, check_m: f64) -> bool {
+/// Outcome of checking whether a ship inside a large structure's bounding sphere can depart by Leap.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LeapLaneCheck {
+    /// Not enclosed by opposing walls and has clear forward-hemisphere space (either straight
+    /// ahead or to fly aside around a structure arm).
+    Clear,
+    /// Enclosed by walls, blocked across the entire forward hemisphere, or `look_around` failed/empty.
+    Blocked {
+        /// Clearest open unit direction, suggested point to fly to first, and verified clear distance (m).
+        clearest_opening: Option<(Vec3, Vec3, f64)>,
+    },
+}
+
+impl LeapLaneCheck {
+    pub fn is_clear(&self) -> bool {
+        matches!(self, Self::Clear)
+    }
+
+    pub fn refusal_message(&self) -> String {
+        match self {
+            Self::Blocked { clearest_opening: Some((dir, pt, clear_m)) } => format!(
+                "leap_required: ship is inside an enclosing structure and cannot Leap; clearest opening is dir [{:.2}, {:.2}, {:.2}] (clear {:.0} m), fly to [{:.0}, {:.0}, {:.0}] first",
+                dir[0], dir[1], dir[2], clear_m, pt[0], pt[1], pt[2]
+            ),
+            _ => "leap_required: ship is inside an enclosing structure and cannot Leap".to_owned(),
+        }
+    }
+}
+
+/// Picks the clearest open departure direction and a waypoint to fly to first from `around`.
+/// Prefers rays completely clear out to `reach_m` (choosing the one best aligned with `line`),
+/// falling back to the farthest blocked ray when at least 100 m of room exists.
+fn clearest_opening_from_around(
+    around: &Around,
+    here: Vec3,
+    line: Vec3,
+    reach_m: f64,
+) -> Option<(Vec3, Vec3, f64)> {
+    if let Some(&dir) = around
+        .free
+        .iter()
+        .max_by(|a, b| dot(line, **a).total_cmp(&dot(line, **b)))
+    {
+        let step_m = reach_m.min(ENCLOSED_EXIT_SUGGEST_M);
+        return Some((dir, add(here, scale(dir, step_m)), reach_m));
+    }
+    let (dir, clear_m) = around
+        .blocked
+        .iter()
+        .filter_map(|(way, hit)| {
+            let d = hit["distance"].as_f64().filter(|d| d.is_finite() && *d >= 100.0)?;
+            Some((*way, d))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let step_m = (clear_m * 0.5).min(ENCLOSED_EXIT_SUGGEST_M);
+    Some((dir, add(here, scale(dir, step_m)), clear_m))
+}
+
+/// Whether `around` shows the ship outside enclosing walls with at least one free departure ray in
+/// the forward hemisphere (`dot(line, way) > 0`), so `LeapLeg` can either Leap straight or fly
+/// aside around a structure arm on the direct line.
+fn has_clear_leap_lane(around: &Around, line: Vec3) -> bool {
     if is_enclosed_by_walls(around) {
         return false;
     }
-    let angle = |way: Vec3| dot(line, way).clamp(-1.0, 1.0).acos();
-    let lane_blocked = around.blocked.iter().any(|(way, hit)| {
-        angle(*way) <= CLEAR_LANE_CONE_RAD
-            && hit["distance"].as_f64().is_none_or(|hit_m| hit_m < check_m)
-    });
-    !lane_blocked && around.free.iter().any(|way| angle(*way) <= CLEAR_LANE_CONE_RAD)
+    around.free.iter().any(|way| dot(line, *way) > 0.0)
 }
 
 /// Checks `look_around` against nearby structure walls when `list_collision_objects` reports the
-/// ship inside a large structure's bounding sphere (`gap <= 0`). Limits the pre-departure probe to
-/// `DEPARTURE_LANE_LOOK_M` so distant structure walls flanking a destination entrance 15-20 km
-/// away do not trip the coarse 28.6 deg cube-grid cone while the ship sits in open space.
-/// Re-probes with thin rays (`width: 0`) if the wide look returns no hits; when both looks are
-/// answered with free rays and no walls appear within reach, the ship is in the open and the lane
-/// is clear. Only a failed or empty look, a nearby wall blocking departure, or opposing walls
-/// within `ENCLOSING_WALL_M` refuses.
+/// ship inside a large structure's bounding sphere (`gap <= 0`). Re-probes with thin rays
+/// (`width: 0`) if the wide look returns no hits; when both looks are answered with free rays and
+/// no walls appear within reach, the ship is in the open and can Leap. When outside opposing walls
+/// and open space exists in the forward hemisphere, lets `LeapLeg` fly aside around any obstacle on
+/// the direct line; when enclosed or blocked, includes the clearest open direction and waypoint to
+/// fly to first.
+pub async fn check_leap_lane_near_structure(
+    client: &mut impl GhostClient,
+    here: Vec3,
+    point: Vec3,
+    dist_m: f64,
+) -> LeapLaneCheck {
+    let Some(line) = normalize(sub(point, here)) else {
+        return LeapLaneCheck::Blocked { clearest_opening: None };
+    };
+    let reach_m = dist_m.min(DEPARTURE_LANE_LOOK_M);
+    let Ok(mut around) = look_around(client, reach_m).await else {
+        return LeapLaneCheck::Blocked { clearest_opening: None };
+    };
+    if around.free.is_empty() && around.blocked.is_empty() {
+        return LeapLaneCheck::Blocked { clearest_opening: None };
+    }
+    if around.blocked.is_empty() {
+        let Ok(thin) = look_around_width(client, reach_m, 0.0).await else {
+            return LeapLaneCheck::Blocked { clearest_opening: None };
+        };
+        if thin.free.is_empty() && thin.blocked.is_empty() {
+            return LeapLaneCheck::Blocked { clearest_opening: None };
+        }
+        around = thin;
+    }
+    if has_clear_leap_lane(&around, line) {
+        LeapLaneCheck::Clear
+    } else {
+        LeapLaneCheck::Blocked {
+            clearest_opening: clearest_opening_from_around(&around, here, line, reach_m),
+        }
+    }
+}
+
+/// Convenience boolean wrapper around [`check_leap_lane_near_structure`].
 pub async fn has_clear_leap_lane_near_structure(
     client: &mut impl GhostClient,
     here: Vec3,
     point: Vec3,
     dist_m: f64,
 ) -> bool {
-    let Some(line) = normalize(sub(point, here)) else {
-        return false;
-    };
-    let reach_m = dist_m.min(DEPARTURE_LANE_LOOK_M);
-    let Ok(mut around) = look_around(client, reach_m).await else {
-        return false;
-    };
-    if around.free.is_empty() && around.blocked.is_empty() {
-        return false;
-    }
-    if around.blocked.is_empty() {
-        let Ok(thin) = look_around_width(client, reach_m, 0.0).await else {
-            return false;
-        };
-        if thin.free.is_empty() && thin.blocked.is_empty() {
-            return false;
-        }
-        around = thin;
-    }
-    has_clear_leap_lane(&around, line, reach_m)
+    check_leap_lane_near_structure(client, here, point, dist_m)
+        .await
+        .is_clear()
 }
 
 /// Like [`fly_point`], optionally requiring a Leap (`require_leap = true`, from `Step::Travel`
@@ -575,13 +644,11 @@ pub async fn fly_point_with_leap(
                                 && o["radius"].as_f64().is_some_and(|r| r >= 100.0)
                         })
                 });
-            if near_enclosing_structure
-                && !has_clear_leap_lane_near_structure(client, here_pos, point, dist_m).await
-            {
-                return Err(NoWay(
-                    "leap_required: ship is inside an enclosing structure and cannot Leap".into(),
-                )
-                .into());
+            if near_enclosing_structure {
+                let lane = check_leap_lane_near_structure(client, here_pos, point, dist_m).await;
+                if !lane.is_clear() {
+                    return Err(NoWay(lane.refusal_message()).into());
+                }
             }
             let style = TravelStyle {
                 min_leap_m: DRILL_LEAP_MIN_M,
@@ -3930,8 +3997,8 @@ mod tests {
             close_outside.position
         );
 
-        // 3. Inside bounding sphere, between opposing side walls (150 m left and right) even with
-        //    ahead free -> must refuse before moving.
+        // 3. Inside bounding sphere, between opposing side walls (150 m left and right) with an
+        //    opening ahead -> must refuse before moving and suggest the clearest open direction/point.
         let mut between_walls = LeapGame::new(start, dest, 0.0);
         between_walls.mock.set_default("list_collision_objects", creche_bbox.clone());
         between_walls.rubble = vec![
@@ -3942,30 +4009,57 @@ mod tests {
         let err3 = fly_point_with_leap(&mut between_walls, dest, 50.0, true, &mut ctx3)
             .await
             .expect_err("ship between opposing walls must refuse Leap");
+        let msg3 = format!("{err3:#}");
         assert!(
-            format!("{err3:#}").contains("leap_required"),
-            "expected leap_required between walls, got: {err3:#}"
+            msg3.contains("leap_required"),
+            "expected leap_required between walls, got: {msg3}"
+        );
+        assert!(
+            msg3.contains("clearest opening is dir [0.00, 1.00, 0.00]")
+                && msg3.contains("fly to [1000000000, 1000, 0] first"),
+            "enclosed refusal must suggest clearest open direction and waypoint, got: {msg3}"
         );
         assert!(
             between_walls.engaged.is_empty() && between_walls.flown_from.is_empty(),
             "ship between walls must refuse before moving"
         );
 
-        // 4. Inside bounding sphere with wall blocking the forward lane 300 m ahead -> must refuse.
-        let mut blocked_ahead = LeapGame::new(start, dest, 0.0);
-        blocked_ahead.mock.set_default("list_collision_objects", creche_bbox.clone());
-        blocked_ahead.rock = Some(([1.0e9, 400.0, 0.0], 100.0));
+        // 4. Outside enclosing walls with a structure arm 800 m on the direct line and clear space
+        //    to the side -> must NOT refuse as enclosed; LeapLeg flies aside and Leaps cleanly.
+        let mut arm_ahead = LeapGame::new(start, dest, 0.0);
+        arm_ahead.mock.set_default("list_collision_objects", creche_bbox.clone());
+        arm_ahead.rock = Some(([1.0e9, 900.0, 0.0], 100.0));
         let mut ctx4 = ExecContext::new(0.0, &options);
-        let err4 = fly_point_with_leap(&mut blocked_ahead, dest, 50.0, true, &mut ctx4)
+        let out4 = fly_point_with_leap(&mut arm_ahead, dest, 50.0, true, &mut ctx4)
             .await
-            .expect_err("wall blocking forward lane must refuse Leap");
+            .expect("structure arm 800 m ahead with clear side space must fly aside and Leap");
         assert!(
-            format!("{err4:#}").contains("leap_required"),
-            "expected leap_required with wall ahead, got: {err4:#}"
+            !arm_ahead.engaged.is_empty(),
+            "expected Leap engagement flying aside of 800 m arm: {out4}"
         );
         assert!(
-            blocked_ahead.engaged.is_empty() && blocked_ahead.flown_from.is_empty(),
-            "wall blocking forward lane must refuse before moving"
+            norm(sub(arm_ahead.position, dest)) <= 100.0,
+            "expected arrival at dest after flying aside of 800 m arm, ended at {:?}",
+            arm_ahead.position
+        );
+
+        // 4b. Wall covering the entire forward hemisphere (50 m ahead, 350 m radius, > 61 deg
+        //     half-angle) with open space behind -> must refuse and suggest an open direction/point.
+        let mut wall_hemisphere = LeapGame::new(start, dest, 0.0);
+        wall_hemisphere.mock.set_default("list_collision_objects", creche_bbox.clone());
+        wall_hemisphere.rubble = vec![([1.0e9, 400.0, 0.0], 350.0)];
+        let mut ctx4b = ExecContext::new(0.0, &options);
+        let err4b = fly_point_with_leap(&mut wall_hemisphere, dest, 50.0, true, &mut ctx4b)
+            .await
+            .expect_err("wall blocking entire forward hemisphere must refuse Leap");
+        let msg4b = format!("{err4b:#}");
+        assert!(
+            msg4b.contains("leap_required") && msg4b.contains("clearest opening is dir"),
+            "forward-hemisphere block must refuse with leap_required and opening hint, got: {msg4b}"
+        );
+        assert!(
+            wall_hemisphere.engaged.is_empty() && wall_hemisphere.flown_from.is_empty(),
+            "forward-hemisphere block must refuse before moving"
         );
 
         // 5. Inside bounding sphere, far outside all walls (no obstacles anywhere within look

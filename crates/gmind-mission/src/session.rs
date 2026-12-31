@@ -7815,16 +7815,27 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                 let gap_m = gap.unwrap_or(50.0);
                                 let is_first_move = first_dest.is_none();
                                 has_travel_leg = true;
-                                let blocked_indoors = is_first_move
+                                let lane_check = if is_first_move
                                     && world.ws.indoors
-                                    && !(leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M
-                                        && crate::exec::nav::has_clear_leap_lane_near_structure(
+                                    && leg_m >= crate::exec::nav::DRILL_LEAP_MIN_M
+                                {
+                                    Some(
+                                        crate::exec::nav::check_leap_lane_near_structure(
                                             self.client,
                                             pos,
                                             *dest,
                                             leg_m,
                                         )
-                                        .await);
+                                        .await,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let blocked_indoors = is_first_move
+                                    && world.ws.indoors
+                                    && !lane_check
+                                        .as_ref()
+                                        .is_some_and(crate::exec::nav::LeapLaneCheck::is_clear);
                                 if *leap == Some(true) {
                                     if leg_m < crate::exec::nav::DRILL_LEAP_MIN_M {
                                         failed = Some((
@@ -7844,10 +7855,13 @@ impl<'a, G: GhostClient> Session<'a, G> {
                                         break;
                                     }
                                     if blocked_indoors {
-                                        failed = Some((
-                                            goal.id.clone(),
-                                            "leap_required: ship is inside an enclosing structure and cannot Leap".to_owned(),
-                                        ));
+                                        let msg = lane_check
+                                            .as_ref()
+                                            .map(crate::exec::nav::LeapLaneCheck::refusal_message)
+                                            .unwrap_or_else(|| {
+                                                "leap_required: ship is inside an enclosing structure and cannot Leap".to_owned()
+                                            });
+                                        failed = Some((goal.id.clone(), msg));
                                         break;
                                     }
                                     if is_first_move && world.ws.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ {
