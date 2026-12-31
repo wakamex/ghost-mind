@@ -540,7 +540,7 @@ mod creche_tests {
     }
 
     async fn exit(game: &mut CrecheGame, options: &RunOptions) -> Result<Value> {
-        execute_creche_exit(game, true, false, false, &mut ExecContext::new(0.0, options)).await
+        execute_creche_exit(game, true, false, false, true, &mut ExecContext::new(0.0, options)).await
     }
 
     /// Whether the ship has come to the end, where a beacon of 16 m can stand.
@@ -653,7 +653,7 @@ mod creche_tests {
         // With require_leap: true, it still refuses and instructs by hand.
         let mut strict_game = wakes_up(vec![assembly("first", "Keeper", BAY, vec![])]);
         let opts = options();
-        let err = execute_creche_exit(&mut strict_game, true, true, false, &mut ExecContext::new(0.0, &opts))
+        let err = execute_creche_exit(&mut strict_game, true, true, false, true, &mut ExecContext::new(0.0, &opts))
             .await
             .unwrap_err()
             .to_string();
@@ -820,6 +820,17 @@ mod creche_tests {
         ].map(String::from)));
         let fuel = logged().into_iter().rfind(|record| record["stage"] == "fuel").unwrap();
         assert_eq!(fuel["detail"], json!({"fuel": 491.0, "fuel_capacity": 1_498.0, "refused": "no Fueling Dock in sight"}));
+
+        // A dock that has the ship in its berth and gives nothing is the only one it tries, and without
+        // `refuel` it flies to none.
+        for (step, docks_tried) in [(r#"[{"do": "creche_exit"}]"#, 1), (r#"[{"do": "creche_exit", "refuel": false}]"#, 0)] {
+            let mut game = wakes_up(vec![assembly("keeper", "Keeper", BAY, vec![(BOOSTER, 2), (LEAP, 1)])]);
+            let outfit = game.outfit.as_mut().unwrap();
+            (outfit.gives_no_fuel, outfit.fuel_docks) = (true, vec!["fuel-2", "fuel-1"]);
+            Box::pin(run_mission(&mut game, &parse_mission_str(step).unwrap(), &options)).await.unwrap();
+            let flights = heard().iter().filter(|line| *line == "Flying to a Fueling Dock.").count();
+            assert_eq!((flights, is_out(&game)), (docks_tried, true), "{step}");
+        }
 
         let strict_steps = parse_mission_str(r#"[{"do": "creche_exit", "require_leap": true}]"#).unwrap();
         let mut game = wakes_up(finds(vec![]));
@@ -1695,7 +1706,7 @@ mod creche_tests {
             fuel: json!({"fuel": 900.0, "fuel_capacity": 1500.0}),
             outfit_note: None,
         });
-        let out = execute_creche_exit(&mut game, true, false, false, &mut ExecContext::new(0.0, &opts))
+        let out = execute_creche_exit(&mut game, true, false, false, true, &mut ExecContext::new(0.0, &opts))
             .await
             .unwrap();
         assert!(is_out(&game), "resumed creche_exit must reach outside, ended {:?}", game.ship.position);

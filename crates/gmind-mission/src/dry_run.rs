@@ -580,12 +580,13 @@ async fn plan_step_dry_run(client: &mut impl GhostClient, step: &Step, options: 
                 "shade": shade,
             })
         }
-        Step::CrecheExit { outfit, require_leap, take_all } => {
+        Step::CrecheExit { outfit, require_leap, take_all, refuel } => {
             json!({
                 "action": "creche_exit",
                 "outfit": outfit.unwrap_or(true),
                 "require_leap": require_leap.unwrap_or(false),
                 "take_all": take_all.unwrap_or(false),
+                "refuel": refuel.unwrap_or(true),
             })
         }
         Step::Extract {

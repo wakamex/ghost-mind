@@ -1072,7 +1072,7 @@ pub fn lint_steps(steps: Vec<MissionStep>, options: LintOptions) -> LintReport {
                         .into(),
                 });
             }
-            Step::CrecheExit { outfit, require_leap, take_all } => {
+            Step::CrecheExit { outfit, require_leap, take_all, .. } => {
                 if *outfit == Some(false) && *require_leap == Some(true) {
                     diagnostics.push(Diagnostic {
                         severity: Severity::Error,

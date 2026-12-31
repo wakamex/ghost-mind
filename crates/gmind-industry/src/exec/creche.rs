@@ -110,12 +110,13 @@ pub async fn execute_creche_exit(
     outfit_enabled: bool,
     require_leap: bool,
     take_all: bool,
+    fills_up: bool,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
     note(
         ctx,
         "enter",
-        json!({"outfit": outfit_enabled, "require_leap": require_leap, "take_all": take_all}),
+        json!({"outfit": outfit_enabled, "require_leap": require_leap, "take_all": take_all, "refuel": fills_up}),
         "Starting creche exit.",
     );
     ensure_ship_powered(client, ctx).await?;
@@ -234,7 +235,7 @@ pub async fn execute_creche_exit(
             );
         }
 
-        let fuel = if has_leap {
+        let fuel = if has_leap && fills_up {
             let fuel = refuel(client, &ways, ctx).await?;
             let [held_kg, room_kg] = ["fuel", "fuel_capacity"].map(|part| fuel[part].as_f64().unwrap_or_default());
             note(ctx, "fuel", fuel.clone(), &format!("The tank holds {held_kg:.0} of {room_kg:.0} kg."));
@@ -1357,7 +1358,8 @@ async fn modules_when(
 
 /// Fills up at a Fueling Dock when more than half of the fuel is missing. Decks stand between the docks and
 /// the Assemblies, so the ship goes by the way out as far as its point nearest to the dock. A structure can
-/// block the way in to one, so the ship tries all that are marked, or all in sight when none is.
+/// block the way in to one, so the ship tries all that are marked, or all in sight when none is. When one
+/// has the ship in its berth and gives nothing, the others are not tried: they refuse for the same reason.
 async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContext<'_>) -> Result<Value> {
     let vitals = client.call("get_vitals", json!({})).await?;
     let (fuel, room) = (tank_fuel_kg(&vitals), vitals["fuel_capacity"].as_f64());
@@ -1382,7 +1384,8 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
             }
         }
         fly_near(client, &dock, BESIDE_M, ctx).await?;
-        refused = match dock_at(client, &dock, false, ctx).await? {
+        let is_docked;
+        (is_docked, refused) = match dock_at(client, &dock, false, ctx).await? {
             Ok(()) => {
                 // This waits up to 25 s for the ship to settle in the berth.
                 let mut filled = client.call("refuel_at_dock", json!({})).await;
@@ -1392,12 +1395,15 @@ async fn refuel(client: &mut impl GhostClient, ways: &Ways, ctx: &mut ExecContex
                 undock(client, ctx.options).await?;
                 match filled {
                     Ok(fuel) => return Ok(fuel),
-                    Err(why) => why.to_string(),
+                    Err(why) => (true, why.to_string()),
                 }
             }
-            Err(why) => why,
+            Err(why) => (false, why),
         };
         ctx.options.say(&format!("The ship got no fuel there: {refused}."));
+        if is_docked {
+            break;
+        }
     }
     Ok(json!({"fuel": fuel, "fuel_capacity": room, "refused": refused}))
 }

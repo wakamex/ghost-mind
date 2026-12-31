@@ -1167,7 +1167,7 @@ async fn execute_step_inner(
             ))
             .await?
         }
-        Step::CrecheExit { outfit, require_leap, take_all } => {
+        Step::CrecheExit { outfit, require_leap, take_all, refuel } => {
             let mut ctx = crate::exec::ExecContext::new(baseline_hull_damage, options);
             on_heap(|| {
                 crate::exec::creche::execute_creche_exit(
@@ -1175,6 +1175,7 @@ async fn execute_step_inner(
                     outfit.unwrap_or(true),
                     require_leap.unwrap_or(false),
                     take_all.unwrap_or(false),
+                    refuel.unwrap_or(true),
                     &mut ctx,
                 )
             })

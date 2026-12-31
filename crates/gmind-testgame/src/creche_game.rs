@@ -89,6 +89,8 @@ pub struct Outfit {
     pub aft: &'static str,
     /// What the tutorial marks, in order: Fueling Docks by the ids of docks, and beacons by their places.
     pub fuel_docks: Vec<&'static str>,
+    /// Whether every Fueling Dock takes the ship into its berth and gives it no fuel.
+    pub gives_no_fuel: bool,
     pub beacons: Vec<Vec3>,
     pub merged: Vec<&'static str>,
     pub looted: Vec<&'static str>,
@@ -117,6 +119,7 @@ impl Outfit {
             finds,
             aft: "y-",
             fuel_docks: Vec::new(),
+            gives_no_fuel: false,
             beacons: Vec::new(),
             merged: Vec::new(),
             looted: Vec::new(),
@@ -386,6 +389,7 @@ impl Outfit {
                 }
                 json!({"markers": markers})
             }
+            "refuel_at_dock" if dock.is_some() && self.gives_no_fuel => return Some(Err(refused("CustomNotify"))),
             "refuel_at_dock" if dock.is_some_and(|id| self.fuel_docks.contains(&id)) => {
                 ship.fuel_kg = 982.0;
                 json!({"fuel": 982.0, "fuel_capacity": 1_498.0})

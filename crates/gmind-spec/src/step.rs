@@ -749,6 +749,11 @@ pub enum Step {
         /// allow and carrying the rest out in cargo.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         take_all: Option<bool>,
+        /// Whether to fill up at a Fueling Dock on the way out when the tank is less than half
+        /// full (default `true`). The detour takes minutes, so set `false` when the fuel aboard is
+        /// enough for what comes next.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refuel: Option<bool>,
     },
     Recharge {
         #[schemars(extend("exclusiveMinimum" = 0))]
@@ -2114,8 +2119,8 @@ pub const STEP_DOCS: &[StepDoc] = &[
     StepDoc {
         kind: "creche_exit",
         executable: true,
-        fields: "outfit?, require_leap?, take_all?",
-        summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true), fit Leap(s) and boosters, refuel, and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
+        fields: "outfit?, require_leap?, take_all?, refuel?",
+        summary: "Outfit from Keeper Assemblies and containers (all reachable with take_all: true), fit Leap(s) and boosters, refuel (unless refuel: false), and fly out (or leave under sublight if no Leap is found unless require_leap: true)",
     },
     StepDoc {
         kind: "acquire",
