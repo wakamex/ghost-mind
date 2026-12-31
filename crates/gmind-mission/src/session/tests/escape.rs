@@ -4568,6 +4568,91 @@ async fn escape_while_docked_undocks_first_and_flies_away() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn shaded_ship_20km_outside_hollow_structure_leaps_toward_entrance_through_session() {
+    let start = [1.0e9, 0.0, 0.0];
+    let diag_dir = normalize([0.748, 0.354, -0.562]).unwrap();
+    let entrance_pt = add(start, scale(diag_dir, 19_400.0));
+    let ray_a = normalize([1.0, 1.0, -1.0]).unwrap();
+    let ray_b = normalize([1.0, 0.0, -1.0]).unwrap();
+    let creche_bbox = json!({"objects": [{
+        "ball_id": "9001",
+        "type_name": "Creche 01",
+        "gap": 0.0,
+        "radius": 47_673.0,
+        "boxes": 30,
+        "pieces": 30,
+        "triangles": 400
+    }]});
+
+    // 1. Shaded ship 20 km outside hollow structure (inside its 47.7 km bounding ball), with
+    //    flanking structure walls at 16-22 deg off-axis at 16 km and entrance wall 500 m behind
+    //    target: both `leap: true` and normal `travel` through the session must Leap cleanly.
+    for leap_flag in [Some(true), None] {
+        let mut step = json!({"do": "travel", "point": entrance_pt, "gap": 100.0});
+        if let Some(flag) = leap_flag {
+            step["leap"] = json!(flag);
+        }
+        let mission = json!([step]).to_string();
+        let mut game = LeapGame::new(start, entrance_pt, 0.0);
+        game.set_leap_speed(4_000.0);
+        game.players = vec![("Bystander", [start[0], 0.0, 100_000.0], [0.0; 3])];
+        game.mock.set_default("list_collision_objects", creche_bbox.clone());
+        game.rubble = vec![
+            (add(start, scale(ray_a, 16_000.0)), 2_000.0),
+            (add(start, scale(ray_b, 16_000.0)), 2_000.0),
+            (add(start, scale(diag_dir, 20_500.0)), 600.0),
+        ];
+        let (_, log) = watch_game(&mut game, "outside_creche_approach_leap", 45, Some(&mission)).await;
+        assert!(
+            named(&log, "goal_failed").is_empty(),
+            "leap={leap_flag:?}: shaded ship 20 km outside Creche must not fail: {:?}",
+            named(&log, "goal_failed")
+        );
+        assert_eq!(
+            named(&log, "mission_done").len(),
+            1,
+            "leap={leap_flag:?}: shaded ship 20 km outside Creche must finish travel"
+        );
+        assert!(
+            !game.engaged.is_empty(),
+            "leap={leap_flag:?}: expected Leap engagement toward structure entrance"
+        );
+        assert!(
+            norm(sub(game.position, entrance_pt)) <= 200.0,
+            "leap={leap_flag:?}: expected arrival 500 m before entrance, ended {:.0} m off",
+            norm(sub(game.position, entrance_pt))
+        );
+    }
+
+    // 2. Ship actually inside the bay between opposing walls (150 m left & right) still refuses.
+    let mission = json!([{"do": "travel", "point": entrance_pt, "gap": 100.0, "leap": true}]).to_string();
+    let mut inside = LeapGame::new(start, entrance_pt, 0.0);
+    inside.set_leap_speed(4_000.0);
+    inside.players = vec![("Bystander", [start[0], 0.0, 100_000.0], [0.0; 3])];
+    inside.mock.set_default("list_collision_objects", creche_bbox);
+    inside.rubble = vec![
+        ([start[0] + 250.0, 0.0, 0.0], 100.0),
+        ([start[0] - 250.0, 0.0, 0.0], 100.0),
+    ];
+    let (_, log_in) = watch_game(&mut inside, "inside_bay_refuses_leap", 10, Some(&mission)).await;
+    let failed = named(&log_in, "goal_failed");
+    assert!(
+        failed.iter().any(|f| {
+            f["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("inside an enclosing structure")
+        }),
+        "ship between bay walls must still refuse with leap_required: {failed:?}"
+    );
+    assert!(
+        inside.engaged.is_empty() && inside.flown_from.is_empty(),
+        "ship between bay walls must refuse before moving"
+    );
+}
+
+
 
 
 

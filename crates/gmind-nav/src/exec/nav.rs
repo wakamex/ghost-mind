@@ -422,25 +422,22 @@ pub async fn fly_point(
 /// Every unit vector lies within ~27.6 deg (0.481 rad) of its nearest cube-grid ray, while
 /// 35.3 deg and 45 deg neighbor rays around a cardinal or diagonal aim stay outside this cone.
 const CLEAR_LANE_CONE_RAD: f64 = 0.50;
+/// Maximum reach (m) checked by the pre-departure `look_around` clear-lane probe. Capping this to
+/// immediate departure clearance prevents a coarse 28.6 deg cube-grid cone from hitting the
+/// destination structure's own flanking walls 15-20 km away; `LeapLeg` handles exact-corridor
+/// obstacles along the real nose line once the Leap begins.
+const DEPARTURE_LANE_LOOK_M: f64 = 2_000.0;
 /// Two blocked rays pointing nearly opposite each other (`dot <= -0.85`, >= 148 deg apart)
 /// within this distance mean the ship sits between opposing structure walls rather than
 /// outside one wall in open space.
 const ENCLOSING_WALL_M: f64 = 500.0;
 const OPPOSING_WALL_COS: f64 = -0.85;
 
-/// Whether `around` shows an unobstructed lane along `line` for `dist_m` and no opposing
-/// structure walls enclosing the ship.
-fn has_clear_leap_lane(around: &Around, line: Vec3, dist_m: f64) -> bool {
+/// Whether `around` shows the ship surrounded or boxed between opposing walls within
+/// `ENCLOSING_WALL_M`.
+fn is_enclosed_by_walls(around: &Around) -> bool {
     if around.free.is_empty() {
-        return false;
-    }
-    let angle = |way: Vec3| dot(line, way).clamp(-1.0, 1.0).acos();
-    let lane_blocked = around.blocked.iter().any(|(way, hit)| {
-        angle(*way) <= CLEAR_LANE_CONE_RAD
-            && hit["distance"].as_f64().is_none_or(|hit_m| hit_m < dist_m)
-    });
-    if lane_blocked || !around.free.iter().any(|way| angle(*way) <= CLEAR_LANE_CONE_RAD) {
-        return false;
+        return true;
     }
     let close_walls: Vec<Vec3> = around
         .blocked
@@ -448,17 +445,55 @@ fn has_clear_leap_lane(around: &Around, line: Vec3, dist_m: f64) -> bool {
         .filter(|(_, hit)| hit["distance"].as_f64().is_some_and(|d| d <= ENCLOSING_WALL_M))
         .map(|(way, _)| *way)
         .collect();
-    let between_walls = close_walls.iter().enumerate().any(|(i, a)| {
+    close_walls.iter().enumerate().any(|(i, a)| {
         close_walls[i + 1..].iter().any(|b| dot(*a, *b) <= OPPOSING_WALL_COS)
-    });
-    !between_walls
+    })
 }
 
-/// Checks `look_around` against structure walls when `list_collision_objects` reports the ship
-/// inside a large structure's bounding sphere (`gap <= 0`). Re-probes with thin rays (`width: 0`)
-/// if the wide look returns no hits; when both looks are answered with free rays and no walls
-/// appear within reach, the ship is in the open and the lane is clear. Only a failed or empty
-/// look, a blocked forward lane, or opposing walls within `ENCLOSING_WALL_M` refuses.
+/// Checks via wide + thin `look_around` within `ENCLOSING_WALL_M` whether a ship inside a giant
+/// hollow structure's bounding sphere actually sits between enclosing walls (or has a failed/empty
+/// look, failing closed).
+pub async fn is_enclosed_by_walls_near_structure(client: &mut impl GhostClient) -> bool {
+    let Ok(mut around) = look_around(client, ENCLOSING_WALL_M).await else {
+        return true;
+    };
+    if around.free.is_empty() && around.blocked.is_empty() {
+        return true;
+    }
+    if around.blocked.is_empty() {
+        let Ok(thin) = look_around_width(client, ENCLOSING_WALL_M, 0.0).await else {
+            return true;
+        };
+        if thin.free.is_empty() && thin.blocked.is_empty() {
+            return true;
+        }
+        around = thin;
+    }
+    is_enclosed_by_walls(&around)
+}
+
+/// Whether `around` shows an unobstructed departure lane along `line` within `check_m` and no
+/// opposing structure walls enclosing the ship.
+fn has_clear_leap_lane(around: &Around, line: Vec3, check_m: f64) -> bool {
+    if is_enclosed_by_walls(around) {
+        return false;
+    }
+    let angle = |way: Vec3| dot(line, way).clamp(-1.0, 1.0).acos();
+    let lane_blocked = around.blocked.iter().any(|(way, hit)| {
+        angle(*way) <= CLEAR_LANE_CONE_RAD
+            && hit["distance"].as_f64().is_none_or(|hit_m| hit_m < check_m)
+    });
+    !lane_blocked && around.free.iter().any(|way| angle(*way) <= CLEAR_LANE_CONE_RAD)
+}
+
+/// Checks `look_around` against nearby structure walls when `list_collision_objects` reports the
+/// ship inside a large structure's bounding sphere (`gap <= 0`). Limits the pre-departure probe to
+/// `DEPARTURE_LANE_LOOK_M` so distant structure walls flanking a destination entrance 15-20 km
+/// away do not trip the coarse 28.6 deg cube-grid cone while the ship sits in open space.
+/// Re-probes with thin rays (`width: 0`) if the wide look returns no hits; when both looks are
+/// answered with free rays and no walls appear within reach, the ship is in the open and the lane
+/// is clear. Only a failed or empty look, a nearby wall blocking departure, or opposing walls
+/// within `ENCLOSING_WALL_M` refuses.
 pub async fn has_clear_leap_lane_near_structure(
     client: &mut impl GhostClient,
     here: Vec3,
@@ -468,7 +503,7 @@ pub async fn has_clear_leap_lane_near_structure(
     let Some(line) = normalize(sub(point, here)) else {
         return false;
     };
-    let reach_m = dist_m.min(LONGEST_LOOK_M);
+    let reach_m = dist_m.min(DEPARTURE_LANE_LOOK_M);
     let Ok(mut around) = look_around(client, reach_m).await else {
         return false;
     };
@@ -484,7 +519,7 @@ pub async fn has_clear_leap_lane_near_structure(
         }
         around = thin;
     }
-    has_clear_leap_lane(&around, line, dist_m)
+    has_clear_leap_lane(&around, line, reach_m)
 }
 
 /// Like [`fly_point`], optionally requiring a Leap (`require_leap = true`, from `Step::Travel`
@@ -3824,6 +3859,50 @@ mod tests {
                 .iter()
                 .all(|c| c.command != "fly_to" && c.command != "activate_module"),
             "empty look_around must refuse before moving"
+        );
+
+        // 7. Inside giant hollow bounding sphere (47 km), resting 20 km outside the structure and
+        //    Leaping 19.4 km along a diagonal toward a point 500 m before the entrance while
+        //    flanking structure walls sit 16-22 deg off-axis at 15-18 km (inside the 28.6 deg
+        //    cube-grid cone): must NOT refuse as "inside an enclosing structure" and must Leap to
+        //    the entrance cleanly.
+        let diag_dir = normalize([0.748, 0.354, -0.562]).unwrap();
+        let entrance_pt = add(start, scale(diag_dir, 19_400.0));
+        // Flanking walls along cube-grid rays [1, 1, -1]/sqrt(3) (16.1 deg off-axis) and
+        // [1, 0, -1]/sqrt(2) (22.0 deg off-axis) at 16 km from start (~4.5-6.2 km sideways of
+        // the clear approach line, simulating the Creche hull flanking the entrance).
+        let ray_a = normalize([1.0, 1.0, -1.0]).unwrap();
+        let ray_b = normalize([1.0, 0.0, -1.0]).unwrap();
+        let mut approach_creche = LeapGame::new(start, entrance_pt, 0.0);
+        approach_creche.set_leap_speed(4_000.0);
+        approach_creche.mock.set_default(
+            "list_collision_objects",
+            json!({"objects": [{
+                "ball_id": "9001",
+                "type_name": "Creche 01",
+                "gap": 0.0,
+                "radius": 47_673.0,
+                "boxes": 30,
+                "pieces": 30
+            }]}),
+        );
+        approach_creche.rubble = vec![
+            (add(start, scale(ray_a, 16_000.0)), 2_000.0),
+            (add(start, scale(ray_b, 16_000.0)), 2_000.0),
+            (add(start, scale(diag_dir, 20_500.0)), 600.0),
+        ];
+        let mut ctx7 = ExecContext::new(0.0, &options);
+        let out7 = fly_point_with_leap(&mut approach_creche, entrance_pt, 100.0, true, &mut ctx7)
+            .await
+            .expect("ship 20 km outside hollow structure Leaping to entrance must not be refused as indoors");
+        assert!(
+            !approach_creche.engaged.is_empty(),
+            "expected Leap engagement toward structure entrance: {out7}"
+        );
+        assert!(
+            norm(sub(approach_creche.position, entrance_pt)) <= 200.0,
+            "expected arrival 500 m before entrance, ended {:.0} m off",
+            norm(sub(approach_creche.position, entrance_pt))
         );
     }
 }

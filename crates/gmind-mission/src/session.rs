@@ -5346,23 +5346,43 @@ impl<'a, G: GhostClient> Session<'a, G> {
         {
             return false;
         }
-        let inside = self
+        let enclosing_match = self
             .client
             .call("list_collision_objects", json!({}))
             .await
             .ok()
             .and_then(|listed| listed["objects"].as_array().cloned())
-            .is_some_and(|objects| {
-                objects.iter().any(|o| {
+            .map(|objects| {
+                let mut any = false;
+                let mut all_giant_hollow = true;
+                for o in &objects {
                     let parts: u64 = ["boxes", "pieces"]
                         .iter()
                         .filter_map(|part| o[part].as_u64())
                         .sum();
-                    parts > 20
+                    if parts > 20
                         && o["type_name"] != "Dungeon Decor"
                         && !o["gap"].as_f64().is_some_and(|g| g > 0.0)
-                })
-            });
+                    {
+                        any = true;
+                        let is_giant_hollow = o["radius"].as_f64().is_some_and(|r| {
+                            r.is_finite() && r >= ghost_world::safety_filter::HOLLOW_FROM_M
+                        });
+                        if !is_giant_hollow {
+                            all_giant_hollow = false;
+                        }
+                    }
+                }
+                (any, any && all_giant_hollow)
+            })
+            .unwrap_or((false, false));
+        let inside = match enclosing_match {
+            (false, _) => false,
+            (true, false) => true,
+            (true, true) => {
+                crate::exec::nav::is_enclosed_by_walls_near_structure(self.client).await
+            }
+        };
         self.enclosing_structure = Some((snap.solar_system_id, here, Instant::now(), inside));
         inside
     }
