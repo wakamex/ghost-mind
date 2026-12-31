@@ -458,8 +458,9 @@ fn fit_qty_in_hold(free_m3: f64, rem_qty: f64, unit_vol: f64, is_continuous: boo
     }
 }
 
-fn pick_accepting_hold(
+fn pick_accepting_hold_excluding(
     holds: &[ShipHold],
+    skipped: &BTreeSet<usize>,
     type_name: &str,
     rem_qty: f64,
     unit_vol: f64,
@@ -468,8 +469,10 @@ fn pick_accepting_hold(
     holds
         .iter()
         .enumerate()
-        .filter(|(_, h)| {
-            type_name.is_empty() || crate::exec::can::container_accepts_item(&h.raw, type_name)
+        .filter(|(idx, h)| {
+            !skipped.contains(idx)
+                && (type_name.is_empty()
+                    || crate::exec::can::container_accepts_item(&h.raw, type_name))
         })
         .filter_map(|(idx, h)| {
             let chunk = fit_qty_in_hold(h.free_m3, rem_qty, unit_vol, is_continuous);
@@ -477,6 +480,107 @@ fn pick_accepting_hold(
         })
         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
         .map(|(idx, _, _, chunk)| (idx, chunk))
+}
+
+fn cargo_totals_by_type(cargo: &Value) -> BTreeMap<String, f64> {
+    let mut totals: BTreeMap<String, f64> = BTreeMap::new();
+    for it in cargo["items"].as_array().into_iter().flatten() {
+        let Some(ty) = it["type_name"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(q) = it["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0) else {
+            continue;
+        };
+        *totals.entry(ty.to_owned()).or_default() += q;
+    }
+    totals
+}
+
+fn is_stack_take_refusal(err: &anyhow::Error) -> bool {
+    let low = format!("{err:#}").to_ascii_lowercase();
+    low.contains("quantity prompt")
+        || low.contains("unknown_item")
+        || low.contains("item not found")
+        || low.contains("bad_quantity")
+        || low.contains("not_lootable")
+}
+
+enum ContainerStackState {
+    Present { item_id: u64, quantity: f64 },
+    Empty,
+    Unknown,
+}
+
+fn find_container_stack(
+    fresh_items: &[Value],
+    cur_item_id: u64,
+    type_name: &str,
+    orig_ids: &BTreeSet<u64>,
+) -> ContainerStackState {
+    let find_id = |it: &Value| {
+        it["item_id"]
+            .as_u64()
+            .or_else(|| it["item_id"].as_str()?.parse().ok())
+    };
+    if let Some(same) = fresh_items.iter().find(|it| find_id(it) == Some(cur_item_id)) {
+        if let Some(q) = same["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0) {
+            return ContainerStackState::Present { item_id: cur_item_id, quantity: q };
+        }
+    } else if let Some(renamed) = fresh_items.iter().find(|it| {
+        it["type_name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(type_name))
+            && find_id(it).is_some_and(|id| !orig_ids.contains(&id))
+    }) && let Some(new_id) = find_id(renamed)
+        && let Some(q) = renamed["quantity"].as_f64().filter(|q| q.is_finite() && *q > 0.0)
+    {
+        return ContainerStackState::Present { item_id: new_id, quantity: q };
+    } else if !type_name.is_empty()
+        && !fresh_items.iter().any(|it| {
+            it["type_name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(type_name))
+        })
+    {
+        return ContainerStackState::Empty;
+    }
+    ContainerStackState::Unknown
+}
+
+fn any_container_item_fits(
+    container: &Value,
+    holds: &[ShipHold],
+    refused_items: &BTreeSet<u64>,
+) -> bool {
+    let empty_skip = BTreeSet::new();
+    for item in container["items"].as_array().into_iter().flatten() {
+        let Some(item_id) = item["item_id"]
+            .as_u64()
+            .or_else(|| item["item_id"].as_str()?.parse().ok())
+        else {
+            continue;
+        };
+        if refused_items.contains(&item_id) {
+            continue;
+        }
+        let type_name = item["type_name"].as_str().unwrap_or("");
+        let qty = item["quantity"].as_f64().unwrap_or(0.0);
+        let vol = item["volume"]
+            .as_f64()
+            .or_else(|| item["volume_m3"].as_f64())
+            .unwrap_or(0.0);
+        if qty <= 0.0 || vol <= 0.0 {
+            continue;
+        }
+        let unit_vol = vol / qty;
+        let is_continuous = item["unit"].as_str() == Some("kg") || qty.fract().abs() > 1e-6;
+        if pick_accepting_hold_excluding(holds, &empty_skip, type_name, qty, unit_vol, is_continuous)
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn format_accepting_hold_summary(holds: &[ShipHold], item_names: &[&str]) -> String {
@@ -540,7 +644,19 @@ pub async fn take_what_fits_from_container(
     cargo: &Value,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Value> {
-    let mut holds = ship_holds(cargo).unwrap_or_default();
+    const MAX_PASSES: usize = 32;
+    const PENDING_SETTLE_STEP: Duration = Duration::from_secs(1);
+    // Exceeds the ~28 s inventory delivery lag noted in can.rs so genuinely late arrivals finish
+    // before concluding a short move or starting a follow-up pass.
+    const PENDING_SETTLE_LAG: Duration = Duration::from_secs(32);
+    const PENDING_SETTLE_QUIET: Duration = Duration::from_secs(6);
+    const PENDING_SETTLE_MAX: Duration = Duration::from_secs(60);
+    const PENDING_SETTLE_MAX_POLLS: usize = 64;
+
+    let initial_aboard = cargo_totals_by_type(cargo);
+    let mut cur_cargo = cargo.clone();
+    let mut cur_container = container.clone();
+    let mut holds = ship_holds(&cur_cargo).unwrap_or_default();
     let orig_ids: BTreeSet<u64> = container["items"]
         .as_array()
         .into_iter()
@@ -558,118 +674,256 @@ pub async fn take_what_fits_from_container(
         .filter_map(|it| it["type_name"].as_str())
         .collect();
     let mut taken: Vec<Value> = Vec::new();
-    let settle_poll = up_to(Duration::from_millis(500), ctx.options.poll_interval);
-    for item in container["items"].as_array().into_iter().flatten() {
-        let Some(item_id) = item["item_id"]
-            .as_u64()
-            .or_else(|| item["item_id"].as_str()?.parse().ok())
-        else {
-            continue;
-        };
-        let type_name = item["type_name"].as_str().unwrap_or("");
-        let qty = item["quantity"].as_f64().unwrap_or(0.0);
-        let vol = item["volume"]
-            .as_f64()
-            .or_else(|| item["volume_m3"].as_f64())
-            .unwrap_or(0.0);
-        if qty <= 0.0 || vol <= 0.0 {
-            continue;
-        }
-        let unit_vol = vol / qty;
-        let is_continuous = item["unit"].as_str() == Some("kg") || qty.fract().abs() > 1e-6;
-        let mut cur_item_id = item_id;
-        let mut rem_qty = qty;
-        let mut guard = 0usize;
-        let max_chunks = holds.len().saturating_mul(2).max(2);
-        while rem_qty > 1e-4 && guard < max_chunks {
-            guard += 1;
-            let Some((hi, chunk_qty)) =
-                pick_accepting_hold(&holds, type_name, rem_qty, unit_vol, is_continuous)
+    let mut ever_server_feedback = false;
+    let mut ever_ordered_types: BTreeSet<String> = BTreeSet::new();
+    let mut refused_items: BTreeSet<u64> = BTreeSet::new();
+    let settle_poll = up_to(PENDING_SETTLE_STEP, ctx.options.poll_interval);
+
+    for _pass in 0..MAX_PASSES {
+        let pass_start_aboard = cargo_totals_by_type(&cur_cargo);
+        let mut pass_ordered: BTreeMap<String, f64> = BTreeMap::new();
+        let mut pass_optimistic: Vec<Value> = Vec::new();
+        let mut pass_any_pending = false;
+        let mut pass_any_feedback = false;
+        let mut last_order_at = tokio::time::Instant::now();
+
+        let pass_items = cur_container["items"].as_array().cloned().unwrap_or_default();
+        for item in &pass_items {
+            let Some(item_id) = item["item_id"]
+                .as_u64()
+                .or_else(|| item["item_id"].as_str()?.parse().ok())
             else {
-                break;
+                continue;
             };
-            let args = json!({
-                "ball_id": ball_id_json_value(target),
-                "item_id": cur_item_id,
-                "quantity": chunk_qty,
-            });
-            match ctx.order(client, "take_from_container", args, "looting").await? {
-                Ok(reply) => {
-                    let used = chunk_qty * unit_vol;
-                    let total_free_before: f64 = holds.iter().map(|h| h.free_m3.max(0.0)).sum();
-                    holds[hi].free_m3 = (holds[hi].free_m3 - used).max(0.0);
-                    rem_qty = (rem_qty - chunk_qty).max(0.0);
-                    taken.push(json!({
-                        "item_id": cur_item_id,
-                        "type_name": type_name,
-                        "quantity": chunk_qty,
-                    }));
-                    let another_chunk_fits = rem_qty > 1e-4
-                        && pick_accepting_hold(&holds, type_name, rem_qty, unit_vol, is_continuous)
-                            .is_some();
-                    if another_chunk_fits {
-                        // When splitting a single stack across multiple holds, wait briefly for a
-                        // pending server move to commit into the first hold and refresh the
-                        // container stack ID in case the remainder received a new item_id.
+            if refused_items.contains(&item_id) {
+                continue;
+            }
+            let type_name = item["type_name"].as_str().unwrap_or("");
+            let qty = item["quantity"].as_f64().unwrap_or(0.0);
+            let vol = item["volume"]
+                .as_f64()
+                .or_else(|| item["volume_m3"].as_f64())
+                .unwrap_or(0.0);
+            if qty <= 0.0 || vol <= 0.0 {
+                continue;
+            }
+            let unit_vol = vol / qty;
+            let is_continuous = item["unit"].as_str() == Some("kg") || qty.fract().abs() > 1e-6;
+            let mut cur_item_id = item_id;
+            let mut rem_qty = qty;
+            let mut guard = 0usize;
+            let mut skipped_holds: BTreeSet<usize> = BTreeSet::new();
+            let max_chunks = holds.len().saturating_mul(2).max(2);
+            while rem_qty > 1e-4 && guard < max_chunks {
+                guard += 1;
+                let Some((hi, chunk_qty)) = pick_accepting_hold_excluding(
+                    &holds,
+                    &skipped_holds,
+                    type_name,
+                    rem_qty,
+                    unit_vol,
+                    is_continuous,
+                ) else {
+                    break;
+                };
+                let args = json!({
+                    "ball_id": ball_id_json_value(target),
+                    "item_id": cur_item_id,
+                    "quantity": chunk_qty,
+                });
+                match ctx.order(client, "take_from_container", args, "looting").await? {
+                    Ok(reply) => {
+                        last_order_at = tokio::time::Instant::now();
                         if reply["pending"] == true {
-                            for _ in 0..8 {
-                                ctx.watch(
-                                    client,
-                                    &[],
-                                    settle_poll,
-                                    "waiting for partial take to settle before filling next hold",
-                                )
-                                .await?;
-                                if let Ok(fresh_cargo) = client.call("list_cargo", json!({})).await
-                                    && let Some(fresh_holds) = ship_holds(&fresh_cargo)
-                                {
-                                    let now_free: f64 =
-                                        fresh_holds.iter().map(|h| h.free_m3.max(0.0)).sum();
-                                    if now_free <= total_free_before - (used * 0.5).max(0.05) {
-                                        holds = fresh_holds;
-                                        break;
-                                    }
-                                }
-                            }
+                            pass_any_pending = true;
+                            pass_any_feedback = true;
+                        } else if reply.get("taken").is_some() {
+                            pass_any_feedback = true;
                         }
-                        if let Ok(fresh_can) = client
-                            .call("list_container", json!({"ball_id": ball_id_json_value(target)}))
-                            .await
+                        let used = chunk_qty * unit_vol;
+                        holds[hi].free_m3 = (holds[hi].free_m3 - used).max(0.0);
+                        rem_qty = (rem_qty - chunk_qty).max(0.0);
+                        if !type_name.is_empty() {
+                            *pass_ordered.entry(type_name.to_owned()).or_default() += chunk_qty;
+                        }
+                        pass_optimistic.push(json!({
+                            "item_id": cur_item_id,
+                            "type_name": type_name,
+                            "quantity": chunk_qty,
+                        }));
+                        let another_chunk_fits = rem_qty > 1e-4
+                            && pick_accepting_hold_excluding(
+                                &holds,
+                                &skipped_holds,
+                                type_name,
+                                rem_qty,
+                                unit_vol,
+                                is_continuous,
+                            )
+                            .is_some();
+                        if another_chunk_fits
+                            && let Ok(fresh_can) = client
+                                .call(
+                                    "list_container",
+                                    json!({"ball_id": ball_id_json_value(target)}),
+                                )
+                                .await
                             && let Some(fresh_items) = fresh_can["items"].as_array()
                         {
-                            let find_id = |it: &Value| {
-                                it["item_id"]
-                                    .as_u64()
-                                    .or_else(|| it["item_id"].as_str()?.parse().ok())
-                            };
-                            if let Some(same) = fresh_items.iter().find(|it| find_id(it) == Some(cur_item_id)) {
-                                if let Some(live_q) = same["quantity"].as_f64().filter(|q| *q > 0.0 && *q < qty - 1e-4) {
-                                    rem_qty = live_q.min(rem_qty);
+                            match find_container_stack(
+                                fresh_items,
+                                cur_item_id,
+                                type_name,
+                                &orig_ids,
+                            ) {
+                                ContainerStackState::Present { item_id: next_id, quantity: live_q } => {
+                                    cur_item_id = next_id;
+                                    if live_q < qty - 1e-4 {
+                                        rem_qty = live_q.min(rem_qty);
+                                    }
                                 }
-                            } else if let Some(renamed) = fresh_items.iter().find(|it| {
-                                it["type_name"].as_str() == Some(type_name)
-                                    && find_id(it).is_some_and(|id| !orig_ids.contains(&id))
-                            }) && let Some(new_id) = find_id(renamed)
-                            {
-                                cur_item_id = new_id;
-                                if let Some(live_q) = renamed["quantity"].as_f64().filter(|q| *q > 0.0) {
-                                    rem_qty = live_q.min(rem_qty);
-                                }
-                            } else if !type_name.is_empty()
-                                && !fresh_items.iter().any(|it| it["type_name"].as_str() == Some(type_name))
-                            {
-                                break;
+                                ContainerStackState::Empty => break,
+                                ContainerStackState::Unknown => {}
                             }
                         }
                     }
-                }
-                Err(_) => {
-                    // Hold rejected the chunk (e.g. stale free space or does_not_fit); mark it
-                    // exhausted for this pass and try the next accepting hold.
-                    holds[hi].free_m3 = 0.0;
+                    Err(err) => {
+                        if is_stack_take_refusal(&err) {
+                            // Stack-level refusal (e.g. Quantity prompt refused, unknown_item):
+                            // skip this stack without burning other holds or zeroing free_m3.
+                            refused_items.insert(cur_item_id);
+                            break;
+                        }
+                        // Hold-room refusal (e.g. does_not_fit / cargo_full): skip this hold for
+                        // the rest of this stack without corrupting live free_m3.
+                        skipped_holds.insert(hi);
+                    }
                 }
             }
         }
+
+        if pass_optimistic.is_empty() {
+            break;
+        }
+        if !pass_any_feedback {
+            taken = pass_optimistic;
+            break;
+        }
+
+        ever_server_feedback = true;
+        ever_ordered_types.extend(pass_ordered.keys().cloned());
+
+        let all_ordered_arrived = |aboard: &BTreeMap<String, f64>| -> bool {
+            !pass_ordered.is_empty()
+                && pass_ordered.iter().all(|(ty, &ord)| {
+                    let base = pass_start_aboard.get(ty).copied().unwrap_or(0.0);
+                    let now_q = aboard.get(ty).copied().unwrap_or(0.0);
+                    (now_q - base) >= 0.99 * ord - 1e-4
+                })
+        };
+        let arrived_sum = |aboard: &BTreeMap<String, f64>| -> f64 {
+            pass_ordered
+                .keys()
+                .map(|ty| {
+                    let base = pass_start_aboard.get(ty).copied().unwrap_or(0.0);
+                    let now_q = aboard.get(ty).copied().unwrap_or(0.0);
+                    (now_q - base).max(0.0)
+                })
+                .sum()
+        };
+
+        if !pass_any_pending {
+            if let Ok(fresh_cargo) = client.call("list_cargo", json!({})).await {
+                if let Some(fh) = ship_holds(&fresh_cargo) {
+                    holds = fh;
+                }
+                cur_cargo = fresh_cargo;
+            }
+        } else {
+            let mut last_arrived_total = 0.0_f64;
+            let mut last_free_total: f64 = holds.iter().map(|h| h.free_m3.max(0.0)).sum();
+            let mut last_change_at = tokio::time::Instant::now();
+            let mut quiet_polls = 0usize;
+            for poll in 0..PENDING_SETTLE_MAX_POLLS {
+                if poll > 0 {
+                    ctx.watch(client, &[], settle_poll, "waiting for taken cargo to arrive")
+                        .await?;
+                }
+                if let Ok(fresh_cargo) = client.call("list_cargo", json!({})).await {
+                    let aboard = cargo_totals_by_type(&fresh_cargo);
+                    let now_arrived = arrived_sum(&aboard);
+                    let fresh_holds = ship_holds(&fresh_cargo);
+                    let now_free = fresh_holds
+                        .as_ref()
+                        .map(|fh| fh.iter().map(|h| h.free_m3.max(0.0)).sum::<f64>())
+                        .unwrap_or(last_free_total);
+                    if let Some(fh) = fresh_holds {
+                        holds = fh;
+                    }
+                    cur_cargo = fresh_cargo;
+                    let now = tokio::time::Instant::now();
+                    if now_arrived > last_arrived_total + 1e-4
+                        || (last_free_total - now_free).abs() > 1e-3
+                    {
+                        last_arrived_total = now_arrived;
+                        last_free_total = now_free;
+                        last_change_at = now;
+                        quiet_polls = 0;
+                    } else {
+                        quiet_polls += 1;
+                    }
+                    if all_ordered_arrived(&aboard) {
+                        break;
+                    }
+                    if settle_poll.is_zero() {
+                        if quiet_polls >= 6 {
+                            break;
+                        }
+                    } else if (now.duration_since(last_order_at) >= PENDING_SETTLE_LAG
+                        && now.duration_since(last_change_at) >= PENDING_SETTLE_QUIET)
+                        || now.duration_since(last_order_at) >= PENDING_SETTLE_MAX
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let pass_end_aboard = cargo_totals_by_type(&cur_cargo);
+        let pass_arrived_total = arrived_sum(&pass_end_aboard);
+        if pass_arrived_total <= 1e-4 {
+            break;
+        }
+        match client
+            .call("list_container", json!({"ball_id": ball_id_json_value(target)}))
+            .await
+        {
+            Ok(fresh_can) => {
+                cur_container = fresh_can;
+                if !any_container_item_fits(&cur_container, &holds, &refused_items) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if ever_server_feedback {
+        let final_aboard = cargo_totals_by_type(&cur_cargo);
+        taken = ever_ordered_types
+            .into_iter()
+            .filter_map(|ty| {
+                let before_q = initial_aboard.get(&ty).copied().unwrap_or(0.0);
+                let after_q = final_aboard.get(&ty).copied().unwrap_or(0.0);
+                let moved = (after_q - before_q).max(0.0);
+                (moved > 1e-4).then(|| {
+                    json!({
+                        "type_name": ty,
+                        "quantity": moved,
+                    })
+                })
+            })
+            .collect();
     }
     let accepting_holds: Vec<&ShipHold> = holds
         .iter()

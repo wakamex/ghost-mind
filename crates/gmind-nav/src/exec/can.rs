@@ -972,13 +972,30 @@ pub async fn execute_can_take(
                         (rem > ROUNDING).then(|| (ty.clone(), rem))
                     })
                     .collect();
+                let live_free_m3 = crate::exec::dock::ship_holds(&cargo_reply).map(|live_holds| {
+                    let names: Vec<&str> = if left_behind.is_empty() {
+                        total_in_can.keys().map(String::as_str).collect()
+                    } else {
+                        left_behind.keys().map(String::as_str).collect()
+                    };
+                    live_holds
+                        .iter()
+                        .filter(|h| {
+                            names.is_empty()
+                                || names.iter().any(|ty| container_accepts_item(&h.raw, ty))
+                        })
+                        .map(|h| h.free_m3.max(0.0))
+                        .reduce(f64::max)
+                        .unwrap_or(0.0)
+                });
+                let reported_free_m3 = live_free_m3.map(|v| json!(v)).or(partial_free_m3);
                 json!({
                     "ball_id": can_id.to_string(),
                     "partial": true,
                     "taken": taken,
                     "left_behind": left_behind,
                     "in_can": total_in_can,
-                    "free_m3": partial_free_m3,
+                    "free_m3": reported_free_m3,
                 })
             } else {
                 json!({"ball_id": can_id.to_string(), "taken": taken})
@@ -2313,5 +2330,487 @@ mod tests {
         assert!(err.contains("888016"), "{err}");
         assert!(err.contains("Tetrataenite") && err.contains("4000.000"), "{err}");
         assert!(opts_stall.last_can_ball_id.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_take_continues_when_server_moves_less_than_requested_and_reports_live_free_m3() {
+        use gmind_client::MockClient;
+
+        let seed_base = |c: &mut MockClient| {
+            c.set_default("list_abilities", json!({"modules": []}));
+            c.set_default("get_ship_state", json!({"in_space": true, "ball_id": "self", "position": [0.0, 0.0, 0.0], "speed": 0.0}));
+            c.set_default("get_temperature", json!({"external": 2.7, "internal": 280.0, "overheat_at": 500.0}));
+            c.set_default("get_shell_status", json!({"shell_points": 0.0, "shell_points_cap": 100.0}));
+            c.set_default("get_vitals", json!({"hull_hp": 1000.0, "hull_damage": 0.0, "capacitor": 250.0, "capacitor_capacity": 250.0, "fuel": 800.0}));
+            c.set_default("list_ships", json!({"ships": []}));
+        };
+
+        // 1. Hold has 5.25 m3 free, can holds 120,000 kg (12.0 m3) Nickel-iron (0.0001 m3/kg).
+        //    Each take_from_container asks for the remaining free space (~5.25, ~4.25, ...), but
+        //    the game only moves 10,000 kg (1.0 m3) per call until 0.25 m3 stays free (2,497.5 kg
+        //    fits on call 6 -> 0.00025 m3 free). can_take must keep taking until the hold is
+        //    genuinely full and report free_m3 matching list_cargo.
+        let mut short_fill = MockClient::new();
+        seed_base(&mut short_fill);
+        // Initial list_container + 5 intermediate + final post-6th-call list_container.
+        let mut can_kg = 120_000.0_f64;
+        let mut hold_free = 5.25_f64;
+        let mut aboard_kg = 0.0_f64;
+        short_fill.push_reply(
+            "list_container",
+            json!({"items": [{"item_id": 701, "type_name": "Nickel-iron", "quantity": can_kg, "volume": can_kg * 0.0001, "unit": "kg"}]}),
+        );
+        short_fill.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold #1", "capacity": 100.0, "free": hold_free, "dedicated": false}],
+                "items": []
+            }),
+        );
+        for step in 0..6 {
+            let moved = if step < 5 { 10_000.0 } else { 2_490.0 };
+            can_kg -= moved;
+            aboard_kg += moved;
+            hold_free = (5.25 - aboard_kg * 0.0001).max(0.0);
+            short_fill.push_reply(
+                "take_from_container",
+                json!({"taken": [{"item_id": 800 + step, "type_name": "Nickel-iron", "quantity": moved}]}),
+            );
+            short_fill.push_reply(
+                "list_cargo",
+                json!({
+                    "containers": [{"container_id": 1, "name": "Cargo Hold #1", "capacity": 100.0, "free": hold_free, "dedicated": false}],
+                    "items": [{"item_id": 900, "container_id": 1, "type_name": "Nickel-iron", "quantity": aboard_kg, "volume": aboard_kg * 0.0001}]
+                }),
+            );
+            short_fill.push_reply(
+                "list_container",
+                json!({"items": [{"item_id": 701, "type_name": "Nickel-iron", "quantity": can_kg, "volume": can_kg * 0.0001, "unit": "kg"}]}),
+            );
+        }
+        // Final list_cargo read by execute_can_take's arrival verification loop.
+        short_fill.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold #1", "capacity": 100.0, "free": hold_free, "dedicated": false}],
+                "items": [{"item_id": 900, "container_id": 1, "type_name": "Nickel-iron", "quantity": aboard_kg, "volume": aboard_kg * 0.0001}]
+            }),
+        );
+        let opts = test_options(None);
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let res = execute_can_take(&mut short_fill, Some("777020"), &mut ctx).await.unwrap();
+        let take_calls = short_fill
+            .history()
+            .iter()
+            .filter(|c| c.command == "take_from_container")
+            .count();
+        assert_eq!(take_calls, 6, "must keep taking until hold is full, not stop after 1 short move");
+        assert_eq!(res["partial"], true);
+        assert!((res["taken"]["Nickel-iron"].as_f64().unwrap() - 52_490.0).abs() < 1e-3, "{res}");
+        assert!((res["left_behind"]["Nickel-iron"].as_f64().unwrap() - 67_510.0).abs() < 1e-3, "{res}");
+        assert!(
+            (res["free_m3"].as_f64().unwrap() - hold_free).abs() < 1e-6,
+            "free_m3 must match list_cargo ({hold_free}): {res}"
+        );
+
+        // 2. Delayed async pending takes (13 s delivery lag, taken=[] or delayed prior arrivals,
+        //    both can-updates-immediately and can-updates-on-arrival):
+        //    (a) multi-stack can with a small stack refused via Quantity prompt in between -> must
+        //        skip only the refused stack without zeroing holds or retrying every hold, fill
+        //        remaining room, and report accurate taken and live free_m3;
+        //    (b) one 12 m3 stack split across two holds (5 m3 + 3 m3) -> takes 80,000 kg cleanly;
+        //    (c) three 4 m3 stacks into one 9 m3 hold capped at 1 m3 per server move -> keeps
+        //        going across passes until the hold is full (90,000 kg) with live free_m3 = 0.0.
+        struct DelayedCanWorld {
+            base: MockClient,
+            can: Vec<(u64, String, f64, f64, String)>,
+            holds: Vec<f64>,
+            aboard: BTreeMap<String, f64>,
+            pending: Vec<(tokio::time::Instant, usize, String, f64, f64, u64, String)>,
+            lag: Duration,
+            can_first: bool,
+            refuse: Option<u64>,
+            max_move_m3: f64,
+            calls: usize,
+            refused: usize,
+            ordered: f64,
+        }
+        impl DelayedCanWorld {
+            fn settle(&mut self) {
+                let now = tokio::time::Instant::now();
+                let (due, later): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut self.pending).into_iter().partition(|p| p.0 <= now);
+                self.pending = later;
+                for (_, _, ty, q, _, _, _) in due {
+                    *self.aboard.entry(ty).or_default() += q;
+                }
+            }
+            fn cargo(&self) -> Value {
+                let mut free = self.holds.clone();
+                for p in &self.pending {
+                    free[p.1] += p.4;
+                }
+                let containers: Vec<Value> = free
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &f)| {
+                        json!({
+                            "container_id": i + 1,
+                            "name": format!("Cargo Hold #{}", i + 1),
+                            "capacity": 100.0,
+                            "free": f,
+                            "dedicated": false,
+                        })
+                    })
+                    .collect();
+                let items: Vec<Value> = self
+                    .aboard
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (ty, &q))| {
+                        json!({
+                            "item_id": 9000 + i as u64,
+                            "container_id": 1,
+                            "type_name": ty,
+                            "quantity": q,
+                            "volume": q * 0.0001,
+                        })
+                    })
+                    .collect();
+                json!({"containers": containers, "items": items})
+            }
+        }
+        impl GhostClient for DelayedCanWorld {
+            type Beside = MockClient;
+            async fn call(&mut self, command: &str, args: Value) -> Result<Value> {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.settle();
+                match command {
+                    "list_cargo" => Ok(self.cargo()),
+                    "list_container" => {
+                        let mut shown = self.can.clone();
+                        if !self.can_first {
+                            for p in &self.pending {
+                                if let Some(s) = shown.iter_mut().find(|s| s.0 == p.5) {
+                                    s.2 += p.3;
+                                    s.3 += p.4;
+                                } else {
+                                    shown.push((p.5, p.2.clone(), p.3, p.4, p.6.clone()));
+                                }
+                            }
+                        }
+                        let items: Vec<Value> = shown
+                            .iter()
+                            .map(|(id, ty, q, v, unit)| {
+                                json!({"item_id": id, "type_name": ty, "quantity": q, "volume": v, "unit": unit})
+                            })
+                            .collect();
+                        Ok(json!({"items": items}))
+                    }
+                    "take_from_container" => {
+                        self.calls += 1;
+                        let id = args["item_id"].as_u64().unwrap();
+                        let want = args["quantity"].as_f64().unwrap();
+                        if self.refuse == Some(id) {
+                            self.refused += 1;
+                            return Err(anyhow::anyhow!(
+                                "game_error (-32000): The game refused it (CustomInfo): the game showed Quantity prompt refused for Ghost Protocol command (max 8.0); specify a quantity that fits."
+                            ));
+                        }
+                        let Some(at) = self.can.iter().position(|s| s.0 == id) else {
+                            self.refused += 1;
+                            return Err(anyhow::anyhow!("item not found"));
+                        };
+                        let unit_vol = self.can[at].3 / self.can[at].2;
+                        let q = want.min(self.can[at].2).min(self.max_move_m3 / unit_vol);
+                        let Some(hold) = (0..self.holds.len())
+                            .find(|&i| self.holds[i] + 1e-9 >= q * unit_vol)
+                        else {
+                            self.refused += 1;
+                            return Err(anyhow::anyhow!("does_not_fit"));
+                        };
+                        self.holds[hold] -= q * unit_vol;
+                        self.ordered += q;
+                        let (ty, vol, unit) =
+                            (self.can[at].1.clone(), q * unit_vol, self.can[at].4.clone());
+                        if q + 1e-6 >= self.can[at].2 {
+                            self.can.remove(at);
+                        } else {
+                            self.can[at].2 -= q;
+                            self.can[at].3 -= vol;
+                        }
+                        self.pending.push((
+                            tokio::time::Instant::now() + self.lag,
+                            hold,
+                            ty,
+                            q,
+                            vol,
+                            id,
+                            unit,
+                        ));
+                        let before = self.aboard.clone();
+                        let mut shown = Vec::new();
+                        for _ in 0..16 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            self.settle();
+                            shown = self
+                                .aboard
+                                .iter()
+                                .filter_map(|(t, &qv)| {
+                                    let d = qv - before.get(t).copied().unwrap_or(0.0);
+                                    (d > 1e-9).then(|| json!({"type_name": t, "quantity": d}))
+                                })
+                                .collect();
+                            if !shown.is_empty() {
+                                break;
+                            }
+                        }
+                        Ok(json!({"issued": true, "pending": true, "taken": shown}))
+                    }
+                    other => self.base.call(other, args).await,
+                }
+            }
+            async fn beside(&self) -> Result<Self::Beside> {
+                Err(anyhow::anyhow!("one connection"))
+            }
+            fn holds_lease(&self) -> bool {
+                true
+            }
+            async fn try_claim(&mut self, _: &str, _: u32) -> Result<Value> {
+                Ok(json!({"ok": true}))
+            }
+            async fn release(&mut self) -> Result<()> {
+                Ok(())
+            }
+            async fn wait_event(&mut self, _: &[&str], timeout: Duration) -> Result<Option<Value>> {
+                tokio::time::sleep(timeout).await;
+                Ok(None)
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                None
+            }
+            fn since_landing(&self) -> Option<Duration> {
+                None
+            }
+            fn recent_events(&self, _: &str, _: Duration) -> Option<Vec<Value>> {
+                None
+            }
+            fn set_harmless(&self, _: std::collections::HashSet<String>) {}
+            fn is_in_front(&self) -> Option<bool> {
+                None
+            }
+        }
+
+        for can_first in [true, false] {
+            // (a) 13 s lag + refused small stack in between + multiple holds.
+            let mut base_a = MockClient::new();
+            seed_base(&mut base_a);
+            let mut world_a = DelayedCanWorld {
+                base: base_a,
+                can: vec![
+                    (710, "Nickel-iron".into(), 10_000.0, 1.0, "kg".into()),
+                    (711, "Platinoids".into(), 8.0, 0.0005, "kg".into()),
+                    (712, "Tetrataenite".into(), 20_000.0, 2.0, "kg".into()),
+                    (713, "Nickel-iron".into(), 100_000.0, 10.0, "kg".into()),
+                ],
+                holds: vec![0.5, 6.0],
+                aboard: BTreeMap::new(),
+                pending: Vec::new(),
+                lag: Duration::from_secs(13),
+                can_first,
+                refuse: Some(711),
+                max_move_m3: f64::MAX,
+                calls: 0,
+                refused: 0,
+                ordered: 0.0,
+            };
+            let opts_a = test_options(None);
+            let mut ctx_a = ExecContext::new(0.0, &opts_a);
+            let res_a = execute_can_take(&mut world_a, Some("777021"), &mut ctx_a).await.unwrap();
+            assert_eq!(
+                world_a.refused, 1,
+                "Quantity prompt refusal must skip only the stack, not retry every hold (can_first={can_first})"
+            );
+            let taken_a: f64 = res_a["taken"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter_map(Value::as_f64)
+                .sum();
+            assert!(
+                (taken_a - world_a.ordered).abs() < 1.0 && taken_a > 64_000.0,
+                "can_first={can_first}: taken={taken_a} ordered={} res={res_a}",
+                world_a.ordered
+            );
+            let max_left_a = world_a.holds.iter().copied().fold(0.0_f64, f64::max);
+            assert!(
+                (res_a["free_m3"].as_f64().unwrap() - max_left_a).abs() < 1e-3 && max_left_a < 0.02,
+                "can_first={can_first}: free_m3 must match list_cargo ({max_left_a}): {res_a}"
+            );
+
+            // (b) One 12 m3 stack split across two holds (5 m3 + 3 m3) at 13 s lag.
+            let mut base_b = MockClient::new();
+            seed_base(&mut base_b);
+            let mut world_b = DelayedCanWorld {
+                base: base_b,
+                can: vec![(720, "Nickel-iron".into(), 120_000.0, 12.0, "kg".into())],
+                holds: vec![5.0, 3.0],
+                aboard: BTreeMap::new(),
+                pending: Vec::new(),
+                lag: Duration::from_secs(13),
+                can_first,
+                refuse: None,
+                max_move_m3: f64::MAX,
+                calls: 0,
+                refused: 0,
+                ordered: 0.0,
+            };
+            let opts_b = test_options(None);
+            let mut ctx_b = ExecContext::new(0.0, &opts_b);
+            let res_b = execute_can_take(&mut world_b, Some("777022"), &mut ctx_b).await.unwrap();
+            let taken_b = res_b["taken"]["Nickel-iron"].as_f64().unwrap();
+            assert!(
+                (taken_b - world_b.ordered).abs() < 1.0 && taken_b > 79_800.0,
+                "can_first={can_first}: taken={taken_b} ordered={} res={res_b}",
+                world_b.ordered
+            );
+            let max_left_b = world_b.holds.iter().copied().fold(0.0_f64, f64::max);
+            assert!(
+                (res_b["free_m3"].as_f64().unwrap() - max_left_b).abs() < 1e-3 && max_left_b < 0.02,
+                "can_first={can_first}: free_m3 must match list_cargo ({max_left_b}): {res_b}"
+            );
+
+            // (c) Three 4 m3 stacks into one 9 m3 hold, capped at 1 m3 per move, 13 s lag.
+            let mut base_c = MockClient::new();
+            seed_base(&mut base_c);
+            let mut world_c = DelayedCanWorld {
+                base: base_c,
+                can: vec![
+                    (730, "Nickel-iron".into(), 40_000.0, 4.0, "kg".into()),
+                    (731, "Copper".into(), 40_000.0, 4.0, "kg".into()),
+                    (732, "Tetrataenite".into(), 40_000.0, 4.0, "kg".into()),
+                ],
+                holds: vec![9.0],
+                aboard: BTreeMap::new(),
+                pending: Vec::new(),
+                lag: Duration::from_secs(13),
+                can_first,
+                refuse: None,
+                max_move_m3: 1.0,
+                calls: 0,
+                refused: 0,
+                ordered: 0.0,
+            };
+            let opts_c = test_options(None);
+            let mut ctx_c = ExecContext::new(0.0, &opts_c);
+            let res_c = execute_can_take(&mut world_c, Some("777023"), &mut ctx_c).await.unwrap();
+            let taken_c: f64 = res_c["taken"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter_map(Value::as_f64)
+                .sum();
+            assert!(
+                (taken_c - world_c.ordered).abs() < 1.0 && taken_c > 89_800.0,
+                "can_first={can_first}: taken={taken_c} ordered={} res={res_c}",
+                world_c.ordered
+            );
+            assert!(
+                res_c["free_m3"].as_f64().unwrap() < 0.02,
+                "can_first={can_first}: hold must fill to <0.02 m3 free: {res_c}"
+            );
+
+            // (d) Short moves (1 m3 per call) emptying an entire 3 m3 can across two 2.5 m3 holds.
+            let mut base_d = MockClient::new();
+            seed_base(&mut base_d);
+            let mut world_d = DelayedCanWorld {
+                base: base_d,
+                can: vec![(740, "Nickel-iron".into(), 30_000.0, 3.0, "kg".into())],
+                holds: vec![2.5, 2.5],
+                aboard: BTreeMap::new(),
+                pending: Vec::new(),
+                lag: Duration::from_secs(13),
+                can_first,
+                refuse: None,
+                max_move_m3: 1.0,
+                calls: 0,
+                refused: 0,
+                ordered: 0.0,
+            };
+            let opts_d = test_options(None);
+            let mut ctx_d = ExecContext::new(0.0, &opts_d);
+            let res_d = execute_can_take(&mut world_d, Some("777024"), &mut ctx_d).await.unwrap();
+            assert!(
+                res_d.get("partial").is_none(),
+                "can_first={can_first}: emptied can must not be flagged partial: {res_d}"
+            );
+            assert!(
+                (res_d["taken"]["Nickel-iron"].as_f64().unwrap() - 30_000.0).abs() < 1.0,
+                "can_first={can_first}: expected all 30,000 kg taken: {res_d}"
+            );
+        }
+
+        // 3. Discrete items (5.0 m3 each) with 12.51 m3 free where server moves 1 per call even
+        //    when asked for 2: takes 2 across 2 calls and reports free_m3 = 2.51 (from list_cargo),
+        //    not 0.0.
+        let mut discrete = MockClient::new();
+        seed_base(&mut discrete);
+        discrete.push_reply(
+            "list_container",
+            json!({"items": [{"item_id": 703, "type_name": "Girder", "quantity": 10.0, "volume": 50.0}]}),
+        );
+        discrete.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold #A", "capacity": 100.0, "free": 12.51, "dedicated": false}],
+                "items": []
+            }),
+        );
+        discrete.push_reply(
+            "take_from_container",
+            json!({"taken": [{"item_id": 910, "type_name": "Girder", "quantity": 1.0}]}),
+        );
+        discrete.push_reply(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold #A", "capacity": 100.0, "free": 7.51, "dedicated": false}],
+                "items": [{"item_id": 910, "container_id": 1, "type_name": "Girder", "quantity": 1.0, "volume": 5.0}]
+            }),
+        );
+        discrete.push_reply(
+            "list_container",
+            json!({"items": [{"item_id": 703, "type_name": "Girder", "quantity": 9.0, "volume": 45.0}]}),
+        );
+        discrete.push_reply(
+            "take_from_container",
+            json!({"taken": [{"item_id": 911, "type_name": "Girder", "quantity": 1.0}]}),
+        );
+        discrete.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold #A", "capacity": 100.0, "free": 2.51, "dedicated": false}],
+                "items": [{"item_id": 910, "container_id": 1, "type_name": "Girder", "quantity": 2.0, "volume": 10.0}]
+            }),
+        );
+        discrete.set_default(
+            "list_container",
+            json!({"items": [{"item_id": 703, "type_name": "Girder", "quantity": 8.0, "volume": 40.0}]}),
+        );
+        let opts3 = test_options(None);
+        let mut ctx3 = ExecContext::new(0.0, &opts3);
+        let res3 = execute_can_take(&mut discrete, Some("777022"), &mut ctx3).await.unwrap();
+        let take_calls3 = discrete
+            .history()
+            .iter()
+            .filter(|c| c.command == "take_from_container")
+            .count();
+        assert_eq!(take_calls3, 2);
+        assert_eq!(res3["partial"], true);
+        assert_eq!(res3["taken"]["Girder"], 2.0);
+        assert_eq!(res3["left_behind"]["Girder"], 8.0);
+        assert!(
+            (res3["free_m3"].as_f64().unwrap() - 2.51).abs() < 1e-6,
+            "free_m3 must match list_cargo (2.51): {res3}"
+        );
     }
 }
