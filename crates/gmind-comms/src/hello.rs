@@ -437,6 +437,10 @@ mod tests {
         let [hook, woken] = ["hook.sh", "woken"].map(|name| tribe.dir.path().join(name));
         let script = format!("echo \"$GMIND_COMMS_ALIAS|$GMIND_COMMS_BY_CHAIN\" >> \"{}\"\n", woken.display());
         std::fs::write(&hook, script).unwrap();
+        // Send Bob's pre-join message strictly before watch_inbox starts so rec.created_at < started_s
+        // deterministically exercises waking on a newcomer's pre-join message with wake_on_backfill=false.
+        bob.send(Some(&alice.npub), "let me in").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
         let watcher = tokio::spawn(watch_inbox(WatchOptions {
             roster_path: alice.roster.clone(),
             config_path: alice.config.clone(),
@@ -446,7 +450,6 @@ mod tests {
             wake_on_backfill: false,
             max_duration: None,
         }));
-        bob.send(Some(&alice.npub), "let me in").await.unwrap();
         joins(bob, 2, &[alice]).await;
         while !tribe.node.was_refused() {
             tokio::time::sleep(Duration::from_millis(20)).await;

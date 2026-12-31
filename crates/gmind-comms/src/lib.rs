@@ -1486,6 +1486,7 @@ pub async fn read_inbox(
 /// verified message to `inbox.ndjson`, and invokes `--hook` only when the local receiver-side
 /// `[wake]` policy in `comms.toml` permits it.
 pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
+    let started_s = now_unix_secs();
     let _ = auto_maintain_if_due(&opts.config_path, false).await;
     let initial_cfg = CommsConfig::load(&opts.config_path)?;
     if initial_cfg.relays.is_empty() {
@@ -1498,7 +1499,15 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
         .clone()
         .unwrap_or_else(|| initial_cfg.inbox_path.clone());
     let mut wake_rl = PerKeyRateLimiter::default();
-    let started_s = now_unix_secs();
+    let known_at_start: BTreeSet<PublicKey> = tribe::people(&initial_cfg, &opts.roster_path)
+        .map(|people| {
+            people
+                .roster
+                .active_peers()
+                .filter_map(|p| parse_nostr_pubkey(&p.npub).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut ships = ship::ShipLogs::beside(&initial_cfg.inbox_path);
     // Read anew each time, so that a peer who is revoked or leaves the tribe is out without a restart.
     let on_the_roster = || {
@@ -1652,9 +1661,14 @@ pub async fn watch_inbox(opts: WatchOptions) -> Result<()> {
             let live_people = tribe::people(&live_cfg, &opts.roster_path).unwrap_or_default();
             let told_all = !synced.is_empty();
             let is_live = relay_url.as_ref().is_some_and(|relay| caught_up.contains(relay));
+            let from_newcomer = |rec: &InboxRecord| {
+                parse_nostr_pubkey(&rec.npub)
+                    .map(|pk| !known_at_start.contains(&pk))
+                    .unwrap_or(false)
+            };
             for rec in record(&live_cfg, &inbox_path, &live_people, &our_pk, rumors, synced)? {
                 let now_s = now_unix_secs();
-                let is_new = opts.wake_on_backfill || is_live || rec.created_at >= started_s;
+                let is_new = opts.wake_on_backfill || is_live || from_newcomer(&rec) || rec.created_at >= started_s;
                 // Self-copies NEVER invoke --hook.
                 if rec.direction == MessageDirection::In
                     && is_new
