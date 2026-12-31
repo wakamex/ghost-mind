@@ -2043,6 +2043,33 @@ fn step_needs_shield_down(step: &Step) -> bool {
     )
 }
 
+/// Whether the active step of `kind` needs the Displacement Shield down (moves/casts/etc. or
+/// explicitly lowers the shield). Resting steps such as refuel, print/craft, and wait return false.
+fn goal_kind_wants_shield_down(kind: &GoalKind) -> bool {
+    match kind {
+        GoalKind::RechargeCap { .. }
+        | GoalKind::WaitUntil { .. }
+        | GoalKind::CraftOrder { .. }
+        | GoalKind::FinishOrders { .. } => false,
+        GoalKind::DelegatedStep { step, completed, .. } => {
+            !*completed && (step_needs_shield_down(step) || matches!(**step, Step::Shield { up: false, .. }))
+        }
+        GoalKind::Sequence { steps, cursor } => steps.get(*cursor).is_some_and(goal_kind_wants_shield_down),
+    }
+}
+
+/// Whether any remaining step of `kind` (from its current cursor onward) needs the shield down.
+fn goal_remaining_wants_shield_down(kind: &GoalKind) -> bool {
+    match kind {
+        GoalKind::Sequence { steps, cursor } => steps
+            .get(*cursor..)
+            .unwrap_or(&[])
+            .iter()
+            .any(goal_remaining_wants_shield_down),
+        other => goal_kind_wants_shield_down(other),
+    }
+}
+
 /// An order of the daemon itself that comes after an escape and before every goal.
 fn own_order(goal_id: &str, resource: ResourceSlot, command: ShipCommand, reason: String) -> CommandProposal {
     CommandProposal { priority: 1, goal_id: goal_id.into(), resource, command, reason }
@@ -9226,14 +9253,24 @@ impl<'a, G: GhostClient> Session<'a, G> {
             }
             return;
         }
-        let wants_move = want_ship(&self.state.goals, snap.solar_system_id).next();
-        if let Some(mover) = wants_move {
-            // Keep a post-failure shield raise latched across daemon-queued bingo-home so that if
-            // bingo-home fails (e.g. unbridged gap), the shield is raised back up immediately.
-            if mover.id != "bingo-home" {
+        let active_ship_goal = want_ship(&self.state.goals, snap.solar_system_id).next();
+        if let Some(goal) = active_ship_goal {
+            // Only a goal whose active step needs the shield down clears a latched post-failure
+            // shield raise (keeping it latched across daemon-queued bingo-home in case bingo-home
+            // itself fails). Resting orders such as refuel, print/craft, and wait keep
+            // `raise_shield` latched so the shield still comes up once the ship is idle or resting.
+            if goal.id != "bingo-home" && goal_kind_wants_shield_down(&goal.goal) {
                 self.clear_raise_shield();
             }
-            return;
+            if want_ship(&self.state.goals, snap.solar_system_id)
+                .any(|g| goal_remaining_wants_shield_down(&g.goal))
+                || tick
+                    .orders
+                    .iter()
+                    .any(|order| order.resource == ResourceSlot::ShipSystem)
+            {
+                return;
+            }
         }
         if self.ship.flown_by_hand {
             self.clear_raise_shield();

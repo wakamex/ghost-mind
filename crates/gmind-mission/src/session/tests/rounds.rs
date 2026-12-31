@@ -2122,3 +2122,110 @@ async fn failed_mission_after_shield_down_raises_shield_back_up_without_shield_a
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn post_failure_shield_raise_survives_resting_orders_and_clears_on_flight() {
+    let failing = json!([
+        {"do": "shield", "up": false},
+        {"do": "flight", "to": "point", "point": [500_000_000.0, 0.0, 0.0]}
+    ])
+    .to_string();
+
+    // 1. Resting follow-up orders (refuel, wait, print) with `background = false` (returned by
+    //    `want_ship`) accepted in the same second after a failed mission that lowered the shield
+    //    must keep `raise_shield` latched so the shield is raised back up once done, even with
+    //    `shield_at_rest = false`.
+    for (tag, followup) in [
+        ("refuel", json!([{"do": "refuel", "to_kg": 900.0, "parked_ok": 1}]).to_string()),
+        ("wait", json!([{"do": "wait", "seconds": 10}]).to_string()),
+        (
+            "print",
+            json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 300, "runs": 1, "parked_ok": 1}]).to_string(),
+        ),
+    ] {
+        let dir = temp_dir(&format!("shield_after_fail_{tag}"));
+        let overlay = dir.join("overlay.toml");
+        std::fs::write(&overlay, "shield_at_rest = false\n").unwrap();
+        let (mut game, _) = game_at_rest();
+        game.sunny_k = 120.0;
+        game.shield = Some(Shield::up());
+        game.fuel_kg = 400.0;
+        game.hold_kg = 500.0;
+        game.printer.borrow_mut().job_s = Some(5.0);
+        put_all_on_stack(&dir, &[("failing-trip", failing.as_str())]);
+        let stack_dir = dir.clone();
+        let followup_owned = followup.clone();
+        let tag_owned = tag.to_owned();
+        // `failing-trip` lowers the shield (~11 s) and fails at ~11.88 s; accept the follow-up in
+        // the same second (at 12.0 s, ~0.12 s after `goal_failed`), matching the live sequence.
+        game.then = Some((
+            12.0,
+            Box::new(move || put_all_on_stack(&stack_dir, &[(tag_owned.as_str(), followup_owned.as_str())])),
+        ));
+        let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, Some(overlay))).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let failed = told(&log, "goal_failed");
+        let done = told(&log, "mission_done");
+        assert_eq!(failed.len(), 1, "{tag}: failing-trip must fail");
+        assert_eq!(
+            named(&log, "shield_after_failure").len(),
+            1,
+            "{tag}: must log shield_after_failure: {log:?}"
+        );
+        assert_eq!(done.len(), 1, "{tag}: resting follow-up must complete: {log:?}");
+        let fail_s = failed[0].1;
+        let done_s = done[0].1;
+        assert!(
+            fail_s <= 12.0 && done_s > fail_s,
+            "{tag}: follow-up must be accepted after goal_failed and finish afterwards (fail_s={fail_s:.2}, done_s={done_s:.2})"
+        );
+        if tag == "refuel" {
+            assert!(
+                done_s - fail_s < 10.0,
+                "refuel must finish promptly after failure (fail_s={fail_s:.2}, done_s={done_s:.2})"
+            );
+            assert!(
+                game.calls.get("refuel").copied().unwrap_or(0) >= 1,
+                "refuel follow-up must actually run refuel RPC"
+            );
+            assert!(game.fuel_kg > 400.0, "refuel follow-up must load fuel, got {}", game.fuel_kg);
+        }
+        assert!(
+            game.is_shielded(),
+            "{tag}: Displacement Shield must still be raised after resting follow-up: {log:?}"
+        );
+    }
+
+    // 2. A real flight mission accepted in the same second in place of refuel still clears
+    //    `raise_shield` so a `shield_at_rest = false` ship stays unshielded after the flight finishes.
+    let dir = temp_dir("shield_after_fail_flight");
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "shield_at_rest = false\n").unwrap();
+    let (mut game, there) = game_at_rest();
+    game.sunny_k = 120.0;
+    game.shield = Some(Shield::up());
+    let flight = json!([{"do": "flight", "to": "point", "point": there, "gap": 100}]).to_string();
+    put_all_on_stack(&dir, &[("failing-trip", failing.as_str())]);
+    let stack_dir = dir.clone();
+    game.then = Some((
+        12.0,
+        Box::new(move || put_all_on_stack(&stack_dir, &[("next-flight", flight.as_str())])),
+    ));
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 140, Some(overlay))).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let failed = told(&log, "goal_failed");
+    let done = told(&log, "mission_done");
+    assert_eq!(failed.len(), 1, "failing-trip must fail");
+    assert_eq!(named(&log, "shield_after_failure").len(), 1, "must log shield_after_failure");
+    assert_eq!(done.len(), 1, "next-flight must complete: {log:?}");
+    assert!(
+        failed[0].1 <= 12.0 && done[0].1 > failed[0].1,
+        "next-flight must be accepted after goal_failed and finish afterwards (fail_s={:.2}, done_s={:.2})",
+        failed[0].1,
+        done[0].1
+    );
+    assert!(
+        !game.is_shielded(),
+        "a flight mission following a failure must still clear raise_shield when shield_at_rest = false"
+    );
+}
+
