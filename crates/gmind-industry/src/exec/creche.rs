@@ -37,7 +37,7 @@ const BOOSTERS: usize = 2;
 /// Maximum exterior modules a ship may carry in Cycle 8 when the API omits `exterior_ceiling` / `exterior_limit`.
 const DEFAULT_EXTERIOR_MODULE_LIMIT: usize = 15;
 /// Free exterior slots to keep open before docking with another Keeper Assembly by proactively
-/// trimming offline exterior junk (aft-held dead modules and offline non-propulsion modules).
+/// trimming exterior junk (aft-held dead modules, offline non-propulsion modules and spare clamps).
 const PRE_MERGE_EXTERIOR_HEADROOM: usize = 5;
 /// How many of the Keeper's Assemblies to try for a drive kit. One brought no Leap where the next one brought
 /// two. With `take_all` the ship goes on until none is left or it has no room for another.
@@ -890,7 +890,7 @@ async fn outfit(
                         "limit": budget.limit,
                     }),
                     &format!(
-                        "Uninstalled {removed} offline exterior module(s) before docking to keep room below the {}-module exterior limit.",
+                        "Uninstalled {removed} spare exterior module(s) before docking to keep room below the {}-module exterior limit.",
                         budget.limit
                     ),
                 );
@@ -917,7 +917,7 @@ async fn outfit(
                 json!({
                     "exterior": budget.current,
                     "limit": budget.limit,
-                    "trimmable_offline": budget.trimmable_offline,
+                    "trimmable": budget.trimmable,
                 }),
                 &format!(
                     "The ship is at its exterior module limit ({}/{}), so it skips further Keeper Assemblies and flies on.",
@@ -1015,7 +1015,7 @@ async fn outfit(
             let after_budget = exterior_budget(client).await?;
             if after_budget.max_free_after_trim() == 0
                 || (lacking.is_none()
-                    && after_budget.trimmable_offline == 0
+                    && after_budget.trimmable == 0
                     && after_budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM)
             {
                 note(
@@ -1024,7 +1024,7 @@ async fn outfit(
                     json!({
                         "exterior": after_budget.current,
                         "limit": after_budget.limit,
-                        "trimmable_offline": after_budget.trimmable_offline,
+                        "trimmable": after_budget.trimmable,
                         "after_refusal": true,
                     }),
                     &format!(
@@ -1096,7 +1096,7 @@ fn is_exterior_module(m: &Value) -> bool {
 struct ExteriorBudget {
     current: usize,
     limit: usize,
-    trimmable_offline: usize,
+    trimmable: usize,
 }
 
 impl ExteriorBudget {
@@ -1105,7 +1105,7 @@ impl ExteriorBudget {
     }
 
     fn max_free_after_trim(&self) -> usize {
-        self.limit.saturating_sub(self.current.saturating_sub(self.trimmable_offline))
+        self.limit.saturating_sub(self.current.saturating_sub(self.trimmable))
     }
 }
 
@@ -1116,15 +1116,12 @@ fn exterior_budget_from_modules(listed: &Value) -> ExteriorBudget {
         .as_u64()
         .map(|n| n as usize)
         .unwrap_or(counted_exterior);
-    let trimmable_offline = mods
-        .iter()
-        .filter(|m| is_exterior_module(m) && m["online"] != true)
-        .count();
+    let trimmable = trimmable(mods).len();
     let limit = listed["exterior_ceiling"]
         .as_u64()
         .map(|n| n as usize)
         .unwrap_or(DEFAULT_EXTERIOR_MODULE_LIMIT);
-    ExteriorBudget { current, limit, trimmable_offline }
+    ExteriorBudget { current, limit, trimmable }
 }
 
 async fn exterior_budget(client: &mut impl GhostClient) -> Result<ExteriorBudget> {
@@ -1142,10 +1139,22 @@ fn is_exterior_ceiling_preview(preview: &Value) -> bool {
         })
 }
 
-/// Uninstalls up to `needed` offline exterior modules to make room below the exterior ceiling:
+/// The exterior modules that may make way for others: those that are offline, and all online Docking Clamps but one,
+/// since every Assembly that the ship merges with brings one.
+fn trimmable(modules: &[Value]) -> Vec<&Value> {
+    let mut clamps = 0;
+    let mut is_spare_clamp = |m: &Value| {
+        clamps += usize::from(m["type_name"] == "Docking Clamp");
+        m["type_name"] == "Docking Clamp" && clamps > 1
+    };
+    let exterior = modules.iter().filter(|m| is_exterior_module(m));
+    exterior.filter(|m| m["online"] != true || is_spare_clamp(m)).collect()
+}
+
+/// Uninstalls up to `needed` of the [`trimmable`] exterior modules to make room below the exterior ceiling:
 /// 1. Permanently misaligned `"must face backward"` modules first,
-/// 2. Other offline non-propulsion exterior modules (spare clamps, headlights, etc.),
-/// 3. Other offline propulsion exterior modules last (never touching online or interior modules).
+/// 2. Other non-propulsion modules (spare clamps, headlights, etc.),
+/// 3. Other offline propulsion modules last.
 pub async fn free_exterior_modules_for_merge(
     client: &mut impl GhostClient,
     needed: usize,
@@ -1164,11 +1173,10 @@ async fn free_exterior_modules_for_merge_opts(
         return Ok(0);
     }
     let all = modules(client).await?;
-    let mut candidates: Vec<(u8, Value)> = all
+    let mut candidates: Vec<(u8, Value)> = trimmable(&all)
         .into_iter()
-        .filter(|m| is_exterior_module(m) && m["online"] != true)
         .filter_map(|m| {
-            let rank = if is_held_back_aft(&m) {
+            let rank = if is_held_back_aft(m) {
                 0
             } else if matches!(
                 m["type_name"].as_str(),
@@ -1264,7 +1272,7 @@ pub async fn merge(
                     ctx,
                     "trim_exterior",
                     json!({"assembly": assembly, "excess": ceiling_excess, "removed": removed}),
-                    &format!("Uninstalled {removed} offline exterior module(s) to clear the merge exterior limit."),
+                    &format!("Uninstalled {removed} spare exterior module(s) to clear the merge exterior limit."),
                 );
                 ceiling_excess = ceiling_excess.saturating_sub(removed);
                 preview = client.call("get_merge_preview", json!({})).await?;
@@ -1280,7 +1288,7 @@ pub async fn merge(
                     ctx,
                     "trim_exterior",
                     json!({"assembly": assembly, "excess": ceiling_excess, "removed": removed, "after_undock": true}),
-                    &format!("Uninstalled {removed} offline exterior module(s) after undocking for the next merge."),
+                    &format!("Uninstalled {removed} spare exterior module(s) after undocking for the next merge."),
                 );
             }
         }

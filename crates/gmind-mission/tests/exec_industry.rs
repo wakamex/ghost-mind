@@ -1106,6 +1106,36 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn spare_clamps_make_way_for_further_assemblies_and_for_the_boosters_of_the_leap() {
+        // So many clamps and lasers, all online, fill the ship up; the Assemblies in sight; the boosters in the hold.
+        for (clamps, lasers, ids, boosters) in [(9, 1, vec!["k-1", "k-2", "k-3"], 0), (3, 7, vec![], 2)] {
+            let finds = ids.iter().enumerate().map(|(n, id)| {
+                let outside = vec![("Docking Clamp", "x+"), (BOOSTER, "y-")];
+                Find { outside, ..assembly(id, "Keeper", [3_000.0 + 300.0 * n as f64, 0.0, 800.0], vec![]) }
+            });
+            let mut game = wakes_up(finds.collect());
+            let outfit = game.outfit.as_mut().unwrap();
+            outfit.fit(LEAP, "", 0.0, 0.0);
+            let fitted = [("Thruster", "y-", 4), ("Hatch", "up", 1), ("Cutting Laser", "up", lasers)];
+            for (kind, side, count) in fitted.into_iter().chain([("Docking Clamp", "x+", clamps)]) {
+                for _ in 0..count {
+                    outfit.fit(kind, side, 0.0, 0.0);
+                }
+            }
+            if boosters > 0 {
+                outfit.stow(BOOSTER, boosters, 0.0);
+            }
+            execute_creche_exit(&mut game, true, false, true, true, &mut ExecContext::new(0.0, &options())).await.unwrap();
+            assert!(is_out(&game), "ended {:?}", game.ship.position);
+            let outfit = game.outfit.as_ref().unwrap();
+            assert_eq!(outfit.merged.len(), ids.len(), "{clamps} clamps");
+            let on = outfit.working(game.ship.time_s);
+            let count = |kind: &str| on.iter().filter(|(k, _)| *k == kind).count();
+            assert!(count("Docking Clamp") >= 1 && count(BOOSTER) >= 2, "{clamps} clamps: {on:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_merge_that_the_game_still_saves_does_not_end_the_merging() {
         let ids = ["keeper-1", "keeper-2", "keeper-3", "keeper-4", "keeper-5", "keeper-6"];
         // For how long after a merge no module comes off, and whether all merge then.
@@ -1151,7 +1181,7 @@ mod creche_tests {
             outfit.fit(BOOSTER, "y-", 0.0, 0.0);
             outfit.fit(BOOSTER, "y-", 0.0, 0.0);
             for _ in 0..12 {
-                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
             }
         }
         let opts = options();
@@ -1182,7 +1212,7 @@ mod creche_tests {
             outfit.fit(BOOSTER, "y-", 0.0, 0.0);
             outfit.fit(BOOSTER, "y-", 0.0, 0.0);
             for _ in 0..12 {
-                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
             }
             // One offline exterior module still leaves 15/15 online even after trimming.
             outfit.fit("Spare Gun", "up", 0.0, f64::INFINITY);
@@ -1207,7 +1237,7 @@ mod creche_tests {
             outfit.fit("Thruster", "y-", 0.0, 0.0);
             outfit.fit(BOOSTER, "y-", 0.0, 0.0);
             for _ in 0..9 {
-                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
             }
             for _ in 0..4 {
                 outfit.fit("Spare Gun", "up", 0.0, f64::INFINITY);
@@ -1245,7 +1275,7 @@ mod creche_tests {
             outfit.fit(BOOSTER, "y-", 0.0, 0.0);
             outfit.fit(BOOSTER, "y-", 0.0, 0.0);
             for _ in 0..11 {
-                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
             }
         }
         Box::pin(run_mission(&mut tight_game, &steps, &opts)).await.unwrap();
@@ -1269,7 +1299,7 @@ mod creche_tests {
             let outfit = no_leap_full.outfit.as_mut().unwrap();
             outfit.fit("Thruster", "y-", 0.0, 0.0);
             for _ in 0..14 {
-                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
             }
         }
         let err_pre = Box::pin(run_mission(&mut no_leap_full, &req_steps, &opts))
@@ -1345,7 +1375,7 @@ mod creche_tests {
             let outfit = no_leap_post.outfit.as_mut().unwrap();
             outfit.fit("Thruster", "y-", 0.0, 0.0);
             for _ in 0..13 {
-                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
             }
         }
         let mut wrapped = CeilingBumpClient { inner: no_leap_post, saw_preview: false };
@@ -1541,23 +1571,23 @@ mod creche_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_ship_that_carries_no_more_exterior_modules_is_not_asked_where_one_could_go() {
-        // A Leap, a Thruster and so many clamps, and whether a booster still goes on.
-        for (clamps, fits) in [(12, true), (13, false)] {
+        // A Leap, a Thruster and so many lasers, and whether a booster still goes on.
+        for (lasers, fits) in [(12, true), (13, false)] {
             let mut game = wakes_up(vec![]);
             let outfit = game.outfit.as_mut().unwrap();
             outfit.fit(LEAP, "", 0.0, 0.0);
             for side in std::iter::repeat_n("y-", 2) {
                 outfit.fit("Thruster", side, 0.0, 0.0);
             }
-            for _ in 0..clamps {
-                outfit.fit("Docking Clamp", "x+", 0.0, 0.0);
+            for _ in 0..lasers {
+                outfit.fit("Cutting Laser", "x+", 0.0, 0.0);
             }
             outfit.stow(BOOSTER, 2, 0.0);
             let opts = options();
             let boosters = fit_boosters(&mut game, false, true, &mut ExecContext::new(0.0, &opts)).await.unwrap();
-            assert_eq!(boosters, usize::from(fits), "{clamps} clamps");
+            assert_eq!(boosters, usize::from(fits), "{lasers} lasers");
             let asked = game.ship.mock.history().iter().filter(|call| call.command == "list_exterior_spots").count();
-            assert_eq!(asked > 0, fits, "{clamps} clamps: asked {asked} times");
+            assert_eq!(asked > 0, fits, "{lasers} lasers: asked {asked} times");
         }
     }
 
