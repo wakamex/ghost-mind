@@ -91,6 +91,8 @@ pub struct Outfit {
     pub fuel_docks: Vec<&'static str>,
     /// Whether every Fueling Dock takes the ship into its berth and gives it no fuel.
     pub gives_no_fuel: bool,
+    /// Whether no module fits into the hold any more.
+    pub hold_is_full: bool,
     pub beacons: Vec<Vec3>,
     pub merged: Vec<&'static str>,
     pub looted: Vec<&'static str>,
@@ -120,6 +122,7 @@ impl Outfit {
             aft: "y-",
             fuel_docks: Vec::new(),
             gives_no_fuel: false,
+            hold_is_full: false,
             beacons: Vec::new(),
             merged: Vec::new(),
             looted: Vec::new(),
@@ -357,6 +360,7 @@ impl Outfit {
                 }
                 Err(err) => return Some(Err(err)),
             },
+            "uninstall_module" if self.hold_is_full => return Some(Err(refused("NotEnoughCargoSpace"))),
             "uninstall_module" => {
                 let mut modules = self.modules.iter_mut();
                 let module = modules.find(|m| args["module_id"] == json!(m.id) && m.gone_s > now_s);

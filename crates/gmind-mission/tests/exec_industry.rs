@@ -1023,6 +1023,41 @@ mod creche_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn take_all_goes_on_past_three_assemblies_until_the_ship_is_full() {
+        let ids = ["keeper-1", "keeper-2", "keeper-3", "keeper-4", "keeper-5", "keeper-6"];
+        let steps = parse_mission_str(r#"[{"do": "creche_exit", "take_all": true}]"#).unwrap();
+        let new_game = || {
+            let finds = ids.iter().enumerate().map(|(n, id)| {
+                let at = [3_000.0 + 400.0 * n as f64, 0.0, 800.0];
+                Find { outside: vec![("Thruster", "y-"), (BOOSTER, "y-")], ..assembly(id, "Keeper", at, vec![(LEAP, 1)]) }
+            });
+            wakes_up(finds.collect())
+        };
+        // How many merge before the game answers that the joints would not hold.
+        for holds in [6, 4] {
+            let mut game = new_game();
+            game.outfit.as_mut().unwrap().refusal_by_id =
+                ids[holds..].iter().map(|id| (*id, "CreationError_MergePastCritical")).collect();
+            Box::pin(run_mission(&mut game, &steps, &options())).await.unwrap();
+            assert!(is_out(&game), "ended {:?}", game.ship.position);
+            assert_eq!(working(&game).2, holds, "the boosters are back on");
+            assert_eq!(game.outfit.unwrap().merged.len(), holds);
+            let docks = game.ship.mock.history();
+            let docks = docks.iter().filter(|call| {
+                call.command == "dock" && call.arguments["ball_id"].as_str().is_some_and(|id| id.starts_with("keeper"))
+            });
+            assert_eq!(docks.count(), 6.min(holds + 1), "one refusal is enough");
+        }
+
+        // With a full hold nothing can come off, and the ship leaves with what it has.
+        let mut game = new_game();
+        game.outfit.as_mut().unwrap().hold_is_full = true;
+        Box::pin(run_mission(&mut game, &steps, &options())).await.unwrap();
+        assert!(is_out(&game) && working(&game).1 > 0, "ended {:?}", game.ship.position);
+        assert!((1..6).contains(&game.outfit.unwrap().merged.len()));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn take_all_at_exterior_limit_docks_with_none_and_flies_on_while_trimmable_hull_merges_cleanly() {
         let assembly_docks = |game: &CrecheGame| -> Vec<String> {
             game.ship

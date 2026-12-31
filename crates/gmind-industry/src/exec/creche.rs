@@ -39,11 +39,15 @@ const DEFAULT_EXTERIOR_MODULE_LIMIT: usize = 15;
 /// Free exterior slots to keep open before docking with another Keeper Assembly by proactively
 /// trimming offline exterior junk (aft-held dead modules and offline non-propulsion modules).
 const PRE_MERGE_EXTERIOR_HEADROOM: usize = 5;
-/// How many of the Keeper's Assemblies to try. One brought no Leap where the next one brought two.
+/// How many of the Keeper's Assemblies to try for a drive kit. One brought no Leap where the next one brought
+/// two. With `take_all` the ship goes on until none is left or it has no room for another.
 const ASSEMBLIES: usize = 3;
+/// What the game answers to a merge that would make the ship too big or too heavy for its joints. The next
+/// Assembly gets the same answer.
+const SHIP_IS_FULL: [&str; 3] = ["MergeModuleCeiling", "MergeOverSizeCeiling", "MergePastCritical"];
 /// Time budget for outfitting before leaving under sublight (default vs `take_all`).
 const OUTFIT_TIMEOUT: Duration = Duration::from_secs(300);
-const OUTFIT_TIMEOUT_TAKE_ALL: Duration = Duration::from_secs(600);
+const OUTFIT_TIMEOUT_TAKE_ALL: Duration = Duration::from_secs(1_800);
 const SIGHT_M: f64 = 30_000.0;
 const LOOT_REACH_M: f64 = 2_300.0;
 pub const POINT_GAP_M: f64 = 100.0;
@@ -680,7 +684,10 @@ async fn outfit(
     let mut way_in = Way::new(&ways.into, ways);
     let mut tried = HashSet::new();
     let mut attempts = 0usize;
+    let most = if take_all { usize::MAX } else { ASSEMBLIES };
+    let of_most = if take_all { String::new() } else { format!(" of {ASSEMBLIES}") };
     let mut refused = String::new();
+    let mut is_full = false;
     let initial = Kit::of(client).await?;
     let outfit_line = if take_all {
         "Outfitting from all reachable Keeper Assemblies and Cargo Containers."
@@ -761,6 +768,18 @@ async fn outfit(
                 budget = exterior_budget(client).await?;
             }
         }
+        if take_all && lacking.is_none() && budget.free_now() < PRE_MERGE_EXTERIOR_HEADROOM {
+            let removed = stow_spares(client, PRE_MERGE_EXTERIOR_HEADROOM - budget.free_now(), ctx).await?;
+            if removed > 0 {
+                note(
+                    ctx,
+                    "stow_spares",
+                    json!({"removed": removed, "before": budget.current, "limit": budget.limit}),
+                    &format!("Took {removed} Leap Boosters and Headlights into the hold to make room for another merge."),
+                );
+                budget = exterior_budget(client).await?;
+            }
+        }
         let at_exterior_limit = budget.free_now() == 0;
         if at_exterior_limit {
             note(
@@ -779,16 +798,16 @@ async fn outfit(
         }
         let timed_out = started.elapsed() >= deadline;
         let assembly =
-            if at_exterior_limit || attempts >= ASSEMBLIES || tried.len() >= ASSEMBLIES * 4 || timed_out {
+            if at_exterior_limit || is_full || attempts >= most || tried.len() >= most.saturating_mul(4) || timed_out {
                 None
             } else {
                 let attempt = attempts + 1;
                 let line = match lacking {
                     Some(missing) => format!(
-                        "The ship has no {missing} yet, so it looks for Keeper Assembly {attempt} of {ASSEMBLIES}."
+                        "The ship has no {missing} yet, so it looks for Keeper Assembly {attempt}{of_most}."
                     ),
                     None => format!(
-                        "Looking for Keeper Assembly {attempt} of {ASSEMBLIES} to collect more drives."
+                        "Looking for Keeper Assembly {attempt}{of_most} to collect more drives."
                     ),
                 };
                 note(
@@ -796,7 +815,7 @@ async fn outfit(
                     "assembly",
                     json!({
                         "attempt": attempt,
-                        "max_attempts": ASSEMBLIES,
+                        "max_attempts": (!take_all).then_some(ASSEMBLIES),
                         "lacking": lacking,
                         "elapsed_s": started.elapsed().as_secs(),
                         "take_all": take_all,
@@ -826,7 +845,7 @@ async fn outfit(
                 "stage": "assembly_found",
                 "detail": {
                     "attempt": attempts + 1,
-                    "max_attempts": ASSEMBLIES,
+                    "max_attempts": (!take_all).then_some(ASSEMBLIES),
                     "assembly": assembly,
                 }
             }),
@@ -856,6 +875,7 @@ async fn outfit(
         );
         let ceiling_refused = merged.as_ref().err().is_some_and(|why| is_exterior_ceiling_error(why));
         if let Err(why) = merged {
+            is_full = take_all && SHIP_IS_FULL.iter().any(|code| why.contains(code));
             refused = format!("; {why}");
         }
         if !non_countable {
@@ -1042,6 +1062,31 @@ async fn free_exterior_modules_for_merge_opts(
     Ok(removed)
 }
 
+/// Takes boosters and Headlights off the ship into its hold until `wanted` exterior places are free or the hold
+/// is full, or none when there are too few of them for that. [`fit_boosters`] puts the boosters back after the
+/// last merge.
+async fn stow_spares(client: &mut impl GhostClient, wanted: usize, ctx: &mut ExecContext<'_>) -> Result<usize> {
+    let mut spares = modules(client).await?;
+    spares.retain(|m| is_exterior_module(m) && (m["type_name"] == "Headlight" || is_booster_type(&m["type_name"])));
+    if spares.len() < wanted {
+        return Ok(0);
+    }
+    spares.sort_by_key(|module| is_booster_type(&module["type_name"]));
+    for (removed, spare) in spares[..wanted].iter().enumerate() {
+        match take_off(client, &spare["module_id"], ctx).await {
+            Err(err)
+                if err.is::<crate::exec::escape::Interrupted>()
+                    || crate::exec::escape::stop_asked(ctx.options).is_some() =>
+            {
+                return Err(err);
+            }
+            Err(_) => return Ok(removed),
+            Ok(()) => {}
+        }
+    }
+    Ok(wanted)
+}
+
 /// Merges the ship with an Assembly, and returns once its modules work or why it cannot be.
 pub async fn merge(
     client: &mut impl GhostClient,
@@ -1105,7 +1150,10 @@ pub async fn merge(
             .or_else(|| preview["refusal_code"].as_str().filter(|s| !s.trim().is_empty()))
             .unwrap_or("the game does not merge them");
         let reason = match preview["refusal_code"].as_str().filter(|s| !s.trim().is_empty()) {
-            Some(code) if is_exterior_ceiling_preview(&preview) && !is_exterior_ceiling_error(text) => {
+            Some(code)
+                if (is_exterior_ceiling_preview(&preview) && !is_exterior_ceiling_error(text))
+                    || (text != code && SHIP_IS_FULL.iter().any(|full| code.contains(full))) =>
+            {
                 format!("{text} ({code})")
             }
             _ => text.to_owned(),

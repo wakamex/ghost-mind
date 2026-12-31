@@ -744,7 +744,7 @@ pub enum Step {
         /// Thruster, Leap, and working Leap Booster (default `false`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         require_leap: Option<bool>,
-        /// When `true`, merge with every reachable Keeper Assembly (up to 3) and loot every
+        /// When `true`, merge with every reachable Keeper Assembly until the ship has no room for another, and loot every
         /// Cargo Container in sight, fitting as many Leaps and Leap Boosters as ports and cells
         /// allow and carrying the rest out in cargo.
         #[serde(default, skip_serializing_if = "Option::is_none")]
