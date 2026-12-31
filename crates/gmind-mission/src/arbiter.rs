@@ -1434,7 +1434,10 @@ impl EscapeMode {
         let is_needed = self.is_needed(world, base_hull, &options.limits);
         // Getting away from players who did nothing needs no shade when a goal flies on.
         let ends_anywhere = self.stepped_aside && self.recoverable && self.goal_flies_on;
-        let goes_on = self.active && !ends_anywhere && !world.is_held_still();
+        // A ship at rest in shade has got there, and cools down where it is.
+        let rests_in_shade =
+            world.snap.is_shaded(options.limits.sunlit_k) && world.snap.speed < AT_REST_MPS && !world.ws.leaping;
+        let goes_on = self.active && !ends_anywhere && !rests_in_shade && !world.is_held_still();
         if is_needed || (goes_on && leads_to_shade(&world.chain_state)) {
             let has_aggressors = is_hunted || !world.snap.aggressors.is_empty();
             let is_attacked = has_aggressors
@@ -5286,6 +5289,37 @@ pub(crate) mod tests {
                 _ => None,
             };
             assert_eq!(proposals.iter().find_map(flies), Some((point, leaps)), "coasts {coasts_m} m");
+        }
+    }
+
+    #[test]
+    fn an_escape_is_over_in_the_shade_where_the_ship_rests_and_not_in_one_farther_away() {
+        let mut world = hot_world();
+        let mut plan = evaluate_backup_decision(&world.ws).1.unwrap();
+        plan.primitive = BackupPrimitive::Shade {
+            occluder_ball_id: "rock-1".into(),
+            point: [43_000.0, 0.0, 0.0],
+            use_leap: true,
+            from_atlas_fallback: false,
+            in_kill_zone: false,
+            despawnable: false,
+            undock_first: false,
+        };
+        world.chain_state = ChainState::Closed { best_backup: plan, reason: String::new() };
+        world.fitted_leap_id = Some("9".into());
+        let mut escape = EscapeMode::default();
+        let mut flies = |world: &ArbiterWorld| match escape.tick(world, 0.0, &RunOptions::default()) {
+            EscapeTick::Active { proposals, .. } => {
+                Some(proposals.iter().any(|order| matches!(order.command, ShipCommand::FlyToPoint { .. })))
+            }
+            _ => None,
+        };
+        assert_eq!(flies(&world), Some(true), "hot in the sun");
+        // It has come to rest in the shade of something else, and is still hot inside.
+        (world.snap.external_k, world.snap.speed, world.snap.heat_triggered) = (2.7, 0.0, true);
+        for (at_s, internal_k, still_flies) in [(60, 478.0, Some(false)), (90, 371.0, Some(false)), (300, 20.0, None)] {
+            (world.now_ms, world.snap.internal_k, world.ws.internal_k) = (at_s * 1_000, internal_k, internal_k);
+            assert_eq!(flies(&world), still_flies, "{internal_k} K inside");
         }
     }
 
