@@ -2191,8 +2191,8 @@ mod tests {
             .collect();
         assert_eq!(unboosted_off, vec![31, 32]);
 
-        // Linked Leap (10) is NOT the one parse_fitted_modules names (12, the last online Leap):
-        // trim offlines 11 and 12, returns 10, and LeapLeg activates 10 (still online, never 12).
+        // Linked Leap (12) is NOT the one parse_fitted_modules names (10, the first online Leap):
+        // trim offlines 10 and 11, returns 12, and LeapLeg activates 12 (still online, never 10).
         let modules_3 = json!({"modules": [
             {"module_id": 10, "type_name": "Leap", "online": true},
             {"module_id": 11, "type_name": "Leap", "online": true},
@@ -2200,15 +2200,15 @@ mod tests {
             {"module_id": 20, "type_name": "Leap Booster", "online": true},
         ]});
         let parsed = ghost_world::wire::parse_fitted_modules(&modules_3);
-        assert_eq!(parsed.leap_module_id, Some(json!(12)), "fixture expects parse_fitted_modules to pick last Leap");
-        let mut linked_first = gmind_client::MockClient::new();
-        linked_first.set_default("list_modules", modules_3);
-        linked_first.push_reply("list_module_links", json!({"modules": [{"module_id": 20, "role": "linked"}]}));
-        linked_first.push_reply("list_module_links", json!({"modules": []}));
-        linked_first.push_reply("list_module_links", json!({"modules": []}));
-        linked_first.set_default("set_module_online", json!({"ok": true}));
-        linked_first.set_default("get_ship_stats", json!({"sections": []}));
-        linked_first.set_default(
+        assert_eq!(parsed.leap_module_id, Some(json!(10)), "fixture expects parse_fitted_modules to pick first Leap");
+        let mut linked_last = gmind_client::MockClient::new();
+        linked_last.set_default("list_modules", modules_3);
+        linked_last.push_reply("list_module_links", json!({"modules": []}));
+        linked_last.push_reply("list_module_links", json!({"modules": []}));
+        linked_last.push_reply("list_module_links", json!({"modules": [{"module_id": 20, "role": "linked"}]}));
+        linked_last.set_default("set_module_online", json!({"ok": true}));
+        linked_last.set_default("get_ship_stats", json!({"sections": []}));
+        linked_last.set_default(
             "get_ship_state",
             json!({
                 "in_space": true, "ball_id": "self-1", "position": [0.0, 0.0, 0.0],
@@ -2216,33 +2216,33 @@ mod tests {
                 "speed": 0.0, "max_speed": 60.0
             }),
         );
-        linked_first.set_default(
+        linked_last.set_default(
             "get_flight_input",
             json!({"forward": [1.0, 0.0, 0.0], "guided": {"flight": "fly_to"}}),
         );
-        linked_first.set_default("look_around", json!({"looks": [{"name": "ahead", "direction": [1.0, 0.0, 0.0], "distance": null}]}));
-        linked_first.set_default("fly_to", json!({"ok": true}));
-        linked_first.set_default("activate_module", json!({"ok": true}));
-        let trim_3 = trim_extra_online_leaps(&mut linked_first, Some("self-1"), &opts).await;
+        linked_last.set_default("look_around", json!({"looks": [{"name": "ahead", "direction": [1.0, 0.0, 0.0], "distance": null}]}));
+        linked_last.set_default("fly_to", json!({"ok": true}));
+        linked_last.set_default("activate_module", json!({"ok": true}));
+        let trim_3 = trim_extra_online_leaps(&mut linked_last, Some("self-1"), &opts).await;
         let chosen = trim_3.leap_id.or(parsed.leap_module_id).unwrap();
-        assert_eq!(chosen, json!(10), "must choose the still-online linked Leap 10, not offlined 12");
-        let mut leg = LeapLeg::toward(&mut linked_first, chosen, [20_000.0, 0.0, 0.0], 50.0, &opts).await;
-        let _ = leg.look(&mut linked_first).await.unwrap();
-        let _ = leg.look(&mut linked_first).await.unwrap();
-        let offlined_3: Vec<u64> = linked_first
+        assert_eq!(chosen, json!(12), "must choose the still-online linked Leap 12, not offlined 10");
+        let mut leg = LeapLeg::toward(&mut linked_last, chosen, [20_000.0, 0.0, 0.0], 50.0, &opts).await;
+        let _ = leg.look(&mut linked_last).await.unwrap();
+        let _ = leg.look(&mut linked_last).await.unwrap();
+        let offlined_3: Vec<u64> = linked_last
             .history()
             .iter()
             .filter(|c| c.command == "set_module_online" && c.arguments["online"] == false)
             .filter_map(|c| c.arguments["module_id"].as_u64())
             .collect();
-        assert_eq!(offlined_3, vec![11, 12]);
-        let activated: Vec<u64> = linked_first
+        assert_eq!(offlined_3, vec![10, 11]);
+        let activated: Vec<u64> = linked_last
             .history()
             .iter()
             .filter(|c| c.command == "activate_module")
             .filter_map(|c| c.arguments["module_id"].as_u64())
             .collect();
-        assert_eq!(activated, vec![10], "activated module must be the still-online linked Leap 10");
+        assert_eq!(activated, vec![12], "activated module must be the still-online linked Leap 12");
 
         // When no booster links are reported, trim caches the result in Kept and does not re-query
         // list_modules / list_module_links on subsequent legs until online_leaps changes.

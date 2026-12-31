@@ -3233,10 +3233,17 @@ pub(crate) async fn execute_arbiter_command(
             });
             order_flight(client, flight).await
         }
-        ShipCommand::DeactivateLeap => match &world.fitted_leap_id {
-            Some(id) => client.call("deactivate_module", json!({"module_id": id})).await,
-            None => Ok(Value::Null),
-        },
+        ShipCommand::DeactivateLeap => {
+            let leap_id = crate::exec::leap::kept_online_leap_id(
+                client,
+                world.snap.ship_ball_id.as_deref(),
+                world.fitted_leap_id.clone(),
+            );
+            match leap_id {
+                Some(id) => client.call("deactivate_module", json!({"module_id": id})).await,
+                None => Ok(Value::Null),
+            }
+        }
         ShipCommand::EscapeCast => {
             let label = Box::pin(cast_away(client, &world.ws, options)).await?;
             let _ = client.call("stop", json!({})).await;
@@ -7912,5 +7919,143 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deactivate_leap_targets_the_first_online_leap_that_flight_starts() {
+        // Proof for #80: with three online Leaps (101, 102, 103), parse_fitted_modules,
+        // parse_abilities, and resolve_ability all name the first online Leap (101), and the
+        // arbiter's DeactivateLeap deactivates that same started Leap (or the sole trimmed
+        // online Leap recorded in Kept::online_leaps when a stale cache still holds 101).
+        let mods = json!({
+            "modules": [
+                {"module_id": 100, "type_name": "Leap", "online": false},
+                {"module_id": 101, "type_name": "Leap", "online": true},
+                {"module_id": 102, "type_name": "Leap", "online": true},
+                {"module_id": 103, "type_name": "Leap", "online": true},
+                {"module_id": 201, "type_name": "Leap Booster", "online": true}
+            ]
+        });
+        let abilities = json!({
+            "ship_powered": true,
+            "modules": [
+                {"module_id": 100, "name": "Leap", "online": false, "abilities": []},
+                {"module_id": 101, "name": "Leap", "online": true, "abilities": [
+                    {"ability": "activate_effect", "usable": true}
+                ]},
+                {"module_id": 102, "name": "Leap", "online": true, "abilities": [
+                    {"ability": "activate_effect", "usable": true}
+                ]},
+                {"module_id": 103, "name": "Leap", "online": true, "abilities": [
+                    {"ability": "activate_effect", "usable": true}
+                ]}
+            ]
+        });
+
+        let parsed_mods = ghost_world::wire::parse_fitted_modules(&mods);
+        let parsed_ab = ghost_world::wire::parse_abilities(&abilities);
+
+        let mut client = MockClient::new();
+        client.set_default("list_abilities", abilities);
+        client.set_default("list_modules", mods);
+        client.set_default("deactivate_module", json!({"issued": true}));
+        let resolved = crate::resolve_ability(&mut client, "Leap").await.unwrap();
+
+        assert_eq!(parsed_mods.leap_module_id, Some(json!(101)));
+        assert_eq!(parsed_ab.leap_module_id, Some(json!(101)));
+        assert_eq!(resolved.module_id, Some(json!(101)));
+
+        let mut world = world_of(ship_at_rest());
+        world.fitted_leap_id = parsed_mods.leap_module_id;
+        let opts = RunOptions::default();
+        execute_arbiter_command(&mut client, &world, &ShipCommand::DeactivateLeap, 0.0, &opts)
+            .await
+            .unwrap();
+        let deactivated: Vec<Value> = client
+            .history()
+            .iter()
+            .filter(|c| c.command == "deactivate_module")
+            .map(|c| c.arguments["module_id"].clone())
+            .collect();
+        assert_eq!(
+            deactivated,
+            vec![json!(101)],
+            "DeactivateLeap must stop the same first online Leap that resolve_ability started"
+        );
+
+        // When trim_extra_online_leaps offlined 101 and 102 leaving only 103 in Kept::online_leaps
+        // while world.fitted_leap_id is still cached as 101, DeactivateLeap stops 103.
+        struct KeptMockClient {
+            inner: MockClient,
+            kept: gmind_client::Kept,
+        }
+        impl GhostClient for KeptMockClient {
+            type Beside = <MockClient as GhostClient>::Beside;
+            async fn beside(&self) -> Result<Self::Beside> {
+                self.inner.beside().await
+            }
+            async fn call(&mut self, command: &str, arguments: Value) -> Result<Value> {
+                self.inner.call(command, arguments).await
+            }
+            fn kept(&mut self) -> Option<gmind_client::KeptGuard<'_>> {
+                Some(gmind_client::KeptGuard::Borrowed(&mut self.kept))
+            }
+            fn since_landing(&self) -> Option<std::time::Duration> {
+                self.inner.since_landing()
+            }
+            fn recent_events(&self, name: &str, within: std::time::Duration) -> Option<Vec<Value>> {
+                self.inner.recent_events(name, within)
+            }
+            fn set_harmless(&self, ships: std::collections::HashSet<String>) {
+                self.inner.set_harmless(ships);
+            }
+            fn is_in_front(&self) -> Option<bool> {
+                self.inner.is_in_front()
+            }
+            fn holds_lease(&self) -> bool {
+                self.inner.holds_lease()
+            }
+            async fn try_claim(&mut self, controller_id: &str, ttl_seconds: u32) -> Result<Value> {
+                self.inner.try_claim(controller_id, ttl_seconds).await
+            }
+            async fn release(&mut self) -> Result<()> {
+                self.inner.release().await
+            }
+            async fn wait_event(
+                &mut self,
+                names: &[&str],
+                timeout: std::time::Duration,
+            ) -> Result<Option<Value>> {
+                self.inner.wait_event(names, timeout).await
+            }
+        }
+        let mut trimmed_inner = MockClient::new();
+        trimmed_inner.set_default("deactivate_module", json!({"issued": true}));
+        let kept = gmind_client::Kept {
+            online_leaps: Some(("self-1".to_string(), vec![103])),
+            ..gmind_client::Kept::default()
+        };
+        let mut trimmed_client = KeptMockClient { inner: trimmed_inner, kept };
+        execute_arbiter_command(
+            &mut trimmed_client,
+            &world,
+            &ShipCommand::DeactivateLeap,
+            0.0,
+            &opts,
+        )
+        .await
+        .unwrap();
+        let trimmed_deactivated: Vec<Value> = trimmed_client
+            .inner
+            .history()
+            .iter()
+            .filter(|c| c.command == "deactivate_module")
+            .map(|c| c.arguments["module_id"].clone())
+            .collect();
+        assert_eq!(
+            trimmed_deactivated,
+            vec![json!(103)],
+            "DeactivateLeap must respect Kept::online_leaps when a trim offlined cached 101"
+        );
     }
 }

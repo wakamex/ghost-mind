@@ -4763,14 +4763,8 @@ async fn escape_with_three_untrimmed_leaps_activates_without_trim_rpcs() {
 
     let mut game = game_beside_an_armilla();
     let mut modules = game.fitted();
-    modules.insert(
-        0,
-        json!({"module_id": 902, "name": "Leap", "type_name": "Leap", "online": true}),
-    );
-    modules.insert(
-        0,
-        json!({"module_id": 901, "name": "Leap", "type_name": "Leap", "online": true}),
-    );
+    modules.push(json!({"module_id": 901, "name": "Leap", "type_name": "Leap", "online": true}));
+    modules.push(json!({"module_id": 902, "name": "Leap", "type_name": "Leap", "online": true}));
     game.mock.set_default("list_modules", json!({"modules": modules}));
 
     let signals = Arc::clone(&game.signals);
@@ -4945,7 +4939,7 @@ async fn escape_after_trim_and_after_detached_leap_uses_online_leap_immediately(
     }
 
     // Case 1: travel trims 901 & 902 off (keeping linked 102), attack starts immediately while
-    // session module cache still lists 902 last.
+    // session module cache still lists 901 first.
     {
         let mut game = game_beside_an_armilla();
         let begins = game.position;
@@ -4955,12 +4949,12 @@ async fn escape_after_trim_and_after_detached_leap_uses_online_leap_immediately(
             .position(|m| m["module_id"] == json!(102))
             .unwrap();
         modules.insert(
-            at + 1,
-            json!({"module_id": 901, "type_name": "Leap", "online": true, "slot_online": true}),
+            at,
+            json!({"module_id": 902, "type_name": "Leap", "online": true, "slot_online": true}),
         );
         modules.insert(
-            at + 2,
-            json!({"module_id": 902, "type_name": "Leap", "online": true, "slot_online": true}),
+            at,
+            json!({"module_id": 901, "type_name": "Leap", "online": true, "slot_online": true}),
         );
         game.attackers = vec![];
         game.corruption = None;

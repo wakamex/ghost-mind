@@ -100,6 +100,7 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
     summary.stranded = !arr.is_empty() && !cast_gear && !has_leap_pair;
 
     let mut online_leap_engine = false;
+    let mut exact_leap_id = false;
     for m in arr {
         let ty = m["type_name"].as_str().or_else(|| m["name"].as_str()).unwrap_or("");
         let online = m["online"].as_bool().unwrap_or(true);
@@ -111,8 +112,10 @@ pub fn parse_fitted_modules(modules_val: &Value) -> FittedModulesSummary {
             if let Some(mid_u64) = m["module_id"].as_u64() {
                 summary.online_leap_ids.push(mid_u64);
             }
-            if summary.leap_module_id.is_none() || ty.eq_ignore_ascii_case("Leap") {
+            let exact = ty.eq_ignore_ascii_case("Leap");
+            if mid.is_some() && (summary.leap_module_id.is_none() || (!exact_leap_id && exact)) {
                 summary.leap_module_id = mid.clone();
+                exact_leap_id = exact;
             }
         }
         if online && is_mining_beam_name(ty) && summary.laser_module_id.is_none() {
@@ -237,6 +240,7 @@ pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
     };
 
     let mut found_leap = false;
+    let mut exact_leap_id = false;
     for entry in arr {
         let name = entry["name"]
             .as_str()
@@ -264,8 +268,11 @@ pub fn parse_abilities(abilities_val: &Value) -> AbilitiesSummary {
             summary.leap_usable |= abilities.into_iter().flatten().any(|a| {
                 a["ability"] == "activate_effect" && (a["usable"] == true || a["reason"] == "active")
             });
-            if summary.leap_module_id.is_none() || name.eq_ignore_ascii_case("Leap") {
-                summary.leap_module_id = entry.get("module_id").filter(|v| !v.is_null()).cloned();
+            let mid = entry.get("module_id").filter(|v| !v.is_null()).cloned();
+            let exact = name.eq_ignore_ascii_case("Leap");
+            if mid.is_some() && (summary.leap_module_id.is_none() || (!exact_leap_id && exact)) {
+                summary.leap_module_id = mid;
+                exact_leap_id = exact;
             }
         }
     }
@@ -462,5 +469,40 @@ mod tests {
         assert!(parsed.has_online_leap);
         assert_eq!(parsed.online_boosters, 1);
         assert!(parsed.estimated_leap_speed_mps >= 1_000.0, "{parsed:?}");
+    }
+
+    #[test]
+    fn multiple_online_leaps_keep_the_first_online_leap() {
+        let mods = json!({
+            "modules": [
+                {"module_id": 1000, "type_name": "Leap", "online": false},
+                {"module_id": 1001, "type_name": "Leap", "online": true},
+                {"module_id": 1002, "type_name": "Leap", "online": true},
+                {"module_id": 1003, "type_name": "Leap", "online": true},
+                {"module_id": 2001, "type_name": "Leap Booster", "online": true}
+            ]
+        });
+        let parsed = parse_fitted_modules(&mods);
+        assert_eq!(parsed.leap_module_id, Some(json!(1001)));
+        assert_eq!(parsed.online_leap_ids, vec![1001, 1002, 1003]);
+
+        let abilities = json!({
+            "ship_powered": true,
+            "modules": [
+                {"module_id": 1000, "name": "Leap", "online": false, "abilities": []},
+                {"module_id": 1001, "name": "Leap", "online": true, "abilities": [
+                    {"ability": "activate_effect", "usable": true}
+                ]},
+                {"module_id": 1002, "name": "Leap", "online": true, "abilities": [
+                    {"ability": "activate_effect", "usable": true}
+                ]},
+                {"module_id": 1003, "name": "Leap", "online": true, "abilities": [
+                    {"ability": "activate_effect", "usable": true}
+                ]}
+            ]
+        });
+        let ab = parse_abilities(&abilities);
+        assert_eq!(ab.leap_module_id, Some(json!(1001)));
+        assert!(ab.leap_usable);
     }
 }
