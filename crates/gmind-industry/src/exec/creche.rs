@@ -1662,8 +1662,27 @@ pub async fn leave(
                         }),
                         "Clearing Creche exit mouth sublight, then Leaping across overheating sunlight.",
                     );
-                    let mut way = Way::with_gap(interior, ways, gap_m);
-                    while way.go_on(client, ctx).await? {}
+                    // One planned route to the mouth, because a fixed point on the way can lie too near to a wall
+                    // for a wide ship.
+                    let planned = match ctx.options.detour_hook {
+                        Some(_) => fly_planned(client, mouth, gap_m, ctx).await?,
+                        None => Flight::Unplanned,
+                    };
+                    let why = match planned {
+                        Flight::Flown(_) => None,
+                        Flight::Unplanned => Some("no plan".to_owned()),
+                        Flight::NoWay(why) => Some(why),
+                    };
+                    if let Some(why) = why {
+                        note(
+                            ctx,
+                            "leave_plan",
+                            json!({"outcome": "no_way", "reason": &why}),
+                            &format!("No planned route to the exit mouth ({why}); flying by the known points."),
+                        );
+                        let mut way = Way::with_gap(interior, ways, gap_m);
+                        while way.go_on(client, ctx).await? {}
+                    }
                     crate::exec::nav::travel_point_multihop(client, final_exit, gap_m, ctx).await?;
                     return Ok(());
                 }

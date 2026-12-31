@@ -1837,6 +1837,79 @@ mod creche_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_with_a_leap_flies_the_planned_route_to_the_exit_mouth_and_not_by_the_known_points() {
+        // The exit leg is 15 km in 666 K sunlight, so the ship goes to the mouth first and Leaps from there.
+        let mut game = wakes_up(vec![]);
+        game.outfit = None;
+        let start = game.ship.position;
+        let at = |x: f64, y: f64| add(start, [x, y, 0.0]);
+        let (beside_wall, round_it, mouth, exit) = (at(-600.0, 500.0), at(300.0, 500.0), at(0.0, 1_000.0), at(0.0, 16_000.0));
+        game.ship.rock = Some(([start[0] - 500.0, start[1], start[2]], 300.0));
+        (game.ship.sun_k, game.ship.sunny_k, game.ship.shade_k) = (666.0, 120.0, 2.7);
+        let reply = |reply| serde_json::to_string(&reply).unwrap();
+        let path = reply(gmind_mission::DetourReply::RockPath { waypoints: vec![round_it, mouth], turn_radii_m: None });
+        let clear = reply(gmind_mission::DetourReply::Clear);
+        // The hook plans the way that it is asked for first, and finds everything after it clear.
+        let (hook, asked) = noting_hook("plan", &path, &clear);
+        let opts = RunOptions { detour_hook: Some(hook), ..options() };
+        *opts.last_sunlit_k.lock().unwrap() = Some((game.ship.system_id(), start, 666.0));
+        let ways = Ways { out: vec![beside_wall, mouth, exit], ..Ways::default() };
+        leave(&mut game, &ways, POINT_GAP_M, true, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+        let goals = asked();
+        let to_mouth = goals.iter().filter(|goal| norm(sub(**goal, mouth)) < 1.0).count();
+        assert!(norm(sub(goals[0], mouth)) < 1.0 && to_mouth == 1, "asked for the ways to {goals:?}");
+        let turns: Vec<_> = game.ship.flown_from.iter().map(|(_, from)| *from).collect();
+        assert!(turns.iter().all(|from| norm(sub(*from, beside_wall)) > 500.0), "flew by the known point: {turns:?}");
+        let leapt_from: Vec<_> = game.ship.engaged.iter().map(|(_, from)| norm(sub(*from, mouth))).collect();
+        assert!(leapt_from.first().is_some_and(|m| *m < 1_000.0), "Leapt {leapt_from:?} m from the mouth");
+        assert!(norm(sub(game.ship.position, exit)) < 1_000.0, "ended {:?}", game.ship.position);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_with_a_leap_flies_by_the_known_points_when_the_hook_has_no_route_to_the_exit_mouth() {
+        for (name, reply) in [
+            ("clear", gmind_mission::DetourReply::Clear),
+            ("unknown", gmind_mission::DetourReply::UnknownSite),
+        ] {
+            // The deck stands between the bay and the mouth.
+            let mut game = wakes_up(vec![]);
+            (game.outfit, game.ship.position) = (None, there(BAY));
+            (game.ship.sun_k, game.ship.sunny_k, game.ship.shade_k) = (666.0, 120.0, 2.7);
+            game.ship.rock = Some((there([3_500.0, 600.0, 800.0]), 300.0));
+            let reply = serde_json::to_string(&reply).unwrap();
+            let (hook, asked) = noting_hook(name, &reply, &reply);
+            let opts = RunOptions { detour_hook: Some(hook), ..options() };
+            *opts.last_sunlit_k.lock().unwrap() = Some((game.ship.system_id(), there(BAY), 666.0));
+            let ways = Ways { out: WAY_OUT.map(there).to_vec(), ..Ways::default() };
+            leave(&mut game, &ways, POINT_GAP_M, true, &mut ExecContext::new(0.0, &opts)).await.unwrap();
+            asked();
+            assert!(norm(sub(game.ship.position, there(WAY_OUT[2]))) < 1_000.0, "{name}: {:?}", game.ship.position);
+        }
+    }
+
+    /// A hook with one answer to its first query and one to all others, and the places it was asked the way to.
+    #[cfg(unix)]
+    fn noting_hook(name: &str, first: &str, then: &str) -> (gmind_mission::WaypointDetourHook, impl Fn() -> Vec<Vec3>) {
+        let file = std::env::temp_dir().join(format!("gmind-asked-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let at = file.display();
+        let script = format!("[ -e {at} ] && say='{then}' || say='{first}'; {{ cat; echo; }} >> {at}; echo \"$say\"");
+        let hook = gmind_mission::WaypointDetourHook {
+            command: vec!["sh".into(), "-c".into(), script],
+            timeout: Duration::from_secs(5),
+        };
+        let asked = move || {
+            let lines = std::fs::read_to_string(&file).unwrap();
+            let _ = std::fs::remove_file(&file);
+            let queries = lines.lines().filter(|line| !line.is_empty());
+            queries.map(|line| parse_vec3(&serde_json::from_str::<Value>(line).unwrap()["to"]).unwrap()).collect()
+        };
+        (hook, asked)
+    }
+
     /// Builds a rotated, shifted Creche 01 game backed by the built-in `known_way("Creche 01")`
     /// plan (no overlay coordinates required).
     fn creche_01_game(respawn_local: Vec3, finds: Vec<Find>) -> CrecheGame {
