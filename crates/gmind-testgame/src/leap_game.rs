@@ -272,6 +272,8 @@ pub struct Printer {
     pub recipes: Vec<u64>,
     pub runs: Vec<u64>,
     pub collected: Vec<f64>,
+    /// When a finished job was fitted straight onto the hull via `install_module` (`item_id = -PRINTER_ID`).
+    pub fitted: Vec<f64>,
     /// How much D-Fuel it has made, which all lies in the hold.
     pub fuel_kg: f64,
     /// When set, `start_job` consumes inputs and `collect_output` credits outputs here, and `list_cargo` reports it.
@@ -279,6 +281,12 @@ pub struct Printer {
 }
 
 impl Printer {
+    fn finish_direct_fit(&mut self, now_s: f64) {
+        if self.job.take_if(|(_, done_s)| now_s >= *done_s).is_some() {
+            self.fitted.push(now_s);
+        }
+    }
+
     fn reply(&mut self, command: &str, args: &Value, now_s: f64) -> Option<Result<Value>> {
         let job_s = self.job_s?;
         let refused = |why: &str| Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
@@ -3568,10 +3576,15 @@ impl LeapGame {
     }
 
     fn answer(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        let direct_printer_fit = command == "install_module"
+            && arguments["item_id"].as_i64() == Some(-(PRINTER_ID as i64));
         let mut told = match self.reply(command, &arguments) {
             Some(reply) => reply,
             None => self.mock.answer(command, arguments),
         };
+        if direct_printer_fit && told.is_ok() {
+            self.printer.borrow_mut().finish_direct_fit(self.time_s);
+        }
         let debris = self.refiner.as_ref().map_or(0, |refiner| refiner.debris);
         if let (Ok(hold), "list_cargo", 1..) = (&mut told, command, debris) {
             let stack = json!({"item_id": 9_001, "type_name": "Debris", "quantity": debris, "volume": 0.15});

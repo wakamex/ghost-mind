@@ -17,6 +17,7 @@ pub fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckEntry> {
             target_batches,
             completed_batches,
             batch_started,
+            fit,
             leave,
             in_flight,
             rest,
@@ -35,6 +36,7 @@ pub fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckEntry> {
                     runs: total_runs,
                     keep: keep.clone(),
                     leaves_in_machine: *leave,
+                    fit: *fit,
                     leave: *leave,
                 });
             }
@@ -51,6 +53,7 @@ pub fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckEntry> {
                         target_batches,
                         completed_batches,
                         batch_started,
+                        fit,
                         leave,
                         in_flight,
                         rest,
@@ -107,6 +110,7 @@ pub fn collect_craft_checks_from_goal(goal: &GoalKind) -> Vec<CraftCheckEntry> {
                                 runs: total_runs,
                                 keep: keep.clone(),
                                 leaves_in_machine,
+                                fit: *fit,
                                 leave: *leave,
                             });
                         }

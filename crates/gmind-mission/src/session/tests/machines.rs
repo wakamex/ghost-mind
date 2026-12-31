@@ -661,7 +661,10 @@ async fn the_hooks_are_told_of_each_finished_mission_once() {
 #[tokio::test(start_paused = true)]
 async fn a_print_to_be_fitted_is_collected_between_two_steps() {
     let flight = json!([flight_for(30.0), flight_for(7.0)]).to_string();
-    for (fit, collected_s, fitted) in [(false, 15.0..25.0, vec![]), (true, 28.0..40.0, vec![json!(7)])] {
+    for (fit, done_s, fitted) in [
+        (false, 15.0..25.0, vec![]),
+        (true, 28.0..40.0, vec![json!(-(PRINTER_ID as i64))]),
+    ] {
         let (mut game, _) = game_at_rest();
         game.printer.borrow_mut().job_s = Some(7.0);
         // This one is another's, so it is collected at once and stays in the hold.
@@ -678,9 +681,139 @@ async fn a_print_to_be_fitted_is_collected_between_two_steps() {
         let (state, _) = watch_flight_and_prints(&mut game, "print_to_fit", 100, [&flight, &print]).await;
         assert!(state.goals.is_empty(), "{:?}", state.goals);
         let printer = game.printer.borrow();
-        assert!(printer.collected[0] < 15.0 && collected_s.contains(&printer.collected[1]), "{printer:?}");
+        if fit {
+            assert!(
+                printer.collected.len() == 1
+                    && printer.collected[0] < 15.0
+                    && printer.fitted.len() == 1
+                    && done_s.contains(&printer.fitted[0]),
+                "{printer:?}"
+            );
+        } else {
+            assert!(printer.collected[0] < 15.0 && done_s.contains(&printer.collected[1]), "{printer:?}");
+        }
         let calls = game.mock.history().iter().filter(|call| call.command == "install_module");
         assert_eq!(calls.map(|call| call.arguments["item_id"].clone()).collect::<Vec<_>>(), fitted);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn craft_with_fit_installs_directly_from_machine_or_falls_back_to_hold_and_refuses_when_neither_fits() {
+    let setup_cargo_hold_recipe = |game: &mut LeapGame, container_cap: f64, container_free: f64, fit_spots: Value| {
+        game.printer.borrow_mut().job_s = Some(5.0);
+        game.mock.set_default(
+            "list_recipes",
+            json!({"recipes": [{
+                "recipe_id": 233,
+                "name": "Cargo Hold",
+                "outputs_per_run": [{"type_id": 99901, "type_name": "Cargo Hold", "per_run": 1.0}],
+                "inputs_per_run": [{"type_name": "Structural Plate", "per_run": 100.0}]
+            }]}),
+        );
+        game.mock.set_default(
+            "show_info",
+            json!({"type_id": 99901, "name": "Cargo Hold", "group_name": "Cargo Hold", "volume": 384.0, "attributes": []}),
+        );
+        game.mock.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Cargo Hold", "capacity": container_cap, "free": container_free, "dedicated": false}],
+                "items": [{"item_id": 1, "type_name": "Structural Plate", "quantity": 500.0, "volume": 50.0}]
+            }),
+        );
+        game.mock.set_default(
+            "list_modules",
+            json!({"modules": [{
+                "module_id": 42,
+                "type_id": 99901,
+                "type_name": "Cargo Hold",
+                "side": "interior",
+                "online": true,
+                "placement": {"section_id": 1, "level": 0, "x": 0, "y": 0, "rotation": 0}
+            }]}),
+        );
+        game.mock.set_default("list_fit_spots", fit_spots);
+        game.mock.set_default("install_module", json!({"fitted": true}));
+    };
+
+    let print = json!([{"do": "craft", "module_id": PRINTER_ID, "recipe_id": 233, "runs": 1, "fit": true}]).to_string();
+
+    // 1. 384 m3 Cargo Hold with less container capacity/free room than 384 m3, and an open hull spot:
+    //    preflight lets it through, install_module installs straight from the printer (-PRINTER_ID),
+    //    and collect_output is never called.
+    {
+        let (mut game, _) = game_at_rest();
+        setup_cargo_hold_recipe(
+            &mut game,
+            349.8,
+            123.0,
+            json!({"spots": [
+                {"section_id": 1, "level": 0, "x": 0, "y": 0, "rotation": 0},
+                {"section_id": 1, "level": 0, "x": 3, "y": 0, "rotation": 0}
+            ]}),
+        );
+        let dir = temp_dir("fit_direct_from_machine");
+        put_on_stack(&dir, &print);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(state.goals.is_empty(), "mission should finish: {:?}", state.goals);
+        assert_eq!(named(&log, "mission_done").len(), 1, "expected mission_done: {log:?}");
+        assert_eq!(named(&log, "craft_fitted_from_machine").len(), 1, "expected direct fit decision: {log:?}");
+        let printer = game.printer.borrow();
+        assert_eq!(printer.started.len(), 1, "expected start_job to run");
+        assert!(printer.collected.is_empty(), "collect_output must not be called: {printer:?}");
+        assert_eq!(printer.fitted.len(), 1, "expected direct fit from printer: {printer:?}");
+        let installs: Vec<_> = game
+            .mock
+            .history()
+            .iter()
+            .filter(|c| c.command == "install_module")
+            .map(|c| c.arguments["item_id"].clone())
+            .collect();
+        assert_eq!(installs, vec![json!(-(PRINTER_ID as i64))]);
+    }
+
+    // 2. No place on the hull, but enough room in the hold: still ends in the hold via collect_output.
+    {
+        let (mut game, _) = game_at_rest();
+        setup_cargo_hold_recipe(&mut game, 500.0, 450.0, json!({"spots": [], "why": "no_room"}));
+        let dir = temp_dir("fit_fallback_to_hold");
+        put_on_stack(&dir, &print);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 40, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(state.goals.is_empty(), "mission should finish: {:?}", state.goals);
+        assert_eq!(named(&log, "mission_done").len(), 1, "expected mission_done: {log:?}");
+        let printer = game.printer.borrow();
+        assert_eq!(printer.started.len(), 1, "expected start_job to run");
+        assert_eq!(printer.collected.len(), 1, "expected fallback collect_output: {printer:?}");
+        assert!(printer.fitted.is_empty(), "must not install directly when no hull spot exists: {printer:?}");
+        assert!(
+            !game.mock.history().iter().any(|c| c.command == "install_module"),
+            "install_module must not be called when list_fit_spots is empty"
+        );
+    }
+
+    // 3. Neither a place on the hull nor enough cargo container capacity: refused before start_job
+    //    is called (zero materials consumed).
+    {
+        let (mut game, _) = game_at_rest();
+        setup_cargo_hold_recipe(&mut game, 349.8, 123.0, json!({"spots": [], "why": "hull_limit"}));
+        let dir = temp_dir("fit_refused_neither");
+        put_on_stack(&dir, &print);
+        let (state, log) = Box::pin(watch_session(&mut game, &dir, 20, None)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(state.goals.is_empty(), "mission should fail immediately: {:?}", state.goals);
+        let failed = named(&log, "goal_failed");
+        assert_eq!(failed.len(), 1, "expected goal_failed before starting: {log:?}");
+        let err = failed[0]["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("craft output too large for any cargo container")
+                && err.contains("no interior fit spot"),
+            "expected clear preflight refusal, got: {err}"
+        );
+        let printer = game.printer.borrow();
+        assert!(printer.started.is_empty(), "must not call start_job or consume materials: {printer:?}");
+        assert!(printer.collected.is_empty(), "must not call collect_output: {printer:?}");
     }
 }
 

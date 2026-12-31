@@ -2062,6 +2062,39 @@ pub async fn fit_inside(client: &mut impl GhostClient, item_id: &Value) -> Resul
     Ok(fit_inside_at(client, item_id, None, None, true).await?.map(|(_, reply)| reply))
 }
 
+/// Attempts to fit a finished interior module straight from a printer/assembler onto the ship
+/// using negative `module_id` (`-builder_id`), matching `install { from_module }`.
+///
+/// Returns:
+/// - `Ok(Some((spot, reply)))` when installed directly from the machine (no `collect_output` needed),
+/// - `Ok(None)` when `module_id` is not a positive integer or `list_fit_spots` reported no spot on the hull,
+/// - `Err(err)` when direct-from-machine fitting failed or is unsupported for this output/client.
+pub async fn fit_from_machine(
+    client: &mut impl GhostClient,
+    module_id: &Value,
+    poll_interval: Duration,
+) -> Result<Option<(Value, Value)>> {
+    let Some(builder_id) = module_id
+        .as_i64()
+        .or_else(|| module_id.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .filter(|&id| id > 0)
+    else {
+        return Ok(None);
+    };
+    let item_id = json!(-builder_id);
+    let delay = poll_interval.min(Duration::from_millis(500));
+    for attempt in 0..=FIT_BUSY_RETRIES {
+        match fit_inside_at(client, &item_id, None, None, false).await {
+            Ok(res) => return Ok(res),
+            Err(err) if is_fit_busy(&err) && attempt < FIT_BUSY_RETRIES => {
+                fit_delay(delay).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
 /// Result of [`fit_outside_named`], carrying diagnostic spot counts, seen sections, and seen
 /// facings when no spot matches so callers can explain why placement failed.
 pub enum ExteriorFitOutcome {

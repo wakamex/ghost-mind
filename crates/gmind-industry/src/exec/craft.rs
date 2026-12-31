@@ -1625,6 +1625,9 @@ pub struct CraftCheckEntry {
     /// True when a following `install { from_module }`, `deliver_section`, `jettison_section`,
     /// or `leave: true` leaves the finished output in the machine rather than collecting into cargo.
     pub leaves_in_machine: bool,
+    /// True when the craft step sets `fit: true` (installs directly from the machine onto the hull
+    /// when a spot exists, falling back to cargo only when no hull spot is available).
+    pub fit: bool,
     /// True when the craft step sets `leave: true` (must start all requested runs in one job and
     /// does not collect outputs for later steps in the same mission).
     pub leave: bool,
@@ -1699,8 +1702,8 @@ pub fn collect_craft_checks_from_steps<'a>(
             recipe_id,
             runs,
             keep,
+            fit,
             leave,
-            ..
         } = step
         {
             let machine_key = match (module, module_id) {
@@ -1717,6 +1720,7 @@ pub fn collect_craft_checks_from_steps<'a>(
                 runs: runs.unwrap_or(1).max(1),
                 keep: keep.clone(),
                 leaves_in_machine,
+                fit: *fit,
                 leave: *leave,
             });
         }
@@ -1960,6 +1964,129 @@ async fn resolve_craft_module_id<C: GhostClient>(
         .map(|slot| slot.module_id.clone())
 }
 
+fn spot_matches_placement(spot: &Value, placement: &Value) -> bool {
+    spot["section_id"].as_u64() == placement["section_id"].as_u64()
+        && spot["level"].as_i64() == placement["level"].as_i64()
+        && spot["x"].as_i64() == placement["x"].as_i64()
+        && spot["y"].as_i64() == placement["y"].as_i64()
+        && spot["rotation"].as_i64() == placement["rotation"].as_i64()
+        && spot["tip_x"].as_i64().unwrap_or(0) == placement["tip_x"].as_i64().unwrap_or(0)
+        && spot["tip_y"].as_i64().unwrap_or(0) == placement["tip_y"].as_i64().unwrap_or(0)
+}
+
+fn describe_no_fit_reason(resp: &Value, fallback: &str) -> String {
+    match resp["why"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("hull_limit") => {
+            if let (Some(fitted), Some(max)) = (resp["fitted"].as_u64(), resp["max"].as_u64()) {
+                format!("hull_limit ({fitted}/{max} fitted)")
+            } else {
+                "hull_limit".to_owned()
+            }
+        }
+        Some(why) => why.to_owned(),
+        None => fallback.to_owned(),
+    }
+}
+
+/// Checks whether an interior hull fit spot is available for `fit: true` craft output `out_name` /
+/// `out_type_id` before starting the job.
+///
+/// Returns:
+/// - `Some(Ok(()))` when a hull spot is confirmed available,
+/// - `Some(Err(why))` when no interior hull spot is available,
+/// - `None` when no probeable item/module/ready job exists yet (e.g. crafting the ship's first
+///   instance of this module on an idle printer).
+async fn probe_hull_fit_spot<C: GhostClient>(
+    client: &mut C,
+    module_id: &Value,
+    ready_same_recipe: bool,
+    out_type_id: Option<u64>,
+    out_name: &str,
+    cargo_items: &[Value],
+    cached_modules: &mut Option<Vec<Value>>,
+) -> Option<std::result::Result<(), String>> {
+    // 1. If the machine already holds a finished job of this recipe, probe `-module_id` directly.
+    if ready_same_recipe
+        && let Some(builder_id) = module_id
+            .as_i64()
+            .or_else(|| module_id.as_str().and_then(|s| s.parse::<i64>().ok()))
+            .filter(|&id| id > 0)
+        && let Ok(resp) = client
+            .call("list_fit_spots", json!({"item_id": -builder_id}))
+            .await
+        && let Some(spots) = resp["spots"].as_array()
+    {
+        return if spots.is_empty() {
+            Some(Err(describe_no_fit_reason(&resp, "no interior fit spot")))
+        } else {
+            Some(Ok(()))
+        };
+    }
+
+    // 2. If cargo already contains an item of the same type, probe its `item_id`.
+    let matches_output = |item: &Value| {
+        out_type_id.is_some_and(|tid| item["type_id"].as_u64() == Some(tid))
+            || item["type_name"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(out_name))
+    };
+    if let Some(item_id) = cargo_items
+        .iter()
+        .find(|it| matches_output(it))
+        .and_then(|it| it.get("item_id"))
+        .filter(|id| !id.is_null())
+        && let Ok(resp) = client
+            .call("list_fit_spots", json!({"item_id": item_id}))
+            .await
+        && let Some(spots) = resp["spots"].as_array()
+    {
+        return if spots.is_empty() {
+            Some(Err(describe_no_fit_reason(&resp, "no interior fit spot")))
+        } else {
+            Some(Ok(()))
+        };
+    }
+
+    // 3. If the ship already has a fitted module of the same type, probe it: `list_fit_spots` on a
+    //    fitted module counts its own cells as free, so require either non-empty spots excluding
+    //    its own current placement, or fail when none exist / `hull_limit`.
+    if cached_modules.is_none() {
+        let mods = client
+            .call("list_modules", json!({}))
+            .await
+            .ok()
+            .and_then(|v| v["modules"].as_array().cloned())
+            .unwrap_or_default();
+        *cached_modules = Some(mods);
+    }
+    let fitted = cached_modules
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .find(|m| matches_output(m))?;
+    if fitted["side"].as_str() == Some("exterior") {
+        return Some(Err(
+            "exterior module cannot be installed directly from the machine".to_owned(),
+        ));
+    }
+    let fitted_id = fitted.get("module_id").filter(|id| !id.is_null())?;
+    let resp = client
+        .call("list_fit_spots", json!({"item_id": fitted_id}))
+        .await
+        .ok()?;
+    let spots = resp["spots"].as_array()?;
+    let placement = fitted.get("placement").filter(|p| p.is_object());
+    let has_other_spot = spots
+        .iter()
+        .any(|spot| placement.is_none_or(|own| !spot_matches_placement(spot, own)));
+    if has_other_spot {
+        Some(Ok(()))
+    } else {
+        Some(Err(describe_no_fit_reason(&resp, "no free interior fit spot")))
+    }
+}
+
 /// Checks all upcoming craft steps in `entries` cumulatively against cargo (crediting outputs of
 /// earlier craft steps in the same mission) and fails with all shortages reported at once instead
 /// of letting the mission discover one short input per attempt.
@@ -1984,13 +2111,20 @@ pub async fn check_mission_craft_inputs(
 
     let mut owned_industry: Option<HashMap<String, IndustrySlot>> = None;
     let mut recipe_cache: HashMap<(String, u64), Option<Value>> = HashMap::new();
-    let mut resolved_steps: Vec<(&CraftCheckEntry, Value)> = Vec::new();
+    let mut resolved_steps: Vec<(&CraftCheckEntry, Value, bool, Value)> = Vec::new();
     for entry in entries {
         let Some(mid) =
             resolve_craft_module_id(client, &entry.machine_key, industry, &mut owned_industry).await
         else {
             continue;
         };
+        let ready_same_recipe = industry
+            .or(owned_industry.as_ref())
+            .and_then(|slots| find_slot(slots, &entry.machine_key))
+            .is_some_and(|slot| {
+                slot.state == gmind_spec::industry_types::IndustryJobState::Ready
+                    && slot.recipe_id == Some(entry.recipe_id)
+            });
         let cache_key = (mid.to_string(), entry.recipe_id);
         let recipe = if let Some(cached) = recipe_cache.get(&cache_key) {
             cached.clone()
@@ -2017,7 +2151,7 @@ pub async fn check_mission_craft_inputs(
                 .as_array()
                 .is_some_and(|arr| !arr.is_empty())
         {
-            resolved_steps.push((entry, recipe));
+            resolved_steps.push((entry, mid, ready_same_recipe, recipe));
         }
     }
     if resolved_steps.is_empty() {
@@ -2026,7 +2160,8 @@ pub async fn check_mission_craft_inputs(
 
     // Refuse before starting any job whose collected output is larger than the ship's largest
     // general cargo container capacity (e.g. a 384 m3 Cargo Hold on a ship whose largest container
-    // is 349.8 m3) unless a following `install { from_module }` / section delivery handles it.
+    // is 349.8 m3) unless a following `install { from_module }` / section delivery handles it, or
+    // `fit: true` (single run) can install it directly from the machine onto an open hull spot.
     let max_general_cap = cargo["containers"]
         .as_array()
         .into_iter()
@@ -2036,7 +2171,8 @@ pub async fn check_mission_craft_inputs(
         .fold(0.0f64, f64::max);
     if max_general_cap > 0.0 {
         let mut type_info_cache: HashMap<u64, Option<(f64, bool)>> = HashMap::new();
-        for (entry, recipe) in &resolved_steps {
+        let mut cached_modules: Option<Vec<Value>> = None;
+        for (entry, mid, ready_same_recipe, recipe) in &resolved_steps {
             if entry.leaves_in_machine {
                 continue;
             }
@@ -2081,6 +2217,67 @@ pub async fn check_mission_craft_inputs(
                     && let Some(vol) = unit_vol
                     && vol > max_general_cap + 1e-4
                 {
+                    if entry.fit {
+                        if entry.runs > 1 {
+                            if let Some(opts) = options {
+                                opts.log_decision(
+                                    "craft_output_too_large",
+                                    json!({
+                                        "step": entry.step_no,
+                                        "recipe_id": entry.recipe_id,
+                                        "recipe_name": recipe_name,
+                                        "output": out.name,
+                                        "output_m3": (vol * 100.0).round() / 100.0,
+                                        "largest_container_m3": (max_general_cap * 100.0).round() / 100.0,
+                                        "fit": true,
+                                        "runs": entry.runs,
+                                    }),
+                                );
+                            }
+                            bail!(
+                                "{CRAFT_OUTPUT_TOO_LARGE_PREFIX}: step {} ({recipe_name} r{}) with fit: true produces {} x \"{}\" ({vol:.1} m3 each), larger than largest cargo container ({max_general_cap:.1} m3); direct install fits one piece at a time, so use runs: 1",
+                                entry.step_no,
+                                entry.recipe_id,
+                                entry.runs,
+                                out.name
+                            );
+                        }
+                        if let Some(Err(why)) = probe_hull_fit_spot(
+                            client,
+                            mid,
+                            *ready_same_recipe,
+                            out.type_id,
+                            &out.name,
+                            cargo_items,
+                            &mut cached_modules,
+                        )
+                        .await
+                        {
+                            if let Some(opts) = options {
+                                opts.log_decision(
+                                    "craft_output_too_large",
+                                    json!({
+                                        "step": entry.step_no,
+                                        "recipe_id": entry.recipe_id,
+                                        "recipe_name": recipe_name,
+                                        "output": out.name,
+                                        "output_m3": (vol * 100.0).round() / 100.0,
+                                        "largest_container_m3": (max_general_cap * 100.0).round() / 100.0,
+                                        "fit": true,
+                                        "no_hull_spot": true,
+                                        "why": why,
+                                    }),
+                                );
+                            }
+                            bail!(
+                                "{CRAFT_OUTPUT_TOO_LARGE_PREFIX}: step {} ({recipe_name} r{}) with fit: true produces \"{}\" ({vol:.1} m3), larger than largest cargo container ({max_general_cap:.1} m3), and no interior fit spot is available on the hull ({why})",
+                                entry.step_no,
+                                entry.recipe_id,
+                                out.name
+                            );
+                        }
+                        continue;
+                    }
                     if let Some(opts) = options {
                         opts.log_decision(
                             "craft_output_too_large",
@@ -2095,7 +2292,7 @@ pub async fn check_mission_craft_inputs(
                         );
                     }
                     bail!(
-                        "{CRAFT_OUTPUT_TOO_LARGE_PREFIX}: step {} ({recipe_name} r{}) produces \"{}\" ({vol:.1} m3), larger than largest cargo container ({max_general_cap:.1} m3); follow craft with install using from_module or fit a larger Cargo Hold",
+                        "{CRAFT_OUTPUT_TOO_LARGE_PREFIX}: step {} ({recipe_name} r{}) produces \"{}\" ({vol:.1} m3), larger than largest cargo container ({max_general_cap:.1} m3); use fit: true, follow craft with install using from_module, or fit a larger Cargo Hold",
                         entry.step_no,
                         entry.recipe_id,
                         out.name
@@ -2121,7 +2318,7 @@ pub async fn check_mission_craft_inputs(
         }
     }
     let mut seen_recipe_mats: BTreeSet<String> = BTreeSet::new();
-    for (_, recipe) in &resolved_steps {
+    for (_, _, _, recipe) in &resolved_steps {
         let mut by_mat: BTreeMap<String, (String, f64)> = BTreeMap::new();
         for inp in recipe["inputs_per_run"].as_array().into_iter().flatten() {
             let mut inp_sum: BTreeMap<String, (String, f64)> = BTreeMap::new();
@@ -2158,7 +2355,7 @@ pub async fn check_mission_craft_inputs(
     let mut hard_shortages: Vec<CraftInputShortage> = Vec::new();
     let mut clipped_shortages: Vec<CraftInputShortage> = Vec::new();
 
-    for (entry, recipe) in &resolved_steps {
+    for (entry, _, _, recipe) in &resolved_steps {
         let recipe_name = recipe["name"]
             .as_str()
             .or_else(|| recipe["output_name"].as_str())
@@ -2333,7 +2530,7 @@ pub async fn check_mission_craft_inputs(
         if step_shortages.is_empty() {
             stock = next_stock;
             consumed = next_consumed;
-            if !entry.leave {
+            if !entry.leave && !entry.fit {
                 for out in recipe_outputs(recipe) {
                     let key = out.name.to_ascii_lowercase();
                     let added = out.qty * entry.runs as f64;
@@ -2344,7 +2541,7 @@ pub async fn check_mission_craft_inputs(
                         .or_insert((out.name, added));
                 }
             }
-        } else if !entry.leave && entry.runs > 1 && achievable >= 1 && achievable < entry.runs {
+        } else if !entry.leave && !entry.fit && entry.runs > 1 && achievable >= 1 && achievable < entry.runs {
             let (clipped_stock, clipped_consumed, _, _) = eval_runs(&stock, &consumed, achievable);
             stock = clipped_stock;
             consumed = clipped_consumed;
@@ -3107,6 +3304,71 @@ pub mod tests {
         )
         .await
         .expect("craft followed by install from_module must be allowed even when > container capacity");
+
+        // fit: true with a hull spot available (another spot beyond the fitted Cargo Hold) -> allowed!
+        let fit_hold = crate::parse_mission_str(
+            r#"[{"do": "craft", "module": "Emergency Printer", "recipe_id": 233, "runs": 1, "fit": true}]"#,
+        )
+        .unwrap();
+        oversized.set_default(
+            "list_modules",
+            json!({"modules": [{
+                "module_id": 42,
+                "type_id": 99901,
+                "type_name": "Cargo Hold",
+                "side": "interior",
+                "placement": {"section_id": 1, "level": 0, "x": 0, "y": 0, "rotation": 0}
+            }]}),
+        );
+        oversized.set_default(
+            "list_fit_spots",
+            json!({"spots": [
+                {"section_id": 1, "level": 0, "x": 0, "y": 0, "rotation": 0},
+                {"section_id": 1, "level": 0, "x": 3, "y": 0, "rotation": 0}
+            ]}),
+        );
+        check_mission_craft_inputs(
+            &mut oversized,
+            &collect_craft_checks_from_steps(fit_hold.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .expect("craft with fit: true and an open hull spot must be allowed even when > container capacity");
+
+        // fit: true with NO hull spot (hull_limit / only own placement) AND > container capacity -> refused!
+        oversized.set_default(
+            "list_fit_spots",
+            json!({"spots": [{"section_id": 1, "level": 0, "x": 0, "y": 0, "rotation": 0}], "why": "no_room"}),
+        );
+        let err_neither = check_mission_craft_inputs(
+            &mut oversized,
+            &collect_craft_checks_from_steps(fit_hold.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_neither.starts_with(CRAFT_OUTPUT_TOO_LARGE_PREFIX), "{err_neither}");
+        assert!(err_neither.contains("no interior fit spot"), "{err_neither}");
+
+        // fit: true with NO hull spot BUT a large enough cargo container -> allowed (falls back to hold).
+        oversized.set_default(
+            "list_cargo",
+            json!({
+                "containers": [{"container_id": 1, "name": "Large Hold", "capacity": 500.0, "free": 450.0, "dedicated": false}],
+                "items": [{"item_id": 1, "type_name": "Structural Plate", "quantity": 500.0, "volume": 50.0}]
+            }),
+        );
+        check_mission_craft_inputs(
+            &mut oversized,
+            &collect_craft_checks_from_steps(fit_hold.iter().map(|ps| &ps.step)),
+            None,
+            None,
+        )
+        .await
+        .expect("craft with fit: true, no hull spot, and enough cargo container capacity must be allowed");
 
         // collect_output hitting DestinationFull with required > largest container capacity gives clear error.
         let mut stuck_collect = MockClient::new();

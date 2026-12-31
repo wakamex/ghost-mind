@@ -3958,12 +3958,53 @@ async fn execute_arbiter_command_other(
                 options.log_decision("craft_left_in_machine", detail.clone());
                 return Ok(detail);
             }
+            let mut try_fit_collected = *fit;
+            let mut direct_fit_err: Option<String> = None;
+            if *fit {
+                match crate::exec::fit::fit_from_machine(
+                    client,
+                    &slot.module_id,
+                    options.poll_interval,
+                )
+                .await
+                {
+                    Ok(Some((spot, result))) => {
+                        let detail = json!({
+                            "fitted_from_machine": true,
+                            "module_id": slot.module_id,
+                            "spot": spot,
+                            "result": result,
+                        });
+                        options.log_decision("craft_fitted_from_machine", detail.clone());
+                        return Ok(detail);
+                    }
+                    Ok(None) => {
+                        // No interior fit spot on the hull; fall back to collecting into cargo.
+                        try_fit_collected = false;
+                    }
+                    Err(err) => {
+                        let why = err.to_string();
+                        options.log_decision(
+                            "craft_direct_fit_fallback",
+                            json!({"module_id": slot.module_id, "reason": why}),
+                        );
+                        direct_fit_err = Some(why);
+                    }
+                }
+            }
             match collect_output(client, &slot.module_id, options).await {
                 Ok(collected) => {
-                    if *fit && !collected.is_null() {
+                    if try_fit_collected && !collected.is_null() {
                         fit_collected(client, &collected).await;
                     }
                     Ok(collected)
+                }
+                Err(err) if direct_fit_err.is_some() && !crate::exec::craft::is_deliver_only_error(&err) => {
+                    let fit_why = direct_fit_err.unwrap_or_default();
+                    Err(err.context(format!(
+                        "direct fit from machine {} failed ({fit_why}); fallback collect_output also failed",
+                        slot.module_id
+                    )))
                 }
                 Err(err) if crate::exec::craft::is_deliver_only_error(&err) => match collect_mode {
                     CollectMode::DeliverSection | CollectMode::JettisonUncollectable => {
