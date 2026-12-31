@@ -2573,4 +2573,66 @@ fn escape_shade_uses_leap_respects_minimum_pulse_distance_for_fast_leap() {
         escape_shade_uses_leap(&ws, 5_500.0, true, false, Some(ws.cap_mj)),
         "14 km/s ship must Leap for a 5.5 km shade when sublight would exceed SAFE_PEAK_GRACE"
     );
+
+    // With a slow 0.25 s release delay (`leap_min_push_s = 0.45 s`), the 14 km/s minimum pulse
+    // rises to 6,300 m so 5.5 km stays sublight while 6.8 km still Leaps.
+    ws.leap_min_push_s = crate::leap::leap_min_push_s(0.25);
+    assert!(
+        !escape_shade_uses_leap(&ws, 5_500.0, true, false, Some(ws.cap_mj)),
+        "14 km/s ship with 0.25 s release delay must not Leap for 5.5 km (< 6.3 km minimum pulse)"
+    );
+    assert!(
+        escape_shade_uses_leap(&ws, 6_800.0, true, false, Some(ws.cap_mj)),
+        "14 km/s ship with 0.25 s release delay must Leap for 6.8 km"
+    );
+}
+
+#[test]
+fn pure_heat_escape_calm_sublight_gate_only_applies_to_fast_leap_mild_heat() {
+    let make_state = |sun_k: f64, in_k: f64, grace: f64, leap_mps: f64, cruise: f64, d1: f64, d2: f64| {
+        let mut st = WorldState {
+            pos: [1.5e10, 0.0, 0.0],
+            sun_pos: [0.0; 3],
+            external_k: sun_k,
+            sunlit_external_k: sun_k,
+            internal_k: in_k,
+            heat_grace: grace,
+            overheat_at_k: 500.0,
+            cap_mj: 250.0,
+            cap_max_mj: 250.0,
+            ..WorldState::default()
+        };
+        st.ship_params.has_online_leap = true;
+        st.ship_params.leap_speed_mps = leap_mps;
+        st.ship_params.cruise_speed_mps = cruise;
+        st.atlas_shades = vec![[1.5e10, d1, 0.0], [1.5e10, -d2, 0.0]];
+        st
+    };
+
+    // 1. Fast-Leap (6.5 km/s) + mild sublight (peak_k ~ 553 K <= 580 K): prefers clean sublight.
+    let mild_fast = make_state(560.0, 495.0, 0.0, 6_500.0, 61.35, 2_765.0, 4_235.0);
+    let plans = enumerate_backups(&mild_fast, &SafetyCalibration::default());
+    assert!(
+        matches!(plans[0].primitive, BackupPrimitive::Shade { use_leap: false, .. }),
+        "fast-Leap ship with mild sublight shade must prefer sublight: {:?}",
+        plans[0].primitive
+    );
+
+    // 2. Fast-Leap (6.5 km/s) + hot sublight (peak_k ~ 621 K > 580 K, case 070): faster Leap wins.
+    let hot_fast = make_state(666.0, 480.0, 0.0, 6_500.0, 45.0, 2_039.0, 4_961.0);
+    let plans = enumerate_backups(&hot_fast, &SafetyCalibration::default());
+    assert!(
+        matches!(plans[0].primitive, BackupPrimitive::Shade { use_leap: true, .. }),
+        "fast-Leap ship with hot sublight shade must still prefer faster Leap: {:?}",
+        plans[0].primitive
+    );
+
+    // 3. Slow-Leap (2 km/s, case 161): never overrides time_to_safe_s even in mild 560 K sun.
+    let mild_slow = make_state(560.0, 480.0, 0.4, 2_000.0, 45.0, 1_320.0, 5_960.0);
+    let plans = enumerate_backups(&mild_slow, &SafetyCalibration::default());
+    assert!(
+        matches!(plans[0].primitive, BackupPrimitive::Shade { use_leap: true, .. }),
+        "2 km/s ship must rank purely by time_to_safe_s: {:?}",
+        plans[0].primitive
+    );
 }

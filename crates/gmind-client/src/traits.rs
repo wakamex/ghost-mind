@@ -88,6 +88,9 @@ pub struct Kept {
     /// The ball id of the ship that last released a Leap, and the measured delay (s) from the
     /// release order until `max_speed` fell back below leaping speed.
     pub leap_release_s: Option<(String, f64)>,
+    /// Last measured `deactivate_module` RPC reply latency (s) on the ship's Leap module, used to
+    /// size the minimum escape Leap pulse distance when server replies are slower than 0.11 s.
+    pub leap_reply_s: Option<(String, f64)>,
     /// The ball id of the ship whose fitted modules were last freshly read or trimmed, and the
     /// exact module ids of its online Leap engines (each extra online Leap adds ~0.16 s to release
     /// delay). Written only from fresh `list_modules` fetches and `trim_extra_online_leaps`, never

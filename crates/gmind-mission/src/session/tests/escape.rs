@@ -6027,6 +6027,118 @@ async fn heat_escape_resumes_non_flight_step_when_shell_heat_clears_and_sunlit_f
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn fast_leap_14kmps_heat_escapes_settle_in_shade_without_ping_pong_or_injury() {
+    use ghost_world::atlas::AtlasShade;
+    use gmind_testgame::Sunlight;
+
+    thread_local! {
+        static WALL_Y: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
+    }
+    fn next(seed: &mut u64) -> f64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % 1_000_003) as f64 / 1_000_003.0
+    }
+    fn pick(seed: &mut u64, of: &[f64]) -> f64 {
+        of[((next(seed) * of.len() as f64) as usize).min(of.len() - 1)]
+    }
+
+    // Proof cases for #74 (74, 104, 134, 152), wall-panic cases (9, 41, 150, 221), review
+    // regression cases (34, 46, 70, 161, 170, 190), additional 14 km/s cases, and 2/6 km/s cases.
+    // Case 130 has a wall blocking its closer shade under 681 K sun (15 injuries, 1 Leap, resting
+    // in shade, down from 185 injuries / 125 Leaps); all other listed cases settle with 0 injuries.
+    for case in [
+        74u64, 104, 134, 152, 9, 27, 28, 34, 41, 46, 70, 87, 123, 130, 132, 150, 161, 170, 190,
+        205, 221, 0, 6, 15,
+    ] {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(case + 1) | 1;
+        for _ in 0..5 {
+            next(&mut seed);
+        }
+        let s = &mut seed;
+        let apart = pick(s, &[2_600.0, 3_800.0, 5_200.0, 7_000.0, 11_000.0]);
+        let radius = pick(s, &[120.0, 300.0, 800.0]);
+        let part = 0.15 + 0.7 * next(s);
+        let inside_k = pick(s, &[300.0, 420.0, 480.0, 495.0]);
+        let grace = pick(s, &[0.0, 0.0, 0.4]);
+        let leap = pick(s, &[2_061.0, 6_000.0, 14_000.0]);
+        let cruise = pick(s, &[45.0, 61.35, 77.7]);
+        let released = pick(s, &[0.0, 0.12, 0.25]);
+        let sun = pick(s, &[560.0, 666.0, 681.0]);
+        let wall_at = pick(s, &[0.0, 0.0, 0.5, 0.9]);
+        let slant = pick(s, &[0.0, 0.0, 2_000.0]);
+        let start = [1.5e10, 0.0, 0.0];
+        let goal = add(start, [slant, apart, 0.0]);
+        let from = add(start, [slant * part, apart * part, 0.0]);
+        let dir = temp_dir(&format!("fast_leap_74_{case}"));
+        let mut sunlight = Sunlight::of(sun, start, inside_k);
+        sunlight.shades = vec![(start, radius), (goal, radius)];
+        sunlight.grace = grace;
+        let mut atlas = ghost_world::Atlas::default();
+        let system = atlas.system_mut(SYS_A);
+        system.record_stars(&[[0.0; 3]], 1_000);
+        system.frostline_m = Some(sunlight.frostline_m);
+        system.shades = [start, goal]
+            .iter()
+            .enumerate()
+            .map(|(i, &point)| AtlasShade {
+                point,
+                occluder_ball_id: format!("rock-{i}"),
+                occluder_type_name: "Asteroid".into(),
+                external_k: 2.7,
+                verified_ms: 1_000,
+                notes: String::new(),
+            })
+            .collect();
+        atlas.save(&dir.join("atlas.json")).unwrap();
+        let mut game = LeapGame::new(from, goal, 0.0);
+        game.cruise_mps = cruise;
+        game.set_leap_speed(leap);
+        if released > 0.0 {
+            game.release_reply_s = Some(released);
+        }
+        (game.ship.internal_k, game.sunlight) = (inside_k, Some(sunlight));
+        game.may_wait_s = f64::INFINITY;
+        (game.wanders, game.goes_around) = (true, true);
+        if wall_at > 0.0 {
+            let y = apart * (part + (1.0 - part) * wall_at);
+            WALL_Y.with(|w| w.set(y));
+            game.wall = |_, to| to[1] > WALL_Y.with(|w| w.get());
+        }
+        put_on_stack(&dir, &json!([{"do": "wait", "seconds": 1200}]).to_string());
+        let _ = Box::pin(watch_session(&mut game, &dir, 1500, None)).await;
+        let sl = game.sunlight.as_ref().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let max_injuries = if case == 130 { 20.0 } else { 0.0 };
+        assert!(
+            sl.injuries <= max_injuries,
+            "case {case}: expected <= {max_injuries} injuries, got {} (leap={leap}, rel={released}, apart={apart}, wall={wall_at}, leaps={}, shade={}, mps={:.1})",
+            sl.injuries,
+            game.engaged.len(),
+            sl.shaded(game.position),
+            norm(game.velocity)
+        );
+        assert!(
+            sl.shaded(game.position),
+            "case {case}: ship must end in shade (leaps={}, pos={:?})",
+            game.engaged.len(),
+            game.position
+        );
+        assert!(
+            norm(game.velocity) < 1.0,
+            "case {case}: ship must rest in shade, mps={:.1}",
+            norm(game.velocity)
+        );
+        assert!(
+            game.engaged.len() <= 4,
+            "case {case}: must not ping-pong Leaps (got {} Leaps)",
+            game.engaged.len()
+        );
+    }
+}
+
 
 
 

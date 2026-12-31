@@ -112,7 +112,8 @@ pub fn escape_shade_uses_leap(
     indoors: bool,
     check_cap_mj: Option<f64>,
 ) -> bool {
-    let min_leap_m = BACKUP_LEAP_MIN_DISTANCE_M.max(ws.ship_params.leap_speed_mps * 0.31);
+    let min_push_s = ws.leap_min_push_s.max(crate::leap::DEFAULT_LEAP_MIN_PUSH_S);
+    let min_leap_m = BACKUP_LEAP_MIN_DISTANCE_M.max(ws.ship_params.leap_speed_mps * min_push_s);
     if indoors
         || !ws.ship_params.has_online_leap
         || check_cap_mj.is_some_and(|c| c < ESCAPE_LEAP_MIN_CAP_MJ)
@@ -519,6 +520,10 @@ pub struct WorldState {
     /// By how much the ship [turns](estimate_align_seconds) slower: the reach of its root Section (m).
     #[serde(default = "root_04")]
     pub turn_radius_m: f64,
+    /// Shortest effective Leap push duration (s), widening above `0.31 s` when a slow release
+    /// delay or multiple online Leap modules are observed.
+    #[serde(default = "default_leap_min_push_s")]
+    pub leap_min_push_s: f64,
     pub hull_hp: f64,
     pub hull_max: f64,
     pub cap_mj: f64,
@@ -886,6 +891,10 @@ fn root_04() -> f64 {
     DEFAULT_ROOT_TURN_RADIUS_M
 }
 
+fn default_leap_min_push_s() -> f64 {
+    crate::leap::DEFAULT_LEAP_MIN_PUSH_S
+}
+
 impl Default for WorldState {
     fn default() -> Self {
         Self {
@@ -901,6 +910,7 @@ impl Default for WorldState {
             leaping: false,
             ship_radius_m: 28.0,
             turn_radius_m: DEFAULT_ROOT_TURN_RADIUS_M,
+            leap_min_push_s: crate::leap::DEFAULT_LEAP_MIN_PUSH_S,
             hull_hp: 2_100.0,
             hull_max: 2_100.0,
             cap_mj: 257.2,

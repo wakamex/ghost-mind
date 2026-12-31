@@ -2286,13 +2286,15 @@ async fn build_live_world_state_inner(
     let of_this_ship = |told: Option<(String, f64)>| {
         told.filter(|(id, _)| Some(id) == snapshot.ship_ball_id.as_ref()).map(|(_, value)| value)
     };
-    let (last_leap, turn_radius_m, kept_online_leaps) = client
+    let (last_leap, turn_radius_m, kept_online_leaps, kept_release_s, kept_reply_s) = client
         .kept()
         .map(|kept| {
             (
                 kept.leap.clone(),
                 kept.turn_radius_m.clone(),
                 kept.online_leaps.clone(),
+                kept.leap_release_s.clone(),
+                kept.leap_reply_s.clone(),
             )
         })
         .unwrap_or_default();
@@ -2300,12 +2302,23 @@ async fn build_live_world_state_inner(
     ws.turn_radius_m = of_this_ship(turn_radius_m).unwrap_or(ws.turn_radius_m);
     // Prefer Kept::online_leaps when it matches this ship so trimming spare Leaps from N -> 1
     // updates leap_cap_drain_mw immediately even while cached_modules still holds the 60-tick list.
+    let mut online_leaps_count = 1usize;
     if let Some((id, ids)) = kept_online_leaps
         && Some(&id) == snapshot.ship_ball_id.as_ref()
         && !ids.is_empty()
     {
-        ws.ship_params.leap_cap_drain_mw = leaps_drain_mw(ids.len());
+        online_leaps_count = ids.len();
+        ws.ship_params.leap_cap_drain_mw = leaps_drain_mw(online_leaps_count);
     }
+    let release_delay_s = of_this_ship(kept_release_s)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(ghost_world::leap::DEFAULT_LEAP_RELEASE_DELAY_S, 10.0))
+        .unwrap_or_else(|| ghost_world::leap::estimate_leap_release_delay_s(online_leaps_count));
+    let reply_delay_s = of_this_ship(kept_reply_s)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(ghost_world::leap::DEFAULT_LEAP_RELEASE_DELAY_S, 10.0))
+        .unwrap_or(ghost_world::leap::DEFAULT_LEAP_RELEASE_DELAY_S);
+    ws.leap_min_push_s = ghost_world::leap::leap_min_push_s(release_delay_s.max(reply_delay_s));
 
     // Populate ship-specific thermal time constant and per-mode engine heat offsets from live
     // `get_ship_stats` and observed `get_vitals` fuel burn rates.

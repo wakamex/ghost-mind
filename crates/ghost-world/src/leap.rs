@@ -20,6 +20,30 @@ pub const LEAP_RAMP_SECONDS: f64 = 1.0;
 /// Base capacitor drain rate of one online Leap module (`capacitorDrainRate = 2.0` MJ/s).
 pub const DEFAULT_LEAP_CAP_DRAIN_MW: f64 = 2.0;
 
+/// Baseline release delay (s) for one online Leap module (live: 0.10 to 0.16 s).
+pub const DEFAULT_LEAP_RELEASE_DELAY_S: f64 = 0.11;
+
+/// Extra release delay (s) per additional online Leap module beyond the first.
+pub const EXTRA_LEAP_RELEASE_S: f64 = 0.16;
+
+/// Shortest effective Leap push duration (s) at baseline release delay (`engaged_s + release_delay_s`).
+pub const DEFAULT_LEAP_MIN_PUSH_S: f64 = 0.31;
+
+/// Baseline release delay (s) estimated from how many Leap engines are online.
+pub fn estimate_leap_release_delay_s(online_leaps: usize) -> f64 {
+    DEFAULT_LEAP_RELEASE_DELAY_S + EXTRA_LEAP_RELEASE_S * online_leaps.saturating_sub(1) as f64
+}
+
+/// Shortest effective Leap push duration (s) given `release_delay_s`.
+pub fn leap_min_push_s(release_delay_s: f64) -> f64 {
+    DEFAULT_LEAP_MIN_PUSH_S + (release_delay_s - DEFAULT_LEAP_RELEASE_DELAY_S).max(0.0)
+}
+
+/// Distance (m) that the shortest possible Leap push + coast carries the ship from rest.
+pub fn leap_shortest_push_m(leap_mps: f64, release_delay_s: f64) -> f64 {
+    leap_mps.max(0.0) * leap_min_push_s(release_delay_s)
+}
+
 /// What a Leap takes of the capacitor (MJ/s) on a ship with that many Leaps online, all of which run together.
 pub fn leaps_drain_mw(online: usize) -> f64 {
     DEFAULT_LEAP_CAP_DRAIN_MW * online.max(1) as f64

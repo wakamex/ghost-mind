@@ -74,15 +74,12 @@ const HOLD_LOOK_S: f64 = 2.0;
 const RELEASE_HORIZON_S: f64 = 2.5;
 /// Time for a release to take effect: 0.10 to 0.16 s over six Leaps of the live ship with one
 /// online Leap module.
-pub const RELEASE_DELAY_S: f64 = 0.11;
+pub const RELEASE_DELAY_S: f64 = ghost_world::leap::DEFAULT_LEAP_RELEASE_DELAY_S;
 /// Extra release delay (s) per additional online Leap module beyond the first (merged multi-section
 /// ships step through each online Leap sequentially on release).
-pub const EXTRA_LEAP_RELEASE_S: f64 = 0.16;
+pub const EXTRA_LEAP_RELEASE_S: f64 = ghost_world::leap::EXTRA_LEAP_RELEASE_S;
 /// Upper sanity bound (s) on a measured Leap release delay stored in `Kept`.
 const MAX_MEASURED_RELEASE_S: f64 = 10.0;
-/// How much longer a Leap pushes than from the game's answer to the order that starts it until the order that ends it:
-/// 0.31 s within 0.05 s, over the Leaps back of the live ship.
-const PUSH_BESIDE_S: f64 = 0.31;
 /// A push shorter than this is timed from that answer. For up to a second the ship still reports its sublight limit, so
 /// looks would end it too late.
 const SHORT_PUSH_S: f64 = 1.5;
@@ -125,7 +122,7 @@ enum Phase {
 
 /// Baseline release delay (s) estimated from how many Leap engines are online.
 pub fn estimate_release_delay_s(online_leaps: usize) -> f64 {
-    RELEASE_DELAY_S + EXTRA_LEAP_RELEASE_S * online_leaps.saturating_sub(1) as f64
+    ghost_world::leap::estimate_leap_release_delay_s(online_leaps)
 }
 
 /// Effective release delay (s) for the current ship: uses the measured delay from the ship's
@@ -152,13 +149,13 @@ pub fn leap_release_delay_s(client: &mut impl GhostClient, ship_ball_id: Option<
 
 /// Shortest effective Leap push duration (s) given `release_delay_s`.
 pub fn leap_min_push_s(release_delay_s: f64) -> f64 {
-    PUSH_BESIDE_S + (release_delay_s - RELEASE_DELAY_S).max(0.0)
+    ghost_world::leap::leap_min_push_s(release_delay_s)
 }
 
 /// Distance (m) that the shortest possible Leap push + coast carries the ship from rest.
 /// Because exponential coasting cancels `tau_s`, push + full coast equals `leap_mps * min_push_s`.
 pub fn leap_shortest_push_m(leap_mps: f64, release_delay_s: f64) -> f64 {
-    leap_mps.max(0.0) * leap_min_push_s(release_delay_s)
+    ghost_world::leap::leap_shortest_push_m(leap_mps, release_delay_s)
 }
 
 /// Extracts module IDs explicitly linked to `source_id` from a `list_module_links` reply.
@@ -659,6 +656,15 @@ pub struct LeapLeg {
     /// at leaping speed so `Phase::Coast` can measure the real release delay.
     release_ordered_at: Option<Instant>,
     release_last_leaping_s: Option<f64>,
+    /// Elapsed time (s) of the `deactivate_module` RPC itself inside `release()`.
+    release_reply_s: Option<f64>,
+    /// True once `leap_mps` has been directly observed from `max_speed` (or `Kept::leap`), rather
+    /// than estimated from fitted booster count.
+    leap_mps_measured: bool,
+    /// Snapshot captured when `push_for` begins `(activate_started, start_rest_pos, start_forward)`.
+    push_start: Option<(Instant, Vec3, Vec3)>,
+    /// `(total_push_s, release_reply_s)` captured when `push_for`'s `deactivate_module` completes.
+    push_reply_s: Option<(f64, f64)>,
     phase: Phase,
     looks: u32,
     held: Patience,
@@ -712,6 +718,10 @@ impl LeapLeg {
             sublight_max_mps: 0.0,
             release_ordered_at: None,
             release_last_leaping_s: None,
+            release_reply_s: None,
+            leap_mps_measured: false,
+            push_start: None,
+            push_reply_s: None,
             phase: Phase::Turn,
             looks: 0,
             held: Patience::new(HELD_LOOKS, SOON),
@@ -1017,13 +1027,38 @@ impl LeapLeg {
                 {
                     self.sublight_max_mps = ms;
                 }
-                self.release_delay_s = leap_release_delay_s(client, ship["ball_id"].as_str());
+                let base_delay_s = leap_release_delay_s(client, ship["ball_id"].as_str());
+                self.release_delay_s = if self.reach.is_none() {
+                    let reply_s = client
+                        .kept()
+                        .and_then(|kept| kept.leap_reply_s.clone())
+                        .filter(|(id, r)| {
+                            ship["ball_id"].as_str().is_none_or(|want| want == id)
+                                && r.is_finite()
+                                && *r > 0.0
+                        })
+                        .map_or(RELEASE_DELAY_S, |(_, r)| {
+                            r.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S)
+                        });
+                    base_delay_s.max(reply_s)
+                } else {
+                    base_delay_s
+                };
+                if let Some(id) = ship["ball_id"].as_str()
+                    && let Some((_, kept_mps)) = client
+                        .kept()
+                        .and_then(|kept| kept.leap.clone())
+                        .filter(|(kept_id, mps)| kept_id == id && mps.is_finite() && *mps >= LEAPING_MPS)
+                {
+                    self.leap_mps = Some(kept_mps);
+                    self.leap_mps_measured = true;
+                }
                 let velocity = parse_vec3(&ship["velocity"]).unwrap_or_default();
                 let way = sub(self.target, position);
                 let hold_s = |leap_mps| leap_hold_left_s(way, velocity, forward, leap_mps, self.tau_s);
                 if let Some(Brake { leap_mps, .. }) = self.brake {
                     let hold_s = hold_s(leap_mps);
-                    return Ok(match self.push_for(client, hold_s).await {
+                    return Ok(match self.push_for(client, hold_s, position, velocity, forward).await {
                         Ok(state) => state,
                         Err(err) => self.coast_past(client, &format!("the Leap back was refused: {err:#}")).await,
                     });
@@ -1032,7 +1067,7 @@ impl LeapLeg {
                 let short_hold_s = |leap_mps| leap_hold_left_s(way_short, velocity, forward, leap_mps, self.tau_s);
                 let short_cutoff_s = SHORT_PUSH_S.max(self.push_beside_s() + self.spare_s);
                 if let Some(hold_s) = self.leap_mps.map(short_hold_s).filter(|hold_s| *hold_s < short_cutoff_s) {
-                    return match self.push_for(client, hold_s).await {
+                    return match self.push_for(client, hold_s, position, velocity, forward).await {
                         Ok(state) => Ok(state),
                         Err(err) => {
                             self.fly_there(client).await?;
@@ -1063,6 +1098,8 @@ impl LeapLeg {
                 }
                 if leap_mps >= LEAPING_MPS && let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
                     kept.leap = Some((id.to_owned(), leap_mps));
+                    self.leap_mps = Some(leap_mps);
+                    self.leap_mps_measured = true;
                 }
                 let pushing = leap_mps >= LEAPING_MPS && (speed >= LEAPING_MPS || starting);
                 let velocity = parse_vec3(&ship["velocity"]).unwrap_or(scale(forward, speed));
@@ -1126,10 +1163,31 @@ impl LeapLeg {
                         && speed >= AT_REST_MPS
                         && elapsed_s < MAX_MEASURED_RELEASE_S
                     {
+                        if let (Some(mut kept), Some(id)) = (client.kept(), ship["ball_id"].as_str()) {
+                            kept.leap = Some((id.to_owned(), max_speed));
+                            self.leap_mps = Some(max_speed);
+                            self.leap_mps_measured = true;
+                        }
                         self.release_last_leaping_s = Some(elapsed_s);
                         return Ok(LegState::Coasting(FIRST_LOOK));
                     }
                     self.release_ordered_at = None;
+                    let reply_s = self.release_reply_s.take();
+                    if let Some(id) = ship["ball_id"].as_str()
+                        && let Some(r) = reply_s.filter(|&r| r.is_finite() && r > 0.0)
+                        && let Some(mut kept) = client.kept()
+                    {
+                        if r > RELEASE_DELAY_S + 0.03 {
+                            kept.leap_reply_s =
+                                Some((id.to_owned(), r.clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S)));
+                        } else if kept
+                            .leap_reply_s
+                            .as_ref()
+                            .is_some_and(|(kept_id, _)| kept_id == id)
+                        {
+                            kept.leap_reply_s = None;
+                        }
+                    }
                     if let Some(last_leaping_s) = self.release_last_leaping_s.take() {
                         let measured_s = ((last_leaping_s + elapsed_s) / 2.0)
                             .clamp(RELEASE_DELAY_S, MAX_MEASURED_RELEASE_S);
@@ -1152,6 +1210,34 @@ impl LeapLeg {
                         if cleared {
                             self.release_delay_s = leap_release_delay_s(client, Some(id));
                         }
+                    }
+                    // When a short `push_for` finished before `max_speed` could be read while
+                    // leaping, infer the true Leap speed from the observed rest-point displacement
+                    // (`dot(rest_now - start_rest, forward) / actual_push_s`) so subsequent Leaps
+                    // never repeat an unmeasured fast-Leap overshoot.
+                    if !self.leap_mps_measured
+                        && let (Some((_, start_rest, start_fwd)), Some((push_s, rep_s))) =
+                            (self.push_start.take(), self.push_reply_s.take())
+                        && let Some(id) = ship["ball_id"].as_str()
+                    {
+                        let vel = parse_vec3(&ship["velocity"]).unwrap_or_default();
+                        let rest_now = add(position, scale(vel, self.tau_s));
+                        let pushed_m = dot(sub(rest_now, start_rest), start_fwd);
+                        let extra_post_reply_s = (self.release_delay_s - rep_s).max(0.0);
+                        let actual_push_s = push_s + extra_post_reply_s;
+                        if pushed_m > 500.0 && actual_push_s >= 0.15 {
+                            let implied_mps = pushed_m / actual_push_s;
+                            if implied_mps.is_finite() && implied_mps >= LEAPING_MPS {
+                                if let Some(mut kept) = client.kept() {
+                                    kept.leap = Some((id.to_owned(), implied_mps));
+                                }
+                                self.leap_mps = Some(implied_mps);
+                                self.leap_mps_measured = true;
+                            }
+                        }
+                    } else {
+                        self.push_start = None;
+                        self.push_reply_s = None;
                     }
                 }
                 // Below this speed the ship may come within reach at any moment.
@@ -1237,11 +1323,65 @@ impl LeapLeg {
 
     /// Leaps for `hold_s`, after which the ship will come to rest at the target. That time is known before, because the
     /// place where a coasting ship will come to rest does not change.
-    async fn push_for(&mut self, client: &mut impl GhostClient, hold_s: f64) -> Result<LegState> {
+    async fn push_for(
+        &mut self,
+        client: &mut impl GhostClient,
+        hold_s: f64,
+        position: Vec3,
+        velocity: Vec3,
+        forward: Vec3,
+    ) -> Result<LegState> {
+        let start_rest = add(position, scale(velocity, self.tau_s));
+        let push_started = Instant::now();
+        self.push_start = Some((push_started, start_rest, forward));
+        self.push_reply_s = None;
         client.call("activate_module", json!({"module_id": self.module_id})).await?;
         self.engaged = true;
         self.enter(Phase::Hold);
-        let wait_s = (hold_s - self.push_beside_s() - self.spare_s).max(0.0);
+        let mut wait_s = (hold_s - self.push_beside_s() - self.spare_s).max(0.0);
+        // On a ship whose true Leap speed has not yet been observed (e.g. a 14 km/s multi-booster
+        // fit estimated at 6.5 km/s from `list_modules`), read `get_ship_state` once right after
+        // activation when `wait_s` is non-trivial so we cut the hold immediately instead of
+        // overshooting by 2x+ on the first short Leap. Even while `max_speed` still shows the
+        // sublight limit (`limit_shown_s`), `rest_now - start_rest` already reveals `leap_mps`.
+        if !self.leap_mps_measured && self.brake.is_none() && wait_s > 0.05 {
+            let probe_at = Instant::now();
+            if let Ok(now_ship) = client.call("get_ship_state", json!({})).await {
+                let live_mps = now_ship["max_speed"].as_f64().unwrap_or(0.0);
+                let pos_now = parse_vec3(&now_ship["position"]);
+                let vel_now = parse_vec3(&now_ship["velocity"]).unwrap_or(velocity);
+                let observed_mps = if live_mps >= LEAPING_MPS {
+                    Some(live_mps)
+                } else if let Some(pos) = pos_now {
+                    let rest_now = add(pos, scale(vel_now, self.tau_s));
+                    let pushed_m = dot(sub(rest_now, start_rest), forward);
+                    let elapsed_s = push_started.elapsed().as_secs_f64();
+                    (pushed_m > 200.0 && elapsed_s >= 0.08)
+                        .then(|| pushed_m / elapsed_s)
+                        .filter(|v| v.is_finite() && *v >= LEAPING_MPS)
+                } else {
+                    None
+                };
+                if let Some(real_mps) = observed_mps {
+                    if let (Some(mut kept), Some(id)) = (client.kept(), now_ship["ball_id"].as_str()) {
+                        kept.leap = Some((id.to_owned(), real_mps));
+                    }
+                    self.leap_mps = Some(real_mps);
+                    self.leap_mps_measured = true;
+                    if let Some(pos) = pos_now {
+                        let way_short = sub(sub(self.target, pos), scale(forward, self.stop_short_m));
+                        let real_hold_s = leap_hold_left_s(way_short, vel_now, forward, real_mps, self.tau_s);
+                        wait_s = (real_hold_s - self.release_delay_s - self.spare_s).max(0.0);
+                    } else {
+                        wait_s = (wait_s - probe_at.elapsed().as_secs_f64()).max(0.0);
+                    }
+                } else {
+                    wait_s = (wait_s - probe_at.elapsed().as_secs_f64()).max(0.0);
+                }
+            } else {
+                wait_s = (wait_s - probe_at.elapsed().as_secs_f64()).max(0.0);
+            }
+        }
         wait_out(client, Duration::from_secs_f64(wait_s)).await;
         self.release(client).await;
         Ok(LegState::Coasting(Duration::ZERO))
@@ -1340,6 +1480,11 @@ impl LeapLeg {
             let _ = client
                 .call("deactivate_module", json!({"module_id": self.module_id}))
                 .await;
+            let reply_s = ordered_at.elapsed().as_secs_f64();
+            self.release_reply_s = Some(reply_s);
+            if let Some((push_started, _, _)) = self.push_start {
+                self.push_reply_s = Some((push_started.elapsed().as_secs_f64(), reply_s));
+            }
             let _ = client.call("stop", json!({})).await;
             self.enter(Phase::Coast);
         }
@@ -2320,6 +2465,57 @@ mod tests {
             dry_game.kept().unwrap().leap_release_s.as_ref().map(|(_, s)| *s),
             Some(2.4),
             "Leap ending before release order must preserve existing measured leap_release_s"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn point_leap_applies_and_clears_kept_leap_reply_s() {
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [500_000.0, 12_000.0, 0.0], 0.0);
+        game.set_leap_speed(14_000.0);
+        game.release_reply_s = Some(0.25);
+
+        // First 12 km point Leap measures slow 0.25 s deactivate_module reply latency.
+        let opts = RunOptions::default();
+        let mut leg1 = LeapLeg::into(&mut game, json!(LEAP_ID), [500_000.0, 12_000.0, 0.0], 6_500.0, &opts).await;
+        while let LegState::Flying(wait) | LegState::Coasting(wait) = leg1.look(&mut game).await.unwrap() {
+            tokio::time::advance(wait).await;
+        }
+        let recorded = game.kept().unwrap().leap_reply_s.as_ref().map(|(_, s)| *s).unwrap_or(0.0);
+        assert!(
+            (recorded - 0.25).abs() < 0.02,
+            "slow 0.25 s deactivate_module reply must be recorded in Kept::leap_reply_s, got {recorded:.3}"
+        );
+
+        // Second 12 km point Leap (reach = None) applies Kept::leap_reply_s (0.25 s) to release
+        // timing so a 14 km/s ship lands within 800 m of target instead of overshooting by ~2 km.
+        let target2 = add(game.position, [0.0, 12_000.0, 0.0]);
+        let mut leg2 = LeapLeg::into(&mut game, json!(LEAP_ID), target2, 14_000.0, &opts).await;
+        while let LegState::Flying(wait) | LegState::Coasting(wait) = leg2.look(&mut game).await.unwrap() {
+            tokio::time::advance(wait).await;
+        }
+        assert!(
+            (leg2.release_delay_s - 0.25).abs() < 0.02,
+            "point Leap must adopt Kept::leap_reply_s, got {:.3}",
+            leg2.release_delay_s
+        );
+        let rest2 = add(game.position, scale(game.velocity, leg2.tau_s));
+        let err2 = norm(sub(rest2, target2));
+        assert!(
+            err2 < 800.0,
+            "14 km/s point Leap with 0.25 s reply timing must rest within 800 m of target, got {err2:.0} m"
+        );
+
+        // Third point Leap with fast 0.12 s reply clears stale Kept::leap_reply_s.
+        game.release_reply_s = Some(0.12);
+        let target3 = add(game.position, [0.0, 12_000.0, 0.0]);
+        let mut leg3 = LeapLeg::into(&mut game, json!(LEAP_ID), target3, 14_000.0, &opts).await;
+        while let LegState::Flying(wait) | LegState::Coasting(wait) = leg3.look(&mut game).await.unwrap() {
+            tokio::time::advance(wait).await;
+        }
+        assert!(
+            game.kept().unwrap().leap_reply_s.is_none(),
+            "fast 0.12 s deactivate_module reply must clear stale Kept::leap_reply_s, got {:?}",
+            game.kept().unwrap().leap_reply_s
         );
     }
 }

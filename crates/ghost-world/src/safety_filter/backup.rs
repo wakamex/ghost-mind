@@ -506,7 +506,10 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
         // In pure non-combat heat escape, prefer a clean certified close rock shade over a
         // synthetic `:deep30km` standoff Leap target so a ship right in front of a rock flies
         // sublight into its close shade instead of Leaping 30 km through the rock (while
-        // keeping `:deep30km` in `plans` for N-1 cover certification).
+        // keeping `:deep30km` in `plans` for N-1 cover certification). On fast-Leap ships
+        // (`>= 6 km/s`, where an unmeasured or slow-release short Leap risks multi-km overshoot),
+        // also prefer a clean direct sublight shade with comfortable thermal margin
+        // (`peak_grace <= 0.50`) over Leaping past it to a farther shade.
         let is_deep = |p: &BackupPlan| {
             matches!(
                 &p.primitive,
@@ -522,11 +525,37 @@ pub fn enumerate_backups(state: &WorldState, cal: &SafetyCalibration) -> Vec<Bac
                 && !p.outcome.in_kill_zone
                 && p.outcome.salves_used == 0
         };
+        let clean_hold = |p: &BackupPlan| {
+            p.outcome.is_hold
+                && p.outcome.survived_to_safe
+                && p.outcome.certified
+                && p.outcome.new_shell_injuries <= 0.01
+                && !p.outcome.in_kill_zone
+                && p.outcome.salves_used == 0
+        };
+        let fast_leap_ship =
+            state.ship_params.has_online_leap && state.ship_params.leap_speed_mps >= 6_000.0;
+        let shade_tier = |p: &BackupPlan| -> u8 {
+            if clean_hold(p) {
+                0
+            } else if clean_direct_shade(p) {
+                let calm_sublight = fast_leap_ship
+                    && matches!(p.primitive, BackupPrimitive::Shade { use_leap: false, .. })
+                    && p.outcome.peak_internal_k <= state.overheat_at_k + 80.0;
+                match (p.outcome.from_atlas_fallback, calm_sublight) {
+                    (false, true) => 1,
+                    (false, false) => 2,
+                    (true, true) => 3,
+                    (true, false) => 4,
+                }
+            } else {
+                5
+            }
+        };
         plans.sort_by(|a, b| {
-            let direct_over_deep = (clean_direct_shade(a) && is_deep(b))
-                .then_some(Ordering::Less)
-                .or_else(|| (clean_direct_shade(b) && is_deep(a)).then_some(Ordering::Greater));
-            direct_over_deep.unwrap_or_else(|| b.outcome.cmp_better(&a.outcome))
+            shade_tier(a)
+                .cmp(&shade_tier(b))
+                .then_with(|| b.outcome.cmp_better(&a.outcome))
         });
     }
     plans
