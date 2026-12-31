@@ -1006,6 +1006,17 @@ pub struct LeapGame {
     beams: BTreeMap<u64, Beam>,
     /// When each laser's last cut ended.
     cut_s: BTreeMap<u64, f64>,
+    /// Solid block counts returned by `get_rock_analysis` keyed by `ball_id` (empty disables it).
+    pub rock_solid: BTreeMap<String, u64>,
+    /// Leftover 0-block zones `(centre_offset, radius_m, leftover_ball_id)` where `get_beam_state`
+    /// reports `hitting: true` on `leftover_ball_id` instead of cutting the main rock.
+    pub leftover_zones: Vec<(Vec3, f64, String)>,
+    /// Aim offsets (within 10 m) where beams report `hitting: true` on the rock but `rock_solid`
+    /// does not decrease (simulates a stalled cut that needs stop + relight on a fresh point).
+    pub stall_aims: Vec<Vec3>,
+    /// Seconds of cutting on rock per solid block broken when `rock_solid` is populated.
+    pub block_s: f64,
+    block_progress_s: f64,
     /// When the last scan started, and whether it is still under way.
     scan_since_s: f64,
     /// When the ships around were last read, and the longest time of a scan or a reel without that.
@@ -1407,6 +1418,11 @@ impl LeapGame {
             lasers: vec![LASER_ID],
             beams: BTreeMap::new(),
             cut_s: BTreeMap::new(),
+            rock_solid: BTreeMap::new(),
+            leftover_zones: Vec::new(),
+            stall_aims: Vec::new(),
+            block_s: 4.0,
+            block_progress_s: 0.0,
             scan_since_s: f64::NEG_INFINITY,
             ships_read_s: 0.0,
             unread_s: 0.0,
@@ -1905,6 +1921,26 @@ impl LeapGame {
         assert!(self.beam_spared_m > HULL_M, "the beam touches a ship after {:.1} s", self.time_s);
     }
 
+    /// Returns the leftover `ball_id` if `beam` currently aims into a configured 0-block leftover zone.
+    fn beam_leftover_hit(&self, beam: Beam) -> Option<&str> {
+        if self.leftover_zones.is_empty() {
+            return None;
+        }
+        let (centre, _) = beam.rock;
+        let sight = normalize(sub(centre, self.position)).unwrap();
+        let across = |point: Vec3| sub(point, scale(sight, dot(point, sight)));
+        let at = across(beam.aim(self.time_s));
+        self.leftover_zones
+            .iter()
+            .find(|(zone, wide, _)| norm(sub(at, across(*zone))) < *wide)
+            .map(|(_, _, id)| id.as_str())
+    }
+
+    fn beam_is_stalled(&self, beam: Beam) -> bool {
+        let aim = beam.aim(self.time_s);
+        self.stall_aims.iter().any(|s| norm(sub(aim, *s)) < 10.0)
+    }
+
     /// Lets every active beam cut for one step.
     fn burn(&mut self) {
         let ids: Vec<u64> = self.beams.keys().copied().collect();
@@ -1912,11 +1948,13 @@ impl LeapGame {
             let Some(&beam_snap) = self.beams.get(&id) else { continue };
             let hits = self.beam_hits_for(beam_snap);
             self.see_who_is_spared(beam_snap, hits);
+            let leftover = self.beam_leftover_hit(beam_snap).is_some();
+            let stalled = self.beam_is_stalled(beam_snap);
             let Some(beam) = self.beams.get_mut(&id) else { continue };
             if std::mem::replace(&mut beam.hit, hits) != hits {
                 self.events.push("beam_hit_changed");
             }
-            if hits != Some(true) {
+            if hits != Some(true) || leftover {
                 continue;
             }
             beam.bored_s += STEP_S;
@@ -1926,13 +1964,25 @@ impl LeapGame {
             {
                 self.gone.push((at, HOLE_M));
             }
-            let pieces = |on_rock_s: f64| (on_rock_s / PIECE_S).floor();
-            if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
-                self.broken_off += 1;
-                let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);
-                self.loose.push((format!("piece-{}", self.broken_off), 1.0, place));
+            if !stalled {
+                if !self.rock_solid.is_empty() && self.block_s > 0.0 {
+                    let prev = (self.block_progress_s / self.block_s).floor();
+                    self.block_progress_s += STEP_S;
+                    let next = (self.block_progress_s / self.block_s).floor();
+                    if next > prev
+                        && let Some(solid) = self.rock_solid.get_mut("rock-1")
+                    {
+                        *solid = solid.saturating_sub(1);
+                    }
+                }
+                let pieces = |on_rock_s: f64| (on_rock_s / PIECE_S).floor();
+                if pieces(self.on_rock_s + STEP_S) > pieces(self.on_rock_s) {
+                    self.broken_off += 1;
+                    let place = add(self.position, [0.0, PIECE_OFF_M, 0.0]);
+                    self.loose.push((format!("piece-{}", self.broken_off), 1.0, place));
+                }
+                self.on_rock_s += STEP_S;
             }
-            self.on_rock_s += STEP_S;
         }
     }
 
@@ -3290,16 +3340,42 @@ impl LeapGame {
                 let why = "The module is not fitted to your ship";
                 return Some(Err(anyhow!(GameError::new(-32000, "game_error", why))));
             }
+            "get_rock_analysis" if !self.rock_solid.is_empty() => {
+                let id = args["ball_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| args["ball_id"].as_u64().map(|n| n.to_string()))
+                    .unwrap_or_default();
+                let Some(&solid) = self.rock_solid.get(&id) else {
+                    return Some(Err(anyhow!(GameError::new(
+                        -32000,
+                        "not_a_rock",
+                        format!("Object {id} is no composite rock loaded near you"),
+                    ))));
+                };
+                json!({
+                    "ball_id": args["ball_id"],
+                    "lost": false,
+                    "analyzed_share": 1.0,
+                    "analyzed": solid,
+                    "solid": solid,
+                    "dwell_s": 0.0,
+                    "snr": 0.0,
+                    "materials": []
+                })
+            }
             "get_beam_state" => {
                 let laser_id = args["module_id"].as_u64().unwrap_or(LASER_ID);
                 let beam = self.beams.get(&laser_id).copied();
                 let rock_m = beam.map(|beam| norm(sub(beam.rock.0, self.position)));
-                let (hits, reach) = match beam.and_then(|b| self.beam_hits_for(b)) {
-                    Some(true) => (Some(true), rock_m),
-                    Some(false) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(BEAM_RANGE_M))),
-                    None => (None, None),
+                let leftover_id = beam.and_then(|b| self.beam_leftover_hit(b).map(str::to_owned));
+                let (hits, reach, hit_ball_id) = match (beam.and_then(|b| self.beam_hits_for(b)), leftover_id) {
+                    (Some(true), Some(lid)) => (Some(true), rock_m, Some(lid)),
+                    (Some(true), None) => (Some(true), rock_m, Some("rock-1".to_owned())),
+                    (Some(false), _) => (Some(self.wall_m.is_some()), self.wall_m.or(Some(BEAM_RANGE_M)), None),
+                    (None, _) => (None, None, None),
                 };
-                json!({"firing": beam.is_some(), "hitting": hits, "reach": reach})
+                json!({"firing": beam.is_some(), "hitting": hits, "reach": reach, "hit_ball_id": hit_ball_id})
             }
             "take" => {
                 let id = args["ball_id"].as_str().unwrap();

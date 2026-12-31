@@ -52,6 +52,13 @@ const FINISH_REEL_LOOK: Duration = Duration::from_millis(500);
 const FINISH_REEL_LOOKS: usize = 50;
 const FINISH_SETTLE_LOOK: Duration = Duration::from_millis(250);
 const FINISH_SETTLE_LOOKS: usize = 6;
+/// Minimum time to hold a working aim on a composite rock before re-aiming.
+const MIN_AIM_HOLD: Duration = Duration::from_secs(10);
+/// Time without a solid block breaking in `get_rock_analysis.solid` before letting go and
+/// relighting on a fresh solid point.
+const STALL_RELIGHT_AFTER: Duration = Duration::from_secs(20);
+/// Consecutive stall relights without any block breaking before stopping the cut.
+const MAX_STALL_RELIGHTS: usize = 3;
 
 /// Ore filter and missed-piece state shared between `harvest` and `beam::cut_many_with_pickup`
 /// so freed loose pieces within reach are reeled in while the mining beams stay lit.
@@ -96,6 +103,7 @@ struct BeamLook {
     any_firing: bool,
     any_hitting: bool,
     all_miss: bool,
+    hit_empty_leftover: bool,
     dark_lit: Vec<usize>,
 }
 
@@ -118,7 +126,23 @@ struct Beam<'a> {
     rock: Option<Rock>,
     /// The point, given from the rock's centre.
     aim: Vec3,
+    /// When the current aim was started or set.
+    aim_since: Instant,
+    /// Whether the current aim has hit/broken solid blocks on this rock (enforces `MIN_AIM_HOLD`).
+    aim_hit_solid: bool,
     moves: usize,
+    /// Whether `get_rock_analysis` is supported on this target/client (cached `false` if unsupported).
+    rock_analysis_supported: bool,
+    /// Latest `get_rock_analysis.solid` observed on `ball_id`.
+    last_solid: Option<u64>,
+    /// When `last_solid` last decreased (or was first observed).
+    last_block_at: Option<Instant>,
+    /// Ball IDs confirmed via `get_rock_analysis` to have `solid == 0` (empty leftover fragments).
+    empty_leftovers: HashSet<String>,
+    /// Aim offsets already tried during stall relights so each relight moves to a fresh point.
+    tried_aims: Vec<Vec3>,
+    /// Consecutive stall relights without any solid block breaking.
+    stall_relights: usize,
     /// How the ship and its company were at the last look, and whether the line of the beam was looked at since.
     snap: SafetySnapshot,
     is_checked: bool,
@@ -227,7 +251,15 @@ pub async fn cut_many_with_pickup(
         ball_id,
         rock,
         aim,
+        aim_since: since,
+        aim_hit_solid: false,
         moves: 0,
+        rock_analysis_supported: true,
+        last_solid: None,
+        last_block_at: None,
+        empty_leftovers: HashSet::new(),
+        tried_aims: Vec::new(),
+        stall_relights: 0,
         snap,
         is_checked: true,
         paused,
@@ -280,6 +312,15 @@ pub async fn cut_many_with_pickup(
         lasers_fired,
         ..cut
     })
+}
+
+async fn read_rock_solid(client: &mut impl GhostClient, ball_id: &str) -> Option<u64> {
+    let id_val = ball_id.parse::<u64>().map_or_else(|_| json!(ball_id), |n| json!(n));
+    let res = client
+        .call("get_rock_analysis", json!({"ball_id": id_val}))
+        .await
+        .ok()?;
+    res["solid"].as_u64()
 }
 
 /// Returns true when `cargo` reports bounded free space across holds accepting `item_type` and
@@ -586,6 +627,33 @@ impl Beam<'_> {
             }
             if !look.all_miss {
                 cut.hit |= look.any_hitting;
+                if self.last_solid.is_some_and(|s| s > 0)
+                    && self
+                        .last_block_at
+                        .is_some_and(|at| at.elapsed() >= STALL_RELIGHT_AFTER)
+                    && self.aim_since.elapsed() >= MIN_AIM_HOLD
+                {
+                    let since = Instant::now();
+                    if !self.relight_on_fresh_point(client, ctx).await? {
+                        break;
+                    }
+                    searched += since.elapsed();
+                    continue;
+                }
+                if let Some(pick) = pickup.as_deref_mut()
+                    && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
+                {
+                    break;
+                }
+                continue;
+            }
+            // Hold a working aim on a composite rock for at least 10 s before re-aiming, unless
+            // the beam is hitting a 0-block leftover (which must move immediately).
+            if self.last_solid.is_some()
+                && self.aim_hit_solid
+                && !look.hit_empty_leftover
+                && self.aim_since.elapsed() < MIN_AIM_HOLD
+            {
                 if let Some(pick) = pickup.as_deref_mut()
                     && !self.step_live_pickup(client, pick, active_reel, &mut cut).await?
                 {
@@ -823,11 +891,75 @@ impl Beam<'_> {
                 if let Some((rock, face)) = self.rock.zip(self.target(self.aim)) {
                     options.faces.keep(rock, face);
                 }
+                let now = Instant::now();
+                self.aim_since = now;
+                self.aim_hit_solid = true;
+                if self.last_solid.is_some() {
+                    self.last_block_at = Some(now);
+                }
                 return Ok(true);
             }
         }
         self.blocked_by = in_the_way;
         Ok(false)
+    }
+
+    /// Lets go of all lit beams after 20 s without a new block breaking (`get_rock_analysis.solid`)
+    /// and relights on a fresh solid aim point. Returns `Ok(false)` once `MAX_STALL_RELIGHTS` pass
+    /// without progress or no safe fresh point remains.
+    async fn relight_on_fresh_point(
+        &mut self,
+        client: &mut impl GhostClient,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<bool> {
+        if self.stall_relights >= MAX_STALL_RELIGHTS {
+            return Ok(false);
+        }
+        self.tried_aims.push(self.aim);
+        self.stop_all_normal(client, ctx).await?;
+
+        let options = ctx.options;
+        let seen = self.rock.zip(self.snap.position);
+        let around = seen.map_or_else(Vec::new, |(rock, ship)| rock.aims_around(self.aim, ship));
+        let zones = &options.overlay.avoid_zones;
+        let mut chosen = None;
+        let mut fallback = None;
+        for candidate in around {
+            let Some(to) = self.target(candidate) else {
+                break;
+            };
+            let start = certify_start_mining_live(client, &self.snap, self.ball_id, Some(to), zones).await;
+            if ensure_certified("harvest", start).is_err()
+                || near_the_beam(client, &self.snap, Some(to)).await.is_some()
+            {
+                continue;
+            }
+            let fresh = self
+                .tried_aims
+                .iter()
+                .all(|prev| norm(sub(candidate, *prev)) > 10.0);
+            if fresh {
+                chosen = Some(candidate);
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate);
+            }
+        }
+        if let Some(next_aim) = chosen.or(fallback) {
+            self.aim = next_aim;
+            self.moves += 1;
+            if let Some((rock, face)) = self.rock.zip(self.target(self.aim)) {
+                options.faces.keep(rock, face);
+            }
+        }
+        self.stall_relights += 1;
+        let relit = self.turn_on(client, ctx).await?;
+        let now = Instant::now();
+        self.aim_since = now;
+        self.aim_hit_solid = false;
+        self.last_block_at = Some(now);
+        Ok(relit)
     }
 
     /// Relights dark lasers during a multi-laser cut once off cooldown and with healthy capacitor.
@@ -985,6 +1117,7 @@ impl Beam<'_> {
                 self.check_danger(client, ctx, true).await?;
             }
             if self.any_lit() {
+                self.aim_since = Instant::now();
                 return Ok(true);
             }
             if self.refused.iter().all(|&r| r) {
@@ -1075,8 +1208,36 @@ impl Beam<'_> {
                 any_firing: false,
                 any_hitting: false,
                 all_miss: true,
+                hit_empty_leftover: false,
                 dark_lit: Vec::new(),
             });
+        }
+        if self.rock_analysis_supported {
+            match read_rock_solid(client, self.ball_id).await {
+                Some(solid) => {
+                    let now = Instant::now();
+                    if solid == 0 {
+                        self.empty_leftovers.insert(self.ball_id.to_owned());
+                    }
+                    match self.last_solid {
+                        None => {
+                            self.last_solid = Some(solid);
+                            self.last_block_at = Some(now);
+                        }
+                        Some(prev) if solid < prev => {
+                            self.last_solid = Some(solid);
+                            self.last_block_at = Some(now);
+                            self.aim_hit_solid = true;
+                            self.stall_relights = 0;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                None if self.last_solid.is_none() => {
+                    self.rock_analysis_supported = false;
+                }
+                None => {}
+            }
         }
         let mut states: Vec<(usize, Value)> = Vec::with_capacity(lit_indices.len());
         if lit_indices.len() == 1 {
@@ -1113,19 +1274,40 @@ impl Beam<'_> {
         let mut any_firing = false;
         let mut any_hitting = false;
         let mut all_miss = true;
+        let mut hit_empty_leftover = false;
         let mut dark_lit = Vec::new();
+        let mut checked_struck: HashSet<String> = HashSet::new();
         for (idx, state) in states {
             if state["firing"] == false {
                 dark_lit.push(idx);
                 continue;
             }
             any_firing = true;
+            if state["hitting"] == true {
+                let hit_id = parse_id_string(&state["hit_ball_id"]);
+                let struck = hit_id.as_deref().unwrap_or(self.ball_id);
+                if self.rock_analysis_supported
+                    && struck != self.ball_id
+                    && !self.empty_leftovers.contains(struck)
+                    && checked_struck.insert(struck.to_owned())
+                    && read_rock_solid(client, struck).await == Some(0)
+                {
+                    self.empty_leftovers.insert(struck.to_owned());
+                }
+                if self.empty_leftovers.contains(struck) {
+                    hit_empty_leftover = true;
+                    continue;
+                }
+            }
             if !self.misses(&state) {
                 all_miss = false;
                 any_hitting |= state["hitting"] == true;
+                if state["hitting"] == true && self.last_solid.is_some_and(|s| s > 0) {
+                    self.aim_hit_solid = true;
+                }
             }
         }
-        Ok(BeamLook { any_firing, any_hitting, all_miss, dark_lit })
+        Ok(BeamLook { any_firing, any_hitting, all_miss, hit_empty_leftover, dark_lit })
     }
 }
 

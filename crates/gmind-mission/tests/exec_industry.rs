@@ -497,6 +497,81 @@ mod beam_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn rock_analysis_judges_leftovers_stall_relights_and_ten_second_aim_hold() {
+        let lasers = [106, 201, 202, 203, 204];
+
+        // 1. A beam that reports hitting on a leftover with 0 solid blocks is counted as a miss
+        //    and moved onto solid rock even though hitting == true and reach matches rock distance.
+        let mut leftover = asteroid(1_505.0);
+        leftover.fit_lasers(&lasers);
+        leftover.rock_solid.insert("rock-1".into(), 500);
+        leftover.rock_solid.insert("leftover-0".into(), 0);
+        leftover.leftover_zones.push(([0.0; 3], 15.0, "leftover-0".into()));
+        let out = harvest(&mut leftover, &RunOptions::default(), 1, 25).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert!(!leftover.aims.is_empty(), "beam hitting 0-block leftover must move off [0,0,0]");
+        assert!(
+            leftover.aims[0].0 < 5.0,
+            "beam on 0-block leftover must move promptly, moved at {:.1} s",
+            leftover.aims[0].0
+        );
+        assert!(
+            leftover.rock_solid["rock-1"] < 500,
+            "moving off 0-block leftover must break real solid blocks: {:?}",
+            leftover.rock_solid
+        );
+
+        // 2. 20 s without a new block breaking in get_rock_analysis.solid lets go (stop_mining)
+        //    and relights (start_mining) on fresh solid points.
+        let mut stalled = asteroid(1_505.0);
+        stalled.fit_lasers(&lasers);
+        stalled.rock_solid.insert("rock-1".into(), 500);
+        stalled.stall_aims.push([0.0; 3]);
+        let out = harvest(&mut stalled, &RunOptions::default(), 1, 35).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert!(
+            stalled.beams_started.len() >= 10,
+            "20 s stall must stop and relight all five lasers on fresh aim: starts={:?}",
+            stalled.beams_started
+        );
+        assert!(
+            stalled.beams_stopped.len() >= 10,
+            "20 s stall must stop all five lasers before relighting: stops={:?}",
+            stalled.beams_stopped
+        );
+        let relight_aim = stalled.beams_started[5].2;
+        assert!(
+            norm(relight_aim) > 10.0,
+            "relight must pick a fresh point away from stalled [0,0,0], got {relight_aim:?}"
+        );
+        assert!(
+            stalled.rock_solid["rock-1"] < 500,
+            "fresh relight point must resume breaking blocks: {:?}",
+            stalled.rock_solid
+        );
+
+        // 3. A beam that is breaking blocks on a composite rock holds its aim for at least 10 s
+        //    before re-aiming (even if a transient beam miss occurs before 10 s).
+        let mut hold_aim = asteroid(1_505.0);
+        hold_aim.rock_solid.insert("rock-1".into(), 500);
+        hold_aim.block_s = 2.0;
+        // Beam breaks blocks for 0..4 s, then suffers a brief miss at 4..7 s (< 10 s aim hold).
+        hold_aim.beam_misses_s = (4.0, 7.0);
+        let out = harvest(&mut hold_aim, &RunOptions::default(), 1, 20).await.unwrap();
+        assert_eq!(out["cuts"], 1);
+        assert!(
+            hold_aim.aims.iter().all(|(t, _)| *t >= 10.0),
+            "beam breaking a block must not re-aim before 10 s: {:?}",
+            hold_aim.aims
+        );
+        assert!(
+            hold_aim.rock_solid["rock-1"] < 495,
+            "beam must keep breaking blocks on its held aim: {:?}",
+            hold_aim.rock_solid
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rock_is_used_up_only_when_no_aim_hits_it() {
         for (gone, left) in [
             (([0.0; 3], 200.0), "a ring"),
