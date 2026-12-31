@@ -329,7 +329,10 @@ pub fn matching_loot_targets<'a>(objects: &'a [Value], object_type: Option<&str>
 use crate::exec::flight::wait_for_flight_unsuppressed;
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{go_beside, order_flight, safe_unit_toward, travel_near};
+use crate::exec::nav::{
+    clear_held_throttle, go_beside, is_held_throttle_end, order_flight, safe_unit_toward,
+    travel_near,
+};
 use crate::exec::pace::{SOON, arrival_due};
 use crate::exec::route::back_off_if_touching;
 use crate::resolve::{add, scale};
@@ -375,6 +378,7 @@ pub async fn approach_object_for_harvest(
     travel_near(client, ball_id, fly_gap_m, ctx).await?;
 
     let mut backed_off = false;
+    let mut throttle_retries = 0u8;
     let mut suggested_backoff: Option<Vec3> = None;
     'approach: loop {
         wait_for_flight_unsuppressed(client, ctx.options).await;
@@ -426,6 +430,11 @@ pub async fn approach_object_for_harvest(
                     .as_ref()
                     .and_then(|fi| fi["guided"]["last_end"].as_str())
                     .unwrap_or_default();
+                if is_held_throttle_end(end) && throttle_retries < 2 {
+                    throttle_retries += 1;
+                    clear_held_throttle(client, ctx.options).await;
+                    continue 'approach;
+                }
                 let is_blocked = end.contains("blocked") || end.contains("no_way_round");
                 if is_blocked && !backed_off {
                     backed_off = true;

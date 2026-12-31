@@ -313,6 +313,26 @@ impl std::fmt::Display for NoWay {
 
 impl std::error::Error for NoWay {}
 
+/// Substring reported in `guided.last_end` when the game client holds the throttle off what
+/// `fly_to` sends (for example right after boarding a ship or dropping a shield).
+pub const GAME_HOLDS_THROTTLE_END: &str = "holds the throttle off what fly_to sends";
+
+/// Returns `true` when `guided.last_end` reports that the game held the throttle off `fly_to`
+/// (distinct from a Leap holding the throttle at full).
+pub fn is_held_throttle_end(end: &str) -> bool {
+    end.contains(GAME_HOLDS_THROTTLE_END)
+}
+
+/// Clears a stuck throttle hold reported by `guided.last_end` before retrying `fly_to`: sends
+/// `stop`, zeroes throttle (`set_throttle(0.0)`), and pauses briefly for the ship to settle.
+/// Leaves `assisted_flight` unchanged so subsequent Leaps keep the ship's existing flight mode.
+pub async fn clear_held_throttle(client: &mut impl GhostClient, options: &RunOptions) {
+    let _ = client.call("stop", json!({})).await;
+    let _ = client.call("set_throttle", json!({"fraction": 0.0})).await;
+    options.log_decision("held_throttle_cleared", json!({"reason": GAME_HOLDS_THROTTLE_END}));
+    let _ = client.wait_event(&["came_to_rest"], SOON.min(options.poll_interval)).await;
+}
+
 /// Fails with [`NoWay`] when the game says that the last guided flight ended before its end.
 pub async fn ensure_arrived(client: &mut impl GhostClient) -> Result<()> {
     let end = flight_end(client).await.unwrap_or_default();
@@ -1610,6 +1630,9 @@ async fn travel_styled_inner(
                 let _ = client.call("stop", json!({})).await;
                 let why = format!("travel ended {:.1} km short after {hops} legs: {end}", dist / 1_000.0);
                 return Err(NoWay(why).into());
+            }
+            if is_held_throttle_end(&end) && dist >= leg_from_m - 10.0 {
+                clear_held_throttle(client, ctx.options).await;
             }
         }
         hops += 1;
@@ -3655,6 +3678,262 @@ mod tests {
             client.set_default("get_flight_input", json!({"guided": guided}));
             assert_eq!(ensure_arrived(&mut client).await.is_ok(), there, "{guided}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fly_point_guarded_clears_held_throttle_and_retries() {
+        assert!(is_held_throttle_end("the game holds the throttle off what fly_to sends"));
+        assert!(!is_held_throttle_end(
+            "leap engaged: the Leap holds the throttle at full; release it with deactivate_module or stop"
+        ));
+        assert!(!is_held_throttle_end("arrived"));
+
+        let base_ship = json!({
+            "in_space": true,
+            "position": [1000.0, 0.0, 0.0],
+            "speed": 0.0,
+            "max_speed": 78.0,
+            "solar_system_id": 1,
+            "ball_id": "100",
+        });
+        let base_vitals = json!({
+            "hull_damage": 0.0,
+            "shield": 100.0,
+            "shield_max": 100.0,
+            "capacitor": 500.0,
+            "capacitor_capacity": 500.0,
+        });
+        let base_temp = json!({"internal": 100.0, "external": 25.0, "overheat_at": 500.0});
+        let base_shell = json!({"condition": "Nominal", "effects": []});
+
+        // 1. Recovery case: first fly_to ends with held throttle; gmind clears throttle
+        //    (stop + set_throttle 0.0 + set_flight_mode assisted:true) and retries to arrival.
+        let mut client = MockClient::new();
+        client.set_default("get_ship_state", base_ship.clone());
+        client.set_default("get_vitals", base_vitals.clone());
+        client.set_default("get_temperature", base_temp.clone());
+        client.set_default("get_shell_status", base_shell.clone());
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("fly_to", json!({"issued": true}));
+        client.set_default("stop", json!({"issued": true}));
+        client.set_default("set_throttle", json!({"issued": true}));
+        client.set_default("set_flight_mode", json!({"issued": true}));
+        // Call 1: wait_for_flight_unsuppressed -> not suppressed
+        client.push_reply("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": null}}));
+        // Call 2: monitor_guided_flight_outcome -> ended with held throttle
+        client.push_reply(
+            "get_flight_input",
+            json!({
+                "suppressed": false,
+                "assisted_flight": false,
+                "throttle": 1.0,
+                "guided": {"flight": null, "last_end": "the game holds the throttle off what fly_to sends"}
+            }),
+        );
+        // Call 3: fly_point_guarded flight_end check -> held throttle triggers clear + retry
+        client.push_reply(
+            "get_flight_input",
+            json!({
+                "suppressed": false,
+                "assisted_flight": false,
+                "throttle": 1.0,
+                "guided": {"flight": null, "last_end": "the game holds the throttle off what fly_to sends"}
+            }),
+        );
+        // Calls 4+: retry finishes cleanly with arrived
+        client.set_default(
+            "get_flight_input",
+            json!({"suppressed": false, "assisted_flight": true, "throttle": 0.0, "guided": {"flight": null, "last_end": "arrived"}}),
+        );
+
+        let opts = RunOptions::default();
+        fly_point_guarded(&mut client, [2500.0, 0.0, 0.0], 50.0, 0.0, &opts)
+            .await
+            .expect("retry after clearing held throttle should succeed");
+
+        let commands: Vec<&str> = client.history().iter().map(|c| c.command.as_str()).collect();
+        let fly_indices: Vec<usize> = commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c == "fly_to").then_some(i))
+            .collect();
+        assert_eq!(fly_indices.len(), 2, "expected 2 fly_to calls: {commands:?}");
+        let between = &client.history()[fly_indices[0] + 1..fly_indices[1]];
+        assert!(between.iter().any(|c| c.command == "stop"), "expected stop between retries: {between:?}");
+        assert!(
+            between.iter().any(|c| c.command == "set_throttle" && c.arguments["fraction"] == json!(0.0)),
+            "expected set_throttle(0.0) between retries: {between:?}"
+        );
+        assert!(
+            !between.iter().any(|c| c.command == "set_flight_mode"),
+            "must not change assisted_flight mode when clearing held throttle: {between:?}"
+        );
+
+        // 2. Persistent hold case: stops cleanly after bounded retries with NoWay error.
+        let mut stuck = MockClient::new();
+        stuck.set_default("get_ship_state", base_ship);
+        stuck.set_default("get_vitals", base_vitals);
+        stuck.set_default("get_temperature", base_temp);
+        stuck.set_default("get_shell_status", base_shell);
+        stuck.set_default("list_ships", json!({"ships": []}));
+        stuck.set_default("list_modules", json!({"modules": []}));
+        stuck.set_default("fly_to", json!({"issued": true}));
+        stuck.set_default("stop", json!({"issued": true}));
+        stuck.set_default("set_throttle", json!({"issued": true}));
+        stuck.set_default("set_flight_mode", json!({"issued": true}));
+        stuck.set_default(
+            "get_flight_input",
+            json!({
+                "suppressed": false,
+                "assisted_flight": false,
+                "throttle": 1.0,
+                "guided": {"flight": null, "last_end": "the game holds the throttle off what fly_to sends"}
+            }),
+        );
+
+        let err = fly_point_guarded(&mut stuck, [2500.0, 0.0, 0.0], 50.0, 0.0, &opts)
+            .await
+            .expect_err("persistent throttle hold must fail after bounded retries");
+        assert!(
+            err.to_string().contains("the game holds the throttle off what fly_to sends"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            stuck.history().iter().filter(|c| c.command == "fly_to").count(),
+            3,
+            "expected 1 initial attempt + 2 throttle-clear retries"
+        );
+        assert_eq!(
+            stuck.history().iter().filter(|c| c.command == "set_throttle").count(),
+            2,
+            "expected 2 set_throttle(0.0) clears"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multihop_travel_clears_held_throttle_before_next_leg() {
+        let mut client = MockClient::new();
+        client.set_default("get_vitals", json!({"hull_damage": 0.0, "capacitor": 500.0, "capacitor_capacity": 500.0}));
+        client.set_default("get_temperature", json!({"internal": 100.0, "external": 25.0, "overheat_at": 500.0}));
+        client.set_default("get_shell_status", json!({"condition": "Nominal", "effects": []}));
+        client.set_default("list_ships", json!({"ships": []}));
+        client.set_default("list_modules", json!({"modules": []}));
+        client.set_default("list_nearby", json!({"objects": []}));
+        client.set_default("fly_to", json!({"issued": true}));
+        client.set_default("stop", json!({"issued": true}));
+        client.set_default("set_throttle", json!({"issued": true}));
+        client.set_default("set_flight_mode", json!({"issued": true}));
+        let start_ship = json!({
+            "in_space": true,
+            "position": [0.0, 0.0, 0.0],
+            "speed": 0.0,
+            "max_speed": 78.0,
+            "solar_system_id": 1,
+            "ball_id": "100",
+        });
+        let arrived_ship = json!({
+            "in_space": true,
+            "position": [2000.0, 0.0, 0.0],
+            "speed": 0.0,
+            "max_speed": 78.0,
+            "solar_system_id": 1,
+            "ball_id": "100",
+        });
+        // Hop 1 reads start position, ends with held throttle; Hop 2 reads start position, then arrives.
+        client.push_reply("get_ship_state", start_ship.clone()); // hop 1 top
+        client.push_reply("get_ship_state", start_ship.clone()); // hop 1 leg read
+        client.push_reply("get_ship_state", start_ship.clone()); // hop 2 top
+        client.push_reply("get_ship_state", arrived_ship.clone()); // hop 2 leg read -> within 50 m
+        client.set_default("get_ship_state", arrived_ship);
+
+        // Call 1: wait_for_flight_unsuppressed
+        client.push_reply("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": null}}));
+        // Call 2: TravelLeg::fly sees flight ended with held throttle
+        client.push_reply("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": "the game holds the throttle off what fly_to sends"}}));
+        // Call 3: travel_styled_inner flight_end sees held throttle -> clears before hop 2
+        client.push_reply("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": "the game holds the throttle off what fly_to sends"}}));
+        client.set_default("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": "arrived"}}));
+
+        let opts = RunOptions::default();
+        let mut ctx = ExecContext::new(0.0, &opts);
+        let out = travel_point_multihop(&mut client, [2000.0, 0.0, 0.0], 50.0, &mut ctx)
+            .await
+            .expect("multihop travel should recover after clearing held throttle");
+        assert_eq!(out["hops"], json!(2));
+        let fly_indices: Vec<usize> = client
+            .history()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.command == "fly_to").then_some(i))
+            .collect();
+        assert_eq!(fly_indices.len(), 2);
+        let between = &client.history()[fly_indices[0] + 1..fly_indices[1]];
+        assert!(between.iter().any(|c| c.command == "stop"), "expected stop before hop 2: {between:?}");
+        assert!(
+            between.iter().any(|c| c.command == "set_throttle" && c.arguments["fraction"] == json!(0.0)),
+            "expected set_throttle(0.0) before hop 2: {between:?}"
+        );
+        assert!(
+            !between.iter().any(|c| c.command == "set_flight_mode"),
+            "must not change assisted_flight mode before hop 2: {between:?}"
+        );
+
+        // Progressing leg: if the leg already brought the ship meaningfully nearer (e.g. 600 m),
+        // do not brake with stop/set_throttle before continuing to the next leg.
+        let mut moving = MockClient::new();
+        moving.set_default("get_vitals", json!({"hull_damage": 0.0, "capacitor": 500.0, "capacitor_capacity": 500.0}));
+        moving.set_default("get_temperature", json!({"internal": 100.0, "external": 25.0, "overheat_at": 500.0}));
+        moving.set_default("get_shell_status", json!({"condition": "Nominal", "effects": []}));
+        moving.set_default("list_ships", json!({"ships": []}));
+        moving.set_default("list_modules", json!({"modules": []}));
+        moving.set_default("list_nearby", json!({"objects": []}));
+        moving.set_default("fly_to", json!({"issued": true}));
+        moving.set_default("stop", json!({"issued": true}));
+        moving.set_default("set_throttle", json!({"issued": true}));
+        let mid_ship = json!({
+            "in_space": true,
+            "position": [600.0, 0.0, 0.0],
+            "speed": 80.0,
+            "max_speed": 78.0,
+            "solar_system_id": 1,
+            "ball_id": "100",
+        });
+        let done_ship = json!({
+            "in_space": true,
+            "position": [2000.0, 0.0, 0.0],
+            "speed": 0.0,
+            "max_speed": 78.0,
+            "solar_system_id": 1,
+            "ball_id": "100",
+        });
+        moving.push_reply("get_ship_state", start_ship.clone()); // hop 1 top (2000 m left)
+        moving.push_reply("get_ship_state", mid_ship.clone()); // hop 1 leg read
+        moving.push_reply("get_ship_state", mid_ship); // hop 2 top (1400 m left -> made 600 m progress)
+        moving.push_reply("get_ship_state", done_ship.clone()); // hop 2 leg read -> arrived
+        moving.set_default("get_ship_state", done_ship);
+        moving.push_reply("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": null}}));
+        moving.push_reply("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": "the game holds the throttle off what fly_to sends"}}));
+        moving.push_reply("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": "the game holds the throttle off what fly_to sends"}}));
+        moving.set_default("get_flight_input", json!({"suppressed": false, "guided": {"flight": null, "last_end": "arrived"}}));
+
+        let mut ctx2 = ExecContext::new(0.0, &opts);
+        let out2 = travel_point_multihop(&mut moving, [2000.0, 0.0, 0.0], 50.0, &mut ctx2)
+            .await
+            .expect("progressing held leg should continue without braking");
+        assert_eq!(out2["hops"], json!(2));
+        let fly2: Vec<usize> = moving
+            .history()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.command == "fly_to").then_some(i))
+            .collect();
+        assert_eq!(fly2.len(), 2);
+        let between2 = &moving.history()[fly2[0] + 1..fly2[1]];
+        assert!(
+            !between2.iter().any(|c| c.command == "stop" || c.command == "set_throttle"),
+            "progressing leg must not brake with stop/set_throttle: {between2:?}"
+        );
     }
 
     #[tokio::test]

@@ -8,14 +8,17 @@ use crate::exec::combat::helm::{self, LOOK as HELM_LOOK, STILL_AFTER, StillNose,
 use crate::exec::dock::{docked, undock};
 use crate::exec::gate::{check_signals, verify_snapshot};
 use crate::exec::leap::coast_tau_s;
-use crate::exec::nav::{NoWay, ensure_arrived, order_flight, travel_near, travel_near_for_drill};
+use crate::exec::nav::{
+    NoWay, clear_held_throttle, ensure_arrived, flight_end, is_held_throttle_end, order_flight,
+    travel_near, travel_near_for_drill,
+};
 use crate::exec::pace::{Patience, SOON, arrival_due, up_to};
 use crate::exec::route::{Flight, Way, fly_round_walls};
 use crate::exec::shell::look_after;
 use crate::resolve::{add, norm, object_ball_id, parse_vec3, resolve_ability, scale, sub};
 use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, read_safety_snapshot, read_safety_snapshot_with};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ghost_world::flight::{Held, Keys, Moving, UP};
 use ghost_world::rendezvous::{Rendezvous, RendezvousLook};
 use ghost_world::shapes::{Vec3, cross, dot, normalize};
@@ -220,16 +223,28 @@ pub async fn fly_point_guarded(
         "go_around": true,
     });
     let to = Destination::Point(point);
-    for retry in 0..2 {
+    let mut cleared_overlap = false;
+    let mut throttle_retries = 0u8;
+    loop {
         order_flight(client, flight.clone()).await.context("fly_to point failed")?;
         match monitor_guided_flight_outcome(client, to, gap_m, baseline_hull_damage, options).await? {
             GuidedOutcome::Finished(snap) => {
-                ensure_arrived(client).await?;
+                let end = flight_end(client).await.unwrap_or_default();
+                if is_held_throttle_end(&end) && throttle_retries < 2 {
+                    throttle_retries += 1;
+                    clear_held_throttle(client, options).await;
+                    continue;
+                }
+                ensure!(
+                    end.is_empty() || end.starts_with("arrived"),
+                    NoWay(format!("the flight ended short: {end}"))
+                );
                 return Ok(snap);
             }
             GuidedOutcome::StoppedCloseEnough(snap) => return Ok(snap),
             GuidedOutcome::DetourStalled(err) => {
-                if retry == 0 {
+                if !cleared_overlap {
+                    cleared_overlap = true;
                     match try_clear_overlapping_obstacle(client, to, baseline_hull_damage, options).await? {
                         OverlapClear::Cleared => continue,
                         OverlapClear::NoOverlap => return Err(err.into()),
@@ -249,7 +264,6 @@ pub async fn fly_point_guarded(
             }
         }
     }
-    unreachable!("loop returns on retry == 1")
 }
 
 /// Waits until the game gives the ship back (`suppressed`), which it does 6 s after a landing. Until
@@ -1038,7 +1052,9 @@ async fn steer_to_object_inner(
 ) -> Result<(SafetySnapshot, bool)> {
     wait_for_flight_unsuppressed(client, options).await;
     let mut cleared_overlap = false;
-    for attempt in 0..4 {
+    let mut throttle_retries = 0u8;
+    let mut suppressed_retries = 0u8;
+    loop {
         let flight = json!({"ball_id": ball_id, "distance": gap_m, "go_around": true});
         order_flight(client, flight).await.context("fly_to target failed")?;
         let to = Destination::Object(ball_id);
@@ -1072,22 +1088,27 @@ async fn steer_to_object_inner(
         if stopped_close_enough {
             return Ok((snap, true));
         }
-        let suppressed_abort = client
-            .call("get_flight_input", json!({}))
-            .await
-            .ok()
-            .is_some_and(|f| {
-                f["suppressed"].as_bool() == Some(true)
-                    || f["guided"]["last_end"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("the game took the ship"))
-            });
-        if !suppressed_abort || attempt >= 2 {
-            return Ok((snap, false));
+        let fi = client.call("get_flight_input", json!({})).await.ok();
+        let last_end = fi
+            .as_ref()
+            .and_then(|f| f["guided"]["last_end"].as_str())
+            .unwrap_or_default();
+        if is_held_throttle_end(last_end) && throttle_retries < 2 {
+            throttle_retries += 1;
+            clear_held_throttle(client, options).await;
+            continue;
         }
-        wait_for_flight_unsuppressed(client, options).await;
+        let suppressed_abort = fi.as_ref().is_some_and(|f| {
+            f["suppressed"].as_bool() == Some(true)
+                || last_end.contains("the game took the ship")
+        });
+        if suppressed_abort && suppressed_retries < 2 {
+            suppressed_retries += 1;
+            wait_for_flight_unsuppressed(client, options).await;
+            continue;
+        }
+        return Ok((snap, false));
     }
-    unreachable!("loop returns by attempt 3")
 }
 
 #[derive(Clone, Copy)]
