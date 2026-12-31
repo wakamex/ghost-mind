@@ -12,6 +12,7 @@ use crate::exec::laid_cast::{keeps_away, ships_near, too_near};
 use crate::exec::leap::{Around, LONGEST_LOOK_M, LeapLeg, LegState, coast_tau_s, look_around, shut_off};
 use crate::exec::pace::{Patience, SOON, Trend, arrival_due, coast_due};
 use crate::exec::repair::repair_hull;
+use crate::exec::route::shadows_around;
 use crate::exec::shell::{inoculate, look_after, wrap_salve};
 use crate::group_fire::Exposure;
 use crate::guard::{cast_to_cold_space, evaluate_guard_chain};
@@ -1580,7 +1581,7 @@ async fn travel_styled_inner(
                             goal_in_shade: goal_is_shade,
                             start_in_shade,
                             candidate_shades: &candidates,
-                            external_temp_at: None,
+                            shadows: None,
                             ship: &ws.ship_params,
                             thermal: &thermal,
                             initial_internal_k: snap.internal_k,
@@ -1597,7 +1598,13 @@ async fn travel_styled_inner(
                             min_leap_m: ghost_world::safety_filter::BACKUP_LEAP_MIN_DISTANCE_M,
                             escape_cap_reserve_mj: Some(ws.ship_params.cap_max_mj * 0.08),
                         };
-                        let plan = plan_flight(&req);
+                        let mut plan = plan_flight(&req);
+                        if !plan.direct_safe
+                            && let Some(scene) =
+                                shadows_around(client, snap.solar_system_id, start_in_shade, ctx.options).await
+                        {
+                            plan = plan_flight(&FlightPlanRequest { shadows: Some(&scene), ..req });
+                        }
                         ctx.options.log_decision(
                             "flight_plan",
                             json!({
@@ -3455,6 +3462,32 @@ mod tests {
             "ship did not arrive at goal: {:?}",
             game.position
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_way_in_the_shadow_of_a_structure_needs_no_cooling_stop() {
+        // 13 km on engines in 666 K, of which a body 2 km beside the way shades all but the last 2 km.
+        const FAR_M: f64 = 500_000_000.0;
+        let mut atlas = ghost_world::Atlas::default();
+        for knows_the_shape in [true, false] {
+            let mut game = LeapGame::new([FAR_M, 0.0, 13_000.0], [0.0; 3], 0.0);
+            game.sun_k = 666.0;
+            game.sunny_k = 100.0;
+            game.rock = Some(([FAR_M - 8_000.0, 0.0, 8_000.0], 6_000.0));
+            game.rock_hull = knows_the_shape.then_some(([0.0; 3], 6_000.0));
+            game.mock.set_default("list_modules", json!({"modules": []}));
+            game.mock.set_default("list_abilities", json!({"ship_powered": true, "modules": []}));
+            let system = atlas.system_mut(game.system_id());
+            system.stars = vec![[0.0; 3]];
+            system.frostline_m = Some(FAR_M * (666.0_f64 / 150.0).powi(2));
+            let options = RunOptions { atlas: Some(atlas.clone()), ..RunOptions::default() };
+            let goal = [FAR_M, 0.0, 0.0];
+            let done = travel_point_multihop(&mut game, goal, 100.0, &mut ExecContext::new(0.0, &options)).await;
+            // Without the body's shape no way is known to be shaded, and the ship stops behind it to cool.
+            let stops = done.unwrap()["cooling_stops"].as_u64().unwrap_or(0);
+            assert_eq!(stops, u64::from(!knows_the_shape));
+            assert!(norm(sub(game.position, goal)) <= 200.0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

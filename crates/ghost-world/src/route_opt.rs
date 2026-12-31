@@ -28,6 +28,7 @@ use crate::leap::{
 use crate::safety_filter::{
     BACKUP_LEAP_MIN_DISTANCE_M, DEFAULT_COVER_RADIUS_M, SafetyCalibration,
 };
+use crate::shadow::{SHIP_REACH_M, ShadowScene};
 use crate::shapes::{Vec3, add, norm, scale, sub};
 use crate::thermal::{
     HEAT_GRACE_DRAIN_S, HEAT_GRACE_FILL_S, HeatOffsetMode, LEAP_INTO_RESIDUAL_TAIL_M,
@@ -38,6 +39,10 @@ use crate::thermal::{
 /// Temperature (K) above which `grace_fill_rate_per_s` accelerates above the constant
 /// `1 / HEAT_GRACE_FILL_S` plateau, switching edge/dwell integration from closed-form to 1 s steps.
 const HIGH_TEMP_GRACE_STEP_K: f64 = 660.0;
+/// Longer flights on engines count as sunlit all along: solid things are known this far around the ship.
+const SHADE_WITHIN_M: f64 = 20_000.0;
+/// How closely a flight is searched for shade.
+const SHADE_STEP_M: f64 = 50.0;
 
 #[inline]
 fn vec_dist(a: Vec3, b: Vec3) -> f64 {
@@ -621,9 +626,8 @@ pub struct FlightPlanRequest<'a> {
     pub start_in_shade: bool,
     /// Candidate intermediate shade points (live visible occluders + Atlas remembered shades).
     pub candidate_shades: &'a [Vec3],
-    /// Optional per-point external temperature sampler (e.g. `ShadowScene::external_temp_k`) for
-    /// exact shadow evaluation along sublight edges around large structures.
-    pub external_temp_at: Option<&'a dyn Fn(Vec3) -> f64>,
+    /// The shadows of the solid things around. Without them every leg counts as sunlit.
+    pub shadows: Option<&'a ShadowScene>,
     pub ship: &'a LeapShipParams,
     pub thermal: &'a ThermalModel,
     pub initial_internal_k: f64,
@@ -746,6 +750,34 @@ impl PartialOrd for OpenEntry {
     }
 }
 
+/// A flight on engines cut into steps, each sunlit when either end of it is. `None` when something solid stands
+/// in the way: the game then leads the ship round it on a side that nobody knows.
+fn shaded_legs(
+    scene: &ShadowScene,
+    from: Vec3,
+    to: Vec3,
+    gap_m: f64,
+    cruise_mps: f64,
+    sunlit_k: f64,
+) -> Option<Vec<TripHeatLeg>> {
+    let run_m = (vec_dist(from, to) - gap_m.max(0.0)).max(0.0);
+    if run_m <= 0.0 || !scene.is_way_open(from, to, SHIP_REACH_M) {
+        return None;
+    }
+    let steps = (run_m / SHADE_STEP_M).ceil() as usize;
+    let along = scale(sub(to, from), run_m / vec_dist(from, to) / steps as f64);
+    let is_dark: Vec<bool> = (0..=steps).map(|i| scene.is_point_shaded(add(from, scale(along, i as f64)))).collect();
+    let leg = |ends: &[bool]| TripHeatLeg {
+        external_k: Some(if ends[0] && ends[1] { SHADOW_TEMP_K } else { sunlit_k }),
+        seconds: (run_m / cruise_mps + 2.0) / steps as f64,
+        offset: HeatOffsetMode::Sublight,
+        starts_cast: false,
+        is_landing: false,
+        label: None,
+    };
+    Some(is_dark.windows(2).map(leg).collect())
+}
+
 /// Builds the exact `TripHeatLeg` sequence, kinematics, and capacitor burn for one candidate edge
 /// `(from -> to)` in [`plan_flight`].
 #[allow(clippy::too_many_arguments)]
@@ -792,28 +824,6 @@ fn build_edge(
         let kin = simulate_leap_leg(req.ship, leap_d, 0.0, 0.2, false);
         let cap_used = kin.cap_used_mj;
         (legs, Some(kin), cap_used)
-    } else if let Some(sample_ext) = req.external_temp_at {
-        // Sample real shadow/sunlight along the sublight path (e.g. Creche shadow geometry).
-        let run_m = (d - gap_m.max(0.0)).max(0.0);
-        let total_s = if run_m > 0.0 { run_m / cruise + 2.0 } else { 0.0 };
-        let samples = (run_m / 150.0).ceil().clamp(1.0, 40.0) as usize;
-        let seg_s = total_s / (samples as f64);
-        let delta = sub(to, from);
-        let mut legs = Vec::with_capacity(samples);
-        for i in 0..samples {
-            let t = (i as f64 + 0.5) / (samples as f64);
-            let pt = add(from, scale(delta, t));
-            let ext_k = sample_ext(pt);
-            legs.push(TripHeatLeg {
-                external_k: Some(ext_k),
-                seconds: seg_s,
-                offset: HeatOffsetMode::Sublight,
-                starts_cast: false,
-                is_landing: false,
-                label: None,
-            });
-        }
-        (legs, None, 0.0)
     } else {
         let legs = point_flight_heat_legs(
             req.ship,
@@ -824,7 +834,15 @@ fn build_edge(
             0.0,
             None,
         );
-        (legs, None, 0.0)
+        // Looking for shade takes time, so a leg that a cold ship can fly in the sun does without.
+        let cold = RouteState::new(0.0, phys.shade_eq_k, 0.0, phys.cap_max_mj);
+        let is_fine_in_the_sun =
+            || from != req.start && phys.fly_heat_legs(cold, &legs, 0.0, 0.0, 0, dest_in_shade, false).is_some();
+        let shaded = req
+            .shadows
+            .filter(|_| d <= SHADE_WITHIN_M && !is_fine_in_the_sun())
+            .and_then(|scene| shaded_legs(scene, from, to, gap_m, cruise, phys.sunlit_external_k));
+        (shaded.unwrap_or(legs), None, 0.0)
     };
 
     let flight_s: f64 = legs.iter().map(|l| l.seconds.max(0.0)).sum();
@@ -1751,7 +1769,7 @@ pub fn plan_optimal_partial_dwell_chain(
         goal_in_shade: goal_shaded,
         start_in_shade,
         candidate_shades: &shades,
-        external_temp_at: None,
+        shadows: None,
         ship,
         thermal,
         initial_internal_k,
@@ -1996,26 +2014,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sublight_shadow_sampler_allows_creche_shaded_corridor() {
-        let thermal = ThermalModel {
-            sunlit_external_k: 666.0,
-            ..ThermalModel::default()
+    /// A wall 200 m thick, 8 km long along y and 2 km high, 1 km sunward of the origin, with the star along x.
+    fn beside_a_wall() -> ShadowScene {
+        let wall = crate::shapes::OrientedBox {
+            center: [-1_000.0, 4_000.0, 0.0],
+            axes: [[100.0, 0.0, 0.0], [0.0, 4_000.0, 0.0], [0.0, 0.0, 1_000.0]],
         };
-        let ship = LeapShipParams {
-            has_online_leap: false,
-            online_boosters: 0,
-            ..starter_ship()
-        };
-        let sampler = |p: Vec3| if p[0] < 4_500.0 { 2.7 } else { 666.0 };
+        let hull = crate::shapes::Hull { type_name: "Creche 01".into(), boxes: vec![wall], ..Default::default() };
+        ShadowScene::build([0.0; 3], &[([-1.0e11, 0.0, 0.0], 1.0e11)], &[hull])
+    }
+
+    fn plan_by_the_wall(start: Vec3, goal: Vec3) -> FlightPlan {
+        let scene = beside_a_wall();
+        let thermal = ThermalModel { sunlit_external_k: 666.0, ..ThermalModel::default() };
+        let ship = LeapShipParams { has_online_leap: false, online_boosters: 0, ..starter_ship() };
         let req = FlightPlanRequest {
-            start: [0.0, 0.0, 0.0],
-            goal: [5_700.0, 0.0, 0.0],
-            goal_label: "Creche shade",
+            start,
+            goal,
+            goal_label: "beside the wall",
             goal_in_shade: true,
             start_in_shade: true,
             candidate_shades: &[],
-            external_temp_at: Some(&sampler),
+            shadows: Some(&scene),
             ship: &ship,
             thermal: &thermal,
             initial_internal_k: 10.0,
@@ -2032,10 +2052,24 @@ mod tests {
             min_leap_m: BACKUP_LEAP_MIN_DISTANCE_M,
             escape_cap_reserve_mj: Some(0.0),
         };
-        let plan = plan_flight(&req);
+        plan_flight(&req)
+    }
+
+    #[test]
+    fn a_flight_in_the_shadow_of_a_wall_heats_the_ship_only_past_its_end() {
+        // 12 km on engines, of which the wall shades the first 8.
+        let plan = plan_by_the_wall([0.0, 100.0, 0.0], [0.0, 12_100.0, 0.0]);
         assert!(plan.reachable && plan.direct_safe, "{plan:?}");
-        assert!(plan.peak_internal_k < 400.0, "got {:.1} K", plan.peak_internal_k);
+        assert!(plan.peak_grace < 0.2, "{plan:?}");
         assert_eq!(plan.expected_shell_injuries, 0.0);
+        // As far on the sunny side of the wall is too much.
+        assert!(!plan_by_the_wall([-3_000.0, 100.0, 0.0], [-3_000.0, 12_100.0, 0.0]).reachable);
+    }
+
+    #[test]
+    fn a_flight_through_a_wall_gets_no_shade_from_it() {
+        // By the line the first 8 km are dark, but they lead through the wall.
+        assert!(!plan_by_the_wall([0.0, 100.0, 0.0], [-1_500.0, 12_100.0, 0.0]).reachable);
     }
 
     #[test]
@@ -2067,7 +2101,7 @@ mod tests {
                 goal_in_shade: true,
                 start_in_shade: start_k < 200.0,
                 candidate_shades: &[],
-                external_temp_at: None,
+                shadows: None,
                 ship,
                 thermal: &thermal,
                 initial_internal_k: start_k,

@@ -15,7 +15,7 @@ use crate::resolve::{parse_vec3, place_told};
 use crate::safety::SafetySnapshot;
 use anyhow::{Context, Result, bail};
 use ghost_world::safety_filter::point_to_segment_distance;
-use ghost_world::shadow::ShadowScene;
+use ghost_world::shadow::{SHIP_REACH_M, ShadowScene};
 use ghost_world::shapes::{Hull, Vec3, add, dot, norm, normalize, scale, sub};
 use gmind_client::{GhostClient, MAX_BATCH_CALLS, rate_limit_wait};
 use serde_json::{Value, json};
@@ -59,8 +59,6 @@ const END_M: f64 = 40.0;
 const SHADE_STEP_M: f64 = 50.0;
 /// How much of a way is searched: the game lists the solid things this far around the ship.
 const SHADE_WITHIN_M: f64 = gmind_spec::solids::REACH_M;
-/// How far a ship reaches to each side of the line it flies.
-const SHIP_REACH_M: f64 = 25.0;
 /// Farther than this from a point, a wall may stand in front of the next one.
 pub const MISSED_M: f64 = 75.0;
 const BACK_OFF_M: f64 = 250.0;
@@ -1436,7 +1434,7 @@ fn length_m(way: &[Vec3]) -> f64 {
 
 /// The shadows around the ship, where the place and the heat of each star are known. New shapes take some ten seconds to
 /// read, which a ship has in the shade (`may_read`) and not in the sun.
-async fn shadows_around(
+pub(crate) async fn shadows_around(
     client: &mut impl GhostClient,
     system_id: u64,
     may_read: bool,

@@ -110,6 +110,13 @@ pub struct ConvexFace {
     pub corners: Vec<Vec3>,
 }
 
+impl ConvexFace {
+    /// How far the piece reaches from its first corner.
+    pub fn reach_m(&self) -> f64 {
+        self.corners.iter().map(|&corner| norm(sub(corner, self.corners[0]))).fold(0.0, f64::max)
+    }
+}
+
 /// Tactical semantic category for a collision hull or overview object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

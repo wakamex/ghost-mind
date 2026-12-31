@@ -4,8 +4,12 @@
 //! `faces`), checks whether any world point is occluded from the sun, and generates extruded
 //! shadow-volume edges for Ghost Glass visualization.
 
+use crate::safety_filter::point_to_segment_distance;
 use crate::shapes::{Hull, Vec3, add, cross, dot, norm, normalize, scale, sub};
 use crate::thermal::star_external_temp_k;
+
+/// How far a ship reaches to each side of the line it flies.
+pub const SHIP_REACH_M: f64 = 25.0;
 
 /// Options controlling solar shadow candidate selection.
 #[derive(Debug, Clone)]
@@ -112,7 +116,18 @@ impl ShadowScene {
         let Some(basis) = SunBasis::from_sun_and_origin(from, to) else {
             return true;
         };
-        let scene = PreparedScene::build(&self.hulls, to, &basis, &[], false);
+        let is_near = |middle: Vec3, radius_m: f64| {
+            point_to_segment_distance(middle, from, to) <= radius_m + 2.0 * beside_m
+        };
+        let near_pieces = |hull: &Hull| Hull {
+            ball_id: hull.ball_id.clone(),
+            type_name: hull.type_name.clone(),
+            spheres: hull.spheres.iter().filter(|s| is_near(s.center, s.radius)).cloned().collect(),
+            boxes: hull.boxes.iter().filter(|b| is_near(b.center, b.bounding_radius())).cloned().collect(),
+            faces: hull.faces.iter().filter(|f| f.corners.first().is_some_and(|&corner| is_near(corner, f.reach_m()))).cloned().collect(),
+        };
+        let hulls: Vec<Hull> = self.hulls.iter().map(near_pieces).collect();
+        let scene = PreparedScene::build(&hulls, to, &basis, &[], false);
         let far_m = norm(sub(to, from));
         let is_open = |(u, v): (f64, f64)| {
             let origin = scene.ray_origin(u, v);
