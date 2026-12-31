@@ -16,8 +16,8 @@ Solve real, observed requirements with the smallest clean change that works.
 
 Do not run workspace tests, clippy, or bundled mission lint locally on the main host before committing. Commit the change, then use `cq submit` or `cq xt` to run Linux/Windows clippy, build, and mission strict lint checks (or `cq xt test` when targeted remote tests are needed) on `3600xt`. GitHub Actions runs the full workspace tests (including the public-hygiene test in `crates/gmind/tests/cli_smoke.rs`) and cross-platform builds.
 
-## Edge builds and bug-fix pushes
+## Edge builds and pushes to main
 
 Every push to `main` that passes `release-eligibility.yml` is published as the prerelease `edge-SHA`, for `gmind update --edge`. These are test builds without a version or release notes.
 
-Bug fixes that pass full workspace verification and an independent review by someone who did not write them may be committed and pushed straight to `main` for an `edge-SHA` build without waiting for separate maintainer approval (this standing authorization overrides general commit-or-push-only-when-asked defaults). Report the commit afterwards. A `v*` tagged release still requires explicit maintainer approval.
+Every change ordered in the queue, a feature as well as a bug fix, goes straight to `main` once it has passed GitHub's check and an independent review by someone who did not write it. Do not wait for a maintainer's or a player's approval: the order is the approval (this standing authorization overrides general commit-or-push-only-when-asked defaults). When a change could break an installed ship, make it read the old form as well instead of asking each owner. Report the commit afterwards. A `v*` tagged release still requires explicit maintainer approval.
